@@ -127,6 +127,56 @@ class GenericLatentCacheStrategy:
             raise
         return True
 
+    def _validate_encoded_latents(self, latents, image_infos, *, label: str) -> None:
+        expected_channels = self.latent_space_spec.latent_channels
+        expected_batch = len(image_infos)
+        if not isinstance(latents, torch.Tensor) or latents.ndim < 4:
+            raise ValueError(
+                f"{self.MODEL_FAMILY} VAE encoder returned invalid {label} latent "
+                f"shape {getattr(latents, 'shape', None)}; expected at least 4D "
+                f"with channel axis {expected_channels}"
+            )
+        if latents.shape[0] != expected_batch:
+            raise ValueError(
+                f"{self.MODEL_FAMILY} VAE encoder returned {label} latent batch "
+                f"{latents.shape[0]} for {expected_batch} image(s)"
+            )
+        if latents.shape[1] != expected_channels:
+            raise ValueError(
+                f"{self.MODEL_FAMILY} VAE encoder returned invalid {label} latent "
+                f"shape {tuple(latents.shape)}; expected channel axis "
+                f"{expected_channels}"
+            )
+
+        stride = self.latents_stride
+        for index, (info, latent) in enumerate(zip(image_infos, latents)):
+            bucket_reso = getattr(info, "bucket_reso", None)
+            if bucket_reso is None or len(bucket_reso) != 2:
+                raise ValueError(
+                    f"{self.MODEL_FAMILY} latent cache requires image_info.bucket_reso "
+                    f"(width, height) at index {index}"
+                )
+            bucket_width, bucket_height = (int(value) for value in bucket_reso)
+            if (
+                bucket_width <= 0
+                or bucket_height <= 0
+                or bucket_width % stride
+                or bucket_height % stride
+            ):
+                raise ValueError(
+                    f"{self.MODEL_FAMILY} bucket_reso {tuple(bucket_reso)} is not "
+                    f"aligned to latent stride {stride}"
+                )
+            expected_size = (bucket_height // stride, bucket_width // stride)
+            actual_size = tuple(int(value) for value in latent.shape[-2:])
+            if actual_size != expected_size:
+                raise ValueError(
+                    f"{self.MODEL_FAMILY} VAE encoder returned {label} latent "
+                    f"geometry {actual_size} at index {index}, expected "
+                    f"{expected_size} from bucket_reso {tuple(bucket_reso)} and "
+                    f"stride {stride}"
+                )
+
     def _default_cache_batch_latents(
         self,
         encode_by_vae: Callable,
@@ -149,20 +199,16 @@ class GenericLatentCacheStrategy:
 
         with torch.no_grad():
             latents_tensors = encode_by_vae(img_tensor).to("cpu")
-        if (
-            not isinstance(latents_tensors, torch.Tensor)
-            or latents_tensors.ndim < 4
-            or latents_tensors.shape[1] != self.latent_space_spec.latent_channels
-        ):
-            raise ValueError(
-                f"{self.MODEL_FAMILY} VAE encoder returned invalid latent shape "
-                f"{getattr(latents_tensors, 'shape', None)}; expected channel axis "
-                f"{self.latent_space_spec.latent_channels}"
-            )
+        self._validate_encoded_latents(latents_tensors, image_infos, label="encoded")
         if flip_aug:
             img_tensor = torch.flip(img_tensor, dims=[3])
             with torch.no_grad():
                 flipped_latents = encode_by_vae(img_tensor).to("cpu")
+            self._validate_encoded_latents(
+                flipped_latents,
+                image_infos,
+                label="flipped",
+            )
         else:
             flipped_latents = [None] * len(latents_tensors)
 

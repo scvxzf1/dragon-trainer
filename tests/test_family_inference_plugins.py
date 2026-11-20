@@ -31,6 +31,16 @@ def test_new_standalone_families_publish_single_euler_contract(family):
     assert spec.supported_inference_samplers == frozenset({"euler"})
 
 
+def test_only_anima_publishes_legacy_batch_and_interactive_modes():
+    assert get_model_family_spec("anima").supported_inference_modes == frozenset(
+        {"single", "batch", "interactive"}
+    )
+    for family in ("krea2_raw", "z_image", "qwen_image_2_1", "moss_image"):
+        assert get_model_family_spec(family).supported_inference_modes == frozenset(
+            {"single"}
+        )
+
+
 def test_family_plugin_runner_is_fail_closed_for_unknown_family():
     with pytest.raises(ValueError, match="unknown_family"):
         build_inference_runner(SimpleNamespace(), "unknown_family")
