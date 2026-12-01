@@ -61,12 +61,14 @@ def test_diagnosis_reads_current_draft_without_changing_saved_config(monkeypatch
         "lora", "default", mode="pp", gpu_whitelist=[1, 2],
         config_overrides={
             "model_family": "krea2_raw", "pipeline_parallel": True,
+            "seed": 42,
             "pipeline_parallel_blocks_to_swap": 4,
         },
     )
     assert result["ok"]
     assert observed[0]["pipeline_parallel_blocks_to_swap"] == 4
     assert observed[0]["model_family"] == "krea2_raw"
+    assert observed[0]["seed"] == 42
     assert original == {"model_family": "anima", "pipeline_parallel": False}
 
 

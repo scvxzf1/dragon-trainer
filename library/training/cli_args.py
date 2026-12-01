@@ -1068,6 +1068,12 @@ def add_dit_training_arguments(parser: argparse.ArgumentParser):
         help="Number of pipeline stages; must equal the distributed world size when enabled.",
     )
     parser.add_argument(
+        "--pipeline_parallel_resume_weights_only",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Warm start PP training from the adapter weights in --resume and start at step zero.",
+    )
+    parser.add_argument(
         "--pipeline_parallel_blocks_to_swap",
         type=int,
         default=0,

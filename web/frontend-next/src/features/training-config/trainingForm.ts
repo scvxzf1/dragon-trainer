@@ -416,6 +416,13 @@ export function draftFromMerged(
       formValue(field, displayConfigValue(field.key, config)),
     ]),
   ) as TrainingDraft;
+  if (
+    (config.pipeline_parallel === true || config.pipeline_parallel === "true") &&
+    (config.seed === undefined || config.seed === null)
+  ) {
+    // PP identity must be explicit; do not render the non-PP UI default 42.
+    draft.seed = "";
+  }
   // Resume is not a form control, but hotstart must be able to clear a saved resume.
   if (typeof config.resume === "string") draft.resume = config.resume;
   return draft;
@@ -459,12 +466,27 @@ export function trainingPatchValues(
         kinds.get(key) === "json" ? JSON.parse(String(value)) : value,
       ]),
   );
+  if (draft.pipeline_parallel === true || draft.pipeline_parallel === "true") {
+    const seed = draft.seed;
+    if (
+      typeof seed !== "number" ||
+      !Number.isInteger(seed) ||
+      seed < 0 ||
+      seed > 0xFFFFFFFF
+    ) {
+      throw new Error("流水线并行需要 0..2**32-1 的显式整数 seed");
+    }
+    // The UI default (42) equals the hydration baseline, so a diff-only patch
+    // would drop it; PP identity requires the seed to be explicit on disk.
+    changes.seed = seed;
+  }
   // Start from explicitly edited raw arguments when both editors change the same payload.
   return prepareConfigPatch(changes, {
     ...original,
     ...(changes.network_args ? { network_args: changes.network_args } : {}),
   });
 }
+
 
 export function rawConfigOwnKeys(content: string) {
   try {

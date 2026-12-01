@@ -459,6 +459,7 @@ def read_stage_checkpoint(
     rank: int | None = None,
     world_size: int | None = None,
     group: Any = None,
+    weights_only: bool = False,
 ) -> PpResumeState:
     """Validate this rank's artifact against the live runtime.  Pure read.
 
@@ -512,19 +513,25 @@ def read_stage_checkpoint(
         str(name): dict(state) for name, state in (payload.get("adapters") or {}).items()
     }
     _validate_adapters(adapters, runtime.stage_module)
-    optimizer = payload.get("optimizer")
-    if not isinstance(optimizer, Mapping) or not optimizer.get("param_groups"):
-        raise PipelineParallelError(
-            CODE_CHECKPOINT_STATE_MISMATCH,
-            f"rank {live_rank} artifact carries no optimizer state",
-        )
-    scaler = payload.get("scaler")
-    if scaler is not None and not isinstance(scaler, Mapping):
-        raise PipelineParallelError(
-            CODE_CHECKPOINT_STATE_MISMATCH,
-            f"rank {live_rank} artifact carries a non-mapping scaler state",
-        )
-    scale = payload.get("scale")
+    optimizer = {}
+    scaler = scale = last_skip = None
+    growth_tracker = 0
+    if not weights_only:
+        optimizer = payload.get("optimizer")
+        if not isinstance(optimizer, Mapping) or not optimizer.get("param_groups"):
+            raise PipelineParallelError(
+                CODE_CHECKPOINT_STATE_MISMATCH,
+                f"rank {live_rank} artifact carries no optimizer state",
+            )
+        scaler = payload.get("scaler")
+        if scaler is not None and not isinstance(scaler, Mapping):
+            raise PipelineParallelError(
+                CODE_CHECKPOINT_STATE_MISMATCH,
+                f"rank {live_rank} artifact carries a non-mapping scaler state",
+            )
+        scale = payload.get("scale")
+        growth_tracker = int(payload.get("growth_tracker", 0) or 0)
+        last_skip = payload.get("last_skip")
     return PpResumeState(
         root=root_path,
         rank=live_rank,
@@ -535,8 +542,8 @@ def read_stage_checkpoint(
         optimizer=dict(optimizer),
         scaler=None if scaler is None else dict(scaler),
         scale=None if scale is None else float(scale),
-        growth_tracker=int(payload.get("growth_tracker", 0) or 0),
-        last_skip=payload.get("last_skip"),
+        growth_tracker=growth_tracker,
+        last_skip=last_skip,
         manifest=manifest,
         path=path,
     )

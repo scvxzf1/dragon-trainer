@@ -464,14 +464,15 @@ def test_manifest_mismatches_are_named(tmp_path, mutate, code, fragment):
     assert fragment in str(excinfo.value)
 
 
-def test_modified_artifact_is_refused_by_content_hash(tmp_path):
+@pytest.mark.parametrize("weights_only", [False, True])
+def test_modified_artifact_is_refused_by_content_hash(tmp_path, weights_only):
     runtime = _fake_runtime()
     root = tmp_path / "run"
     _save(runtime, root, step=5)
     artifact = root / "pp_stage-rank0.pt"
     artifact.write_bytes(artifact.read_bytes() + b"tampered")
     with pytest.raises(PipelineParallelError) as excinfo:
-        load_distributed_checkpoint(root, runtime, identity=IDENTITY)
+        load_distributed_checkpoint(root, runtime, identity=IDENTITY, weights_only=weights_only)
     assert excinfo.value.code == CODE_CHECKPOINT_IDENTITY_MISMATCH
     assert "content hash" in str(excinfo.value)
 

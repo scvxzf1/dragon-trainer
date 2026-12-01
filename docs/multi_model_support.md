@@ -32,6 +32,8 @@
 - **共同硬约束**：
   - 固定 `stages = 2`（`world_size == 2`）、`schedule = "1f1b"`、`mixed_precision = "fp16"` + `GradScaler`（拒绝 `bf16`/`fp32`、任何基座量化与 `torch_compile`）。
   - 要求预先完成磁盘 VAE/TE 缓存（`use_vae_cache=true`、`use_text_cache=true`）、`gradient_accumulation_steps=1`、`loss_type="l2"`、`weighting_scheme="none"`、关闭训练内 sample preview 与阶段调度。
+  - **显式整数 `seed` 必填**：PP 新训准入对缺失、`bool`、非整数或超出 `0..2**32-1` 的 seed 按 `pp_config_invalid` 具名拒绝；Web 续训门禁在启动前以 `ValueError` 拒绝同类配置。`derive_run_id` 将 seed 纳入 run identity，per-rank trainer payload 也校验 seed 一致。
+  - **PP checkpoint 入口**：`resume` 指向 PP 包根目录，默认要求各 rank 的 trainer state 齐全并匹配当前运行身份。`pipeline_parallel_resume_weights_only=true` 或 CLI `--pipeline_parallel_resume_weights_only` 只加载阶段 LoRA，从 step 0 开始。历史 `seed=None` 的包可用显式整数 seed 热启动，源包仍须满足同族拓扑和适配器校验。详见 [PP 保存与恢复](experimental/moss_image_pp_trainer_wiring.md#保存与恢复)。
   - 普通 `blocks_to_swap` 必须为 `0`。**仅 `krea2_raw` PP 额外支持每 stage 块交换参数 `pipeline_parallel_blocks_to_swap`**（设为 `0` 时保留 `KREA2_PP_SWAP_BLOCKS` 环境变量兼容回退，非 Krea-2 族设非零直接拒绝），且要求 `train_batch_size` 被 `pipeline_parallel_microbatches` 整除。
   - WebUI 交互与选卡诊断见 [分布式训练卡片说明](experimental/distributed-training-card.md) 及 [PP v0 前置契约](experimental/pipeline_parallel_v0_prerequisites.md)。
 

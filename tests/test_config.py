@@ -379,6 +379,32 @@ def test_scalar_strings_are_coerced_to_schema_types(populated_parser):
     assert out["gradient_checkpointing"] is False
 
 
+@pytest.mark.parametrize("value", ["42", 42.0, True, -1, 2**32])
+def test_pp_seed_requires_a_strict_in_range_integer(populated_parser, value):
+    with pytest.raises(config_schema.ConfigSchemaError):
+        _flatten_toml({"seed": value}, source="x.toml")
+
+
+@pytest.mark.parametrize("value", [0, 42, 2**32 - 1])
+def test_pp_seed_accepts_an_in_range_integer(populated_parser, value):
+    assert _flatten_toml({"seed": value}, source="x.toml")["seed"] == value
+
+
+def test_pp_weights_only_is_available_in_cli_and_strict_toml(populated_parser, tmp_path):
+    from library.config.io import read_config_from_file
+
+    key = "pipeline_parallel_resume_weights_only"
+    flag = f"--{key}"
+    assert getattr(populated_parser.parse_args([]), key) is False
+    assert getattr(populated_parser.parse_args([flag]), key) is True
+
+    config = tmp_path / "warm-start.toml"
+    config.write_text(f"{key} = true\n")
+    argv = ["--config_file", str(config), "--config-strict"]
+    args = read_config_from_file(populated_parser.parse_args(argv), populated_parser, argv=argv)
+    assert getattr(args, key) is True
+
+
 def test_invalid_scalar_string_reports_config_location(populated_parser, tmp_path: Path):
     config_path = tmp_path / "invalid.toml"
     config_path.write_text('sample_ratio = "half"\n', encoding="utf-8")

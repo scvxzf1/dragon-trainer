@@ -25,10 +25,14 @@ loader, PP runtime, transaction, checkpoint protocol and saver are all live.
 from __future__ import annotations
 
 import json
+import random
+import shutil
 from argparse import Namespace
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
+import numpy as np
 import pytest
 import torch
 from safetensors.torch import load_file
@@ -271,7 +275,7 @@ def _handoff(args: Namespace, rank: int, batches_per_epoch: int):
 
 
 def _run_session_worker(
-    rank, init_path, steps, batches_per_epoch, save_every, resume, output_dir
+    rank, init_path, steps, batches_per_epoch, save_every, resume, output_dir, *, overrides=None,
 ):
     """Exercise the reported production session on both ranks."""
 
@@ -282,6 +286,8 @@ def _run_session_worker(
     try:
         args = _session_args(Path(output_dir), steps=steps, resume=resume)
         args.save_every_n_steps = save_every
+        if overrides is not None:
+            vars(args).update(overrides)
         handoff = _handoff(args, rank, batches_per_epoch)
 
         def run(trainer, args):
@@ -376,23 +382,173 @@ def test_session_refuses_resume_at_target_without_publishing(tmp_path):
     assert report["updates"]["total_global_step"] == 2
 
 
-def test_session_resume_refuses_a_trainer_state_less_bundle(tmp_path):
-    from library.training.pp.trainer_resume import (
-        require_exact_resume_or_opt_in,
-        weights_only_opt_in,
+def _run_resume_probe(rank, init_path, resume, scenario, output_dir):
+    from library.training.pp import trainer_session
+    from library.training.pp.checkpoint_state import (
+        capture_stage_snapshot,
+        content_hash_object,
     )
 
-    root = tmp_path / "bundle"
-    root.mkdir()
-    (root / "manifest.json").write_text("{}")
-    args = _session_args(tmp_path, steps=2)
-    with pytest.raises(PipelineParallelError) as excinfo:
-        require_exact_resume_or_opt_in(root, args, family="moss_image")
-    assert excinfo.value.code == "pp_checkpoint_incomplete"
-    assert not weights_only_opt_in(args)
-    # Explicit opt-in continues, logged as non-exact.
-    args.pipeline_parallel_resume_weights_only = True
-    assert require_exact_resume_or_opt_in(root, args, family="moss_image") is True
+    resume_pp_bundle = trainer_session.resume_pp_bundle
+    warm_start = scenario in {"warm_start", "late_collision"}
+
+    def probe(args, runtime, *, scheduler, **kwargs):
+        before = capture_stage_snapshot(runtime, step=0).digest()
+        scheduler_before = scheduler.state_dict()
+        torch_rng_before = torch.get_rng_state()
+        python_rng_before = random.getstate()
+        numpy_rng_before = np.random.get_state()
+
+        if scenario == "seed_mismatch":
+            with pytest.raises(PipelineParallelError, match="does not match the explicit resume seed") as error:
+                resume_pp_bundle(args, runtime, scheduler=scheduler, **kwargs)
+            assert error.value.code == "pp_checkpoint_state_mismatch"
+        else:
+            mode, source, payload = resume_pp_bundle(args, runtime, scheduler=scheduler, **kwargs)
+            assert mode == "weights_only"
+            assert payload is None
+            assert source.step == 5
+            assert source.identity["run"] != kwargs["run_id"]
+            assert runtime.optimizer.param_groups[0]["lr"] == args.learning_rate
+
+        live = capture_stage_snapshot(runtime, step=0)
+        after = live.digest()
+        if warm_start:
+            saved = torch.load(Path(resume) / f"pp_stage-rank{rank}.pt", weights_only=True)
+            assert content_hash_object(live.adapters) == content_hash_object(saved["adapters"])
+            assert after.pop("adapter_hash") != before.pop("adapter_hash")
+        assert after == before
+        assert scheduler.state_dict() == scheduler_before
+        assert torch.equal(torch.get_rng_state(), torch_rng_before)
+        assert random.getstate() == python_rng_before
+        np.testing.assert_equal(np.random.get_state(), numpy_rng_before)
+        if scenario == "seed_mismatch":
+            raise error.value
+        if scenario == "late_collision" and rank == 0:
+            (Path(output_dir) / "pp-warm-start.safetensors").write_bytes(b"existing output")
+        return mode, source, payload
+
+    overrides = {}
+    if warm_start:
+        overrides = {
+            "pipeline_parallel_resume_weights_only": True,
+            "seed": 97,
+            "learning_rate": 0.003,
+            "output_name": "pp-warm-start",
+        }
+    elif scenario == "mode_disagreement":
+        overrides["pipeline_parallel_resume_weights_only"] = rank == 1
+    elif scenario == "output_collision":
+        overrides["pipeline_parallel_resume_weights_only"] = True
+
+    resume_probe = probe if warm_start or scenario == "seed_mismatch" else resume_pp_bundle
+    with patch.object(trainer_session, "resume_pp_bundle", resume_probe):
+        _run_session_worker(
+            rank, init_path, 2 if warm_start else 6,
+            3 if warm_start else 6, 2 if warm_start else 0, resume, output_dir,
+            overrides=overrides,
+        )
+
+
+@pytest.fixture(scope="module")
+def saved_pp_bundle(tmp_path_factory):
+    from tests.moss_pp_test_support import run_pair
+
+    output = tmp_path_factory.mktemp("pp-resume-source")
+    run_pair(output, _run_session_worker, 5, 6, 0, None)
+    bundle, = (output / "pp_runs").glob("*-step5")
+    return bundle
+
+
+@pytest.mark.parametrize("missing_ranks", [(0, 1), (), (1,)], ids=["no-trainer", "complete", "rank1-missing"])
+def test_session_weights_only_warm_start(tmp_path, saved_pp_bundle, missing_ranks):
+    from tests.moss_pp_test_support import run_pair, run_pair_expect_failure
+
+    bundle = tmp_path / "source"
+    shutil.copytree(saved_pp_bundle, bundle)
+    for rank in missing_ranks:
+        (bundle / f"trainer_state_rank{rank}.pt").unlink()
+
+    if missing_ranks == (1,):
+        refused = tmp_path / "refused"
+        refused.mkdir()
+        errors = run_pair_expect_failure(refused, _run_resume_probe, str(bundle), "exact")
+        assert all("pp_checkpoint_incomplete" in error and "PP resume mode" in error for error in errors)
+
+    output = tmp_path / "warm-start"
+    output.mkdir()
+    run_pair(output, _run_resume_probe, str(bundle), "warm_start")
+    assert (output / "pp-warm-start.safetensors").is_file()
+    report_path, = output.glob("precision_report*.json")
+    report = json.loads(report_path.read_text())
+    assert report["status"] == "completed"
+    assert report["resume"]["inherited_global_step"] == 0
+    assert report["amp"]["scaler_resumed"] is None
+    assert [report["updates"][key] for key in ("attempted", "effective", "skipped", "total_global_step")] == [2, 2, 0, 2]
+    latest = json.loads((output / "pp_runs" / "LATEST.json").read_text())
+    trainer_state = torch.load(Path(latest["root"]) / "trainer_state_rank0.pt", weights_only=False)
+    assert latest["step"] == trainer_state["global_step"] == trainer_state["effective_step"] == 2
+    assert (trainer_state["epoch"], trainer_state["batch_index"], trainer_state["seed"]) == (0, 2, 97)
+
+
+def test_session_refuses_disagreeing_resume_modes(tmp_path, saved_pp_bundle):
+    from tests.moss_pp_test_support import run_pair_expect_failure
+
+    errors = run_pair_expect_failure(tmp_path, _run_resume_probe, str(saved_pp_bundle), "mode_disagreement")
+    assert all("pp_checkpoint_state_mismatch" in error and "disagree on the resume mode" in error for error in errors)
+
+
+@pytest.mark.parametrize("artifact", ["final_lora", "pp_bundle"])
+def test_session_warm_start_refuses_existing_outputs(tmp_path, saved_pp_bundle, artifact):
+    from tests.moss_pp_test_support import run_pair_expect_failure
+
+    if artifact == "final_lora":
+        existing = tmp_path / "pp-session-test.safetensors"
+        shutil.copyfile(saved_pp_bundle.parents[1] / existing.name, existing)
+    else:
+        bundle = tmp_path / "pp_runs" / saved_pp_bundle.name
+        shutil.copytree(saved_pp_bundle, bundle)
+        existing = bundle / "pp_checkpoint.json"
+    original = existing.read_bytes()
+    errors = run_pair_expect_failure(tmp_path, _run_resume_probe, str(saved_pp_bundle), "output_collision")
+    assert all(
+        error.startswith("PipelineParallelError: pp_checkpoint_run_root_not_new:")
+        and str(existing if artifact == "final_lora" else existing.parent) in error
+        for error in errors
+    )
+    assert existing.read_bytes() == original
+    assert not (tmp_path / "pp_runs" / "LATEST.json").exists()
+
+
+def test_session_warm_start_preserves_output_created_during_training(tmp_path, saved_pp_bundle):
+    from tests.moss_pp_test_support import run_pair_expect_failure
+
+    errors = run_pair_expect_failure(tmp_path, _run_resume_probe, str(saved_pp_bundle), "late_collision")
+    assert all(
+        error.startswith("PipelineParallelError: pp_checkpoint_run_root_not_new:")
+        and "refusing to overwrite LoRA weights" in error
+        for error in errors
+    )
+    assert (tmp_path / "pp-warm-start.safetensors").read_bytes() == b"existing output"
+
+
+def test_session_seed_mismatch_leaves_both_stages_untouched(tmp_path, saved_pp_bundle):
+    from tests.moss_pp_test_support import run_pair_expect_failure
+
+    bundle = tmp_path / "source"
+    shutil.copytree(saved_pp_bundle, bundle)
+    trainer_path = bundle / "trainer_state_rank1.pt"
+    payload = torch.load(trainer_path, weights_only=False)
+    payload["seed"] += 1
+    torch.save(payload, trainer_path)
+
+    errors = run_pair_expect_failure(tmp_path, _run_resume_probe, str(bundle), "seed_mismatch")
+    assert all(
+        error.startswith("PipelineParallelError: pp_checkpoint_state_mismatch:")
+        and "rank 1 trainer state seed" in error
+        for error in errors
+    )
+    assert not list(tmp_path.glob("*.safetensors"))
 
 
 def test_trainer_payload_refuses_before_any_mutation(tmp_path):
@@ -407,7 +563,7 @@ def test_trainer_payload_refuses_before_any_mutation(tmp_path):
         rank=1, run_id="abc", family="moss_image", global_step=4,
         effective_step=4, epoch=0, batch_index=4, lr_scheduler=None, seed=1,
     )
-    validate_trainer_payload(payload, rank=1, run_id="abc", family="moss_image", expected_step=4)
+    validate_trainer_payload(payload, rank=1, run_id="abc", family="moss_image", expected_step=4, expected_seed=1)
     for mutate, code in (
         ({"global_step": 5}, "pp_checkpoint_step_mismatch"),
         ({"run_id": "other"}, "pp_checkpoint_identity_mismatch"),
@@ -419,6 +575,6 @@ def test_trainer_payload_refuses_before_any_mutation(tmp_path):
         bad.update(mutate)
         with pytest.raises(PipelineParallelError) as excinfo:
             validate_trainer_payload(
-                bad, rank=1, run_id="abc", family="moss_image", expected_step=4
+                bad, rank=1, run_id="abc", family="moss_image", expected_step=4, expected_seed=1
             )
         assert excinfo.value.code == code

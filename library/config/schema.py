@@ -392,6 +392,18 @@ def is_known_key(key: str) -> bool:
 
 def _coerce_value(spec: ConfigKey, value: Any) -> Any:
     t = spec.type
+    if spec.name == "seed":
+        if value is None:
+            return None
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, int)
+            or not 0 <= value <= 0xFFFFFFFF
+        ):
+            raise ValueError(
+                f"expected integer seed in 0..2**32-1, got {value!r}"
+            )
+        return value
     if t.startswith("list["):
         return value
     if value is None:

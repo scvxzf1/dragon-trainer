@@ -110,6 +110,26 @@ def validate_pp_process_group(accelerator) -> None:
     validate_pp_process_group_backend(accelerator)
 
 
+def require_shared_pp_seed(seed, *, group=None) -> int:
+    """Reject a per-rank seed disagreement before any loader or RNG is built."""
+
+    if type(seed) is not int or not 0 <= seed <= 0xFFFFFFFF:
+        raise PipelineParallelError(
+            CODE_CONFIG_INVALID,
+            f"PP requires an explicit integer seed in 0..2**32-1; got {seed!r}",
+        )
+    if dist.is_available() and dist.is_initialized():
+        gathered = [None] * dist.get_world_size(group)
+        dist.all_gather_object(gathered, seed, group=group)
+        if any(item != seed for item in gathered):
+            raise PipelineParallelError(
+                CODE_CONFIG_INVALID,
+                f"PP ranks disagree on seed: {gathered}; launch every rank with "
+                "the same explicit integer seed",
+            )
+    return seed
+
+
 def build_pp_train_dataloader(args, dataset_group, collator):
     """The unsharded, per-epoch-deterministic loader both stages iterate.
 
@@ -574,7 +594,7 @@ def _bundle_root(args, run_id: str, step: int):
     return os.path.join(str(args.output_dir), "pp_runs", f"{run_id}-step{int(step)}")
 
 
-def save_pp_bundle(args, runtime, *, counters: PpLoopCounters, scheduler, run_id: str, accelerator, family: str = "moss_image") -> str:
+def save_pp_bundle(args, runtime, *, counters: PpLoopCounters, scheduler, run_id: str, accelerator, family: str = "moss_image", allow_existing: bool = True) -> str:
     """Save the negotiated PP bundle + trainer-level state; never overwrite."""
 
     from library.training.pp.checkpoint import save_distributed_checkpoint
@@ -585,7 +605,7 @@ def save_pp_bundle(args, runtime, *, counters: PpLoopCounters, scheduler, run_id
 
     root = _bundle_root(args, run_id, counters.global_step)
     marker = Path(root) / "pp_checkpoint.json"
-    if marker.is_file():
+    if allow_existing and marker.is_file():
         # Same-step periodic + end-of-run double save: the bundle at this step
         # already exists and was created by this run; skipping is idempotent,
         # while a *new* root still refuses to overwrite anything.
@@ -630,28 +650,41 @@ def save_pp_bundle(args, runtime, *, counters: PpLoopCounters, scheduler, run_id
 
 
 def resume_pp_bundle(args, runtime, *, scheduler, run_id: str, group=None, family: str = "moss_image"):
-    """Restore stage + trainer state from ``args.resume`` (exact or opt-in)."""
+    """Restore the full PP bundle or warm-start from its adapter weights."""
 
-    from library.training.pp.checkpoint import load_distributed_checkpoint
+    from library.training.pp.checkpoint import (
+        apply_distributed_checkpoint,
+        load_distributed_checkpoint,
+        prepare_distributed_checkpoint,
+    )
     from library.training.pp.trainer_resume import (
-        load_trainer_resume,
+        apply_trainer_resume,
+        read_trainer_resume,
         require_exact_resume_or_opt_in,
+        require_new_warm_start_outputs,
     )
 
     root = str(args.resume)
-    require_exact_resume_or_opt_in(root, args, family=family)
+    mode = require_exact_resume_or_opt_in(root, args, family=family, group=group)
+    if mode == "weights_only":
+        require_new_warm_start_outputs(args, run_id, group=group)
+        state = load_distributed_checkpoint(root, runtime, group=group, weights_only=True)
+        return mode, state, None
+
     identity = run_identity(run_id, args)
-    state = load_distributed_checkpoint(root, runtime, identity=identity, group=group)
-    payload = load_trainer_resume(
+    state = prepare_distributed_checkpoint(root, runtime, identity=identity, group=group)
+    payload = read_trainer_resume(
         root,
         rank=runtime.layout.stage_index,
         run_id=run_id,
         family=family,
         expected_step=int(state.step),
-        lr_scheduler=scheduler,
+        expected_seed=args.seed,
         group=group,
     )
-    return state, payload
+    apply_distributed_checkpoint(state, runtime, group=group)
+    apply_trainer_resume(payload, lr_scheduler=scheduler, group=group)
+    return mode, state, payload
 
 
 def _gather_final_adapter_state(runtime) -> dict[str, dict]:
@@ -679,7 +712,7 @@ def _gather_final_adapter_state(runtime) -> dict[str, dict]:
     return merged
 
 
-def save_final_lora(trainer, args, runtime, handoff, counters, metadata, minimum_metadata) -> str:
+def save_final_lora(trainer, args, runtime, handoff, counters, metadata, minimum_metadata, *, warm_start: bool = False) -> str:
     """Write the ordinary-format LoRA output (rank 0) from gathered states."""
 
     from library.training.checkpoints import CheckpointSaver, get_last_ckpt_name
@@ -708,8 +741,16 @@ def save_final_lora(trainer, args, runtime, handoff, counters, metadata, minimum
         module.load_state_dict(
             {key: value.float() for key, value in state.items()}, strict=True
         )
-    saver.save_final(network, counters.effective_step, counters.epoch + 1)
-    return os.path.join(args.output_dir, get_last_ckpt_name(args, "." + args.save_model_as))
+    output = os.path.join(args.output_dir, get_last_ckpt_name(args, "." + args.save_model_as))
+    if warm_start:
+        from library.training.pp.trainer_resume import save_warm_start_lora
+
+        save_warm_start_lora(
+            saver, Path(output), network, steps=counters.effective_step, epoch=counters.epoch + 1
+        )
+    else:
+        saver.save_final(network, counters.effective_step, counters.epoch + 1)
+    return output
 
 
 __all__ = [
@@ -720,6 +761,7 @@ __all__ = [
     "build_pp_train_dataloader",
     "derive_run_id",
     "pp_train_step",
+    "require_shared_pp_seed",
     "resume_pp_bundle",
     "run_identity",
     "run_pp_trainer_session",
@@ -810,6 +852,7 @@ def run_pp_trainer_session(trainer, args, handoff: PpSessionHandoff) -> None:
         where="train_session.pp_dispatch",
     )
     validate_pp_process_group(accelerator)
+    require_shared_pp_seed(getattr(args, "seed", None))
     if getattr(args, "gradient_checkpointing", False) and hasattr(handoff.unet, "enable_gradient_checkpointing"):
         # Real per-block activation checkpointing on the family DiT (the MOSS
         # contract requires it; Anima opts in the same way).
@@ -875,26 +918,35 @@ def run_pp_trainer_session(trainer, args, handoff: PpSessionHandoff) -> None:
     )
 
     counters = PpLoopCounters()
+    warm_start = False
     if resuming:
-        state, payload = resume_pp_bundle(
+        mode, state, payload = resume_pp_bundle(
             args, runtime, scheduler=scheduler, run_id=run_id, family=adapter.name
         )
-        counters.global_step = int(state.step)
-        precision_observe("resumed", counters.global_step, pp_scale=runtime.scale)
-        counters.epoch, counters.batch_index, counters.effective_step = resolve_resume_position(
-            payload, step=counters.global_step, batches_per_epoch=batches_per_epoch,
-            total_steps=total_steps,
-        )
-        counters.skipped = counters.global_step - counters.effective_step
-        logger.info(
-            "PP exact resume from %s at global_step=%s, next epoch=%s batch_index=%s",
-            args.resume, counters.global_step, counters.epoch, counters.batch_index,
-        )
+        warm_start = mode == "weights_only"
+        if warm_start:
+            logger.info(
+                "PP weights-only warm start from %s (source step=%s); starting at global_step=0",
+                args.resume, state.step,
+            )
+        else:
+            counters.global_step = int(state.step)
+            precision_observe("resumed", counters.global_step, pp_scale=runtime.scale)
+            counters.epoch, counters.batch_index, counters.effective_step = resolve_resume_position(
+                payload, step=counters.global_step, batches_per_epoch=batches_per_epoch,
+                total_steps=total_steps,
+            )
+            counters.skipped = counters.global_step - counters.effective_step
+            logger.info(
+                "PP exact resume from %s at global_step=%s, next epoch=%s batch_index=%s",
+                args.resume, counters.global_step, counters.epoch, counters.batch_index,
+            )
     precision_notify("loop_ready", counters)
     metadata, minimum_metadata = _build_metadata(trainer, args, handoff, counters, loader)
 
     save_every = int(getattr(args, "save_every_n_steps", 0) or 0)
     save_at_end = bool(getattr(args, "save_state", False) or getattr(args, "save_state_on_train_end", False))
+    last_saved_step = None
     optimizer_train_fn()
     inherited_step = counters.global_step
     start_epoch = counters.epoch
@@ -932,7 +984,8 @@ def run_pp_trainer_session(trainer, args, handoff: PpSessionHandoff) -> None:
             counters.batch_index += 1
             _report_progress(accelerator, runtime, counters, scheduler, total_steps)
             if save_every and counters.global_step % save_every == 0:
-                save_pp_bundle(args, runtime, counters=counters, scheduler=scheduler, run_id=run_id, accelerator=accelerator, family=adapter.name)
+                save_pp_bundle(args, runtime, counters=counters, scheduler=scheduler, run_id=run_id, accelerator=accelerator, family=adapter.name, allow_existing=not warm_start)
+                last_saved_step = counters.global_step
             if counters.global_step >= total_steps:
                 break
         if counters.global_step >= total_steps:
@@ -944,9 +997,9 @@ def run_pp_trainer_session(trainer, args, handoff: PpSessionHandoff) -> None:
             f"PP loader ended at step {counters.global_step} of {total_steps}",
         )
     precision_notify("final_save", counters)
-    if save_at_end or save_every == 0:
-        save_pp_bundle(args, runtime, counters=counters, scheduler=scheduler, run_id=run_id, accelerator=accelerator, family=adapter.name)
-    save_final_lora(trainer, args, runtime, handoff, counters, metadata, minimum_metadata)
+    if (save_at_end or save_every == 0) and last_saved_step != counters.global_step:
+        save_pp_bundle(args, runtime, counters=counters, scheduler=scheduler, run_id=run_id, accelerator=accelerator, family=adapter.name, allow_existing=not warm_start)
+    save_final_lora(trainer, args, runtime, handoff, counters, metadata, minimum_metadata, warm_start=warm_start)
     optimizer_eval_fn()
     accelerator.end_training()
     precision_notify("finish", counters)

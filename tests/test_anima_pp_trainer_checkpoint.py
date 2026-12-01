@@ -422,15 +422,14 @@ def test_session_resume_refuses_a_trainer_state_less_bundle(tmp_path):
 
     root = tmp_path / "bundle"
     root.mkdir()
-    (root / "manifest.json").write_text("{}")
+    (root / "pp_checkpoint.json").write_text("{}")
     args = _session_args(tmp_path, steps=2)
     with pytest.raises(PipelineParallelError) as excinfo:
         require_exact_resume_or_opt_in(root, args, family="anima")
     assert excinfo.value.code == "pp_checkpoint_incomplete"
     assert not weights_only_opt_in(args, family="anima")
-    # Explicit opt-in continues, logged as non-exact.
     args.pipeline_parallel_resume_weights_only = True
-    assert require_exact_resume_or_opt_in(root, args, family="anima") is True
+    assert require_exact_resume_or_opt_in(root, args, family="anima") == "weights_only"
 
 
 def test_cross_family_trainer_payload_is_refused_by_name(tmp_path):
@@ -443,7 +442,7 @@ def test_cross_family_trainer_payload_is_refused_by_name(tmp_path):
         effective_step=2, epoch=0, batch_index=2, lr_scheduler=None, seed=1,
     )
     with pytest.raises(PipelineParallelError) as excinfo:
-        validate_trainer_payload(payload, rank=0, run_id="abc", family="anima", expected_step=2)
+        validate_trainer_payload(payload, rank=0, run_id="abc", family="anima", expected_step=2, expected_seed=1)
     assert excinfo.value.code == "pp_checkpoint_state_mismatch"
 
 

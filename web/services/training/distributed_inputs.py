@@ -3,7 +3,7 @@
 from typing import Any
 
 DIAGNOSIS_OVERRIDE_KEYS = frozenset({
-    "model_family", "mixed_precision", "base_compute", "train_batch_size",
+    "model_family", "seed", "mixed_precision", "base_compute", "train_batch_size",
     "gradient_accumulation_steps", "gradient_checkpointing", "selective_checkpoint",
     "cpu_offload_checkpointing", "unsloth_offload_checkpointing",
     "blocks_to_swap", "auto_block_swap", "adaptive_precision", "adaptive_oom_retry",

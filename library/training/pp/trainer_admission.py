@@ -57,6 +57,22 @@ def _reject(config: Mapping[str, Any] | object, key: str, active: bool, detail: 
         )
 
 
+def require_explicit_pipeline_seed(config: Mapping[str, Any] | object) -> None:
+    """Reject PP startup/resume before the ordinary path randomizes a seed."""
+
+    seed = _get(config, "seed", None)
+    _reject(
+        config,
+        "seed=<integer 0..2**32-1>",
+        not isinstance(seed, int)
+        or isinstance(seed, bool)
+        or not 0 <= seed <= 0xFFFFFFFF,
+        "pipeline-parallel run identity and per-rank sample order require an "
+        "explicit integer seed between 0 and 2**32-1; refusing to generate one "
+        "implicitly",
+    )
+
+
 def _require_wired_trainer_family(
     config: Mapping[str, Any] | object,
     *,
@@ -186,6 +202,7 @@ def require_moss_trainer_admission(
 
     _require_wired_trainer_family(config, world_size=world_size, where=where)
     _reject_common_trainer_knobs(config)
+    require_explicit_pipeline_seed(config)
     return require_pipeline_runtime(config, world_size=world_size)
 
 
@@ -257,6 +274,7 @@ def require_anima_trainer_admission(
         not bool(_get(config, "network_train_unet_only", False)),
         "the text encoder is not a PP stage; PP v0 trains only the DiT LoRA",
     )
+    require_explicit_pipeline_seed(config)
     return require_pipeline_runtime(config, world_size=world_size)
 
 
@@ -311,6 +329,7 @@ def require_krea2_trainer_admission(
         not bool(_get(config, "network_train_unet_only", False)),
         "the text encoder is not a PP stage; PP v0 trains only the DiT LoRA",
     )
+    require_explicit_pipeline_seed(config)
     return require_pipeline_runtime(config, world_size=world_size)
 
 
@@ -333,4 +352,5 @@ __all__ = [
     "require_anima_trainer_admission",
     "require_family_trainer_admission",
     "require_moss_trainer_admission",
+    "require_explicit_pipeline_seed",
 ]

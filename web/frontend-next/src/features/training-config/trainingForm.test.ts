@@ -200,6 +200,47 @@ describe("training config form domain", () => {
     });
   });
 
+  it("materializes an explicit integer seed when pipeline parallelism is enabled", () => {
+    const baseline = draftFromMerged({});
+    const draft = {
+      ...draftFromMerged({}),
+      pipeline_parallel: true,
+      seed: 42,
+    };
+    expect(trainingPatchValues(draft, baseline)).toMatchObject({
+      pipeline_parallel: true,
+      seed: 42,
+    });
+    expect(() => trainingPatchValues({ ...draft, seed: "" }, baseline))
+      .toThrow("显式整数 seed");
+    expect(() => trainingPatchValues({ ...draft, seed: -1 }, baseline))
+      .toThrow("显式整数 seed");
+    expect(() => trainingPatchValues({ ...draft, seed: 2 ** 32 }, baseline))
+      .toThrow("显式整数 seed");
+  });
+
+  it("does not add a seed to non-PP patches", () => {
+    const baseline = draftFromMerged({});
+    expect(trainingPatchValues(baseline, baseline)).not.toHaveProperty("seed");
+  });
+
+  it("hydrates an unset PP seed as empty and blocks saving until it is explicit", () => {
+    const config = { pipeline_parallel: true };
+    const draft: Record<string, string | number | boolean> = {
+      ...draftFromMerged(config),
+      pipeline_parallel: true,
+    };
+    expect(draft.seed).toBe("");
+    expect(() => trainingPatchValues(draft, draft))
+      .toThrow("显式整数 seed");
+    expect(trainingPatchValues({ ...draft, seed: 42 }, draft, undefined, config))
+      .toMatchObject({ seed: 42 });
+  });
+
+  it("keeps the normal default seed for non-PP configs", () => {
+    expect(draftFromMerged({}).seed).toBe(42);
+  });
+
   it("hydrates boolean fields as booleans and keeps a false weight-dimension switch inactive", () => {
     const source = {
       model_family: "anima",

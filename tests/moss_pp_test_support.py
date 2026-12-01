@@ -25,7 +25,6 @@ distributed run, so they were never fit to a candidate implementation's error.
 from __future__ import annotations
 
 import faulthandler
-import logging
 import os
 import traceback
 from datetime import timedelta
@@ -39,8 +38,6 @@ import torch.nn.functional as F
 
 from library.models.moss_image.dit import MOSSImageTransformer
 from library.models.moss_image.lora_targets import moss_image_target_kwargs
-
-logging.disable(logging.CRITICAL)
 
 MODEL_SEED = 41
 BATCH = 2
