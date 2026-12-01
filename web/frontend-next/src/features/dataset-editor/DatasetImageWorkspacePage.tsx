@@ -35,7 +35,12 @@ export function DatasetImageWorkspacePage() {
   const state = location.state && typeof location.state === 'object'
     ? location.state as { returnTo?: unknown }
     : {};
-  const query = `?${new URLSearchParams({ dataset: file, subset: String(subset) })}`;
+  const query = `?${(() => {
+    const next = new URLSearchParams(params);
+    next.set('dataset', file);
+    next.set('subset', String(subset));
+    return next;
+  })()}`;
   const datasetReturn = typeof state.returnTo === 'string' && /^\/datasets(?:[/?#]|$)/.test(state.returnTo)
     ? state.returnTo : null;
   const returnTo = datasetReturn || `/datasets?${new URLSearchParams({ dataset: file })}`;

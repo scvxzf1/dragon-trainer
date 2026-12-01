@@ -15,6 +15,11 @@ const url = `${target}/next/datasets?${new URLSearchParams({ dataset: file })}`;
 const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
 page.on('pageerror', error => errors.push(error.message));
 async function command(name) { await page.getByRole('button', { name, exact: true }).click(); }
+async function ensureImageList() {
+  if (await page.getByRole('button', { name: /^garment-01\.png/ }).count() === 0) {
+    await command('展开或收起图片列表');
+  }
+}
 async function strokePixel() {
   await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
   return page.getByLabel('蒙版编辑画布').evaluate(canvas => [...canvas.getContext('2d')
@@ -64,6 +69,7 @@ try {
   await draw();
   await command('适应画布');
   checks.push('brush/eraser/undo/redo/invert/zoom/pan');
+  await ensureImageList();
   await page.getByRole('button', { name: /^garment-02\.png/ }).click();
   await expect(page.getByRole('dialog')).toBeVisible();
   await command('继续编辑');
@@ -104,7 +110,9 @@ try {
   expect(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth)).toBe(false);
   const peer = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
   peer.on('pageerror', error => errors.push(error.message));
-  await peer.goto(`${target}/next/datasets/workspace/masks?${new URLSearchParams({ dataset: file })}`);
+  await peer.goto(`${target}/next/datasets/workspace/masks?${new URLSearchParams({
+    dataset: file, model_family: 'anima',
+  })}`);
   await expect(peer.getByLabel('蒙版编辑画布')).toBeVisible({ timeout: 15000 });
   await expect(peer.getByRole('button', { name: '反选', exact: true })).toBeEnabled({ timeout: 15000 });
   await peer.getByRole('button', { name: '反选', exact: true }).click();
@@ -119,6 +127,7 @@ try {
   await command('反选'); await command('保存');
   await expect(page.getByRole('button', { name: '保存', exact: true })).toHaveText('已保存');
   checks.push('two-tab stale write rejected; unsaved edit retained');
+  await ensureImageList();
   await page.getByRole('button', { name: /^garment-02\.png/ }).click();
   await expect(page.getByRole('button', { name: '全部忽略', exact: true })).toBeEnabled();
   await command('全部忽略');
@@ -139,7 +148,7 @@ try {
   await expect(page.getByRole('button', { name: '保存', exact: true })).toHaveText('已保存');
   await command('展开或收起蒙版工具');
   await page.screenshot({ path: `${output}/mobile-canvas.png`, fullPage: true });
-  await command('展开或收起图片列表');
+  await ensureImageList();
   await page.screenshot({ path: `${output}/mobile-images.png`, fullPage: true });
   await page.getByRole('button', { name: /^garment-01\.png/ }).click();
   await expect(page.locator('.mask-filename')).toHaveText('garment-01.png');

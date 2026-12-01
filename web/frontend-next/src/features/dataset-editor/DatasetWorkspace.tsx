@@ -21,6 +21,7 @@ import {
   importDatasetPreset,
   renameDatasetGroup,
 } from './api';
+import { fetchMergedTrainingConfig } from '../../api/trainingContext';
 import { DatasetGroupDialog } from './DatasetGroupDialog';
 import { DatasetDiscardDialog } from './DatasetDiscardDialog';
 import { DatasetGroupList, datasetPresetName } from './DatasetGroupList';
@@ -201,7 +202,22 @@ export function DatasetWorkspace() {
       detailScrollTop: detailScrollRef.current?.scrollTop || 0,
     };
     const nextState = { ...asRecord(location.state), datasetWorkspaceReturn: snapshot };
+    let merged = trainingContext.mergedConfig;
+    if (!merged && trainingContext.selectedFile) {
+      try {
+        merged = await fetchMergedTrainingConfig(
+          trainingContext.selectedFile,
+          trainingContext.selectedPreset,
+        );
+      } catch {
+        merged = undefined;
+      }
+    }
+    // Configs that omit model_family run as anima (the backend/UI default).
+    // An unavailable merged config stays empty so the mask page fails closed.
+    const modelFamily = merged ? String(merged.model_family || 'anima').trim() : '';
     const query = new URLSearchParams({ dataset: editor.selectedFile, subset: String(index) });
+    if (modelFamily) query.set('model_family', modelFamily);
     await navigate(returnTo, { replace: true, state: nextState });
     await navigate(`/datasets/workspace/preview?${query}`, { state: { returnTo } });
   }

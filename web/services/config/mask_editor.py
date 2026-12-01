@@ -21,6 +21,7 @@ from web.services.config.dataset_media import _list_dataset_image_files, _datase
 from web.services.config.dataset_rows import _normalize_path_pattern
 from web.services.config.mask_editor_geometry import check_size, prepare_image
 from web.services.config.revisioned_text import RevisionConflictError, text_revision
+from library.models.family_registry import normalize_registered_family
 
 _LOCK = RLock()
 MAX_PNG_BYTES = 24 * 1024 * 1024
@@ -95,7 +96,10 @@ def _contained(root: Path, relative: Path) -> Path:
     return path
 
 
-def _target(file: str, index: int, image_file: str):
+def _target(file: str, index: int, image_file: str, model_family: str):
+    model_family = normalize_registered_family(
+        model_family, source="蒙版编辑 model_family", allow_aliases=True,
+    )
     preset, row, source, training, root = _context(file, index)
     path = presets.resolve_dataset_preview_image(file, index, image_file, source="source")
     duplicates = [p for p in path.parent.iterdir()
@@ -113,7 +117,8 @@ def _target(file: str, index: int, image_file: str):
         train_path = _contained(training, relative)
     actual = train_path.is_file()
     prepared = prepare_image(train_path if actual else path, project=not actual,
-                             settings=row.get("settings") or preset["defaults"])
+                             settings=row.get("settings") or preset["defaults"],
+                             model_family=model_family)
     stamp = (train_path if actual else path).stat()
     if existing and existing.stat().st_size > MAX_PNG_BYTES:
         raise ValueError("现有蒙版文件过大")
@@ -174,8 +179,10 @@ def list_masks(file: str, index: int, offset: int = 0) -> dict:
             "config_revision": _digest(preset["content"].encode())}
 
 
-def read_mask(file: str, index: int, image: str) -> dict:
-    preset, row, root, target, prepared, saved, revision, actual = _target(file, index, image)
+def read_mask(file: str, index: int, image: str, model_family: str) -> dict:
+    preset, row, root, target, prepared, saved, revision, actual = _target(
+        file, index, image, model_family,
+    )
     if saved:
         with Image.open(BytesIO(saved)) as source_mask:
             check_size(source_mask.size)
@@ -212,11 +219,16 @@ def _atomic_png(path: Path, content: bytes) -> None:
             Path(name).unlink(missing_ok=True)
 
 
-def save_mask(file: str, index: int, image: str, revision: str, png: bytes) -> dict:
+def save_mask(
+    file: str, index: int, image: str, revision: str, png: bytes,
+    model_family: str,
+) -> dict:
     if len(png) > MAX_PNG_BYTES:
         raise ValueError("蒙版 PNG 过大")
     with _write_lock(file):
-        preset, _row, _root, target, prepared, _saved, current, _actual = _target(file, index, image)
+        preset, _row, _root, target, prepared, _saved, current, _actual = _target(
+            file, index, image, model_family,
+        )
         _check_writable(preset)
         if revision != current:
             raise MaskConflict("图片、蒙版或数据集配置已变化，请重新加载后编辑")
@@ -230,7 +242,9 @@ def save_mask(file: str, index: int, image: str, revision: str, png: bytes) -> d
             if uploaded.mode == "RGBA" and uploaded.getchannel("A").getextrema() != (255, 255):
                 raise ValueError("请提交不透明的黑白蒙版")
             _atomic_png(target, _png_data(mask))
-        return {"ok": True, "message": "蒙版已保存", "revision": _target(file, index, image)[6]}
+        return {"ok": True, "message": "蒙版已保存", "revision": _target(
+            file, index, image, model_family,
+        )[6]}
 
 
 def apply_masks(

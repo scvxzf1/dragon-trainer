@@ -14,14 +14,16 @@ def check_size(size: tuple[int, int]) -> None:
         raise ValueError("蒙版编辑支持最多 1600 万像素的图片")
 
 
-def prepare_image(path: Path, *, project: bool, settings: dict) -> Image.Image:
+def prepare_image(
+    path: Path, *, project: bool, settings: dict, model_family: str
+) -> Image.Image:
     # Match training's raw pixel orientation, not the browser's EXIF rotation.
     with Image.open(path) as source:
         check_size(source.size)
         image = source.convert("RGBA")
     if project:
         width, height = image.size
-        bw, bh = _source_bucket_selector(settings)(width, height)
+        bw, bh = _source_bucket_selector(settings, model_family)(width, height)
         check_size((bw, bh))
         if width / height > bw / bh:
             resized = (round(bh * width / height), bh)
