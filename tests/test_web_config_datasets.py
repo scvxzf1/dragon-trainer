@@ -505,7 +505,7 @@ def test_preflight_allows_plain_web_config_with_missing_dataset_config_but_valid
         encoding="utf-8",
     )
     (tmp_path / "models").mkdir()
-    (tmp_path / "models" / "anima.safetensors").write_bytes(b"model")
+    write_ordinary_checkpoint(tmp_path / "models" / "anima.safetensors")
     (tmp_path / "models" / "qwen.safetensors").write_bytes(b"qwen")
     (tmp_path / "models" / "vae.safetensors").write_bytes(b"vae")
 
@@ -517,8 +517,8 @@ def test_preflight_allows_plain_web_config_with_missing_dataset_config_but_valid
     )
 
     assert result["ok"] is True
-    keys = {item["key"] for item in result["checks"]}
-    assert "dataset_config" not in keys
+    # A not-yet-generated dataset config is a non-blocking warning, not an error.
+    assert "dataset_config" not in {item["key"] for item in result["errors"]}
 
 
 def test_preflight_runtime_config_checks_all_dataset_groups(tmp_path: Path, monkeypatch):
@@ -612,7 +612,7 @@ def test_preflight_runtime_config_checks_cache_sidecars_per_dataset(tmp_path: Pa
     Image.new("RGB", (8, 8), color=(60, 40, 20)).save(resized_b / "b.png")
     _write_valid_anima_caches(resized_a / "a.png", cache_a)
     (tmp_path / "models").mkdir()
-    (tmp_path / "models" / "anima.safetensors").write_bytes(b"model")
+    write_ordinary_checkpoint(tmp_path / "models" / "anima.safetensors")
     (tmp_path / "models" / "qwen.safetensors").write_bytes(b"qwen")
     (tmp_path / "models" / "vae.safetensors").write_bytes(b"vae")
     runtime_config = run_dir / "config.runtime.toml"

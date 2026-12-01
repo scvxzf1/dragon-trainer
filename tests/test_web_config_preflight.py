@@ -1310,7 +1310,7 @@ def test_preflight_ignores_legacy_cache_fields_for_plain_web_config(
         encoding="utf-8",
     )
     (tmp_path / "models").mkdir()
-    (tmp_path / "models" / "anima.safetensors").write_bytes(b"model")
+    write_ordinary_checkpoint(tmp_path / "models" / "anima.safetensors")
     (tmp_path / "models" / "qwen.safetensors").write_bytes(b"qwen")
     (tmp_path / "models" / "vae.safetensors").write_bytes(b"vae")
     dataset_path.write_text(

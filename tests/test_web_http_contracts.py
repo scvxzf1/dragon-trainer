@@ -424,12 +424,24 @@ def test_http_config_model_families_exposes_pipeline_capabilities():
     items = {item["name"]: item for item in payload["items"]}
 
     assert payload["ok"] is True
-    assert set(items) == {"anima", "krea2_raw", "z_image", "qwen_image_2_1"}
+    assert set(items) == {
+        "anima",
+        "krea2_raw",
+        "z_image",
+        "qwen_image_2_1",
+        "moss_image",
+    }
     assert items["anima"]["pipeline_parallel"]["known_num_blocks"] == [28, 40]
-    assert items["krea2_raw"]["pipeline_parallel"]["runtime_available"] is False
+    assert items["krea2_raw"]["pipeline_parallel"]["runtime_available"] is True
     assert items["z_image"]["pipeline_parallel"]["block_container"] == "layers"
     assert items["qwen_image_2_1"]["plain_lora_only"] is True
     assert items["qwen_image_2_1"]["pipeline_parallel"] is None
+    moss_pipeline = items["moss_image"]["pipeline_parallel"]
+    assert items["moss_image"]["plain_lora_only"] is True
+    assert moss_pipeline["block_container"] == "layers"
+    assert moss_pipeline["known_num_blocks"] == [42]
+    assert moss_pipeline["runtime_available"] is True
+    assert moss_pipeline["requires_batch_divisible_by_microbatches"] is True
 
 
 def test_http_config_merged_envelope(monkeypatch):

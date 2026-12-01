@@ -232,6 +232,7 @@ def test_apply_qwen_edit_rejects_other_compat_errors(
     train_path = configs / "imported/qwen.toml"
     original = (
         'model_family = "qwen_image_2_1"\n'
+        'compat_unverified_policy = "strict"\n'
         'cache_latents = true\n'
         'cache_text_encoder_outputs = true\n'
         + invalid_config
