@@ -48,6 +48,7 @@ def _config(**overrides: object) -> dict[str, object]:
     config: dict[str, object] = {
         "model_family": "anima",
         "pipeline_parallel": True,
+        "seed": 0,
         "pipeline_parallel_stages": 2,
         "pipeline_parallel_microbatches": 2,
         "pipeline_parallel_schedule": "1f1b",
@@ -151,6 +152,7 @@ def test_moss_admission_unchanged_by_the_generalization():
     moss_config = {
         "model_family": "moss_image",
         "pipeline_parallel": True,
+        "seed": 42,
         "pipeline_parallel_stages": 2,
         "pipeline_parallel_microbatches": 2,
         "pipeline_parallel_schedule": "1f1b",
@@ -271,13 +273,39 @@ def test_cross_family_trainer_payload_is_refused():
         effective_step=2, epoch=0, batch_index=2, lr_scheduler=None, seed=1,
     )
     assert payload["format"] == "anima_pp_trainer_resume"
-    validate_trainer_payload(payload, rank=0, run_id="abc", family="anima", expected_step=2)
+    validate_trainer_payload(payload, rank=0, run_id="abc", family="anima", expected_step=2, expected_seed=1)
     # An Anima run reading a MOSS stamp payload (or vice versa) is a named,
     # pre-apply refusal.
     payload["format"] = "moss_image_pp_trainer_resume"
     with pytest.raises(PipelineParallelError) as excinfo:
-        validate_trainer_payload(payload, rank=0, run_id="abc", family="anima", expected_step=2)
+        validate_trainer_payload(payload, rank=0, run_id="abc", family="anima", expected_step=2, expected_seed=1)
     assert excinfo.value.code == "pp_checkpoint_state_mismatch"
+
+
+def test_trainer_payload_seed_must_be_an_exact_integer():
+    from library.training.pp.trainer_resume import (
+        capture_trainer_payload,
+        validate_trainer_payload,
+    )
+
+    payload = capture_trainer_payload(
+        rank=0, run_id="abc", family="anima", global_step=2,
+        effective_step=2, epoch=0, batch_index=2, lr_scheduler=None, seed=1,
+    )
+    for forged in (True, 1.0):
+        payload["seed"] = forged
+        with pytest.raises(PipelineParallelError) as excinfo:
+            validate_trainer_payload(
+                payload, rank=0, run_id="abc", family="anima",
+                expected_step=2, expected_seed=1,
+            )
+        assert excinfo.value.code == "pp_checkpoint_state_mismatch"
+    payload["seed"] = 1
+    with pytest.raises(PipelineParallelError):
+        validate_trainer_payload(
+            payload, rank=0, run_id="abc", family="anima",
+            expected_step=2, expected_seed=True,
+        )
 
 
 # ---------------------------------------------------------------------------

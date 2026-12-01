@@ -38,7 +38,9 @@ it('switches the three feature views while keeping the dataset and subset in the
     datasets: [{ source_dir: 'image_dataset/alpha' }, { source_dir: 'image_dataset/alpha-2' }],
   }), { status: 200 }));
   vi.stubGlobal('fetch', fetchMock);
-  const query = new URLSearchParams({ dataset: file, subset: '1' }).toString();
+  const query = new URLSearchParams({
+    dataset: file, subset: '1', model_family: 'qwen_image_2_1',
+  }).toString();
   const returnTo = `/datasets?${new URLSearchParams({ dataset: file })}`;
   const router = createMemoryRouter([
     { path: '/datasets', element: <main>dataset page</main> },
@@ -62,6 +64,7 @@ it('switches the three feature views while keeping the dataset and subset in the
   expect(await screen.findByTestId('mask-panel')).toHaveTextContent('mask:true');
   await waitFor(() => expect(router.state.location.search).toContain('subset=1'));
   expect(router.state.location.pathname).toBe('/datasets/workspace/masks');
+  expect(router.state.location.search).toContain('model_family=qwen_image_2_1');
   expect(screen.getByRole('tab', { name: '编辑蒙版' })).toHaveAttribute('aria-selected', 'true');
 
   await user.click(screen.getByRole('tab', { name: '打标' }));
@@ -69,6 +72,7 @@ it('switches the three feature views while keeping the dataset and subset in the
   expect(router.state.location.pathname).toBe('/datasets/workspace/tagging');
   expect(router.state.location.search).toContain('dataset=configs%2Fdatasets%2Falpha.toml');
   expect(router.state.location.search).toContain('subset=1');
+  expect(router.state.location.search).toContain('model_family=qwen_image_2_1');
 
   await user.click(screen.getByRole('button', { name: '返回数据集' }));
   await waitFor(() => expect(router.state.location.pathname).toBe('/datasets'));

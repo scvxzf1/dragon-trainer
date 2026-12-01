@@ -392,7 +392,9 @@ test("preview deep link keeps the second subset query contract across a root swi
 test("mask deep link keeps the second subset image identity across a root switch", async ({ page }) => {
   const mocks = await mockWorkspace(page);
   const state = await setupMediaFixture(page);
-  const query = new URLSearchParams({ dataset: datasetFile, subset: "1" }).toString();
+  const query = new URLSearchParams({
+    dataset: datasetFile, subset: "1", model_family: "anima",
+  }).toString();
   await page.addInitScript(() => { window.confirm = () => true; });
 
   await page.goto(`/next/datasets/workspace/masks?${query}`);

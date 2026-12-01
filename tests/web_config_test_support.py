@@ -45,10 +45,14 @@ def _write_valid_anima_caches(image_path: Path, cache_dir: Path) -> None:
             f"latents_{height // 8}x{width // 8}": np.zeros(
                 (16, height // 8, width // 8), dtype=np.float32
             ),
+            f"original_size_{height // 8}x{width // 8}": np.array([width, height]),
+            f"crop_ltrb_{height // 8}x{width // 8}": np.array([0, 0, width, height]),
             # Tiny synthetic fixtures are also used with the default 1024px
             # bucket settings; retain the corresponding first constant bucket
             # key selected for a square image.
             "latents_128x126": np.zeros((16, 128, 126), dtype=np.float32),
+            "original_size_128x126": np.array([width, height]),
+            "crop_ltrb_128x126": np.array([0, 0, 1008, 1024]),
         },
     )
     save_file(

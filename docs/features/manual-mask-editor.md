@@ -1,6 +1,6 @@
 # 手动蒙版编辑器
 
-状态：稳定；适用入口：React `/next/datasets` 的子集「图片工作台」（子路由 `/next/datasets/workspace/masks`，兼容独立路由 `/next/datasets/masks`）。
+状态：稳定；适用入口：React `/next/datasets` 的子集「图片工作台」（子路由 `/next/datasets/workspace/masks`，兼容独立路由 `/next/datasets/masks`）。画布读取与保存要求 URL 显式携带 `model_family`（与 `dataset`、`subset` 并列），用于按模型族计算预处理裁剪投影；`list`/`apply` 可省略该参数，但传入非法族会被拒绝。
 
 ## 入口与流程
 

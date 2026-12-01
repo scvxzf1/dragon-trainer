@@ -142,7 +142,8 @@ def test_resume_and_retry_recompute_the_frozen_pp_mode(tmp_path, monkeypatch, ap
     history, task_id, state_dir = _write_resume_history(tmp_path)
     snapshot = history / task_id / "config.snapshot.toml"
     snapshot.write_text(snapshot.read_text() + (
-        '\nmodel_family = "anima"\npipeline_parallel = true\nmixed_precision = "fp16"\n'
+        '\nmodel_family = "anima"\npipeline_parallel = true\nseed = 42\n'
+        'mixed_precision = "fp16"\n'
         'network_train_unet_only = true\n'
     ))
     _patch_resume_runtime_output_root(monkeypatch, tmp_path)
@@ -165,7 +166,8 @@ def test_training_launch_writes_pp_history_from_the_launch_config(
     app, service, _, _ = app_and_storage
     config = tmp_path / "config.runtime.toml"
     config.write_text(
-        'model_family = "anima"\npipeline_parallel = true\nmixed_precision = "fp16"\n'
+        'model_family = "anima"\npipeline_parallel = true\nseed = 42\n'
+        'mixed_precision = "fp16"\n'
         'network_train_unet_only = true\ngradient_checkpointing = true\n'
         'use_vae_cache = true\nuse_text_cache = true\n',
     )

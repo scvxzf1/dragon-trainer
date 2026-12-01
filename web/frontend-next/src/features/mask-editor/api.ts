@@ -27,27 +27,31 @@ export type MaskImage = {
   image_url: string; mask_url: string; has_mask: boolean; readonly: boolean;
   basis: 'training' | 'projected'; mask_dir: string; mask_file: string;
 };
-export function maskUrl(file: string, index: number, suffix = '', extra: Record<string, string> = {}) {
-  return `/api/config/dataset-masks${suffix}?${new URLSearchParams({ file, dataset_index: String(index), ...extra })}`;
+export function maskUrl(file: string, index: number, modelFamily: string, suffix = '', extra: Record<string, string> = {}) {
+  return `/api/config/dataset-masks${suffix}?${new URLSearchParams({ file, dataset_index: String(index), model_family: modelFamily, ...extra })}`;
 }
-export function fetchMasks(file: string, index: number, offset: number, signal?: AbortSignal) {
-  return apiRequest<MaskPage>(maskUrl(file, index, '', { offset: String(offset) }), { signal });
+export function maskPageQueryKey(file: string, index: number, modelFamily: string, offset: number) {
+  return ['dataset-masks', file, index, offset, modelFamily];
 }
-export function fetchMask(file: string, index: number, image: string, signal?: AbortSignal) {
-  return apiRequest<MaskImage>(maskUrl(file, index, '/image', { image }), { signal });
+export function fetchMasks(file: string, index: number, modelFamily: string, offset: number, signal?: AbortSignal) {
+  return apiRequest<MaskPage>(maskUrl(file, index, modelFamily, '', { offset: String(offset) }), { signal });
 }
-export function saveMask(file: string, index: number, image: string, revision: string, body: Blob) {
-  return apiRequest<{ ok: true; revision: string }>(maskUrl(file, index, '/image', { image }), {
+export function fetchMask(file: string, index: number, modelFamily: string, image: string, signal?: AbortSignal) {
+  return apiRequest<MaskImage>(maskUrl(file, index, modelFamily, '/image', { image }), { signal });
+}
+export function saveMask(file: string, index: number, modelFamily: string, image: string, revision: string, body: Blob) {
+  return apiRequest<{ ok: true; revision: string }>(maskUrl(file, index, modelFamily, '/image', { image }), {
     method: 'PUT', headers: { 'Content-Type': 'image/png', 'If-Match': revision }, body,
   });
 }
 export function applyMasks(
   file: string,
   index: number,
+  modelFamily: string,
   revision: string,
   indices: number[] = [index],
 ) {
-  return apiRequest<{ ok: true; message: string }>(maskUrl(file, index, '/apply'), {
+  return apiRequest<{ ok: true; message: string }>(maskUrl(file, index, modelFamily, '/apply'), {
     method: 'POST', headers: { 'If-Match': revision },
     body: JSON.stringify({ indices }),
   });

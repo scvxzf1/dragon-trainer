@@ -55,7 +55,12 @@ def test_next_frontend_reports_missing_build(monkeypatch) -> None:
     assert "frontend has not been built" in exc_info.value.text
 
 
-def test_next_frontend_handler_serves_spa_nested_paths() -> None:
+def test_next_frontend_handler_serves_spa_nested_paths(tmp_path, monkeypatch) -> None:
+    next_index = tmp_path / "dragon-next" / "index.html"
+    next_index.parent.mkdir(parents=True)
+    next_index.write_text("<main>Next UI</main>", encoding="utf-8")
+    monkeypatch.setattr(web_server, "STATIC_DIR", tmp_path)
+
     response = _run(next_index_handler(_StaticRequest("datasets")))
 
     assert response.status == 200

@@ -44,11 +44,11 @@ def test_save_reload_apply_and_training_loader(dataset):
     from library.datasets.image_utils import load_mask_from_dir
 
     source = "source/nested/photo.jpg"
-    before = masks.read_mask(FILE, 0, source)
+    before = masks.read_mask(FILE, 0, source, "anima")
     assert before["basis"] == "training"
     assert (before["width"], before["height"]) == (64, 48)
-    result = masks.save_mask(FILE, 0, source, before["revision"], png())
-    after = masks.read_mask(FILE, 0, source)
+    result = masks.save_mask(FILE, 0, source, before["revision"], png(), "anima")
+    after = masks.read_mask(FILE, 0, source, "anima")
     assert result["revision"] == after["revision"] != before["revision"]
     assert after["has_mask"]
     decoded = Image.open(BytesIO(base64.b64decode(after["mask_url"].split(",")[1])))
@@ -86,29 +86,29 @@ def test_batch_apply_uses_explicit_targets_and_one_atomic_config_write(dataset):
 
 def test_conflicts_and_invalid_images_are_non_destructive(dataset):
     source = "source/nested/photo.jpg"
-    before = masks.read_mask(FILE, 0, source)
+    before = masks.read_mask(FILE, 0, source, "anima")
     for content in [b"not an image", png((1, 1))]:
         with pytest.raises((ValueError, OSError)):
-            masks.save_mask(FILE, 0, source, before["revision"], content)
+            masks.save_mask(FILE, 0, source, before["revision"], content, "anima")
     with pytest.raises(masks.MaskConflict):
-        masks.save_mask(FILE, 0, source, "stale", png())
-    assert not masks.read_mask(FILE, 0, source)["has_mask"]
-    masks.save_mask(FILE, 0, source, before["revision"], png())
+        masks.save_mask(FILE, 0, source, "stale", png(), "anima")
+    assert not masks.read_mask(FILE, 0, source, "anima")["has_mask"]
+    masks.save_mask(FILE, 0, source, before["revision"], png(), "anima")
     with pytest.raises(masks.MaskConflict):
-        masks.save_mask(FILE, 0, source, before["revision"], png(value=255))
+        masks.save_mask(FILE, 0, source, before["revision"], png(value=255), "anima")
 
 
 def test_paths_and_symlinks_fail_closed(dataset):
     with pytest.raises(ValueError):
-        masks.read_mask(FILE, 0, "training/nested/photo.png")
+        masks.read_mask(FILE, 0, "training/nested/photo.png", "anima")
     with pytest.raises(ValueError):
-        masks.read_mask(FILE, -1, "source/nested/photo.jpg")
+        masks.read_mask(FILE, -1, "source/nested/photo.jpg", "anima")
     page = masks.list_masks(FILE, 0)
     root = dataset / page["mask_dir"]
     root.mkdir(parents=True)
     (root / "nested").symlink_to(dataset / "source/nested", target_is_directory=True)
     with pytest.raises(ValueError, match="越界"):
-        masks.read_mask(FILE, 0, "source/nested/photo.jpg")
+        masks.read_mask(FILE, 0, "source/nested/photo.jpg", "anima")
 
 
 def test_projected_geometry_matches_preprocessing(dataset):
@@ -123,13 +123,55 @@ def test_projected_geometry_matches_preprocessing(dataset):
     exif[274] = 6
     pattern.save(path, exif=exif)
     process_image(path, dataset / "expected", ((64, 64), 256, 2048, 64, True, False, False))
-    result = masks.read_mask(FILE, 0, "source/nested/photo.jpg")
+    result = masks.read_mask(FILE, 0, "source/nested/photo.jpg", "anima")
     assert result["basis"] == "projected"
     actual = Image.open(BytesIO(base64.b64decode(result["image_url"].split(",")[1])))
     expected = Image.open(dataset / "expected/photo.png")
     assert actual.size == expected.size == (64, 64)
     assert actual.tobytes() == expected.tobytes()
     assert actual.getexif().get(274) is None
+
+
+def test_projected_geometry_passes_model_family_to_the_bucket_selector(
+    dataset, monkeypatch,
+):
+    from web.services.config import mask_editor_geometry as geometry
+
+    seen: dict[str, str] = {}
+
+    def selector(settings, model_family):
+        seen["family"] = model_family
+        return lambda width, height: (width, height)
+
+    monkeypatch.setattr(geometry, "_source_bucket_selector", selector)
+    (dataset / "training/nested/photo.png").unlink()
+    masks.read_mask(FILE, 0, "source/nested/photo.jpg", "qwen_image_2_1")
+    assert seen["family"] == "qwen_image_2_1"
+
+
+def test_projected_geometry_uses_the_family_specific_bucket(dataset, monkeypatch):
+    from web.services.config import mask_editor_geometry as geometry
+
+    sizes = {"anima": (64, 64), "qwen_image_2_1": (32, 32)}
+
+    def selector(_settings, model_family):
+        size = sizes[model_family]
+        return lambda _width, _height: size
+
+    monkeypatch.setattr(geometry, "_source_bucket_selector", selector)
+    (dataset / "training/nested/photo.png").unlink()
+    anima = masks.read_mask(FILE, 0, "source/nested/photo.jpg", "anima")
+    qwen = masks.read_mask(FILE, 0, "source/nested/photo.jpg", "qwen_image_2_1")
+    assert (anima["width"], anima["height"]) == (64, 64)
+    assert (qwen["width"], qwen["height"]) == (32, 32)
+
+
+def test_service_projection_requires_an_explicit_model_family(dataset):
+    (dataset / "training/nested/photo.png").unlink()
+    with pytest.raises(TypeError):
+        masks.read_mask(FILE, 0, "source/nested/photo.jpg")
+    with pytest.raises(TypeError):
+        masks.save_mask(FILE, 0, "source/nested/photo.jpg", "revision", png())
 
 
 def test_apply_preserves_comments_and_unrelated_fields(dataset):
@@ -151,15 +193,15 @@ def test_locked_preset_cannot_write_masks(dataset, monkeypatch):
         result["readonly"] = True
         return result
     monkeypatch.setattr(masks.presets, "load_dataset_preset", locked)
-    before = masks.read_mask(FILE, 0, "source/nested/photo.jpg")
+    before = masks.read_mask(FILE, 0, "source/nested/photo.jpg", "anima")
     with pytest.raises(PermissionError):
-        masks.save_mask(FILE, 0, "source/nested/photo.jpg", before["revision"], png())
+        masks.save_mask(FILE, 0, "source/nested/photo.jpg", before["revision"], png(), "anima")
 
 
 def test_duplicate_stems_cannot_overwrite_each_other(dataset):
     Image.new("RGB", (80, 60)).save(dataset / "source/nested/photo.png")
     with pytest.raises(ValueError, match="重名"):
-        masks.read_mask(FILE, 0, "source/nested/photo.jpg")
+        masks.read_mask(FILE, 0, "source/nested/photo.jpg", "anima")
 
 
 def test_legacy_auto_masks_are_loaded_and_applied_in_place(dataset):
@@ -170,7 +212,7 @@ def test_legacy_auto_masks_are_loaded_and_applied_in_place(dataset):
     (legacy / "photo_mask.png").write_bytes(png())
     page = masks.list_masks(FILE, 0)
     assert page["mask_dir"] == "masks/sam"
-    assert masks.read_mask(FILE, 0, "source/nested/photo.jpg")["has_mask"]
+    assert masks.read_mask(FILE, 0, "source/nested/photo.jpg", "anima")["has_mask"]
     masks.apply_masks(FILE, 0, page["config_revision"])
     assert config_service.load_dataset_preset(FILE)["datasets"][0]["mask_dir"] == "masks/sam"
 
@@ -268,11 +310,22 @@ def test_http_round_trip_and_conflict_status(dataset):
         app = web.Application()
         setup_mask_editor_routes(app)
         async with TestClient(TestServer(app)) as client:
-            params = {"file": FILE, "dataset_index": "0", "image": "source/nested/photo.jpg"}
+            params = {
+                "file": FILE, "dataset_index": "0", "model_family": "anima",
+                "image": "source/nested/photo.jpg",
+            }
             response = await client.get("/api/config/dataset-masks/image", params=params)
             assert response.status == 200 and response.headers["Cache-Control"] == "no-store"
             revision = (await response.json())["revision"]
             headers = {"Content-Type": "image/png", "If-Match": revision}
+            missing_save_family = await client.put(
+                "/api/config/dataset-masks/image",
+                params={"file": FILE, "dataset_index": "0", "image": "source/nested/photo.jpg"},
+                headers=headers,
+                data=png(),
+            )
+            assert missing_save_family.status == 400
+            assert "model_family" in (await missing_save_family.json())["error"]
             response = await client.put("/api/config/dataset-masks/image", params=params, headers=headers, data=png())
             assert response.status == 200
             response = await client.put("/api/config/dataset-masks/image", params=params, headers=headers, data=png())
@@ -280,8 +333,25 @@ def test_http_round_trip_and_conflict_status(dataset):
             response = await client.put("/api/config/dataset-masks/image", params=params, data=b"invalid")
             assert response.status == 415
             assert (await response.json())["ok"] is False
-            listing = await client.get("/api/config/dataset-masks", params={"file": FILE, "dataset_index": "0"})
+            listing = await client.get("/api/config/dataset-masks", params={
+                "file": FILE, "dataset_index": "0",
+            })
+            assert listing.status == 200
             config_revision = (await listing.json())["config_revision"]
+            unknown_list = await client.get("/api/config/dataset-masks", params={
+                "file": FILE, "dataset_index": "0", "model_family": "unknown_family",
+            })
+            assert unknown_list.status == 400
+            unknown_apply = await client.post(
+                "/api/config/dataset-masks/apply",
+                params={
+                    "file": FILE, "dataset_index": "0",
+                    "model_family": "unknown_family",
+                },
+                headers={"If-Match": config_revision},
+                json={"indices": [0]},
+            )
+            assert unknown_apply.status == 400
             before_apply = (dataset / FILE).read_bytes()
             malformed = await client.post(
                 "/api/config/dataset-masks/apply",
@@ -313,12 +383,40 @@ def test_http_round_trip_and_conflict_status(dataset):
                 json={"indices": [0, "1"]},
             )
             assert invalid.status == 400
-            response = await client.get("/api/config/dataset-masks", params={"file": FILE, "dataset_index": "bad"})
+            response = await client.get("/api/config/dataset-masks", params={
+                "file": FILE, "dataset_index": "bad", "model_family": "anima",
+            })
             assert response.status == 400
             assert (await response.json())["ok"] is False
-            response = await client.get("/api/config/dataset-masks", params={"file": FILE, "offset": "bad"})
+            response = await client.get("/api/config/dataset-masks", params={
+                "file": FILE, "model_family": "anima", "offset": "bad",
+            })
             assert response.status == 400
             assert (await response.json())["ok"] is False
+            missing_family = await client.get(
+                "/api/config/dataset-masks/image",
+                params={"file": FILE, "dataset_index": "0", "image": "source/nested/photo.jpg"},
+            )
+            assert missing_family.status == 400
+            assert "model_family" in (await missing_family.json())["error"]
+            empty_family = await client.get(
+                "/api/config/dataset-masks/image",
+                params={
+                    "file": FILE, "dataset_index": "0", "model_family": "",
+                    "image": "source/nested/photo.jpg",
+                },
+            )
+            assert empty_family.status == 400
+            unknown_family = await client.get(
+                "/api/config/dataset-masks/image",
+                params={
+                    "file": FILE, "dataset_index": "0",
+                    "model_family": "unknown_family",
+                    "image": "source/nested/photo.jpg",
+                },
+            )
+            assert unknown_family.status == 400
+            assert "model_family" in (await unknown_family.json())["error"]
             response = await client.post(
                 "/api/config/dataset-masks/apply",
                 params={"file": FILE, "dataset_index": "bad"},

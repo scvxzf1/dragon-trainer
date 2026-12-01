@@ -257,6 +257,7 @@ async function openMaskWorkspace(page: Page) {
   await page.goto(`/next/datasets/workspace/masks?${new URLSearchParams({
     dataset: datasetFile,
     subset: '0',
+    model_family: 'anima',
   })}`);
   await expect(page.getByRole('heading', { name: '蒙版编辑' })).toBeVisible();
   await expect(page.locator('section[aria-label="编辑区域"]')).toHaveAttribute('aria-busy', 'false');
@@ -376,11 +377,29 @@ test('workspace deep links without a dataset show empty states and a recovery pa
   expect(mocks.unhandled).toEqual([]);
 });
 
+test('a mask deep link with a dataset but no model family fails closed without requests', async ({ page }) => {
+  const mocks = await setupMaskWorkspace(page);
+  await page.goto(`/next/datasets/workspace/masks?${new URLSearchParams({
+    dataset: datasetFile,
+    subset: '0',
+  })}`);
+
+  await expect(page.getByRole('heading', { name: '蒙版编辑' })).toBeVisible();
+  await expect(page.locator('.mask-empty')).toHaveText(
+    '缺少模型族（model_family），请从训练配置的工作台进入',
+  );
+  expect(mocks.pageReads).toEqual([]);
+  expect(mocks.imageReads).toEqual([]);
+  expect(mocks.writes).toEqual([]);
+  expect(mocks.unhandled).toEqual([]);
+});
+
 test('mask page read error retries into an editable workspace', async ({ page }) => {
   const mocks = await setupMaskWorkspace(page, { failPageReadUntilRetry: true });
   await page.goto(`/next/datasets/workspace/masks?${new URLSearchParams({
     dataset: datasetFile,
     subset: '0',
+    model_family: 'anima',
   })}`);
 
   await expect(page.getByRole('heading', { name: '蒙版编辑' })).toBeVisible();
@@ -428,6 +447,7 @@ test('mask workspace keeps the canvas and commands unavailable while reads are p
   await page.goto(`/next/datasets/workspace/masks?${new URLSearchParams({
     dataset: datasetFile,
     subset: '0',
+    model_family: 'anima',
   })}`);
   await expect(page.getByRole('heading', { name: '蒙版编辑' })).toBeVisible();
   await pageStarted;
@@ -454,6 +474,7 @@ test('preset read error can be explicitly retried without losing the mask page',
   await page.goto(`/next/datasets/workspace/masks?${new URLSearchParams({
     dataset: datasetFile,
     subset: '0',
+    model_family: 'anima',
   })}`);
 
   const canvas = page.locator('canvas[aria-label="蒙版编辑画布"]');

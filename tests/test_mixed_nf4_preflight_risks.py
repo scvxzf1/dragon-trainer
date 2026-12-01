@@ -61,6 +61,14 @@ def test_actual_manifest_risk_and_eager(tmp_path):
     assert inspect_mixed_nf4(plain) is None
 
 
+def test_anima_preflight_rejects_truncated_checkpoint(tmp_path):
+    path = tmp_path / 'anima.safetensors'
+    path.write_bytes(b'model')
+    checks = collect(dict(model_family='anima'), path)
+    assert [(check['level'], check['key']) for check in checks] == [('error', 'mixed_nf4')]
+    assert 'Invalid or oversized safetensors header' in checks[0]['message']
+
+
 @pytest.mark.parametrize('change', ['family', 'manifest', 'precision', 'routing', 'fused'])
 def test_hard_errors_cannot_be_overridden(tmp_path, change):
     path = header_checkpoint(tmp_path / 'mixed.safetensors', 'qwen_image_2_1',

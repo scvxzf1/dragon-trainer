@@ -55,6 +55,7 @@ def test_accelerate_uses_the_same_last_precision_as_worker(monkeypatch):
 
 _PP = [
     'model_family = "krea2_raw"', "pipeline_parallel = true",
+    "seed = 42",
     "pipeline_parallel_stages = 2", "pipeline_parallel_microbatches = 4",
     "pipeline_parallel_blocks_to_swap = 4", "train_batch_size = 4",
     'mixed_precision = "fp16"', "torch_compile = false", "blocks_to_swap = 0",

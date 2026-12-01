@@ -387,7 +387,7 @@ export function TrainingCommands({
       ) : null}
       {patch.error && (
         <p className="form-error" role="alert">
-          结构化字段 JSON 无效：{patch.error}
+          配置字段校验失败：{patch.error}
         </p>
       )}
       {capabilities.error && (

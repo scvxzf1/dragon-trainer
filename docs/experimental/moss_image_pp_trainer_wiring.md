@@ -57,8 +57,8 @@ CLI / `AnimaTrainer.train` 调用链真实进入：`train_session._run_training_
 * PP resume 包 = 每 rank `pp_stage-rank{r}.pt`（权重/opt/scaler，沿用
   `pp.checkpoint` 协商协议）+ 每 rank `trainer_state_rank{r}.pt`（scheduler、
   torch/python/numpy 三路 RNG、数据 cursor `(epoch, batch_index)`、run
-  identity）；save/load 全部 read→validate（版本/family/run identity/step）→
-  all-gather 同意→apply，拒绝发生在任何 mutation 之前。
+  identity）。精确续训先跨 rank 校验 stage checkpoint 和 trainer 元数据
+  （版本、family、run identity、step、seed），通过后再应用状态。
 * run root 每次新建（拒绝覆盖既有目录），rank0 写 `pp_runs/LATEST.json` 指针；
   同 step 周期保存与结束保存幂等跳过。
 * 最终 LoRA 走普通输出格式：rank0 `all_gather_object` 汇齐两 stage 的 adapter
@@ -67,8 +67,14 @@ CLI / `AnimaTrainer.train` 调用链真实进入：`train_session._run_training_
   守卫保持武装）；DDP 内部守卫（bootstrap/loop 的 `require_trainer_topology`）
   全部保留——接线的 MOSS 族从分叉点离开共享路径，任何误路由到 DDP 内部的 PP
   运行都会被原样具名拒绝。
-* 旧 PP 包缺 trainer 级状态默认具名拒绝；仅当显式 `pipeline_parallel_resume_weights_only=true`
-  或 `MOSS_PP_RESUME_WEIGHTS_ONLY=1` 时按 weights-only 非精确续训（日志声明）。
+* 精确续训要求每个 rank 都有 trainer-state 文件，缺失时返回 `pp_checkpoint_incomplete`。
+  `pipeline_parallel_resume_weights_only=true`、CLI `--pipeline_parallel_resume_weights_only`
+  或 `MOSS_PP_RESUME_WEIGHTS_ONLY=1` 显式选择纯权重热启动，即使源包的 trainer state 齐全也生效。
+  热启动校验同族 stage 文件、拓扑和适配器形状，只加载 LoRA，从 step 0 开始。
+  optimizer、GradScaler、scheduler、RNG 和数据游标使用本次训练的初始状态。
+  可以更换 seed、学习率和预算。若目标下已存在同名最终 LoRA 或同一 run identity 的
+  checkpoint，双 rank 会在加载权重前返回 `pp_checkpoint_run_root_not_new`。
+  使用新输出目录或输出名。热启动发布最终 LoRA 时也拒绝覆盖训练期间出现的同名文件。
 
 ## 启动（复用现有 launch 支持，无新命令框架）
 
@@ -95,8 +101,8 @@ CUDA_VISIBLE_DEVICES=<uuid0>,<uuid1> PYTORCH_CUDA_ALLOC_CONF="" \
   真实 fp16 overflow skip）、loader 合同。
 * `tests/test_moss_image_pp_trainer_checkpoint.py`：真双 rank 真会话入口
   straight(6) vs split(4)+resume(2) 的参数/LR/scale/RNG/cursor 全等对照、
-  bundle/trainer 状态/最终 LoRA 产物、旧包默认拒绝与 weights-only 显式放行、
-  坏 payload apply 前具名拒绝。
+  bundle/trainer 状态/最终 LoRA 产物、完整或缺 trainer-state 的包热启动、
+  rank 间模式不一致拒绝，以及 seed 失配时两侧阶段状态保持原值。
 * `tests/test_moss_image_pp_trainer_hot.py`：固定热测节点（双 CUDA UUID gate、
   ≤2GiB/卡、45s/60s 双层预算、真实 skip、唯一调用目录与原始证据）。第 9 轮独立
   验收实测 rc=0（1 passed，33.35s）：straight 4 步真实 fp16 更新

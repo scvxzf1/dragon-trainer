@@ -30,7 +30,11 @@ def _image(root: Path, name: str = "sample.png") -> Path:
 
 def _latent(path: Path, *, suffix: str, alpha: bool = False) -> Path:
     target = path.parent / f"{path.stem}_0008x0008{suffix}"
-    payload = {"latents_1x1": np.zeros((16, 1, 1), dtype=np.float32)}
+    payload = {
+        "latents_1x1": np.zeros((16, 1, 1), dtype=np.float32),
+        "original_size_1x1": np.array([8, 8]),
+        "crop_ltrb_1x1": np.array([0, 0, 8, 8]),
+    }
     if alpha:
         payload["alpha_mask_1x1"] = np.ones((1, 1), dtype=np.float32)
     np.savez(target, **payload)
@@ -86,6 +90,19 @@ def test_cache_audit_uses_family_registry_suffixes(
 
     assert results["latent_cache"]["valid"] == 1
     assert results["text_cache"]["valid"] == 1
+
+
+@pytest.mark.parametrize("missing_key", ["original_size_1x1", "crop_ltrb_1x1"])
+def test_cache_audit_rejects_missing_latent_geometry(tmp_path: Path, missing_key: str):
+    image, cache_dir, _ = _audit(tmp_path, "anima", config={"use_text_cache": False})
+    path = _latent(cache_dir / image.name, suffix="_anima.npz")
+    with np.load(path) as data:
+        payload = {key: data[key] for key in data.files if key != missing_key}
+    np.savez(path, **payload)
+
+    _, _, results = _audit(tmp_path, "anima", config={"use_text_cache": False})
+    assert results["latent_cache"]["valid"] == 0
+    assert results["latent_cache"]["invalid"]
 
 
 def test_cache_audit_rejects_partial_runtime_cache(tmp_path: Path):

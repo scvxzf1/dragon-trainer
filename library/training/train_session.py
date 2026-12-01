@@ -122,6 +122,11 @@ def _run_training_session(trainer, args) -> None:
     from library.training.auto_block_swap.coordinator import calibrate_if_requested
     from library.training.auto_block_swap.probe import after_model_load, check_dataset, run_probe
 
+    from library.training.pp.gate import pipeline_parallel_enabled
+    if pipeline_parallel_enabled(args):
+        from library.training.pp.trainer_admission import require_explicit_pipeline_seed
+
+        require_explicit_pipeline_seed(args)
     from library.training.adaptive_runtime.precision import resolve_adaptive_precision
     resolve_adaptive_precision(args)
     validate_entry(trainer, args)

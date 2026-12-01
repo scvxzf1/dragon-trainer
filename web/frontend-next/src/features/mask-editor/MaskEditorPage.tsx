@@ -6,7 +6,7 @@ import { CommandDialog } from '../../components/CommandDialog';
 import { datasetKeys, datasetPresetQuery } from '../dataset-editor/api';
 import { DatasetDiscardDialog } from '../dataset-editor/DatasetDiscardDialog';
 import { useDatasetDiscardGuard } from '../dataset-editor/useDatasetDiscardGuard';
-import { applyMasks, fetchMasks } from './api';
+import { applyMasks, fetchMasks, maskPageQueryKey } from './api';
 import { MaskImageList } from './MaskImageList';
 import { IconCommand, MaskTools } from './MaskTools';
 import { MaskViewport, type ViewportHandle } from './MaskViewport';
@@ -17,6 +17,7 @@ import './MaskEditor.css';
 export function MaskEditorPage({ embedded = false }: { embedded?: boolean }) {
   const [params, setParams] = useSearchParams();
   const file = params.get('dataset') || '';
+  const modelFamily = params.get('model_family') || '';
   const urlIndex = Math.max(0, Number(params.get('subset')) || 0);
   const [index, setIndex] = useState(urlIndex);
   const pendingUrlIndex = useRef<number | null>(null);
@@ -34,10 +35,11 @@ export function MaskEditorPage({ embedded = false }: { embedded?: boolean }) {
   const viewport = useRef<ViewportHandle>(null);
   const client = useQueryClient();
   const preset = useQuery({ ...datasetPresetQuery(file), enabled: Boolean(file) });
-  const page = useQuery({ queryKey: ['dataset-masks', file, index, offset],
-    queryFn: ({ signal }) => fetchMasks(file, index, offset, signal), enabled: Boolean(file), retry: false });
+  const page = useQuery({ queryKey: maskPageQueryKey(file, index, modelFamily, offset),
+    queryFn: ({ signal }) => fetchMasks(file, index, modelFamily, offset, signal),
+    enabled: Boolean(file && modelFamily), retry: false });
   const imageFile = selected || page.data?.images[0]?.file || '';
-  const editor = useMaskImage(file, index, imageFile, () => { void page.refetch(); });
+  const editor = useMaskImage(file, index, modelFamily, imageFile, () => { void page.refetch(); });
   useEffect(() => {
     if (pendingUrlIndex.current !== null) {
       if (editor.dirty || editor.loading || index !== pendingUrlIndex.current) return;
@@ -56,7 +58,7 @@ export function MaskEditorPage({ embedded = false }: { embedded?: boolean }) {
       setSelected('');
     }
   }, [editor.dirty, editor.loading, index, setParams, urlIndex]);
-  const apply = useMutation({ mutationFn: () => applyMasks(file, index, page.data!.config_revision, applyTargets),
+  const apply = useMutation({ mutationFn: () => applyMasks(file, index, modelFamily, page.data!.config_revision, applyTargets),
     onSuccess: async () => {
       setApplyDialog(false);
       await client.invalidateQueries({ queryKey: datasetKeys.all });
@@ -100,7 +102,7 @@ export function MaskEditorPage({ embedded = false }: { embedded?: boolean }) {
       <section className="mask-canvas-area" aria-label="编辑区域" aria-busy={editor.loading}>
         {editor.engine ? <MaskViewport ref={viewport} engine={editor.engine} tool={tool} size={size}
           view={view} opacity={opacity} disabled={disabled} onChange={editor.changed} onZoom={setZoom} />
-          : <div className="mask-empty" role="status">{editor.loading || page.isFetching ? '正在加载图片' : page.data?.message || (file ? '暂无可编辑图片' : '未选择数据集')}</div>}
+          : <div className="mask-empty" role="status">{editor.loading || page.isFetching ? '正在加载图片' : !file ? '未选择数据集' : !modelFamily ? '缺少模型族（model_family），请从训练配置的工作台进入' : page.data?.message || '暂无可编辑图片'}</div>}
       </section>
       <MaskTools engine={editor.engine} tool={tool} setTool={setTool} size={size} setSize={setSize}
         view={view} setView={setView} opacity={opacity} setOpacity={setOpacity} disabled={disabled}

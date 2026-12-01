@@ -42,6 +42,7 @@ def _warnings(result: dict, key: str) -> list[str]:
 
 _PP_LINES = [
     "pipeline_parallel = true",
+    "seed = 42",
     'mixed_precision = "fp16"',
     "pipeline_parallel_stages = 2",
     "pipeline_parallel_microbatches = 4",

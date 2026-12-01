@@ -56,6 +56,7 @@ def _config(**overrides: object) -> dict[str, object]:
     config: dict[str, object] = {
         "model_family": "moss_image",
         "pipeline_parallel": True,
+        "seed": 0,
         "pipeline_parallel_stages": 2,
         "pipeline_parallel_microbatches": 2,
         "pipeline_parallel_schedule": "1f1b",

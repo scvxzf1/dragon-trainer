@@ -27,7 +27,7 @@ def test_preflight_releases_anima_pipeline_and_warns_about_the_trainer_gate(tmp_
     """
 
     _write_selected_checkpoint_preflight_config(tmp_path, monkeypatch, [
-        "pipeline_parallel = true", 'mixed_precision = "fp16"',
+        "pipeline_parallel = true", "seed = 42", 'mixed_precision = "fp16"',
         "network_train_unet_only = true",
     ])
     result = _preflight()
@@ -43,6 +43,7 @@ def test_preflight_releases_anima_pipeline_and_warns_about_the_trainer_gate(tmp_
 def test_preflight_allows_valid_krea_pipeline_launch(tmp_path: Path, monkeypatch) -> None:
     _write_selected_checkpoint_preflight_config(tmp_path, monkeypatch, [
         'model_family = "krea2_raw"', "pipeline_parallel = true",
+        "seed = 42",
         "pipeline_parallel_stages = 2", "pipeline_parallel_microbatches = 4",
         "train_batch_size = 4",
         'mixed_precision = "fp16"', "network_train_unet_only = true",

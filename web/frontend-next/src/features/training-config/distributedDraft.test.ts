@@ -25,7 +25,7 @@ describe("distributed card values", () => {
     ).pipeline_parallel_blocks_to_swap).toBe(0);
   });
   it("tracks and saves swap edits in an imported PP config without that key", () => {
-    const config = { model_family: "krea2_raw", pipeline_parallel: true };
+    const config = { model_family: "krea2_raw", pipeline_parallel: true, seed: 42 };
     const fields = fieldsForConfig(config);
     const swap = fields.find((field) => field.key === "pipeline_parallel_blocks_to_swap")!;
     expect(swap).toMatchObject({ kind: "number", group: "resources" });
@@ -34,10 +34,11 @@ describe("distributed card values", () => {
     expect(sameTrainingValue(draft[swap.key], baseline[swap.key], swap.kind)).toBe(false);
     expect(trainingPatchValues(draft, baseline, fields, config)).toEqual({
       pipeline_parallel_blocks_to_swap: 4,
+      seed: 42,
     });
     expect(trainingPatchValues(
       { ...draft, pipeline_parallel_blocks_to_swap: 0 }, draft, fields, config,
-    )).toEqual({ pipeline_parallel_blocks_to_swap: 0 });
+    )).toEqual({ pipeline_parallel_blocks_to_swap: 0, seed: 42 });
   });
   it("shows the actual configuration including zero before machine defaults", () => {
     expect(effectiveDistributedSettings(
@@ -54,6 +55,7 @@ describe("distributed card values", () => {
     expect(distributedDiagnosisOverrides(
       {
         model_family: "anima",
+        seed: 42,
         pipeline_parallel_blocks_to_swap: 0,
         gradient_accumulation_steps: 2,
         sample_at_first: true,
@@ -63,6 +65,7 @@ describe("distributed card values", () => {
       { model_family: "krea2_raw", pipeline_parallel_blocks_to_swap: 4 },
     )).toEqual({
       model_family: "anima",
+      seed: 42,
       pipeline_parallel_blocks_to_swap: 0,
       gradient_accumulation_steps: 2,
       sample_at_first: true,

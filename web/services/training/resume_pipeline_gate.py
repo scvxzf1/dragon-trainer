@@ -81,3 +81,15 @@ def ensure_resume_pipeline_compatible(
     ]
     if errors:
         raise ValueError("续训流水线预检测失败: " + "; ".join(errors))
+
+    seed = config.get("seed")
+    if (
+        isinstance(seed, bool)
+        or not isinstance(seed, int)
+        or not 0 <= seed <= 0xFFFFFFFF
+    ):
+        raise ValueError(
+            "续训流水线预检测失败: pipeline_parallel=true 必须显式提供 "
+            "0..2**32-1 的整数 seed（bool 不算）；当前值为 "
+            f"{seed!r}，缺失或越界 seed 会破坏 PP 运行身份与采样确定性"
+        )

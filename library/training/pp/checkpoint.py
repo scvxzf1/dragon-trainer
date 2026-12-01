@@ -428,7 +428,9 @@ def _validate_optimizer_shape(state: PpResumeState, optimizer: Any) -> None:
         )
 
 
-def validate_stage_checkpoint(state: PpResumeState, runtime: Any) -> dict[str, Any]:
+def validate_stage_checkpoint(
+    state: PpResumeState, runtime: Any, *, weights_only: bool = False
+) -> dict[str, Any]:
     """Pure validation of a loaded state against this rank's runtime.
 
     Raises before **any** mutation when the state does not fit (C3): adapter
@@ -438,6 +440,9 @@ def validate_stage_checkpoint(state: PpResumeState, runtime: Any) -> dict[str, A
     phase needs.
     """
 
+    owned = _validate_adapters(state.adapters, runtime.stage_module)
+    if weights_only:
+        return {"owned": owned}
     optimizer = getattr(runtime, "optimizer", None)
     if optimizer is None:
         raise PipelineParallelError(
@@ -445,7 +450,6 @@ def validate_stage_checkpoint(state: PpResumeState, runtime: Any) -> dict[str, A
             "this runtime owns no optimizer, so a per-stage checkpoint cannot be "
             "applied to it",
         )
-    owned = _validate_adapters(state.adapters, runtime.stage_module)
     _validate_optimizer_shape(state, optimizer)
     # F2: payload semantics are pure local checks too -- scale/tracker
     # legality, GradScaler keys/ranges and optimizer state content are all
@@ -493,7 +497,9 @@ def validate_stage_checkpoint(state: PpResumeState, runtime: Any) -> dict[str, A
     return {"owned": owned, "optimizer": optimizer, "restore_args": restore_args}
 
 
-def apply_stage_checkpoint(state: PpResumeState, runtime: Any) -> PpResumeState:
+def apply_stage_checkpoint(
+    state: PpResumeState, runtime: Any, *, weights_only: bool = False
+) -> PpResumeState:
     """Load a validated checkpoint into this rank's runtime.
 
     Runs :func:`validate_stage_checkpoint` first; only when every validation
@@ -501,10 +507,12 @@ def apply_stage_checkpoint(state: PpResumeState, runtime: Any) -> PpResumeState:
     adapter/optimizer/scaler state untouched.
     """
 
-    plan = validate_stage_checkpoint(state, runtime)
+    plan = validate_stage_checkpoint(state, runtime, weights_only=weights_only)
     # ---- mutation phase (all validations passed) ----------------------------
     for name, module in plan["owned"].items():
         module.load_state_dict(state.adapters[name], strict=True)
+    if weights_only:
+        return state
     optimizer = plan["optimizer"]
     try:
         optimizer.load_state_dict(state.optimizer)
@@ -529,28 +537,24 @@ def apply_stage_checkpoint(state: PpResumeState, runtime: Any) -> PpResumeState:
     return state
 
 
-def load_distributed_checkpoint(
+def prepare_distributed_checkpoint(
     root: str | Path,
     runtime: Any,
     *,
     identity: Mapping[str, str] | None = None,
     group: Any = None,
+    weights_only: bool = False,
 ) -> PpResumeState:
-    """Restore every rank, agreeing on validity before any rank is released.
-
-    The negotiation shape is the one ``load_distributed_checkpoint`` in
-    ``scripts/experiments/anima_parallel/checkpoint.py`` established and this
-    module keeps: every rank gathers ``{"step", "error"}`` first, and only a group
-    with zero errors, one step counter and one skip decision is allowed to apply
-    anything.  Applying on one rank while its peer refuses leaves that peer inside
-    the schedule waiting for a collective that will never come.
-    """
+    """Read and validate every rank's checkpoint before applying any state."""
 
     rank = _resolve_rank(None, group)
     outcome = _agreement_payload(rank=rank)
     state: PpResumeState | None = None
     try:
-        state = read_stage_checkpoint(root, runtime, identity=identity, group=group)
+        state = read_stage_checkpoint(
+            root, runtime, identity=None if weights_only else identity,
+            group=group, weights_only=weights_only,
+        )
         outcome.update(
             step=state.step,
             sha256=content_hash_file(state.path),
@@ -575,7 +579,7 @@ def load_distributed_checkpoint(
             "at two different steps",
         )
     skips = {entry["last_skip"] for entry in outcomes}
-    if len(skips) != 1:
+    if not weights_only and len(skips) != 1:
         # The fp16 *scale* may legitimately differ per rank; the skip decision may
         # not, or one half of the model resumes on a different schedule.
         raise PipelineParallelError(
@@ -593,7 +597,20 @@ def load_distributed_checkpoint(
     validate_error = None
     validate_code = None
     try:
-        validate_stage_checkpoint(state, runtime)
+        if weights_only:
+            source_hashes = {
+                entry["rank"]: entry["sha256"] for entry in state.manifest["ranks"]
+            }
+            if any(
+                entry["identity"] != state.identity
+                or source_hashes.get(entry["rank"]) != entry["sha256"]
+                for entry in outcomes
+            ):
+                raise PipelineParallelError(
+                    CODE_CHECKPOINT_IDENTITY_MISMATCH,
+                    "PP ranks selected different source checkpoints for the warm start",
+                )
+        validate_stage_checkpoint(state, runtime, weights_only=weights_only)
     except Exception as exc:  # noqa: BLE001 - negotiated below
         validate_code = getattr(exc, "code", None)
         validate_error = f"rank {rank}: {type(exc).__name__}: {exc}"
@@ -603,25 +620,50 @@ def load_distributed_checkpoint(
         ),
         context="PP checkpoint validate",
     )
+    return state
+
+
+def apply_distributed_checkpoint(
+    state: PpResumeState, runtime: Any, *, group: Any = None, weights_only: bool = False
+) -> None:
+    """Apply prepared stage state and share any rank-local apply failure."""
+
     # C3, phase 2: the mutation phase is itself coordinated.  A rank-local
     # failure here (payload that loads differently on this process) must abort
     # both ranks instead of leaving one applied and the peer waiting.
     apply_error = None
     apply_code = None
     try:
-        apply_stage_checkpoint(state, runtime)
+        apply_stage_checkpoint(state, runtime, weights_only=weights_only)
     except Exception as exc:  # noqa: BLE001 - negotiated below
         apply_code = getattr(exc, "code", None)
-        apply_error = f"rank {rank}: {type(exc).__name__}: {exc}"
+        apply_error = f"rank {state.rank}: {type(exc).__name__}: {exc}"
     _raise_agreed(
         _all_gather_object(
-            {"rank": rank, "error": apply_error, "code": apply_code}, group
+            {"rank": state.rank, "error": apply_error, "code": apply_code}, group
         ),
         context="PP checkpoint apply",
     )
     # C3, phase 3: the policy collective runs only after both ranks applied;
     # every rank reaches it, so its gather schema is always symmetric.
-    _restore_fp16_policy(state, runtime, group=group)
+    if not weights_only:
+        _restore_fp16_policy(state, runtime, group=group)
+
+
+def load_distributed_checkpoint(
+    root: str | Path,
+    runtime: Any,
+    *,
+    identity: Mapping[str, str] | None = None,
+    group: Any = None,
+    weights_only: bool = False,
+) -> PpResumeState:
+    """Load a complete stage checkpoint or only its adapter weights."""
+
+    state = prepare_distributed_checkpoint(
+        root, runtime, identity=identity, group=group, weights_only=weights_only
+    )
+    apply_distributed_checkpoint(state, runtime, group=group, weights_only=weights_only)
     return state
 
 
