@@ -2,10 +2,13 @@
 
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
+from PIL import Image
 
 from library.models.family_registry import MODEL_FAMILY_REGISTRY, get_model_family_spec
+from library.preprocess.latents import cache_latents
 from library.strategies.latent_cache import FamilyLatentCacheStrategy
 
 
@@ -156,3 +159,77 @@ def test_flipped_latent_geometry_is_validated(monkeypatch):
             False,
             multi_resolution=True,
         )
+
+
+def test_invalid_on_disk_geometry_is_marked_for_rebuild(tmp_path):
+    cache_path = tmp_path / "bad_0064x0128_anima.npz"
+    np.savez(
+        cache_path,
+        latents_8x16=np.zeros((16, 8, 15), dtype=np.float32),
+        original_size_8x16=np.array([128, 64]),
+        crop_ltrb_8x16=np.array([0, 0, 0, 0]),
+    )
+    strategy = FamilyLatentCacheStrategy(
+        True,
+        1,
+        False,
+        model_family="anima",
+        encode_by_vae=None,
+    )
+
+    assert not strategy.is_disk_cached_latents_expected(
+        (128, 64), str(cache_path), False, False
+    )
+
+
+def test_valid_legacy_on_disk_geometry_remains_cacheable(tmp_path):
+    cache_path = tmp_path / "valid_0064x0128_anima.npz"
+    np.savez(
+        cache_path,
+        latents_8x16=np.zeros((16, 8, 16), dtype=np.float32),
+        original_size_8x16=np.array([128, 64]),
+        crop_ltrb_8x16=np.array([0, 0, 0, 0]),
+    )
+    strategy = FamilyLatentCacheStrategy(
+        True,
+        1,
+        False,
+        model_family="anima",
+        encode_by_vae=None,
+    )
+
+    assert strategy.is_disk_cached_latents_expected(
+        (128, 64), str(cache_path), False, False
+    )
+
+
+@pytest.mark.parametrize("sample_shape", [(16, 8, 16), (16, 1, 8, 16), (16, 2, 8, 16)])
+def test_preprocessing_and_training_disk_read_share_latent_geometry(tmp_path, sample_shape):
+    image_path = tmp_path / "sample.png"
+    Image.new("RGB", (128, 64)).save(image_path)
+    spec = get_model_family_spec("anima").latent_space
+    vae = SimpleNamespace(device=torch.device("cpu"), dtype=torch.float32)
+    strategy = _strategy("anima", None)
+    cache_path = strategy.get_latents_npz_path(str(image_path), (128, 64))
+
+    def encode(_vae, images):
+        return torch.zeros(images.shape[0], *sample_shape)
+
+    if len(sample_shape) == 4 and sample_shape[1] != 1:
+        with pytest.raises(ValueError, match="preprocess latent geometry"):
+            cache_latents(tmp_path, vae, batch_size=1, encode_fn=encode, latent_spec=spec)
+        assert not list(tmp_path.glob("*.npz"))
+        return
+
+    stats = cache_latents(tmp_path, vae, batch_size=1, encode_fn=encode, latent_spec=spec)
+    assert stats.written == 1
+    latents, *_ = strategy.load_latents_from_disk(cache_path, (128, 64))
+    assert latents.shape == sample_shape
+
+    with np.load(cache_path) as stored:
+        values = dict(stored)
+    values["latents_flipped_8x16"] = np.zeros((16, 8, 15))
+    np.savez(cache_path, **values)
+
+    with pytest.raises(ValueError, match="flipped latent geometry"):
+        strategy.load_latents_from_disk(cache_path, (128, 64))

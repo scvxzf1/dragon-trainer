@@ -11,6 +11,7 @@ import torch
 
 from library import cache_identity as _identity
 from library.models.family_registry import get_model_family_spec
+from library.strategies.latent_geometry import validate_latent_batch_geometry, validate_latent_shape
 from library.io.cache import resolve_cache_path
 
 logger = logging.getLogger(__name__)
@@ -86,6 +87,8 @@ class GenericLatentCacheStrategy:
             key_reso_suffix,
             flip_aug,
             apply_alpha_mask,
+            bucket_reso=bucket_reso,
+            latent_space_spec=self.latent_space_spec,
             cache_identity=self.cache_identity,
             require_cache_identity=self.require_cache_identity,
         )
@@ -97,6 +100,8 @@ class GenericLatentCacheStrategy:
         flip_aug: bool,
         apply_alpha_mask: bool,
         *,
+        bucket_reso: Tuple[int, int],
+        latent_space_spec,
         cache_identity: Optional[dict] = None,
         require_cache_identity: bool = False,
     ) -> bool:
@@ -104,6 +109,21 @@ class GenericLatentCacheStrategy:
             with np.load(npz_path) as npz:
                 keys = set(npz.files)
                 recorded = _identity.read_npz_stamp(npz)
+                latent_key = "latents" + key_reso_suffix
+                flipped_key = "latents_flipped" + key_reso_suffix
+                required_keys = {
+                    latent_key,
+                    "original_size" + key_reso_suffix,
+                    "crop_ltrb" + key_reso_suffix,
+                }
+                if flip_aug:
+                    required_keys.add(flipped_key)
+                if apply_alpha_mask:
+                    required_keys.add("alpha_mask" + key_reso_suffix)
+                if not required_keys.issubset(keys):
+                    return False
+                latent_shape = npz[latent_key].shape
+                flipped_shape = npz[flipped_key].shape if flip_aug else None
 
             if cache_identity is not None:
                 state = _identity.evaluate(
@@ -116,11 +136,24 @@ class GenericLatentCacheStrategy:
                 if _identity.compare(recorded, cache_identity) == "absent":
                     _identity.warn_legacy("VAE latent", npz_path)
 
-            if "latents" + key_reso_suffix not in keys:
-                return False
-            if flip_aug and "latents_flipped" + key_reso_suffix not in keys:
-                return False
-            if apply_alpha_mask and "alpha_mask" + key_reso_suffix not in keys:
+            try:
+                validate_latent_shape(
+                    latent_shape,
+                    bucket_reso,
+                    latent_space_spec,
+                    label=f"{npz_path} latent cache",
+                )
+                if flipped_shape is not None:
+                    validate_latent_shape(
+                        flipped_shape,
+                        bucket_reso,
+                        latent_space_spec,
+                        label=f"{npz_path} flipped latent cache",
+                    )
+                    if flipped_shape != latent_shape:
+                        return False
+            except ValueError as exc:
+                logger.warning("Invalid latent cache geometry in %s: %s", npz_path, exc)
                 return False
         except Exception:
             logger.exception("Error loading latent cache: %s", npz_path)
@@ -128,54 +161,21 @@ class GenericLatentCacheStrategy:
         return True
 
     def _validate_encoded_latents(self, latents, image_infos, *, label: str) -> None:
-        expected_channels = self.latent_space_spec.latent_channels
-        expected_batch = len(image_infos)
-        if not isinstance(latents, torch.Tensor) or latents.ndim < 4:
-            raise ValueError(
-                f"{self.MODEL_FAMILY} VAE encoder returned invalid {label} latent "
-                f"shape {getattr(latents, 'shape', None)}; expected at least 4D "
-                f"with channel axis {expected_channels}"
-            )
-        if latents.shape[0] != expected_batch:
-            raise ValueError(
-                f"{self.MODEL_FAMILY} VAE encoder returned {label} latent batch "
-                f"{latents.shape[0]} for {expected_batch} image(s)"
-            )
-        if latents.shape[1] != expected_channels:
-            raise ValueError(
-                f"{self.MODEL_FAMILY} VAE encoder returned invalid {label} latent "
-                f"shape {tuple(latents.shape)}; expected channel axis "
-                f"{expected_channels}"
-            )
-
-        stride = self.latents_stride
-        for index, (info, latent) in enumerate(zip(image_infos, latents)):
+        bucket_sizes = []
+        for index, info in enumerate(image_infos):
             bucket_reso = getattr(info, "bucket_reso", None)
             if bucket_reso is None or len(bucket_reso) != 2:
                 raise ValueError(
                     f"{self.MODEL_FAMILY} latent cache requires image_info.bucket_reso "
                     f"(width, height) at index {index}"
                 )
-            bucket_width, bucket_height = (int(value) for value in bucket_reso)
-            if (
-                bucket_width <= 0
-                or bucket_height <= 0
-                or bucket_width % stride
-                or bucket_height % stride
-            ):
-                raise ValueError(
-                    f"{self.MODEL_FAMILY} bucket_reso {tuple(bucket_reso)} is not "
-                    f"aligned to latent stride {stride}"
-                )
-            expected_size = (bucket_height // stride, bucket_width // stride)
-            actual_size = tuple(int(value) for value in latent.shape[-2:])
-            if actual_size != expected_size:
-                raise ValueError(
-                    f"{self.MODEL_FAMILY} VAE encoder returned {label} latent "
-                    f"geometry {actual_size} at index {index}, expected "
-                    f"{expected_size} from bucket_reso {tuple(bucket_reso)} and "
-                    f"stride {stride}"
-                )
+            bucket_sizes.append(tuple(map(int, bucket_reso)))
+        if not isinstance(latents, torch.Tensor):
+            raise TypeError(f"{self.MODEL_FAMILY} VAE encoder must return a tensor")
+        validate_latent_batch_geometry(
+            latents, bucket_sizes, self.latent_space_spec,
+            label=f"{self.MODEL_FAMILY} VAE encoder {label} latent",
+        )
 
     def _default_cache_batch_latents(
         self,
@@ -276,6 +276,14 @@ class GenericLatentCacheStrategy:
                 if "alpha_mask" + key_reso_suffix in npz
                 else None
             )
+        spec = self.latent_space_spec
+        validate_latent_shape(latents.shape, bucket_reso, spec, label=f"{npz_path} latent")
+        if flipped_latents is not None:
+            validate_latent_shape(
+                flipped_latents.shape, bucket_reso, spec, label=f"{npz_path} flipped latent"
+            )
+            if flipped_latents.shape != latents.shape:
+                raise ValueError(f"{npz_path} flipped latent shape differs from the regular latent")
         return latents, original_size, crop_ltrb, flipped_latents, alpha_mask
 
     def load_latents_from_disk(self, npz_path: str, bucket_reso: Tuple[int, int]):

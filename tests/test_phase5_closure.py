@@ -60,29 +60,129 @@ def test_shared_runtime_releases_te_dit_vae_in_order():
     ]
 
 
-def test_anima_legacy_generation_is_wrapped_by_shared_stage(monkeypatch):
+def test_anima_single_prompt_releases_text_encoder_before_dit(monkeypatch):
     import library.inference.anima_legacy_runner as legacy
     import library.inference.generation as generation
+    import library.inference.models as models
+    import library.inference.precision as precision
+    import library.inference.text as text
 
     events = []
+
+    class Encoder(torch.nn.Module):
+        def to(self, *args, **kwargs):
+            events.append("te:release")
+
+    class DiT(torch.nn.Module):
+        device = torch.device("cpu")
+
+        def to(self, *args, **kwargs):
+            events.append("dit:release")
+
+        def _preprocess_text_embeds(self, **kwargs):
+            events.append("dit:condition")
+            return torch.ones(1, 2, 8), None
+
+    def encode(prompt, encoder):
+        events.append(f"te:{prompt}")
+        return torch.ones(1, 2, 8), torch.ones(1, 2), torch.zeros(1, 2), torch.tensor([[True, False]])
+
+    def generate(args, settings, *, shared_models, precomputed_text_data):
+        events.append("dit:generate")
+        assert isinstance(shared_models["model"], DiT)
+        context = precomputed_text_data["context"]["embed"][0]
+        assert context.shape == (1, 512, 8)
+        assert torch.count_nonzero(context[:, 1:]) == 0
+        return "latent"
+
     monkeypatch.setattr(
         legacy,
         "clean_memory_on_device",
         lambda _device: events.append("allocator"),
     )
-    monkeypatch.setattr(
-        generation,
-        "generate",
-        lambda _args, _settings: events.append("generate") or "latent",
-    )
+    monkeypatch.setattr(generation, "generate", generate)
+    monkeypatch.setattr(models, "load_text_encoder", lambda *args, **kwargs: events.append("te:load") or Encoder())
+    monkeypatch.setattr(models, "load_dit_model", lambda *args, **kwargs: events.append("dit:load") or DiT())
+    monkeypatch.setattr(precision, "resolve_text_encoder_dtype", lambda args: torch.float32)
+    monkeypatch.setattr(text, "ensure_text_strategies", lambda path: None)
+    monkeypatch.setattr(text, "encode_anima_prompt", encode)
 
     result = legacy.AnimaLegacyInferenceRunner().generate_latent(
-        SimpleNamespace(),
-        SimpleNamespace(device=torch.device("cpu")),
+        SimpleNamespace(prompt="positive", negative_prompt="negative", text_encoder="unused"),
+        SimpleNamespace(device=torch.device("cpu"), runtime_dtype=torch.float32),
     )
 
     assert result == "latent"
-    assert events == ["generate", "allocator"]
+    assert events == [
+        "te:load", "te:positive", "te:negative", "te:release", "allocator",
+        "dit:load", "dit:condition", "dit:condition", "dit:generate", "dit:release", "allocator",
+    ]
+
+
+def test_anima_easycontrol_reference_vae_finishes_before_dit_load(monkeypatch):
+    import library.anima.inference_references as references
+    import library.inference.anima_legacy_runner as legacy
+    import library.inference.generation as generation
+    import library.inference.models as models
+    import library.inference.precision as precision
+    import library.inference.text as text
+
+    events = []
+
+    class Encoder(torch.nn.Module):
+        def to(self, *args, **kwargs):
+            events.append("te:release")
+
+    class Vae(torch.nn.Module):
+        def to(self, *args, **kwargs):
+            events.append("vae:release")
+            return self
+
+    class DiT(torch.nn.Module):
+        device = torch.device("cpu")
+
+        def to(self, *args, **kwargs):
+            events.append("dit:release")
+
+        def _preprocess_text_embeds(self, **kwargs):
+            events.append("dit:condition")
+            return torch.ones(1, 2, 8), None
+
+    monkeypatch.setattr(legacy, "clean_memory_on_device", lambda _device: events.append("allocator"))
+    monkeypatch.setattr(models, "load_text_encoder", lambda *args, **kwargs: Encoder())
+    monkeypatch.setattr(models, "load_dit_model", lambda *args, **kwargs: events.append("dit:load") or DiT())
+    monkeypatch.setattr(precision, "resolve_text_encoder_dtype", lambda _args: torch.float32)
+    monkeypatch.setattr(text, "ensure_text_strategies", lambda _path: None)
+    monkeypatch.setattr(text, "encode_anima_prompt", lambda _prompt, _encoder: (
+        torch.ones(1, 2, 8), torch.ones(1, 2), torch.zeros(1, 2), torch.tensor([[True, False]])
+    ))
+    monkeypatch.setattr(references, "easycontrol_reference", lambda _args: "reference.png")
+    monkeypatch.setattr(references, "select_easycontrol_size", lambda *_args: events.append("select:ref-size"))
+    monkeypatch.setattr(references, "load_easycontrol_vae", lambda *_args: events.append("vae:load") or Vae())
+    monkeypatch.setattr(references, "encode_easycontrol_reference", lambda *_args: events.append("vae:encode") or torch.ones(1, 16, 32, 32))
+
+    def generate(_args, _settings, *, shared_models, precomputed_text_data):
+        events.append("dit:generate")
+        assert shared_models["easycontrol_latent"].device.type == "cpu"
+        return "latent"
+
+    monkeypatch.setattr(generation, "generate", generate)
+    result = legacy.AnimaLegacyInferenceRunner().generate_latent(
+        SimpleNamespace(
+            prompt="positive", negative_prompt="negative", text_encoder="unused",
+            easycontrol_weight="adapter.safetensors", easycontrol_image="reference.png",
+            vae="vae.safetensors",
+        ),
+        SimpleNamespace(device=torch.device("cpu"), runtime_dtype=torch.float32),
+    )
+
+    assert result == "latent"
+    assert events.index("vae:release") < events.index("dit:load")
+    assert events == [
+        "te:release", "allocator", "select:ref-size", "vae:load", "vae:encode",
+        "vae:release", "allocator", "dit:load", "dit:condition", "dit:condition",
+        "dit:generate", "dit:release", "allocator",
+    ]
 
 
 def test_z_image_runner_uses_shared_text_then_dit_stages(monkeypatch):

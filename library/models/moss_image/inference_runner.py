@@ -8,6 +8,7 @@ from library.inference.family_runner import FamilyInferenceRunner
 from library.inference.family_output import save_pil_image
 from library.inference.output import _build_png_info
 from library.inference.precision import resolve_runtime_dtype, resolve_text_encoder_dtype
+from library.inference.family_runtime import validate_family_inference_options
 from library.models.moss_image.sampling import generate_moss_image
 from library.models.moss_image.strategy import MossImageTextEncodingStrategy, MossImageTokenizeStrategy
 from library.models.moss_image.text_encoder_runtime import load_moss_text_encoder
@@ -22,6 +23,7 @@ class MossImageInferenceRunner:
 
     @staticmethod
     def validate(args, *, mode: str = "single") -> None:
+        validate_family_inference_options(args, "moss_image")
         if mode != "single":
             raise SystemExit("MOSS-Image standalone inference supports only single-prompt mode.")
         if str(getattr(args, "sampler", "euler") or "euler").lower() != "euler":
