@@ -1,5 +1,7 @@
 # MOSS-Image BF16 配置：CMP 50HX 十步基准
 
+> **治理标注（2026-12-05）** · 历史基线。`975e14a8`、`GPU-bfda6d91`、实际 BF16，后九步平均 11.3386 s。同 UUID 后续 ×4 轮复现相近步时；本轮 PCIe 宽度属回推。[历史回审](moss_historical_measurements_audit_20261020.md) §3–4。
+
 状态：2026-10-17 真机短程实测完成。10/10 次 optimizer 更新有效，零跳步，进程退出码 0，最终 LoRA 已保存。
 
 后 9 步平均 **11.3386 秒/步**；训练 update 的 PyTorch 峰值 allocated/reserved 为

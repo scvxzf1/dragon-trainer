@@ -1,5 +1,7 @@
 # MOSS-Image「等显存预算」A/B 对比（三口径定稿）
 
+> **治理标注（2026-12-05）** · §6.1 的 1.5724 GB/s 来自外部假设；§6.2(b) 的固定项和带宽拆分已被四档拟合修正。B 的边际带宽比 A 高 11.33%，固定项高 1.2160 s。近等预算的 1.0986× 步时比仍适用。[块交换标度律](moss_block_swap_law_20261021.md) §4、[六轴定稿](moss_six_axis_final_20261020.md)。
+
 状态：实验 / 实测汇总（t31 交付物；**取代** `docs/findings/moss_image_512_ab_remeasure_20261020.md` §5.1 的等显存算术推导）
 适用版本：A = **`krea2-moss-ab @ 214dbac5`**（branch `codex/moss-ab-compare`，源出 `krea2-webui` dev 树；本轮 A 侧全部数字都在该 commit 的源码上测得）；B = **`KohakuMossTrainer @ c73be89`**（main，只读，仓库零改动）。两者都只是**测试时的源码版本**，不保证后续提交不变。
 测量窗口：2026-10-20 22:40 — 2026-10-21 01:51（Asia/Shanghai）；两侧同处 `GPU-bfda6d91-279a-3ffa-93ce-b48c28bcfdfb` / PCIe Gen1 ×8 / 225 W 世代

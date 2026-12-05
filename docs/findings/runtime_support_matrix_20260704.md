@@ -1,5 +1,7 @@
 # Runtime 支持矩阵审计：compile / checkpoint / block swap
 
+> **治理标注（2026-12-05）** · 2026-07-04 的 CLI/runtime/Web 预检快照，未运行真实训练。当前边界见[现行模型支持](../multi_model_support.md)及[兼容预检](../configuration/model-training-capabilities.md)。
+
 状态：研究记录 / 阶段快照
 适用版本：以文中日期、提交和运行环境为准；不作为当前 main 操作说明
 

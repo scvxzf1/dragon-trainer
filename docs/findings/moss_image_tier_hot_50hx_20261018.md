@@ -1,5 +1,7 @@
 # MOSS-Image 档位热测试：CMP 50HX 七行实测（2026-10-18）
 
+> **治理标注（2026-12-05）** · 短字幕的 5.666 / 3.439 / 3.036 s/步限当时 Gen1×16、swap20 及对应 token 档。错桶首轮、补充 swap28 与 OOM 各有单独记录；质量未测。[历史回审](moss_historical_measurements_audit_20261020.md) §7。
+
 状态：实测报告（速度与显存）。质量对照未做。
 适用版本：当前 dev 工作树；执行于 2026-10-18 17:1x–17:4x（Asia/Shanghai）。
 入口命令：`python tasks.py moss-tier-hot -- all --steps 10`（`-- plan` / `-- report` 同源）。

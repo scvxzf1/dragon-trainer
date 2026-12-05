@@ -1,5 +1,7 @@
 # Dragon Next 新前端首版迁移：队列 / 当前监控 / 历史
 
+> **治理标注（2026-12-05）** · 2026-08 首版队列/监控与历史接线快照。后续隔离验收见[S3](dragon_next_s3_queue_monitor_history_20260925.md)，现行入口见[Next 工作台说明](../../web/frontend-next/README.md)。
+
 状态：首版已实现并验证
 日期：2026-08-19
 范围：`web/frontend-next`（`/next` SPA），不修改 Classic 与 vanilla Dragon。

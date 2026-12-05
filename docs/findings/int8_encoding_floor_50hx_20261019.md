@@ -1,5 +1,7 @@
 # INT8 单字节编码的误差上限（CMP 50HX 第 4/5 轮）
 
+> **治理标注（2026-12-05）** · 表中检验的是有限候选集与给定行分布。归一化 MSE 与开方后的相对 L2 分别报告；wide 网格的最优样本不能作为所有 scale 的上界。训练 loss 的归因仍待验证。
+
 状态：实验 / 第 4~5 轮（P2 编码测量）
 适用版本：`codex/block-swap-int8`（第 3 轮 `a11b429b` 之后）
 入口命令：`.venv/bin/python -m bench.block_swap_int8.encode_error`

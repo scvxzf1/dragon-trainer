@@ -5,6 +5,8 @@
 
 # Krea-2 RTX 3080 约 12s/it 最终结论
 
+> **治理标注（2026-12-05）** · 本页汇总 2026-08 的 RTX 3080/PG199 决策。冷启动与热稳态数值见[扩展矩阵](krea2_3080_speed_comparison_extended.md)；后续精度证据见[机制报告 §1](krea2_nf4_fp16_grad_underflow_20261108.md)。
+
 ## 根因
 
 `12s/it` 不是单个 Python、H2D 或 padding bug：

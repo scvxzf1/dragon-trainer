@@ -1,5 +1,7 @@
 # Dragon Next 前端审计与修复（2026-08-19）
 
+> **治理标注（2026-12-05）** · 2026-08 首版 Next 与当时 live backend 的一次审计。后续阶段取证见[S0–S5 总览](dragon_next_stage_audit_verification_20260924.md)，当前使用入口见[Next 工作台说明](../../web/frontend-next/README.md)。
+
 状态：已完成一轮全功能审计与修复
 日期：2026-08-19
 范围：`web/frontend-next`（`/next` SPA）全部 feature，含数据集、训练配置、队列、当前监控、历史。
