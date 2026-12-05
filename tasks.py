@@ -296,6 +296,10 @@ COMMANDS = {
         utilities.cmd_explain_config,
         "Explain config value history (METHOD=<name> PRESET=<name>, pass -- --key name)",
     ),
+    "env-snapshot": (
+        utilities.cmd_env_snapshot,
+        "Read-only GPU, PCIe, Git and software snapshot with pre-flight warnings.",
+    ),
     "config-compat": (
         utilities.cmd_config_compat,
         "Print compile/checkpoint/block-swap compatibility diagnostics",

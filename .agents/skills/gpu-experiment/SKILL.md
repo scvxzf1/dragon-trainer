@@ -1,6 +1,6 @@
 ---
 name: gpu-experiment
-description: 在 Dragon Trainer 准备或执行 GPU 热测、性能或显存基准、数值可靠性和发布真机验收，或复核、更正历史实验结论时使用。
+description: 在 Dragon Trainer 准备或执行 GPU 热测、性能或显存基准、数值可靠性和发布真机验收，或复核、更正历史实验结论时使用。也适用于“上卡跑几步看显存、速度、OOM 或 NaN”、nsys 剖析、跨分支 GPU 对照和合入前真机冒烟。
 ---
 
 # GPU 实验
@@ -17,8 +17,8 @@ description: 在 Dragon Trainer 准备或执行 GPU 热测、性能或显存基�
 | 发布验收 | 完整 | 正式报告，逐项关联版本、验收契约、证据及遗留项 |
 
 1. **查历史。** 从[专题索引](../../../docs/findings/README.md)找可复用结果和否定实验，说明还缺哪项证据。历史复核可直接转第 5、6 步。
-2. **确认环境。** 识别物理卡与占用，记录与本次结论相关的软硬件、链路、源码状态。
+2. **确认环境。** 可用 `.venv/bin/python tasks.py env-snapshot` 识别物理卡与占用，记录与本次结论相关的软硬件、链路、源码状态。
 3. **控制变量。** 留下实际配置、测量窗口与停止条件，使用新的运行目录。[热测协议](references/hot-test-protocol.md)
 4. **保留证据。** 收集日志、指标、退出码、结果文件和异常；对照实验逐臂核查口径。[可比性判断](references/comparison-rules.md)
-5. **归入专题。** 用对应模板追加到已有专题，只有独立研究问题需要新报告。[记录格式](references/record-format.md)
+5. **归入专题。** 用对应模板追加到已有专题，只有独立研究问题需要新报告。[记录格式](references/record-format.md)。改文档后用 `git diff --check` 自检；新增报告或重排索引时运行 `timeout 60 .venv/bin/python -m pytest tests/test_documentation_integrity.py -q`。
 6. **裁定结论。** 分写事实、推论和待验证假设，旧断言失效时在原页加注日期、原因与更正来源。[证据与裁定](references/evidence-rules.md)

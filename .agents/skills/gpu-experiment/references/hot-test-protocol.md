@@ -8,7 +8,9 @@
 
 ## 确认运行环境
 
-在计划运行的 checkout 和解释器环境读取下列信息，记录实际物理卡与逻辑 rank 的对应关系。
+在计划运行的 checkout 和解释器环境执行 `.venv/bin/python tasks.py env-snapshot`，可将 Markdown 输出贴入记录。按物理卡筛选并保存到已创建的运行目录可用 `.venv/bin/python tasks.py env-snapshot -- --gpu 0 --json --out <运行目录>/env_snapshot.json`。默认保留已有文件；未取到的值在 JSON 中为 `null`。
+
+快照是单一时点的读数。黄灯提示核对负载下的链路及已有进程，实际 rank 映射、生效配置和统计窗口仍由该轮日志确认。需要手工核查时可用下列命令。
 
 ```bash
 git rev-parse HEAD

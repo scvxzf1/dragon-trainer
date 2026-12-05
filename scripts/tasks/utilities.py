@@ -346,6 +346,18 @@ def cmd_explain_config(extra):
     run([*cmd, *extra])
 
 
+def cmd_env_snapshot(extra):
+    """Print a Markdown environment header. Use --json, --format both, --gpu 0,
+    --no-torch, --busy-vram-mib N, or --out FILE to keep a JSON copy.
+    Pass -- --help for the full options.
+    """
+    from scripts.env_snapshot import main as env_snapshot_main
+
+    rc = env_snapshot_main(extra[1:] if extra[:1] == ["--"] else extra)
+    if rc:
+        raise SystemExit(rc)
+
+
 def cmd_config_compat(extra):
     """Print compile/checkpoint/block-swap compatibility diagnostics.
 
