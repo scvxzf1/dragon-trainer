@@ -18,6 +18,7 @@
 | 运行独立推理并组合 DCW、Spectrum、SMC-CFG | [推理参考](guidelines/inference.md) |
 | 为数据集打标或手绘训练蒙版 | [打标工作台](features/tagging-workbench.md)、[手动蒙版编辑器](features/manual-mask-editor.md) |
 | 查阅历史日志、管理训练产物与队列 | [历史日志](features/history-logs.md)、[数据管理](features/data-management.md)、[训练队列](features/training-queue.md) |
+| 查阅团队结构和 Bot 协作方式 | [团队协作说明](agents/TEAM.md) |
 | 判断哪些维护操作可直接执行 | [授权分级](guidelines/authorization_tiers.md) |
 | 查阅稳定方法 / 可运行实验 / 架构原理 | [方法索引](methods/README.md)、[实验索引](experimental/README.md)、[结构索引](structure/README.md) |
 | 查阅实验结论、失败路径与真机审计报告 | [研究结论索引](findings/README.md) |
@@ -37,6 +38,7 @@
 | [findings/](findings/README.md) | 真机实验结果、失败路径、性能剖析与兼容审计报告 |
 | [optimizations/](optimizations/README.md) | 编译、算子、显存与训练剖析专项说明 |
 | [proposal/](proposal/README.md) | 尚未落地或半活跃的设计提案与冻结验收契约 |
+| [agents/](agents/README.md) | 团队成员、Bot 身份、职责边界和协作方式 |
 
 每个分区的 `README.md` 负责列出该分区全部文档；本页只链接分区入口与仓库级参考。
 
