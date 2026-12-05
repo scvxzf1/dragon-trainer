@@ -1646,6 +1646,10 @@ def verify_training_args(args: argparse.Namespace):
         )
         args.sample_every_n_steps = None
 
+    from library.training.validation_pacing import normalize_validation_pacing_args
+
+    normalize_validation_pacing_args(args)
+
 
 def add_dataset_arguments(
     parser: argparse.ArgumentParser,

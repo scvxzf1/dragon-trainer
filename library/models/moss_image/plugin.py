@@ -41,7 +41,12 @@ class MossImagePlugin:
     def sample_sigmas(self, batch_size, height, width, args, device, *, context):
         from library.models.moss_image.family import uniform_grid_sigmas
 
-        return uniform_grid_sigmas(batch_size, device=device)
+        return uniform_grid_sigmas(
+            batch_size,
+            device=device,
+            t_min=getattr(args, "t_min", None),
+            t_max=getattr(args, "t_max", None),
+        )
 
     def prepare_conditions(self, batch, conditions, *, context, is_train):
         from library.models.moss_image.family import _prepare_text_conditions

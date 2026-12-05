@@ -64,6 +64,7 @@ from library.training.contexts import TrainCtx, ValCtx
 from library.training.method_adapter import StepCtx
 from library.training.metrics import MetricContext, collect_metrics
 from library.training.validation import run_validation
+from library.training.validation_pacing import epoch_validation_due, step_validation_due
 from library.training.adaptive_personalization import metrics as personalization_metrics
 from library.training.adaptive_runtime.training_runtime import notify as adaptive_notify
 from library.training.adaptive_runtime.resume_runtime import startup_log
@@ -1837,10 +1838,7 @@ def _log_step(
 
 def _maybe_run_step_validation(trainer, state: LoopState, epoch: int) -> None:
     args = state.args
-    should_validate_step = (
-        args.validate_every_n_steps is not None
-        and state.global_step % args.validate_every_n_steps == 0
-    )
+    should_validate_step = step_validation_due(args, state.global_step)
     if (
         state.accelerator.sync_gradients
         # E3: a discarded window yields no new step, so re-dispatching step
@@ -1867,11 +1865,7 @@ def _maybe_run_step_validation(trainer, state: LoopState, epoch: int) -> None:
 
 def _run_epoch_validation(trainer, state: LoopState, epoch: int) -> None:
     args = state.args
-    should_validate_epoch = (
-        (epoch + 1) % args.validate_every_n_epochs == 0
-        if args.validate_every_n_epochs is not None
-        else True
-    )
+    should_validate_epoch = epoch_validation_due(args, epoch)
     if should_validate_epoch and len(state.val_ctx.dataloader) > 0:
         run_validation(
             trainer,

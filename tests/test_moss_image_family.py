@@ -16,7 +16,7 @@ from safetensors import safe_open
 from safetensors.torch import save_file
 
 from library.models.moss_image.dit import MOSSImageTransformer
-from library.models.moss_image.family import compute_noise_pred_and_target, forward_for_loss
+from library.models.moss_image.family import compute_noise_pred_and_target, forward_for_loss, uniform_grid_sigmas
 from library.models.moss_image.latent import encode_moss_latents, decode_moss_latents, pack_moss_latents
 from library.models.moss_image.lora_targets import moss_image_target_kwargs
 from library.models.moss_image.sampling import MOSSImageScheduler, generate_moss_image
@@ -44,6 +44,39 @@ def official():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def test_moss_validation_sigma_range_and_default_rng_compatibility():
+    generator_actual = torch.Generator().manual_seed(71)
+    generator_expected = torch.Generator().manual_seed(71)
+    actual = uniform_grid_sigmas(8, device="cpu", generator=generator_actual)
+    indices = torch.randint(1000, (8,), generator=generator_expected)
+    expected = 1.0 - indices.float() / 1000
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+    pinned = uniform_grid_sigmas(8, device="cpu", t_min=0.5, t_max=0.5)
+    assert torch.equal(pinned, torch.full((8,), 0.5))
+
+    ranged = uniform_grid_sigmas(128, device="cpu", t_min=0.2, t_max=0.8)
+    assert torch.all(ranged >= 0.2) and torch.all(ranged <= 0.8)
+
+
+@pytest.mark.parametrize(
+    "t_min,t_max",
+    [(0.8, 0.2), (-0.1, 0.5), (0.2, 1.1)],
+)
+def test_moss_sigma_range_rejects_invalid_bounds(t_min, t_max):
+    with pytest.raises(ValueError, match="MOSS sigma range"):
+        uniform_grid_sigmas(4, device="cpu", t_min=t_min, t_max=t_max)
+
+
+def test_moss_plugin_honors_validation_sigma_args():
+    from library.models.moss_image.plugin import MossImagePlugin
+
+    sigmas = MossImagePlugin().sample_sigmas(
+        4, 16, 16, SimpleNamespace(t_min=0.5, t_max=0.5), "cpu", context=None
+    )
+    assert torch.equal(sigmas, torch.full((4,), 0.5))
 
 
 def test_official_state_dict_math_and_padding(tiny_model, official):

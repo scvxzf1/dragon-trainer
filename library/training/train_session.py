@@ -649,6 +649,20 @@ def _run_training_session(trainer, args) -> None:
     ) or math.ceil(len(train_dataloader) / args.gradient_accumulation_steps)
     num_train_epochs = math.ceil(args.max_train_steps / num_update_steps_per_epoch)
 
+    from library.training.validation_pacing import epoch_validation_due, single_sample_epoch_warning
+
+    pacing_warning = single_sample_epoch_warning(
+        updates_per_epoch=num_update_steps_per_epoch,
+        validation_enabled=(
+            val_dataloader is not None and len(val_dataloader) > 0
+            and epoch_validation_due(args, 0)
+        ),
+        sampling_every_epoch=getattr(args, "sample_every_n_epochs", None) == 1,
+        train_images=getattr(train_dataset_group, "num_train_images", None),
+    )
+    if pacing_warning:
+        logger.warning(pacing_warning)
+
     # Structured progress sink (Phase 0): a JSONL event stream next to the
     # checkpoint that the GUI / daemon can tail instead of regex-parsing
     # tqdm. Main-process only; default on, gated by --progress_jsonl.

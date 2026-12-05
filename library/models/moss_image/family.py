@@ -11,11 +11,25 @@ MOSS_NUM_TRAIN_TIMESTEPS = 1000
 MOSS_TRAINING_SHIFT = 1.0
 
 
-def uniform_grid_sigmas(batch_size, *, device, dtype=torch.float32, generator=None):
+def uniform_grid_sigmas(
+    batch_size, *, device, dtype=torch.float32, generator=None, t_min=None, t_max=None
+):
     indices = torch.randint(
-        MOSS_NUM_TRAIN_TIMESTEPS, (batch_size,), device=device, generator=generator
+        MOSS_NUM_TRAIN_TIMESTEPS,
+        (batch_size,),
+        device=device,
+        generator=generator,
     )
-    return (1.0 - indices.float() / MOSS_NUM_TRAIN_TIMESTEPS).to(dtype=dtype)
+    sigmas = 1.0 - indices.float() / MOSS_NUM_TRAIN_TIMESTEPS
+    if t_min is not None or t_max is not None:
+        low = 0.0 if t_min is None else float(t_min)
+        high = 1.0 if t_max is None else float(t_max)
+        if not 0.0 <= low <= high <= 1.0:
+            raise ValueError(
+                f"MOSS sigma range must satisfy 0 <= t_min <= t_max <= 1, got [{low}, {high}]"
+            )
+        sigmas = torch.full_like(sigmas, low) if low == high else low + (high - low) * sigmas
+    return sigmas.to(dtype=dtype)
 
 
 def sample_moss_flow(latents, *, generator=None):

@@ -111,6 +111,7 @@ configs/base.toml
 | `caption_dropout_rate` | 方法/GUI 配置、`train.py`、WebUI catalog | caption dropout | LoRA/Chimera/IP 多为 `0.1`；GUI IP/Easy `0.2` | 风格鲁棒性、图像条件训练 | 太高会降低提示词服从性 | 是 |
 | `use_shuffled_caption_variants` | LoRA/Chimera/GUI 变体、WebUI catalog | 使用 caption 打乱变体 | 多数 LoRA 系变体 `true` | 降低 caption 顺序依赖 | caption 噪声会被放大 | 是 |
 | `validation_split_num` | `configs/base.toml`、方法配置、WebUI 数据集字段 | 固定验证数量 | base `0`；LoRA/Chimera 方法常 `8` | 留出验证/CMMD | 小数据集会减少训练样本 | 是 |
+| `validate_every_n_steps` / `validate_every_n_epochs` | `train.py` CLI / TOML | 设置步级/epoch 级验证间隔 | 默认 `None`；`<=0` 归一化为 `None` 并警告 | 调整验证频率 | 1 个更新步/epoch 时 epoch 级工作每步触发；启动时会警告 | 是 |
 | `use_cmmd` | `train.py`、GUI 变体、WebUI catalog | CMMD validation 信号 | CLI 默认 `true`；多数 GUI 变体写 `false` | 质量验证 | 采样和 PE encoder 路径增加显存/时间 | 是 |
 | `validation_baselines` | `ip_adapter.toml`、`train.py`、WebUI catalog | 方法 adapter 验证基线 | IP 方法 `false`；CLI 默认 `true` | IP-Adapter delta 诊断 | 每个 baseline 增加额外 val forward | 是 |
 
