@@ -1,5 +1,7 @@
 # MOSS-Image 块交换传输诊断：int8 的 0.94 s 与 3.5 GiB 归属
 
+> **治理标注（2026-12-05）** · 历史基线。1.222× 对应 256²、22-token、Gen1×16、swap20 的传输编码对照。其他 swap、长字幕及 1024 档按各自行读取；训练质量未验证。[历史回审](moss_historical_measurements_audit_20261020.md) §6。
+
 状态：实验 / 诊断结论
 适用版本：当前 main（`dd0ea5fc07a95ff22e399deb14e8595e1f56f26e`）
 入口命令：见下文「复现」（`diag_int8_restore.py` 微基准 + `execute.py` 训练臂）

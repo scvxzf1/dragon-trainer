@@ -1,5 +1,7 @@
 # Krea-2 NF4 + 内层 fp16：kernel launch 规模与 GPU 利用率
 
+> **治理标注（2026-12-05）** · 84.8% 属 256² 重置探针；786 个标量事件的设备归属不可恢复，MAGMA 两项合计为 kernel 并集时长的 30.18%。生产 reference-v6 的 99.400% 使用另一窗口，候选 nsys 挂起，仅有投影。[探针口径审计](krea2_nf4_profile_audit_20261112.md) §1、[完整窗口复测](krea2_nf4_scaled_cast_20261112.md)。
+
 状态：实验
 适用版本：2026-11-10 `dev`（含 `9d530588`）
 相关代码：`bench/krea2_nf4_fp16_grad/launch_count.py`、

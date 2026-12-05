@@ -4,6 +4,8 @@
 
 # Krea-2 PG199 / RTX 3080 扩展速度对比
 
+> **治理标注（2026-12-05）** · 历史数表。PG199 的 29.454→10.492 GB 为 64.38% 降幅；stage6 输入梯度 35.65% 的参照 dtype 无法判定。跨卡、跨 swap 和冷/热窗口应分行引用。[原始八行 JSONL](krea2_nf4_ablation.jsonl)、[探针口径审计](krea2_nf4_profile_audit_20261112.md)、[机制报告 §1](krea2_nf4_fp16_grad_underflow_20261108.md)。
+
 ## 对比口径
 
 除非特别标注，训练级数据均为 1024²、batch 1、BF16 compute、NF4 DiT、rank16

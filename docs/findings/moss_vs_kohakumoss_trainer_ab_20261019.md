@@ -1,5 +1,7 @@
 # MOSS-Image A/B 对比与合并建议（krea2-webui vs KohakuMossTrainer）
 
+> **治理标注（2026-12-05）** · §7 的换卡归因失效。同 UUID `GPU-bfda6d91` 在 ×4 复现了早期步时，原轮链路未采集。A 侧 NaN/Xid 与 `GPU-46c7d0db` 相关，故障机制与长训安全性未证。P-C1 降为待硬件样本，P-C3 的链路复核优先级上调。[历史回审](moss_historical_measurements_audit_20261020.md) §3–5、[六轴定稿](moss_six_axis_final_20261020.md)。
+
 状态：实验 / 审计报告（汇总 t1–t4，含性能与功能两条主线；**不含任何画质、收敛结论**）
 适用版本：本项目 `krea2-webui` `dev` HEAD `9ef94b1a`；A 侧全部代码事实与本机实测采集自工作树
 `krea2-moss-ab`（branch `codex/moss-ab-compare`，HEAD `b696ff46841d6fa25c20af6528b655635b377aaa`，与 dev 的共同祖先 `0d294920`）。

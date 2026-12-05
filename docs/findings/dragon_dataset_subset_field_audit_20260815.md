@@ -1,5 +1,7 @@
 # Dragon 数据集 subset 字段对照审计
 
+> **治理标注（2026-12-05）** · 2026-08 迁移期的 dataset subset 字段核对。现行约定见[数据集与缓存语义](../configuration/dataset-cache-semantics.md)及[Next 工作台说明](../../web/frontend-next/README.md)。
+
 日期：2026-08-15<br>
 状态：字段契约已对照，新前端实现中
 

@@ -1,5 +1,7 @@
 # MOSS-Image 512 幅面 A/B 换卡后复测汇总（三档硬件收口）
 
+> **治理标注（2026-12-05）** · 历史 A/B 的 4.976× 对应 8992/2499 MiB。§5.1 估算由[近等显存实测](moss_equal_vram_comparison_20261020.md)接续；工作负载仍有差异。候选步定义与最终裁定见[六轴定稿](moss_six_axis_final_20261020.md)。
+
 状态：实验 / 实测汇总（性能与显存主线收口；**不含任何画质、收敛、质量结论**）
 适用版本：codex/moss-ab-compare @ 4e1298c9（A 侧 = 本项目 dev 树的工作树 krea2-moss-ab，branch codex/moss-ab-compare；B 侧 = KohakuMossTrainer main @ c73be89，只读使用，仓库零改动）
 测量窗口：2026-10-19 22:00 — 2026-10-20 10:34（Asia/Shanghai），跨三个硬件世代，见 §1.2

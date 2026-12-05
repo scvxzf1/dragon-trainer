@@ -1,5 +1,7 @@
 # Block Swap 恢复链已到链路极限（CMP 50HX 第 2 轮）
 
+> **治理标注（2026-12-05）** · 卡级上限说法失效。3.14 GB/s 是当时 pinned 微基准的报告值；Gen1 协商宽度会改变吞吐，原 3.14 的独立回执缺失。后测 ×4/×8 来自同 UUID，×16 为另一时段的探针。[历史回审](moss_historical_measurements_audit_20261020.md) §5。
+
 状态：实验 / 第 2 轮（P0' 结论）
 适用版本：`codex/block-swap-int8`（基于 dev `d65f4a28` + 第 1 轮 `0d56e43d`）
 入口命令：见"复现"

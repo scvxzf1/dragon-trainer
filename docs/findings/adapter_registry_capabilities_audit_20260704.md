@@ -1,5 +1,7 @@
 # Adapter Registry 能力边界审计
 
+> **治理标注（2026-12-05）** · 2026-07-04 的 registry/merge/load 契约快照。后续审阅见[族插件验收](plugin_contract_release_audit_20261120.md)，可用能力以[现行模型支持](../multi_model_support.md)为准。
+
 状态：研究记录 / 阶段快照
 适用版本：以文中日期、提交和运行环境为准；不作为当前 main 操作说明
 

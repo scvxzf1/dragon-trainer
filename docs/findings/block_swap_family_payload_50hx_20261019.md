@@ -1,5 +1,7 @@
 # Block Swap 各族分块载荷与晋升算术（CMP 50HX）
 
+> **治理标注（2026-12-05）** · 初版 Qwen 60 块数据来自另一 FP8 架构，表中已更正为 2.1 BF16 的 32 块、416 MiB/块。[第 12 轮 §2–4](block_swap_qwen_image_21_hot_50hx_20261019.md)。
+
 状态：实验（跨族算术 + Anima 真机锚点）
 适用版本：`codex/block-swap-int8`（`block_swap_auto` 已实现）
 相关代码：`bench/block_swap_pipeline/family_bytes.py`、`library/runtime/block_swap_auto.py`

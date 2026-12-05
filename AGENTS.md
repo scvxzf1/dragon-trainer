@@ -126,6 +126,8 @@
 
 ## 验证策略
 
+- 执行 GPU 热测、性能或显存基准、数值可靠性与发布真机验收，或复核历史实验结论时，加载 [gpu-experiment](.agents/skills/gpu-experiment/SKILL.md)。流程和模板统一维护在该 Skill；普通有界热测沿用[授权分级](docs/guidelines/authorization_tiers.md)。
+
 - 功能实现与集中验收分离：低风险文案、样式、局部配置以差异审阅、`git diff --check -- <changed_paths>` 和必要的语法/类型检查收尾，不默认新增测试或跑全量套件。
 - 定向验收聚焦真实风险边界：数据删除/路径越界、latent shape 与缓存 schema、checkpoint/adapter 保存加载与恢复、核心数值逻辑、模型族与 PP fail-closed 分派、公开配置/API 兼容契约。优先复用最小相关用例（默认加 `timeout 60 .venv/bin/python -m pytest <file> -q`），通过后无新改动不重复执行。
 - 大规模文档、索引或字段目录整理时运行 `timeout 60 .venv/bin/python -m pytest tests/test_documentation_integrity.py -q`（及前端目录契约检查）。

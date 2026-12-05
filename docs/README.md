@@ -20,6 +20,7 @@
 | 查阅历史日志、管理训练产物与队列 | [历史日志](features/history-logs.md)、[数据管理](features/data-management.md)、[训练队列](features/training-queue.md) |
 | 判断哪些维护操作可直接执行 | [授权分级](guidelines/authorization_tiers.md) |
 | 查阅稳定方法 / 可运行实验 / 架构原理 | [方法索引](methods/README.md)、[实验索引](experimental/README.md)、[结构索引](structure/README.md) |
+| 计划 GPU 热测、记录结果或更正历史实验 | [GPU 实验 Skill](../.agents/skills/gpu-experiment/SKILL.md) |
 | 查阅实验结论、失败路径与真机审计报告 | [研究结论索引](findings/README.md) |
 | 评估活跃提案、贡献代码或认领待办 | [提案索引](proposal/README.md)、[PR 规范](../CONTRIBUTING.md)、[贡献优先事项](contribution-priorities.md) |
 | 查阅历史规划、旧版 UI 记录与已归档材料 | [归档索引](archive-index.md) |

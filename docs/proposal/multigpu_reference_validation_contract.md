@@ -1,5 +1,7 @@
 # 多卡全流程参考点验收契约（DDP 优先）
 
+> **治理标注（2026-12-05）** · §13 的 S-d/S-g 由[正式修订 v2](multigpu_reference_validation_contract_amendment_v2.md)替代；其余条款保留原适用范围。实测裁定见[集成报告 §18–19](../findings/multigpu_reference_validation_20261107.md)。
+
 状态：实验 / 验收契约（冻结版 v1），本阶段**不实现代码、不跑训练、不改依赖**
 适用版本：分支 `codex/multi-gpu-training`，基线 `2987186c542b09a55c70a17c3dd523f3b11fb4d5`
 归档注记（2026-11-08）：分支已归档（本地与远端分支均已删除），全部提交已并入 `dev`（`7a6b13c4`）；复现请在该提交或其后 `dev` 上进行

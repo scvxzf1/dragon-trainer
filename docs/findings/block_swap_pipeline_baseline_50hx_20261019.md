@@ -1,5 +1,7 @@
 # Block Swap 宏观流水线基线（CMP 50HX）
 
+> **治理标注（2026-12-05）** · 第 1 轮测得同相位重复恢复为零。`exposed_wait` 仅计显式等待；链路上的搬运仍可限制步时。对照各臂每步字节、DMA 和步跨度后再归因。[第 12 轮 §2–4](block_swap_qwen_image_21_hot_50hx_20261019.md)。
+
 状态：实验 / 第 1 轮基线
 适用版本：`codex/block-swap-int8`（基于 dev `d65f4a28`）
 入口命令：`.venv/bin/python -m bench.block_swap_pipeline.run_probe --gpu 0 --steps 4 --blocks-to-swap 12 --label swap12`
