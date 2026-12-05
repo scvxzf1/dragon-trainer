@@ -521,6 +521,7 @@ export function useTrainingWorkspace() {
     saveAsOpen,
     setSaveAsOpen,
     notice,
+    setNotice,
     activeStage,
     setActiveStage,
     launchMode,

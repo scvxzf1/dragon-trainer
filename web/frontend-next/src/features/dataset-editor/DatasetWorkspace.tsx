@@ -6,9 +6,8 @@ import { useForm } from 'react-hook-form';
 import { useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 
 import { z } from 'zod';
-import { Plus } from 'lucide-react';
+import { FolderPlus, RefreshCw, Search, Upload, X } from 'lucide-react';
 
-import { TrainingContextBar } from '../../app/TrainingContextBar';
 import { useTrainingContext } from '../../app/useTrainingContext';
 import { ApiError } from '../../api/client';
 
@@ -27,6 +26,7 @@ import { DatasetDiscardDialog } from './DatasetDiscardDialog';
 import { DatasetGroupList, datasetPresetName } from './DatasetGroupList';
 import { DatasetImportDialog } from './DatasetImportDialog';
 import { DatasetPresetEditor } from './DatasetPresetEditor';
+import { DatasetTopBar } from './DatasetTopBar';
 import { datasetPresetStem } from './datasetForm';
 import { downloadTextFile } from './downloadTextFile';
 import type { DatasetLibraryGroup, DatasetPresetSummary } from './types';
@@ -115,6 +115,21 @@ export function DatasetWorkspace() {
     },
   };
   const library = useQuery(datasetLibraryQuery);
+  const [libraryExpanded, setLibraryExpanded] = useState(() => {
+    try {
+      const saved = localStorage.getItem('dragon-next.dataset-library-expanded');
+      return saved === null ? true : saved !== 'false';
+    } catch {
+      return true;
+    }
+  });
+  const toggleLibrary = () => {
+    const next = !libraryExpanded;
+    setLibraryExpanded(next);
+    try {
+      localStorage.setItem('dragon-next.dataset-library-expanded', String(next));
+    } catch { /* Keep toggle usable without storage. */ }
+  };
   const [search, setSearch] = useState(() => restoredReturn?.search || '');
   const [detailedManagement, setDetailedManagement] = useState(readDetailedManagement);
   const [notice, setNotice] = useState('');
@@ -255,27 +270,20 @@ export function DatasetWorkspace() {
     <div className="app-shell">
 
       <main className="dataset-page">
-        <header className="dataset-page-header">
-          <div>
-            <p className="eyebrow">DATASET FORGE</p>
-            <h1>数据集蓝图</h1>
-          </div>
-          <div className="dataset-metrics" aria-label="数据集统计">
-            <span><strong>{library.data?.presets.length ?? 0}</strong>预设</span>
-            <span><strong>{library.data?.groups.length ?? 0}</strong>分组</span>
-            <span>
-              <strong>
-                {library.data?.presets.reduce(
-                  (total, preset) => total + (preset.summary?.dataset_count ?? 0),
-                  0,
-                ) ?? 0}
-              </strong>
-              子集
-            </span>
-          </div>
-        </header>
+        <DatasetTopBar
+          presetCount={library.data?.presets.length ?? 0}
+          groupCount={library.data?.groups.length ?? 0}
+          subsetCount={
+            library.data?.presets.reduce(
+              (total, preset) => total + (preset.summary?.dataset_count ?? 0),
+              0,
+            ) ?? 0
+          }
+          libraryExpanded={libraryExpanded}
+          onToggleLibrary={toggleLibrary}
+          context={trainingContext}
+        />
 
-        <TrainingContextBar context={trainingContext} />
         {library.isError ? (
           <section className="error-panel" role="alert">
             <h2>无法读取数据集预设</h2>
@@ -283,68 +291,94 @@ export function DatasetWorkspace() {
             <button type="button" onClick={() => library.refetch()}>重试</button>
           </section>
         ) : (
-          <div className="dataset-workspace" aria-busy={library.isPending}>
-            <aside ref={libraryScrollRef} className="dataset-library" aria-label="数据集预设库">
-              <div className="dataset-library-toolbar">
-                <div>
-                  <div className="dataset-library-title">
-                    <h2>预设库</h2>
-                    <button type="button" className="dataset-new-group" aria-expanded={creatingGroup}
-                      aria-controls="dataset-new-group-form" onClick={() => {
+          <div className="dataset-workspace" data-library-collapsed={!libraryExpanded || undefined} aria-busy={library.isPending}>
+            <aside ref={libraryScrollRef} hidden={!libraryExpanded} className="dataset-library" aria-label="数据集预设库">
+              <div className="dataset-library-head">
+                <div className="dataset-library-title-bar">
+                  <h2>预设库</h2>
+                  <div className="dataset-library-head-buttons">
+                    <button
+                      type="button"
+                      className="dataset-head-btn"
+                      aria-label="新建分组"
+                      aria-expanded={creatingGroup}
+                      aria-controls="dataset-new-group-form"
+                      title="新建分组"
+                      onClick={() => {
                         setCreatingGroup((open) => !open);
                         createGroup.reset();
-                      }}>
-                      <Plus size={14} aria-hidden="true" />新建分组
+                      }}
+                    >
+                      <FolderPlus size={13} aria-hidden="true" />
+                      <span>新建分组</span>
                     </button>
+                    <button type="button" className="dataset-head-btn" aria-label="导入" title="从 TOML 导入预设" onClick={chooseImportFile}>
+                      <Upload size={13} aria-hidden="true" />
+                      <span>导入</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="dataset-head-icon-btn"
+                      aria-label={library.isFetching ? '刷新中' : '刷新'}
+                      title="刷新预设库"
+                      onClick={() => {
+                        void library.refetch();
+                        void queryClient.invalidateQueries({ queryKey: [...datasetKeys.all, 'cover'] });
+                      }}
+                      disabled={library.isFetching}
+                    >
+                      <RefreshCw size={13} aria-hidden="true" />
+                    </button>
+                    <input
+                      ref={importInputRef}
+                      className="dataset-hidden-input"
+                      type="file"
+                      accept=".toml,.txt,text/plain"
+                      aria-label="选择要导入的预设"
+                      onChange={(event) => {
+                        const file = event.target.files?.[0];
+                        event.target.value = '';
+                        void loadImportFile(file);
+                      }}
+                    />
                   </div>
-                  <p>按分组整理磁盘中的数据集蓝图。</p>
                 </div>
-                <div className="dataset-library-toolbar-actions">
-                  <div className="dataset-library-import-actions">
-                    <button type="button" onClick={chooseImportFile}>导入</button>
-                    <label className="dataset-management-toggle">
-                      <SettingSwitch
-                        aria-label="详细管理"
-                        checked={detailedManagement}
-                        onCheckedChange={(enabled) => {
-                          setDetailedManagement(enabled);
-                          try { localStorage.setItem(DATASET_DETAILED_MANAGEMENT_KEY, String(enabled)); }
-                          catch { /* Keep the setting for this session. */ }
-                        }}
-                      />
-                      <span>详细管理</span>
-                    </label>
+
+                <div className="dataset-library-filter-bar">
+                  <div className="dataset-search-box">
+                    <Search size={13} aria-hidden="true" />
+                    <input
+                      type="search"
+                      aria-label="搜索预设"
+                      value={search}
+                      onChange={(event) => setSearch(event.target.value)}
+                      placeholder="搜索名称或路径…"
+                    />
+                    {search && (
+                      <button
+                        type="button"
+                        className="dataset-search-clear"
+                        aria-label="清空预设搜索"
+                        onClick={() => setSearch('')}
+                      >
+                        <X size={13} aria-hidden="true" />
+                      </button>
+                    )}
                   </div>
-                  <button type="button" onClick={() => {
-                    void library.refetch();
-                    void queryClient.invalidateQueries({ queryKey: [...datasetKeys.all, 'cover'] });
-                  }} disabled={library.isFetching}>
-                    {library.isFetching ? '刷新中' : '刷新'}
-                  </button>
-                  <input
-                    ref={importInputRef}
-                    className="dataset-hidden-input"
-                    type="file"
-                    accept=".toml,.txt,text/plain"
-                    aria-label="选择要导入的预设"
-                    onChange={(event) => {
-                      const file = event.target.files?.[0];
-                      event.target.value = '';
-                      void loadImportFile(file);
-                    }}
-                  />
+                  <label className="dataset-management-toggle">
+                    <SettingSwitch
+                      aria-label="详细管理"
+                      checked={detailedManagement}
+                      onCheckedChange={(enabled) => {
+                        setDetailedManagement(enabled);
+                        try { localStorage.setItem(DATASET_DETAILED_MANAGEMENT_KEY, String(enabled)); }
+                        catch { /* Keep the setting for this session. */ }
+                      }}
+                    />
+                    <span>详细管理</span>
+                  </label>
                 </div>
               </div>
-
-              <label className="dataset-search">
-                <span>搜索预设</span>
-                <input
-                  type="search"
-                  value={search}
-                  onChange={(event) => setSearch(event.target.value)}
-                  placeholder="名称或路径"
-                />
-              </label>
 
               <form id="dataset-new-group-form" className="dataset-group-form" hidden={!creatingGroup} onSubmit={submitGroup}>
                 <label>

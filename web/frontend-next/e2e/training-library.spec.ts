@@ -19,10 +19,14 @@ test("training group export downloads the server archive and reports failures", 
     { id: "empty", label: "空分组", files: [] },
   ] }));
   await page.goto("/next/training");
-  await expect(page.getByRole("switch", { name: "详细管理" })).not.toBeChecked();
-  await expect(page.getByRole("button", { name: "导出分组 只读分组" })).toBeEnabled();
-  await expect(page.getByRole("button", { name: "导出分组 空分组" })).toBeDisabled();
-  const exportButton = page.getByRole("button", { name: "导出分组 Studio presets" });
+  const library = page.getByRole("complementary", { name: "训练配置库" });
+  await expect(library.getByRole("switch", { name: "详细管理" })).not.toBeChecked();
+  await expect(library.getByRole("button", { name: "导出分组 Studio presets" })).toBeEnabled();
+  await expect(library.getByRole("button", { name: "导出分组 空分组" })).toBeDisabled();
+  await library.getByRole("tab", { name: /官方模板/ }).click();
+  await expect(library.getByRole("button", { name: "导出分组 只读分组" })).toBeEnabled();
+  await library.getByRole("tab", { name: /我的配置/ }).click();
+  const exportButton = library.getByRole("button", { name: "导出分组 Studio presets" });
   const [download] = await Promise.all([page.waitForEvent("download"), exportButton.click()]);
   expect(download.suggestedFilename()).toBe("training-group.zip");
   fail = true;
@@ -144,13 +148,11 @@ test("library collapse, pointer ordering and clean save state", async ({
   await expect(save).toBeEnabled();
   await output.fill("studio-portrait");
   await expect(save).toBeDisabled();
-  const group = page.locator(".training-library-group-toggle", { hasText: "可训练方法变体" });
-  await expect(group).toHaveAttribute("aria-expanded", "false");
-  await group.click();
+  await page.getByRole("tab", { name: /官方模板/ }).click();
   await expect(
     page.locator(".training-library-item", { hasText: "LoRA variant" }),
   ).toBeVisible();
-  await group.click();
+  await page.getByRole("tab", { name: /我的配置/ }).click();
   const handle = page.getByRole("button", { name: "拖动排序 Studio portrait" });
   const target = page.getByRole("button", { name: "拖动排序 Second" });
   const start = (await handle.boundingBox())!;

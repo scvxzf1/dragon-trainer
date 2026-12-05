@@ -645,7 +645,7 @@ describe('DatasetWorkspace', () => {
     renderWorkspace();
     await screen.findByRole('heading', { name: 'alpha.toml' });
 
-    await user.click(screen.getByRole('checkbox', { name: '已关闭' }));
+    await user.click(screen.getByRole('switch', { name: '分阶段调度' }));
     const configureButton = screen.getByRole('button', { name: '配置阶段' });
     await user.click(configureButton);
     const dialog = screen.getByRole('dialog', { name: '配置分阶段调度' });
@@ -669,6 +669,7 @@ describe('DatasetWorkspace', () => {
     const user = userEvent.setup();
     renderWorkspace();
     await screen.findByRole('heading', { name: 'alpha.toml' });
+    await user.click(screen.getByRole('button', { name: '新建分组' }));
     await user.type(screen.getByRole('textbox', { name: '新分组' }), '风格');
     await user.click(screen.getByRole('button', { name: '创建' }));
 

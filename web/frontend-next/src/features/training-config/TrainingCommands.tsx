@@ -18,7 +18,6 @@ import {
   PanelLeftOpen,
   RotateCcw,
   ChevronDown,
-  MoreHorizontal,
 } from "lucide-react";
 
 function CommandPopover({
@@ -319,24 +318,7 @@ export function TrainingCommands({
           <span>TOML</span>
         </button>
         {children}
-        {editorView && (
-          <TrainingDisplayMenu
-            view={editorView.view}
-            onViewChange={editorView.changeView}
-          />
-        )}
         {!editorView && <TrainingDisplayMenu />}
-        <CommandPopover label="更多" icon={<MoreHorizontal size={16} aria-hidden="true" />}>
-          <CommandMenuItem preserveFocus onClick={() => save.mutate({ ...draft })} disabled={!dirty || locked || busy || saveConflict || Boolean(patch.error)}>
-            <Save size={15} /> 保存配置
-          </CommandMenuItem>
-          <CommandMenuItem preserveFocus onClick={() => setRawMode("edit")} disabled={dirty || !rawQuery.data || busy}>
-            <FileCode size={15} /> 编辑 TOML
-          </CommandMenuItem>
-          <CommandMenuItem preserveFocus onClick={() => preview.mutate()} disabled={!dirty || busy || Boolean(patch.error)}>
-            <FileDiff size={15} /> 预览变更
-          </CommandMenuItem>
-        </CommandPopover>
         <div className="training-launch-actions" role="group" aria-label="训练启动">
           <button
             type="button"

@@ -39,6 +39,24 @@ const LOW_FREQ_ADVANCED_KEYS = new Set([
   "persistent_data_loader_workers",
   "vae_chunk_size",
   "vae_disable_cache",
+  "lokr_use_einsum",
+  "lokr_allow_legacy_dim",
+  "lokr_factor_group_size",
+  "lokr_project_chunk_bytes",
+  "lokr_grouped_delta_backend",
+  "lokr_grouped_delta_backward_backend",
+  "router_targets",
+  "network_router_lr_scale",
+  "balance_loss_warmup_ratio",
+  "sigma_feature_dim",
+  "num_sigma_buckets",
+  "sigma_bucket_boundaries",
+  "specialize_experts_by_sigma_buckets",
+  "per_bucket_balance_weight",
+  "router_hidden_dim",
+  "router_tau",
+  "sample_ratio",
+  "velocity_direction_loss_weight",
   "cpu_offload_checkpointing",
   "unsloth_offload_checkpointing",
   "activation_memory_budget",
@@ -52,6 +70,13 @@ const LOW_FREQ_ADVANCED_KEYS = new Set([
 const PARENT_BY_CHILD: Record<string, string> = {
   min_pixels: "drop_lowres_images",
   dim_from_weights: "network_weights",
+  min_rank: "use_ortho",
+  alpha_rank_scale: "use_ortho",
+  channel_scaling_alpha: "use_ortho",
+  layer_start: "use_ortho",
+  reft_dim: "add_reft",
+  reft_alpha: "add_reft",
+  reft_layers: "add_reft",
   discrete_flow_shift: "timestep_sampling",
   min_snr_gamma: "weighting_scheme",
   p2_gamma: "weighting_scheme",
@@ -117,7 +142,6 @@ export function isScopeHiddenInApplicable(
   const { key, kind } = field;
   if (!sameTrainingValue(draft[key], baseline[key], kind)) return false;
   const family = normalizeModelFamily(draft.model_family || "anima");
-  const baseCompute = strVal(draft.base_compute, "bf16");
 
   if (key === "precision_preference") return true;
   if (key === "use_custom_down_autograd" && !boolVal(key, draft)) return true;
@@ -129,8 +153,9 @@ export function isScopeHiddenInApplicable(
   if ((key === "compile_dynamic_seq" || key === "compile_seq_bands") && family !== "anima" && !boolVal(key, draft)) {
     return true;
   }
-  if (key === "krea2_attn_fp16" && family !== "krea2_raw" && !boolVal(key, draft)) return true;
-  if (key === "nf4_dir1" && baseCompute !== "nf4" && !boolVal(key, draft)) return true;
+  if ((key === "krea2_attn_fp16" || key === "nf4_dir1") && family !== "krea2_raw" && !boolVal(key, draft)) {
+    return true;
+  }
   return false;
 }
 
@@ -150,6 +175,12 @@ function isChildConditionActive(
   if (PREVIEW_DEPENDENT_KEYS.has(key) && !previewActive) return false;
   if (key === "min_pixels") return boolVal("drop_lowres_images", draft);
   if (key === "dim_from_weights") return Boolean(strVal(draft.network_weights));
+  if (key === "min_rank" || key === "alpha_rank_scale" || key === "channel_scaling_alpha" || key === "layer_start") {
+    return boolVal("use_ortho", draft) || boolVal("use_timestep_mask", draft);
+  }
+  if (key === "reft_dim" || key === "reft_alpha" || key === "reft_layers") {
+    return boolVal("add_reft", draft);
+  }
   if (key === "discrete_flow_shift") return sampling === "shift" || sampling === "flux_shift";
   if (key === "min_snr_gamma") return weighting === "min_snr";
   if (key === "p2_gamma" || key === "p2_k") return weighting === "p2";
@@ -192,7 +223,10 @@ export function partitionClusterFields(
     const dirty = !sameTrainingValue(draft[key], baseline[key], kind);
     const overridden = defaults !== undefined && Object.hasOwn(defaults, key) && !sameTrainingValue(draft[key], defaults[key], kind);
     const availability = getAvailability(key);
-    const parentKey = PARENT_BY_CHILD[key];
+    let parentKey = PARENT_BY_CHILD[key];
+    if (parentKey === "use_ortho" && !boolVal("use_ortho", draft) && boolVal("use_timestep_mask", draft) && byKey.has("use_timestep_mask")) {
+      parentKey = "use_timestep_mask";
+    }
 
     if (parentKey && byKey.has(parentKey)) {
       if (isChildConditionActive(key, draft, availability) || dirty) {

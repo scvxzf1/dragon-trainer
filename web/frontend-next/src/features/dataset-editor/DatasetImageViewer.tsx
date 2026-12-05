@@ -1,4 +1,4 @@
-import { Copy, ImageOff, RefreshCw, X } from 'lucide-react';
+import { ChevronLeft, ChevronRight, Copy, ImageOff, RefreshCw, X } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 
@@ -10,12 +10,26 @@ type Props = {
   image: DatasetPreviewImage;
   returnFocus: HTMLElement | null;
   onClose: () => void;
+  onPrev?: () => void;
+  onNext?: () => void;
+  indexLabel?: string;
+  adjacentUrls?: string[];
 };
 
-export function DatasetImageViewer({ image, returnFocus, onClose }: Props) {
+export function DatasetImageViewer({
+  image,
+  returnFocus,
+  onClose,
+  onPrev,
+  onNext,
+  indexLabel,
+  adjacentUrls,
+}: Props) {
   const closeRef = useRef<HTMLButtonElement>(null);
   const dialogRef = useRef<HTMLElement>(null);
   const onCloseRef = useRef(onClose);
+  const navRef = useRef({ onPrev, onNext });
+  navRef.current = { onPrev, onNext };
   const [copyStatus, setCopyStatus] = useState('');
   const [imageFailed, setImageFailed] = useState(false);
   const [imageLoading, setImageLoading] = useState(true);
@@ -24,7 +38,17 @@ export function DatasetImageViewer({ image, returnFocus, onClose }: Props) {
   useEffect(() => {
     setImageFailed(false);
     setImageLoading(true);
+    setCopyStatus('');
   }, [image.url]);
+
+  useEffect(() => {
+    if (imageLoading || !adjacentUrls?.length) return;
+    for (const nextUrl of adjacentUrls) {
+      const preload = new Image();
+      preload.decoding = 'async';
+      preload.src = nextUrl;
+    }
+  }, [adjacentUrls, imageLoading]);
 
   useEffect(() => {
     onCloseRef.current = onClose;
@@ -34,9 +58,21 @@ export function DatasetImageViewer({ image, returnFocus, onClose }: Props) {
     closeRef.current?.focus();
     const handleKeyDown = (event: KeyboardEvent) => {
       trapDialogFocus(event, dialogRef.current);
-      if (event.key !== 'Escape') return;
-      event.preventDefault();
-      onCloseRef.current();
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        onCloseRef.current();
+        return;
+      }
+      if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+      const target = event.target instanceof Element ? event.target : null;
+      if (target?.closest('input, select, textarea')) return;
+      if ((event.key === 'ArrowLeft' || event.key === 'ArrowUp') && navRef.current.onPrev) {
+        event.preventDefault();
+        navRef.current.onPrev();
+      } else if ((event.key === 'ArrowRight' || event.key === 'ArrowDown') && navRef.current.onNext) {
+        event.preventDefault();
+        navRef.current.onNext();
+      }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => {
@@ -54,15 +90,24 @@ export function DatasetImageViewer({ image, returnFocus, onClose }: Props) {
     }
   }
 
+  const showStepper = Boolean(onPrev || onNext);
+
   return createPortal(
-    <div className="dataset-image-viewer-backdrop" role="presentation" onMouseDown={(event) => {
-      if (event.target === event.currentTarget) onClose();
-    }}>
+    <div
+      className="dataset-image-viewer-backdrop"
+      role="presentation"
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget) onClose();
+      }}
+    >
       <section ref={dialogRef} className="dataset-image-viewer" role="dialog" aria-modal="true" aria-labelledby="dataset-image-viewer-title">
         <header>
-          <div>
+          <div className="dataset-image-viewer-heading">
             <p className="eyebrow">图片详情</p>
-            <h3 id="dataset-image-viewer-title">{image.name}</h3>
+            <div className="dataset-image-viewer-title-row">
+              <h3 id="dataset-image-viewer-title">{image.name}</h3>
+              {indexLabel ? <span className="dataset-image-viewer-counter">{indexLabel}</span> : null}
+            </div>
           </div>
           <button ref={closeRef} type="button" className="dataset-icon-button" aria-label="关闭大图" title="关闭" onClick={onClose}>
             <X aria-hidden="true" size={18} />
@@ -70,26 +115,49 @@ export function DatasetImageViewer({ image, returnFocus, onClose }: Props) {
         </header>
         <div className="dataset-image-viewer-body">
           <div className="dataset-image-viewer-canvas" aria-busy={imageLoading}>
+            {showStepper ? (
+              <button
+                type="button"
+                className="dataset-viewer-nav dataset-viewer-nav-prev"
+                aria-label="上一张图片"
+                title="上一张图片（← / ↑）"
+                disabled={!onPrev}
+                onClick={onPrev}
+              >
+                <ChevronLeft aria-hidden="true" size={20} />
+              </button>
+            ) : null}
             {imageFailed ? (
               <div className="dataset-image-viewer-error" role="alert">
                 <ImageOff aria-hidden="true" size={30} />
                 <strong>图片加载失败</strong>
-                <button type="button" onClick={() => {
-                  setImageFailed(false);
-                  setImageLoading(true);
-                  setReloadIndex((current) => current + 1);
-                }}>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setImageFailed(false);
+                    setImageLoading(true);
+                    setReloadIndex((current) => current + 1);
+                  }}
+                >
                   <RefreshCw aria-hidden="true" size={15} />
                   重试
                 </button>
               </div>
             ) : (
               <>
+                {imageLoading && image.thumbnail_url ? (
+                  <div
+                    className="dataset-image-viewer-thumb-backdrop"
+                    style={{ backgroundImage: `url("${image.thumbnail_url.replace(/"/g, '\\"')}")` }}
+                    aria-hidden="true"
+                  />
+                ) : null}
                 {imageLoading ? <p className="dataset-image-viewer-loading" role="status" aria-live="polite">正在读取图片</p> : null}
                 <img
                   key={`${image.url}\0${reloadIndex}`}
                   src={image.url}
                   alt={image.name}
+                  decoding="async"
                   onLoad={() => setImageLoading(false)}
                   onError={() => {
                     setImageLoading(false);
@@ -98,6 +166,18 @@ export function DatasetImageViewer({ image, returnFocus, onClose }: Props) {
                 />
               </>
             )}
+            {showStepper ? (
+              <button
+                type="button"
+                className="dataset-viewer-nav dataset-viewer-nav-next"
+                aria-label="下一张图片"
+                title="下一张图片（→ / ↓）"
+                disabled={!onNext}
+                onClick={onNext}
+              >
+                <ChevronRight aria-hidden="true" size={20} />
+              </button>
+            ) : null}
           </div>
           <aside>
             <dl className="dataset-preview-details">

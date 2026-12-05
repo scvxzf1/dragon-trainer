@@ -1,4 +1,4 @@
-import { useState, type ComponentProps } from "react";
+import { useState, type ComponentProps, type ReactNode } from "react";
 import { ChevronDown, ChevronRight, CornerDownRight, SlidersHorizontal } from "lucide-react";
 import { fieldAvailability } from "./fieldCatalog";
 import { partitionClusterFields } from "./fieldHierarchy";
@@ -12,6 +12,7 @@ type Props = ComponentProps<typeof TrainingFieldEditor> & {
   view: string;
   expandedGroups?: Expansion;
   onExpandedGroupsChange?: (value: Expansion) => void;
+  groupToolbar?: (groupId: string) => ReactNode;
 };
 
 export function TrainingResourceGroups(props: Props) {
@@ -24,6 +25,7 @@ export function TrainingStageFields({
   view,
   expandedGroups,
   onExpandedGroupsChange,
+  groupToolbar,
   ...editor
 }: Props & { stage: string }) {
   const [localExpanded, setLocalExpanded] = useState<Expansion>({});
@@ -101,6 +103,7 @@ export function TrainingStageFields({
               role="region"
               aria-labelledby={`resource-heading-${stage}-${id}`}
             >
+              {groupToolbar?.(id)}
               <TrainingFieldEditor
                 {...editor}
                 fields={mainFields}

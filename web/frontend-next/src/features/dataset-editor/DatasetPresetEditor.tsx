@@ -128,62 +128,69 @@ export function DatasetPresetEditor({
 
   return (
     <form className="dataset-editor-form" onSubmit={editor.form.handleSubmit(() => editor.save())}>
-      <header className="dataset-detail-header">
-        <div>
-          <p className="eyebrow">当前预设</p>
-          <h2>{datasetPresetStem(editor.currentFile)}.toml</h2>
-          <p>{editor.currentFile}</p>
-        </div>
-        <div className="dataset-detail-status">
-          <span className="badge" data-tone={editor.readonly ? 'warning' : 'success'}>
-            {editor.readonly ? '只读' : editor.draftFile ? '未保存' : '可编辑'}
-          </span>
-          <span className="badge">{editor.hasUnsavedChanges ? '有未保存修改' : '已同步'}</span>
-          <span className="badge">{watchedStageEnabled ? '阶段调度已启用' : '阶段调度关闭'}</span>
-        </div>
-      </header>
+      <div className="dataset-sticky-chrome">
+        <header className="dataset-detail-header">
+          <div className="dataset-detail-title-row">
+            <h2>{datasetPresetStem(editor.currentFile)}.toml</h2>
+            <p>{editor.currentFile}</p>
+          </div>
+          <div className="dataset-detail-status">
+            <span className="badge" data-tone={editor.readonly ? 'warning' : 'success'}>
+              {editor.readonly ? '只读' : editor.draftFile ? '未保存' : '可编辑'}
+            </span>
+            <span className="badge" data-tone={editor.hasUnsavedChanges ? 'warning' : undefined}>
+              {editor.hasUnsavedChanges ? '有未保存修改' : '已同步'}
+            </span>
+            {watchedStageEnabled && (
+              <span className="badge" data-tone="accent">阶段调度已启用</span>
+            )}
+          </div>
+        </header>
 
-      <div className="dataset-command-bar" aria-label="预设操作">
-        <button type="button" className="secondary-command" onClick={() => openNameDialog('new')} disabled={busy}>新建</button>
-        <button type="submit" className="primary-command" disabled={!canEdit || busy || editor.saveConflict || !editor.hasUnsavedChanges}>保存</button>
-        <button type="button" className="secondary-command" onClick={() => openNameDialog('save-as')} disabled={busy}>另存</button>
-        <div className="dataset-secondary-actions" aria-label="更多预设操作">
-        <button type="button" className="secondary-command" onClick={() => openNameDialog('copy')} disabled={busy}>复制</button>
-        <button
-          type="button"
-          className="secondary-command"
-          onClick={() => onExport(editor.selectedFile)}
-          disabled={!persisted || busy || exporting}
-        >
-          {exporting ? '导出中' : '导出'}
-        </button>
-        <button type="button" className="secondary-command" onClick={() => openNameDialog('rename')} disabled={!persisted || editor.readonly || busy}>
-          重命名
-        </button>
-        <button type="button" className="secondary-command" onClick={() => setDeleteOpen(true)} disabled={!persisted || editor.readonly || busy}>
-          删除
-        </button>
-        <button type="button" className="secondary-command" onClick={() => editor.reload()} disabled={!persisted || busy}>重新读取</button>
+        <div className="dataset-command-bar" aria-label="预设操作">
+          <div className="dataset-primary-actions">
+            <button type="submit" className="primary-command" disabled={!canEdit || busy || editor.saveConflict || !editor.hasUnsavedChanges}>保存</button>
+            <button type="button" className="secondary-command" onClick={() => openNameDialog('new')} disabled={busy}>新建</button>
+            <button type="button" className="secondary-command" onClick={() => openNameDialog('save-as')} disabled={busy}>另存</button>
+          </div>
+          <div className="dataset-secondary-actions" aria-label="更多预设操作">
+            <button type="button" className="secondary-command" onClick={() => openNameDialog('copy')} disabled={busy}>复制</button>
+            <button
+              type="button"
+              className="secondary-command"
+              onClick={() => onExport(editor.selectedFile)}
+              disabled={!persisted || busy || exporting}
+            >
+              {exporting ? '导出中' : '导出'}
+            </button>
+            <button type="button" className="secondary-command" onClick={() => openNameDialog('rename')} disabled={!persisted || editor.readonly || busy}>
+              重命名
+            </button>
+            <button type="button" className="secondary-command" onClick={() => editor.reload()} disabled={!persisted || busy}>重新读取</button>
+            <button type="button" className="secondary-command dataset-delete-inline" onClick={() => setDeleteOpen(true)} disabled={!persisted || editor.readonly || busy}>
+              删除
+            </button>
+          </div>
+          <button
+            type="button"
+            className="apply-command primary-command"
+            onClick={() => {
+              applyPreset.reset();
+              onEnsureMergedConfig();
+              setApplyOpen(true);
+            }}
+            disabled={!canApply}
+            title={applyDisabledReason({
+              persisted,
+              dirty: editor.hasUnsavedChanges,
+              hasTrainingFile: Boolean(targetTrainingFile),
+              trainingFileLocked: Boolean(targetTrainingFile?.locked),
+              datasetIssue: qwenEditDatasetIssue,
+            })}
+          >
+            应用到当前训练配置
+          </button>
         </div>
-        <button
-          type="button"
-          className="apply-command primary-command"
-          onClick={() => {
-            applyPreset.reset();
-            onEnsureMergedConfig();
-            setApplyOpen(true);
-          }}
-          disabled={!canApply}
-          title={applyDisabledReason({
-            persisted,
-            dirty: editor.hasUnsavedChanges,
-            hasTrainingFile: Boolean(targetTrainingFile),
-            trainingFileLocked: Boolean(targetTrainingFile?.locked),
-            datasetIssue: qwenEditDatasetIssue,
-          })}
-        >
-          应用到当前训练配置
-        </button>
       </div>
 
       {editor.notice ? <p className="dataset-notice" role="status">{editor.notice}</p> : null}

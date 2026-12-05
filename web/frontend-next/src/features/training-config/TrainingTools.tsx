@@ -1,48 +1,46 @@
 import { useEffect, useState } from "react";
-import { Calculator, ClipboardCheck } from "lucide-react";
+import { ClipboardCheck } from "lucide-react";
 import { CommandDialog } from "../../components/CommandDialog";
 import { TrainingEstimate } from "./TrainingEstimate";
 import { TrainingPatchPreview } from "./TrainingPatchPreview";
 import { TrainingPreflightPanel } from "./TrainingPreflightPanel";
 import type { useTrainingWorkspace } from "./useTrainingWorkspace";
 
+export type TrainingToolModal = "estimate" | "validation" | null;
+
 export function TrainingTools({
   state,
+  open: controlledOpen,
+  onOpenChange,
 }: {
   state: ReturnType<typeof useTrainingWorkspace>;
+  open?: TrainingToolModal;
+  onOpenChange?: (next: TrainingToolModal) => void;
 }) {
-  const [open, setOpen] = useState<"estimate" | "validation" | null>(null);
+  const [localOpen, setLocalOpen] = useState<TrainingToolModal>(null);
+  const open = controlledOpen !== undefined ? controlledOpen : localOpen;
+  const setOpen = onOpenChange ?? setLocalOpen;
   const { preview, preflight } = state;
+
   useEffect(() => {
     if (preview.submittedAt) setOpen("validation");
   }, [preview.submittedAt]);
   useEffect(() => {
     if (preflight.submittedAt) setOpen("validation");
   }, [preflight.submittedAt]);
+
   return (
     <>
-      <div className="training-tools" aria-label="训练辅助工具">
-        <button
-          type="button"
-          className="training-tool-action"
-          title="训练量估算"
-          aria-label="训练量估算"
-          onClick={() => setOpen("estimate")}
-        >
-          <Calculator size={16} />
-          <span>训练量估算</span>
-        </button>
-        <button
-          type="button"
-          className="training-tool-action"
-          title="预览与预检"
-          aria-label="预览与预检"
-          onClick={() => setOpen("validation")}
-        >
-          <ClipboardCheck size={16} />
-          <span>预览与预检</span>
-        </button>
-      </div>
+      <button
+        type="button"
+        className="compact-tool training-validation-command"
+        title="查看变更对比与兼容预检结果"
+        aria-label="预览与预检"
+        onClick={() => setOpen("validation")}
+      >
+        <ClipboardCheck size={16} />
+        <span>变更与预检</span>
+      </button>
       {open && (
         <CommandDialog
           title={open === "estimate" ? "训练量估算" : "预览与预检"}
@@ -59,9 +57,7 @@ export function TrainingTools({
               <div className="toolbar">
                 <button
                   type="button"
-                  disabled={
-                    !state.dirty || state.busy || Boolean(state.patch.error)
-                  }
+                  disabled={!state.dirty || state.busy || Boolean(state.patch.error)}
                   onClick={() => preview.mutate()}
                 >
                   预览变更
@@ -90,9 +86,7 @@ export function TrainingTools({
                   state.setFieldView("all");
                   state.setFieldSearch(key);
                   requestAnimationFrame(() => {
-                    const field = document.getElementById(
-                      `training-field-${key}`,
-                    );
+                    const field = document.getElementById(`training-field-${key}`);
                     field?.scrollIntoView({ block: "center" });
                     const control = field?.querySelector<HTMLElement>("input, select, textarea");
                     if (control && !control.matches(":disabled")) control.focus({ preventScroll: true });

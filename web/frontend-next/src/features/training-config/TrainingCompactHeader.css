@@ -1,67 +1,176 @@
 /* Keep setup controls compact without changing the shared context bar on other pages. */
-.training-config-page .training-config-header {
-  align-items: center;
-  padding-bottom: 8px;
-  border-bottom: 0;
+@media (min-width: 801px) {
+  .next-layout[data-training-workspace="true"] > .next-content,
+  .training-config-page {
+    overflow: clip;
+  }
 }
-.training-config-header .eyebrow {
-  display: none;
+@container workspace (max-width: 1120px) {
+  .training-pill-prefix {
+    display: none;
+  }
+  .training-header-config-pill {
+    flex: 1 1 175px;
+    max-width: 300px;
+  }
+  .training-header-preset-pill {
+    flex: 0 1 200px;
+  }
 }
-.training-config-header h1 {
-  margin: 0;
-  font-size: 18px;
-}
-.training-config-header .training-readonly-badge {
-  padding: 4px 8px;
-  border-radius: 4px;
-}
-.training-config-page .training-context-bar {
-  grid-template-columns: minmax(0, 1.4fr) minmax(0, 0.8fr) minmax(0, 1fr) auto;
-  align-items: center;
-  gap: 12px;
-  margin-top: 0;
-}
-.training-config-page .training-context-bar label {
+.training-config-page .training-unified-topbar {
   display: flex;
   align-items: center;
-  min-width: 0;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+  padding: 0 0 8px;
+  border-bottom: 1px solid var(--line);
 }
-.training-config-page .training-context-bar label > span {
+.training-unified-topbar .training-header-brand {
+  display: flex;
+  align-items: center;
   flex-shrink: 0;
+  margin-right: 2px;
+}
+.training-unified-topbar .training-header-brand h1 {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
   white-space: nowrap;
 }
-.training-config-page .training-context-bar select {
-  flex: 1;
-  min-width: 0;
-  min-height: 34px;
-  height: 34px;
-}
-.training-config-page .training-context-bar > .toolbar {
+.training-unified-topbar .training-header-context {
   display: flex;
+  align-items: center;
   flex-wrap: wrap;
+  flex: 1 1 420px;
+  min-width: 0;
   gap: 8px;
+}
+.training-header-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
   min-width: 0;
-  margin: 0;
+  padding: 0 4px 0 9px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface-subtle);
+  transition: border-color 140ms ease, background-color 140ms ease;
 }
-.training-context-bar .training-model-picker {
-  flex: 1;
+.training-header-pill:hover {
+  border-color: var(--line-strong);
 }
-.training-context-bar .toolbar > a {
+.training-header-pill:focus-within {
+  border-color: var(--accent);
+  background: var(--surface);
+}
+.training-header-pill > svg {
   flex-shrink: 0;
-  font-size: 12px;
+  color: var(--muted);
 }
-.training-config-page .training-context-state {
-  grid-column: auto;
+.training-pill-prefix {
+  flex-shrink: 0;
+  color: var(--muted);
+  font-size: 11.5px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.training-header-config-pill {
+  flex: 1 1 220px;
+  max-width: 380px;
+}
+.training-header-preset-pill {
+  flex: 0 1 285px;
+}
+.training-header-pill select {
+  flex: 1;
   min-width: 0;
-  padding: 0;
+  height: 28px;
+  min-height: 28px;
+  padding: 0 24px 0 4px;
   border: 0;
-  background: transparent;
-  text-align: right;
-  font-variant-numeric: tabular-nums;
+  border-radius: 4px;
+  background-color: transparent;
+  color: var(--ink);
+  font-size: 12.5px;
+  font-weight: 600;
+  white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+  box-shadow: none;
+  cursor: pointer;
+}
+.training-header-pill select:focus,
+.training-header-pill select:focus-visible {
+  outline: none;
+  box-shadow: none;
+}
+.training-steps-pill {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  gap: 5px;
+  height: 32px;
+  min-height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--surface-subtle);
+  color: var(--ink);
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
   white-space: nowrap;
+  cursor: pointer;
+  transition: border-color 140ms ease, background-color 140ms ease, color 140ms ease;
+}
+.training-steps-pill > svg {
+  flex-shrink: 0;
+  color: var(--muted);
+}
+.training-steps-pill:hover {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.training-steps-pill:hover > svg {
+  color: var(--accent);
+}
+.training-unified-topbar > .training-readonly-badge {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.training-dirty-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 17px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: rgb(245 158 11 / 22%);
+  font-size: 10.5px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+.training-unified-topbar > .training-readonly-badge[data-dirty="true"] {
+  color: #b45309;
+  background: rgb(245 158 11 / 14%);
+  border-color: rgb(245 158 11 / 38%);
+}
+:root[data-theme="dark"] .training-unified-topbar > .training-readonly-badge[data-dirty="true"] {
+  color: #fbbf24;
+  background: rgb(245 158 11 / 18%);
+  border-color: rgb(245 158 11 / 42%);
 }
 .training-config-page .training-config-source {
   min-width: 0;
@@ -91,9 +200,9 @@
   min-height: 24px;
 }
 .training-config-page .training-command-bar {
-  gap: 5px;
-  margin-top: 8px;
-  padding: 8px 0;
+  gap: 6px;
+  margin-top: 4px;
+  padding: 6px 0;
   min-width: 0;
   flex-wrap: nowrap;
   overflow: visible;
@@ -332,36 +441,212 @@
     display: none;
   }
 }
-@container workspace (max-width: 900px) {
-  .training-config-page .training-context-bar {
-    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-    gap: 8px 12px;
-  }
-  .training-config-page .training-context-bar > .toolbar {
-    grid-column: 1;
-  }
-  .training-config-page .training-context-state {
-    grid-column: 2;
+/* Unified Editor Topbar (Stage Tabs + Search + Filter + View Menu) */
+.training-editor-topbar {
+  position: relative;
+  z-index: calc(var(--z-nav, 10) + 2);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  margin-bottom: 8px;
+  padding: 4px 6px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+}
+.training-editor-topbar > .training-stage-nav {
+  position: static;
+  flex: 0 1 auto;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  gap: 3px;
+}
+.training-editor-topbar > .training-stage-nav button {
+  flex: 0 0 auto;
+  min-height: 30px;
+  padding: 0 10px;
+  border-radius: 6px;
+  border-bottom: 0;
+  font-size: 12.5px;
+  white-space: nowrap;
+}
+.training-editor-topbar > .training-stage-nav button[data-active="true"] {
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 650;
+}
+.training-editor-topbar > .training-field-search {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex: 1 1 280px;
+  min-width: 0;
+  margin: 0;
+  gap: 6px;
+}
+.training-search-input-wrap {
+  display: flex;
+  align-items: center;
+  flex: 1 1 130px;
+  max-width: 230px;
+  min-width: 96px;
+  height: 30px;
+  padding: 0 5px 0 8px;
+  gap: 6px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface-subtle);
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+.training-search-input-wrap:focus-within {
+  border-color: var(--accent);
+  background: var(--surface);
+}
+.training-search-input-wrap > svg {
+  flex-shrink: 0;
+  color: var(--muted);
+}
+.training-search-input-wrap input {
+  flex: 1;
+  min-width: 0;
+  height: 28px;
+  min-height: 28px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--ink);
+  font-size: 12px;
+  box-shadow: none;
+}
+.training-search-input-wrap input:focus,
+.training-search-input-wrap input:focus-visible {
+  outline: none;
+  box-shadow: none;
+}
+.training-search-clear {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 20px;
+  height: 20px;
+  min-height: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+.training-search-clear:hover {
+  color: var(--ink);
+  background: rgb(100 116 139 / 14%);
+}
+.training-editor-topbar .training-field-search > select {
+  flex: 0 0 auto;
+  height: 30px;
+  min-height: 30px;
+  max-width: 116px;
+  padding: 0 24px 0 8px;
+  border-radius: 6px;
+  font-size: 12px;
+}
+.training-field-counter {
+  flex-shrink: 0;
+  padding: 0 2px;
+  color: var(--muted);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.training-editor-topbar .training-display-menu > .compact-tool {
+  height: 30px;
+  min-height: 30px;
+  padding: 0 8px;
+  font-size: 12px;
+}
+.training-editor-column[data-editor-view="groups"] .training-edit-card > header {
+  padding: 8px 12px;
+}
+.training-editor-column[data-editor-view="groups"] .training-edit-card > header .eyebrow {
+  display: none;
+}
+
+/* Contextual Model Suite Quickbar inside Input -> Models */
+.training-models-quickbar > .toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  margin: 0;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--line);
+  background: color-mix(in srgb, var(--accent-soft) 28%, var(--surface-subtle));
+}
+.training-models-quickbar .training-model-picker {
+  display: inline-flex;
+  align-items: center;
+  flex: 1 1 240px;
+  max-width: 480px;
+  min-width: 0;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 600;
+}
+.training-models-quickbar .training-model-picker > span {
+  flex-shrink: 0;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.training-models-quickbar .training-model-picker select {
+  flex: 1;
+  min-width: 0;
+  height: 30px;
+  min-height: 30px;
+  padding: 0 26px 0 8px;
+  border-radius: 6px;
+  font-size: 12px;
+}
+.training-models-quickbar .toolbar > a {
+  flex-shrink: 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--accent);
+  text-decoration: none;
+  white-space: nowrap;
+}
+.training-models-quickbar .toolbar > a:hover {
+  text-decoration: underline;
+}
+
+@container workspace (max-width: 560px) {
+  .training-header-config-pill,
+  .training-header-preset-pill {
+    flex: 1 1 100%;
+    max-width: none;
   }
 }
 @media (max-width: 800px) {
   .training-config-page .training-command-bar {
-    gap: 5px;
+    flex-wrap: nowrap;
+    gap: 3px;
   }
   .training-config-page .training-command-bar > :is(.compact-tool, .icon-button),
-  .training-config-page .training-command-bar .training-tool-action,
   .training-config-page .training-display-menu > .compact-tool {
     width: 44px;
     min-width: 44px;
     height: 44px;
+    min-height: 44px;
     padding: 0;
   }
-  .training-config-page .training-command-bar .training-tool-action span {
+  .training-config-page .training-command-bar > .compact-tool > span:not(.training-preview-icon),
+  .training-editor-topbar .training-display-menu > .compact-tool > span {
     display: none;
-  }
-  .training-config-page .training-command-bar {
-    flex-wrap: nowrap;
-    gap: 3px;
   }
   .training-config-page .training-command-bar .training-save-group,
   .training-config-page .training-command-bar .training-command-popover {
@@ -384,12 +669,6 @@
   .training-config-page .training-command-bar .training-save-group > .training-save-command > span {
     display: none;
   }
-  .training-config-page .training-command-bar .training-view-switch select {
-    min-width: 0;
-    height: 36px;
-    padding: 0 6px;
-    font-size: 12px;
-  }
   .training-launch-actions {
     flex: 0 1 auto;
     min-width: 0;
@@ -407,48 +686,9 @@
     min-width: 44px;
     padding: 0;
   }
-  .training-config-page .training-launch-actions .training-preflight-command span {
-    display: none;
-  }
+  .training-config-page .training-launch-actions .training-preflight-command span,
   .training-config-page .training-launch-actions .training-queue-command > span,
   .training-config-page .training-launch-actions .training-start-command > span {
     display: none;
-  }
-}
-@media (min-width: 801px) and (max-width: 1200px) {
-  .training-config-page .training-command-bar > .training-command-popover > .training-command-menu-trigger > span,
-  .training-config-page .training-command-bar > .training-display-menu > .compact-tool > span {
-    display: none;
-  }
-  .training-config-page .training-command-bar > .training-command-popover > .training-command-menu-trigger,
-  .training-config-page .training-command-bar > .training-display-menu > .compact-tool {
-    width: 36px;
-    min-width: 36px;
-    padding: 0;
-  }
-}
-@container workspace (max-width: 520px) {
-  .training-config-page .training-context-bar label {
-    flex-direction: column;
-    align-items: stretch;
-    gap: 4px;
-  }
-  .training-config-page .training-context-bar select {
-    flex: auto;
-    height: 40px;
-  }
-  .training-config-page .training-context-bar > label:first-of-type {
-    grid-column: 1 / -1;
-  }
-  .training-config-page .training-context-bar > .toolbar {
-    grid-column: 2;
-    grid-row: 2;
-    align-self: start;
-  }
-  .training-context-bar .toolbar > a {
-    line-height: 1;
-  }
-  .training-config-page .training-context-state {
-    grid-column: 1 / -1;
   }
 }

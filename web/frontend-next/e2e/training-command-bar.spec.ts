@@ -9,8 +9,11 @@ test("training command menus preserve core actions and dismiss accessibly", asyn
   const commandBar = page.getByRole("group", { name: "训练配置操作" });
   await expect(commandBar.getByRole("button", { name: "加入队列" })).toBeVisible();
   await expect(commandBar.getByRole("button", { name: "立即启动" })).toBeVisible();
-  await expect(commandBar.getByRole("button", { name: "运行预检测" })).toBeVisible();
+  await expect(commandBar.getByRole("button", { name: "预检" })).toBeVisible();
   await expect(commandBar.getByRole("button", { name: "保存配置" })).toBeVisible();
+  await expect(commandBar.getByRole("button", { name: "采样" })).toBeVisible();
+  await expect(commandBar.getByRole("button", { name: "预览与预检" })).toBeVisible();
+  await expect(commandBar.getByRole("button", { name: "更多" })).toHaveCount(0);
 
   const saveMenu = commandBar.getByRole("button", { name: "保存菜单" });
   await saveMenu.click();
@@ -19,13 +22,6 @@ test("training command menus preserve core actions and dismiss accessibly", asyn
   await page.keyboard.press("Escape");
   await expect(page.getByRole("menu", { name: "保存菜单" })).toHaveCount(0);
   await expect(saveMenu).toBeFocused();
-
-  const moreMenu = commandBar.getByRole("button", { name: "更多" });
-  await moreMenu.click();
-  await expect(page.getByRole("menu", { name: "更多" })).toBeVisible();
-  await expect(page.getByRole("menuitem", { name: "采样样张" })).toBeVisible();
-  await page.getByRole("heading", { name: "训练配置" }).click();
-  await expect(page.getByRole("menu", { name: "更多" })).toHaveCount(0);
 });
 
 for (const width of [800, 520, 390]) {
@@ -37,7 +33,7 @@ for (const width of [800, 520, 390]) {
 
     const layout = await page.evaluate(() => {
       const button = document.querySelector<HTMLElement>(
-        ".training-command-bar .training-display-menu > button",
+        ".training-editor-topbar .training-display-menu > button",
       );
       const bar = document.querySelector<HTMLElement>(".training-command-bar");
       return {

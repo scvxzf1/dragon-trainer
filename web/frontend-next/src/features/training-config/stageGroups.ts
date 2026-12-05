@@ -1,5 +1,6 @@
 import { CONFIG_FIELD_CATALOG, CONFIG_STAGE_META } from "./domain/config-field-catalog.js";
 import { FIELD_OPTION_LABELS } from "./domain/labels-options.js";
+import { resolveConfigAdapterKind } from "./domain/config-field-availability.js";
 import { normalizeModelFamily } from "./domain/model-family.js";
 import type { TrainingDraft, TrainingFieldSpec } from "./trainingForm";
 import { groupResourceFields, resourceSummary } from "./resourceGroups";
@@ -16,27 +17,30 @@ const TITLES: Record<string, string> = {
   captions: "标注与遮罩",
   filters: "输入筛选",
   cache: "缓存策略",
-  contract: "基础方法",
+  contract: "网络架构与变体",
   capacity: "容量与训练目标",
   "warm-start": "权重热启动",
-  adapter: "适配器变体",
-  orthogonal: "正交与时间步适配",
+  adapter: "变体专属参数",
+  orthogonal: "正交与时间步扩展 (OrthoLoRA / T-LoRA)",
+  routing: "MoE 与专家路由 (HydraLoRA)",
+  reft: "表示微调扩展 (ReFT)",
   raw: "网络额外参数",
   identity: "任务与输出名称",
   volume: "训练量与批次",
 };
 
 const CLUSTER_ORDER_OVERRIDES: Record<string, string[]> = {
-  // Keep the training capacity controls immediately below the method contract.
+  input: ["models", "dataset", "captions", "cache", "filters", "preprocess", "other"],
+  // Keep contract -> capacity -> adapter -> warm-start first (also guarded by unit tests).
   method: [
     "contract",
     "capacity",
     "adapter",
     "warm-start",
     "orthogonal",
-    "reft",
     "routing",
     "fei",
+    "reft",
     "chimera",
     "ip-adapter",
     "easycontrol",
@@ -44,6 +48,134 @@ const CLUSTER_ORDER_OVERRIDES: Record<string, string[]> = {
     "raw",
     "spd-audit",
     "other",
+  ],
+  training: [
+    "identity",
+    "volume",
+    "optimizer",
+    "loss",
+    "preview",
+    "output",
+    "regularization",
+    "observability",
+    "other",
+  ],
+};
+
+/** Curated visual field order inside each cluster so compact pairs sit together and wide text fields sit cleanly at the top or bottom. */
+const CLUSTER_FIELD_ORDER: Record<string, string[]> = {
+  models: [
+    "model_family",
+    "qwen_image_2_1_task",
+    "moss_te_quantization",
+    "pretrained_model_name_or_path",
+    "qwen3",
+    "vae",
+    "vocab_pack_path",
+  ],
+  captions: [
+    "caption_extension",
+    "caption_dropout_rate",
+    "masked_loss",
+    "use_shuffled_caption_variants",
+  ],
+  filters: ["drop_lowres_images", "min_pixels", "path_pattern"],
+  preprocess: [
+    "preprocess_memory_profile",
+    "max_data_loader_n_workers",
+    "qwen_text_encoder_cache_policy",
+    "preprocess_vae_cache_batch_size",
+    "preprocess_text_cache_batch_size",
+    "preprocess_precision_preference",
+    "dataloader_pin_memory",
+    "persistent_data_loader_workers",
+    "vae_chunk_size",
+    "vae_disable_cache",
+  ],
+  contract: ["network_module", "lora_adapter_kind", "max_token_length"],
+  capacity: ["network_dim", "network_alpha", "network_train_unet_only", "train_adaln"],
+  adapter: [
+    "dora_wd",
+    "lokr_factor",
+    "lokr_full_factor",
+    "lokr_decompose_w2",
+    "lokr_use_einsum",
+    "lokr_allow_legacy_dim",
+    "lokr_factor_group_size",
+    "lokr_project_chunk_bytes",
+    "lokr_grouped_delta_backend",
+    "lokr_grouped_delta_backward_backend",
+    "vera_d_initial",
+    "vera_projection_prng_key",
+    "vera_save_projection",
+  ],
+  orthogonal: [
+    "use_ortho",
+    "use_timestep_mask",
+    "min_rank",
+    "alpha_rank_scale",
+    "channel_scaling_alpha",
+    "layer_start",
+  ],
+  routing: [
+    "use_moe_style",
+    "num_experts",
+    "router_source",
+    "route_per_layer",
+    "balance_loss_weight",
+    "network_router_lr_scale",
+    "balance_loss_warmup_ratio",
+    "router_targets",
+    "sigma_feature_dim",
+    "num_sigma_buckets",
+    "specialize_experts_by_sigma_buckets",
+    "per_bucket_balance_weight",
+    "router_hidden_dim",
+    "router_tau",
+    "sigma_bucket_boundaries",
+  ],
+  volume: [
+    "max_train_epochs",
+    "max_train_steps",
+    "train_batch_size",
+    "gradient_accumulation_steps",
+    "sample_ratio",
+  ],
+  optimizer: [
+    "optimizer_type",
+    "learning_rate",
+    "lr_scheduler",
+    "lr_warmup_steps",
+    "weight_decay",
+    "optimizer_args",
+  ],
+  preview: [
+    "sample_prompts",
+    "sample_every_n_steps",
+    "sample_every_n_epochs",
+    "sample_at_first",
+    "seed",
+    "sample_sampler",
+    "sample_vae_decode",
+    "qwen_sample_swap_mode",
+    "qwen_sample_blocks_to_swap",
+  ],
+  output: [
+    "output_dir",
+    "save_model_as",
+    "save_precision",
+    "save_every_n_epochs",
+    "save_every_n_steps",
+    "save_last_n_epochs",
+    "checkpointing_epochs",
+    "checkpointing_last_n_epochs",
+  ],
+  observability: [
+    "log_with",
+    "log_every_n_steps",
+    "use_cmmd",
+    "ip_diagnostics_epochs",
+    "logging_dir",
   ],
 };
 
@@ -62,6 +194,15 @@ function formatLearningRate(value: unknown): string {
   const num = Number(value);
   if (!Number.isFinite(num) || num <= 0) return String(value ?? "未设置");
   return num < 0.001 ? num.toExponential(1).replace(/\.0e/, "e") : String(num);
+}
+
+function fieldOrderRank(clusterId: string, key: string): number {
+  const custom = CLUSTER_FIELD_ORDER[clusterId];
+  if (custom) {
+    const idx = custom.indexOf(key);
+    if (idx >= 0) return idx * 10;
+  }
+  return (CONFIG_FIELD_CATALOG[key]?.siblingOrder ?? 999) + 1000;
 }
 
 export function groupStageFields(stage: string, fields: TrainingFieldSpec[]) {
@@ -91,11 +232,7 @@ export function groupStageFields(stage: string, fields: TrainingFieldSpec[]) {
       title: TITLES[id] || label,
       fields: fields
         .filter((field) => owner(field.key) === id)
-        .sort(
-          (a, b) =>
-            (CONFIG_FIELD_CATALOG[a.key]?.siblingOrder ?? 0) -
-            (CONFIG_FIELD_CATALOG[b.key]?.siblingOrder ?? 0),
-        ),
+        .sort((a, b) => fieldOrderRank(id, a.key) - fieldOrderRank(id, b.key)),
     }))
     .filter((group) => group.fields.length > 0);
 }
@@ -103,6 +240,7 @@ export function groupStageFields(stage: string, fields: TrainingFieldSpec[]) {
 export function stageSummary(stage: string, id: string, draft: TrainingDraft): string {
   if (stage === "resources" || id === "preprocess") return resourceSummary(id, draft);
   const family = normalizeModelFamily(draft.model_family || "anima");
+  const adapterKind = resolveConfigAdapterKind(draft);
   switch (id) {
     case "models": {
       const familyLabel = FIELD_OPTION_LABELS.model_family?.[family] || String(draft.model_family || "Anima");
@@ -122,7 +260,9 @@ export function stageSummary(stage: string, id: string, draft: TrainingDraft): s
     }
     case "filters": {
       const parts: string[] = [];
-      if (String(draft.path_pattern ?? "").trim()) parts.push(`匹配 ${draft.path_pattern}`);
+      if (String(draft.path_pattern ?? "").trim() && String(draft.path_pattern) !== "*") {
+        parts.push(`匹配 ${draft.path_pattern}`);
+      }
       if (isOn(draft.drop_lowres_images)) parts.push(`≥ ${draft.min_pixels || 0} px`);
       return parts.length ? parts.join(" · ") : "默认不过滤";
     }
@@ -136,8 +276,8 @@ export function stageSummary(stage: string, id: string, draft: TrainingDraft): s
     }
     case "contract": {
       const mod = String(draft.network_module || "networks.lora_anima");
-      const adapter = String(draft.lora_adapter_kind || "lora").toUpperCase();
-      return mod === "networks.lora_anima" ? `${adapter} 适配器` : mod.split(".").pop() || mod;
+      if (mod !== "networks.lora_anima") return FIELD_OPTION_LABELS.network_module?.[mod] || mod.split(".").pop() || mod;
+      return FIELD_OPTION_LABELS.lora_adapter_kind?.[adapterKind] || `${adapterKind.toUpperCase()} 适配器`;
     }
     case "capacity": {
       if (isOn(draft.dim_from_weights) && String(draft.network_weights ?? "").trim()) {
@@ -147,6 +287,26 @@ export function stageSummary(stage: string, id: string, draft: TrainingDraft): s
       if (isOn(draft.train_adaln)) parts.push("AdaLN");
       return parts.join(" · ");
     }
+    case "adapter": {
+      if (adapterKind === "lokr") return `LoKr · factor ${draft.lokr_factor ?? 8}`;
+      if (adapterKind === "vera") return `VeRA · d=${draft.vera_d_initial ?? 0.1}`;
+      return isOn(draft.dora_wd) ? "DoRA 已启用" : "DoRA 关闭";
+    }
+    case "orthogonal": {
+      const active: string[] = [];
+      if (isOn(draft.use_ortho)) active.push("OrthoLoRA");
+      if (isOn(draft.use_timestep_mask)) active.push("T-LoRA");
+      return active.length ? `已启用 ${active.join(" + ")}` : "未启用";
+    }
+    case "routing": {
+      const moe = String(draft.use_moe_style ?? "false");
+      if (["", "false", "none", "off", "0"].includes(moe.toLowerCase())) return "未启用 MoE";
+      return `${moe} · ${draft.num_experts ?? 4} 专家 · ${draft.router_source ?? "sigma"}`;
+    }
+    case "reft":
+      return isOn(draft.add_reft) ? `已启用 · dim ${draft.reft_dim ?? 32}` : "未启用";
+    case "chimera":
+      return isOn(draft.use_chimera_hydra) ? "已启用双池路由" : "未启用";
     case "warm-start": {
       const stem = shortStem(draft.network_weights);
       return stem ? `继续自 ${stem}` : "从零初始化";
@@ -222,9 +382,9 @@ export function stageGroupDefaultOpen(stage: string, id: string) {
   return (
     (
       {
-        input: ["models", "dataset"],
-        method: ["contract", "capacity"],
-        training: ["identity", "volume"],
+        input: ["models", "dataset", "captions"],
+        method: ["contract", "capacity", "adapter", "ip-adapter", "easycontrol", "soft-tokens"],
+        training: ["identity", "volume", "optimizer"],
         resources: ["compute"],
       } as Record<string, string[]>
     )[stage]?.includes(id) || false

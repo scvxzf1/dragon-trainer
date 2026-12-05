@@ -1,14 +1,15 @@
 import { useSortable } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
-import { ArrowDown, ArrowUp, Images, GripVertical } from 'lucide-react';
-import { useEffect, useState, type KeyboardEvent } from 'react';
-import type { FieldPath, UseFormReturn } from 'react-hook-form';
+import { ArrowDown, ArrowUp, GripVertical, Images, Trash2 } from 'lucide-react';
+import { type KeyboardEvent } from 'react';
+import { useWatch, type Control, type FieldPath, type UseFormReturn } from 'react-hook-form';
 
 import { SettingSwitch } from '../../components/SettingSwitch';
 import type { DatasetFormValues } from './datasetForm';
-import { DatasetSettingsFields } from './DatasetSettingsFields';
+import { DatasetExperimentalSection } from './DatasetExperimentalSection';
 import { DatasetFieldLabel } from './DatasetFieldLabel';
 import { DatasetMaskFields } from './DatasetMaskFields';
+import { DatasetSettingsFields } from './DatasetSettingsFields';
 import { DatasetSourcePathField } from './DatasetSourcePathField';
 
 type Props = {
@@ -27,6 +28,56 @@ type Props = {
   onRemove: () => void;
   onCopyExperimental: (sourceId: string, targetIds: string[]) => void;
 };
+
+const MASK_BADGE_LABELS: Record<string, string> = {
+  external: '外部蒙版',
+  embedded: 'Alpha 蒙版',
+  auto: '自动蒙版',
+};
+
+function buildAdvancedBadges(
+  row: DatasetFormValues['datasets'][number],
+  defaults: DatasetFormValues['defaults'],
+): string[] {
+  const badges: string[] = [];
+  if (row.mask_mode && row.mask_mode !== 'none') {
+    badges.push(MASK_BADGE_LABELS[row.mask_mode] || '蒙版已开启');
+  }
+  if (row.nl_tag_mix?.enabled) badges.push('NL/Tag 混合');
+  if (row.trigger_clone?.enabled) badges.push('触发词克隆');
+  const s = row.settings;
+  const hasOverride = s && (
+    s.resolution !== defaults.resolution
+    || s.batch_size !== defaults.batch_size
+    || s.prior_loss_weight !== defaults.prior_loss_weight
+    || s.enable_bucket !== defaults.enable_bucket
+    || s.min_bucket_reso !== defaults.min_bucket_reso
+    || s.max_bucket_reso !== defaults.max_bucket_reso
+    || s.caption_extension !== defaults.caption_extension
+    || s.caption_source_mode !== defaults.caption_source_mode
+  );
+  if (hasOverride) badges.push('子集参数覆写');
+  return badges;
+}
+
+function AdvancedSummaryBadges({
+  control,
+  index,
+}: {
+  control: Control<DatasetFormValues>;
+  index: number;
+}) {
+  const row = useWatch({ control, name: `datasets.${index}` });
+  const defaults = useWatch({ control, name: 'defaults' });
+  const badges = row && defaults ? buildAdvancedBadges(row, defaults) : [];
+  return (
+    <span className="dataset-advanced-badges">
+      {badges.length > 0
+        ? badges.map((badge) => <em key={badge}>{badge}</em>)
+        : <small>蒙版 · 子集覆写 · 实验规则</small>}
+    </span>
+  );
+}
 
 export function SortableDatasetSubset({
   form,
@@ -50,7 +101,9 @@ export function SortableDatasetSubset({
     transition: sortable.transition,
   };
   const path = (key: string) => `datasets.${index}.${key}` as FieldPath<DatasetFormValues>;
-  const row = form.watch(`datasets.${index}`);
+  const editRole = useWatch({ control: form.control, name: `datasets.${index}.edit_role` }) || 'normal';
+  const isReg = Boolean(useWatch({ control: form.control, name: `datasets.${index}.is_reg` }));
+  const recursive = Boolean(useWatch({ control: form.control, name: `datasets.${index}.recursive` }));
 
   function revalidatePairs() {
     if (form.formState.errors.datasets) queueMicrotask(() => void form.trigger('datasets'));
@@ -80,72 +133,94 @@ export function SortableDatasetSubset({
       data-dragging={sortable.isDragging}
       onFocusCapture={onSelect}
     >
-      <legend className="dataset-row-legend">
-        <span>子集 {index + 1}</span>
-        {onOpenWorkbench && <button
-          type="button"
-          aria-label={`打开子集 ${index + 1} 图片工作台`}
-          title={workbenchDisabled ? '请先保存当前预设，并确保没有未保存修改' : '打开此子集的图片工作台'}
-          disabled={workbenchDisabled}
-          onClick={onOpenWorkbench}
-        >
-          <Images aria-hidden="true" size={15} />
-          图片工作台
-        </button>}
-      </legend>
+      <legend className="sr-only">子集 {index + 1}</legend>
+
       <div className="dataset-row-heading">
         <div className="dataset-row-tools">
-        <div className="dataset-row-order-controls">
-          <button
-            ref={sortable.setActivatorNodeRef}
-            type="button"
-            className="dataset-sort-button dataset-drag-handle"
-            aria-label={`拖动排序子集 ${index + 1}`}
-            title={rowCount <= 1 ? '至少两个子集时可排序' : '拖动、键盘拖放或 Alt+方向键排序'}
-            disabled={disabled || rowCount <= 1}
-            {...sortable.attributes}
-            {...sortable.listeners}
-            onKeyDown={handleSortKey}
-          >
-            <GripVertical size={15} aria-hidden="true" />
-          </button>
-          <button type="button" className="dataset-sort-button" aria-label={`上移子集 ${index + 1}`} disabled={disabled || index <= 0} onClick={() => onMove(index - 1)}>
-            <ArrowUp size={15} aria-hidden="true" />
-          </button>
-          <button type="button" className="dataset-sort-button" aria-label={`下移子集 ${index + 1}`} disabled={disabled || index >= rowCount - 1} onClick={() => onMove(index + 1)}>
-            <ArrowDown size={15} aria-hidden="true" />
+          <div className="dataset-row-order-controls">
+            <button
+              ref={sortable.setActivatorNodeRef}
+              type="button"
+              className="dataset-sort-button dataset-drag-handle"
+              aria-label={`拖动排序子集 ${index + 1}`}
+              title={rowCount <= 1 ? '至少两个子集时可排序' : '拖动、键盘拖放或 Alt+方向键排序'}
+              disabled={disabled || rowCount <= 1}
+              {...sortable.attributes}
+              {...sortable.listeners}
+              onKeyDown={handleSortKey}
+            >
+              <GripVertical size={14} aria-hidden="true" />
+            </button>
+            <button type="button" className="dataset-sort-button" aria-label={`上移子集 ${index + 1}`} disabled={disabled || index <= 0} onClick={() => onMove(index - 1)}>
+              <ArrowUp size={14} aria-hidden="true" />
+            </button>
+            <button type="button" className="dataset-sort-button" aria-label={`下移子集 ${index + 1}`} disabled={disabled || index >= rowCount - 1} onClick={() => onMove(index + 1)}>
+              <ArrowDown size={14} aria-hidden="true" />
+            </button>
+          </div>
+
+          <strong className="dataset-subset-badge">子集 {index + 1}</strong>
+
+          <div className="dataset-setting-field dataset-role-inline">
+            <DatasetFieldLabel htmlFor={path('edit_role')} field="edit_role" label="子集角色" />
+            <select
+              id={path('edit_role')}
+              disabled={disabled}
+              {...form.register(path('edit_role'), {
+                onChange: () => {
+                  form.setValue(`datasets.${index}.is_reg`, false, { shouldDirty: true, shouldValidate: true });
+                  revalidatePairs();
+                },
+              })}
+            >
+              <option value="normal">普通数据集</option>
+              <option value="before">编辑前</option>
+              <option value="after">编辑后</option>
+            </select>
+          </div>
+
+          {editRole === 'normal' && (
+            <div className="dataset-setting-field dataset-checkbox-field dataset-reg-inline">
+              <SettingSwitch
+                id={path('is_reg')}
+                aria-label="正则数据"
+                disabled={disabled}
+                checked={isReg}
+                onCheckedChange={(checked) => form.setValue(path('is_reg'), checked, { shouldDirty: true, shouldValidate: true })}
+              />
+              <DatasetFieldLabel htmlFor={path('is_reg')} field="is_reg" label="正则数据" />
+            </div>
+          )}
+        </div>
+
+        <div className="dataset-row-header-actions">
+          {onOpenWorkbench && (
+            <button
+              type="button"
+              className="dataset-workbench-button"
+              aria-label={`打开子集 ${index + 1} 图片工作台`}
+              title={workbenchDisabled ? '请先保存当前预设，并确保没有未保存修改' : '进入图片预览、手动蒙版与打标工作台'}
+              disabled={workbenchDisabled}
+              onClick={onOpenWorkbench}
+            >
+              <Images aria-hidden="true" size={14} />
+              <span>图片工作台</span>
+            </button>
+          )}
+          <button type="button" className="danger-command dataset-remove-subset" onClick={onRemove} disabled={disabled || rowCount <= 1}>
+            <Trash2 size={13} aria-hidden="true" />
+            <span>删除子集</span>
           </button>
         </div>
-        <div className="dataset-setting-field">
-          <DatasetFieldLabel htmlFor={path('edit_role')} field="edit_role" label="子集角色" />
-          <select id={path('edit_role')} disabled={disabled} {...form.register(path('edit_role'), {
-            onChange: () => {
-              form.setValue(`datasets.${index}.is_reg`, false, { shouldDirty: true, shouldValidate: true });
-              revalidatePairs();
-            },
-          })}>
-            <option value="normal">非编辑（普通数据集）</option>
-            <option value="before">编辑前</option>
-            <option value="after">编辑后</option>
-          </select>
-        </div>
-        {row.edit_role === 'normal' && <div className="dataset-setting-field dataset-checkbox-field">
-          <SettingSwitch id={path('is_reg')} aria-label="正则数据" disabled={disabled}
-                checked={Boolean(form.watch(path('is_reg')))}
-                onCheckedChange={(checked) => form.setValue(path('is_reg'), checked, { shouldDirty: true, shouldValidate: true })} />
-          <DatasetFieldLabel htmlFor={path('is_reg')} field="is_reg" label="正则数据" />
-        </div>}
-        </div>
-        <button type="button" className="danger-command" onClick={onRemove} disabled={disabled || rowCount <= 1}>
-          删除子集
-        </button>
       </div>
 
-      {row.edit_role !== 'normal' && <div className="dataset-setting-field dataset-wide-field">
-        <DatasetFieldLabel htmlFor={path('edit_pair_id')} field="edit_pair_id" label="配对编号或名称" />
-        <input id={path('edit_pair_id')} disabled={disabled} {...form.register(path('edit_pair_id'), { onChange: revalidatePairs })} placeholder="例如：1" />
-        <FieldError form={form} path={path('edit_pair_id')} />
-      </div>}
+      {editRole !== 'normal' && (
+        <div className="dataset-setting-field dataset-wide-field">
+          <DatasetFieldLabel htmlFor={path('edit_pair_id')} field="edit_pair_id" label="配对编号或名称" />
+          <input id={path('edit_pair_id')} disabled={disabled} {...form.register(path('edit_pair_id'), { onChange: revalidatePairs })} placeholder="例如：1" />
+          <FieldError form={form} path={path('edit_pair_id')} />
+        </div>
+      )}
 
       <DatasetSourcePathField
         form={form}
@@ -153,128 +228,72 @@ export function SortableDatasetSubset({
         helpField="source_dir"
         onImageCount={onImageCount}
         disabled={disabled}
-        label={row.edit_role === 'before' ? '编辑前图片目录' : row.edit_role === 'after' ? '目标图原始目录（编辑后）' : '原始图片目录'}
+        label={editRole === 'before' ? '编辑前图片目录' : editRole === 'after' ? '目标图原始目录（编辑后）' : '原始图片目录'}
       />
-      {row.edit_role !== 'before' && <>
-      <div className="dataset-setting-field">
-        <DatasetFieldLabel htmlFor={path('image_dir')} field="image_dir" label={row.edit_role === 'after' ? '目标图训练目录（编辑后）' : '处理图片目录'} />
-        <input id={path('image_dir')} disabled={disabled} {...form.register(path('image_dir'))} />
-      </div>
-      <div className="dataset-setting-field">
-        <DatasetFieldLabel htmlFor={path('cache_dir')} field="cache_dir" label="缓存目录" />
-        <input id={path('cache_dir')} disabled={disabled} {...form.register(path('cache_dir'))} />
-      </div>
-      <div className="dataset-row-basics dataset-wide-field">
-      <div className="dataset-setting-field">
-        <DatasetFieldLabel htmlFor={path('num_repeats')} field="num_repeats" label="重复次数" />
-        <input id={path('num_repeats')} disabled={disabled} type="number" min="1" {...form.register(path('num_repeats'), { valueAsNumber: true })} />
-        <FieldError form={form} path={path('num_repeats')} />
-      </div>
-      <div className="dataset-setting-field">
-        <DatasetFieldLabel htmlFor={path('path_pattern')} field="path_pattern" label="路径筛选" />
-        <input id={path('path_pattern')} disabled={disabled} {...form.register(path('path_pattern'))} placeholder="*" />
-        <FieldError form={form} path={path('path_pattern')} />
-      </div>
-      <div className="dataset-setting-field dataset-checkbox-field">
-        <SettingSwitch id={path('recursive')} aria-label="递归扫描子目录" disabled={disabled}
-                checked={Boolean(form.watch(path('recursive')))}
-                onCheckedChange={(checked) => form.setValue(path('recursive'), checked, { shouldDirty: true, shouldValidate: true })} />
-        <DatasetFieldLabel htmlFor={path('recursive')} field="recursive" label="递归扫描子目录" />
-      </div>
-      </div>
 
-      <details className="dataset-row-advanced dataset-wide-field">
-        <summary>高级规则</summary>
-        <DatasetMaskFields form={form} index={index} disabled={disabled} />
-        <DatasetSettingsFields form={form} prefix={`datasets.${index}.settings`} disabled={disabled} />
-        <section className="dataset-experimental-settings">
-          <h4>实验规则</h4>
-          <div>
-            <div className="dataset-setting-field dataset-checkbox-field">
-              <SettingSwitch id={path('nl_tag_mix.enabled')} aria-label="NL/Tag 标签混合" disabled={disabled}
-                checked={Boolean(form.watch(path('nl_tag_mix.enabled')))}
-                onCheckedChange={(checked) => form.setValue(path('nl_tag_mix.enabled'), checked, { shouldDirty: true, shouldValidate: true })} />
-              <DatasetFieldLabel htmlFor={path('nl_tag_mix.enabled')} field="nl_tag_mix_enabled" label="NL/Tag 标签混合" />
+      {editRole !== 'before' && (
+        <>
+          <div className="dataset-row-basics dataset-wide-field">
+            <div className="dataset-setting-field">
+              <DatasetFieldLabel htmlFor={path('num_repeats')} field="num_repeats" label="重复次数" />
+              <input id={path('num_repeats')} disabled={disabled} type="number" min="1" {...form.register(path('num_repeats'), { valueAsNumber: true })} />
+              <FieldError form={form} path={path('num_repeats')} />
             </div>
             <div className="dataset-setting-field">
-              <DatasetFieldLabel htmlFor={path('nl_tag_mix.tag_ratio')} field="tag_ratio" label="Tag 占比" />
-              <input id={path('nl_tag_mix.tag_ratio')} disabled={disabled} type="number" min="0" max="1" step="0.05" {...form.register(path('nl_tag_mix.tag_ratio'), { valueAsNumber: true })} />
-              <FieldError form={form} path={path('nl_tag_mix.tag_ratio')} />
+              <DatasetFieldLabel htmlFor={path('path_pattern')} field="path_pattern" label="路径筛选" />
+              <input id={path('path_pattern')} disabled={disabled} {...form.register(path('path_pattern'))} placeholder="*" />
+              <FieldError form={form} path={path('path_pattern')} />
             </div>
             <div className="dataset-setting-field dataset-checkbox-field">
-              <SettingSwitch id={path('trigger_clone.enabled')} aria-label="触发词图像复制" disabled={disabled}
-                checked={Boolean(form.watch(path('trigger_clone.enabled')))}
-                onCheckedChange={(checked) => form.setValue(path('trigger_clone.enabled'), checked, { shouldDirty: true, shouldValidate: true })} />
-              <DatasetFieldLabel htmlFor={path('trigger_clone.enabled')} field="trigger_clone_enabled" label="触发词图像复制" />
-            </div>
-            <div className="dataset-setting-field">
-              <DatasetFieldLabel htmlFor={path('trigger_clone.prompt')} field="trigger_clone_prompt" label="触发词" />
-              <input id={path('trigger_clone.prompt')} {...form.register(path('trigger_clone.prompt'))} placeholder="my_character_token" disabled={disabled || !row.trigger_clone.enabled} />
-              <FieldError form={form} path={path('trigger_clone.prompt')} />
-            </div>
-            <div className="dataset-setting-field">
-              <DatasetFieldLabel htmlFor={path('trigger_clone.num_repeats')} field="trigger_clone_num_repeats" label="复制循环次数" />
-              <input id={path('trigger_clone.num_repeats')} type="number" min="1" {...form.register(path('trigger_clone.num_repeats'), { valueAsNumber: true })} disabled={disabled || !row.trigger_clone.enabled} />
-              <FieldError form={form} path={path('trigger_clone.num_repeats')} />
+              <SettingSwitch
+                id={path('recursive')}
+                aria-label="递归扫描子目录"
+                disabled={disabled}
+                checked={recursive}
+                onCheckedChange={(checked) => form.setValue(path('recursive'), checked, { shouldDirty: true, shouldValidate: true })}
+              />
+              <DatasetFieldLabel htmlFor={path('recursive')} field="recursive" label="递归扫描子目录" />
             </div>
           </div>
-        </section>
-        <ExperimentalScope
-          fieldId={fieldId}
-          fieldIds={fieldIds}
-          disabled={disabled}
-          onApply={(targets) => onCopyExperimental(fieldId, targets)}
-        />
-      </details>
-      </>}
-    </fieldset>
-  );
-}
 
-function ExperimentalScope({
-  fieldId,
-  fieldIds,
-  disabled,
-  onApply,
-}: {
-  fieldId: string;
-  fieldIds: string[];
-  disabled: boolean;
-  onApply: (targets: string[]) => void;
-}) {
-  const candidates = fieldIds.filter((id) => id !== fieldId);
-  const [selected, setSelected] = useState<string[]>([]);
+          <div className="dataset-row-derived dataset-wide-field">
+            <div className="dataset-setting-field">
+              <DatasetFieldLabel htmlFor={path('image_dir')} field="image_dir" label={editRole === 'after' ? '目标图训练目录（编辑后）' : '处理图片目录'} />
+              <input id={path('image_dir')} disabled={disabled} {...form.register(path('image_dir'))} />
+            </div>
+            <div className="dataset-setting-field">
+              <DatasetFieldLabel htmlFor={path('cache_dir')} field="cache_dir" label="缓存目录" />
+              <input id={path('cache_dir')} disabled={disabled} {...form.register(path('cache_dir'))} />
+            </div>
+          </div>
 
-  useEffect(() => {
-    setSelected((current) => current.filter((id) => candidates.includes(id)));
-  }, [fieldIds.join('|')]);
-
-  if (!candidates.length) return null;
-  return (
-    <section className="dataset-experimental-scope">
-      <h4>实验规则生效范围</h4>
-      <div>
-        {candidates.map((id) => {
-          const targetIndex = fieldIds.indexOf(id);
-          return (
-            <label className="dataset-checkbox-field" key={id}>
-              <SettingSwitch
-                aria-label={`子集 ${targetIndex + 1}`}
+          <details className="dataset-row-advanced dataset-wide-field">
+            <summary>
+              <span className="dataset-advanced-title">高级规则</span>
+              <AdvancedSummaryBadges control={form.control} index={index} />
+            </summary>
+            <div className="dataset-row-advanced-body">
+              <DatasetMaskFields form={form} index={index} disabled={disabled} />
+              <div className="dataset-subset-overrides">
+                <header className="dataset-overrides-header">
+                  <h4>子集参数覆写</h4>
+                  <span>仅作用于当前子集，默认继承上方全局训练参数</span>
+                </header>
+                <DatasetSettingsFields form={form} prefix={`datasets.${index}.settings`} disabled={disabled} />
+              </div>
+              <DatasetExperimentalSection
+                form={form}
+                index={index}
+                fieldId={fieldId}
+                fieldIds={fieldIds}
                 disabled={disabled}
-                checked={selected.includes(id)}
-                onCheckedChange={(checked) => setSelected((current) => (
-                  checked ? [...current, id] : current.filter((item) => item !== id)
-                ))}
+                onCopyExperimental={onCopyExperimental}
               />
-              <span>子集 {targetIndex + 1}</span>
-            </label>
-          );
-        })}
-        <button type="button" disabled={disabled || !selected.length} onClick={() => onApply(selected)}>
-          应用到所选子集
-        </button>
-      </div>
-    </section>
+            </div>
+          </details>
+        </>
+      )}
+    </fieldset>
   );
 }
 

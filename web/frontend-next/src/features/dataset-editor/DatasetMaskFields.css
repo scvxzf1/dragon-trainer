@@ -12,6 +12,12 @@
   min-width: 0;
 }
 
+@container dataset-detail (max-width: 580px) {
+  .dataset-settings-group.dataset-mask-settings > div {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
 @media (max-width: 600px) {
   .dataset-settings-group.dataset-mask-settings > div {
     grid-template-columns: minmax(0, 1fr);

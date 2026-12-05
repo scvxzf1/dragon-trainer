@@ -267,11 +267,11 @@ function SortablePresetRow({
         <span className="dataset-preset-title">
           <strong>{name}</strong>
           {preset.readonly ? <span className="badge">只读</span> : null}
+          <span className="dataset-preset-summary">
+            {preset.summary?.dataset_count ?? 0} 组 · 重复 {preset.summary?.repeat_total ?? 0}
+          </span>
         </span>
         <span className="dataset-preset-path">{preset.path}</span>
-        <span className="dataset-preset-summary">
-          {preset.summary?.dataset_count ?? 0} 组 · 重复 {preset.summary?.repeat_total ?? 0}
-        </span>
       </button>
       {detailedManagement && movable ? (
         <div className="dataset-preset-order-controls" aria-label={`${name} 排序与分组`}>

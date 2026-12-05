@@ -11,7 +11,10 @@ from web.services.config.raw_files import load_raw_file, load_raw_file_snapshot
 
 from library.models.family_registry import model_family_capability_catalog
 from web.services.config.dataset_cover import dataset_cover
-from web.services.config.dataset_preview_thumbnail import render_dataset_preview_thumbnail
+from web.services.config.dataset_preview_thumbnail import (
+    parse_thumbnail_size,
+    render_dataset_preview_thumbnail,
+)
 from web.services.config_service import (
     apply_dataset_preset_to_training_config,
     create_config_file_group,
@@ -392,22 +395,33 @@ async def handle_dataset_preset_image(request: web.Request) -> web.StreamRespons
     source = request.query.get("source", "training")
     try:
         dataset_index = int(request.query.get("dataset_index", "0") or 0)
-        path = resolve_dataset_preview_image(file, dataset_index, image, source=source)
+        path = await asyncio.to_thread(
+            resolve_dataset_preview_image, file, dataset_index, image, source=source
+        )
     except FileNotFoundError as e:
         return web.json_response({"ok": False, "error": str(e)}, status=404)
     except Exception as e:
         return web.json_response({"ok": False, "error": str(e)}, status=403)
-    return web.FileResponse(path)
+    headers = {"Cache-Control": "private, max-age=86400"} if request.query.get("v") else None
+    return web.FileResponse(path, headers=headers)
 
 
 async def handle_dataset_preset_thumbnail(request: web.Request) -> web.StreamResponse:
     file = request.query.get("file", "")
     image = request.query.get("image", "")
     source = request.query.get("source", "training")
+    raw_w = request.query.get("w")
+    raw_h = request.query.get("h")
     try:
         dataset_index = int(request.query.get("dataset_index", "0") or 0)
-        path = resolve_dataset_preview_image(file, dataset_index, image, source=source)
-        thumbnail = await asyncio.to_thread(render_dataset_preview_thumbnail, path)
+
+        def _load_thumb():
+            path = resolve_dataset_preview_image(file, dataset_index, image, source=source)
+            if raw_w is not None or raw_h is not None:
+                return render_dataset_preview_thumbnail(path, size=parse_thumbnail_size(raw_w, raw_h))
+            return render_dataset_preview_thumbnail(path)
+
+        thumbnail = await asyncio.to_thread(_load_thumb)
     except FileNotFoundError as e:
         return web.json_response({"ok": False, "error": str(e)}, status=404)
     except ValueError as e:

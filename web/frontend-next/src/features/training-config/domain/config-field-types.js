@@ -37,6 +37,8 @@ const BOOLEAN_METHOD_DEFAULTS = Object.freeze({
     lora_fp32_compute: false,
     ortho_centered_gate: false,
     chimera_centered_gate: false,
+    nf4_dir1: false,
+    krea2_attn_fp16: false,
 });
 
 const BOOLEAN_DEFAULTS = Object.freeze({
@@ -61,7 +63,29 @@ const NUMBER_CONFIG_KEYS = new Set([
     'network_router_lr_scale',
     'num_experts',
     'save_every_n_epochs',
+    'save_every_n_steps',
     'sigma_feature_dim',
+    'lr_warmup_steps',
+    'weight_decay',
+    'prior_loss_weight',
+    'log_every_n_steps',
+    'gradient_flow_probe_every_n_steps',
+    'gradient_flow_probe_dense_steps',
+    'max_train_epochs',
+    'sample_every_n_epochs',
+    'sample_every_n_steps',
+    'layer_start',
+    'per_bucket_balance_weight',
+    'router_hidden_dim',
+    'router_tau',
+    'fei_feature_dim',
+    'fei_sigma_low_div',
+    'fera_num_bands',
+    'fera_fecl_weight',
+    'ip_image_drop_p',
+    'easycontrol_drop_p',
+    'easycontrol_cond_noise_max',
+    'activation_memory_budget',
 ]);
 
 function booleanLiteral(value) {

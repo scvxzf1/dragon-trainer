@@ -54,59 +54,89 @@ export function DatasetImageWorkspacePage() {
     return <Navigate to={`/datasets/workspace/preview${query}`} replace state={location.state} />;
   }
 
+  const datasets = preset.data?.datasets ?? [];
+
   return (
     <main className="dataset-image-workspace">
-      <header className="dataset-image-workspace-header">
-        <button type="button" className="dataset-image-workspace-back" aria-label="返回数据集" title="返回数据集" onClick={goBack}>
-          <ArrowLeft aria-hidden="true" size={19} />
-        </button>
-        <div className="dataset-image-workspace-context">
-          <p className="eyebrow">DATASET IMAGES</p>
-          <h1>图片工作台</h1>
-          <span title={file}>{preset.data?.name || file || '未选择数据集'} · 子集 {subset + 1}</span>
-        </div>
-      </header>
-
-      <nav
-        className="dataset-image-workspace-tabs"
-        role="tablist"
-        aria-label="图片工作台功能区"
-        aria-orientation="horizontal"
-        onKeyDown={(event) => {
-          const tabs = Array.from(event.currentTarget.querySelectorAll<HTMLAnchorElement>('[role="tab"]'));
-          const activeIndex = tabs.indexOf(document.activeElement as HTMLAnchorElement);
-          const nextIndex = event.key === 'ArrowRight'
-            ? (activeIndex + 1) % tabs.length
-            : event.key === 'ArrowLeft'
-              ? (activeIndex - 1 + tabs.length) % tabs.length
-              : event.key === 'Home'
-                ? 0
-                : event.key === 'End'
-                  ? tabs.length - 1
-                  : -1;
-          if (nextIndex < 0 || !tabs.length) return;
-          event.preventDefault();
-          tabs[nextIndex].focus();
-          tabs[nextIndex].click();
-        }}
-      >
-        {VIEWS.map(({ key, label, path, icon: Icon }) => (
-          <Link
-            key={key}
-            id={`dataset-image-workspace-tab-${key}`}
-            to={`/datasets/workspace/${path}${query}`}
-            replace
-            state={location.state}
-            role="tab"
-            aria-selected={view === key}
-            aria-controls="dataset-image-workspace-panel"
-            aria-current={view === key ? 'page' : undefined}
+      <header className="dataset-image-workspace-topbar">
+        <div className="dataset-image-workspace-brand">
+          <button
+            type="button"
+            className="dataset-image-workspace-back"
+            aria-label="返回数据集"
+            title="返回数据集"
+            onClick={goBack}
           >
-            <Icon aria-hidden="true" size={16} />
-            {label}
-          </Link>
-        ))}
-      </nav>
+            <ArrowLeft aria-hidden="true" size={16} />
+            <span>返回数据集</span>
+          </button>
+          <div className="dataset-image-workspace-context">
+            <h1>图片工作台</h1>
+            <span className="dataset-image-workspace-sep" aria-hidden="true">/</span>
+            <span className="dataset-image-workspace-crumb" title={file}>
+              {preset.data?.name || file || '未选择数据集'} · 子集 {subset + 1}
+            </span>
+            {view === 'preview' && datasets.length > 1 ? (
+              <select
+                className="dataset-image-workspace-subset-select"
+                aria-label="切换预览子集"
+                value={subset}
+                onChange={(event) => {
+                  const nextQuery = `?${new URLSearchParams({ dataset: file, subset: event.target.value })}`;
+                  navigate(`/datasets/workspace/${view}${nextQuery}`, { replace: true, state: location.state });
+                }}
+              >
+                {datasets.map((row, idx) => (
+                  <option key={idx} value={idx}>
+                    切换: 子集 {idx + 1} ({row.source_dir || '未设目录'})
+                  </option>
+                ))}
+              </select>
+            ) : null}
+          </div>
+        </div>
+
+        <nav
+          className="dataset-image-workspace-tabs"
+          role="tablist"
+          aria-label="图片工作台功能区"
+          aria-orientation="horizontal"
+          onKeyDown={(event) => {
+            const tabs = Array.from(event.currentTarget.querySelectorAll<HTMLAnchorElement>('[role="tab"]'));
+            const activeIndex = tabs.indexOf(document.activeElement as HTMLAnchorElement);
+            const nextIndex = event.key === 'ArrowRight'
+              ? (activeIndex + 1) % tabs.length
+              : event.key === 'ArrowLeft'
+                ? (activeIndex - 1 + tabs.length) % tabs.length
+                : event.key === 'Home'
+                  ? 0
+                  : event.key === 'End'
+                    ? tabs.length - 1
+                    : -1;
+            if (nextIndex < 0 || !tabs.length) return;
+            event.preventDefault();
+            tabs[nextIndex].focus();
+            tabs[nextIndex].click();
+          }}
+        >
+          {VIEWS.map(({ key, label, path, icon: Icon }) => (
+            <Link
+              key={key}
+              id={`dataset-image-workspace-tab-${key}`}
+              to={`/datasets/workspace/${path}${query}`}
+              replace
+              state={location.state}
+              role="tab"
+              aria-selected={view === key}
+              aria-controls="dataset-image-workspace-panel"
+              aria-current={view === key ? 'page' : undefined}
+            >
+              <Icon aria-hidden="true" size={15} />
+              {label}
+            </Link>
+          ))}
+        </nav>
+      </header>
 
       <section
         id="dataset-image-workspace-panel"

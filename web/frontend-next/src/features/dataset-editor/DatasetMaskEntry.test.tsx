@@ -25,7 +25,7 @@ it('provides one image-workbench entry per subset and passes its zero-based inde
   const onOpenWorkbench = vi.fn();
   render(<Harness onOpenWorkbench={onOpenWorkbench} />);
   const subset = screen.getByRole('group', { name: '子集 2' });
-  const buttons = within(subset.querySelector('legend')!).getAllByRole('button');
+  const buttons = within(subset).getAllByRole('button', { name: /图片工作台/ });
   expect(buttons.map(button => button.textContent)).toEqual(['图片工作台']);
   await userEvent.click(buttons[0]);
   expect(onOpenWorkbench).toHaveBeenCalledWith(1);

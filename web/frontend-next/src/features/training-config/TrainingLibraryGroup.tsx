@@ -8,7 +8,7 @@ import {
   useSortable,
   verticalListSortingStrategy,
 } from "@dnd-kit/sortable";
-import { GripVertical, ChevronDown, ChevronRight } from "lucide-react";
+import { ChevronDown, ChevronRight, Copy, GripVertical } from "lucide-react";
 import {
   type TrainingConfigFile,
   type TrainingConfigGroup,
@@ -21,8 +21,11 @@ type Props = {
   disabled?: boolean;
   dirty?: boolean;
   onSelect: (path: string) => void;
+  onCloneFile?: (file: TrainingConfigFile) => void;
   groups: TrainingConfigGroup[];
   searchActive: boolean;
+  duplicateLabels?: ReadonlySet<string>;
+  defaultExpanded?: boolean;
   detailedManagement: boolean;
   preset: string;
   gpuIds: string[];
@@ -37,8 +40,11 @@ export function TrainingLibraryGroup({
   disabled,
   dirty,
   onSelect,
+  onCloneFile,
   groups,
   searchActive,
+  duplicateLabels,
+  defaultExpanded,
   detailedManagement,
   preset,
   gpuIds,
@@ -47,10 +53,11 @@ export function TrainingLibraryGroup({
 }: Props) {
   const [open, setOpen] = useState(
     () =>
-      !group.locked &&
-      !group.readonly &&
-      group.id !== "gui_methods" &&
-      !group.files.every((file) => file.locked || file.readonly),
+      defaultExpanded ??
+      (!group.locked &&
+        !group.readonly &&
+        group.id !== "gui_methods" &&
+        !group.files.every((file) => file.locked || file.readonly)),
   );
   const locked = Boolean(
     disabled || dirty || searchActive || group.locked || group.readonly,
@@ -63,6 +70,7 @@ export function TrainingLibraryGroup({
     id: groupDropId(group.id),
     disabled: locked,
   });
+
   return (
     <section
       className="training-library-group"
@@ -80,10 +88,10 @@ export function TrainingLibraryGroup({
           aria-expanded={open || searchActive}
           onClick={() => setOpen(!open)}
         >
-          {open ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+          {open || searchActive ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
           <span className="training-library-group-title">
             <strong>{group.label}</strong>
-            <small>{files.length} 个配置</small>
+            <small>{files.length}</small>
           </span>
         </button>
         <TrainingLibraryActions
@@ -112,8 +120,16 @@ export function TrainingLibraryGroup({
               disabled={Boolean(disabled)}
               dragDisabled={locked || Boolean(file.locked || file.readonly)}
               onSelect={onSelect}
+              onCloneFile={onCloneFile}
               groups={groups}
               group={group}
+              searchActive={searchActive}
+              showPath={Boolean(
+                searchActive ||
+                duplicateLabels?.has(
+                  file.label || file.filename || file.path.split("/").pop() || file.path,
+                ),
+              )}
               actionsDisabled={Boolean(disabled || dirty || searchActive)}
               detailedManagement={detailedManagement}
             />
@@ -130,8 +146,10 @@ function SortableFile({
   disabled,
   dragDisabled,
   onSelect,
+  onCloneFile,
   groups,
   group,
+  showPath,
   actionsDisabled,
   detailedManagement,
 }: {
@@ -140,8 +158,11 @@ function SortableFile({
   disabled: boolean;
   dragDisabled: boolean;
   onSelect: (path: string) => void;
+  onCloneFile?: (file: TrainingConfigFile) => void;
   groups: TrainingConfigGroup[];
   group: TrainingConfigGroup;
+  searchActive: boolean;
+  showPath: boolean;
   actionsDisabled: boolean;
   detailedManagement: boolean;
 }) {
@@ -154,7 +175,9 @@ function SortableFile({
         ? "after"
         : "before"
       : undefined;
-  const label = file.label || file.filename || file.path.split("/").pop();
+  const label = file.label || file.filename || file.path.split("/").pop() || file.path;
+  const isReadonly = Boolean(file.locked || file.readonly || group.locked || group.readonly);
+
   return (
     <div
       ref={setNodeRef}
@@ -172,7 +195,7 @@ function SortableFile({
           aria-label={`拖动排序 ${label}`}
           title={`拖动排序 ${label}`}
         >
-          <GripVertical size={14} />
+          <GripVertical size={13} />
         </button>
       )}
       <button
@@ -188,10 +211,23 @@ function SortableFile({
       >
         <span className="training-library-file-copy">
           <strong>{label}</strong>
-          <small>{file.path}</small>
+          {showPath && <small>{file.path}</small>}
         </span>
-        {file.locked || file.readonly ? <small>只读</small> : null}
+        {isReadonly && !onCloneFile ? <small className="training-library-readonly-tag">只读</small> : null}
       </button>
+      {onCloneFile && !detailedManagement && (
+        <button
+          type="button"
+          className="training-library-clone-btn"
+          disabled={actionsDisabled}
+          title={isReadonly ? `基于模板 ${label} 创建可编辑配置` : `复制 ${label}`}
+          aria-label={`复制配置 ${label}`}
+          onClick={() => onCloneFile(file)}
+        >
+          <Copy size={12} aria-hidden="true" />
+          {isReadonly && <span>派生</span>}
+        </button>
+      )}
       {detailedManagement && !(file.locked || file.readonly) && (
         <TrainingLibraryActions
           scope="file"

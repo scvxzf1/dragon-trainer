@@ -133,7 +133,7 @@ export function CaptionSource({
     );
   }
   return (
-    <section>
+    <section className="caption-source-card">
       <h2>图片来源</h2>
       {selected.length > 500 && (
         <p role="alert" className="form-error">
@@ -141,7 +141,7 @@ export function CaptionSource({
         </p>
       )}
       <fieldset disabled={create.isPending} className="unframed-fieldset">
-        <div className="settings-grid">
+        <div className="settings-grid caption-source-grid">
           <label>
             <span>数据集预设</span>
             <select
@@ -229,7 +229,7 @@ export function CaptionSource({
               ))}
             </select>
           </label>
-          <label className="full-width">
+          <label className="caption-span-2">
             <span>提示词预设</span>
             <select
               value={prompts.data?.presets.some((p) => p.id === draft.promptPresetId) ? draft.promptPresetId : ""}
@@ -264,7 +264,7 @@ export function CaptionSource({
             </p>
           )}
           {profile?.kind !== "local" && (
-            <>
+            <div className="caption-prompt-pair full-width">
               <label>
                 <span>系统提示词</span>
                 <textarea
@@ -281,7 +281,7 @@ export function CaptionSource({
                   onChange={(e) => update({ prompt: e.target.value, promptPresetId: "" })}
                 />
               </label>
-            </>
+            </div>
           )}
         </div>
         <div className="toolbar">

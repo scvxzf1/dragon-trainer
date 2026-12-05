@@ -1,11 +1,11 @@
 import { cleanup, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, it, vi } from "vitest";
-import { fieldsForConfig, filterTrainingFields } from "./fieldCatalog";
-import { stageSummary } from "./stageGroups";
+import { fieldsForConfig, filterTrainingFields, resolveEffectiveTrainingMethod } from "./fieldCatalog";
+import { groupStageFields, stageSummary } from "./stageGroups";
 import { resourceSummary } from "./resourceGroups";
 import { TrainingStageFields } from "./TrainingResourceGroups";
-import type { TrainingDraft } from "./trainingForm";
+import { draftFromMerged, type TrainingDraft } from "./trainingForm";
 
 afterEach(cleanup);
 
@@ -29,10 +29,10 @@ it("hides cross-family and inactive topology noise in applicable view while surf
   expect(applicable).not.toContain("cache_llm_adapter_outputs");
   expect(applicable).not.toContain("v100_flash_stability");
   expect(applicable).not.toContain("compile_dynamic_seq");
-  expect(applicable).not.toContain("nf4_dir1");
   expect(applicable).not.toContain("pipeline_parallel_stages");
   expect(applicable).not.toContain("precision_preference");
   expect(applicable).toContain("krea2_attn_fp16");
+  expect(applicable).toContain("nf4_dir1");
 
   // Krea-2 ignores cache_llm_adapter_outputs even if copied as true from Anima templates,
   // while compile_dynamic_seq=true on Krea-2 and cache_llm_adapter_outputs=true on MOSS stay visible for fixing.
@@ -144,4 +144,58 @@ it("formats model-family and effective training summaries without cross-family b
       attn_mode: "flash",
     }),
   ).toBe("训练 bf16 · 底模 nf4 · flash");
+});
+
+it("exposes LoRA/LoKr/LoHa/VeRA/DoRA and extension switches on imported filenames and switches branches dynamically", () => {
+  const rawImported = {
+    model_family: "krea2_raw",
+    network_module: "networks.lora_anima",
+  };
+  const allFields = fieldsForConfig(rawImported);
+  const baseDraft = draftFromMerged(rawImported, allFields);
+
+  // Arbitrary imported filenames like `8-17-测试` must resolve to `lora`, never hiding adapter switches.
+  expect(resolveEffectiveTrainingMethod(baseDraft, "8-17-测试")).toBe("lora");
+  const visibleLora = filterTrainingFields(allFields, baseDraft, baseDraft, "", "applicable", "8-17-测试")
+    .map((field) => field.key);
+  expect(visibleLora).toContain("lora_adapter_kind");
+  expect(visibleLora).toContain("dora_wd");
+  expect(visibleLora).toContain("use_moe_style");
+  expect(visibleLora).toContain("use_ortho");
+  expect(visibleLora).toContain("use_timestep_mask");
+  expect(visibleLora).toContain("add_reft");
+
+  // Switching adapter to LoKr reveals LoKr knobs even on imported filenames.
+  const lokrDraft: TrainingDraft = { ...baseDraft, lora_adapter_kind: "lokr" };
+  const visibleLokr = filterTrainingFields(allFields, lokrDraft, baseDraft, "", "applicable", "8-17-测试")
+    .map((field) => field.key);
+  expect(visibleLokr).toContain("lokr_factor");
+  expect(visibleLokr).toContain("lokr_full_factor");
+  expect(visibleLokr).not.toContain("dora_wd");
+
+  // Switching network_module to IP-Adapter dynamically reveals IP-Adapter controls.
+  const ipDraft: TrainingDraft = { ...baseDraft, model_family: "anima", network_module: "networks.methods.ip_adapter" };
+  expect(resolveEffectiveTrainingMethod(ipDraft, "8-17-测试")).toBe("ip_adapter");
+  const visibleIp = filterTrainingFields(allFields, ipDraft, baseDraft, "", "applicable", "8-17-测试")
+    .map((field) => field.key);
+  expect(visibleIp).toContain("use_ip_adapter");
+  expect(visibleIp).not.toContain("lora_adapter_kind");
+});
+
+it("orders compact control pairs ahead of wide trailing expressions inside optimizer and output groups", () => {
+  const allFields = fieldsForConfig({ output_dir: "output", save_every_n_steps: 200 });
+  const trainingFields = allFields.filter((field) => field.group === "training");
+  const groups = groupStageFields("training", trainingFields);
+
+  const optimizerKeys = groups.find((group) => group.id === "optimizer")!.fields.map((field) => field.key);
+  expect(optimizerKeys.slice(0, 4)).toEqual([
+    "optimizer_type",
+    "learning_rate",
+    "lr_scheduler",
+    "lr_warmup_steps",
+  ]);
+  expect(optimizerKeys.at(-1)).toBe("optimizer_args");
+
+  const outputKeys = groups.find((group) => group.id === "output")!.fields.map((field) => field.key);
+  expect(outputKeys.slice(0, 3)).toEqual(["output_dir", "save_model_as", "save_precision"]);
 });

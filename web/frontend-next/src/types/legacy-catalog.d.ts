@@ -73,6 +73,12 @@ declare module "*domain/model-family.js" {
   export function configureModelFamilyCapabilities(payload: unknown): unknown[];
   export function normalizeModelFamily(value: unknown): string;
   export function isKrea2ModelFamily(value: unknown): boolean;
+  export function modelFamilyCapability(value: unknown): {
+    name: string;
+    plain_lora_only?: boolean;
+    supports_method_adapters?: boolean;
+    supported_network_specs?: string[] | null;
+  } | null;
   export function modelFamilyOptionSupported(
     key: string,
     family: string,

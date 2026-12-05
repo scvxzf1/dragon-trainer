@@ -307,3 +307,127 @@
 .caption-commit-note {
   color: var(--muted);
 }
+
+/* Embedded Captioning Bar & Compact Source Layout */
+.caption-embedded-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--line);
+}
+
+.caption-embedded-title {
+  margin: 0;
+  padding: 2px 8px;
+  border-radius: 5px;
+  background: var(--surface-subtle);
+  color: var(--muted);
+  font-size: 12.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.caption-shell[data-embedded="true"] .page-tabs {
+  margin: 0;
+  border-bottom: 0;
+  gap: 4px;
+}
+
+.caption-shell[data-embedded="true"] .page-tabs a {
+  min-height: 30px;
+  padding: 0 11px;
+  border-radius: 6px;
+  border-bottom: 0;
+  font-size: 12.5px;
+}
+
+.caption-shell[data-embedded="true"] .page-tabs a.active {
+  background: var(--accent-soft);
+  color: var(--accent);
+  box-shadow: inset 0 0 0 1px var(--accent-line, var(--accent));
+}
+
+.caption-shell[data-embedded="true"] .caption-workspace {
+  gap: 16px;
+  margin-top: 12px;
+}
+
+.caption-workspace[data-empty-jobs="true"] {
+  grid-template-columns: 208px minmax(0, 1fr);
+}
+
+.caption-workspace > .object-library {
+  align-self: start;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface-subtle);
+}
+
+.caption-workspace > .object-library > header {
+  padding-bottom: 8px;
+  margin-bottom: 6px;
+  border-bottom: 1px solid var(--line);
+}
+
+.caption-workspace > .object-library > header h2 {
+  font-size: 13.5px;
+  white-space: nowrap;
+}
+
+.caption-workspace > .object-library > .empty-state {
+  margin: 8px 0 2px;
+  font-size: 12px;
+}
+
+.caption-source-card {
+  padding: 14px 16px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+}
+
+.caption-source-card > h2 {
+  margin: 0 0 12px;
+  font-size: 15px;
+  font-weight: 700;
+}
+
+.settings-grid.caption-source-grid {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px 12px;
+}
+
+.settings-grid.caption-source-grid .caption-span-2 {
+  grid-column: span 2;
+}
+
+.caption-prompt-pair {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+@media (max-width: 1000px) {
+  .caption-workspace[data-empty-jobs="true"] {
+    grid-template-columns: 1fr;
+  }
+
+  .settings-grid.caption-source-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 680px) {
+  .settings-grid.caption-source-grid,
+  .caption-prompt-pair {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .settings-grid.caption-source-grid .caption-span-2 {
+    grid-column: auto;
+  }
+}

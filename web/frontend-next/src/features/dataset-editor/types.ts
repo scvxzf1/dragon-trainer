@@ -148,6 +148,7 @@ export type DatasetPreviewImage = {
   file: string;
   name: string;
   url: string;
+  thumbnail_url?: string;
   mtime?: number;
   mtime_text?: string;
   size_bytes?: number;

@@ -167,7 +167,7 @@ export function TrainingWorkspaceLayout({ children }: { children: ReactNode }) {
     const layout = layoutRef.current;
     if (!layout) return;
     const workspace = layout.closest(".next-content") || layout;
-    const update = () => setNarrow(workspace.getBoundingClientRect().width <= 1050);
+    const update = () => setNarrow(workspace.getBoundingClientRect().width <= 780);
     update();
     const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(update);
     observer?.observe(workspace);

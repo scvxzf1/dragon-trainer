@@ -6,7 +6,7 @@ import { TrainingEditor } from "./TrainingEditor";
 import { TrainingCommands } from "./TrainingCommands";
 import { trainingContextKeys } from "../../api/trainingContext";
 import { TrainingSetupHeader } from "./TrainingSetupHeader";
-import { TrainingTools } from "./TrainingTools";
+import { TrainingTools, type TrainingToolModal } from "./TrainingTools";
 import { TrainingSaveAsDialog } from "./TrainingSaveAsDialog";
 import { TrainingConfigLibrary } from "./TrainingConfigLibrary";
 import { TrainingWorkspaceLayout } from "./TrainingWorkspaceLayout";
@@ -15,6 +15,7 @@ import { TrainingRawEditor } from "./TrainingRawEditor";
 import { TrainingSamplePrompts } from "./TrainingExtras";
 import { InlineConfirmDialog } from "../../components/InlineConfirmDialog";
 import { useTrainingHotstart } from "./useTrainingHotstart";
+import { useTrainingCloneFile } from "./useTrainingCloneFile";
 import {
   invalidateTrainingQueries,
   useTrainingWorkspace,
@@ -81,6 +82,7 @@ export function TrainingWorkspace() {
     locked,
     busy,
   } = state;
+  const [toolModal, setToolModal] = useState<TrainingToolModal>(null);
   const hotstart = useTrainingHotstart({
     file: selectedFile,
     preset: context.selectedPreset,
@@ -92,11 +94,19 @@ export function TrainingWorkspace() {
     draft: state.draft,
     setDraft: state.setDraft,
   });
+  const clone = useTrainingCloneFile({
+    queryClient,
+    selectedFile,
+    onSelectFile: context.selectConfigFile,
+    onHydrateReset: () => setHydratedKey(""),
+    onNotice: state.setNotice,
+    saveCurrentAs: (name) => saveAs.mutateAsync(name),
+  });
   return (
     <TrainingFieldHelpProvider>
     <div className="training-config-shell">
       <main className="training-config-page">
-        <TrainingSetupHeader state={state} />
+        <TrainingSetupHeader state={state} onOpenEstimate={() => setToolModal("estimate")} />
 
         {context.error || rawQuery.error ? (
           <section className="training-config-error" role="alert">
@@ -148,7 +158,7 @@ export function TrainingWorkspace() {
             </section>
 
             <TrainingCommands editorView={editorView} state={state} libraryExpanded={libraryExpanded} onToggleLibrary={toggleLibrary}>
-              <TrainingTools state={state} />
+              <TrainingTools state={state} open={toolModal} onOpenChange={setToolModal} />
             </TrainingCommands>
             <TrainingWorkspaceLayout>
               <TrainingConfigLibrary
@@ -163,11 +173,12 @@ export function TrainingWorkspace() {
                 selectedPath={selectedFile?.path}
                 disabled={context.isPending || rawQuery.isPending || busy}
                 onSelect={guardedContext.selectConfigFile}
+                onCloneFile={clone.openClone}
                 onCreate={() => {
                   if (confirmDiscard("新建配置")) setRawMode("new");
                 }}
               />
-              <TrainingEditor state={state} view={editorView.view} />
+              <TrainingEditor state={state} view={editorView.view} onViewChange={editorView.changeView} />
             </TrainingWorkspaceLayout>
           </>
         )}
@@ -239,6 +250,15 @@ export function TrainingWorkspace() {
             if (!saveAs.isPending) setSaveAsOpen(false);
           }}
           onConfirm={(name) => saveAs.mutate(name)}
+        />
+      ) : null}
+      {clone.sourceFile ? (
+        <TrainingSaveAsDialog
+          initialName={`${(clone.sourceFile.filename || clone.sourceFile.label || clone.sourceFile.method || "training").replace(/\.toml$/i, "")}_custom`}
+          busy={clone.isPending}
+          error={clone.error}
+          onCancel={clone.closeClone}
+          onConfirm={clone.confirmClone}
         />
       ) : null}
       {pendingContextSwitch ? (

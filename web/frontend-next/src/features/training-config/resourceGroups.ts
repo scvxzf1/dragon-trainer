@@ -30,13 +30,53 @@ export function resourceGroup(key: string) {
   return RESOURCE_GROUPS.some(([id]) => id === cluster) ? cluster : "other";
 }
 
+const RESOURCE_FIELD_ORDER: Record<string, string[]> = {
+  compute: [
+    "mixed_precision",
+    "base_compute",
+    "attn_mode",
+    "nf4_dir1",
+    "krea2_attn_fp16",
+    "precision_preference",
+  ],
+  activation: [
+    "gradient_checkpointing",
+    "selective_checkpoint",
+    "selective_checkpoint_blocks",
+    "cpu_offload_checkpointing",
+    "unsloth_offload_checkpointing",
+  ],
+  diagnostics: [
+    "debug_finite_checks",
+    "memory_probe_jsonl",
+    "memory_probe_max_steps",
+    "peak_probe_jsonl",
+    "peak_probe_max_steps",
+    "peak_probe_level",
+    "gradient_flow_probe_jsonl",
+    "gradient_flow_probe_every_n_steps",
+    "gradient_flow_probe_dense_steps",
+    "v100_flash_stability",
+    "block_swap_profile_jsonl",
+  ],
+};
+
+function resourceFieldRank(groupId: string, key: string): number {
+  const custom = RESOURCE_FIELD_ORDER[groupId];
+  if (custom) {
+    const idx = custom.indexOf(key);
+    if (idx >= 0) return idx * 10;
+  }
+  return (CONFIG_FIELD_CATALOG[key]?.siblingOrder ?? 0) + 1000;
+}
+
 export function groupResourceFields(fields: TrainingFieldSpec[]) {
   return RESOURCE_GROUPS.map(([id, title]) => ({
     id,
     title,
-    fields: fields.filter((field) => resourceGroup(field.key) === id).sort((a, b) =>
-      (CONFIG_FIELD_CATALOG[a.key]?.siblingOrder ?? 0) -
-      (CONFIG_FIELD_CATALOG[b.key]?.siblingOrder ?? 0)),
+    fields: fields
+      .filter((field) => resourceGroup(field.key) === id)
+      .sort((a, b) => resourceFieldRank(id, a.key) - resourceFieldRank(id, b.key)),
   })).filter((group) => group.fields.length > 0);
 }
 

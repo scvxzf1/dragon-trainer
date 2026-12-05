@@ -54,23 +54,37 @@ export function CaptioningPage({ embeddedBasePath = "/captioning" }: { embeddedB
     }, { replace: true });
   }
   const [showJobs, setShowJobs] = useState(false);
+  const isEmbedded = embeddedBasePath !== "/captioning";
+  const jobCount = jobs.data?.jobs.length ?? 0;
+  const tabsNav = (
+    <nav className="page-tabs" aria-label="打标视图">
+      <NavLink to={captionViewPath()} end replace state={location.state}>
+        图片与任务
+      </NavLink>
+      <NavLink to={captionViewPath("providers")} replace state={location.state}>接入预设</NavLink>
+      <NavLink to={captionViewPath("prompts")} replace state={location.state}>提示词预设</NavLink>
+      <NavLink to={captionViewPath("assets")} replace state={location.state}>本地资源</NavLink>
+    </nav>
+  );
   return (
-    <div className="caption-shell">
+    <div className="caption-shell" data-embedded={isEmbedded || undefined}>
       <main className="caption-page">
-        <header className="page-heading">
-          <div>
-            <p className="eyebrow">CAPTIONING</p>
-            <h1>打标工作台</h1>
+        {isEmbedded ? (
+          <div className="caption-embedded-bar">
+            <h1 className="caption-embedded-title">打标工作台</h1>
+            {tabsNav}
           </div>
-        </header>
-        <nav className="page-tabs" aria-label="打标视图">
-          <NavLink to={captionViewPath()} end replace state={location.state}>
-            图片与任务
-          </NavLink>
-          <NavLink to={captionViewPath("providers")} replace state={location.state}>接入预设</NavLink>
-          <NavLink to={captionViewPath("prompts")} replace state={location.state}>提示词预设</NavLink>
-          <NavLink to={captionViewPath("assets")} replace state={location.state}>本地资源</NavLink>
-        </nav>
+        ) : (
+          <>
+            <header className="page-heading">
+              <div>
+                <p className="eyebrow">CAPTIONING</p>
+                <h1>打标工作台</h1>
+              </div>
+            </header>
+            {tabsNav}
+          </>
+        )}
         {(profiles.isPending || profiles.error) && (
           <QueryFeedback query={profiles} label="接入预设" hasData={Boolean(profiles.data)} />
         )}
@@ -92,7 +106,7 @@ export function CaptioningPage({ embeddedBasePath = "/captioning" }: { embeddedB
               <List size={16} />
               打标任务 ({jobs.data?.jobs.length ?? "..."})
             </button>
-            <div className="caption-workspace" data-show-jobs={showJobs}>
+            <div className="caption-workspace" data-show-jobs={showJobs} data-empty-jobs={jobs.data && jobCount === 0 ? "true" : undefined}>
               <aside className="object-library" id="caption-job-library">
                 <header>
                   <h2>打标任务</h2>

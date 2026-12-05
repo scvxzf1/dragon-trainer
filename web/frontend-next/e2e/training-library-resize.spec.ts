@@ -98,12 +98,12 @@ test("training library keeps bounded side and top sizes independently", async ({
   expect(await list.evaluate((node) => getComputedStyle(node).overflowY)).toBe("scroll");
   expect(await editGroups.evaluate((node) => getComputedStyle(node).overflowY)).toBe("scroll");
   expect(await library.evaluate((node) => getComputedStyle(node).overflowY)).toBe("hidden");
-  await expect(page.locator(".training-editor-column > .training-field-search")).toBeVisible();
+  await expect(page.locator(".training-editor-topbar > .training-field-search")).toBeVisible();
 
-  await page.setViewportSize({ width: 1200, height: 900 });
+  await page.setViewportSize({ width: 960, height: 900 });
   await expect(side).toBeHidden();
   await expect(top).toBeVisible();
-  expect((await expectLibraryFits("top")).layoutWidth).toBeLessThanOrEqual(1050);
+  expect((await expectLibraryFits("top")).layoutWidth).toBeLessThanOrEqual(780);
   const topHandle = (await top.boundingBox())!;
   const topLayout = (await layout.boundingBox())!;
   await page.mouse.move(topHandle.x + 50, topHandle.y + topHandle.height / 2);

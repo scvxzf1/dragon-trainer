@@ -3,6 +3,11 @@ import {
   FIELD_OPTIONS,
   FIELD_OPTION_LABELS,
 } from "./domain/labels-options.js";
+import {
+  CONFIG_FORM_MERGED_FIELDS,
+  DEPRECATED_CONFIG_FORM_FIELDS,
+  RETIRED_CONFIG_FORM_FIELDS,
+} from "./domain/defaults.js";
 import { configFieldInputKind, normalizeBooleanConfigValue } from "./domain/config-field-types.js";
 import { CONFIG_FIELD_CATALOG } from "./domain/config-field-catalog.js";
 import { configFieldDisclosure } from "./domain/config-field-disclosure-rules.js";
@@ -13,6 +18,7 @@ import {
 } from "./domain/config-field-availability.js";
 import {
   configureModelFamilyCapabilities,
+  modelFamilyCapability,
   modelFamilyOptionSupported,
   normalizeModelFamily,
 } from "./domain/model-family.js";
@@ -32,8 +38,6 @@ export type FieldAvailability = {
   code: string | null;
 };
 
-// These branches are unrelated to the current method/adapter and belong in
-// the audit view. Conflicts that a user can resolve stay visible but disabled.
 const HIDDEN_AVAILABILITY_CODES = new Set([
   "method-context",
   "method-scope",
@@ -45,7 +49,65 @@ const HIDDEN_AVAILABILITY_CODES = new Set([
   "vera-adapter",
   "dora-adapter",
 ]);
+
+const LORA_FAMILY_METHODS = new Set([
+  "lora",
+  "glora",
+  "loha",
+  "lokr",
+  "ortholora",
+  "tlora",
+  "hydralora",
+  "reft",
+  "chimera",
+]);
+
+const STANDALONE_METHODS = new Set(["ip_adapter", "easycontrol", "soft_tokens", "spd"]);
+const LORA_EXTENSION_ENTRY_KEYS = new Set([
+  "use_moe_style",
+  "use_ortho",
+  "use_timestep_mask",
+  "add_reft",
+  "use_chimera_hydra",
+]);
 const EXPLICIT_TRAINING_FIELD_KEYS = new Set(TRAINING_FIELDS.map((field) => field.key));
+
+function isChoiceEnabled(value: unknown): boolean {
+  if (value === true || value === 1) return true;
+  return !["", "0", "false", "none", "off", "disabled"].includes(String(value ?? "").trim().toLowerCase());
+}
+
+/**
+ * Resolve the active training algorithm from draft values first, falling back to
+ * known method names so arbitrary imported filenames (e.g. `8-17-测试.toml`)
+ * never masquerade as unknown methods and hide LoRA/LoKr/LoHa controls.
+ */
+export function resolveEffectiveTrainingMethod(
+  values: Record<string, unknown>,
+  fileMethod?: string,
+): string {
+  const networkModule = String(values.network_module ?? "").trim().toLowerCase();
+  if (networkModule === "networks.methods.ip_adapter") return "ip_adapter";
+  if (networkModule === "networks.methods.easycontrol") return "easycontrol";
+  if (networkModule === "networks.methods.soft_tokens") return "soft_tokens";
+
+  const rawMethod = String(fileMethod || "lora").trim().toLowerCase();
+  if (!networkModule && STANDALONE_METHODS.has(rawMethod)) return rawMethod;
+  if (rawMethod === "spd" && networkModule !== "networks.lora_anima") return "spd";
+
+  if (normalizeBooleanConfigValue("use_chimera_hydra", values.use_chimera_hydra)) return "chimera";
+  if (isChoiceEnabled(values.use_moe_style)) return "hydralora";
+  if (normalizeBooleanConfigValue("add_reft", values.add_reft)) return "reft";
+  if (normalizeBooleanConfigValue("use_timestep_mask", values.use_timestep_mask)) return "tlora";
+  if (normalizeBooleanConfigValue("use_ortho", values.use_ortho)) return "ortholora";
+
+  if (LORA_FAMILY_METHODS.has(rawMethod)) return rawMethod;
+  if (rawMethod.startsWith("hydralora")) return "hydralora";
+  if (rawMethod.startsWith("tlora")) return "tlora";
+  if (rawMethod.startsWith("ortholora")) return "ortholora";
+  if (rawMethod.includes("chimera")) return "chimera";
+  return "lora";
+}
 
 // Reuse metadata only; none of the legacy DOM runtime is mounted in React.
 export function fieldsForConfig(
@@ -96,7 +158,8 @@ export function fieldAvailability(
   values: Record<string, unknown>,
   method: string,
 ): FieldAvailability {
-  if (key === "qwen_image_2_1_task" && normalizeModelFamily(values.model_family) !== "qwen_image_2_1") {
+  const normalizedFamily = normalizeModelFamily(values.model_family || "anima");
+  if (key === "qwen_image_2_1_task" && normalizedFamily !== "qwen_image_2_1") {
     return {
       visible: false,
       enabled: false,
@@ -104,16 +167,39 @@ export function fieldAvailability(
       code: "qwen-task-family",
     };
   }
+  const effectiveMethod = resolveEffectiveTrainingMethod(values, method);
+  const adapter = resolveConfigAdapterKind(values);
+  const familyCapability = modelFamilyCapability(normalizedFamily);
   const context = {
     values,
-    method,
-    adapter: resolveConfigAdapterKind(values),
+    method: effectiveMethod,
+    adapter,
     modelFamily: values.model_family || "anima",
     baseCompute: values.base_compute || "bf16",
     maxTrainEpochsConfigured: Number(values.max_train_epochs) > 0,
     dimFromWeights: normalizeBooleanConfigValue("dim_from_weights", values.dim_from_weights),
     networkWeights: String(values.network_weights || ""),
   };
+
+  if (familyCapability && LORA_FAMILY_METHODS.has(effectiveMethod)) {
+    if (
+      key === "dora_wd" &&
+      adapter === "lora" &&
+      modelFamilyOptionSupported("dora_wd", normalizedFamily, "true", { values })
+    ) {
+      return { visible: true, enabled: true, reason: "", code: null };
+    }
+    if (LORA_EXTENSION_ENTRY_KEYS.has(key)) {
+      const supported =
+        key === "use_chimera_hydra"
+          ? familyCapability.supports_method_adapters === true
+          : familyCapability.plain_lora_only !== true;
+      if (supported) {
+        return { visible: true, enabled: true, reason: "", code: null };
+      }
+    }
+  }
+
   const result = configFieldAvailability(key, context) as {
     visible?: boolean;
     enabled?: boolean;
@@ -167,6 +253,14 @@ export function filterTrainingFields(
     if (availability.code === "auto-block-swap-disabled") return false;
     if (view === "all") return true;
     if (view === "changed") return changed;
+    if (
+      !changed &&
+      (CONFIG_FORM_MERGED_FIELDS.has(field.key) ||
+        DEPRECATED_CONFIG_FORM_FIELDS.has(field.key) ||
+        RETIRED_CONFIG_FORM_FIELDS.has(field.key))
+    ) {
+      return false;
+    }
     if (!query && isScopeHiddenInApplicable(field, draft, baseline)) return false;
     return availability.visible;
   });
