@@ -94,4 +94,14 @@ describe('mask coordinates and pixels', () => {
     engine.markSaved(version, snapshot);
     expect(engine.dirty).toBe(true);
   });
+
+  it('initializes an all-white mask without decoding a mask image when initialMask is null', () => {
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(function (this: HTMLCanvasElement) {
+      return fakeContext(this);
+    });
+    const image = { naturalWidth: 2, naturalHeight: 2 } as HTMLImageElement;
+    const engine = new MaskCanvas(image, null);
+    expect([...engine.snapshot()]).toEqual([255, 255, 255, 255]);
+    expect(engine.dirty).toBe(false);
+  });
 });

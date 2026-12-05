@@ -500,6 +500,8 @@ test('mask pagination requests a nonzero offset and keeps the selected image ide
   const mocks = await setupMaskWorkspace(page, { maskImageCount: 60 });
   await openMaskWorkspace(page);
 
+  await expect(page.getByRole('button', { name: 'image-1.png' })).toBeVisible();
+  await page.getByRole('button', { name: '展开或收起图片列表' }).click();
   await expect(page.locator('.mask-image-item img')).toHaveCount(0);
   await page.getByRole('button', { name: '展开或收起图片列表' }).click();
   await expect(page.getByRole('button', { name: 'image-1.png' })).toBeVisible();
@@ -571,7 +573,6 @@ test('dirty mask confirms before switching images or subsets', async ({ page }) 
   const canvas = await openMaskWorkspace(page);
   await drawMaskStroke(page, canvas);
 
-  await page.getByRole('button', { name: '展开或收起图片列表' }).click();
   const otherImage = page.getByRole('button', { name: 'other.png' });
   await otherImage.click();
   let discard = page.getByRole('dialog', { name: '放弃未保存修改？' });

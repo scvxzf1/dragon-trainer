@@ -37,7 +37,7 @@ export function fetchMasks(file: string, index: number, modelFamily: string, off
   return apiRequest<MaskPage>(maskUrl(file, index, modelFamily, '', { offset: String(offset) }), { signal });
 }
 export function fetchMask(file: string, index: number, modelFamily: string, image: string, signal?: AbortSignal) {
-  return apiRequest<MaskImage>(maskUrl(file, index, modelFamily, '/image', { image }), { signal });
+  return apiRequest<MaskImage>(maskUrl(file, index, modelFamily, '/image', { image, binary: '1' }), { signal });
 }
 export function saveMask(file: string, index: number, modelFamily: string, image: string, revision: string, body: Blob) {
   return apiRequest<{ ok: true; revision: string }>(maskUrl(file, index, modelFamily, '/image', { image }), {

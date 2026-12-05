@@ -6,7 +6,7 @@ export function imagePoint(point: Point, origin: Point, scale: number): Point {
   return { x: (point.x - origin.x) / scale, y: (point.y - origin.y) / scale };
 }
 export function invertValues(values: Uint8Array): Uint8Array {
-  return values.map(value => 255 - value);
+  return values.map((value) => 255 - value);
 }
 function context(canvas: HTMLCanvasElement) {
   const ctx = canvas.getContext('2d', { willReadFrequently: true });
@@ -15,6 +15,7 @@ function context(canvas: HTMLCanvasElement) {
 }
 export async function loadBitmap(url: string): Promise<HTMLImageElement> {
   const image = new Image();
+  image.decoding = 'async';
   image.src = url;
   await image.decode();
   return image;
@@ -31,10 +32,16 @@ export class MaskCanvas {
   private savedValues = new Uint8Array();
   private dirtyState = false;
   private dirtyRect: { x: number; y: number; right: number; bottom: number } | null = null;
-  constructor(readonly image: HTMLImageElement, initialMask: HTMLImageElement) {
+  constructor(readonly image: HTMLImageElement, initialMask: HTMLImageElement | null = null) {
     this.mask.width = this.overlay.width = image.naturalWidth;
     this.mask.height = this.overlay.height = image.naturalHeight;
-    context(this.mask).drawImage(initialMask, 0, 0, this.mask.width, this.mask.height);
+    const maskCtx = context(this.mask);
+    if (initialMask) {
+      maskCtx.drawImage(initialMask, 0, 0, this.mask.width, this.mask.height);
+    } else {
+      maskCtx.fillStyle = '#ffffff';
+      maskCtx.fillRect(0, 0, this.mask.width, this.mask.height);
+    }
     this.invalidate();
     const initial = this.values();
     this.history = [initial];
@@ -66,18 +73,25 @@ export class MaskCanvas {
   }
   private invalidate(x = 0, y = 0, right = this.mask.width, bottom = this.mask.height) {
     const old = this.dirtyRect;
-    this.dirtyRect = { x: Math.max(0, Math.floor(Math.min(x, old?.x ?? x))),
+    this.dirtyRect = {
+      x: Math.max(0, Math.floor(Math.min(x, old?.x ?? x))),
       y: Math.max(0, Math.floor(Math.min(y, old?.y ?? y))),
       right: Math.min(this.mask.width, Math.ceil(Math.max(right, old?.right ?? right))),
-      bottom: Math.min(this.mask.height, Math.ceil(Math.max(bottom, old?.bottom ?? bottom))) };
+      bottom: Math.min(this.mask.height, Math.ceil(Math.max(bottom, old?.bottom ?? bottom))),
+    };
   }
   private restore(values: Uint8Array) {
     const ctx = context(this.mask);
     const data = ctx.createImageData(this.mask.width, this.mask.height);
-    values.forEach((value, i) => {
-      data.data[i * 4] = data.data[i * 4 + 1] = data.data[i * 4 + 2] = value;
-      data.data[i * 4 + 3] = 255;
-    });
+    const pixels = data.data;
+    for (let i = 0; i < values.length; i++) {
+      const v = values[i];
+      const o = i * 4;
+      pixels[o] = v;
+      pixels[o + 1] = v;
+      pixels[o + 2] = v;
+      pixels[o + 3] = 255;
+    }
     ctx.putImageData(data, 0, 0);
     this.currentValues = values.slice();
     this.dirtyState = !sameValues(this.currentValues, this.savedValues);
@@ -85,12 +99,12 @@ export class MaskCanvas {
   }
   commit() {
     const values = this.values();
-    if (values.every((value, i) => value === this.history[this.cursor][i])) return;
+    if (sameValues(values, this.history[this.cursor])) return;
     this.history.splice(this.cursor + 1);
     this.ids.splice(this.cursor + 1);
     this.history.push(values);
     this.ids.push(++this.serial);
-    const limit = Math.max(2, Math.min(40, Math.floor(64 * 1024 * 1024 / values.length)));
+    const limit = Math.max(2, Math.min(40, Math.floor((64 * 1024 * 1024) / values.length)));
     while (this.history.length > limit) { this.history.shift(); this.ids.shift(); }
     this.cursor = this.history.length - 1;
     this.currentValues = values;
@@ -114,8 +128,12 @@ export class MaskCanvas {
     ctx.beginPath(); ctx.moveTo(from.x, from.y); ctx.lineTo(to.x, to.y); ctx.stroke();
     ctx.beginPath(); ctx.arc(to.x, to.y, size / 2, 0, Math.PI * 2); ctx.fill();
     const radius = size / 2 + 2;
-    this.invalidate(Math.min(from.x, to.x) - radius, Math.min(from.y, to.y) - radius,
-      Math.max(from.x, to.x) + radius, Math.max(from.y, to.y) + radius);
+    this.invalidate(
+      Math.min(from.x, to.x) - radius,
+      Math.min(from.y, to.y) - radius,
+      Math.max(from.x, to.x) + radius,
+      Math.max(from.y, to.y) + radius,
+    );
   }
   render(ctx: CanvasRenderingContext2D, view: View, opacity: number) {
     ctx.drawImage(view === 'mask' ? this.mask : this.image, 0, 0);
@@ -133,7 +151,7 @@ export class MaskCanvas {
     ctx.globalAlpha = opacity; ctx.drawImage(this.overlay, 0, 0); ctx.globalAlpha = 1;
   }
   toBlob(): Promise<Blob> {
-    return new Promise((resolve, reject) => this.mask.toBlob(blob => {
+    return new Promise((resolve, reject) => this.mask.toBlob((blob) => {
       if (blob) resolve(blob); else reject(new Error('蒙版导出失败'));
     }, 'image/png'));
   }

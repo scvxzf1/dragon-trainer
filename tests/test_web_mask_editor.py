@@ -425,3 +425,74 @@ def test_http_round_trip_and_conflict_status(dataset):
             assert response.status == 400
             assert (await response.json())["ok"] is False
     asyncio.run(exercise())
+
+
+def test_http_binary_streaming_and_etag_caching(dataset):
+    import asyncio
+    from aiohttp import web
+    from aiohttp.test_utils import TestClient, TestServer
+    from web.routes.mask_editor import setup_mask_editor_routes
+
+    async def exercise():
+        app = web.Application()
+        setup_mask_editor_routes(app)
+        async with TestClient(TestServer(app)) as client:
+            params = {
+                "file": FILE,
+                "dataset_index": "0",
+                "image": "source/nested/photo.jpg",
+                "binary": "1",
+                "model_family": "anima",
+            }
+            for endpoint in ("base", "raw"):
+                missing = {k: v for k, v in params.items() if k != "model_family"}
+                rejected = await client.get(f"/api/config/dataset-masks/{endpoint}", params=missing)
+                assert rejected.status == 400
+                assert "model_family" in (await rejected.json())["error"]
+            meta_resp = await client.get("/api/config/dataset-masks/image", params=params)
+            assert meta_resp.status == 200
+            meta = await meta_resp.json()
+            assert meta["image_url"].startswith("/api/config/dataset-masks/base?")
+            assert meta["mask_url"] == ""
+            assert meta["has_mask"] is False
+
+            base_resp = await client.get(meta["image_url"])
+            assert base_resp.status == 200
+            assert base_resp.headers["Cache-Control"] == "private, max-age=86400"
+            etag = base_resp.headers["ETag"]
+            other = await (await client.get("/api/config/dataset-masks/image", params={**params, "model_family": "qwen_image_2_1"})).json()
+            assert other["revision"] != meta["revision"]
+            other_base = await client.get(other["image_url"], headers={"If-None-Match": etag})
+            assert other_base.status == 200 and other_base.headers["ETag"] != etag
+            await other_base.read()
+            base_bytes = await base_resp.read()
+            with Image.open(BytesIO(base_bytes)) as img:
+                assert img.size == (64, 48)
+
+            not_modified = await client.get(meta["image_url"], headers={"If-None-Match": etag})
+            assert not_modified.status == 304
+
+            save_resp = await client.put(
+                "/api/config/dataset-masks/image",
+                params=params,
+                headers={"Content-Type": "image/png", "If-Match": meta["revision"]},
+                data=png(),
+            )
+            assert save_resp.status == 200
+
+            after_meta = await (await client.get("/api/config/dataset-masks/image", params=params)).json()
+            assert after_meta["has_mask"] is True
+            assert after_meta["mask_url"].startswith("/api/config/dataset-masks/raw?")
+            raw_resp = await client.get(after_meta["mask_url"])
+            assert raw_resp.status == 200
+            assert raw_resp.headers["Cache-Control"] == "private, max-age=86400"
+            with Image.open(BytesIO(await raw_resp.read())) as mask_img:
+                assert mask_img.getpixel((0, 0)) == 255 and mask_img.getpixel((63, 0)) == 0
+
+            raw_304 = await client.get(
+                after_meta["mask_url"],
+                headers={"If-None-Match": raw_resp.headers["ETag"]},
+            )
+            assert raw_304.status == 304
+
+    asyncio.run(exercise())

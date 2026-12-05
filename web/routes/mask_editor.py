@@ -3,6 +3,7 @@
 import asyncio
 
 from aiohttp import web
+from aiohttp.payload import BufferedReaderPayload
 from PIL import Image
 
 from library.models.family_registry import normalize_registered_family
@@ -13,6 +14,8 @@ def setup_mask_editor_routes(app: web.Application) -> None:
     prefix = "/api/config/dataset-masks"
     app.router.add_get(prefix, handle_list)
     app.router.add_get(prefix + "/image", handle_read)
+    app.router.add_get(prefix + "/base", handle_base)
+    app.router.add_get(prefix + "/raw", handle_raw)
     app.router.add_put(prefix + "/image", handle_save)
     app.router.add_post(prefix + "/apply", handle_apply)
 
@@ -40,15 +43,39 @@ def _bad_request(message: str, status: int = 400):
     return web.json_response({"ok": False, "error": message}, status=status)
 
 
-async def _respond(fn, *args):
+async def _respond(fn, *args, **kwargs):
     try:
-        return web.json_response(await asyncio.to_thread(fn, *args), headers={"Cache-Control": "no-store"})
+        return web.json_response(await asyncio.to_thread(fn, *args, **kwargs), headers={"Cache-Control": "no-store"})
     except service.MaskConflict as exc:
         return web.json_response({"ok": False, "error": str(exc)}, status=409)
     except PermissionError as exc:
         return web.json_response({"ok": False, "error": str(exc)}, status=403)
     except (ValueError, OSError, Image.DecompressionBombError) as exc:
         return web.json_response({"ok": False, "error": str(exc)}, status=400)
+
+
+async def _respond_media(request: web.Request, fn) -> web.StreamResponse:
+    try:
+        file, index, family = _args(request, require_family=True)
+        image = request.query.get("image", "")
+        media: service.MaskMediaResponse = await asyncio.to_thread(fn, file, index, image, family)
+    except PermissionError as exc:
+        return web.json_response({"ok": False, "error": str(exc)}, status=403)
+    except FileNotFoundError as exc:
+        return web.json_response({"ok": False, "error": str(exc)}, status=404)
+    except (ValueError, OSError, Image.DecompressionBombError) as exc:
+        return web.json_response({"ok": False, "error": str(exc)}, status=400)
+
+    headers = {
+        "Cache-Control": "private, max-age=86400",
+        "ETag": media.etag,
+    }
+    if request.headers.get("If-None-Match") == media.etag:
+        return web.Response(status=304, headers=headers)
+    if media.path is not None:
+        stream = await asyncio.to_thread(media.path.open, "rb")
+        return web.Response(body=BufferedReaderPayload(stream, disposition=None), headers=headers)
+    return web.Response(body=media.content, content_type=media.content_type, headers=headers)
 
 
 async def handle_list(request):
@@ -62,9 +89,18 @@ async def handle_list(request):
 async def handle_read(request):
     try:
         file, index, model_family = _args(request, require_family=True)
-        return await _respond(service.read_mask, file, index, request.query.get("image", ""), model_family)
+        return await _respond(service.read_mask, file, index, request.query.get("image", ""), model_family,
+                              binary=request.query.get("binary") == "1")
     except ValueError as exc:
         return _bad_request(str(exc) or "Invalid dataset index")
+
+
+async def handle_base(request: web.Request) -> web.StreamResponse:
+    return await _respond_media(request, service.read_mask_base_media)
+
+
+async def handle_raw(request: web.Request) -> web.StreamResponse:
+    return await _respond_media(request, service.read_mask_layer_media)
 
 
 async def handle_save(request):
