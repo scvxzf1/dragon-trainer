@@ -102,14 +102,16 @@ def test_two_rank_cuda_trainer_resume(tmp_path):
     #   resumed (step-2 bundle: scale 32768, effective 1, cursor epoch0/idx2):
     #             step 3 = first replayed batch = amplified => skip(->16384),
     #             step 4 eff@16384 => exactly one skip line "step 3/4 ...
-    #             skipped 1) ... scale=16384.0".
+    #             cumulative skipped 2) ... scale=16384.0".  The checkpoint
+    #             already contains the first skipped step, so the resumed
+    #             progress counter remains cumulative across the run.
     assert len(straight["skip_lines"]) == 2, straight["skip_lines"]
     assert "step 2/4" in straight["skip_lines"][0], straight["skip_lines"]
     assert "skipped 2)" in straight["skip_lines"][-1], straight["skip_lines"]
     assert "scale=16384.0" in straight["skip_lines"][-1], straight["skip_lines"]
     assert len(resumed["skip_lines"]) == 1, resumed["skip_lines"]
     assert "step 3/4" in resumed["skip_lines"][0], resumed["skip_lines"]
-    assert "skipped 1)" in resumed["skip_lines"][0], resumed["skip_lines"]
+    assert "skipped 2)" in resumed["skip_lines"][0], resumed["skip_lines"]
     assert "scale=16384.0" in resumed["skip_lines"][0], resumed["skip_lines"]
     # The resumed window reproduces the straight run: batch digest, noise
     # identity, LR, parameters and scale must all match (frozen contract §5).

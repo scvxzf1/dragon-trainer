@@ -110,6 +110,41 @@ def test_load_anima_model_constructs_detected_block_count(monkeypatch) -> None:
     assert model._anima_checkpoint_layout.num_blocks == 40
 
 
+def test_load_anima_model_materializes_runtime_guidance_buffers(monkeypatch) -> None:
+    class FakeBufferModel:
+        def __init__(self, **_kwargs):
+            self._mod_guidance_delta = torch.empty(1, device="meta")
+            self._mod_guidance_schedule = torch.empty(2, device="meta")
+            self._mod_guidance_final_w = torch.empty((), device="meta")
+
+        def to(self, _dtype):
+            return self
+
+        def load_state_dict(self, _state, **_kwargs):
+            return [], []
+
+    monkeypatch.setattr(weights.anima_models, "Anima", FakeBufferModel)
+    monkeypatch.setattr(weights, "init_empty_weights", nullcontext)
+    monkeypatch.setattr(weights, "load_safetensors_with_lora", lambda **_kwargs: {})
+
+    model = weights.load_anima_model(
+        "cpu",
+        "unused.safetensors",
+        "torch",
+        "cpu",
+        torch.float16,
+        checkpoint_layout=_layout(28),
+    )
+
+    assert model._mod_guidance_delta.device.type == "cpu"
+    assert model._mod_guidance_schedule.device.type == "cpu"
+    assert model._mod_guidance_final_w.device.type == "cpu"
+    assert not model._mod_guidance_delta.is_meta
+    assert torch.count_nonzero(model._mod_guidance_delta) == 0
+    assert torch.count_nonzero(model._mod_guidance_schedule) == 0
+    assert torch.count_nonzero(model._mod_guidance_final_w) == 0
+
+
 def _plain_args(**overrides):
     values = {
         "network_module": "networks.lora_anima",

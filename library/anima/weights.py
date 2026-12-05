@@ -273,6 +273,23 @@ def load_anima_model(
         torch.nn.init.zeros_(model.pooled_text_proj[-1].weight)
         torch.nn.init.zeros_(model.pooled_text_proj[-1].bias)
 
+    # Runtime-only guidance buffers are not present in the checkpoint.  With
+    # ``init_empty_weights`` they can remain on CPU while checkpoint tensors
+    # are assigned directly to CUDA, so move/materialize them explicitly.
+    for buffer_name in (
+        "_mod_guidance_delta",
+        "_mod_guidance_schedule",
+        "_mod_guidance_final_w",
+    ):
+        buffer = getattr(model, buffer_name, None)
+        if buffer is None:
+            continue
+        if buffer.is_meta:
+            buffer = torch.zeros_like(buffer, device=loading_device)
+            setattr(model, buffer_name, buffer)
+        else:
+            setattr(model, buffer_name, buffer.to(loading_device))
+
     return model
 
 
