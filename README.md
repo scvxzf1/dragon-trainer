@@ -147,7 +147,12 @@ MIT 只管这堆代码；Anima 权重受 CircleStone NCL 约束，训出来的�
 
 ## Linux 部署启动
 
-建议使用 NVIDIA 显卡，并先确认驱动可用：
+Linux 按显卡架构分为两条独立路线，**不要混用**（完整步骤与排障见 [Linux 部署指南](docs/guidelines/linux-deployment.zh.md)）：
+
+- **标准方案（CUDA 13.0 / `cu130`，推荐 Ampere+ 显卡：RTX 30/40/50 系、A100/L40S/H100 等）**：`uv sync` 自动安装 Python 3.13、`torch 2.12+cu130`、预编译 `flash-attn 2.8.3+cu130torch2.12` 与 `bitsandbytes>=0.49.2`。不要解析到 CUDA 13.2（`bitsandbytes` 尚无 `cu132` 二进制）。
+- **Tesla V100 专用方案（CUDA 12.9 / `cu129`，Volta `sm_70`）**：运行 `./setup-v100-linux.sh` 安装 Python 3.13 + `torch==2.10.0+cu129` + `requirements-v100.txt`，**严禁在 V100 环境中运行普通 `uv sync`**。
+
+先确认 NVIDIA 驱动与支持的 CUDA 版本可用：
 
 ```bash
 nvidia-smi
@@ -169,20 +174,30 @@ source "$HOME/.local/bin/env"
 uv --version
 ```
 
-克隆项目并安装依赖：
+克隆项目并按显卡安装依赖：
 
 ```bash
 git clone https://github.com/scvxzf1/dragon-trainer.git
 cd dragon-trainer
 git lfs pull
+
+# 路线 A：Ampere+ 显卡（CUDA 13.0）
 uv sync
+# 如需本地 ONNX 打标（WD14 / CLTagger），可选追加：
+# uv sync --extra onnx-cuda   # 或 --extra onnx-cpu
+
+# 路线 B：Tesla V100（CUDA 12.9，独立脚本，不要再跑 uv sync）
+# ./setup-v100-linux.sh
+# 同机双环境共存可指定：ANIMA_VENV_DIR=.venv-v100 ./setup-v100-linux.sh
 ```
 
-检查 CUDA：
+检查 CUDA 与核心依赖：
 
 ```bash
-.venv/bin/python -c "import torch; print(torch.__version__); print(torch.version.cuda); print(torch.cuda.is_available())"
+.venv/bin/python -c "import torch, bitsandbytes, anima_lora; print(torch.__version__, torch.version.cuda, torch.cuda.is_available())"
 ```
+
+标准路线应输出 `2.12.x+cu130 13.0 True`；V100 路线应输出 `2.10.0+cu129 12.9 True`。
 
 登录 Hugging Face 并下载默认模型：
 
@@ -236,15 +251,11 @@ export ANIMA_WEBUI_TOKEN='替换为足够长的随机令牌'
 
 非本机回环地址必须设置 `ANIMA_WEBUI_TOKEN` 或传入 `--token`，否则服务会拒绝启动。首次从其他机器访问时可使用 `?token=...` 完成认证；不要把真实令牌提交到仓库或写进共享文档。
 
-Tesla V100 必须使用独立的 Python 3.13 / Torch 2.10 + CUDA 12.9
-环境，不要在该环境中执行普通 `uv sync`：
+### Tesla V100（CUDA 12.9）补充说明
 
-```bash
-./setup-v100-linux.sh
-```
-
-V100 生产训练仍建议 `attn_mode="torch"`。源码版 Flash 只用于诊断和
-严格验收，详见 [V100 FlashAttention 支持边界](docs/findings/v100_flash_attention_support.md)。
+- V100 使用 `./setup-v100-linux.sh`（固定 `torch==2.10.0+cu129` + `requirements-v100.txt` + `uv pip install --no-deps -e .`），更新代码后按 [Linux 部署指南](docs/guidelines/linux-deployment.zh.md#16-更新项目) 的 V100 命令同步依赖，**不要执行普通 `uv sync`**。
+- V100 无原生 BF16，生产训练须显式使用 `mixed_precision="fp16"` 与 `attn_mode="torch"`（SDPA，因 `configs/base.toml` 默认 `flash`）；可选先实机验证 `mem_efficient`。
+- 源码版 V100 FlashAttention（`.venv/bin/python tasks.py v100-flash-install` / `v100-flash-validate`）仅用于诊断和严格验收，详见 [V100 FlashAttention 支持边界](docs/findings/v100_flash_attention_support.md)。
 
 ## Windows 部署启动
 
