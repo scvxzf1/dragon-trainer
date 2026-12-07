@@ -1,3 +1,4 @@
+import { chartTooltipTheme } from "./metricsChartTheme";
 import { useEffect, type RefObject } from "react";
 import { formatTrainingValue, trainingMetricNames, type TrainingChartPoint } from "./combinedTrainingSeries";
 
@@ -34,7 +35,7 @@ export function useCombinedTrainingCanvas(ref: RefObject<HTMLDivElement | null>,
         chart.setOption({
           animation: false,
           grid: { left: loss ? 64 : 20, right: lr ? 78 : 20, bottom: 35, top: 35 },
-          tooltip: { trigger: "axis", renderMode: "html", confine: true, formatter: (items: { dataIndex?: number }[] | { dataIndex?: number }) => tooltip(data, visible, values, axis, items) },
+          tooltip: { ...chartTooltipTheme(style), trigger: "axis", renderMode: "html", confine: true, formatter: (items: { dataIndex?: number }[] | { dataIndex?: number }) => tooltip(data, visible, values, axis, items) },
           xAxis: { type: "value", axisLabel: { color: style.getPropertyValue("--muted") }, splitLine: { show: false } },
           yAxis: trainingMetricNames.map((name, column) => ({
             type: "value", scale: true, position: column ? "right" : "left", show: visible[column], name: values[column] ? name : "",

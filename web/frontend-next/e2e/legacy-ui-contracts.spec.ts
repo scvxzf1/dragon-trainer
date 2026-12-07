@@ -50,7 +50,8 @@ for (const width of [1440, 390]) {
       .click();
     const stack = page.locator(".history-task-stack");
     await expect(stack).toBeVisible();
-    await stack.locator(".history-stack-toggle").click();
+    const toggle = stack.locator(".history-stack-toggle");
+    if (await toggle.getAttribute("aria-expanded") !== "true") await toggle.click();
 
     const card = page.locator('[data-history-task="long-name-run"]');
     const state = card.locator(".history-state");

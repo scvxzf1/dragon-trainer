@@ -1,8 +1,8 @@
 .training-config-page .training-field-header {
   display: grid;
-  grid-template-columns: minmax(4em, 1fr) minmax(0, auto);
+  grid-template-columns: minmax(0, 1fr) auto;
   align-items: flex-start;
-  gap: 6px;
+  gap: 6px 8px;
   min-width: 0;
 }
 .training-field-heading {
@@ -16,6 +16,7 @@
   min-width: 0;
   font-size: 13px;
   line-height: 1.4;
+  overflow-wrap: break-word;
 }
 .training-field-metadata {
   display: flex;
@@ -113,6 +114,21 @@
   overflow: visible;
   overflow-wrap: anywhere;
   font-size: 11px;
+}
+@container field-card (max-width: 270px) {
+  .training-config-page .training-field-header {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 5px;
+  }
+  .training-config-page .training-field-header .training-field-actions {
+    grid-column: 1;
+    grid-row: 2;
+    flex-wrap: wrap;
+    justify-content: flex-start;
+  }
+  .training-field-state {
+    justify-content: flex-start;
+  }
 }
 @media (prefers-reduced-motion: reduce) {
   .training-field-switch-thumb { transition: none; }

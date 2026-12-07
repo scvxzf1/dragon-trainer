@@ -19,15 +19,18 @@ export type GroupQueueResponse = {
   error?: string;
 };
 
+export function isQueueableTrainingFile(file: TrainingConfigFile): boolean {
+  return Boolean(
+    file.path &&
+    file.trainable === true &&
+    !file.path.replace(/\\/g, "/").startsWith("configs/datasets/"),
+  );
+}
+
 export function queueableTrainingFiles(
   group: TrainingConfigGroup,
 ): TrainingConfigFile[] {
-  return group.files.filter(
-    (file) =>
-      file.path &&
-      file.trainable === true &&
-      !file.path.replace(/\\/g, "/").startsWith("configs/datasets/"),
-  );
+  return group.files.filter(isQueueableTrainingFile);
 }
 
 export function groupQueueItems(

@@ -50,6 +50,31 @@
   outline: 2px solid var(--accent-soft);
 }
 
+:is(.dataset-subsets, .dataset-default-fields) .dataset-field-help > .dataset-field-help-trigger {
+  width: 18px;
+  height: 18px;
+  min-height: 18px;
+  padding: 0;
+  border: 0;
+  box-shadow: none;
+  background: transparent;
+  color: var(--muted);
+}
+:is(.dataset-subsets, .dataset-default-fields) .dataset-field-help-trigger svg {
+  width: 13px;
+  height: 13px;
+}
+:is(.dataset-subsets, .dataset-default-fields) .dataset-field-help > .dataset-field-help-trigger:is(:hover, :focus-visible) {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+@media (pointer: coarse) {
+  :is(.dataset-subsets, .dataset-default-fields) .dataset-field-help > .dataset-field-help-trigger {
+    width: 30px;
+    height: 30px;
+  }
+}
+
 .dataset-field-help-popover {
   position: fixed;
   z-index: 1250;

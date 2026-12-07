@@ -142,12 +142,10 @@ test("queue cancel reconciles a stale item after a 404 without retrying", async 
   const card = page.locator('.queue-card[data-item-id="queue-race"]');
   await expect(card).toBeVisible();
   const cancel = card.getByRole("button", { name: "取消", exact: true });
-  let confirmation = "";
-  page.once("dialog", async (dialog) => {
-    confirmation = dialog.message();
-    await dialog.accept();
-  });
   await cancel.click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toContainText("确定取消这个等待任务吗？");
+  await dialog.getByRole("button", { name: /^确认/ }).click();
   await expect(cancel).toBeDisabled();
   await expect.poll(() => deleteCalls.length).toBe(1);
   expect(deleteCalls[0]).toEqual({
@@ -155,7 +153,7 @@ test("queue cancel reconciles a stale item after a 404 without retrying", async 
     path: "/api/training/queue/queue-race",
     body: { delete_runtime: false },
   });
-  expect(confirmation).toBe("确定取消这个等待任务吗？");
+
   await expect(card).toBeVisible();
 
   releaseDelete();
@@ -205,16 +203,14 @@ test("queue retry confirms the frozen item, locks commands, and applies the retu
   const card = page.locator('.queue-card[data-item-id="queue-retry"]');
   await expect(card).toBeVisible();
   const retry = card.getByRole("button", { name: "重试", exact: true });
-  let confirmation = "";
-  page.once("dialog", async (dialog) => {
-    confirmation = dialog.message();
-    await dialog.accept();
-  });
   await retry.click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toContainText("使用冻结配置创建重试任务？若队列未暂停，任务可能立即执行。");
+  await dialog.getByRole("button", { name: /^确认/ }).click();
 
   await expect(retry).toBeDisabled();
   await expect.poll(() => retryCalls.length).toBe(1);
-  expect(confirmation).toBe("使用冻结配置创建重试任务？若队列未暂停，任务可能立即执行。");
+
   expect(retryCalls[0]).toEqual({
     method: "POST",
     path: "/api/training/queue/queue-retry/retry",
@@ -256,8 +252,8 @@ test("queue retry reconciles a lost response from the refreshed server snapshot"
   await page.goto("/next/queue");
   const card = page.locator('.queue-card[data-item-id="queue-retry-race"]');
   await expect(card).toBeVisible();
-  page.once("dialog", (dialog) => dialog.accept());
   await card.getByRole("button", { name: "重试", exact: true }).click();
+  await page.getByRole("dialog").getByRole("button", { name: /^确认/ }).click();
 
   await expect(page.getByRole("alert")).toContainText("操作结果尚未确认");
   await expect(card).toHaveAttribute("data-state", "error");
@@ -309,8 +305,8 @@ test("queue retry keeps the failed snapshot and unlocks after a 503", async ({ p
   const card = page.locator('.queue-card[data-item-id="queue-retry-503"]');
   const retry = card.getByRole("button", { name: "重试", exact: true });
   await expect(card).toHaveAttribute("data-state", "error");
-  page.once("dialog", (dialog) => dialog.accept());
   await retry.click();
+  await page.getByRole("dialog").getByRole("button", { name: /^确认/ }).click();
   await started;
   await expect(retry).toBeDisabled();
   expect(retryCalls).toEqual([{
@@ -367,16 +363,14 @@ test("queue stop is scoped to the running item and never requests runtime deleti
   const card = page.locator('.queue-card[data-item-id="queue-stop"]');
   await expect(card).toBeVisible();
   const stop = card.getByRole("button", { name: "停止", exact: true });
-  let confirmation = "";
-  page.once("dialog", async (dialog) => {
-    confirmation = dialog.message();
-    await dialog.accept();
-  });
   await stop.click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toContainText("确定停止这个正在运行的任务吗？");
+  await dialog.getByRole("button", { name: /^确认/ }).click();
 
   await expect(stop).toBeDisabled();
   await expect.poll(() => stopCalls.length).toBe(1);
-  expect(confirmation).toBe("确定停止这个正在运行的任务吗？");
+
   expect(stopCalls[0]).toEqual({
     method: "DELETE",
     path: "/api/training/queue/queue-stop",
@@ -427,8 +421,8 @@ test("queue stop keeps the old snapshot after a lost response and reconciles on 
   await page.goto("/next/queue");
   const card = page.locator('.queue-card[data-item-id="queue-stop-race"]');
   await expect(card).toHaveAttribute("data-state", "running");
-  page.once("dialog", (dialog) => dialog.accept());
   await card.getByRole("button", { name: "停止", exact: true }).click();
+  await page.getByRole("dialog").getByRole("button", { name: /^确认/ }).click();
 
   await expect(page.getByRole("alert")).toContainText("操作结果尚未确认");
   await expect(card).toHaveAttribute("data-state", "running");
@@ -483,15 +477,13 @@ test("queue remove deletes only a completed list entry after explicit confirmati
   await page.getByRole("button", { name: "完成 1", exact: true }).click();
   const card = page.locator('.queue-card[data-item-id="queue-remove"]');
   await expect(card).toBeVisible();
-  let confirmation = "";
-  page.once("dialog", async (dialog) => {
-    confirmation = dialog.message();
-    await dialog.accept();
-  });
   await card.getByRole("button", { name: "移出列表", exact: true }).click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toContainText("只从队列列表移除这条已结束记录吗？");
+  await dialog.getByRole("button", { name: /^确认/ }).click();
 
   await expect(page.getByText("当前筛选下没有队列任务。", { exact: true })).toBeVisible();
-  expect(confirmation).toBe("只从队列列表移除这条已结束记录吗？");
+
   expect(removeCalls).toEqual([{
     method: "DELETE",
     path: "/api/training/queue/queue-remove",
@@ -535,8 +527,8 @@ test("queue remove keeps the old snapshot after a lost response and reconciles o
   await page.getByRole("button", { name: "完成 1", exact: true }).click();
   const card = page.locator('.queue-card[data-item-id="queue-remove-race"]');
   await expect(card).toBeVisible();
-  page.once("dialog", (dialog) => dialog.accept());
   await card.getByRole("button", { name: "移出列表", exact: true }).click();
+  await page.getByRole("dialog").getByRole("button", { name: /^确认/ }).click();
 
   await expect(page.getByRole("alert")).toContainText("操作结果尚未确认");
   await expect(card).toHaveAttribute("data-state", "done");
@@ -585,8 +577,8 @@ test("queue retry reconciles a stale error item after a 404 without retrying", a
   await page.goto("/next/queue");
   const card = page.locator('.queue-card[data-item-id="queue-retry-404"]');
   await expect(card).toHaveAttribute("data-state", "error");
-  page.once("dialog", (dialog) => dialog.accept());
   await card.getByRole("button", { name: "重试", exact: true }).click();
+  await page.getByRole("dialog").getByRole("button", { name: /^确认/ }).click();
 
   await expect(page.getByRole("alert")).toContainText("队列任务不存在");
   await expect(card).toHaveAttribute("data-state", "error");
@@ -644,8 +636,8 @@ for (const status of [404, 503]) {
     const card = page.locator(`.queue-card[data-item-id="queue-stop-${status}"]`);
     const stop = card.getByRole("button", { name: "停止", exact: true });
     await expect(card).toHaveAttribute("data-state", "running");
-    page.once("dialog", (dialog) => dialog.accept());
     await stop.click();
+    await page.getByRole("dialog").getByRole("button", { name: /^确认/ }).click();
 
     await expect(page.getByRole("alert")).toContainText(
       status === 404 ? "队列任务不存在" : "队列服务暂不可用",

@@ -12,10 +12,10 @@ for (const width of [1440, 390]) test(`history GPU intervals at ${width}px`, asy
   });
   await page.goto("/next/history/fixture-run?view=metrics");
   await expect(page.getByRole("status")).toContainText(`已读取 ${total} / ${total}`, { timeout: 30000 });
-  const vram = page.getByRole("combobox", { name: "显存 (GB)数据窗口" });
+  const vram = page.getByRole("combobox", { name: "GPU 数据窗口" });
   await expect(vram.locator("option")).toHaveCount(41);
   await vram.selectOption("2000"); await expect(vram).toHaveValue("2000");
-  await expect(page.getByRole("combobox", { name: "GPU 利用率 (%)数据窗口" })).toHaveValue("all");
+  await expect(page.getByRole("group", { name: "GPU 利用率 (%)，2000 个点" })).toBeVisible();
   await vram.selectOption("78000"); await expect(vram.locator("option:checked")).toHaveText("78000–78889 点");
   await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 2)).toBe(true);
   expect(mocks.writes).toEqual([]); expect(mocks.unhandled).toEqual([]);

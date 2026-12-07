@@ -30,6 +30,7 @@
 .training-config-page .training-resource-group h3 button {
   display: flex;
   align-items: center;
+  justify-content: flex-start;
   flex-wrap: wrap;
   gap: 8px 10px;
   width: 100%;
@@ -84,7 +85,9 @@
   color: #1d4ed8;
   background: #eff6ff;
   border: 1px solid #dbeafe;
-  overflow-wrap: anywhere;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .resource-chip {
   flex-shrink: 0;
@@ -165,10 +168,15 @@
   background: var(--accent-soft);
   border-color: color-mix(in srgb, var(--accent) 25%, var(--line));
 }
-@container parameter-group (max-width: 600px) {
+@container parameter-group (max-width: 640px) {
+  .training-config-page .training-resource-group h3 button {
+    gap: 6px 8px;
+    padding: 9px 12px;
+  }
   .training-resource-group .resource-meta {
-    flex-basis: 100%;
+    flex: 1 0 100%;
     justify-content: flex-start;
-    padding-left: 26px;
+    padding-left: 24px;
+    gap: 5px;
   }
 }

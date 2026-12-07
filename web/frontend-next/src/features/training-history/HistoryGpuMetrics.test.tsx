@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { HistoryGpuMetrics } from "./HistoryGpuMetrics";
 
@@ -36,7 +36,7 @@ it("plots available GPU metrics on time axes and switches from aggregate to the 
   expect(screen.getByRole("group", { name: /GPU 利用率/ })).toBeInTheDocument();
   expect(screen.getByRole("group", { name: /GPU 温度/ })).toBeInTheDocument();
   const latestCall = (metricName: string) => useMetricsCanvas.mock.calls.filter((call) => call[3] === metricName).at(-1)!;
-  expect(latestCall("显存 (GB)")).toMatchObject([expect.anything(), [[100000, 4], [200000, 16]], true, "显存 (GB)", "time", true, true]);
+  expect(latestCall("显存 (GB)")).toMatchObject([expect.anything(), [[100000, 4], [200000, 16]], true, "显存 (GB)", "time", true, true, expect.objectContaining({ selectedX: 200000, colorToken: "--accent" })]);
   expect(screen.getByRole("group", { name: "GPU 资源范围" })).toBeInTheDocument();
 
   fireEvent.click(screen.getByRole("button", { name: "GPU 0" }));
@@ -147,4 +147,25 @@ it("hides individual GPU charts, shows an all-hidden state, and preserves choice
   expect(screen.getByRole("group", { name: /GPU 温度/ })).toBeInTheDocument();
   expect(screen.queryByText("已隐藏所有 GPU 指标")).not.toBeInTheDocument();
   expect(useMetricsCanvas.mock.calls.some((call) => call[3] === "GPU 温度 (°C)" && call[5] === true)).toBe(true);
+});
+
+
+it("links peak, chart picks and sample navigation to the same readings", () => {
+  render(<HistoryGpuMetrics points={[...points, { ts: 300, vram_used_gb: 1 }]} whitelist={[1]} />);
+  const summary = screen.getByLabelText("所选采样点 GPU 数值");
+  const lastOptions = () => useMetricsCanvas.mock.calls.filter(call => call[3] === "显存 (GB)").at(-1)![7];
+  expect(screen.getByRole("button", { name: "GPU 1" })).toHaveAttribute("data-selected", "true");
+  expect(screen.getByRole("button", { name: "GPU 0" })).toHaveAttribute("data-selected", "false");
+  expect(screen.getAllByRole("slider")).toHaveLength(1);
+  expect(screen.getAllByRole("combobox", { name: "GPU 数据窗口" })).toHaveLength(1);
+  fireEvent.click(screen.getByRole("button", { name: "显存峰值" }));
+  expect(lastOptions().selectedX).toBe(200000);
+  expect(summary).toHaveTextContent("16 GB");
+  fireEvent.click(screen.getByLabelText("上一个采样点"));
+  expect(lastOptions().selectedX).toBe(100000);
+  fireEvent.click(screen.getByLabelText("下一个采样点"));
+  expect(lastOptions().selectedX).toBe(200000);
+  act(() => lastOptions().onSelectX(300000));
+  expect(lastOptions().selectedX).toBe(300000);
+  expect(screen.getByLabelText("下一个采样点")).toBeDisabled();
 });

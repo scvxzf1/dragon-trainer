@@ -43,11 +43,10 @@ test("S3 queue state matrix preserves confirmed scope across refresh", async ({ 
     await expect(page.locator(`.queue-card[data-state="${state}"]`)).toHaveCount(1);
   }
 
-  page.once("dialog", (dialog) => {
-    expect(dialog.message()).toContain("当前快照涉及 1 条队列记录");
-    dialog.accept();
-  });
-  await page.getByRole("button", { name: "取消全部等待", exact: true }).click();
+  await page.getByRole("button", { name: "批量操作" }).click();
+  await page.getByRole("menuitem", { name: /取消全部等待/ }).click();
+  await expect(page.getByRole("dialog")).toContainText("当前快照涉及 1 条队列记录");
+  await page.getByRole("dialog").getByRole("button", { name: "确认取消" }).click();
   await expect(page.getByRole("status")).toContainText("已取消 1 个等待任务");
   expect(requests).toEqual([{ expected_revision: "s3-revision-1" }]);
   await expect(page.locator('[data-item-id="s3-waiting"]')).toHaveAttribute("data-state", "canceled");

@@ -53,7 +53,8 @@ export function MonitorSamplePreview({ taskId, active }: { taskId: string; activ
   const selectedIndex = selected ? images.indexOf(selected) : -1;
   // Arrow keys page the strip only while the viewer dialog is closed; the
   // dialog handles the same keys to move between individual samples.
-  useArrowKeyPaging({
+  const pagingKeys = useArrowKeyPaging({
+    prevShortcutId: "monitor.sample_prev_page", nextShortcutId: "monitor.sample_next_page",
     enabled: selectedIndex < 0,
     canPrev: pageOffset > 0,
     canNext: nextOffset !== null,
@@ -64,7 +65,7 @@ export function MonitorSamplePreview({ taskId, active }: { taskId: string; activ
     <header className="monitor-panel-header">
       <div className="monitor-panel-title">
         <ImageIcon size={16} className="monitor-panel-icon" />
-        <h2>最新样张</h2>
+        <h2 title={`${pagingKeys} 翻页`}>最新样张</h2>
       </div>
       {query.data && query.data.total ? <span className="monitor-sample-count">共 {query.data.total} 张</span> : null}
       {images.length > PAGE_SIZE ? <AssetPagination label="样张" offset={pageOffset}

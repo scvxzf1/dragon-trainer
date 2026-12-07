@@ -1,3 +1,4 @@
+import { patchHistoryListCache } from "./historyCache";
 import {
   createContext,
   cloneElement,
@@ -49,6 +50,10 @@ import {
   historyKeyboardCoordinates,
   type HistoryDragData,
 } from "./historyDrag";
+
+type DragCommand =
+  | { kind: 'reorder'; settings: HistoryCollections }
+  | { kind: 'move'; ids: string[]; collection: string };
 
 const DragBusy = createContext(false);
 
@@ -110,7 +115,7 @@ export function HistoryDrag({
   const [active, setActive] = useState<HistoryDragData>();
   const [confirmation, setConfirmation] = useState<{
     message: string;
-    command: () => Promise<unknown>;
+    command: DragCommand;
     scope: string;
     danger?: boolean;
   }>();
@@ -126,14 +131,35 @@ export function HistoryDrag({
   }, [selectionScope]);
   const mutation = useMutation({
     mutationKey: historyKeys.collections,
-    mutationFn: (command: () => Promise<unknown>) => command(),
+    mutationFn: async (command: DragCommand) => command.kind === 'reorder'
+      ? { kind: 'reorder' as const, settings: await saveHistoryCollections(command.settings) }
+      : { kind: 'move' as const, result: await batchUpdateHistoryTasks({ action: 'set_group', task_ids: command.ids, group: command.collection }) },
     retry: false,
-    onSettled: async () => {
-      await Promise.all([
-        qc.invalidateQueries({ queryKey: historyKeys.collections }),
-        qc.invalidateQueries({ queryKey: historyKeys.list }),
-      ]);
-      lock.current = false;
+    onMutate: async command => {
+      if (command.kind !== 'reorder') return;
+      await qc.cancelQueries({ queryKey: historyKeys.collections });
+      const previous = qc.getQueryData<HistoryCollections>(historyKeys.collections);
+      qc.setQueryData(historyKeys.collections, command.settings);
+      return previous;
+    },
+    onSuccess: data => {
+      if (data.kind === 'reorder') {
+        if (data.settings?.collection_order) qc.setQueryData(historyKeys.collections, data.settings);
+      } else {
+        patchHistoryListCache(qc, data.result);
+        onMoved();
+      }
+    },
+    onError: (_error, command, previous) => {
+      if (command.kind === 'reorder' && previous) qc.setQueryData(historyKeys.collections, previous);
+    },
+    onSettled: async (_result, _error, command) => {
+      try {
+        if (command.kind === 'move') await Promise.all([
+          qc.invalidateQueries({ queryKey: historyKeys.collections }),
+          qc.invalidateQueries({ queryKey: historyKeys.list }),
+        ]);
+      } finally { lock.current = false; }
     },
   });
   const sensors = useSensors(
@@ -151,20 +177,18 @@ export function HistoryDrag({
     const source = active.data.current as HistoryDragData;
     const target = over.data.current as HistoryDragData;
     if (!acceptsHistoryDrop(source, target)) return;
-    let command: (() => Promise<unknown>) | undefined;
+    let command: DragCommand | undefined;
     if (source.kind === "collection" && target.kind === "collection") {
-      command = () =>
-        saveHistoryCollections({
+      command = { kind: "reorder", settings: {
           ...settings,
           collection_order: moveHistoryOrder(
             historyCollectionNames(tasks, settings),
             source.collection,
             target.collection,
           ),
-        });
+        } };
     } else if (source.kind === "config" && target.kind === "config") {
-      command = () =>
-        saveHistoryCollections({
+      command = { kind: "reorder", settings: {
           ...settings,
           config_group_order: {
             ...settings.config_group_order,
@@ -174,7 +198,7 @@ export function HistoryDrag({
               target.key!,
             ),
           },
-        });
+        } };
     } else if (target.kind === "collection") {
       const ids = historyDragSelection(source.taskIds || [], selected);
       if (
@@ -184,14 +208,7 @@ export function HistoryDrag({
           .every((task) => (task.group || "") === target.collection)
       )
         return;
-      command = async () => {
-        await batchUpdateHistoryTasks({
-          action: "set_group",
-          task_ids: ids,
-          group: target.collection,
-        });
-        onMoved();
-      };
+      command = { kind: 'move', ids, collection: target.collection };
     }
     if (command) {
       if (target.kind === "collection" && source.kind !== "collection") {
@@ -266,6 +283,7 @@ export function HistoryDragItem({
   disabled = false,
   handle = true,
   rowActivator = false,
+  leading, rowProps,
 }: {
   id: string;
   data: HistoryDragData;
@@ -273,6 +291,8 @@ export function HistoryDragItem({
   disabled?: boolean;
   handle?: boolean;
   rowActivator?: boolean;
+  leading?: ReactNode;
+  rowProps?: React.HTMLAttributes<HTMLDivElement> & Record<`data-${string}`, boolean | undefined>;
 }) {
   const busy = useContext(DragBusy) || disabled;
   const drag = useDraggable({ id, data, disabled: busy || (!handle && !rowActivator) });
@@ -291,16 +311,22 @@ export function HistoryDragItem({
   return (
     <div
       ref={setNodeRef}
+      {...rowProps}
       className="history-drag-row"
       data-history-drag={id}
       data-over={drop.isOver}
       data-dragging={drag.isDragging}
     >
+      {leading}
       {rowActivator && isValidElement(children)
         ? cloneElement(children as ReactElement<ComponentPropsWithRef<"button">>, {
             ref: drag.setActivatorNodeRef,
             ...drag.attributes,
             ...drag.listeners,
+            onPointerDown: (event) => {
+              (children as ReactElement<ComponentPropsWithRef<"button">>).props.onPointerDown?.(event);
+              if (!event.defaultPrevented && !event.shiftKey && !event.ctrlKey && !event.metaKey) drag.listeners?.onPointerDown?.(event);
+            },
             className: `${(children as ReactElement<ComponentPropsWithRef<"button">>).props.className || ""} history-sidebar-activator`,
             "aria-keyshortcuts": "F2",
             title: `按 F2 拖动${data.kind === "collection" ? "集合" : "配置组"} ${data.label}`,

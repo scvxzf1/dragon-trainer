@@ -1,3 +1,4 @@
+import { matchesShortcutEvent, useShortcutBinding, isShortcutInput } from "../../app/shortcuts";
 import { useEffect } from "react";
 import { ChevronLeft, ChevronRight } from "lucide-react";
 import { CommandDialog } from "../../components/CommandDialog";
@@ -20,22 +21,22 @@ export function HistoryImageDialog({ image, images, index, taskId, onIndexChange
   const previous = index > 0;
   const next = index < images.length - 1;
 
+  const prevKey = useShortcutBinding('history.dialog_prev_sample');
+  const nextKey = useShortcutBinding('history.dialog_next_sample');
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
-      const target = event.target;
-      if (target instanceof HTMLElement && (target.isContentEditable || target.closest("input, textarea, select"))) return;
-      if (event.key === "ArrowLeft" && previous) {
+      if (event.defaultPrevented || isShortcutInput(event.target)) return;
+      if (matchesShortcutEvent(event, prevKey) && previous) {
         event.preventDefault();
         onIndexChange(index - 1);
-      } else if (event.key === "ArrowRight" && next) {
+      } else if (matchesShortcutEvent(event, nextKey) && next) {
         event.preventDefault();
         onIndexChange(index + 1);
       }
     };
     document.addEventListener("keydown", onKeyDown);
     return () => document.removeEventListener("keydown", onKeyDown);
-  }, [index, next, onIndexChange, previous]);
+  }, [index, next, onIndexChange, previous, prevKey, nextKey]);
 
   return <div className="history-image-dialog"><CommandDialog title={image.name} onClose={onClose}>
     <div className="history-image-layout">

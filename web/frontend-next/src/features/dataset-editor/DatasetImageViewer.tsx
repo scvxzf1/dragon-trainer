@@ -1,3 +1,4 @@
+import { formatShortcutText, matchesShortcutEvent, useShortcutBinding, isShortcutInput } from "../../app/shortcuts";
 import { ChevronLeft, ChevronRight, Copy, ImageOff, RefreshCw, X } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
@@ -54,6 +55,8 @@ export function DatasetImageViewer({
     onCloseRef.current = onClose;
   }, [onClose]);
 
+  const prev = useShortcutBinding('dataset_viewer.prev_image');
+  const next = useShortcutBinding('dataset_viewer.next_image');
   useEffect(() => {
     closeRef.current?.focus();
     const handleKeyDown = (event: KeyboardEvent) => {
@@ -63,13 +66,11 @@ export function DatasetImageViewer({
         onCloseRef.current();
         return;
       }
-      if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
-      const target = event.target instanceof Element ? event.target : null;
-      if (target?.closest('input, select, textarea')) return;
-      if ((event.key === 'ArrowLeft' || event.key === 'ArrowUp') && navRef.current.onPrev) {
+      if (event.defaultPrevented || isShortcutInput(event.target)) return;
+      if (matchesShortcutEvent(event, prev) && navRef.current.onPrev) {
         event.preventDefault();
         navRef.current.onPrev();
-      } else if ((event.key === 'ArrowRight' || event.key === 'ArrowDown') && navRef.current.onNext) {
+      } else if (matchesShortcutEvent(event, next) && navRef.current.onNext) {
         event.preventDefault();
         navRef.current.onNext();
       }
@@ -79,7 +80,7 @@ export function DatasetImageViewer({
       window.removeEventListener('keydown', handleKeyDown);
       returnFocus?.focus();
     };
-  }, [returnFocus]);
+  }, [returnFocus, prev, next]);
 
   async function copyCaption() {
     try {
@@ -120,7 +121,7 @@ export function DatasetImageViewer({
                 type="button"
                 className="dataset-viewer-nav dataset-viewer-nav-prev"
                 aria-label="上一张图片"
-                title="上一张图片（← / ↑）"
+                title={`上一张图片（${formatShortcutText(prev)}）`}
                 disabled={!onPrev}
                 onClick={onPrev}
               >
@@ -171,7 +172,7 @@ export function DatasetImageViewer({
                 type="button"
                 className="dataset-viewer-nav dataset-viewer-nav-next"
                 aria-label="下一张图片"
-                title="下一张图片（→ / ↓）"
+                title={`下一张图片（${formatShortcutText(next)}）`}
                 disabled={!onNext}
                 onClick={onNext}
               >

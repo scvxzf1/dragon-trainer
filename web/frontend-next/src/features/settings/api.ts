@@ -4,6 +4,7 @@ export type GlobalSettings = Record<string, unknown> & {
   ok?: boolean;
   message?: string;
   requires_reload?: boolean;
+  ui_shortcuts?: Record<string, string>;
   revision?: string;
   defaults?: Record<string, unknown>;
   path_overrides?: Record<string, string>;

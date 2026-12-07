@@ -1,3 +1,5 @@
+import { createPortal } from "react-dom";
+import { InlineConfirmDialog } from "../../components/InlineConfirmDialog";
 import {
   useIsMutating,
   useMutation,
@@ -6,7 +8,6 @@ import {
 } from "@tanstack/react-query";
 import { useRef, useState } from "react";
 import { CommandDialog } from "../../components/CommandDialog";
-import { HistoryDragItem } from "./HistoryDrag";
 import { FolderPlus, Pencil, Trash2 } from "lucide-react";
 import {
   batchUpdateHistoryTasks,
@@ -20,14 +21,15 @@ export function HistoryCollections({
   tasks,
   current,
   onSelect,
-  complete,
+  complete, hasMore, loadingMore, onLoadMore,
 }: {
   tasks: HistoryTaskSummary[];
   current: string;
   onSelect: (value: string) => void;
-  complete: boolean;
+  complete: boolean; hasMore?: boolean; loadingMore?: boolean; onLoadMore?: () => void;
 }) {
   const [dialog, setDialog] = useState<"new" | { rename: string } | null>(null);
+  const [confirmation, setConfirmation] = useState<{ name: string; next: string | null } | null>(null);
   const [draftName, setDraftName] = useState("");
   const nameInputRef = useRef<HTMLInputElement>(null);
   const qc = useQueryClient();
@@ -58,20 +60,8 @@ export function HistoryCollections({
   const busy = query.isPending || Boolean(query.error) || pending;
   function change(name: string, next: string | null) {
     if (!complete || busy) return;
-    if (next && (next.length > 48 || names.includes(next))) {
-      window.alert("集合名称不能重复，且不能超过 48 个字符。");
-      return;
-    }
-    const ids = tasks
-      .filter((task) => task.group === name && task.id)
-      .map((task) => task.id!);
-    if (
-      ids.length &&
-      !window.confirm(
-        `变更集合 ${name} 及其中 ${ids.length} 条记录？后端会同时调整这些配置关联的全部历史记录；文件和产物保留。`,
-      )
-    )
-      return;
+    if (!names.includes(name) || (next && (next.length > 48 || names.includes(next)))) return;
+    const ids = tasks.flatMap(task => task.group === name && task.id ? [task.id] : []);
     mutation.mutate(async () => {
       if (ids.length)
         await batchUpdateHistoryTasks({
@@ -104,103 +94,86 @@ export function HistoryCollections({
           collection_order: [...new Set([...names, next])],
         }),
       );
-    else if (dialog?.rename) change(dialog.rename, next);
+    else if (dialog?.rename) setConfirmation({ name: dialog.rename, next });
     setDialog(null);
     setDraftName("");
   }
+  const customSelected = Boolean(current && current !== "all" && names.includes(current));
+  const uncategorizedCount = tasks.filter((task) => !task.group).length;
   return (
-    <aside className="object-library">
-      <header>
-        <h2>任务集合</h2>
-        <button
-          type="button"
-          disabled={busy}
-          title="新建集合"
-          aria-label="新建集合"
-          onClick={() => {
-            setDraftName("");
-            setDialog("new");
-          }}
+    <aside className="object-library history-collections-compact" aria-label="任务集合">
+      <div className="history-collection-bar">
+        <select
+          aria-label="任务集合"
+          value={current}
+          onChange={(event) => onSelect(event.target.value)}
         >
-          <FolderPlus size={16} />
-        </button>
-      </header>
-      <button
-        className="object-row"
-        type="button"
-        data-selected={current === "all"}
-        onClick={() => onSelect("all")}
-      >
-        全部集合
-      </button>
-      <HistoryDragItem
-        id="collection:"
-        data={{ kind: "collection", collection: "", label: "未分类" }}
-        handle={false}
-        disabled={busy}
-      >
-        <button
-          className="object-row"
-          type="button"
-          data-selected={current === ""}
-          onClick={() => onSelect("")}
-        >
-          未分类
-        </button>
-      </HistoryDragItem>
-      {names.map((name) => (
-        <div key={name}>
-          <HistoryDragItem
-            id={`collection:${name}`}
-            data={{ kind: "collection", collection: name, label: name }}
+          <option value="all">全部集合 ({tasks.length})</option>
+          <option value="">未分类 ({uncategorizedCount})</option>
+          {names.map((name) => (
+            <option key={name} value={name}>
+              {name} ({tasks.filter((task) => task.group === name).length})
+            </option>
+          ))}
+          {current && current !== "all" && !names.includes(current) && (
+            <option value={current}>{current} (0)</option>
+          )}
+        </select>
+        <div className="history-collection-actions">
+          <button
+            type="button"
             disabled={busy}
-            rowActivator
+            title="新建集合"
+            aria-label="新建集合"
+            onClick={() => {
+              setDraftName("");
+              setDialog("new");
+            }}
           >
-            <button
-              type="button"
-              className="object-row"
-              data-selected={current === name}
-              onClick={() => onSelect(name)}
-            >
-              <span>{name}</span>
-              <small>
-                {tasks.filter((task) => task.group === name).length} 条已加载
-              </small>
-            </button>
-          </HistoryDragItem>
-          {current === name && (
-            <div className="toolbar">
+            <FolderPlus size={15} />
+          </button>
+          {customSelected && (
+            <>
               <button
                 type="button"
                 disabled={busy || !complete}
-                title="重命名集合"
+                title={complete ? "重命名集合" : "加载完整列表后可重命名集合"}
                 aria-label="重命名集合"
                 onClick={() => {
-                  setDraftName(name);
-                  setDialog({ rename: name });
+                  setDraftName(current);
+                  setDialog({ rename: current });
                 }}
               >
-                <Pencil size={16} />
+                <Pencil size={15} />
               </button>
               <button
                 type="button"
                 disabled={busy || !complete}
-                title="移除集合"
+                title={complete ? "移除集合" : "加载完整列表后可移除集合"}
                 aria-label="移除集合"
                 onClick={() => {
-                  if (window.confirm(`移除集合 ${name}，保留历史任务和文件？`))
-                    change(name, null);
+                  setConfirmation({ name: current, next: null });
                 }}
               >
-                <Trash2 size={16} />
+                <Trash2 size={15} />
               </button>
-            </div>
+            </>
           )}
         </div>
-      ))}
+      </div>
       {!complete && (
-        <p className="muted">
-          仍有未加载记录。加载完整列表后可重命名或移除集合。
+        <p className="muted history-collection-hint">
+          <span>{hasMore ? "部分记录未加载，加载后可改名/移除" : "搜索模式下不可改名/移除"}</span>
+          {hasMore && (
+            <button
+              type="button"
+              className="history-collection-load-more"
+              disabled={loadingMore || busy}
+              onClick={onLoadMore}
+            >
+              继续加载
+            </button>
+          )}
         </p>
       )}
       {(query.error || mutation.error) && (
@@ -208,7 +181,11 @@ export function HistoryCollections({
           {(query.error || mutation.error)?.message}
         </p>
       )}
-      {dialog && (
+      {confirmation && createPortal(<InlineConfirmDialog title={confirmation.next ? "重命名集合" : "移除集合"}
+        message={`${confirmation.next ? `将“${confirmation.name}”重命名为“${confirmation.next}”` : `移除集合“${confirmation.name}”，其中的记录转入未分类`}？同配置关联的历史记录会一起调整，文件和产物保留。`}
+        danger={!confirmation.next} confirmDisabled={busy || !complete} onCancel={() => setConfirmation(null)}
+        onConfirm={() => { change(confirmation.name, confirmation.next); setConfirmation(null); }} />, document.body)}
+      {dialog && createPortal(
         <CommandDialog
           title={dialog === "new" ? "新建集合" : "重命名集合"}
           onClose={() => !mutation.isPending && setDialog(null)}
@@ -257,7 +234,7 @@ export function HistoryCollections({
               </button>
             </div>
           </form>
-        </CommandDialog>
+        </CommandDialog>, document.body
       )}
     </aside>
   );

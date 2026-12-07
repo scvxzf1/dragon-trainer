@@ -207,3 +207,18 @@ it("inspects LR-only points using shared source indices and hides the right-axis
   expect(screen.getByText("检查点 1/2 · STEP: 2")).toBeTruthy();
   expect(screen.queryByText(/最新 学习率:/)).toBeNull();
 });
+
+it("themes tooltips and keeps time labels consistent at the minute boundary", async () => {
+  mockChartWidth();
+  const ts = new Date(2026, 10, 20, 0, 15).getTime();
+  render(<MetricsChart points={[{ ts: ts / 1000, gpu_util: 88 }]} metric="gpu_util" timeAxis hideControls hideScope headerMeta="峰值 88 %" />);
+  const el = screen.getByRole("group", { name: /1 个点/ });
+  el.style.setProperty("--surface-elevated", "#2a3139");
+  el.style.setProperty("--ink", "#e8eaed");
+  await waitFor(() => expect(setOption).toHaveBeenCalled());
+  const option = setOption.mock.calls.at(-1)![0];
+  expect(option.tooltip).toMatchObject({ backgroundColor: "#2a3139", textStyle: { color: "#e8eaed" } });
+  expect(option.xAxis.axisLabel.formatter(ts)).toBe("00:15:00");
+  expect(screen.getByText("峰值 88 %")).toBeInTheDocument();
+  expect(screen.queryByRole("slider")).toBeNull();
+});

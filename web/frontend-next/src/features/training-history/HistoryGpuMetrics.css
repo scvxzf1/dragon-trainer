@@ -76,3 +76,16 @@
   margin: 0;
   accent-color: var(--accent);
 }
+
+.history-gpu-toolbar, .history-gpu-navigation, .history-gpu-toolbar .chart-controls label {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 8px;
+}
+.history-gpu-toolbar { justify-content: space-between; padding-block: 6px; gap: 8px 20px; }
+.history-gpu-toolbar .history-gpu-metric-visibility { margin: 0; }
+.history-gpu-toolbar output { min-width: 3ch; text-align: right; font-variant-numeric: tabular-nums; }
+.history-gpu-navigation select { flex: 1 1 175px; min-width: 0; }
+.history-gpu-navigation button { display: inline-flex; align-items: center; min-height: 32px; padding-inline: 8px; }
+.history-gpu-navigation button[aria-pressed="true"] { color: var(--accent); border-color: var(--accent); }
+.history-gpu-choices button[data-selected="false"]:not([aria-pressed="true"]) { color: var(--muted); background: var(--surface-subtle); }
+.history-gpu-choice-dot { display: inline-block; width: 6px; height: 6px; margin-inline-end: 5px; vertical-align: middle; border-radius: 50%; background: var(--accent); }
+.history-gpu-charts .chart-header-meta { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }

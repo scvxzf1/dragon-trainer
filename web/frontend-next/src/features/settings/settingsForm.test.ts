@@ -76,3 +76,9 @@ describe("model library membership", () => {
     expect(moveModel(library, "b", "missing")).toBe(library);
   });
 });
+
+it('patches changed bindings only and resets shortcuts with server defaults', () => {
+  const draft = settingsDraft({ ui_shortcuts: { 'mask_editor.save': '' } });
+  expect(settingsPatch(structuredClone(draft), draft)).toEqual({});
+  expect(settingsPatch(applySettingsDefaults(draft, { ui_shortcuts: {} }), draft)).toEqual({ ui_shortcuts: {} });
+});

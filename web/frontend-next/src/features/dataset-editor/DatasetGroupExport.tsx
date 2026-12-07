@@ -1,7 +1,7 @@
 import { useMutation } from '@tanstack/react-query';
 import { Download } from 'lucide-react';
 
-async function downloadDatasetGroup(groupId: string) {
+export async function downloadDatasetGroup(groupId: string) {
   const query = new URLSearchParams({ kind: 'dataset' });
   const response = await fetch(
     `/api/config/file-groups/${encodeURIComponent(groupId)}/export?${query.toString()}`,

@@ -1,6 +1,6 @@
 import { zodResolver } from '@hookform/resolvers/zod';
 import { SettingSwitch } from '../../components/SettingSwitch';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useIsMutating, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useForm } from 'react-hook-form';
 import { useLocation, useNavigate, useSearchParams } from 'react-router-dom';
@@ -21,6 +21,11 @@ import {
   renameDatasetGroup,
 } from './api';
 import { fetchMergedTrainingConfig } from '../../api/trainingContext';
+import { SplitPaneResizer, useSplitPaneWidth } from '../../components/SplitPaneResizer';
+import { DatasetLibraryContextMenu, datasetMenuMutationKey } from './DatasetLibraryContextMenu';
+import type { DatasetMenuState } from './buildDatasetContextMenuItems';
+import type { DatasetLibraryInteraction } from './SortableDatasetGroup';
+import { useLibraryMultiSelect } from '../../components/useLibraryMultiSelect';
 import { DatasetGroupDialog } from './DatasetGroupDialog';
 import { DatasetDiscardDialog } from './DatasetDiscardDialog';
 import { DatasetGroupList, datasetPresetName } from './DatasetGroupList';
@@ -85,11 +90,19 @@ function filterGroups(groups: DatasetLibraryGroup[], search: string) {
     .filter((group) => group.files.length > 0 || group.label.toLocaleLowerCase().includes(term));
 }
 
+export const DATASET_LIBRARY_SIDE_SIZE_KEY = 'dragon-next.dataset-library-side-percent';
+
 export function DatasetWorkspace() {
   const queryClient = useQueryClient();
   const navigate = useNavigate();
   const location = useLocation();
   const [searchParams] = useSearchParams();
+  const workspaceRef = useRef<HTMLDivElement>(null);
+  const width = useSplitPaneWidth(workspaceRef, {
+    storageKey: DATASET_LIBRARY_SIDE_SIZE_KEY, cssVar: '--dataset-library-side-size', min: 14, max: 48,
+  });
+  const [menu, setMenu] = useState<DatasetMenuState | null>(null);
+  const menuBusy = useIsMutating({ mutationKey: datasetMenuMutationKey }) > 0;
   const libraryScrollRef = useRef<HTMLElement>(null);
   const detailScrollRef = useRef<HTMLElement>(null);
   const restoredReturn = useMemo(
@@ -143,6 +156,23 @@ export function DatasetWorkspace() {
     () => filterGroups(library.data?.groups ?? [], search),
     [library.data?.groups, search],
   );
+  const paths = useMemo(() => library.data?.groups.flatMap(g => g.files.map(f => f.path)) ?? [], [library.data]);
+  const visiblePaths = useMemo(() => visibleGroups.flatMap(g => g.files.map(f => f.path)), [visibleGroups]);
+  const selection = useLibraryMultiSelect({ allFilePaths: paths, visibleFilePaths: visiblePaths,
+    selectedPath: editor.selectedFile, menuOpen: Boolean(menu), onSelect: editor.selectFile });
+  const interaction: DatasetLibraryInteraction = {
+    selected: selection.multiSelectedSet, click: selection.handleItemClick,
+    targetPaths: menu?.target.kind === 'preset' ? new Set(menu.target.paths) : undefined,
+    targetGroup: menu?.target.kind === 'group' ? menu.target.groupId : undefined,
+    openPreset(path, event) {
+      event.preventDefault(); event.stopPropagation();
+      setMenu({ x: event.clientX, y: event.clientY, target: { kind: 'preset', paths: selection.resolveContextTargets(path, event.shiftKey) } });
+    },
+    openGroup(groupId, event) {
+      event.preventDefault(); event.stopPropagation();
+      setMenu({ x: event.clientX, y: event.clientY, target: { kind: 'group', groupId } });
+    },
+  };
   const groupForm = useForm<GroupFormValues>({
     resolver: zodResolver(groupSchema),
     defaultValues: { label: '' },
@@ -291,8 +321,8 @@ export function DatasetWorkspace() {
             <button type="button" onClick={() => library.refetch()}>重试</button>
           </section>
         ) : (
-          <div className="dataset-workspace" data-library-collapsed={!libraryExpanded || undefined} aria-busy={library.isPending}>
-            <aside ref={libraryScrollRef} hidden={!libraryExpanded} className="dataset-library" aria-label="数据集预设库">
+          <div ref={workspaceRef} style={width.workspaceStyle} inert={menuBusy} className="dataset-workspace" data-library-collapsed={!libraryExpanded || undefined} aria-busy={library.isPending}>
+            <aside ref={libraryScrollRef} hidden={!libraryExpanded} data-shift-selecting={selection.shiftPressed || undefined} className="dataset-library" aria-label="数据集预设库">
               <div className="dataset-library-head">
                 <div className="dataset-library-title-bar">
                   <h2>预设库</h2>
@@ -351,7 +381,7 @@ export function DatasetWorkspace() {
                       type="search"
                       aria-label="搜索预设"
                       value={search}
-                      onChange={(event) => setSearch(event.target.value)}
+                      onChange={(event) => { selection.clearSelection(); setSearch(event.target.value); }}
                       placeholder="搜索名称或路径…"
                     />
                     {search && (
@@ -359,7 +389,7 @@ export function DatasetWorkspace() {
                         type="button"
                         className="dataset-search-clear"
                         aria-label="清空预设搜索"
-                        onClick={() => setSearch('')}
+                        onClick={() => { selection.clearSelection(); setSearch(''); }}
                       >
                         <X size={13} aria-hidden="true" />
                       </button>
@@ -394,7 +424,17 @@ export function DatasetWorkspace() {
 
               {notice ? <p className="dataset-notice" role="status">{notice}</p> : null}
 
+              {selection.isMultiSelectActive && <div className="dataset-library-selection-bar">
+                <span role="status">已选 {selection.multiSelectedPaths.length} 项</span>
+                <button type="button" onClick={event => {
+                  const rect = event.currentTarget.getBoundingClientRect();
+                  setMenu({ x: rect.left, y: rect.bottom, target: { kind: 'preset', paths: selection.multiSelectedPaths } });
+                }}>管理</button>
+                <button type="button" onClick={selection.selectAllVisible}>全选</button>
+                <button type="button" onClick={selection.clearSelection}>清空</button>
+              </div>}
               <DatasetGroupList
+                interaction={interaction}
                 groups={visibleGroups}
                 pending={library.isPending}
                 selectedFile={editor.selectedFile}
@@ -414,6 +454,7 @@ export function DatasetWorkspace() {
               />
             </aside>
 
+            {libraryExpanded && <SplitPaneResizer controls={width} paneSelector=".dataset-library" className="dataset-library-resizer" ariaLabel="调整预设库宽度" />}
             <section ref={detailScrollRef} className="dataset-detail" aria-live="polite">
               <DatasetPresetEditor
                 editor={editor}
@@ -429,6 +470,10 @@ export function DatasetWorkspace() {
         )}
       </main>
 
+      <DatasetLibraryContextMenu menu={menu} groups={library.data?.groups ?? []} selectedFile={editor.selectedFile}
+        disabled={editor.command.isPending || editor.hasUnsavedChanges || ordering.isPending || library.isPending}
+        searchActive={Boolean(search.trim())} onClose={() => setMenu(null)} clearSelection={selection.clearSelection}
+        onGroupAction={openGroupDialog} selectFile={path => void editor.selectFile(path, true)} notify={setNotice} />
       {editor.discardDialog && <DatasetDiscardDialog {...editor.discardDialog} />}
       {groupDialog ? (
         <DatasetGroupDialog

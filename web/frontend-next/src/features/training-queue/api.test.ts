@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
   cancelQueueItem,
+  clearErrorQueueItems,
   fetchQueueSnapshot,
   moveQueueItem,
   retryQueueItem,
@@ -20,6 +21,17 @@ describe('training queue API', () => {
     await fetchQueueSnapshot();
 
     expect(fetchMock).toHaveBeenCalledWith('/api/training/queue', expect.objectContaining({ signal: undefined }));
+  });
+
+  it('clears errors using the confirmed revision', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(new Response('{}'));
+    vi.stubGlobal('fetch', fetchMock);
+    expect(() => clearErrorQueueItems('')).toThrow('缺少队列快照版本');
+    expect(fetchMock).not.toHaveBeenCalled();
+    await clearErrorQueueItems('rev-1');
+    expect(fetchMock).toHaveBeenCalledWith('/api/training/queue/clear-error', expect.objectContaining({
+      method: 'POST', body: JSON.stringify({ expected_revision: 'rev-1' }),
+    }));
   });
 
   it('persists queue policy settings', async () => {

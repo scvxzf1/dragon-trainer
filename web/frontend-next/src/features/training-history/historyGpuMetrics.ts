@@ -89,3 +89,27 @@ export function historyGpuChartPoints(points: Record<string, unknown>[], deviceK
     return row ? { ...row, ts } : { ts };
   });
 }
+
+export function historyGpuPointTimestampMs(point: Record<string, unknown>) {
+  const ts = finiteNumber(point.ts ?? point.timestamp);
+  return ts === undefined ? undefined : Math.abs(ts) < 1e12 ? ts * 1000 : ts;
+}
+
+export function historyGpuMetricStats(points: Record<string, unknown>[], key: HistoryGpuMetricKey) {
+  let peak: number | undefined, sum = 0, validCount = 0;
+  for (const point of points) {
+    const value = finiteNumber(point[key]);
+    if (value === undefined) continue;
+    peak = Math.max(peak ?? value, value); sum += value; validCount++;
+  }
+  return { peak, average: validCount ? sum / validCount : undefined, validCount };
+}
+
+export function historyGpuPeakInspectionIndex(points: Record<string, unknown>[], indices: number[]) {
+  let peak = -Infinity, index: number | undefined;
+  for (const i of indices) {
+    const value = finiteNumber(points[i].vram_used_gb);
+    if (value !== undefined && value > peak) { peak = value; index = i; }
+  }
+  return index;
+}

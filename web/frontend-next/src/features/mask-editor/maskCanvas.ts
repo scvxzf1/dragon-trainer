@@ -13,9 +13,10 @@ function context(canvas: HTMLCanvasElement) {
   if (!ctx) throw new Error('浏览器无法创建画布');
   return ctx;
 }
-export async function loadBitmap(url: string): Promise<HTMLImageElement> {
+export async function loadBitmap(url: string, priority: 'high' | 'low' = 'high'): Promise<HTMLImageElement> {
   const image = new Image();
   image.decoding = 'async';
+  image.fetchPriority = priority;
   image.src = url;
   await image.decode();
   return image;
@@ -42,8 +43,8 @@ export class MaskCanvas {
       maskCtx.fillStyle = '#ffffff';
       maskCtx.fillRect(0, 0, this.mask.width, this.mask.height);
     }
-    this.invalidate();
-    const initial = this.values();
+    if (initialMask) this.invalidate();
+    const initial = initialMask ? this.values() : new Uint8Array(this.mask.width * this.mask.height).fill(255);
     this.history = [initial];
     this.currentValues = initial.slice();
     this.savedValues = initial.slice();

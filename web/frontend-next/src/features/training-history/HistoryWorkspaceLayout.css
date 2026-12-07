@@ -1,0 +1,100 @@
+.next-layout[data-history-workspace="true"] {
+  min-height: 0;
+  overflow: clip;
+  grid-template-rows: minmax(0, 1fr);
+}
+
+.next-layout[data-history-workspace="true"] > .app-navigation {
+  height: 100%;
+  min-height: 0;
+}
+
+.next-layout[data-history-workspace="true"] > .next-content {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: clip;
+}
+
+.next-layout[data-history-workspace="true"] .history-shell {
+  flex: 1 1 0;
+  display: flex;
+  flex-direction: column;
+  height: auto;
+  min-height: 0;
+  overflow: clip;
+}
+
+.next-layout[data-history-workspace="true"] .history-page {
+  flex: 1 1 0;
+  height: auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: clip;
+  padding: 12px clamp(14px, 2.2vw, 28px) 10px;
+}
+
+.next-layout[data-history-workspace="true"] .history-page > :not(.history-workspace) {
+  flex-shrink: 0;
+}
+
+.next-layout[data-history-workspace="true"] .history-workspace {
+  flex: 1 1 0;
+  min-height: 0;
+  grid-template-rows: minmax(0, 1fr);
+  overflow: hidden;
+  margin-top: 6px;
+}
+
+.next-layout[data-history-workspace="true"] .history-sidebar {
+  position: static;
+  height: 100%;
+  max-height: none;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.next-layout[data-history-workspace="true"] .history-list {
+  height: 100%;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  padding-inline-end: 4px;
+}
+
+@media (min-width: 801px) {
+  :root:has(.next-layout[data-history-workspace="true"]) {
+    height: 100%;
+    overflow: clip;
+  }
+
+  :root:has(.next-layout[data-history-workspace="true"]) > body {
+    position: fixed;
+    inset: 0;
+    height: 100%;
+    overflow: hidden;
+  }
+}
+
+@media (max-width: 800px) {
+  .next-layout[data-history-workspace="true"] {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .next-layout[data-history-workspace="true"] > .app-navigation {
+    height: auto;
+    flex-shrink: 0;
+    max-height: 40%;
+  }
+
+  .next-layout[data-history-workspace="true"] > .next-content {
+    flex: 1;
+  }
+
+  .next-layout[data-history-workspace="true"] .history-workspace {
+    grid-template-rows: minmax(0, 1fr) minmax(0, 2fr);
+  }
+}

@@ -1,3 +1,4 @@
+import { formatShortcutText, usePageShortcuts } from "../../app/shortcuts";
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   ArrowLeft,
@@ -131,15 +132,32 @@ export function MaskEditorPage({ embedded = false }: { embedded?: boolean }) {
     !page.isFetching &&
     ((currentIdx >= 0 && currentIdx < images.length - 1) || Boolean(page.data?.has_more_after));
 
-  function warmNeighbors(centerIdx: number, delta: -1 | 1 = 1) {
-    if (!configRevision || !images.length) return;
-    for (const offsetStep of [delta, delta * 2, -delta]) {
-      const neighbor = images[centerIdx + offsetStep];
-      if (neighbor?.file) {
-        prefetchMaskImage(file, index, modelFamily, neighbor.file, configRevision);
+  const lastStepDir = useRef<1 | -1>(1);
+  const ready = Boolean(editor.engine) && !editor.loading;
+  useEffect(() => {
+    if (!ready || currentIdx < 0 || !configRevision || !page.data) return;
+    let cancelled = false;
+    const currentPage = page.data;
+    const direction = lastStepDir.current;
+    function warm() {
+      for (const step of [direction, 2 * direction, -direction]) {
+        const item = currentPage.images[currentIdx + step];
+        if (item) prefetchMaskImage(file, index, modelFamily, item.file, configRevision);
+      }
+      if (currentIdx >= currentPage.images.length - 3 && currentPage.has_more_after) {
+        const next = currentPage.next_offset;
+        void client.fetchQuery({ queryKey: maskPageQueryKey(file, index, modelFamily, next), staleTime: 30_000,
+          queryFn: ({ signal }) => fetchMasks(file, index, modelFamily, next, signal),
+        }).then(page => {
+          if (!cancelled && page.config_revision === configRevision) {
+            for (const item of page.images.slice(0, 2)) prefetchMaskImage(file, index, modelFamily, item.file, configRevision);
+          }
+        }).catch(() => undefined);
       }
     }
-  }
+    const timer = window.setTimeout(warm, 80);
+    return () => { cancelled = true; window.clearTimeout(timer); };
+  }, [ready, currentIdx, configRevision, page.data, client, file, index, modelFamily]);
 
   function stepImage(delta: -1 | 1) {
     if (busy || page.isFetching || !images.length) return;
@@ -150,7 +168,7 @@ export function MaskEditorPage({ embedded = false }: { embedded?: boolean }) {
       if (nextFile && nextFile !== imageFile) {
         void switchTo(() => {
           setSelected(nextFile);
-          warmNeighbors(targetIdx, delta);
+          lastStepDir.current = delta;
         }, '切换图片');
       }
       return;
@@ -170,29 +188,22 @@ export function MaskEditorPage({ embedded = false }: { embedded?: boolean }) {
     }
   }
 
-  const stepImageRef = useRef(stepImage);
-  stepImageRef.current = stepImage;
-
-  useEffect(() => {
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
-      if (
-        event.key !== 'ArrowLeft' &&
-        event.key !== 'ArrowRight' &&
-        event.key !== 'ArrowUp' &&
-        event.key !== 'ArrowDown'
-      ) {
-        return;
-      }
-      if (document.querySelector('[role="dialog"], [role="alertdialog"]')) return;
-      const target = event.target instanceof Element ? event.target : null;
-      if (target?.closest('input, select, textarea, [contenteditable="true"], [role="tab"]')) return;
-      event.preventDefault();
-      stepImageRef.current(event.key === 'ArrowLeft' || event.key === 'ArrowUp' ? -1 : 1);
-    };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, []);
+  const canSave = !disabled && (editor.dirty || !editor.meta?.has_mask);
+  const bindings = usePageShortcuts({
+    'mask_editor.prev_image': canStepPrev && (() => stepImage(-1)),
+    'mask_editor.next_image': canStepNext && (() => stepImage(1)),
+    'mask_editor.tool_brush': !disabled && (() => setTool('brush')),
+    'mask_editor.tool_eraser': !disabled && (() => setTool('eraser')),
+    'mask_editor.tool_pan': () => setTool('pan'),
+    'mask_editor.brush_smaller': !disabled && (() => setSize(value => Math.max(1, value - 1))),
+    'mask_editor.brush_larger': !disabled && (() => setSize(value => Math.min(512, value + 1))),
+    'mask_editor.undo': !disabled && !!editor.engine?.canUndo && (() => { editor.engine!.undo(); editor.changed(); }),
+    'mask_editor.redo': !disabled && !!editor.engine?.canRedo && (() => { editor.engine!.redo(); editor.changed(); }),
+    'mask_editor.save': canSave && (() => void editor.save()),
+    'mask_editor.fit_canvas': () => viewport.current?.fit(),
+  });
+  const prevKeys = formatShortcutText(bindings['mask_editor.prev_image']);
+  const nextKeys = formatShortcutText(bindings['mask_editor.next_image']);
 
   const name = images.find((image) => image.file === imageFile)?.name || '';
 
@@ -247,9 +258,8 @@ export function MaskEditorPage({ embedded = false }: { embedded?: boolean }) {
             type="button"
             className="icon-button mask-step-btn"
             aria-label="上一张图片"
-            title="上一张图片（快捷键 ← / ↑）"
+            title={`上一张图片（${prevKeys}）`}
             disabled={!canStepPrev}
-            onPointerEnter={() => { if (currentIdx > 0) warmNeighbors(currentIdx, -1); }}
             onClick={() => stepImage(-1)}
           >
             <ChevronLeft size={16} />
@@ -266,9 +276,8 @@ export function MaskEditorPage({ embedded = false }: { embedded?: boolean }) {
             type="button"
             className="icon-button mask-step-btn"
             aria-label="下一张图片"
-            title="下一张图片（快捷键 → / ↓）"
+            title={`下一张图片（${nextKeys}）`}
             disabled={!canStepNext}
-            onPointerEnter={() => { if (currentIdx >= 0) warmNeighbors(currentIdx, 1); }}
             onClick={() => stepImage(1)}
           >
             <ChevronRight size={16} />
@@ -295,8 +304,8 @@ export function MaskEditorPage({ embedded = false }: { embedded?: boolean }) {
           <button
             className="primary-command mask-save-btn"
             aria-label="保存"
-            title="保存蒙版"
-            disabled={disabled || (!editor.dirty && Boolean(editor.meta?.has_mask))}
+            title={`保存蒙版（${formatShortcutText(bindings['mask_editor.save'])}）`}
+            disabled={!canSave}
             onClick={() => void editor.save()}
           >
             <Save size={15} />
@@ -347,7 +356,7 @@ export function MaskEditorPage({ embedded = false }: { embedded?: boolean }) {
                 const nextIdx = images.findIndex((item) => item.file === value);
                 void switchTo(() => {
                   setSelected(value);
-                  if (nextIdx >= 0) warmNeighbors(nextIdx, nextIdx >= currentIdx ? 1 : -1);
+                  lastStepDir.current = nextIdx >= currentIdx ? 1 : -1;
                 }, '切换图片');
               }
             }}
@@ -401,7 +410,7 @@ export function MaskEditorPage({ embedded = false }: { embedded?: boolean }) {
         <span className="mask-mode">{page.data?.mask_mode === 'external' ? '外部蒙版已启用' : '外部蒙版未启用'}</span>
         <span title={page.data?.mask_dir}>{page.data?.mask_dir}</span>
         {apply.isSuccess && <span role="status">已应用，后续启动的训练生效</span>}
-        <span className="mask-shortcut-hint">快捷键：↑ ↓ ← → 快速切图</span>
+        <span className="mask-shortcut-hint">上一张 {prevKeys} · 下一张 {nextKeys}</span>
       </footer>
 
       {guard.discardDialog && <DatasetDiscardDialog {...guard.discardDialog} />}

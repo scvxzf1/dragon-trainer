@@ -100,7 +100,7 @@ test("queue policy save locks queue commands while pending and applies the confi
   await save.click();
   await expect(save).toBeDisabled();
   await expect(page.getByRole("button", { name: "继续队列" })).toBeDisabled();
-  await expect(page.getByRole("button", { name: "取消全部等待" })).toBeDisabled();
+  await expect(page.getByRole("button", { name: "批量操作" })).toBeDisabled();
   await expect.poll(() => writes.length).toBe(1);
   expect(writes).toEqual([editedPolicy]);
 
@@ -183,14 +183,14 @@ test("canceling queue continuation confirmation sends no settings request", asyn
 
   await openQueue(page);
   const resume = page.getByRole("button", { name: "继续队列" });
-  page.once("dialog", (dialog) => dialog.dismiss());
   await resume.click();
+  await page.getByRole("dialog", { name: "继续队列调度" }).getByRole("button", { name: "取消", exact: true }).click();
   expect(writes).toEqual([]);
   await expect(resume).toBeEnabled();
   await expect(page.locator(".queue-badge")).toHaveText("队列已暂停");
 
-  page.once("dialog", (dialog) => dialog.accept());
   await resume.click();
+  await page.getByRole("dialog", { name: "继续队列调度" }).getByRole("button", { name: "继续队列", exact: true }).click();
   await expect(page.getByRole("button", { name: "暂停队列" })).toBeEnabled();
   await expect(page.getByRole("status")).toHaveText("队列已继续");
   expect(writes).toEqual([{ paused: false }]);

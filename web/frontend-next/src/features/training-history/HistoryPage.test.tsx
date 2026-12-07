@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, it, vi } from "vitest";
 import { createMemoryRouter, RouterProvider } from "react-router-dom";
@@ -144,7 +144,7 @@ it("pauses automatic refresh while the runtime delete preview is open", async ()
   const user = userEvent.setup();
   await user.click(await screen.findByRole("checkbox", { name: "选择 Active task" }));
   await user.click(screen.getByRole("button", { name: "删除记录及运行目录" }));
-  await screen.findByText("Active task", { selector: "strong" });
+  await within(await screen.findByRole("dialog", { name: "彻底删除历史与运行目录" })).findByText("Active task", { selector: "strong" });
   expect(batchPayloads).toEqual([{ action: "delete", task_ids: ["active-task"], delete_runtime_dirs: true, dry_run: true }]);
 
   act(() => { vi.advanceTimersByTime(15_000); });
@@ -235,7 +235,6 @@ it("keeps cross-page selection during refresh and disables batch actions while f
   const refreshedSecond = deferred<Response>();
   let firstPageReads = 0;
   const batchPayloads: unknown[] = [];
-  vi.stubGlobal("confirm", vi.fn(() => true));
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
     if (url === "/api/training/history/collections/settings") return jsonResponse({ collection_order: [], config_group_order: {} });
@@ -277,6 +276,7 @@ it("keeps cross-page selection during refresh and disables batch actions while f
   expect(screen.getByText("已刷新历史记录，当前列表已核对。")).toBeInTheDocument();
   expect(screen.getByText("已选 2 项")).toBeInTheDocument();
   await user.click(screen.getByRole("button", { name: "归档已选" }));
+  await user.click(screen.getByRole("button", { name: "确定" }));
   await waitFor(() => expect(batchPayloads).toEqual([{ action: "archive", task_ids: ["task-1", "task-2"] }]));
 });
 
@@ -285,7 +285,6 @@ it("clears unverified selection after refresh failure and allows a retry", async
   const failedRefresh = deferred<Response>();
   const batchPayloads: unknown[] = [];
   let reads = 0;
-  vi.stubGlobal("confirm", vi.fn(() => true));
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
     if (url === "/api/training/history/collections/settings") return jsonResponse({ collection_order: [], config_group_order: {} });
@@ -316,6 +315,7 @@ it("clears unverified selection after refresh failure and allows a retry", async
   await waitFor(() => expect(reads).toBe(3));
   await user.click(await screen.findByRole("checkbox", { name: "选择 Retriable task" }));
   await user.click(screen.getByRole("button", { name: "归档已选" }));
+  await user.click(screen.getByRole("button", { name: "确定" }));
   await waitFor(() => expect(batchPayloads).toEqual([{ action: "archive", task_ids: ["task-1"] }]));
 });
 
@@ -357,7 +357,6 @@ it("does not apply an old refresh result after switching server search", async (
   const oldRefresh = deferred<Response>();
   const batchPayloads: unknown[] = [];
   let alphaReads = 0;
-  vi.stubGlobal("confirm", vi.fn(() => true));
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
     if (url === "/api/training/history/collections/settings") return jsonResponse({ collection_order: [], config_group_order: {} });
@@ -386,6 +385,7 @@ it("does not apply an old refresh result after switching server search", async (
   await act(async () => oldRefresh.resolve(jsonResponse({ tasks: [alpha], total: 1, next_cursor: null })));
   expect(screen.getByRole("checkbox", { name: "选择 Beta task" })).toBeChecked();
   await user.click(screen.getByRole("button", { name: "归档已选" }));
+  await user.click(screen.getByRole("button", { name: "确定" }));
   await waitFor(() => expect(batchPayloads).toEqual([{ action: "archive", task_ids: ["beta"] }]));
 });
 
@@ -398,7 +398,6 @@ it("reconciles selection when refresh ends before the previously loaded page dep
   let refreshed = false;
   let releaseRefresh!: () => void;
   const batchPayloads: unknown[] = [];
-  vi.stubGlobal("confirm", vi.fn(() => true));
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
     if (url === "/api/training/history/collections/settings") return jsonResponse({ collection_order: [], config_group_order: {} });
@@ -435,6 +434,7 @@ it("reconciles selection when refresh ends before the previously loaded page dep
   expect(screen.getByRole("checkbox", { name: "选择 Middle task" })).toBeChecked();
   expect(screen.getByRole("button", { name: "归档已选" })).toBeEnabled();
   await user.click(screen.getByRole("button", { name: "归档已选" }));
+  await user.click(screen.getByRole("button", { name: "确定" }));
   await waitFor(() => expect(batchPayloads).toEqual([{ action: "archive", task_ids: ["task-1", "task-2"] }]));
 });
 
@@ -444,7 +444,6 @@ it("clears selected tasks when switching config groups", async () => {
     { id: "task-b", name: "Beta task", job: "training", state: "idle", archived: false, group: "project", history_group_key: "beta", history_group_label: "Beta config" },
   ];
   const batchPayloads: unknown[] = [];
-  vi.stubGlobal("confirm", vi.fn(() => true));
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
     if (url === "/api/training/history/collections/settings") return jsonResponse({ collection_order: ["project"], config_group_order: {} });
@@ -468,6 +467,7 @@ it("clears selected tasks when switching config groups", async () => {
   expect(screen.queryByText("已选 1 项")).not.toBeInTheDocument();
   await user.click(screen.getByRole("checkbox", { name: "选择 Beta task" }));
   await user.click(screen.getByRole("button", { name: "归档已选" }));
+  await user.click(screen.getByRole("button", { name: "确定" }));
   await waitFor(() => expect(batchPayloads).toEqual([{ action: "archive", task_ids: ["task-b"] }]));
 });
 
@@ -493,15 +493,15 @@ it("keeps the active collection and selection through a same-scope SPA detail ro
   await router.navigate(-1);
   expect(await screen.findByRole("checkbox", { name: "选择 Back navigation" })).toBeChecked();
   expect(router.state.location.search).toContain("collection=project");
-  const selectedCollection = document.querySelector(".object-library .object-row[data-selected='true']");
-  expect(selectedCollection).toHaveTextContent("project");
+  expect(screen.getByRole("combobox", { name: "任务集合" })).toHaveValue("project");
+  expect(screen.getByRole("button", { name: "重命名集合" })).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "移除集合" })).toBeInTheDocument();
 });
 
 it("drops selection across mounted search scopes and does not restore it on browser back", async () => {
   const alpha = { id: "alpha", name: "Alpha task", job: "training", state: "idle", archived: false };
   const beta = { id: "beta", name: "Beta task", job: "training", state: "idle", archived: false };
   const batchPayloads: unknown[] = [];
-  vi.stubGlobal("confirm", vi.fn(() => true));
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
     if (url === "/api/training/history/collections/settings") return jsonResponse({ collection_order: [], config_group_order: {} });
@@ -530,6 +530,7 @@ it("drops selection across mounted search scopes and does not restore it on brow
   expect(screen.queryByText("已选 1 项")).not.toBeInTheDocument();
   await user.click(screen.getByRole("checkbox", { name: "选择 Beta task" }));
   await user.click(screen.getByRole("button", { name: "归档已选" }));
+  await user.click(screen.getByRole("button", { name: "确定" }));
   await waitFor(() => expect(batchPayloads).toEqual([{ action: "archive", task_ids: ["beta"] }]));
   await act(async () => { await router.navigate(-1); });
   await act(async () => { await router.navigate(-1); });
@@ -560,7 +561,7 @@ it.each(["refresh", "filter"])("closes an open runtime delete preview on %s befo
   const user = userEvent.setup();
   await user.click(await screen.findByRole("checkbox", { name: "选择 Alpha task" }));
   await user.click(screen.getByRole("button", { name: "删除记录及运行目录" }));
-  await screen.findByText("Alpha task", { selector: "strong" });
+  await within(await screen.findByRole("dialog", { name: "彻底删除历史与运行目录" })).findByText("Alpha task", { selector: "strong" });
   await user.click(screen.getByRole("checkbox", { name: "我已核对上述列表，并确认永久删除" }));
   expect(screen.getByRole("button", { name: "确认彻底删除" })).toBeEnabled();
   if (change === "refresh") await user.click(screen.getByRole("button", { name: "刷新" }));
@@ -754,4 +755,136 @@ it("keeps an unloaded URL filter visible and deduplicates it when a later page c
   expect(select).toHaveValue("lora");
   expect(screen.getAllByRole("option", { name: "lora" })).toHaveLength(1);
   expect(screen.queryByRole("option", { name: "lora（当前条件，尚未在已加载记录中出现）" })).not.toBeInTheDocument();
+});
+
+it("filters config filenames locally, opens the selected stack and removes just its filter", async () => {
+  const paths = ["configs/imported/alpha.toml", "configs/imported/beta.toml"];
+  const tasks = paths.map((path, i) => ({ id: `t${i}`, name: `Run ${i}`, group: "project", job: "training", state: "idle", history_group_key: `source:${path}`, history_source_config_file: path }));
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => String(input).includes("collections/settings")
+    ? jsonResponse({ collection_order: ["project"], config_group_order: {} }) : jsonResponse({ tasks, total: 2 })));
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const router = createMemoryRouter([{ path: "/history", element: <HistoryPage /> }], { initialEntries: ["/history?collection=project"] });
+  render(<QueryClientProvider client={client}><RouterProvider router={router} /></QueryClientProvider>);
+  const user = userEvent.setup();
+  const search = await screen.findByRole("searchbox", { name: "筛选配置分组" });
+  await user.type(search, "beta");
+  expect(screen.queryByRole("button", { name: "alpha.toml" })).not.toBeInTheDocument();
+  const beta = screen.getByRole("button", { name: "beta.toml" });
+  expect(beta.querySelector("span")).toHaveAttribute("title", paths[1]);
+  expect(beta.querySelector("small")).toHaveTextContent("1");
+  await user.click(beta);
+  expect(screen.getByRole("link", { name: /Run 1/ })).toBeInTheDocument();
+  const toggle = screen.getByRole("button", { expanded: true });
+  await user.click(toggle);
+  expect(screen.queryByRole("link", { name: /Run 1/ })).not.toBeInTheDocument();
+  const chip = screen.getByRole("button", { name: "移除配置组筛选" });
+  expect(chip.textContent).not.toContain("source:");
+  await user.click(chip);
+  expect(new URLSearchParams(router.state.location.search).get("collection")).toBe("project");
+  expect(new URLSearchParams(router.state.location.search).has("config")).toBe(false);
+});
+
+it("shows group counts across collections and scopes error cleanup to the named group", async () => {
+  const tasks = [
+    { id: "err", name: "Failed experiment", group: "studio", state: "error", job: "training", history_group_key: "a", history_group_label: "Experiment A" },
+    { id: "prep", name: "Prepare images", group: "studio", state: "idle", job: "preprocess", history_group_key: "a", history_group_label: "Experiment A" },
+    { id: "old", name: "Archived run", group: "studio", archived: true, state: "idle", job: "training", history_group_key: "a", history_group_label: "Experiment A" },
+    { id: "other", archived: true, job: "training", state: "error", history_group_key: "b", history_group_label: "Experiment B" },
+  ];
+  const writes: unknown[] = [];
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (init?.method === "POST") { writes.push(JSON.parse(String(init.body))); return jsonResponse({ ok: true }); }
+    if (String(input).includes("collections/settings")) return jsonResponse({ collection_order: [], config_group_order: {} });
+    return jsonResponse({ tasks, total: tasks.length });
+  }));
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const router = createMemoryRouter([{ path: "/history", element: <HistoryPage /> }], { initialEntries: ["/history"] });
+  render(<QueryClientProvider client={client}><RouterProvider router={router} /></QueryClientProvider>);
+  const user = userEvent.setup();
+  const group = await screen.findByRole("button", { name: "Experiment A" });
+  expect(group.querySelector("small")).toHaveAttribute("title", "当前筛选 2 条 / 已加载共 3 条");
+  await user.click(screen.getByRole("button", { name: "显示 1 个无匹配分组" }));
+  expect(screen.getByRole("button", { name: "Experiment B" })).toHaveAttribute("data-empty", "true");
+  await user.click(group);
+  await user.click(screen.getByRole("button", { name: "仅预处理 (1)" }));
+  expect(screen.queryByRole("link", { name: /Failed experiment/ })).toBeNull();
+  expect(screen.getByRole("link", { name: /Prepare images/ })).toBeVisible();
+  fireEvent.contextMenu(group);
+  await user.click(screen.getByRole("menuitem", { name: /清理本组异常记录/ }));
+  expect(screen.getByRole("dialog")).toHaveTextContent("涉及 1 条已加载记录");
+  expect(writes).toEqual([]);
+  await user.click(screen.getByRole("button", { name: "确定" }));
+  await waitFor(() => expect(writes).toEqual([{ action: "delete", task_ids: ["err"] }]));
+});
+
+it("switches collections via compact dropdown and exposes rename/remove for custom collections", async () => {
+  const tasks = [
+    { id: "t1", name: "Run 1", group: "studio", state: "idle", job: "training" },
+    { id: "t2", name: "Run 2", group: "", state: "idle", job: "training" },
+  ];
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) =>
+    String(input).includes("collections/settings")
+      ? jsonResponse({ collection_order: ["studio"], config_group_order: {} })
+      : jsonResponse({ tasks, total: 2, next_cursor: null })));
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const router = createMemoryRouter([{ path: "/history", element: <HistoryPage /> }], { initialEntries: ["/history?layout=list"] });
+  render(<QueryClientProvider client={client}><RouterProvider router={router} /></QueryClientProvider>);
+  const user = userEvent.setup();
+  const select = await screen.findByRole("combobox", { name: "任务集合" });
+  await screen.findByRole("link", { name: /Run 1/ });
+  expect(select).toHaveValue("all");
+  expect(screen.getByRole("button", { name: "新建集合" })).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "重命名集合" })).not.toBeInTheDocument();
+
+  await user.selectOptions(select, "studio");
+  expect(select).toHaveValue("studio");
+  expect(screen.getByRole("button", { name: "重命名集合" })).toBeEnabled();
+  expect(screen.getByRole("button", { name: "移除集合" })).toBeEnabled();
+  expect(screen.getByRole("link", { name: /Run 1/ })).toBeInTheDocument();
+  expect(screen.queryByRole("link", { name: /Run 2/ })).not.toBeInTheDocument();
+
+  await user.selectOptions(select, "");
+  expect(select).toHaveValue("");
+  expect(screen.queryByRole("button", { name: "重命名集合" })).not.toBeInTheDocument();
+  expect(screen.getByRole("link", { name: /Run 2/ })).toBeInTheDocument();
+});
+
+it('selects arbitrary config groups and visible ranges, and scopes the list and built-in actions together', async () => {
+  const tasks = ['a','b','c','d','e','f'].map(key => ({ id: key, name: `Run ${key}`, job: 'training', state: 'idle', history_group_label: `${key}.toml`, history_group_key: key }));
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => String(input).includes('collections/settings')
+    ? jsonResponse({ collection_order: [], config_group_order: {} }) : jsonResponse({ tasks, total: tasks.length })));
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const router = createMemoryRouter([{ path: '/history', element: <HistoryPage /> }], { initialEntries: ['/history?layout=list&config=b'] });
+  render(<QueryClientProvider client={client}><RouterProvider router={router} /></QueryClientProvider>);
+  const group = (key: string) => screen.getByRole('button', { name: `${key}.toml` });
+  const check = await screen.findByRole('checkbox', { name: '勾选配置分组 a.toml' });
+  expect(check.closest('.history-config-groups')?.querySelector('input[type=checkbox]')).toBeNull();
+  fireEvent.click(check);
+  expect(check).toBeChecked();
+  fireEvent.click(group('c'), { shiftKey: true });
+  fireEvent.click(group('b'), { ctrlKey: true });
+  fireEvent.click(group('f'), { ctrlKey: true });
+  fireEvent.click(group('e'), { ctrlKey: true, shiftKey: true });
+  expect(screen.getByText('已选 4 个配置组')).toBeInTheDocument();
+  expect(screen.getByRole('link', { name: /Run e/ })).toBeInTheDocument();
+  expect(screen.queryByRole('link', { name: /Run b/ })).toBeNull();
+  fireEvent.contextMenu(group('c'));
+  expect(screen.getByText('已选 4 个配置组 · 已加载 4 条')).toBeInTheDocument();
+  await userEvent.click(screen.getByRole('menuitem', { name: /归档所选分组已加载记录/ }));
+  expect(screen.getByRole('dialog', { name: '归档历史记录' })).toHaveTextContent('涉及 4 条已加载记录');
+  await userEvent.click(screen.getByRole('button', { name: '取消' }));
+  await userEvent.click(screen.getByRole('button', { name: '操作' }));
+  await userEvent.click(screen.getByRole('menuitem', { name: /移动所选分组到集合/ }));
+  expect(screen.getByRole('dialog')).toHaveTextContent('4');
+  await userEvent.click(screen.getByRole('button', { name: '取消' }));
+  fireEvent.keyDown(window, { key: 'Escape' });
+  expect(check).not.toBeChecked();
+  expect(screen.getByRole('link', { name: /Run b/ })).toBeInTheDocument();
+  fireEvent.click(check);
+  fireEvent.click(screen.getByRole('button', { name: '清空多选' }));
+  expect(check).not.toBeChecked();
+  fireEvent.click(check);
+  fireEvent.click(screen.getByRole('button', { name: '全部配置' }));
+  expect(check).not.toBeChecked();
+  expect(screen.getAllByRole('link', { name: /Run / })).toHaveLength(6);
 });

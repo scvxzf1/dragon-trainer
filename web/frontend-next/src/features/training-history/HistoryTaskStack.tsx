@@ -1,3 +1,4 @@
+import { formatHistoryConfigDisplay } from "./historyDisplay";
 import { useRef, useEffect } from "react";
 import type { CSSProperties } from "react";
 import { ChevronDown, ChevronRight } from "lucide-react";
@@ -10,10 +11,13 @@ import { useHistoryStackState } from "./historyNavigation";
 
 type Props = Omit<HistoryTaskCardProps, "task"> & {
   stack: ReturnType<typeof historyStacks>[number];
+  onOpenMenu?: (event: React.MouseEvent) => void;
+  defaultOpen?: boolean;
   onToggleGroup: (ids: string[]) => void;
 };
-export function HistoryTaskStack({ stack, onToggleGroup, ...props }: Props) {
-  const { open, page, setPage, toggle } = useHistoryStackState(stack.id);
+export function HistoryTaskStack({ stack, defaultOpen, onOpenMenu, onToggleGroup, ...props }: Props) {
+  const { open, page, setPage, toggle } = useHistoryStackState(stack.id, defaultOpen);
+  const display = formatHistoryConfigDisplay(stack.label);
   const checkbox = useRef<HTMLInputElement>(null);
   const ids = stack.tasks.flatMap((task) => (task.id ? [task.id] : []));
   const selectedCount = ids.filter((id) => props.selected.includes(id)).length;
@@ -65,16 +69,16 @@ export function HistoryTaskStack({ stack, onToggleGroup, ...props }: Props) {
           onChange={() => onToggleGroup(ids)}
         />
         <button
-          className="history-stack-toggle"
+          className="history-stack-toggle" onContextMenu={onOpenMenu}
           type="button"
           aria-expanded={open}
           onClick={toggle}
         >
           {open ? <ChevronDown size={16} /> : <ChevronRight size={16} />}
           <span>
-            <strong>{stack.label}</strong>
+            <strong title={display.full}>{display.name}</strong>
             <small>
-              {stack.tasks.length} 条 · {training} 训练 ·{" "}
+              {display.dir && `${display.dir} · `}{stack.tasks.length} 条 · {training} 训练 ·{" "}
               {stack.tasks.length - training} 预处理
               {errors ? ` · ${errors} 异常` : ""}
             </small>
@@ -89,6 +93,7 @@ export function HistoryTaskStack({ stack, onToggleGroup, ...props }: Props) {
             <MiniSparkline values={latest.loss_preview} />
           ) : null}
         </span>
+        {onOpenMenu && <button type="button" className="history-stack-more" aria-label="配置组操作" aria-haspopup="menu" onClick={onOpenMenu}>⋯</button>}
         <span className="history-stack-collection">
           {stack.collection || "未分类"}
         </span>
@@ -98,7 +103,7 @@ export function HistoryTaskStack({ stack, onToggleGroup, ...props }: Props) {
           {stack.tasks
             .slice(currentPage * 10, (currentPage + 1) * 10)
             .map((task) => (
-              <HistoryTaskCard key={task.id} {...props} task={task} />
+              <HistoryTaskCard inStack key={task.id} {...props} task={task} />
             ))}
           {stack.tasks.length > 10 && (
             <div className="toolbar">

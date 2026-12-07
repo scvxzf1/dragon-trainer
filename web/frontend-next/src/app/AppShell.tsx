@@ -1,5 +1,5 @@
 import { Outlet, useRouteError, Link, useLocation } from "react-router-dom";
-import { useEffect } from "react";
+import { useEffect, type CSSProperties } from "react";
 import { Topbar } from "./Topbar";
 import { useUIPreferences } from "./uiPreferences";
 
@@ -11,23 +11,27 @@ export function AppShell() {
       document.getElementById("workspace")?.focus();
     }
   }, [location.pathname, location.hash]);
+  const uiViewportHeight = `calc(100dvh / ${scale.global})`;
+  const contentViewportHeight = `calc(100dvh / ${scale.global * scale.content})`;
+  const fixedHeight = ["/training", "/datasets", "/datasets/masks", "/monitor", "/history", "/settings", "/queue"].includes(location.pathname)
+    || location.pathname.startsWith("/datasets/workspace");
   return (
     <div
       className="next-layout"
       data-training-workspace={location.pathname === "/training"}
       data-monitor-workspace={location.pathname === "/monitor"}
       data-dataset-workspace={location.pathname === "/datasets"}
+      data-settings-workspace={location.pathname === "/settings"}
+      data-history-workspace={location.pathname === "/history"}
       data-mask-workspace={location.pathname === "/datasets/masks"}
+      data-queue-workspace={location.pathname === "/queue"}
       data-dataset-image-workspace={location.pathname.startsWith("/datasets/workspace")}
       style={{
         zoom: scale.global,
-        minHeight: location.pathname === "/monitor" ? `calc(100dvh / ${scale.global})` : undefined,
-        height:
-          ["/training", "/datasets", "/datasets/masks", "/monitor"].includes(location.pathname)
-            || location.pathname.startsWith("/datasets/workspace")
-            ? `calc(100dvh / ${scale.global})`
-            : undefined,
-      }}
+        "--ui-viewport-height": uiViewportHeight,
+        minHeight: uiViewportHeight,
+        height: fixedHeight ? uiViewportHeight : undefined,
+      } as CSSProperties}
     >
       <Link
         className="skip-link"
@@ -44,7 +48,10 @@ export function AppShell() {
         id="workspace"
         className="next-content"
         tabIndex={-1}
-        style={{ zoom: scale.content }}
+        style={{
+          zoom: scale.content,
+          "--content-viewport-height": contentViewportHeight,
+        } as CSSProperties}
       >
         <Outlet />
       </div>

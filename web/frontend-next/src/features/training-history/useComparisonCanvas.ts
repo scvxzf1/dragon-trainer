@@ -1,3 +1,4 @@
+import { chartTooltipTheme } from "../../components/metricsChartTheme";
 import { useEffect, type RefObject } from "react";
 import type { ComparisonLine } from "./comparisonData";
 
@@ -18,7 +19,7 @@ export function useComparisonCanvas(ref: RefObject<HTMLDivElement | null>, lines
         chart.setOption({
           animation: false,
           grid: { left: 58, right: 20, bottom: 40, top: 20 },
-          tooltip: { trigger: "axis", renderMode: "richText" },
+          tooltip: { ...chartTooltipTheme(style), trigger: "axis", renderMode: "richText" },
           xAxis: { type: "value", name: "step", nameTextStyle: { color: color("--muted") }, min: start === end ? undefined : start, max: start === end ? undefined : end, axisLabel: { color: color("--muted") }, splitLine: { show: false } },
           yAxis: { type: "value", scale: true, axisLabel: { color: color("--muted") }, splitLine: { lineStyle: { color: color("--line") } } },
           series: lines.map((line, index) => ({

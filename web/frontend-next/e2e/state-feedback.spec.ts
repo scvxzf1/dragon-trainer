@@ -122,7 +122,9 @@ test("queue distinguishes loading, failure, cached snapshot and confirmed empty"
   await page.getByRole("button", { name: "重试队列状态" }).click();
   await expect(page.locator(".queue-card")).toHaveCount(1);
   await expect(page.getByRole("button", { name: "继续队列", exact: true })).toBeEnabled();
-  await expect(page.getByRole("button", { name: "清理已完成", exact: true })).toBeDisabled();
+  await page.getByRole("button", { name: "批量操作", exact: true }).click();
+  await expect(page.getByRole("menuitem", { name: /清理已完成/ })).toBeDisabled();
+  await page.keyboard.press("Escape");
   phase = "error";
   await page.getByRole("button", { name: "刷新", exact: true }).click();
   await expect(page.getByLabel("队列状态读取状态")).toContainText("保留上次数据");

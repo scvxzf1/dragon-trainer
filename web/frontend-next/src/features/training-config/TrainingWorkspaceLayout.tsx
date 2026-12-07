@@ -167,7 +167,14 @@ export function TrainingWorkspaceLayout({ children }: { children: ReactNode }) {
     const layout = layoutRef.current;
     if (!layout) return;
     const workspace = layout.closest(".next-content") || layout;
-    const update = () => setNarrow(workspace.getBoundingClientRect().width <= 780);
+    const update = () => {
+      const rect = workspace.getBoundingClientRect();
+      const shortLandscape =
+        rect.height > 0 && rect.height <= 600 && rect.width > 640;
+      const squareOrPortraitTight =
+        rect.width <= 880 && rect.height > 0 && rect.width / rect.height < 1.05;
+      setNarrow(!shortLandscape && (rect.width <= 780 || squareOrPortraitTight));
+    };
     update();
     const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(update);
     observer?.observe(workspace);

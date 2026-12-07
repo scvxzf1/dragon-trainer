@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient, type UseQueryResult } from "@tanstack/react-query";
 import { Link, useSearchParams } from "react-router-dom";
-import { Activity, ArrowRight, Cpu, Radio, Square, Terminal } from "lucide-react";
+import { Activity, ArrowRight, Cpu, Eye, Radio, Square, Terminal } from "lucide-react";
 import {
   fetchGpus, fetchHistoryResultMeta, fetchTrainingLogs, fetchTrainingMetrics, fetchTrainingStatus,
   liveMonitorKeys, monitorResultKeys, stopTraining,
@@ -16,12 +16,18 @@ import { useMonitorRefresh } from "./useMonitorRefresh";
 import { MonitorHistoryWorkspace } from "./MonitorHistoryWorkspace";
 import { MonitorSamplePreview } from "./MonitorSamplePreview";
 import { MonitorResultPanel } from "./MonitorResultPanel";
+import { MonitorPreviewPage } from "./MonitorPreviewPage";
 import { monitorPhase, monitorStateText, retainedResult, outcomeFromHistoryMeta } from "./monitorState";
 import "./LiveMonitorPage.css";
 
 const RUNNING_STATES = new Set(["running", "training", "compiling", "caching", "saving"]);
 
 export function LiveMonitorPage() {
+  const [params] = useSearchParams();
+  return params.get("preview") === "running" ? <MonitorPreviewPage /> : <LiveMonitorContent />;
+}
+
+function LiveMonitorContent() {
   const [params] = useSearchParams();
   const [stopTarget, setStopTarget] = useState<string | null>(null);
   const [visible, setVisible] = useState(() => document.visibilityState === "visible");
@@ -81,7 +87,6 @@ export function LiveMonitorPage() {
       <div className="monitor-header-main">
         <div className="monitor-title-row">
           <h1>当前监控</h1>
-          <span className="monitor-telemetry-tag">Telemetry</span>
         </div>
         {workspaceTaskId ? <p className="monitor-identity"><Link to={`/history/${encodeURIComponent(workspaceTaskId)}`}>{workspaceTaskId}</Link>
           {status?.variant ? ` · ${status.variant}` : ""}{status?.preset ? ` · ${status.preset}` : ""}
@@ -92,6 +97,7 @@ export function LiveMonitorPage() {
         <span className="monitor-state" role="status" aria-label="当前任务状态" data-state={state.dataState}>{state.label}</span>
         {workspaceTaskId && running ? <button type="button" className="monitor-stop" disabled={disconnected || stop.isPending}
           onClick={() => setStopTarget(workspaceTaskId)}><Square size={14} />{stop.isPending ? "正在停止" : "停止训练"}</button> : null}
+        {!running ? <Link className="monitor-recent-toggle" to="/monitor?preview=running"><Eye size={15} aria-hidden="true" />运行态预览</Link> : null}
         {recentToggle}
       </div>
     </header>
@@ -168,36 +174,41 @@ function MonitorWorkspace({ taskId, status, statusConfirmed, running, phase, ter
   const historyRetention = useRetainedResultFromHistory(finished ? taskId : undefined, broadcastRetention);
   const retentionShown = broadcastRetention ?? historyRetention;
   const isTrainingJob = status?.job === "training";
+  const [view, setView] = useState(status?.job === "preprocess" ? "logs" : "overview");
+  useEffect(() => setView(status?.job === "preprocess" ? "logs" : "overview"), [taskId]);
+  const logLines = logsQuery.data?.records || [];
+  const latestLog = logLines.at(-1)?.line || status?.last_log_line || "暂无日志";
   return <>
     {retentionShown ? <MonitorResultPanel retention={retentionShown} finalSyncError={finalSyncError} /> : null}
-    <div className="monitor-workspace" data-has-charts={Boolean(isTrainingJob)}>
-      <div className="monitor-primary-column">
-        {status ? <MonitorSummary status={status} /> : null}
+    {status ? <MonitorSummary status={status} /> : null}
+    <nav className="monitor-view-tabs" role="tablist" aria-label="监控视图">
+      <button type="button" role="tab" aria-selected={view === "overview"} onClick={() => setView("overview")}>总览</button>
+      <button type="button" role="tab" aria-selected={view === "logs"} onClick={() => setView("logs")}>实时日志 <span>{logsQuery.data?.records.length ?? status?.log_count ?? 0}</span></button>
+    </nav>
+    {view === "overview" ? <>
+      <div className="monitor-workspace" data-has-charts={Boolean(isTrainingJob)}>
         {isTrainingJob ? <section className="monitor-chart-panel" aria-label="训练趋势">
-          <header className="monitor-panel-header">
-            <div className="monitor-panel-title">
-              <Activity size={16} className="monitor-panel-icon" />
-              <h2>训练趋势</h2>
-            </div>
-          </header>
+          <header className="monitor-panel-header"><div className="monitor-panel-title"><Activity size={16} className="monitor-panel-icon" /><h2>训练趋势</h2></div></header>
           <QueryFeedback query={metricsQuery} label="指标" hasData={metricsQuery.data !== undefined} />
           {metricsQuery.data ? <TrainingMetricsCharts key={taskId} points={metricsQuery.data} total={status?.metric_count} /> : null}
-        </section> : null}
-        <MonitorSamplePreview taskId={taskId} active={running && statusConfirmed} />
+        </section> : <div />}
+        <div className="monitor-side-column">
+          <GpuPanel query={gpusQuery} status={status} confirmed={statusConfirmed} />
+          <MonitorSamplePreview taskId={taskId} active={running && statusConfirmed} />
+        </div>
       </div>
-      <GpuPanel query={gpusQuery} status={status} confirmed={statusConfirmed} />
-      <section className="monitor-log-panel" aria-label="实时日志">
-        <header className="monitor-panel-header">
-          <div className="monitor-panel-title">
-            <Terminal size={16} className="monitor-panel-icon" />
-            <h2>{finished ? "本次日志" : "实时日志"}</h2>
-          </div>
-          <Link className="monitor-log-history-link" to={`/history/${encodeURIComponent(taskId)}?view=logs`}>完整历史日志</Link>
-        </header>
-        <QueryFeedback query={logsQuery} label="日志" hasData={Boolean(logsQuery.data)} />
-        {logsQuery.data ? <LogViewer key={taskId} lines={logsQuery.data.records} total={status?.log_count} /> : null}
+      <section className="monitor-log-strip" aria-label="实时日志">
+        <Terminal size={15} aria-hidden="true" />
+        <span className="monitor-log-latest" data-anomaly={Boolean(status?.anomaly_message)}>{status?.anomaly_message || latestLog}</span>
+        <button type="button" onClick={() => setView("logs")}>展开实时日志</button>
+        <Link className="monitor-log-history-link" to={`/history/${encodeURIComponent(taskId)}?view=logs`}>完整历史日志</Link>
       </section>
-    </div>
+    </> : <section className="monitor-log-panel monitor-log-full" aria-label="实时日志">
+      <header className="monitor-panel-header"><div className="monitor-panel-title"><Terminal size={16} className="monitor-panel-icon" /><h2>{finished ? "本次日志" : "实时日志"}</h2></div>
+        <Link className="monitor-log-history-link" to={`/history/${encodeURIComponent(taskId)}?view=logs`}>完整历史日志</Link></header>
+      <QueryFeedback query={logsQuery} label="日志" hasData={Boolean(logsQuery.data)} />
+      {logsQuery.data ? <LogViewer key={taskId} lines={logsQuery.data.records} total={status?.log_count} /> : null}
+    </section>}
   </>;
 }
 
@@ -276,6 +287,10 @@ function IdlePanel({ phase, hasStatus, status, gpusQuery, confirmed }: {
             </div>
             <ArrowRight size={16} />
           </Link>
+          <Link to="/history" className="monitor-idle-action-card">
+            <div className="monitor-idle-action-text"><strong>历史任务</strong><span>查看训练结果与运行记录</span></div>
+            <ArrowRight size={16} />
+          </Link>
         </nav> : null}
       </div>
     </section>
@@ -300,7 +315,7 @@ function GpuPanel({ query, status, confirmed }: {
         采样于 {new Date(sampledAt * 1000).toLocaleTimeString()}
       </time> : null}
     </header>
-    <QueryFeedback query={query} label="GPU" hasData={Boolean(query.data)} />
+    {(query.isPending || query.error) ? <QueryFeedback query={query} label="GPU" hasData={Boolean(query.data)} /> : null}
     {query.data?.stale ? <p className="monitor-gpu-warning" role="status">GPU 采样暂不可用</p> : null}
     {running && selected.some((index) => !query.data?.gpus?.some((gpu) => gpu.index === index)) && !unavailable ?
       <p className="monitor-gpu-warning" role="status">当前任务所选 GPU 未全部出现在设备列表中</p> : null}

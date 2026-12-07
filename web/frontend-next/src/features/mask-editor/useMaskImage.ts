@@ -8,7 +8,7 @@ type DecodedMaskEntry = {
   mask: HTMLImageElement | null;
 };
 
-const MAX_DECODED_CACHE = 12;
+const MAX_DECODED_CACHE = 24;
 const decodedCache = new Map<string, DecodedMaskEntry>();
 const inflightLoads = new Map<string, Promise<DecodedMaskEntry>>();
 
@@ -27,15 +27,22 @@ function getCachedEntry(key: string): DecodedMaskEntry | undefined {
 function putCachedEntry(key: string, entry: DecodedMaskEntry) {
   decodedCache.delete(key);
   decodedCache.set(key, entry);
-  while (decodedCache.size > MAX_DECODED_CACHE) {
+  // Bound decoded RGBA memory as well as item count for large training images.
+  const pixels = (item: DecodedMaskEntry) => item.meta.width * item.meta.height * (item.mask ? 2 : 1);
+  let totalPixels = [...decodedCache.values()].reduce((sum, item) => sum + pixels(item), 0);
+  while (decodedCache.size > MAX_DECODED_CACHE || totalPixels > 32 * 1024 * 1024) {
     const oldest = decodedCache.keys().next().value;
     if (oldest === undefined) break;
+    totalPixels -= pixels(decodedCache.get(oldest)!);
     decodedCache.delete(oldest);
   }
 }
 
 export function evictMaskImageCache(file: string, index: number, modelFamily: string, image?: string) {
   const suffix = image !== undefined ? `\0${file}\0${index}\0${modelFamily}\0${image}` : `\0${file}\0${index}\0${modelFamily}\0`;
+  for (const key of queued.keys()) {
+    if (image !== undefined ? key.endsWith(suffix) : key.includes(suffix)) queued.delete(key);
+  }
   for (const key of [...decodedCache.keys()]) {
     if (image !== undefined ? key.endsWith(suffix) : key.includes(suffix)) {
       decodedCache.delete(key);
@@ -48,29 +55,44 @@ export function evictMaskImageCache(file: string, index: number, modelFamily: st
   }
 }
 
-async function fetchAndDecodeMask(file: string, index: number, modelFamily: string, image: string, signal?: AbortSignal): Promise<DecodedMaskEntry> {
+async function fetchAndDecodeMask(file: string, index: number, modelFamily: string, image: string, signal?: AbortSignal, priority: 'high' | 'low' = 'high'): Promise<DecodedMaskEntry> {
   const result = await fetchMask(file, index, modelFamily, image, signal);
   const [original, mask] = await Promise.all([
-    loadBitmap(result.image_url),
-    result.mask_url ? loadBitmap(result.mask_url) : Promise.resolve(null),
+    loadBitmap(result.image_url, priority),
+    result.mask_url ? loadBitmap(result.mask_url, priority) : Promise.resolve(null),
   ]);
   return { meta: result, original, mask };
+}
+
+const queued = new Map<string, () => Promise<DecodedMaskEntry>>();
+let warming = 0;
+
+function drainQueue() {
+  while (warming < 2 && queued.size) {
+    const [key, load] = queued.entries().next().value!;
+    queued.delete(key);
+    warming++;
+    const task = load().then(entry => {
+      if (inflightLoads.get(key) === task) putCachedEntry(key, entry);
+      return entry;
+    }).finally(() => {
+      if (inflightLoads.get(key) === task) inflightLoads.delete(key);
+      warming--;
+      drainQueue();
+    });
+    inflightLoads.set(key, task);
+    void task.catch(() => undefined);
+  }
 }
 
 export function prefetchMaskImage(file: string, index: number, modelFamily: string, image: string, configRevision: string) {
   if (!file || !modelFamily || !image || !configRevision) return;
   const key = makeCacheKey(configRevision, file, index, modelFamily, image);
   if (decodedCache.has(key) || inflightLoads.has(key)) return;
-  const task = fetchAndDecodeMask(file, index, modelFamily, image)
-    .then((entry) => {
-      if (inflightLoads.get(key) === task) putCachedEntry(key, entry);
-      return entry;
-    })
-    .finally(() => {
-      if (inflightLoads.get(key) === task) inflightLoads.delete(key);
-    });
-  inflightLoads.set(key, task);
-  void task.catch(() => undefined);
+  queued.set(key, () => fetchAndDecodeMask(file, index, modelFamily, image, undefined, 'low'));
+  // Prioritize recent navigation intent over stale speculative work.
+  if (queued.size > 3) queued.delete(queued.keys().next().value!);
+  drainQueue();
 }
 
 export function useMaskImage(
@@ -128,6 +150,7 @@ export function useMaskImage(
 
     let cancelled = false;
     const controller = new AbortController();
+    queued.delete(key);
     const sharedPromise = key && !reloadTriggered ? inflightLoads.get(key) : undefined;
 
     void (async () => {

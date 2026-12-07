@@ -21,8 +21,7 @@
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  padding-top: 16px;
-  padding-bottom: 8px;
+  padding: 14px clamp(10px, 2vw, 28px) 8px;
 }
 .training-config-header {
   padding-bottom: 12px;
@@ -79,7 +78,7 @@
 .training-workspace-layout {
   flex: 1;
   min-height: 0;
-  grid-template-columns: minmax(260px, min(42%, max(260px, var(--training-library-side-size, 320px)))) 10px minmax(0, 1fr);
+  grid-template-columns: minmax(216px, min(42%, max(216px, var(--training-library-side-size, 272px)))) 10px minmax(0, 1fr);
   grid-template-rows: minmax(0, 1fr);
   align-items: stretch;
   gap: 0;
@@ -140,6 +139,8 @@
   margin-left: 0;
 }
 .training-editor-column {
+  container-type: inline-size;
+  container-name: editor-column;
   min-height: 0;
   display: flex;
   flex-direction: column;
@@ -229,7 +230,7 @@
 }
   .training-workspace-layout[data-orientation="top"] {
     grid-template-columns: minmax(0, 1fr);
-    grid-template-rows: clamp(10%, var(--training-library-top-size, 180px), 80%) 10px minmax(0, 1fr);
+    grid-template-rows: clamp(136px, var(--training-library-top-size, 210px), 75%) 10px minmax(0, 1fr);
   }
   .training-workspace-layout[data-orientation="top"] > .training-config-library {
     max-height: none;
@@ -267,6 +268,21 @@
   .training-workspace-layout[data-orientation="top"] .training-config-library .eyebrow {
     display: none;
   }
+@media (max-height: 640px) and (min-width: 801px) {
+  .training-config-page {
+    padding-top: 8px;
+    padding-bottom: 4px;
+  }
+  .training-config-page .training-unified-topbar {
+    padding-bottom: 6px;
+  }
+  .training-config-page .training-command-bar {
+    padding-block: 4px;
+  }
+  .training-workspace-layout {
+    margin-top: 4px;
+  }
+}
 @media (max-width: 800px) {
   .training-workspace-layout[data-orientation] > .training-library-resizer { display: none; }
   .training-workspace-layout[data-orientation] {

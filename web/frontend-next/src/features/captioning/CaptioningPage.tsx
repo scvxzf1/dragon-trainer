@@ -75,15 +75,10 @@ export function CaptioningPage({ embeddedBasePath = "/captioning" }: { embeddedB
             {tabsNav}
           </div>
         ) : (
-          <>
-            <header className="page-heading">
-              <div>
-                <p className="eyebrow">CAPTIONING</p>
-                <h1>打标工作台</h1>
-              </div>
-            </header>
+          <header className="caption-topbar">
+            <h1>打标工作台</h1>
             {tabsNav}
-          </>
+          </header>
         )}
         {(profiles.isPending || profiles.error) && (
           <QueryFeedback query={profiles} label="接入预设" hasData={Boolean(profiles.data)} />
@@ -117,6 +112,7 @@ export function CaptioningPage({ embeddedBasePath = "/captioning" }: { embeddedB
                     }}
                   />
                   <button
+                    className="caption-new-job-btn"
                     type="button"
                     onClick={() => {
                       setSelectedJob("");
@@ -149,7 +145,7 @@ export function CaptioningPage({ embeddedBasePath = "/captioning" }: { embeddedB
                   </button>
                 ))}
                 {jobs.data?.jobs.length === 0 && (
-                  <p className="empty-state">暂无打标任务</p>
+                  <div className="caption-jobs-empty"><strong>暂无打标任务</strong><p>发起打标后，可在此查看进度与审核结果。</p></div>
                 )}
               </aside>
               <div className="caption-main">

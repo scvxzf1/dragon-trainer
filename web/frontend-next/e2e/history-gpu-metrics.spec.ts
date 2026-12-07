@@ -103,7 +103,7 @@ test("long GPU history offers exact 2000-point segments and adaptive all on narr
   await page.goto("/next/history/fixture-run?view=metrics");
   const region = page.getByRole("region", { name: "GPU 资源历史" });
   await expect(region).toContainText("已读取 7889 / 7889 个采样点");
-  const window = region.getByLabel("显存 (GB)数据窗口");
+  const window = region.getByLabel("GPU 数据窗口");
   await expect(window.locator("option")).toHaveText(["全部已读取", "0–2000 点", "2000–4000 点", "4000–6000 点", "6000–7889 点"]);
   await window.selectOption("2000");
   const chart = region.getByRole("group", { name: "显存 (GB)，2000 个点" });

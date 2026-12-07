@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Play, Search, ChevronLeft, ChevronRight } from "lucide-react";
+import { Images, Play, Search, ChevronLeft, ChevronRight } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { useLocation } from "react-router-dom";
 import { datasetLibraryQuery, datasetPresetQuery } from "../dataset-editor/api";
@@ -16,6 +16,14 @@ import {
   buildCaptionJobPayload,
   useCaptionDraft,
 } from "./captionDraft";
+
+const profileStatuses: Record<string, string> = {
+  needs_runtime: "需安装运行环境", needs_model: "需下载模型", ready: "可用", available: "可用",
+  missing_key: "缺少密钥", unconfigured: "未配置", disabled: "已停用",
+};
+function formatProfileStatus(status: string) {
+  return profileStatuses[status] ?? status;
+}
 
 export function CaptionSource({
   library,
@@ -141,7 +149,9 @@ export function CaptionSource({
         </p>
       )}
       <fieldset disabled={create.isPending} className="unframed-fieldset">
-        <div className="settings-grid caption-source-grid">
+        <section className="caption-form-section">
+          <h3>来源范围</h3>
+          <div className="caption-source-grid-3">
           <label>
             <span>数据集预设</span>
             <select
@@ -164,13 +174,15 @@ export function CaptionSource({
           <label>
             <span>图片组</span>
             <select
-              value={index}
+              value={preset.data?.datasets.length ? index : 0}
+              disabled={!file || !preset.data?.datasets.length}
               onChange={(e) => {
                 const nextIndex = Number(e.target.value);
                 setIndex(nextIndex);
                 onSourceChange?.(file, nextIndex, source);
               }}
             >
+              {!preset.data?.datasets.length && <option value="0" disabled>{!file ? "请先选择数据集" : preset.isPending ? "加载图片组…" : "暂无图片组"}</option>}
               {preset.data?.datasets.map((row, i) => (
                 <option key={i} value={i}>
                   {i + 1} · {row.source_dir || row.image_dir}
@@ -190,6 +202,48 @@ export function CaptionSource({
             >
               <option value="source">原始图</option>
               <option value="training">训练图</option>
+            </select>
+          </label>
+          </div>
+        </section>
+        <section className="caption-form-section">
+          <h3>打标配置</h3>
+          <div className="caption-source-grid-2">
+          <label>
+            <span>接入预设</span>
+            <select
+              title={profile && `${profile.name} · ${formatProfileStatus(profile.status)}`}
+              value={profile?.id || ""}
+              onChange={(e) => update({ profileId: e.target.value })}
+            >
+              <option value="">选择接入预设</option>
+              {library?.profiles.map((p) => (
+                <option value={p.id} key={p.id}>
+                  {p.name} · {formatProfileStatus(p.status)}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label>
+            <span>提示词预设</span>
+            <select
+              value={prompts.data?.presets.some((p) => p.id === draft.promptPresetId) ? draft.promptPresetId : ""}
+              onChange={(e) => {
+                const value = prompts.data?.presets.find(
+                  (p) => p.id === e.target.value,
+                );
+                update({ promptPresetId: e.target.value });
+                if (value) {
+                  update({ prompt: value.user_prompt, systemPrompt: value.system_prompt });
+                }
+              }}
+            >
+              <option value="">自定义</option>
+              {prompts.data?.presets.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name}
+                </option>
+              ))}
             </select>
           </label>
           <label>
@@ -215,42 +269,7 @@ export function CaptionSource({
               onChange={(e) => update({ triggerWord: e.target.value })}
             />
           </label>
-          <label>
-            <span>接入预设</span>
-            <select
-              value={profile?.id || ""}
-              onChange={(e) => update({ profileId: e.target.value })}
-            >
-              <option value="">选择接入预设</option>
-              {library?.profiles.map((p) => (
-                <option value={p.id} key={p.id}>
-                  {p.name} · {p.status}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label className="caption-span-2">
-            <span>提示词预设</span>
-            <select
-              value={prompts.data?.presets.some((p) => p.id === draft.promptPresetId) ? draft.promptPresetId : ""}
-              onChange={(e) => {
-                const value = prompts.data?.presets.find(
-                  (p) => p.id === e.target.value,
-                );
-                update({ promptPresetId: e.target.value });
-                if (value) {
-                  update({ prompt: value.user_prompt, systemPrompt: value.system_prompt });
-                }
-              }}
-            >
-              <option value="">自定义</option>
-              {prompts.data?.presets.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.name}
-                </option>
-              ))}
-            </select>
-          </label>
+          </div>
           {prompts.error && (
             <p className="form-error full-width" role="alert">
               {prompts.error.message}
@@ -283,8 +302,14 @@ export function CaptionSource({
               </label>
             </div>
           )}
-        </div>
-        <div className="toolbar">
+        </section>
+        <div className="caption-action-bar">
+          <p className="caption-action-status" data-warning={Boolean(profile && !profile.available)}>
+            {profile && !profile.available ? `当前接入预设「${profile.name}」暂不可用（${formatProfileStatus(profile.status)}）`
+              : !file ? "请先选择数据集预设，再扫描图片"
+              : images.data ? `已扫描 ${images.data.total} 张 · 已选 ${selected.length} 张` : "扫描目录后，勾选需要打标的图片"}
+          </p>
+          <div className="caption-action-buttons">
           <button
             type="button"
             disabled={!file || preset.isPending || images.isFetching}
@@ -310,10 +335,16 @@ export function CaptionSource({
             <Play size={16} />
             {create.isPending ? "正在提交" : `开始打标 (${selected.length})`}
           </button>
+          </div>
         </div>
+        {!images.data && !images.error && <div className="caption-scan-empty">
+          <Images size={22} aria-hidden="true" />
+          <strong>{images.isFetching ? "正在扫描图片…" : "尚未扫描图片"}</strong>
+          <span>扫描结果将在这里按页展示</span>
+        </div>}
         {images.data && (
           <>
-            <div className="toolbar">
+            <div className="toolbar caption-selection-bar">
               <label className="checkbox-row">
                 <input
                   type="checkbox"
@@ -381,7 +412,7 @@ export function CaptionSource({
                         )
                       }
                     />
-                    {image.name}
+                    <b title={image.name}>{image.name}</b>
                   </span>
                 </label>
               ))}

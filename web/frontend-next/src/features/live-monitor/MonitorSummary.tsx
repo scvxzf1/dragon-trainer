@@ -64,11 +64,9 @@ export function MonitorSummary({ status }: { status: TrainingStatus }) {
     ["Loss", formatLoss((isTrainingMetric(progress) ? finiteNumber(progress.loss) : undefined) ?? metric.loss)],
     ["学习率", formatLearningRate(finiteNumber(progress.lr) ?? metric.lr)],
     ["最近采样速度", String(progress.rate || metric.rate || "未记录")],
-    ["采样显存", `${quantity(system.vram_used_gb, " GB", 1)} / ${quantity(system.vram_total_gb, " GB", 1)}`],
     ["采样最高温度", quantity(system.gpu_temp, "°C")],
-    ["采样最高利用率", quantity(system.gpu_util, "%")],
   ];
-  return <>
+  return <div className="monitor-telemetry-banner">
     <section className="monitor-progress-card" aria-label="任务进度">
       <div className="monitor-progress-heading">
         <div className="monitor-progress-title-wrap">
@@ -92,7 +90,7 @@ export function MonitorSummary({ status }: { status: TrainingStatus }) {
           {label === "采样最高温度" && highTemperature ? <span className="monitor-temperature-warning">高温预警</span> : null}
         </strong></div>)}
     </section>
-  </>;
+  </div>;
 }
 
 export function GpuDetails({ gpu, participation }: { gpu: GpuInfo; participation: string }) {
@@ -110,20 +108,12 @@ export function GpuDetails({ gpu, participation }: { gpu: GpuInfo; participation
       <dd><span className="monitor-gpu-badge" data-status={isSelected ? "selected" : isUnselected ? "unselected" : "idle"}>{participation}</span></dd>
     </div>
     <div className="monitor-gpu-name"><dt>型号</dt><dd>{String(gpu.name || "未记录")}</dd></div>
-    <div className="monitor-gpu-stat">
-      <dt>显存</dt>
-      <dd>
-        <span>{quantity(gpu.memory_used_gb, " GB", 1)} / {quantity(gpu.memory_total_gb, " GB", 1)}</span>
-        {memPct != null ? <div className="monitor-mini-meter" title={`显存已用 ${memPct.toFixed(1)}%`}><div style={{ width: `${memPct}%` }} /></div> : null}
-      </dd>
+    <div className="monitor-gpu-stats-grid">
+      <div className="monitor-gpu-stat"><dt>显存</dt><dd><span>{quantity(gpu.memory_used_gb, " GB", 1)} / {quantity(gpu.memory_total_gb, " GB", 1)}</span>
+        {memPct != null ? <div className="monitor-mini-meter" title={`显存已用 ${memPct.toFixed(1)}%`}><div style={{ width: `${memPct}%` }} /></div> : null}</dd></div>
+      <div className="monitor-gpu-stat"><dt>利用率</dt><dd><span>{quantity(gpu.gpu_util, "%")}</span>
+        {util != null ? <div className="monitor-mini-meter" title={`利用率 ${util}%`}><div style={{ width: `${Math.max(0, Math.min(100, util))}%` }} /></div> : null}</dd></div>
+      <div className="monitor-gpu-stat"><dt>温度</dt><dd>{quantity(gpu.gpu_temp, "°C")}</dd></div>
     </div>
-    <div className="monitor-gpu-stat">
-      <dt>利用率</dt>
-      <dd>
-        <span>{quantity(gpu.gpu_util, "%")}</span>
-        {util != null ? <div className="monitor-mini-meter" title={`利用率 ${util}%`}><div style={{ width: `${Math.max(0, Math.min(100, util))}%` }} /></div> : null}
-      </dd>
-    </div>
-    <div><dt>温度</dt><dd>{quantity(gpu.gpu_temp, "°C")}</dd></div>
   </dl>;
 }

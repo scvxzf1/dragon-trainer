@@ -34,7 +34,8 @@ export function HistorySampleGallery({ taskId }: { taskId: string }) {
   }, [query.isSuccess, selectedFile, selectedIndex]);
   // Arrow keys flip sample pages only while the viewer dialog is closed; the
   // dialog handles the same keys to move between individual samples.
-  useArrowKeyPaging({
+  const pagingKeys = useArrowKeyPaging({
+    prevShortcutId: "history.sample_prev_page", nextShortcutId: "history.sample_next_page",
     enabled: selectedIndex < 0,
     canPrev: !query.isFetching && offset > 0,
     canNext: !query.isFetching && nextOffset !== null,
@@ -46,7 +47,7 @@ export function HistorySampleGallery({ taskId }: { taskId: string }) {
     size={PAGE_SIZE} next={nextOffset} pending={query.isFetching} compact={compact} onChange={changeOffset} />;
   return <section className="history-asset-section" aria-label="训练样张">
     <header className="history-asset-heading">
-      <div><h2>训练样张</h2><p>先看效果，再选择权重 · {view === "grouped" ? "本页按 Prompt / Seed 分组，步数从早到晚" : "最新文件优先"} · 方向键 ←/→ 翻页</p></div>
+      <div><h2>训练样张</h2><p>先看效果，再选择权重 · {view === "grouped" ? "本页按 Prompt / Seed 分组，步数从早到晚" : "最新文件优先"} · {pagingKeys} 翻页</p></div>
       {total > PAGE_SIZE ? pagination(true) : null}
       <label>浏览方式 <select value={view} onChange={(event) => setView(event.target.value)}>
         <option value="recent">最新样张</option><option value="grouped">Prompt / Seed 演进</option>

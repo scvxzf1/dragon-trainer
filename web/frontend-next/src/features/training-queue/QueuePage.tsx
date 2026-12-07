@@ -1,5 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useMemo, useRef, useState } from "react";
+import { ArrowRight, Inbox } from "lucide-react";
+import { Link, useInRouterContext } from "react-router-dom";
 import {
   abortQueueAfterCurrent,
   cancelAllQueueItems,
@@ -7,6 +9,7 @@ import {
   cancelWaitingQueueItems,
   clearCanceledQueueItems,
   clearCompletedQueueItems,
+  clearErrorQueueItems,
   fetchQueueSnapshot,
   forceAbortQueue,
   moveQueueItem,
@@ -17,10 +20,14 @@ import {
   type QueueSettingsPayload,
   type QueueSnapshot,
 } from "./api";
+import { createPortal } from "react-dom";
+import { InlineConfirmDialog } from "../../components/InlineConfirmDialog";
+import { QueueBulkMenu } from "./QueueBulkMenu";
 import { QueueItemCard } from "./QueueItemCard";
 import { QueuePolicyForm } from "./QueuePolicyForm";
 import { QueryFeedback } from "../../components/QueryFeedback";
 import "./QueuePage.css";
+import "./QueueWorkspaceLayout.css";
 
 const FILTERS = [
   ["active", "待处理"],
@@ -44,9 +51,31 @@ function filterItems(items: QueueItem[], filter: string) {
   return items.filter((item) => item.state === filter);
 }
 
+type ConfirmCopy = { title: string; confirmLabel: string; message: string };
+type PendingQueueConfirm = ConfirmCopy & { danger: boolean; submit: () => void };
+
+const bulkCommands = {
+  "cancel-all": { title: "取消全部队列任务", confirmLabel: "确认取消", message: "确定取消全部队列任务吗？等待任务会转为已取消，当前运行任务会停止。", states: ["queued", "running"] },
+  "abort-after-current": { title: "中止后续队列", confirmLabel: "确认中止", message: "当前任务完成后停止队列，并取消后续等待任务吗？", states: ["queued"] },
+  "force-abort": { title: "强制中止", confirmLabel: "确认强制中止", message: "立即强制中止运行任务和等待任务吗？训练文件不会删除。", states: ["queued", "running"] },
+  "cancel-waiting": { title: "取消全部等待", confirmLabel: "确认取消", message: "确定取消全部等待中的任务吗？", states: ["queued"] },
+  "clear-completed": { title: "清理已完成", confirmLabel: "确认清理", message: "清理已完成队列记录吗？训练历史、运行目录和权重不会删除。", states: ["done"] },
+  "clear-error": { title: "清理异常记录", confirmLabel: "确认清理", message: "清理异常队列记录吗？训练历史、运行目录和权重不会删除。", states: ["error"] },
+  "clear-canceled": { title: "清理已取消", confirmLabel: "确认清理", message: "清理已取消队列记录吗？训练历史、运行目录和权重不会删除。", states: ["canceled"] },
+};
+
+const itemCommands: Record<string, ConfirmCopy> = {
+  cancel: { title: "取消等待任务", confirmLabel: "确认取消", message: "确定取消这个等待任务吗？" },
+  stop: { title: "停止运行任务", confirmLabel: "确认停止", message: "确定停止这个正在运行的任务吗？" },
+  remove: { title: "移出队列列表", confirmLabel: "确认移出", message: "只从队列列表移除这条已结束记录吗？" },
+  retry: { title: "创建重试任务", confirmLabel: "确认重试", message: "使用冻结配置创建重试任务？若队列未暂停，任务可能立即执行。" },
+};
+
 export function QueuePage() {
   const queryClient = useQueryClient();
+  const inRouter = useInRouterContext();
   const commandLock = useRef(false);
+  const [pendingConfirm, setPendingConfirm] = useState<PendingQueueConfirm | null>(null);
   const [filter, setFilter] = useState("active");
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
@@ -118,6 +147,8 @@ export function QueuePage() {
           return cancelWaitingQueueItems(revision || "");
         case "clear-completed":
           return clearCompletedQueueItems(revision || "");
+        case "clear-error":
+          return clearErrorQueueItems(revision || "");
         case "clear-canceled":
           return clearCanceledQueueItems(revision || "");
         default:
@@ -146,65 +177,40 @@ export function QueuePage() {
   );
   const running = (summary.running || 0) > 0 || snapshot?.status === "running";
 
-  function confirmAction(action: string) {
-    const messages: Record<string, string> = {
-      "cancel-all":
-        "确定取消全部队列任务吗？等待任务会转为已取消，当前运行任务会停止。",
-      "abort-after-current": "当前任务完成后停止队列，并取消后续等待任务吗？",
-      "force-abort": "立即强制中止运行任务和等待任务吗？训练文件不会删除。",
-      "cancel-waiting": "确定取消全部等待中的任务吗？",
-      "clear-completed":
-        "清理已完成队列记录吗？训练历史、运行目录和权重不会删除。",
-      "clear-canceled":
-        "清理已取消队列记录吗？训练历史、运行目录和权重不会删除。",
-    };
-    const states = action === "clear-completed" ? ["done"] : action === "clear-canceled" ? ["canceled"] : action === "force-abort" || action === "cancel-all" ? ["queued", "running"] : ["queued"];
-    const count = (snapshot?.items || []).filter((item) => states.includes(item.state || "")).length;
-    const scope = `当前快照涉及 ${count} 条队列记录（包含筛选隐藏项）。${action === "force-abort" ? `当前任务：${snapshot?.current_task_id || "未记录"}。` : ""}`;
-    return window.confirm(`${messages[action] || "确定执行该操作吗？"}\n${scope}`);
+  function submitCommand(submit: () => void) {
+    if (commandLock.current || !snapshotReady) return;
+    commandLock.current = true;
+    setPendingConfirm(null);
+    submit();
   }
 
-  function runAction(action: string, item?: QueueItem, direction?: string) {
-    if (commandLock.current || !snapshotReady) return;
+  function runAction(action: keyof typeof bulkCommands) {
+    if (commandLock.current || !snapshotReady || pendingConfirm) return;
     const revision = snapshot?.revision;
     if (!revision) { applyFailure("缺少队列快照版本，请刷新队列后重试。"); return; }
-    if (action !== "move" && action !== "retry" && !confirmAction(action))
-      return;
-    commandLock.current = true;
-    actionMutation.mutate({ action, item: item || {}, direction, revision });
+    const { states, message, title, confirmLabel } = bulkCommands[action];
+    const count = (snapshot.items || []).filter(item => states.includes(item.state || "")).length;
+    const scope = `当前快照涉及 ${count} 条队列记录（包含筛选隐藏项）。`;
+    const current = action === "force-abort" ? `当前任务：${snapshot.current_task_id || "未记录"}。` : "";
+    setPendingConfirm({ title, confirmLabel, message: `${message}\n${scope}${current}`, danger: true,
+      submit: () => actionMutation.mutate({ action, item: {}, revision }),
+    });
   }
 
   function runItemAction(action: string, item: QueueItem, direction?: string) {
-    if (commandLock.current || !snapshotReady || !item.id) return;
-    if (action === "cancel" && !window.confirm("确定取消这个等待任务吗？"))
-      return;
-    if (action === "stop" && !window.confirm("确定停止这个正在运行的任务吗？"))
-      return;
-    if (
-      action === "remove" &&
-      !window.confirm("只从队列列表移除这条已结束记录吗？")
-    )
-      return;
-    if (
-      action === "retry" &&
-      !window.confirm(
-        "使用冻结配置创建重试任务？若队列未暂停，任务可能立即执行。",
-      )
-    )
-      return;
-    commandLock.current = true;
-    actionMutation.mutate({ action, item, direction });
+    if (commandLock.current || !snapshotReady || pendingConfirm || !item.id) return;
+    const submit = () => actionMutation.mutate({ action, item, direction });
+    if (action === "move") submitCommand(submit);
+    else if (itemCommands[action]) setPendingConfirm({ ...itemCommands[action], danger: action !== "retry", submit });
   }
 
   function savePolicy(payload: QueueSettingsPayload) {
-    if (commandLock.current || !snapshotReady) return;
-    if (
-      payload.paused === false &&
-      !window.confirm("继续队列调度？等待中的任务可能立即启动。")
-    )
-      return;
-    commandLock.current = true;
-    policyMutation.mutate(payload);
+    if (commandLock.current || !snapshotReady || pendingConfirm) return;
+    const submit = () => policyMutation.mutate(payload);
+    if (payload.paused === false) {
+      setPendingConfirm({ title: "继续队列调度", message: "继续队列调度？等待中的任务可能立即启动。",
+        confirmLabel: "继续队列", danger: false, submit });
+    } else submitCommand(submit);
   }
 
   function refreshQueue() {
@@ -220,7 +226,14 @@ export function QueuePage() {
 
   return (
     <div className="queue-shell">
-      <main className="queue-page">
+      {pendingConfirm && createPortal(
+        <InlineConfirmDialog title={pendingConfirm.title} message={pendingConfirm.message}
+          confirmLabel={pendingConfirm.confirmLabel} danger={pendingConfirm.danger} busy={busy}
+          confirmDisabled={!snapshotReady} onCancel={() => setPendingConfirm(null)}
+          onConfirm={() => submitCommand(pendingConfirm.submit)} />,
+        document.body,
+      )}
+      <main className="queue-page" inert={Boolean(pendingConfirm)}>
         <header className="queue-header">
           <div>
             <p className="eyebrow">TRAINING QUEUE</p>
@@ -282,6 +295,14 @@ export function QueuePage() {
         {snapshot ? <>
         <section className="queue-stats" aria-label="队列统计">
           <StatButton
+            label="待处理"
+            value={(summary.queued || 0) + (summary.running || 0) + (summary.error || 0)}
+            filter={filter}
+            target="active"
+            onFilter={setFilter}
+            tone="active"
+          />
+          <StatButton
             label="全部"
             value={summary.total}
             filter={filter}
@@ -335,29 +356,7 @@ export function QueuePage() {
                   显示 {visible.length} / {(snapshot.items || []).length} 个任务
                 </p>
               </div>
-              <div className="queue-bulk-actions">
-                <button
-                  type="button"
-                  disabled={busy || !snapshotReady || !(summary.queued! > 0)}
-                  onClick={() => runAction("cancel-waiting")}
-                >
-                  取消全部等待
-                </button>
-                <button
-                  type="button"
-                  disabled={busy || !snapshotReady || !(summary.done! > 0)}
-                  onClick={() => runAction("clear-completed")}
-                >
-                  清理已完成
-                </button>
-                <button
-                  type="button"
-                  disabled={busy || !snapshotReady || !(summary.canceled! > 0)}
-                  onClick={() => runAction("clear-canceled")}
-                >
-                  清理已取消
-                </button>
-              </div>
+              <QueueBulkMenu counts={summary} disabled={busy || !snapshotReady} onSelectAction={runAction} />
             </header>
             <div className="queue-list">
               {visible.length ? (
@@ -374,8 +373,20 @@ export function QueuePage() {
                     onAction={runItemAction}
                   />
                 ))
+              ) : !(snapshot.items || []).length ? (
+                <div className="queue-empty queue-empty-state">
+                  <Inbox aria-hidden="true" size={28} />
+                  <strong>当前没有排队的训练任务</strong>
+                  <p>添加训练配置后，任务会显示在这里。</p>
+                  {inRouter ? <Link to="/training">前往训练配置 <ArrowRight size={15} aria-hidden="true" /></Link> : <a href="/next/training">前往训练配置 <ArrowRight size={15} aria-hidden="true" /></a>}
+                </div>
               ) : (
-                <p className="queue-empty">当前筛选下没有队列任务。</p>
+                <div className="queue-empty queue-empty-state">
+                  <Inbox aria-hidden="true" size={26} />
+                  <strong>当前筛选下没有任务</strong>
+                  <p>队列中还有 {(snapshot.items || []).length} 条其他状态的记录。</p>
+                  <button type="button" onClick={() => setFilter("all")}>查看全部任务 <ArrowRight size={15} aria-hidden="true" /></button>
+                </div>
               )}
             </div>
           </section>
@@ -403,18 +414,22 @@ function StatButton({
   filter,
   target,
   onFilter,
+  tone,
 }: {
   label: string;
   value?: number;
   filter: string;
   target: string;
   onFilter: (filter: string) => void;
+  tone?: string;
 }) {
   return (
     <button
       type="button"
       className="queue-stat"
       data-active={filter === target}
+      data-tone={tone || target}
+      aria-pressed={filter === target}
       onClick={() => onFilter(target)}
     >
       <span>{label}</span>

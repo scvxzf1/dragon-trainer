@@ -34,7 +34,7 @@ fieldset {
 .next-layout {
   display: grid;
   grid-template-columns: clamp(10%, var(--sidebar-width, 204px), calc(100% - 320px)) minmax(0, 1fr);
-  min-height: 100vh;
+  min-height: var(--ui-viewport-height, 100dvh);
 }
 .next-content {
   min-width: 0;
@@ -48,7 +48,7 @@ fieldset {
   container-type: inline-size;
   position: sticky;
   top: 0;
-  height: 100vh;
+  height: var(--ui-viewport-height, 100dvh);
   display: flex;
   flex-direction: column;
   padding: 25px 14px 16px;

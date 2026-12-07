@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent } from "react";
 import { useTrainingDragFeedback } from "./trainingDragFeedback";
 import { TrainingLibraryActions } from "./TrainingLibraryActions";
 import { useDroppable } from "@dnd-kit/core";
@@ -8,19 +8,26 @@ import {
   useSortable,
   verticalListSortingStrategy,
 } from "@dnd-kit/sortable";
-import { ChevronDown, ChevronRight, Copy, GripVertical } from "lucide-react";
+import { Check, ChevronDown, ChevronRight, Copy, GripVertical } from "lucide-react";
 import {
   type TrainingConfigFile,
   type TrainingConfigGroup,
 } from "../../api/trainingContext";
+import { isMultiSelectModifier } from "../../components/useLibraryMultiSelect";
 
 type Props = {
   group: TrainingConfigGroup;
   files: TrainingConfigFile[];
   selectedPath?: string;
+  multiSelectedSet?: ReadonlySet<string>;
+  contextTargetPaths?: ReadonlySet<string>;
+  contextTargetGroupId?: string | null;
   disabled?: boolean;
   dirty?: boolean;
   onSelect: (path: string) => void;
+  onItemClick?: (path: string, event: ReactMouseEvent<HTMLButtonElement>) => void;
+  onItemContextMenu?: (file: TrainingConfigFile, event: ReactMouseEvent) => void;
+  onGroupContextMenu?: (group: TrainingConfigGroup, event: ReactMouseEvent) => void;
   onCloneFile?: (file: TrainingConfigFile) => void;
   groups: TrainingConfigGroup[];
   searchActive: boolean;
@@ -37,9 +44,15 @@ export function TrainingLibraryGroup({
   group,
   files,
   selectedPath,
+  multiSelectedSet,
+  contextTargetPaths,
+  contextTargetGroupId,
   disabled,
   dirty,
   onSelect,
+  onItemClick,
+  onItemContextMenu,
+  onGroupContextMenu,
   onCloneFile,
   groups,
   searchActive,
@@ -60,7 +73,12 @@ export function TrainingLibraryGroup({
         !group.files.every((file) => file.locked || file.readonly)),
   );
   const locked = Boolean(
-    disabled || dirty || searchActive || group.locked || group.readonly,
+    disabled ||
+    dirty ||
+    searchActive ||
+    group.locked ||
+    group.readonly ||
+    (multiSelectedSet && multiSelectedSet.size > 0),
   );
   const feedback = useTrainingDragFeedback();
   useEffect(() => {
@@ -81,7 +99,16 @@ export function TrainingLibraryGroup({
         Boolean(feedback.target?.placement)
       }
     >
-      <header className="training-library-group-heading">
+      <header
+        className="training-library-group-heading"
+        data-context-target={contextTargetGroupId === group.id || undefined}
+        onContextMenu={(event) => {
+          if (!onGroupContextMenu) return;
+          event.preventDefault();
+          event.stopPropagation();
+          onGroupContextMenu(group, event);
+        }}
+      >
         <button
           type="button"
           className="training-library-group-toggle"
@@ -117,9 +144,13 @@ export function TrainingLibraryGroup({
               key={file.path}
               file={file}
               selected={file.path === selectedPath}
+              multiSelected={Boolean(multiSelectedSet?.has(file.path))}
+              contextTarget={Boolean(contextTargetPaths?.has(file.path))}
               disabled={Boolean(disabled)}
               dragDisabled={locked || Boolean(file.locked || file.readonly)}
               onSelect={onSelect}
+              onItemClick={onItemClick}
+              onItemContextMenu={onItemContextMenu}
               onCloneFile={onCloneFile}
               groups={groups}
               group={group}
@@ -143,9 +174,13 @@ export function TrainingLibraryGroup({
 function SortableFile({
   file,
   selected,
+  multiSelected,
+  contextTarget,
   disabled,
   dragDisabled,
   onSelect,
+  onItemClick,
+  onItemContextMenu,
   onCloneFile,
   groups,
   group,
@@ -155,9 +190,13 @@ function SortableFile({
 }: {
   file: TrainingConfigFile;
   selected: boolean;
+  multiSelected: boolean;
+  contextTarget: boolean;
   disabled: boolean;
   dragDisabled: boolean;
   onSelect: (path: string) => void;
+  onItemClick?: (path: string, event: ReactMouseEvent<HTMLButtonElement>) => void;
+  onItemContextMenu?: (file: TrainingConfigFile, event: ReactMouseEvent) => void;
   onCloneFile?: (file: TrainingConfigFile) => void;
   groups: TrainingConfigGroup[];
   group: TrainingConfigGroup;
@@ -177,6 +216,26 @@ function SortableFile({
       : undefined;
   const label = file.label || file.filename || file.path.split("/").pop() || file.path;
   const isReadonly = Boolean(file.locked || file.readonly || group.locked || group.readonly);
+  const useItemHoldDrag = !detailedManagement && !dragDisabled;
+
+  const itemDragProps = useItemHoldDrag
+    ? {
+        ...attributes,
+        ...listeners,
+        onPointerDown: (event: ReactPointerEvent<HTMLButtonElement>) => {
+          // Do not arm drag when multi-selecting with modifier keys or right-clicking.
+          if (event.button !== 0 || isMultiSelectModifier(event)) return;
+          listeners?.onPointerDown?.(event);
+        },
+      }
+    : {};
+
+  const handleRowContextMenu = (event: ReactMouseEvent) => {
+    if (!onItemContextMenu) return;
+    event.preventDefault();
+    event.stopPropagation();
+    onItemContextMenu(file, event);
+  };
 
   return (
     <div
@@ -184,6 +243,9 @@ function SortableFile({
       className="training-library-row"
       data-dragging={isDragging}
       data-drop-position={drop}
+      data-multi-selected={multiSelected || undefined}
+      data-context-target={contextTarget || undefined}
+      onContextMenu={handleRowContextMenu}
     >
       {detailedManagement && !dragDisabled && (
         <button
@@ -199,21 +261,39 @@ function SortableFile({
         </button>
       )}
       <button
-        ref={!detailedManagement && !dragDisabled ? setActivatorNodeRef : undefined}
+        ref={useItemHoldDrag ? setActivatorNodeRef : undefined}
         type="button"
         className="training-library-item"
         data-selected={selected}
-        data-hold-drag={!detailedManagement && !dragDisabled}
+        data-multi-selected={multiSelected || undefined}
+        data-context-target={contextTarget || undefined}
+        data-hold-drag={useItemHoldDrag}
         disabled={disabled}
         title={file.path}
-        onClick={() => onSelect(file.path)}
-        {...(!detailedManagement && !dragDisabled ? { ...attributes, ...listeners } : {})}
+        onMouseDown={(event) => {
+          if (isMultiSelectModifier(event)) event.preventDefault();
+        }}
+        onClick={(event) => {
+          if (onItemClick) onItemClick(file.path, event);
+          else onSelect(file.path);
+        }}
+        {...itemDragProps}
       >
         <span className="training-library-file-copy">
           <strong>{label}</strong>
           {showPath && <small>{file.path}</small>}
         </span>
-        {isReadonly && !onCloneFile ? <small className="training-library-readonly-tag">只读</small> : null}
+        {multiSelected ? (
+          <span
+            className="training-library-multi-badge"
+            aria-hidden="true"
+            title="已加入多选（Shift+点击可取消）"
+          >
+            <Check size={11} />
+          </span>
+        ) : isReadonly && !onCloneFile ? (
+          <small className="training-library-readonly-tag">只读</small>
+        ) : null}
       </button>
       {onCloneFile && !detailedManagement && (
         <button

@@ -86,9 +86,13 @@
 .training-header-pill select {
   flex: 1;
   min-width: 0;
-  height: 28px;
-  min-height: 28px;
-  padding: 0 24px 0 4px;
+  height: 100%;
+  min-height: 0;
+  padding: 0 26px 0 4px !important;
+  background-position: right 8px center !important;
+  background-size: 14px 14px !important;
+  line-height: 30px;
+  vertical-align: middle;
   border: 0;
   border-radius: 4px;
   background-color: transparent;
@@ -624,6 +628,66 @@
   text-decoration: underline;
 }
 
+@container workspace (max-width: 960px) {
+  .training-config-page .training-unified-topbar {
+    gap: 6px 8px;
+  }
+  .training-unified-topbar .training-header-context {
+    flex: 1 1 300px;
+    gap: 6px;
+  }
+  .training-header-config-pill {
+    flex: 1 1 150px;
+    max-width: none;
+  }
+  .training-header-preset-pill {
+    flex: 1 1 140px;
+    max-width: 220px;
+  }
+  .training-launch-actions {
+    gap: 6px;
+    padding-left: 8px;
+  }
+}
+@container editor-column (max-width: 780px) {
+  .training-editor-topbar {
+    gap: 6px;
+    padding: 6px;
+  }
+  .training-editor-topbar > .training-stage-nav {
+    flex: 1 0 100%;
+    padding-bottom: 4px;
+    border-bottom: 1px solid color-mix(in srgb, var(--line) 75%, transparent);
+  }
+  .training-editor-topbar > .training-field-search {
+    flex: 1 0 100%;
+    justify-content: flex-start;
+  }
+  .training-search-input-wrap {
+    flex: 1 1 140px;
+    max-width: none;
+  }
+}
+@container editor-column (max-width: 460px) {
+  .training-editor-topbar > .training-stage-nav button {
+    padding: 0 8px;
+    font-size: 12px;
+  }
+  .training-editor-topbar > .training-field-search {
+    flex-wrap: wrap;
+    gap: 5px;
+  }
+  .training-search-input-wrap {
+    flex: 1 1 100%;
+  }
+  .training-field-counter {
+    display: none;
+  }
+  .training-editor-topbar .training-field-search > select {
+    flex: 1 1 110px;
+    max-width: none;
+  }
+}
 @container workspace (max-width: 560px) {
   .training-header-config-pill,
   .training-header-preset-pill {

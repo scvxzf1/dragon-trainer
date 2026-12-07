@@ -7,10 +7,6 @@
   .training-workspace-container {
     gap: 16px;
   }
-
-  .training-edit-fields {
-    grid-template-columns: 1fr;
-  }
 }
 
 @media (max-width: 1200px) {
@@ -169,10 +165,6 @@
     gap: 32px;
   }
 
-  .training-edit-fields {
-    grid-template-columns: repeat(2, 1fr);
-  }
-
   .training-resource-group-grid {
     grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
   }
@@ -216,14 +208,9 @@
   font-size: clamp(13px, 0.9vw + 10px, 14px);
 }
 
-/* Container queries for component-level responsiveness */
+/* Container queries for component-level responsiveness (keep parameter-group name intact in TrainingAutoLayout.css) */
 @supports (container-type: inline-size) {
-  .training-resource-group {
-    container-type: inline-size;
-    container-name: resource-group;
-  }
-
-  @container resource-group (max-width: 300px) {
+  @container parameter-group (max-width: 300px) {
     .training-resource-group-grid {
       grid-template-columns: 1fr;
     }

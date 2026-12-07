@@ -48,29 +48,24 @@ test("history archive, unarchive and delete use explicit scope without deleting 
   await expect(checkbox).toBeVisible();
 
   await checkbox.check();
-  page.once("dialog", (dialog) => dialog.accept());
   await page.getByRole("button", { name: "归档已选", exact: true }).click();
+  await page.getByRole("dialog").getByRole("button", { name: "确定", exact: true }).click();
   await expect(page.locator(".history-card")).toHaveCount(0);
   expect(commands[0]).toEqual({ action: "archive", task_ids: [taskId] });
 
   await page.getByRole("combobox", { name: "归档", exact: true }).selectOption("all");
   await expect(page.locator(`[data-history-task="${taskId}"]`)).toBeVisible();
   await page.getByRole("checkbox", { name: "选择 S1 history action fixture" }).check();
-  page.once("dialog", (dialog) => dialog.accept());
   await page.getByRole("button", { name: "取消归档", exact: true }).click();
+  await page.getByRole("dialog").getByRole("button", { name: "确定", exact: true }).click();
   await expect(page.getByText("历史任务已取消归档", { exact: true })).toBeVisible();
   expect(commands[1]).toEqual({ action: "unarchive", task_ids: [taskId] });
 
   await page.getByRole("checkbox", { name: "选择 S1 history action fixture" }).check();
-  let confirmation = "";
-  page.once("dialog", async (dialog) => {
-    confirmation = dialog.message();
-    await dialog.accept();
-  });
-  const remove = page.getByRole("button", { name: "彻底删除", exact: true });
+  const remove = page.getByRole("button", { name: "仅删除历史记录", exact: true });
   await remove.click();
+  await page.getByRole("dialog").getByRole("button", { name: "确定", exact: true }).click();
   await expect(remove).toBeDisabled();
-  expect(confirmation).toBe("确定彻底删除已选 1 条历史记录吗？该操作不会删除运行目录和权重。");
   expect(commands[2]).toEqual({ action: "delete", task_ids: [taskId] });
   releaseDelete();
   await expect(page.locator(".history-card")).toHaveCount(0);
@@ -96,8 +91,8 @@ test("history reconciles a lost delete response and drops the stale selection", 
   await page.goto("/next/history");
   await page.getByRole("button", { name: "平铺任务", exact: true }).click();
   await page.getByRole("checkbox", { name: "选择 S1 history action fixture" }).check();
-  page.once("dialog", (dialog) => dialog.accept());
-  await page.getByRole("button", { name: "彻底删除", exact: true }).click();
+  await page.getByRole("button", { name: "仅删除历史记录", exact: true }).click();
+  await page.getByRole("dialog").getByRole("button", { name: "确定", exact: true }).click();
 
   const card = page.locator(`[data-history-task="${taskId}"]`);
   await expect(page.getByRole("alert")).toContainText("操作结果尚未确认");
@@ -109,7 +104,7 @@ test("history reconciles a lost delete response and drops the stale selection", 
   await expect(page.getByRole("alert")).toHaveCount(0);
   await expect(page.getByText("已刷新历史记录，当前列表已核对。", { exact: true })).toBeVisible();
   await expect(page.getByText("已选 1 项", { exact: true })).toHaveCount(0);
-  await expect(page.getByRole("button", { name: "彻底删除", exact: true })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "仅删除历史记录", exact: true })).toHaveCount(0);
   expect(commands).toHaveLength(1);
   expect(mocks.writes).toEqual([]);
   expect(mocks.unhandled).toEqual([]);
@@ -142,17 +137,12 @@ for (const status of [409, 503] as const) {
     await expect(checkbox).toBeVisible();
     await checkbox.check();
 
-    let confirmation = "";
-    page.once("dialog", async (dialog) => {
-      confirmation = dialog.message();
-      await dialog.accept();
-    });
     const archive = page.getByRole("button", { name: "归档已选", exact: true });
     await archive.click();
+    await page.getByRole("dialog").getByRole("button", { name: "确定", exact: true }).click();
     await archiveStarted;
     await expect(archive).toBeDisabled();
     expect(commands).toEqual([{ action: "archive", task_ids: [taskId] }]);
-    expect(confirmation).toBe("确定归档已选 1 条历史记录吗？");
 
     releaseArchiveResponse();
     await expect(page.getByRole("alert")).toContainText("归档写入失败");

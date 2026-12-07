@@ -1,3 +1,4 @@
+import { syncShortcutsFromSettings } from "./shortcuts";
 import { useQuery } from "@tanstack/react-query";
 import { useEffect } from "react";
 import { fetchGlobalSettings, settingsKeys } from "../features/settings/api";
@@ -67,6 +68,7 @@ export function useUIPreferences(path: string) {
       delete root.dataset.nextTags;
     };
   }, [data]);
+  useEffect(() => syncShortcutsFromSettings(data.ui_shortcuts), [data.ui_shortcuts]);
   const global = validScale(data.ui_scale);
   return { global: global / 100, content: pageScale(data, path) / global };
 }

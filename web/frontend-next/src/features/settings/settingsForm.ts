@@ -1,3 +1,4 @@
+import { normalizeShortcutOverrides, type ShortcutOverrides } from "../../app/shortcuts";
 import type { GlobalSettings } from "./api";
 
 type Field = {
@@ -104,8 +105,8 @@ export const SETTINGS_GROUPS: {
 
 export function settingsDraft(
   data: GlobalSettings,
-): Record<string, string | number | boolean> {
-  return Object.fromEntries(
+) {
+  const fields: Record<string, string | number | boolean | ShortcutOverrides> = Object.fromEntries(
     SETTINGS_GROUPS.flatMap((group) =>
       group.fields.map((field) => {
         const value = data.path_overrides?.[field.key] ?? data[field.key];
@@ -122,6 +123,7 @@ export function settingsDraft(
       }),
     ),
   );
+  return { ...fields, ui_shortcuts: normalizeShortcutOverrides(data.ui_shortcuts) } as typeof fields & { ui_shortcuts: ShortcutOverrides };
 }
 
 export function settingsPatch(
@@ -130,25 +132,28 @@ export function settingsPatch(
 ) {
   return Object.fromEntries(
     Object.entries(draft).filter(
-      ([key, value]) => !Object.is(value, baseline[key]),
+      ([key, value]) => key === "ui_shortcuts"
+        ? JSON.stringify(normalizeShortcutOverrides(value)) !== JSON.stringify(normalizeShortcutOverrides(baseline[key]))
+        : !Object.is(value, baseline[key]),
     ),
   );
 }
 
-export function applySettingsDefaults(
-  draft: ReturnType<typeof settingsDraft>,
+export function applySettingsDefaults<T extends Record<string, unknown>>(
+  draft: T,
   defaults: GlobalSettings | undefined,
 ) {
-  const next = { ...draft };
-  if (!defaults) return next;
+  const next: Record<string, unknown> = { ...draft };
+  if (!defaults) return next as T;
   for (const key of Object.keys(next)) {
     const value = defaults.path_overrides?.[key] ?? defaults[key];
-    if (
+    if (key === "ui_shortcuts" && value && typeof value === "object") next[key] = normalizeShortcutOverrides(value);
+    else if (
       typeof value === "string" ||
       typeof value === "boolean" ||
       typeof value === "number"
     )
       next[key] = value;
   }
-  return next;
+  return next as T;
 }

@@ -1,3 +1,4 @@
+import type { HistoryBatchResult } from "./historyCache";
 import { apiRequest } from "../../api/client";
 
 export type HistoryResumeSource = {
@@ -159,7 +160,7 @@ export function fetchHistoryTaskDetail(taskId: string, signal?: AbortSignal) {
 }
 
 export function batchUpdateHistoryTasks(payload: HistoryBatchPayload) {
-  return apiRequest<{ ok?: boolean; message?: string }>(
+  return apiRequest<HistoryBatchResult>(
     "/api/training/history/batch",
     {
       method: "POST",

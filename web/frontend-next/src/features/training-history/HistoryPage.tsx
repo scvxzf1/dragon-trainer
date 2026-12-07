@@ -1,3 +1,13 @@
+import { patchHistoryListCache } from "./historyCache";
+import { ContextMenu } from "../../components/ContextMenu";
+import { buildConfigGroupMenuItems, type GroupHandler } from "./buildConfigGroupMenuItems";
+import { buildConfigGroupSummaries, mergeConfigGroupSummaries } from "./historyConfigGroupStats";
+import { HistoryGroupFocusBar, matchesGroupView, type GroupView } from "./HistoryGroupFocusBar";
+import { createPortal } from "react-dom";
+import { InlineConfirmDialog } from "../../components/InlineConfirmDialog";
+import { HistoryMoveCollectionDialog } from "./HistoryMoveCollectionDialog";
+import { SplitPaneResizer, useSplitPaneWidth } from "../../components/SplitPaneResizer";
+import { formatConfigGroupFilterValue, formatHistoryConfigDisplay, historyArchivedFilterLabel, historyStateFilterLabel } from "./historyDisplay";
 import {
   useIsMutating,
   useInfiniteQuery,
@@ -20,7 +30,7 @@ import { HistoryConfigGroups } from "./HistoryConfigGroups";
 import { HistoryComparison } from "./HistoryComparison";
 import { RuntimeDeleteDialog } from "./RuntimeDeleteDialog";
 import {
-  orderedHistoryTasks,
+  historyCollectionNames, orderedHistoryTasks,
   historyConfigKey,
   historyStacks,
 } from "./historyOrder";
@@ -31,6 +41,7 @@ import { readStackPages, useHistoryAnchor, useHistorySelected } from "./historyN
 import { renderedHistoryIds } from "./historySelectionScope";
 import { historyReturnSearch, useHistoryRestore } from "./useHistoryRestore";
 import "./HistoryPage.css";
+import "./HistoryWorkspaceLayout.css";
 
 const HISTORY_REFRESH_INTERVAL_MS = 15_000;
 const ACTIVE_HISTORY_STATES = new Set([
@@ -65,6 +76,12 @@ function filterTasks(
 }
 
 export function HistoryPage() {
+  const workspaceRef = useRef<HTMLDivElement>(null);
+  const sidebarWidth = useSplitPaneWidth(workspaceRef, {
+    storageKey: "dragon-next.history-sidebar-percent", cssVar: "--history-sidebar-size", min: 16, max: 44,
+  });
+  type Action = "archive" | "unarchive" | "delete" | "set_group";
+  const [command, setCommand] = useState<{ scope: string; ids: string[]; action: Action; groupMessage?: string } | null>(null);
   const queryClient = useQueryClient();
   const navigate = useNavigate();
   const [params, setParams] = useSearchParams();
@@ -73,6 +90,10 @@ export function HistoryPage() {
   const archived = params.get("archived") || "active";
   const collection = params.get("collection") ?? "all";
   const configGroup = params.get("config") || "";
+  const [groupView, setGroupView] = useState<GroupView>("all");
+  const [multiConfigGroups, setMultiConfigGroups] = useState<string[]>([]);
+  const [groupMenu, setGroupMenu] = useState<{ keys: string[]; x: number; y: number } | null>(null);
+  useEffect(() => { setMultiConfigGroups([]); }, [configGroup, collection]);
   const advanced = {
     base: params.get("base") || "",
     variant: params.get("variant") || "",
@@ -106,11 +127,6 @@ export function HistoryPage() {
     () => [...historyKeys.list, limit, search] as const,
     [limit, search],
   );
-  const selectionScope = JSON.stringify([
-    limit, search, state, archived, collection, configGroup,
-    advanced.base, advanced.variant, advanced.source, advanced.precision,
-    advanced.preprocess_precision, advanced.swap, advanced.compute,
-  ]);
   const queryScopeRef = useRef(queryScope);
   const previousScope = useRef(queryScope);
   queryScopeRef.current = queryScope;
@@ -123,14 +139,13 @@ export function HistoryPage() {
     setVerifyingSelection(false);
   }, [queryScope]);
   useEffect(() => {
-    setRuntimeDeleteIds([]);
-  }, [selectionScope]);
-  useEffect(() => {
     const updateVisibility = () => setDocumentVisible(document.visibilityState === "visible");
     document.addEventListener("visibilitychange", updateVisibility);
     return () => document.removeEventListener("visibilitychange", updateVisibility);
   }, []);
-  function filter(key: string, value: string) {
+  function filter(key: string, value: string | null) {
+    setMultiConfigGroups([]);
+    setGroupMenu(null);
     verificationRun.current += 1;
     verificationPending.current = false;
     verificationDepth.current = 0;
@@ -139,7 +154,8 @@ export function HistoryPage() {
     setSelected([]);
     setParams(
       (current) => {
-        current.set(key, value);
+        if (value === null) current.delete(key);
+        else current.set(key, value);
         if (key === "collection") current.delete("config");
         current.delete("page");
         current.delete("depth");
@@ -149,7 +165,6 @@ export function HistoryPage() {
       { replace: true },
     );
   }
-  const { selected, setSelected } = useHistorySelected(selectionScope);
   const [notice, setNotice] = useState("");
 
   const query = useInfiniteQuery({
@@ -163,7 +178,7 @@ export function HistoryPage() {
   useEffect(() => {
     if (query.isFetching) setRuntimeDeleteIds([]);
   }, [query.isFetching]);
-  const tasks = query.data?.pages.flatMap((pageData) => pageData.tasks || []) || [];
+  const tasks = useMemo(() => query.data?.pages.flatMap(pageData => pageData.tasks || []) ?? [], [query.data]);
   const hasActiveTasks = tasks.some((task) => ACTIVE_HISTORY_STATES.has(task.state || ""));
   useEffect(() => {
     if (!documentVisible || !hasActiveTasks || runtimeDeleteIds.length) return;
@@ -174,25 +189,52 @@ export function HistoryPage() {
     }, HISTORY_REFRESH_INTERVAL_MS);
     return () => window.clearInterval(timer);
   }, [busy, documentVisible, hasActiveTasks, historyQueryKey, query.refetch, queryClient, runtimeDeleteIds.length]);
-  const selectedTraining = selected.filter((id) =>
-    tasks.some((task) => task.id === id && task.job === "training"),
-  );
   const restore = useHistoryRestore(query, params.toString());
   const selectionReady = Boolean(query.data) && !query.isFetching && !query.error && !restore.restoring && !verifyingSelection;
   const listSearch = historyReturnSearch(params.toString(), query.data?.pages.length || 1);
   const missingAnchor = useHistoryAnchor(params.toString(), Boolean(query.data) && !query.isFetching && !query.error && !restore.restoring);
-  const visible = useMemo(
-    () =>
-      orderedHistoryTasks(
-        filterTasks(tasks, state, archived, advanced).filter(
-          (task) =>
-            (collection === "all" || (task.group || "") === collection) &&
-            (!configGroup || historyConfigKey(task) === configGroup),
-        ),
-        collections.data,
-      ),
-    [tasks, search, state, archived, collection, configGroup, advanced.base, advanced.variant, advanced.source, advanced.precision, advanced.preprocess_precision, advanced.swap, advanced.compute, collections.data],
+  const filteredTasks = useMemo(() => filterTasks(tasks, state, archived, advanced),
+    [tasks, state, archived, advanced.base, advanced.variant, advanced.source, advanced.precision, advanced.preprocess_precision, advanced.swap, advanced.compute]);
+  const groups = useMemo(() => buildConfigGroupSummaries(tasks, filteredTasks, collection, collections.data), [tasks, filteredTasks, collection, collections.data]);
+  const activeGroups = useMemo(() => groups.filter(group => multiConfigGroups.includes(group.key)), [groups, multiConfigGroups]);
+  const activeKeys = useMemo(() => activeGroups.map(group => group.key), [activeGroups]);
+  const activeKeysSignature = JSON.stringify(activeKeys);
+  useEffect(() => { setGroupView("all"); }, [configGroup, collection, activeKeysSignature]);
+  const selectionScope = JSON.stringify([
+    limit, search, state, archived, collection, configGroup, groupView, activeKeys,
+    advanced.base, advanced.variant, advanced.source, advanced.precision,
+    advanced.preprocess_precision, advanced.swap, advanced.compute,
+  ]);
+  const { selected, setSelected } = useHistorySelected(selectionScope);
+  const selectedTraining = selected.filter((id) =>
+    tasks.some((task) => task.id === id && task.job === "training"),
   );
+  useEffect(() => { setRuntimeDeleteIds([]); }, [selectionScope]);
+  const focusedGroup = useMemo(() => activeGroups.length ? mergeConfigGroupSummaries(activeGroups, tasks) : groups.find(group => group.key === configGroup), [activeGroups, tasks, groups, configGroup]);
+  const activeSet = useMemo(() => new Set(activeKeys), [activeKeys]);
+  const menuGroups = groups.filter(group => groupMenu?.keys.includes(group.key));
+  const scoped = useMemo(() => orderedHistoryTasks(filteredTasks.filter(task => (collection === "all" || (task.group || "") === collection) &&
+    (activeSet.size ? activeSet.has(historyConfigKey(task)) : !configGroup || historyConfigKey(task) === configGroup)), collections.data), [filteredTasks, collection, configGroup, activeSet, collections.data]);
+  const visible = useMemo(() => (configGroup || activeSet.size) ? scoped.filter(task => matchesGroupView(task, groupView)) : scoped, [scoped, configGroup, activeSet, groupView]);
+  const openGroupMenu = (keys: string | string[], event: React.MouseEvent) => {
+    event.preventDefault();
+    const rect = event.currentTarget.getBoundingClientRect();
+    setGroupMenu({ keys: typeof keys === "string" ? [keys] : keys, x: event.type === "contextmenu" && event.clientX ? event.clientX : rect.left, y: event.type === "contextmenu" && event.clientY ? event.clientY : rect.bottom });
+  };
+  useEffect(() => { setGroupMenu(null); }, [configGroup, collection, search, state, archived, groupView]);
+  const runGroupAction: GroupHandler = (action, ids, label) => {
+    if (!ids.length || !selectionReady || busy || commandLock.current) return;
+    if (action === "select") { setSelected([...ids]); return; }
+    if (action === "compare") { setComparison(ids.slice(0, 4)); return; }
+    if (action === "timeline") {
+      const target = new URLSearchParams(); ids.forEach(id => target.append("task", id)); target.set("from", listSearch);
+      navigate(`/history/aggregate?${target}`); return;
+    }
+    if (action === "runtime") { setRuntimeDeleteScope(selectionScope); setRuntimeDeleteIds([...ids]); return; }
+    const description = { cleanErrors: "清理异常记录", delete: "删除历史记录", archive: "归档记录", unarchive: "取消归档", set_group: "移动到集合" }[action];
+    setCommand({ action: action === "cleanErrors" ? "delete" : action, ids: [...ids], scope: selectionScope,
+      groupMessage: `${label.startsWith("已选 ") ? label : `配置组“${label}”`}将${description}，涉及 ${ids.length} 条已加载记录。${action === "cleanErrors" || action === "delete" ? "运行目录和权重保留。" : ""}` });
+  };
 
   const options = (read: (task: HistoryTaskSummary) => string | undefined, selected: string) => {
     const loaded = new Set(tasks.map(read).filter(Boolean) as string[]);
@@ -220,11 +262,19 @@ export function HistoryPage() {
     page,
     Math.max(0, Math.ceil(itemCount / pageSize) - 1),
   );
-  const renderedIds = renderedHistoryIds(visible, stacks, stacked, currentPage, readStackPages(params.get("stacks")));
+  const defaultOpen = Boolean(configGroup || activeKeys.length) || stacks.length === 1;
+  const renderedIds = renderedHistoryIds(visible, stacks, stacked, currentPage, readStackPages(params.get("stacks")), defaultOpen);
   const hiddenSelected = selected.filter((id) => !renderedIds.has(id)).length;
-  const activeFilters = [search && `搜索：${search}`, state !== "all" && `状态：${state}`, archived !== "active" && `归档：${archived}`, collection !== "all" && `集合：${collection || "未分类"}`, configGroup && `配置组：${configGroup}`, ...advancedFields.map(([key, label]) => advanced[key] && `${label}：${advanced[key]}`)].filter(Boolean);
+  const activeFilters = [
+    ["q", "搜索", search], ["state", "状态", state === "all" ? "" : historyStateFilterLabel(state)],
+    ["archived", "归档", archived === "active" ? "" : historyArchivedFilterLabel(archived)],
+    ["collection", "集合", collection === "all" ? "" : collection || "未分类"],
+    [activeKeys.length ? "multiConfig" : "config", "配置组", activeKeys.length ? `已选 ${activeKeys.length} 组` : configGroup && formatConfigGroupFilterValue(configGroup, tasks)],
+    ...advancedFields.map(([key, label]) => [key, label, key === "source" ? formatHistoryConfigDisplay(advanced[key]).name : advanced[key]]),
+  ].filter(([, , value]) => value);
 
   function clearFilters() {
+    setMultiConfigGroups([]);
     verificationRun.current += 1;
     verificationPending.current = false;
     verificationDepth.current = 0;
@@ -242,6 +292,7 @@ export function HistoryPage() {
     mutationKey: historyKeys.list,
     mutationFn: batchUpdateHistoryTasks,
     onSuccess: async (result) => {
+      patchHistoryListCache(queryClient, result);
       setSelected([]);
       setNotice(result.message || "历史任务已更新。");
       await queryClient.invalidateQueries({ queryKey: historyKeys.list });
@@ -260,15 +311,16 @@ export function HistoryPage() {
     );
   }
 
-  function runBatch(action: "archive" | "unarchive" | "delete") {
-    if (!selected.length || !selectionReady || commandLock.current || busy) return;
-    const message =
-      action === "delete"
-        ? `确定删除已选 ${selected.length} 条历史记录吗？该操作不会删除运行目录和权重。`
-        : `确定${action === "archive" ? "归档" : "取消归档"}已选 ${selected.length} 条历史记录吗？`;
-    if (!window.confirm(message)) return;
+  useEffect(() => { setCommand(null); }, [selectionScope, selectionReady]);
+  function runBatch(action: Action) {
+    if (selected.length && selectionReady && !commandLock.current && !busy)
+      setCommand({ scope: selectionScope, ids: [...selected], action });
+  }
+  function confirmBatch(group?: string) {
+    if (!command || command.scope !== selectionScope || !selectionReady || busy || commandLock.current) return;
     commandLock.current = true;
-    batch.mutate({ action, task_ids: selected });
+    setCommand(null);
+    batch.mutate({ action: command.action, task_ids: command.ids, ...(command.action === "set_group" && { group }) });
   }
 
   async function refreshHistory() {
@@ -322,45 +374,33 @@ export function HistoryPage() {
   return (
     <div className="history-shell">
       <main className="history-page">
-        <header className="history-header">
-          <div>
-            <p className="eyebrow">HISTORY FORGE</p>
+        <header className="history-header history-topbar">
+          <div className="history-topbar-title">
             <h1>历史任务</h1>
+            <section className="history-stats" aria-label="历史任务统计">
+              <span><strong>{counts.total}</strong>已加载</span>
+              <span><strong>{counts.training}</strong>训练</span>
+              <span><strong>{counts.preprocess}</strong>预处理</span>
+              <span><strong>{counts.error}</strong>异常</span>
+              <span><strong>{counts.archived}</strong>归档</span>
+            </section>
           </div>
           <button type="button" disabled={query.isFetching || busy || verifyingSelection} onClick={() => { void refreshHistory(); }}>
             {query.isFetching || verifyingSelection ? "刷新中" : "刷新"}
           </button>
         </header>
 
-        <section className="history-stats" aria-label="历史任务统计">
-          <span>
-            <strong>{counts.total}</strong>已加载
-          </span>
-          <span>
-            <strong>{counts.training}</strong>训练
-          </span>
-          <span>
-            <strong>{counts.preprocess}</strong>预处理
-          </span>
-          <span>
-            <strong>{counts.error}</strong>异常
-          </span>
-          <span>
-            <strong>{counts.archived}</strong>归档
-          </span>
-        </section>
-
         <div className="history-toolbar">
           <label className="history-search">
-            <span>搜索历史记录</span>
+            <span className="sr-only">搜索历史记录</span>
             <input
               type="search"
-              placeholder="任务 / 配置 / 目录"
+              placeholder="搜索任务 / 配置 / 目录"
               value={search}
               onChange={(event) => filter("q", event.target.value)}
             />
           </label>
-          <label>
+          <label className="history-inline-field">
             <span>状态</span>
             <select
               value={state}
@@ -371,6 +411,17 @@ export function HistoryPage() {
               <option value="running">运行中</option>
               <option value="error">异常</option>
               <option value="interrupted">已中断</option>
+            </select>
+          </label>
+          <label className="history-inline-field">
+            <span>归档</span>
+            <select
+              value={archived}
+              onChange={(event) => filter("archived", event.target.value)}
+            >
+              <option value="active">未归档</option>
+              <option value="all">全部</option>
+              <option value="archived">已归档</option>
             </select>
           </label>
           <details className="history-advanced-filter">
@@ -392,17 +443,6 @@ export function HistoryPage() {
               ))}
             </div>
           </details>
-          <label>
-            <span>归档</span>
-            <select
-              value={archived}
-              onChange={(event) => filter("archived", event.target.value)}
-            >
-              <option value="active">未归档</option>
-              <option value="all">全部</option>
-              <option value="archived">已归档</option>
-            </select>
-          </label>
           <div
             className="history-layout-switch"
             role="group"
@@ -474,18 +514,7 @@ export function HistoryPage() {
               <button
                 type="button"
                 disabled={!selectionReady || busy}
-                onClick={() => {
-                  const group = window.prompt(
-                    "移动到集合（留空为未分类）；同配置关联的全部历史记录会一起调整。",
-                  );
-                  if (group === null || !selectionReady || commandLock.current || busy) return;
-                  commandLock.current = true;
-                  batch.mutate({
-                    action: "set_group",
-                    task_ids: selected,
-                    group,
-                  });
-                }}
+                onClick={() => runBatch("set_group")}
               >
                 移动到集合
               </button>
@@ -514,7 +543,7 @@ export function HistoryPage() {
 
         <div className="history-filter-scope">
           <p className="data-scope">服务端搜索{search.trim() ? `“${search.trim()}”` : "全部历史"} · 已读取 {tasks.length}{query.data?.pages[0]?.total !== undefined ? ` / ${query.data.pages[0].total}` : ""} 条 · 状态、集合及高级筛选仅作用于已读取记录。</p>
-          {activeFilters.length > 0 && <div className="toolbar"><span>{activeFilters.join(" · ")}</span><button type="button" onClick={clearFilters}>清除筛选</button></div>}
+          {activeFilters.length > 0 && <div className="history-filter-chips">{activeFilters.map(([key, label, value]) => <button type="button" key={key} aria-label={`移除${label}筛选`} className="history-filter-chip" title={value} onClick={() => key === "multiConfig" ? setMultiConfigGroups([]) : filter(key, null)}>{label}：{value} <span aria-hidden="true">×</span></button>)}<button type="button" onClick={clearFilters}>清除筛选</button></div>}
         </div>
         {missingAnchor && <p className="history-notice" role="status">原任务已不在当前列表位置，可能已删除、移动或被筛选隐藏。<button type="button" onClick={() => setParams((current) => { const next = new URLSearchParams(current); next.delete("anchor"); return next; }, { replace: true })}>保留当前列表</button></p>}
 
@@ -543,9 +572,9 @@ export function HistoryPage() {
           disabled={!selectionReady}
           onMoved={() => setSelected([])}
         >
-          <div className="model-workspace">
-            <div>
-              <HistoryCollections
+          <div className="model-workspace history-workspace" ref={workspaceRef} style={sidebarWidth.workspaceStyle}>
+            <div className="history-sidebar">
+              <HistoryCollections hasMore={Boolean(query.hasNextPage)} loadingMore={query.isFetching || restore.restoring} onLoadMore={() => { void query.fetchNextPage(); }}
                 tasks={tasks}
                 complete={
                   Boolean(query.data) &&
@@ -557,8 +586,9 @@ export function HistoryPage() {
                 current={collection}
                 onSelect={(value) => filter("collection", value)}
               />
-              <HistoryConfigGroups
-                tasks={tasks}
+              <HistoryConfigGroups key={collection}
+                groups={groups} onMenu={openGroupMenu} multiSelected={activeKeys} onMultiSelectChange={setMultiConfigGroups}
+                menuOpen={Boolean(groupMenu || command || runtimeDeleteIds.length || comparison.length)}
                 collection={collection}
                 selected={configGroup}
                 onSelect={(value) => {
@@ -574,7 +604,9 @@ export function HistoryPage() {
                 }}
               />
             </div>
+            <SplitPaneResizer controls={sidebarWidth} paneSelector=".history-sidebar" className="history-sidebar-resizer" ariaLabel="调整历史侧栏宽度" />
             <section className="history-list" aria-label="历史任务列表">
+              {focusedGroup && <HistoryGroupFocusBar group={focusedGroup} groupKeys={activeKeys.length ? activeKeys : [configGroup]} onClearMulti={() => setMultiConfigGroups([])} tasks={scoped} view={groupView} setView={setGroupView} busy={!selectionReady || busy} run={runGroupAction} onMenu={openGroupMenu} />}
               {restore.restoring ? <div className="history-restore" role="status">
                 <p>正在恢复列表位置：已读取 {restore.loaded} / {restore.target} 批</p>
                 {restore.paused && !query.error ? <button type="button" onClick={restore.continueRestore}>继续恢复位置</button> : null}
@@ -586,7 +618,7 @@ export function HistoryPage() {
                     .map((stack) => (
                       <HistoryTaskStack
                         key={stack.id}
-                        stack={stack}
+                        stack={stack} onOpenMenu={event => openGroupMenu(stack.key, event)} defaultOpen={defaultOpen}
                         selected={selected}
                         busy={busy || !selectionReady}
                         listSearch={listSearch}
@@ -670,6 +702,12 @@ export function HistoryPage() {
           </div>
         </HistoryDrag>
       </main>
+      {groupMenu && menuGroups.length > 0 && <ContextMenu open x={groupMenu.x} y={groupMenu.y} ariaLabel="配置组操作" items={buildConfigGroupMenuItems(menuGroups, runGroupAction, !selectionReady || busy, tasks)} onClose={() => setGroupMenu(null)} />}
+      {command && command.scope === selectionScope && selectionReady && createPortal(command.action === "set_group"
+        ? <HistoryMoveCollectionDialog count={command.ids.length} collections={historyCollectionNames(tasks, collections.data ?? { collection_order: [], config_group_order: {} })} busy={busy} onClose={() => setCommand(null)} onSubmit={confirmBatch} />
+        : <InlineConfirmDialog title={{ archive: "归档历史记录", unarchive: "取消归档", delete: "删除历史记录" }[command.action]}
+            message={command.groupMessage ?? (command.action === "delete" ? `确定删除已选 ${command.ids.length} 条历史记录吗？该操作不会删除运行目录和权重。` : `确定${command.action === "archive" ? "归档" : "取消归档"}已选 ${command.ids.length} 条历史记录吗？`)}
+            danger={command.action === "delete"} busy={busy} onCancel={() => setCommand(null)} onConfirm={() => confirmBatch()} />, document.body)}
       {comparison.length > 0 && (
         <HistoryComparison ids={comparison} onClose={() => setComparison([])} />
       )}

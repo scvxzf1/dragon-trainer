@@ -4,7 +4,7 @@
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
-  min-height: 26px;
+  min-height: 20px;
 }
 .dataset-source-path-label > small {
   color: var(--muted);
@@ -20,7 +20,7 @@
   font-weight: 600;
 }
 .dataset-source-path-input { position: relative; min-width: 0; }
-.dataset-row-editor .dataset-source-path-input input { padding-right: 104px; }
+.dataset-subsets .dataset-row-editor .dataset-source-path-input input { padding-right: 92px; }
 .dataset-source-path-actions {
   position: absolute;
   inset: 0 4px 0 auto;
@@ -28,20 +28,22 @@
   align-items: center;
   gap: 3px;
 }
-.dataset-source-path-input .dataset-source-path-actions button {
+.dataset-row-editor .dataset-source-path-input .dataset-source-path-actions button {
   display: grid;
   place-items: center;
-  width: 28px;
-  height: 28px;
-  min-height: 28px;
+  width: 26px;
+  height: 26px;
+  min-height: 26px;
   padding: 0;
   color: var(--muted);
   background: transparent;
-  border: 1px solid transparent;
+  min-width: 26px;
+  box-shadow: none;
+  border: 0;
   border-radius: 4px;
   cursor: pointer;
 }
-.dataset-source-path-input .dataset-source-path-actions button:hover:not(:disabled) {
+.dataset-row-editor .dataset-source-path-input .dataset-source-path-actions button:hover:not(:disabled) {
   color: var(--accent);
   background: var(--accent-soft);
 }

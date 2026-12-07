@@ -1,3 +1,4 @@
+import { syncShortcutsFromSettings } from "../../app/shortcuts";
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
@@ -129,6 +130,7 @@ function renderMaskEditor(total = 3) {
 
 describe('MaskEditorPage arrow-key image switching', () => {
   afterEach(() => {
+    syncShortcutsFromSettings({});
     mockDirty = false;
     cleanup();
     vi.unstubAllGlobals();
@@ -158,6 +160,19 @@ describe('MaskEditorPage arrow-key image switching', () => {
     slider.focus();
     fireEvent.keyDown(slider, { key: 'ArrowRight', bubbles: true });
     expect(document.querySelector('.mask-filename')).toHaveTextContent('img-1.png');
+  });
+
+  it('uses the saved image and tool bindings', async () => {
+    syncShortcutsFromSettings({ 'mask_editor.next_image': 'D', 'mask_editor.tool_brush': 'P' });
+    renderMaskEditor(3);
+    await waitFor(() => expect(document.querySelector('.mask-filename')).toHaveTextContent('img-1.png'));
+    fireEvent.keyDown(window, { key: 'ArrowRight' });
+    expect(document.querySelector('.mask-filename')).toHaveTextContent('img-1.png');
+    fireEvent.keyDown(window, { key: 'd' });
+    await waitFor(() => expect(document.querySelector('.mask-filename')).toHaveTextContent('img-2.png'));
+    fireEvent.click(screen.getByRole('button', { name: '平移' }));
+    fireEvent.keyDown(window, { key: 'p' });
+    expect(screen.getByRole('button', { name: '画笔（涂色忽略）' })).toHaveAttribute('aria-pressed', 'true');
   });
 
   it('steps across 48-image pagination boundaries and guards dirty masks', async () => {

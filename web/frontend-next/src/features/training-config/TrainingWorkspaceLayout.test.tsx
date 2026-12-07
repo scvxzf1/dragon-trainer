@@ -1,5 +1,5 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { TRAINING_LIBRARY_LAYOUT_KEY, TRAINING_LIBRARY_SIZE_KEYS, TrainingWorkspaceLayout, useTrainingLibraryLayout } from "./TrainingWorkspaceLayout";
 
 function LayoutSwitch() {
@@ -82,5 +82,29 @@ describe("TrainingWorkspaceLayout", () => {
     expect(localStorage.getItem(TRAINING_LIBRARY_LAYOUT_KEY)).toBeNull();
     expect(localStorage.getItem(TRAINING_LIBRARY_SIZE_KEYS.side)).toBe("32");
     expect(localStorage.getItem(TRAINING_LIBRARY_SIZE_KEYS.top)).toBe("24");
+  });
+
+  it("adapts auto orientation for square-tight and short-landscape aspect ratios", () => {
+    const rectSpy = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect");
+    try {
+      // Square/near-square tight workspace (e.g. 840x860) switches to top to avoid squeezing cards
+      rectSpy.mockReturnValue(new DOMRect(0, 0, 840, 860));
+      const view = renderLayout();
+      const layout = document.querySelector<HTMLElement>(".training-workspace-layout")!;
+      expect(layout.dataset.orientation).toBe("top");
+
+      // Short ultrawide/landscape workspace (e.g. 740x520) keeps side to preserve vertical room
+      rectSpy.mockReturnValue(new DOMRect(0, 0, 740, 520));
+      fireEvent(window, new Event("resize"));
+      expect(layout.dataset.orientation).toBe("side");
+
+      // Wide desktop workspace (e.g. 1200x800) uses side
+      rectSpy.mockReturnValue(new DOMRect(0, 0, 1200, 800));
+      fireEvent(window, new Event("resize"));
+      expect(layout.dataset.orientation).toBe("side");
+      view.unmount();
+    } finally {
+      rectSpy.mockRestore();
+    }
   });
 });

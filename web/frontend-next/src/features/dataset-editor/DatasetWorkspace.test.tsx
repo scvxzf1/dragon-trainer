@@ -201,6 +201,15 @@ function createFetchMock() {
       });
     }
 
+    if (url.startsWith('/api/config/dataset-presets/cover?') && method === 'GET') {
+      const file = new URL(url, 'http://localhost').searchParams.get('file') || '';
+      return jsonResponse({
+        ok: true,
+        image: `/api/config/dataset-presets/thumbnail?file=${encodeURIComponent(file)}`,
+        reason: '',
+      });
+    }
+
     if (url.startsWith('/api/config/dataset-presets/read?')) {
       const file = new URL(url, 'http://localhost').searchParams.get('file') || '';
       const preset = presets.get(file);

@@ -17,6 +17,7 @@ import { useDatasetGroupCollapse } from './useDatasetGroupCollapse';
 
 import { isSortableDatasetGroup } from './datasetOrdering';
 import {
+  type DatasetLibraryInteraction,
   groupDragId,
   SortableDatasetGroup,
   datasetPresetName,
@@ -24,6 +25,7 @@ import {
 import type { DatasetLibraryGroup } from './types';
 
 type Props = {
+  interaction?: DatasetLibraryInteraction;
   groups: DatasetLibraryGroup[];
   pending: boolean;
   selectedFile: string;
@@ -46,6 +48,7 @@ type DragData = {
 export { datasetPresetName };
 
 export function DatasetGroupList({
+  interaction,
   groups,
   pending,
   selectedFile,
@@ -146,6 +149,7 @@ export function DatasetGroupList({
           {orderingError ? <p className="dataset-command-error" role="alert">{orderingError}</p> : null}
           {groups.map((group) => (
             <SortableDatasetGroup
+              interaction={interaction}
               key={group.id}
               group={group}
               groups={groups}

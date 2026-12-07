@@ -17,22 +17,20 @@ test("bulk queue command fixes the confirmed revision and requires refresh after
   await page.goto("/next/queue");
   await expect(page.locator(".queue-card")).toHaveCount(1);
   // A server-side enqueue between the visible snapshot and command acceptance.
-  page.once("dialog", async (dialog) => {
-    expect(dialog.message()).toContain("当前快照涉及 1 条队列记录");
-    items.push({ id: "queued-2", state: "queued", variant: "New" }); revision = "snapshot-2";
-    await dialog.accept();
-  });
-  await page.getByRole("button", { name: "取消全部等待", exact: true }).click();
+  await page.getByRole("button", { name: "批量操作" }).click();
+  await page.getByRole("menuitem", { name: /取消全部等待/ }).click();
+  await expect(page.getByRole("dialog")).toContainText("当前快照涉及 1 条队列记录");
+  items.push({ id: "queued-2", state: "queued", variant: "New" }); revision = "snapshot-2";
+  await page.getByRole("dialog").getByRole("button", { name: "确认取消" }).click();
   await expect(page.getByRole("alert")).toContainText("本次操作未执行");
   expect(requests).toEqual([{ expected_revision: "snapshot-1" }]);
   expect(items.every((item) => item.state === "queued")).toBe(true);
   await page.getByRole("button", { name: "刷新", exact: true }).click();
   await expect(page.locator(".queue-card")).toHaveCount(2);
-  page.once("dialog", async (dialog) => {
-    expect(dialog.message()).toContain("当前快照涉及 2 条队列记录");
-    await dialog.accept();
-  });
-  await page.getByRole("button", { name: "取消全部等待", exact: true }).click();
+  await page.getByRole("button", { name: "批量操作" }).click();
+  await page.getByRole("menuitem", { name: /取消全部等待/ }).click();
+  await expect(page.getByRole("dialog")).toContainText("当前快照涉及 2 条队列记录");
+  await page.getByRole("dialog").getByRole("button", { name: "确认取消" }).click();
   await expect(page.getByRole("status")).toContainText("已取消 2 个等待任务");
   expect(requests).toEqual([{ expected_revision: "snapshot-1" }, { expected_revision: "snapshot-2" }]);
   expect(mocks.writes).toEqual([]); expect(mocks.unhandled).toEqual([]);
@@ -41,7 +39,8 @@ test("bulk queue command fixes the confirmed revision and requires refresh after
 test("bulk operations do not fall back to unguarded requests when the revision is absent", async ({ page }) => {
   const mocks = await mockWorkspace(page);
   await page.goto("/next/queue");
-  await page.getByRole("button", { name: "取消全部等待", exact: true }).click();
+  await page.getByRole("button", { name: "批量操作" }).click();
+  await page.getByRole("menuitem", { name: /取消全部等待/ }).click();
   await expect(page.getByRole("alert")).toContainText("缺少队列快照版本");
   expect(mocks.writes).toEqual([]);
 });
@@ -101,35 +100,38 @@ test("bulk stop and cleanup commands confirm their scope and send only mocked qu
   });
   await page.goto("/next/queue");
 
-  const confirmAndAccept = (expectedText: string) => page.once("dialog", async (dialog) => {
-    expect(dialog.message()).toBe(expectedText);
-    await dialog.accept();
-  });
-  confirmAndAccept("当前任务完成后停止队列，并取消后续等待任务吗？\n当前快照涉及 2 条队列记录（包含筛选隐藏项）。");
+  const confirmAndAccept = async (expectedText: string) => {
+    const dialog = page.getByRole("dialog");
+    await expect(dialog).toContainText(expectedText);
+    await dialog.getByRole("button", { name: /^确认/ }).click();
+  };
   await page.getByRole("button", { name: "中止后续队列", exact: true }).click();
+  await confirmAndAccept("当前任务完成后停止队列，并取消后续等待任务吗？\n当前快照涉及 2 条队列记录（包含筛选隐藏项）。");
   await expect(page.getByRole("status")).toHaveText("已中止后续队列，取消 2 个等待任务");
   await expect(page.locator(".queue-card")).toHaveCount(1);
   await expect(page.locator(".queue-badge")).toHaveText("队列已暂停");
   await expect(page.locator(".queue-stat").filter({ hasText: "运行" })).toContainText("1");
   await expect(page.locator(".queue-stat").filter({ hasText: "取消" })).toContainText("3");
 
-  confirmAndAccept("立即强制中止运行任务和等待任务吗？训练文件不会删除。\n当前快照涉及 1 条队列记录（包含筛选隐藏项）。当前任务：run-1。");
   await page.getByRole("button", { name: "强制中止", exact: true }).click();
+  await confirmAndAccept("立即强制中止运行任务和等待任务吗？训练文件不会删除。\n当前快照涉及 1 条队列记录（包含筛选隐藏项）。当前任务：run-1。");
   await expect(page.getByRole("status")).toHaveText("已强制中止队列，处理 1 个任务");
   await expect(page.locator(".queue-card")).toHaveCount(0);
   await expect(page.locator(".queue-badge")).toHaveText("队列已暂停");
   await expect(page.locator(".queue-stat").filter({ hasText: "运行" })).toContainText("0");
   await expect(page.locator(".queue-stat").filter({ hasText: "取消" })).toContainText("4");
 
-  confirmAndAccept("清理已完成队列记录吗？训练历史、运行目录和权重不会删除。\n当前快照涉及 1 条队列记录（包含筛选隐藏项）。");
-  await page.getByRole("button", { name: "清理已完成", exact: true }).click();
+  await page.getByRole("button", { name: "批量操作" }).click();
+  await page.getByRole("menuitem", { name: /清理已完成/ }).click();
+  await confirmAndAccept("清理已完成队列记录吗？训练历史、运行目录和权重不会删除。\n当前快照涉及 1 条队列记录（包含筛选隐藏项）。");
   await expect(page.getByRole("status")).toHaveText("已清理 1 条已完成记录");
   await expect(page.locator(".queue-card")).toHaveCount(0);
   await expect(page.locator(".queue-stat").filter({ hasText: "完成" })).toContainText("0");
   await expect(page.locator(".queue-stat").filter({ hasText: "取消" })).toContainText("4");
 
-  confirmAndAccept("清理已取消队列记录吗？训练历史、运行目录和权重不会删除。\n当前快照涉及 4 条队列记录（包含筛选隐藏项）。");
-  await page.getByRole("button", { name: "清理已取消", exact: true }).click();
+  await page.getByRole("button", { name: "批量操作" }).click();
+  await page.getByRole("menuitem", { name: /清理已取消/ }).click();
+  await confirmAndAccept("清理已取消队列记录吗？训练历史、运行目录和权重不会删除。\n当前快照涉及 4 条队列记录（包含筛选隐藏项）。");
   await expect(page.getByRole("status")).toHaveText("已清理 4 条已取消记录");
   await expect(page.locator(".queue-card")).toHaveCount(0);
   await expect(page.locator(".queue-stat").filter({ hasText: "全部" })).toContainText("0");
@@ -215,12 +217,16 @@ for (const scenario of staleRevisionCases) {
 
     await page.goto("/next/queue");
     await expect(page.locator(".queue-card")).toHaveCount(scenario.expectedItems);
-    page.once("dialog", async (dialog) => {
-      revision = "conflict-revision-2";
-      await dialog.accept();
-    });
-    await page.getByRole("button", { name: scenario.button, exact: true }).click();
+    if (scenario.action.startsWith("clear-")) {
+      await page.getByRole("button", { name: "批量操作" }).click();
+      await page.getByRole("menuitem", { name: new RegExp(scenario.button) }).click();
+    } else {
+      await page.getByRole("button", { name: scenario.button, exact: true }).click();
+    }
 
+    await expect(page.getByRole("dialog")).toBeVisible();
+    revision = "conflict-revision-2";
+    await page.getByRole("dialog").getByRole("button", { name: /^确认/ }).click();
     await expect(page.getByRole("alert")).toContainText("本次操作未执行");
     await expect(page.getByRole("alert")).toContainText("请刷新队列");
     expect(requests).toEqual([{

@@ -61,15 +61,15 @@ export function readStackPages(raw: string | null): Record<string, number> {
   try {
     const value: unknown = JSON.parse(raw || "{}");
     if (!value || typeof value !== "object" || Array.isArray(value)) return {};
-    return Object.fromEntries(Object.entries(value).filter(([, page]) => Number.isSafeInteger(page) && page >= 0));
+    return Object.fromEntries(Object.entries(value).filter(([, page]) => Number.isSafeInteger(page) && page >= -1));
   } catch { return {}; }
 }
 
-export function useHistoryStackState(id: string) {
+export function useHistoryStackState(id: string, defaultOpen = false) {
   const [params, setParams] = useSearchParams();
   const pages = readStackPages(params.get("stacks"));
-  const open = Object.hasOwn(pages, id);
-  const page = pages[id] ?? 0;
+  const open = Object.hasOwn(pages, id) ? pages[id] >= 0 : defaultOpen;
+  const page = Math.max(0, pages[id] ?? 0);
   const update = (value: number | undefined) => setParams((current) => {
     const next = new URLSearchParams(current);
     next.delete("anchor");
@@ -80,5 +80,5 @@ export function useHistoryStackState(id: string) {
     else next.delete("stacks");
     return next;
   }, { replace: true });
-  return { open, page, toggle: () => update(open ? undefined : 0), setPage: (value: number) => update(value) };
+  return { open, page, toggle: () => update(open ? (defaultOpen ? -1 : undefined) : 0), setPage: (value: number) => update(value) };
 }

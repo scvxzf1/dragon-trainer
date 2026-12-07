@@ -121,3 +121,7 @@ export function clearCompletedQueueItems(revision: string) {
 export function clearCanceledQueueItems(revision: string) {
   return bulkQueueCommand('clear-canceled', revision);
 }
+
+export function clearErrorQueueItems(revision: string) {
+  return bulkQueueCommand('clear-error', revision);
+}

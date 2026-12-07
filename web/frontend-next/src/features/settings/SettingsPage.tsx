@@ -1,3 +1,5 @@
+import { findShortcutConflicts, syncShortcutsFromSettings } from "../../app/shortcuts";
+import { ShortcutSettingsSection } from "./ShortcutSettingsSection";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { FolderOpen, Save, RotateCcw } from "lucide-react";
 import { useMemo, useState } from "react";
@@ -12,9 +14,13 @@ import {
   settingsPatch,
   applySettingsDefaults,
 } from "./settingsForm";
+import { useSettingsSectionSpy } from "./useSettingsSectionSpy";
 import "./settings.css";
+import "./GlobalSettingsLayout.css";
 import { SettingSwitch } from "../../components/SettingSwitch";
 import { SettingsDirectoryDialog } from "./SettingsDirectoryDialog";
+
+const navigationGroups = [...SETTINGS_GROUPS, { title: "快捷键", description: "按页面配置键盘操作" }];
 
 export function SettingsPage() {
   const qc = useQueryClient();
@@ -28,6 +34,8 @@ export function SettingsPage() {
     [query.data],
   );
   const editor = useServerDraft(incoming);
+  const { scrollContainerRef, activeIndex, jumpToSection } = useSettingsSectionSpy(editor.draft ? navigationGroups.length : 0);
+  const shortcutConflict = Object.keys(findShortcutConflicts(editor.draft?.ui_shortcuts ?? {})).length > 0;
   const [notice, setNotice] = useState("");
   const [directoryField, setDirectoryField] = useState<string | null>(null);
   const save = useMutation({
@@ -35,6 +43,7 @@ export function SettingsPage() {
       saveGlobalSettings({ ...settingsPatch(submitted, editor.baseline!), revision: query.data?.revision }),
     onSuccess: async (data, submitted) => {
       qc.setQueryData(settingsKeys.global, data);
+      syncShortcutsFromSettings(data.ui_shortcuts);
       editor.accept(settingsDraft(data), submitted);
       if (data.requires_reload) {
         await qc.cancelQueries({
@@ -63,7 +72,7 @@ export function SettingsPage() {
     save.reset();
   }
   function submit() {
-    if (!editor.draft || !editor.baseline || save.isPending || saveConflict || query.error) return;
+    if (!editor.draft || !editor.baseline || save.isPending || saveConflict || shortcutConflict || query.error) return;
     const patch = settingsPatch(editor.draft, editor.baseline);
     const pathsChanged = [
       "configs_root",
@@ -100,169 +109,179 @@ export function SettingsPage() {
                 <span>偏好设置</span>
                 <p>管理文件位置、界面行为与页面缩放。</p>
               </div>
-              {SETTINGS_GROUPS.map((group, index) => (
-                <a
-                  className="settings-navigation-link"
-                  href={`#settings-group-${index}`}
-                  key={group.title}
-                >
-                  <strong>{group.title}</strong>
-                  <span>{group.description}</span>
-                </a>
-              ))}
+              <div className="settings-navigation-links">
+                {navigationGroups.map((group, index) => (
+                  <a
+                    className="settings-navigation-link"
+                    href={`#settings-group-${index}`}
+                    key={group.title}
+                    title={group.description}
+                    data-active={activeIndex === index || undefined}
+                    aria-current={activeIndex === index ? "location" : undefined}
+                    onClick={(event) => jumpToSection(event, index)}
+                  >
+                    <strong>{group.title}</strong>
+                  </a>
+                ))}
+              </div>
             </nav>
             <div className="settings-editor">
               <form
+                className="settings-editor-form"
                 onSubmit={(e) => {
                   e.preventDefault();
                   submit();
                 }}
               >
-                <fieldset disabled={save.isPending} className="unframed-fieldset">
-                  {SETTINGS_GROUPS.map((group, groupIndex) => (
-                    <section
-                      className="settings-section settings-group-card"
-                      id={`settings-group-${groupIndex}`}
-                      key={group.title}
-                    >
-                      <header className="settings-group-heading">
-                        <h2>{group.title}</h2>
-                        <p>{group.description}</p>
-                      </header>
-                      <div
-                        className={`settings-grid settings-fields${group.title === "分页面缩放" ? " settings-scale-grid" : ""}`}
+                <div className="settings-editor-scroll" ref={scrollContainerRef} role="region" aria-label="设置内容" tabIndex={0}>
+                  <fieldset disabled={save.isPending} className="unframed-fieldset">
+                    {SETTINGS_GROUPS.map((group, groupIndex) => (
+                      <section
+                        className="settings-section settings-group-card"
+                        id={`settings-group-${groupIndex}`}
+                        key={group.title}
                       >
-                        {group.fields.map((field) => (
-                          <label
-                            key={field.key}
-                            className={`settings-field${field.kind === "boolean" ? " settings-field-switch" : ""}${field.kind === "text" ? " settings-field-path" : ""}`}
-                          >
-                            <span className="settings-field-label">{field.label}</span>
-                            <small className="settings-field-description">
-                              {field.description}
-                            </small>
-                            {field.kind === "boolean" ? (
-                              <SettingSwitch
-                                aria-label={field.label}
-                                checked={Boolean(editor.draft![field.key])}
-                                onCheckedChange={(checked) =>
-                                  editor.setDraft((d) => ({
-                                    ...d!,
-                                    [field.key]: checked,
-                                  }))
-                                }
-                              />
-                            ) : field.kind === "text" ? (
-                              <span className="settings-path-input">
-                                <input
-                                  type="text"
+                        <header className="settings-group-heading">
+                          <h2>{group.title}</h2>
+                          <p>{group.description}</p>
+                        </header>
+                        <div
+                          className={`settings-grid settings-fields${group.title === "分页面缩放" ? " settings-scale-grid" : ""}`}
+                        >
+                          {group.fields.map((field) => (
+                            <label
+                              key={field.key}
+                              className={`settings-field${field.kind === "boolean" ? " settings-field-switch" : ""}${field.kind === "text" ? " settings-field-path" : ""}`}
+                            >
+                              <span className="settings-field-label">{field.label}</span>
+                              <small className="settings-field-description">
+                                {field.description}
+                              </small>
+                              {field.kind === "boolean" ? (
+                                <SettingSwitch
                                   aria-label={field.label}
-                                  placeholder={
-                                    query.data?.effective_paths?.[field.key] ||
-                                    "输入服务端目录路径"
-                                  }
-                                  value={String(editor.draft![field.key])}
-                                  onChange={(e) =>
+                                  checked={Boolean(editor.draft![field.key])}
+                                  onCheckedChange={(checked) =>
                                     editor.setDraft((d) => ({
                                       ...d!,
-                                      [field.key]: e.target.value,
+                                      [field.key]: checked,
                                     }))
                                   }
                                 />
-                                <button
-                                  type="button"
-                                  className="settings-path-folder"
-                                  title="浏览服务器目录"
-                                  aria-label={`打开${field.label}`}
-                                  onClick={(event) => {
-                                    event.preventDefault();
-                                    event.stopPropagation();
-                                    setDirectoryField(field.key);
-                                  }}
-                                >
-                                  <FolderOpen size={16} aria-hidden="true" />
-                                </button>
-                              </span>
-                            ) : field.key === "ui_scale" ? (
-                              <div className="settings-scale-control">
-                                <div className="settings-scale-presets" aria-label="缩放预设">
-                                  {[80, 90, 100, 110, 125].map((preset) => (
-                                    <button
-                                      type="button"
-                                      key={preset}
-                                      className={Number(editor.draft![field.key]) === preset ? "is-active" : undefined}
-                                      onClick={() =>
-                                        editor.setDraft((d) => ({ ...d!, [field.key]: preset }))
-                                      }
-                                    >
-                                      {preset}%
-                                    </button>
-                                  ))}
-                                </div>
-                                <div className="settings-scale-input">
+                              ) : field.kind === "text" ? (
+                                <span className="settings-path-input">
                                   <input
-                                    type="range"
-                                    min={field.min}
-                                    max={field.max}
-                                    value={Number(editor.draft![field.key]) || 100}
-                                    aria-label="全局缩放滑块"
-                                    onChange={(e) =>
-                                      editor.setDraft((d) => ({ ...d!, [field.key]: Number(e.target.value) }))
-                                    }
-                                  />
-                                  <input
-                                    type="number"
-                                    min={field.min}
-                                    max={field.max}
-                                    required
+                                    type="text"
                                     aria-label={field.label}
+                                    placeholder={
+                                      query.data?.effective_paths?.[field.key] ||
+                                      "输入服务端目录路径"
+                                    }
                                     value={String(editor.draft![field.key])}
                                     onChange={(e) =>
                                       editor.setDraft((d) => ({
                                         ...d!,
-                                        [field.key]: e.target.value !== "" ? Number(e.target.value) : e.target.value,
+                                        [field.key]: e.target.value,
                                       }))
                                     }
                                   />
+                                  <button
+                                    type="button"
+                                    className="settings-path-folder"
+                                    title="浏览服务器目录"
+                                    aria-label={`打开${field.label}`}
+                                    onClick={(event) => {
+                                      event.preventDefault();
+                                      event.stopPropagation();
+                                      setDirectoryField(field.key);
+                                    }}
+                                  >
+                                    <FolderOpen size={16} aria-hidden="true" />
+                                  </button>
+                                </span>
+                              ) : field.key === "ui_scale" ? (
+                                <div className="settings-scale-control">
+                                  <div className="settings-scale-presets" aria-label="缩放预设">
+                                    {[80, 90, 100, 110, 125].map((preset) => (
+                                      <button
+                                        type="button"
+                                        key={preset}
+                                        className={Number(editor.draft![field.key]) === preset ? "is-active" : undefined}
+                                        onClick={() =>
+                                          editor.setDraft((d) => ({ ...d!, [field.key]: preset }))
+                                        }
+                                      >
+                                        {preset}%
+                                      </button>
+                                    ))}
+                                  </div>
+                                  <div className="settings-scale-input">
+                                    <input
+                                      type="range"
+                                      min={field.min}
+                                      max={field.max}
+                                      value={Number(editor.draft![field.key]) || 100}
+                                      aria-label="全局缩放滑块"
+                                      onChange={(e) =>
+                                        editor.setDraft((d) => ({ ...d!, [field.key]: Number(e.target.value) }))
+                                      }
+                                    />
+                                    <input
+                                      type="number"
+                                      min={field.min}
+                                      max={field.max}
+                                      required
+                                      aria-label={field.label}
+                                      value={String(editor.draft![field.key])}
+                                      onChange={(e) =>
+                                        editor.setDraft((d) => ({
+                                          ...d!,
+                                          [field.key]: e.target.value !== "" ? Number(e.target.value) : e.target.value,
+                                        }))
+                                      }
+                                    />
+                                  </div>
                                 </div>
-                              </div>
-                            ) : (
-                              <input
-                                type={field.kind}
-                                min={field.min}
-                                max={field.max}
-                                required={!field.optional}
-                                placeholder={field.optional ? "跟随全局" : ""}
-                                value={String(editor.draft![field.key])}
-                                onChange={(e) =>
-                                  editor.setDraft((d) => ({
-                                    ...d!,
-                                    [field.key]:
-                                      e.target.value !== ""
-                                        ? Number(e.target.value)
-                                        : e.target.value,
-                                  }))
-                                }
-                              />
-                            )}
-                            {field.kind === "text" &&
-                              query.data?.effective_paths?.[field.key] && (
-                                <small className="effective-path settings-effective-path">
-                                  <span>实际生效</span>
-                                  <code>{query.data.effective_paths[field.key]}</code>
-                                </small>
+                              ) : (
+                                <input
+                                  type={field.kind}
+                                  min={field.min}
+                                  max={field.max}
+                                  required={!field.optional}
+                                  placeholder={field.optional ? "跟随全局" : ""}
+                                  value={String(editor.draft![field.key])}
+                                  onChange={(e) =>
+                                    editor.setDraft((d) => ({
+                                      ...d!,
+                                      [field.key]:
+                                        e.target.value !== ""
+                                          ? Number(e.target.value)
+                                          : e.target.value,
+                                    }))
+                                  }
+                                />
                               )}
-                          </label>
-                        ))}
-                      </div>
-                    </section>
-                  ))}
-                </fieldset>
+                              {field.kind === "text" &&
+                                query.data?.effective_paths?.[field.key] && (
+                                  <small className="effective-path settings-effective-path">
+                                    <span>实际生效</span>
+                                    <code>{query.data.effective_paths[field.key]}</code>
+                                  </small>
+                                )}
+                            </label>
+                          ))}
+                        </div>
+                      </section>
+                    ))}
+                    <ShortcutSettingsSection id={`settings-group-${SETTINGS_GROUPS.length}`} value={editor.draft.ui_shortcuts}
+                      onChange={ui_shortcuts => editor.setDraft(current => ({ ...current!, ui_shortcuts }))} />
+                  </fieldset>
+                </div>
                 <footer className="settings-actions">
                   <button
                     type="submit"
                     className="primary-command"
-                    disabled={!editor.dirty || save.isPending || saveConflict || Boolean(query.error)}
+                    disabled={!editor.dirty || save.isPending || saveConflict || shortcutConflict || Boolean(query.error)}
                   >
                     <Save size={16} />
                     {save.isPending ? "保存中" : "保存设置"}
@@ -294,18 +313,20 @@ export function SettingsPage() {
                   >
                     恢复默认
                   </button>
+                  <div className="settings-actions-feedback">
+                    {save.error && (
+                      <p role="alert" className="form-error">
+                        {save.error.message}
+                        {saveConflict && <button type="button" onClick={() => void reloadAfterConflict()}>重新读取设置</button>}
+                      </p>
+                    )}
+                    {notice && !editor.dirty && !query.error && <p role="status">{notice}</p>}
+                  </div>
                 </footer>
               </form>
             </div>
           </div>
         ) : null}
-        {save.error && (
-          <p role="alert" className="form-error">
-            {save.error.message}
-            {saveConflict && <button type="button" onClick={() => void reloadAfterConflict()}>重新读取设置</button>}
-          </p>
-        )}
-        {notice && !editor.dirty && !query.error && <p role="status">{notice}</p>}
       </main>
       {directoryField && (
         <SettingsDirectoryDialog

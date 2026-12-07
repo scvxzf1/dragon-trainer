@@ -1,8 +1,8 @@
 import { useDroppable } from '@dnd-kit/core';
 import { SortableContext, useSortable, verticalListSortingStrategy } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
-import { ArrowDown, ArrowUp, ChevronDown, ChevronRight, GripVertical } from 'lucide-react';
-import { useId, type PointerEvent as ReactPointerEvent } from 'react';
+import { ArrowDown, ArrowUp, Check, ChevronDown, ChevronRight, GripVertical } from 'lucide-react';
+import { useId, type MouseEvent, type PointerEvent as ReactPointerEvent } from 'react';
 
 import {
   datasetMoveTargets,
@@ -19,9 +19,21 @@ import { DatasetActionDisclosure } from './DatasetActionDisclosure';
 import { DatasetGroupExport } from './DatasetGroupExport';
 import type { DatasetDrop } from './datasetDrag';
 
+import { isMultiSelectModifier } from '../../components/useLibraryMultiSelect';
+
+export type DatasetLibraryInteraction = {
+  selected: ReadonlySet<string>;
+  targetPaths?: ReadonlySet<string>;
+  targetGroup?: string;
+  click: (path: string, event: MouseEvent<HTMLButtonElement>) => void;
+  openPreset: (path: string, event: MouseEvent) => void;
+  openGroup: (id: string, event: MouseEvent) => void;
+};
+
 type Props = {
   group: DatasetLibraryGroup;
   groups: DatasetLibraryGroup[];
+  interaction?: DatasetLibraryInteraction;
   selectedFile: string;
   searchActive: boolean;
   detailedManagement: boolean;
@@ -59,6 +71,7 @@ export function datasetPresetName(preset: DatasetPresetSummary) {
 export function SortableDatasetGroup({
   group,
   groups,
+  interaction,
   selectedFile,
   searchActive,
   detailedManagement,
@@ -110,7 +123,9 @@ export function SortableDatasetGroup({
       data-temporary-expanded={temporaryExpanded}
       data-dragging={groupSort.isDragging}
     >
-      <header ref={effectiveCollapsed ? drop.setNodeRef : undefined}>
+      <header ref={effectiveCollapsed ? drop.setNodeRef : undefined}
+        data-context-target={interaction?.targetGroup === group.id || undefined}
+        onContextMenu={interaction && (event => interaction.openGroup(group.id, event))}>
         <button type="button" className="dataset-group-collapse" onClick={onToggle}
           disabled={collapseDisabled} aria-expanded={!effectiveCollapsed} aria-controls={contentId}
           aria-label={`${collapsed ? '展开' : '折叠'}分组 ${group.label}`}
@@ -177,6 +192,7 @@ export function SortableDatasetGroup({
               key={preset.path}
               group={group}
               groups={groups}
+              interaction={interaction}
               preset={preset}
               index={index}
               selected={preset.path === selectedFile}
@@ -206,6 +222,7 @@ export function SortableDatasetGroup({
 }
 
 type PresetRowProps = {
+  interaction?: DatasetLibraryInteraction;
   group: DatasetLibraryGroup;
   groups: DatasetLibraryGroup[];
   preset: DatasetPresetSummary;
@@ -221,6 +238,7 @@ type PresetRowProps = {
 };
 
 function SortablePresetRow({
+  interaction,
   group,
   groups,
   preset,
@@ -240,7 +258,7 @@ function SortablePresetRow({
   const sort = useSortable({
     id: presetDragId(preset.path),
     data: { type: 'preset', groupId: group.id, file: preset.path },
-    disabled: !sortable || ordering,
+    disabled: !sortable || ordering || Boolean(interaction?.selected.size),
   });
   const name = datasetPresetName(preset);
   const paths = group.files.map((item) => item.path);
@@ -251,21 +269,29 @@ function SortablePresetRow({
   const sortDisabledReason = searchActive
     ? '搜索时不能调整预设顺序'
     : '该预设不能排序';
-  const coverPointerDown = sortable && !ordering && sort.listeners?.onPointerDown
-    ? (event: ReactPointerEvent<HTMLSpanElement>) => sort.listeners?.onPointerDown?.(event)
+  const coverPointerDown = sortable && !ordering && !interaction?.selected.size && sort.listeners?.onPointerDown
+    ? (event: ReactPointerEvent<HTMLSpanElement>) => {
+      if (event.button === 0 && !isMultiSelectModifier(event)) sort.listeners?.onPointerDown?.(event);
+    }
     : undefined;
 
   return (
-    <div ref={sort.setNodeRef} style={style} className="dataset-preset-row" data-dragging={sort.isDragging} data-drop-position={dropPosition} data-file={preset.path}>
+    <div ref={sort.setNodeRef} style={style} className="dataset-preset-row" data-dragging={sort.isDragging} data-drop-position={dropPosition} data-file={preset.path}
+      onContextMenu={interaction && (event => interaction.openPreset(preset.path, event))}>
       <button
         type="button"
         className="dataset-preset"
         data-selected={selected}
-        onClick={() => onSelect(preset.path)}
+        data-multi-selected={interaction?.selected.has(preset.path) || undefined}
+        data-context-target={interaction?.targetPaths?.has(preset.path) || undefined}
+        aria-pressed={interaction?.selected.size ? interaction.selected.has(preset.path) : selected}
+        onMouseDown={event => { if (isMultiSelectModifier(event)) event.preventDefault(); }}
+        onClick={event => interaction ? interaction.click(preset.path, event) : onSelect(preset.path)}
       >
         <DatasetCover file={preset.path} onPointerDown={coverPointerDown} />
         <span className="dataset-preset-title">
           <strong>{name}</strong>
+          {interaction?.selected.has(preset.path) && <Check className="dataset-preset-multi-badge" size={14} aria-hidden="true" />}
           {preset.readonly ? <span className="badge">只读</span> : null}
           <span className="dataset-preset-summary">
             {preset.summary?.dataset_count ?? 0} 组 · 重复 {preset.summary?.repeat_total ?? 0}

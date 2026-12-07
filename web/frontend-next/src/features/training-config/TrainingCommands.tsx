@@ -1,3 +1,4 @@
+import { formatShortcutText, usePageShortcuts } from "../../app/shortcuts";
 import { TrainingDisplayMenu } from "./TrainingDisplayMenu";
 import { TrainingLaunchAvailability } from "./TrainingLaunchAvailability";
 import type { useTrainingEditorView } from "./useTrainingEditorView";
@@ -228,13 +229,19 @@ export function TrainingCommands({
     restorePageDefaults,
     restoreDefaultsBlocked,
   } = state;
+  const canSave = dirty && !locked && !busy && !saveConflict && !patch.error;
+  const saveConfig = () => save.mutate({ ...draft });
+  const bindings = usePageShortcuts({
+    'training_config.save': canSave && saveConfig,
+    'training_config.toggle_library': onToggleLibrary,
+  });
   return (
     <>
       <div className="training-command-bar" role="group" aria-label="训练配置操作">
         <button
           type="button"
           className="icon-button"
-          title={libraryExpanded ? "收起配置库" : "展开配置库"}
+          title={`${libraryExpanded ? "收起配置库" : "展开配置库"}（${formatShortcutText(bindings['training_config.toggle_library'])}）`}
           aria-label={libraryExpanded ? "收起配置库" : "展开配置库"}
           aria-expanded={libraryExpanded}
           aria-controls="training-config-library"
@@ -246,10 +253,10 @@ export function TrainingCommands({
           <button
             type="button"
             className="training-save-command compact-tool"
-            title="保存配置"
+            title={`保存配置（${formatShortcutText(bindings['training_config.save'])}）`}
             aria-label="保存配置"
-            onClick={() => save.mutate({ ...draft })}
-            disabled={!dirty || locked || busy || saveConflict || Boolean(patch.error)}
+            onClick={saveConfig}
+            disabled={!canSave}
           >
             <Save size={16} />
             <span>保存</span>

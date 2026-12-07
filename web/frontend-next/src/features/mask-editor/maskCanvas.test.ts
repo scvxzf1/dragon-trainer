@@ -96,11 +96,17 @@ describe('mask coordinates and pixels', () => {
   });
 
   it('initializes an all-white mask without decoding a mask image when initialMask is null', () => {
+    const reads = vi.fn();
     vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(function (this: HTMLCanvasElement) {
-      return fakeContext(this);
+      const ctx = fakeContext(this);
+      const read = ctx.getImageData.bind(ctx);
+      ctx.getImageData = (...args) => { reads(); return read(...args); };
+      return ctx;
     });
     const image = { naturalWidth: 2, naturalHeight: 2 } as HTMLImageElement;
     const engine = new MaskCanvas(image, null);
+    engine.render(fakeContext(document.createElement('canvas')), 'overlay', 0.35);
+    expect(reads).not.toHaveBeenCalled();
     expect([...engine.snapshot()]).toEqual([255, 255, 255, 255]);
     expect(engine.dirty).toBe(false);
   });

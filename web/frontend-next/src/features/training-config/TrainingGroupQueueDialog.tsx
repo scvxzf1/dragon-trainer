@@ -2,7 +2,10 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { Link } from "react-router-dom";
 import { ApiError } from "../../api/client";
-import type { TrainingConfigGroup } from "../../api/trainingContext";
+import type {
+  TrainingConfigFile,
+  TrainingConfigGroup,
+} from "../../api/trainingContext";
 import { CommandDialog } from "../../components/CommandDialog";
 import {
   enqueueTrainingGroup,
@@ -12,6 +15,8 @@ import {
 
 export function TrainingGroupQueueDialog({
   group,
+  filesOverride,
+  scopeLabel,
   preset,
   gpuIds,
   deviceSummary,
@@ -19,13 +24,15 @@ export function TrainingGroupQueueDialog({
   onClose,
 }: {
   group: TrainingConfigGroup;
+  filesOverride?: TrainingConfigFile[];
+  scopeLabel?: string;
   preset: string;
   gpuIds: string[];
   deviceSummary: string;
   deviceIssue: string;
   onClose: () => void;
 }) {
-  const files = queueableTrainingFiles(group);
+  const files = filesOverride ?? queueableTrainingFiles(group);
   const [confirmed, setConfirmed] = useState(false);
   const qc = useQueryClient();
   const action = useMutation({
@@ -67,9 +74,9 @@ export function TrainingGroupQueueDialog({
       busy={action.isPending}
     >
       <dl className="command-summary">
-        <dt>分组</dt>
+        <dt>{scopeLabel ? "范围" : "分组"}</dt>
         <dd>
-          {group.label} · {files.length} 个配置
+          {scopeLabel || group.label} · {files.length} 个配置
         </dd>
         <dt>运行预设</dt>
         <dd>{preset}</dd>

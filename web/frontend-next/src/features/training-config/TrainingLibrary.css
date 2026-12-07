@@ -1,3 +1,7 @@
+.training-config-library {
+  container-type: inline-size;
+  container-name: config-library;
+}
 .training-config-library > * {
   flex-shrink: 0;
 }
@@ -316,10 +320,13 @@
   display: flex;
   align-items: center;
   gap: 4px;
-  min-height: 34px;
+  min-height: 32px;
   margin: 0;
   padding: 2px 6px;
-  border-bottom: 1px solid color-mix(in srgb, var(--line) 55%, transparent);
+  border-bottom: 1px solid color-mix(in srgb, var(--line) 32%, transparent);
+}
+.training-config-library .training-library-row:last-child {
+  border-bottom: 0;
 }
 .training-config-library[data-detailed-management="true"] .training-library-row {
   display: grid;
@@ -411,4 +418,156 @@
 }
 .training-library-groups .training-library-group + .training-library-group {
   border-top: 1px solid var(--line-strong);
+}
+
+/* Shift multi-select & Web context menu states */
+.training-config-library[data-shift-selecting="true"] .training-library-groups,
+.training-config-library[data-multi-select="true"] .training-library-groups {
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.training-library-selection-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 5px 8px;
+  border-top: 1px solid color-mix(in srgb, var(--accent) 26%, transparent);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 11.5px;
+}
+
+.training-library-selection-count {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.training-library-selection-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.training-library-selection-actions button {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 22px;
+  min-height: 22px;
+  padding: 0 6px;
+  border: 1px solid color-mix(in srgb, var(--accent) 32%, transparent);
+  border-radius: 4px;
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.training-library-selection-actions button:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.training-library-selection-actions button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.training-library-feedback {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin: 0;
+  padding: 5px 8px;
+  border-top: 1px solid var(--line);
+  background: var(--surface-subtle);
+  color: var(--muted);
+  font-size: 11.5px;
+}
+
+.training-library-feedback.form-error {
+  color: var(--danger, #ef4444);
+  background: var(--danger-dim, rgba(239, 68, 68, 0.1));
+}
+
+.training-library-feedback-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  min-height: 18px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  flex: none;
+}
+
+.training-library-item[data-multi-selected="true"] {
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 52%, transparent);
+}
+
+.training-library-item[data-multi-selected="true"] .training-library-file-copy strong {
+  font-weight: 650;
+}
+
+.training-library-item[data-context-target="true"]:not([data-selected="true"]):not([data-multi-selected="true"]) {
+  border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+  background: var(--surface-subtle);
+}
+
+.training-library-group-heading[data-context-target="true"] {
+  box-shadow: inset 2px 0 0 var(--accent);
+  background: color-mix(in srgb, var(--accent) 8%, var(--surface-subtle));
+}
+
+.training-library-multi-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  flex: none;
+  border-radius: 999px;
+  background: var(--accent);
+  color: #ffffff;
+}
+
+@container config-library (max-width: 245px) {
+  .training-config-library > .training-library-header {
+    padding: 5px 8px;
+    gap: 4px;
+  }
+  .training-config-library > .training-library-header h2 {
+    font-size: 12.5px;
+  }
+  .training-config-library > .training-library-actions {
+    padding: 0 6px 6px;
+    gap: 4px 6px;
+  }
+  .training-config-library > .training-library-actions button {
+    padding: 4px 7px;
+    font-size: 11.5px;
+  }
+  .training-library-management-toggle {
+    gap: 4px;
+    font-size: 11px;
+  }
+  .training-library-tabs {
+    padding: 5px 6px 4px;
+  }
+  .training-library-search-row {
+    padding: 5px 6px;
+  }
 }

@@ -11,6 +11,7 @@ export type HistoryTaskCardProps = {
   task: HistoryTaskSummary;
   selected: string[];
   busy: boolean;
+  inStack?: boolean;
   listSearch: string;
   onToggle: (id: string) => void;
 };
@@ -18,7 +19,7 @@ export function HistoryTaskCard({
   task,
   selected,
   busy,
-  listSearch,
+  listSearch, inStack,
   onToggle,
 }: HistoryTaskCardProps) {
   const name = historyTaskName(task);
@@ -32,7 +33,7 @@ export function HistoryTaskCard({
   const rawTimestamp = task.started_at ?? task.started_at_text;
   const returnSearch = historyReturnSearch(listSearch, Number(new URLSearchParams(listSearch).get("depth")) || 1, String(task.id));
   return (
-    <article className="history-card" data-history-task={task.id} data-state={task.state || "unknown"}>
+    <article className="history-card" data-history-task={task.id} data-in-stack={inStack || undefined} data-state={task.state || "unknown"}>
       <HistoryDragItem
         id={`task:${task.id}`}
         disabled={busy || !task.id}
@@ -57,7 +58,7 @@ export function HistoryTaskCard({
         onClick={() => rememberHistoryTask(returnSearch, String(task.id))}
         className="history-card-link"
       >
-        <span className="history-state" data-state={task.state || "unknown"}>
+        <div className="history-card-headline"><span className="history-state" data-state={task.state || "unknown"}>
           {historyStateLabel(task.state)}
         </span>
         {isQueueTask ? (
@@ -69,7 +70,7 @@ export function HistoryTaskCard({
             来自队列
           </span>
         ) : null}
-        <h3>{name}</h3>
+        <h3 title={name}>{name}</h3></div>
         <p>
           {task.history_source_config_file ||
             task.run_dir ||
@@ -79,7 +80,7 @@ export function HistoryTaskCard({
       </Link>
       <div className="history-card-meta">
         <span>{task.job === "preprocess" ? "预处理" : task.job === "training" ? "训练" : "任务类型未记录"}</span>
-        <span>{task.group || "未分类"}</span>
+        {!inStack && <span>{task.group || "未分类"}</span>}
         <time dateTime={historyTimestampDateTime(rawTimestamp)} title={rawTimestamp == null ? undefined : String(rawTimestamp)}>
           {formatHistoryTimestamp(rawTimestamp)}
         </time>

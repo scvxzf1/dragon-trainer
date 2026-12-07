@@ -42,7 +42,7 @@ export function MaskImageList({
             disabled={disabled}
             onClick={() => onSelect(image.file)}
           >
-            <img src={image.thumbnail_url || image.url} alt="" loading="lazy" decoding="async" />
+            <img src={image.thumbnail_url || image.url} alt="" fetchPriority="low" loading="lazy" decoding="async" />
             <span>{image.name}</span>
             {image.has_mask && <Check size={14} aria-label="已有蒙版" />}
           </button>

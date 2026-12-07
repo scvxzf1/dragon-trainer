@@ -15,24 +15,26 @@ export function DatasetCover({ file, onPointerDown }: Props) {
   const [visible, setVisible] = useState(false);
   const [broken, setBroken] = useState(false);
   useEffect(() => {
-    if (!ref.current || typeof IntersectionObserver === 'undefined') return;
+    if (!ref.current) return;
+    if (typeof IntersectionObserver === 'undefined') { setVisible(true); return; }
     const observer = new IntersectionObserver(([entry]) => {
       if (entry.isIntersecting) {
         setVisible(true);
         observer.disconnect();
       }
-    });
+    }, { rootMargin: '200px 0px' });
     observer.observe(ref.current);
     return () => observer.disconnect();
   }, []);
   const cover = useQuery({
     queryKey: [...datasetKeys.all, 'cover', file],
-    queryFn: ({ signal }) => apiRequest<{ image: string | null; reason: string }>(
-      `/api/config/dataset-presets/cover?${new URLSearchParams({ file })}`, { signal },
+    queryFn: ({ signal, client, queryKey }) => apiRequest<{ image: string | null; reason: string }>(
+      `/api/config/dataset-presets/cover?${new URLSearchParams({ file })}`,
+      { signal, cache: client.getQueryState(queryKey)?.isInvalidated ? 'no-cache' : 'default' },
     ),
     enabled: visible,
-    staleTime: 60_000,
-    gcTime: 120_000,
+    staleTime: 5 * 60_000,
+    gcTime: 30 * 60_000,
     retry: false,
     refetchOnWindowFocus: false,
   });
