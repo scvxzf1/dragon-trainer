@@ -61,7 +61,7 @@ uv sync
 
 ## 项目内容物预览：当前 Next WebUI
 
-以下截图来自当前前端的本地只读预览，统一以 1920×1080 视口采集。页面使用合成数据，不会启动训练或写入用户配置；用于展示当前布局和主要工作区，不替代实际环境验收。
+以下截图来自当前 Next WebUI 的实际运行界面，统一按 16:9（1920×1080）视口只读采集，使用真实数据集与真实训练历史展示主要工作区与交互布局。
 
 <table>
   <tr>
@@ -74,36 +74,36 @@ uv sync
       <br><sub>数据集蓝图工作台</sub>
     </td>
     <td width="33%">
-      <img src="image/README/project-preview/next-history-1920x1080.png" alt="历史任务与训练结果" width="100%">
-      <br><sub>历史任务与训练结果</sub>
+      <img src="image/README/project-preview/next-dataset-workspace-1920x1080.png" alt="数据集图片工作台" width="100%">
+      <br><sub>数据集图片工作台</sub>
     </td>
   </tr>
   <tr>
     <td width="33%">
-      <img src="image/README/project-preview/next-preview-1920x1080.png" alt="预览工作区" width="100%">
-      <br><sub>预览工作区</sub>
+      <img src="image/README/project-preview/next-dataset-mask-1920x1080.png" alt="手动蒙版编辑器" width="100%">
+      <br><sub>手动蒙版编辑器</sub>
     </td>
     <td width="33%">
-      <img src="image/README/project-preview/next-settings-1920x1080.png" alt="全局设置与模型路径" width="100%">
-      <br><sub>全局设置与模型路径</sub>
+      <img src="image/README/project-preview/next-history-1920x1080.png" alt="历史任务总览" width="100%">
+      <br><sub>历史任务总览</sub>
     </td>
     <td width="33%">
-      <img src="docs/features/assets/dragon-next/monitor-desktop-dark.png" alt="运行监控面板" width="100%">
-      <br><sub>运行监控面板（深色主题示例）</sub>
+      <img src="image/README/project-preview/next-history-metrics-1920x1080.png" alt="训练指标与 GPU 监控" width="100%">
+      <br><sub>训练指标与 GPU 监控</sub>
     </td>
   </tr>
   <tr>
     <td width="33%">
-      <img src="docs/features/assets/dragon-next/caption-review-desktop.png" alt="打标审阅工作台" width="100%">
-      <br><sub>打标审阅工作台</sub>
+      <img src="image/README/project-preview/next-history-artifacts-1920x1080.png" alt="训练样张与权重产物" width="100%">
+      <br><sub>训练样张与权重产物</sub>
     </td>
     <td width="33%">
-      <img src="image/README/project-preview/next-models-1920x1080.png" alt="模型配置与能力" width="100%">
-      <br><sub>模型配置与能力</sub>
+      <img src="image/README/project-preview/next-models-1920x1080.png" alt="模型配置与能力库" width="100%">
+      <br><sub>模型配置与能力库</sub>
     </td>
     <td width="33%">
-      <img src="image/README/project-preview/next-captioning-1920x1080.png" alt="打标工作台" width="100%">
-      <br><sub>打标工作台</sub>
+      <img src="image/README/project-preview/next-data-1920x1080.png" alt="数据与空间管理" width="100%">
+      <br><sub>数据与空间管理</sub>
     </td>
   </tr>
 </table>
