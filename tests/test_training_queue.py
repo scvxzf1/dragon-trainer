@@ -1128,6 +1128,42 @@ def test_clear_finished_queue_items_keeps_compatibility_and_runtime_files(tmp_pa
     assert canceled_log.read_text(encoding="utf-8") == "log"
 
 
+def test_clear_error_queue_items_removes_only_errors_and_preserves_runtime_files(tmp_path, monkeypatch):
+    from aiohttp.test_utils import TestClient, TestServer
+
+    _patch_queue_paths(tmp_path, monkeypatch)
+    app = web.Application()
+    svc = TrainingService(app)
+    app["training_service"] = svc
+    training_routes.setup_training_routes(app)
+    runtime = _runtime_payload(tmp_path, "failed")
+    cache = Path(runtime["dataset_cache_dir"]) / "sample.npz"
+    log = Path(runtime["logs_dir"]) / "failed.log"
+    for path in (cache, log):
+        path.write_text("keep")
+    states = ["queued", "running", "error", "done", "canceled"]
+    svc._queue = {"paused": True, "items": [{"id": state, "state": state} for state in states]}
+    svc._queue["items"][2]["runtime_info"] = runtime
+    url = "/api/training/queue/clear-error"
+
+    async def exercise():
+        async with TestClient(TestServer(app)) as client:
+            revision = svc.get_queue_snapshot()["revision"]
+            conflict = await client.post(url, json={"expected_revision": "obsolete"})
+            assert conflict.status == 409
+            assert svc.get_queue_snapshot()["revision"] == revision
+            response = await client.post(url, json={"expected_revision": revision})
+            assert response.status == 200
+            payload = await response.json()
+            assert payload["removed_by_state"] == {"error": 1}
+            assert [item["state"] for item in payload["items"]] == ["queued", "running", "done", "canceled"]
+            assert payload["revision"] != revision
+
+    asyncio.run(exercise())
+    assert cache.read_text() == log.read_text() == "keep"
+    assert Path(runtime["runtime_config_file"]).is_file()
+
+
 def test_cancel_all_queue_items_cancels_waiting_and_stale_running(tmp_path, monkeypatch):
     _patch_queue_paths(tmp_path, monkeypatch)
     svc = TrainingService(web.Application())

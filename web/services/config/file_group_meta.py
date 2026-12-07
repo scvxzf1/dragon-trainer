@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from web.services.config.file_group_locks import (
@@ -12,9 +12,13 @@ from web.services.config.file_group_locks import (
     _is_user_locked,
     _lock_reason_label,
 )
-from web.services.config.file_group_paths import _normalize_config_rel_path, _strip_configs_prefix
-from web.services.config.file_group_specs import _group_defaults
-from web.services.config.metadata import CONFIG_FILE_LABELS_ZH, SYSTEM_DATASET_PRESET_FILES
+from web.services.config.file_group_paths import _normalize_config_rel_path, _strip_configs_prefix, _safe_resolve
+from web.services.config.file_group_specs import (
+    _group_defaults,
+    _load_config_file_group_specs,
+    _sort_config_file_group_specs_for_display,
+)
+from web.services.config.metadata import CONFIG_FILE_LABELS_ZH, HIDDEN_CONFIG_FILES, SYSTEM_DATASET_PRESET_FILES
 
 
 def _list_config_file_groups_lazy(kind: str | None = None) -> list[dict[str, Any]]:
@@ -104,18 +108,35 @@ def _config_method_name_for_path(rel_path: str) -> str:
 
 
 def _infer_config_file_group(rel_path: str) -> dict[str, Any]:
-    for group in _list_config_file_groups_lazy():
-        for item in group["files"]:
-            if item["path"] == rel_path:
+    normalized = _normalize_config_rel_path(rel_path)
+    path = _safe_resolve(normalized)
+    exists = path is not None and path.exists()
+    is_toml_file = exists and path.is_file() and path.suffix == ".toml"
+    if exists and normalized not in HIDDEN_CONFIG_FILES:
+        config_path = normalized if normalized.startswith("configs/") else f"configs/{normalized}"
+        path_pattern = PurePosixPath(config_path)
+        for spec in _sort_config_file_group_specs_for_display(_load_config_file_group_specs()):
+            if normalized in spec["exclude"]:
+                continue
+            matches = normalized in spec["files"] or (
+                is_toml_file and any(
+                    str(pattern).startswith("configs/")
+                    and ".." not in Path(str(pattern)).parts
+                    and path_pattern.full_match(str(pattern))
+                    for pattern in spec["patterns"]
+                )
+            )
+            if matches:
+                group_id = str(spec["id"])
                 return {
-                    "id": group["id"],
-                    "label": group["label"],
-                    "locked": group["locked"],
-                    "open": group["open"],
-                    "trainable": group["trainable"],
-                    "methods_subdir": group["methods_subdir"],
+                    "id": group_id,
+                    "label": spec["label"],
+                    "locked": bool(spec["locked"]) or _is_user_group_locked(group_id),
+                    "open": bool(spec["open"]),
+                    "trainable": bool(spec["trainable"]),
+                    "methods_subdir": str(spec.get("methods_subdir") or ""),
                 }
-    normalized = _strip_configs_prefix(rel_path)
+    normalized = _strip_configs_prefix(normalized)
     if normalized.startswith("gui-methods/"):
         return _group_defaults("gui_methods", "可训练方法变体", False, True, "gui-methods", True)
     if normalized.startswith("methods/"):

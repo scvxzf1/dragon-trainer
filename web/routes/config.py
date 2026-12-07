@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from hashlib import sha256
 from urllib.parse import quote
 
 from aiohttp import web
@@ -363,9 +364,15 @@ async def handle_dataset_preset_apply(request: web.Request) -> web.Response:
 async def handle_dataset_preset_cover(request: web.Request) -> web.Response:
     try:
         result = await asyncio.to_thread(dataset_cover, request.query.get("file", ""))
-        return web.json_response(result, headers={"Cache-Control": "private, no-store"})
+        response = web.json_response(result, headers={"Cache-Control": "private, max-age=60, stale-while-revalidate=300"})
+        etag = '"' + sha256(response.body).hexdigest()[:24] + '"'
+        response.headers["ETag"] = etag
+        if request.headers.get("If-None-Match") == etag:
+            return web.Response(status=304, headers={"ETag": etag, "Cache-Control": response.headers["Cache-Control"]})
+        return response
     except (ValueError, OSError):
-        return web.json_response({"ok": True, "image": None, "reason": "数据集配置不存在、无效或无法读取"})
+        return web.json_response({"ok": True, "image": None, "reason": "数据集配置不存在、无效或无法读取"},
+                                 headers={"Cache-Control": "private, no-store"})
 
 
 async def handle_dataset_preset_images(request: web.Request) -> web.Response:

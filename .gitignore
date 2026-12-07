@@ -81,3 +81,6 @@ tmp/
 
 # User sample reference imagery (multi-MB, local only)
 configs/sample-references/
+
+# Project-local WebUI caches
+/.cache/

@@ -8,8 +8,11 @@ imported directly without pulling in the legacy facade.
 from __future__ import annotations
 
 import logging
+from collections import OrderedDict
+from copy import deepcopy
 from datetime import datetime
 from pathlib import Path
+from threading import Lock
 from typing import Any
 
 import toml
@@ -64,6 +67,16 @@ DATASET_PRESETS_DIR = CONFIGS_DIR / "datasets"
 load_dotenv()
 
 LOGGER = logging.getLogger("web.services.config_service")
+
+_PRESET_PARSE_CACHE_MAX = 128
+_PRESET_PARSE_CACHE_LOCK = Lock()
+_PRESET_PARSE_CACHE: OrderedDict[tuple[Any, ...], tuple[str, list[dict[str, Any]], dict[str, Any], dict[str, Any]]] = OrderedDict()
+
+
+def clear_dataset_preset_cache() -> None:
+    """Clear the process-local dataset TOML parse cache (no disk writes)."""
+    with _PRESET_PARSE_CACHE_LOCK:
+        _PRESET_PARSE_CACHE.clear()
 
 
 def _config_facade():
@@ -342,6 +355,7 @@ def load_dataset_preset(rel_path: str) -> dict[str, Any]:
     if path is None or not path.exists():
         raise ValueError("数据集预设不存在")
     content, rows, defaults, stage_fields = _load_dataset_preset_content_rows_defaults(path)
+    file_meta = get_config_file_meta(normalized)
     payload = {
         "ok": True,
         "file": normalized,
@@ -350,23 +364,47 @@ def load_dataset_preset(rel_path: str) -> dict[str, Any]:
         "revision": text_revision(content),
         "datasets": rows,
         "defaults": defaults,
-        "readonly": _is_dataset_preset_readonly(normalized),
-        "meta": get_config_file_meta(normalized),
+        "readonly": normalized in SYSTEM_DATASET_PRESET_FILES or bool(file_meta.get("locked", False)),
+        "meta": file_meta,
         "summary": _dataset_summary_from_rows(rows, defaults),
     }
     payload.update(stage_fields)
     return payload
 
 
+def load_dataset_preset_light(rel_path: str) -> dict[str, Any]:
+    """Load only image-resolution inputs; avoid group metadata and summaries."""
+    _sync_from_facade()
+    normalized = _normalize_dataset_preset_path(rel_path, must_exist=True)
+    path = _safe_resolve(normalized)
+    if path is None or not path.exists():
+        raise ValueError("数据集预设不存在")
+    content, rows, defaults, _stage_fields = _load_dataset_preset_content_rows_defaults(path)
+    return {"ok": True, "file": normalized, "name": Path(normalized).stem,
+            "content": content, "datasets": rows, "defaults": defaults}
+
+
 def _load_dataset_preset_content_rows_defaults(
     path: Path,
 ) -> tuple[str, list[dict[str, Any]], dict[str, Any], dict[str, Any]]:
+    path = Path(path)
+    stat = path.stat()
+    key = (str(path), stat.st_ino, stat.st_mtime_ns, stat.st_size, str(ROOT), str(CONFIGS_DIR))
+    with _PRESET_PARSE_CACHE_LOCK:
+        cached = _PRESET_PARSE_CACHE.get(key)
+        if cached is not None:
+            _PRESET_PARSE_CACHE.move_to_end(key)
+            return cached[0], deepcopy(cached[1]), deepcopy(cached[2]), deepcopy(cached[3])
     content = path.read_text(encoding="utf-8")
     data = toml.loads(content)
-    rows = restore_edit_rows(_dataset_rows_from_config(data, {}), data)
-    defaults = _dataset_defaults_from_config(data)
-    stage_fields = _stage_schedule_fields_from_dataset_data(data)
-    return content, rows, defaults, stage_fields
+    parsed = (content, restore_edit_rows(_dataset_rows_from_config(data, {}), data),
+              _dataset_defaults_from_config(data), _stage_schedule_fields_from_dataset_data(data))
+    with _PRESET_PARSE_CACHE_LOCK:
+        _PRESET_PARSE_CACHE[key] = deepcopy(parsed)
+        _PRESET_PARSE_CACHE.move_to_end(key)
+        while len(_PRESET_PARSE_CACHE) > _PRESET_PARSE_CACHE_MAX:
+            _PRESET_PARSE_CACHE.popitem(last=False)
+    return parsed
 
 
 def save_dataset_preset(
@@ -737,21 +775,8 @@ def list_dataset_preset_images(
     }
 
 
-def resolve_dataset_preview_image(
-    dataset_file: str,
-    dataset_index: int,
-    image_file: str,
-    *,
-    source: str = "training",
-) -> Path:
-    _sync_from_facade()
-    preset = load_dataset_preset(dataset_file)
-    rows = _normalize_dataset_rows(preset.get("datasets", []))
-    if dataset_index < 0 or dataset_index >= len(rows):
-        raise ValueError("数据集序号不在范围内")
-    row = rows[dataset_index]
-    source_kind = "source" if str(source or "").strip().lower() == "source" else "training"
-    root = _resolve_project_path(str(row.get("source_dir") if source_kind == "source" else row.get("image_dir") or ""))
+def resolve_preview_image_in_root(root: Path, image_file: str) -> Path:
+    root = Path(root)
     if not root.is_dir():
         raise FileNotFoundError("数据集图片目录不存在")
     path = _resolve_project_path(str(image_file or ""))
@@ -764,3 +789,20 @@ def resolve_dataset_preview_image(
     if not path.exists() or not path.is_file():
         raise FileNotFoundError("图片不存在")
     return path
+
+
+def resolve_dataset_preview_image(
+    dataset_file: str,
+    dataset_index: int,
+    image_file: str,
+    *,
+    source: str = "training",
+) -> Path:
+    preset = load_dataset_preset_light(dataset_file)
+    rows = _normalize_dataset_rows(preset.get("datasets", []))
+    if dataset_index < 0 or dataset_index >= len(rows):
+        raise ValueError("数据集序号不在范围内")
+    row = rows[dataset_index]
+    source_kind = "source" if str(source or "").strip().lower() == "source" else "training"
+    root = _resolve_project_path(str(row.get("source_dir") if source_kind == "source" else row.get("image_dir") or ""))
+    return resolve_preview_image_in_root(root, image_file)

@@ -14,6 +14,7 @@ from typing import Any
 from library.training.pp.errors import PipelineParallelError
 from web.services.training.distributed import effective_distributed_mode
 from web.services.training.extra_args import merge_training_extra_args
+from web.services.training.history_cache import file_stat_sig, get_cached_config_chips, set_cached_config_chips
 
 _KNOWN_VARIANTS = frozenset(
     {
@@ -50,13 +51,21 @@ def history_config_chips_for_task_dir(
     task_dir: Path, *, variant: str = "", legacy_command: list[str] | None = None,
 ) -> dict[str, str]:
     snapshot = Path(task_dir) / "config.snapshot.toml"
+    sig = file_stat_sig(snapshot)
+    if sig is None:
+        return dict(_EMPTY)
+    command_key = tuple(legacy_command) if legacy_command is not None else None
+    cache_key = (str(snapshot), sig, str(variant or ""), command_key)
+    cached = get_cached_config_chips(cache_key)
+    if cached is not None:
+        return cached
     try:
-        if not snapshot.is_file():
-            return dict(_EMPTY)
         text = snapshot.read_text(encoding="utf-8")
     except OSError:
         return dict(_EMPTY)
-    return history_config_chips_from_snapshot_text(text, variant=variant, legacy_command=legacy_command)
+    result = history_config_chips_from_snapshot_text(text, variant=variant, legacy_command=legacy_command)
+    set_cached_config_chips(cache_key, result)
+    return dict(result)
 
 
 def history_config_chips_from_snapshot_text(

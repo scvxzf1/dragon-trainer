@@ -91,8 +91,8 @@ def _write_lock(file: str):
                 fcntl.flock(lock, fcntl.LOCK_UN)
 
 
-def _context(file: str, index: int):
-    preset = presets.load_dataset_preset(file)
+def _context(file: str, index: int, *, light: bool = False):
+    preset = presets.load_dataset_preset_light(file) if light else presets.load_dataset_preset(file)
     rows = preset["datasets"]
     if index < 0 or index >= len(rows):
         raise ValueError("数据集序号不在范围内")
@@ -148,10 +148,11 @@ def _ensure_unique_stem(path: Path) -> None:
                 raise ValueError("同一目录存在同名不同格式图片，请先消除重名再编辑蒙版")
 
 
-def _inspect_target(file: str, index: int, image_file: str, model_family: str) -> _TargetMeta:
+def _inspect_target(file: str, index: int, image_file: str, model_family: str, *,
+                    light: bool = False, read_mask_bytes: bool = True) -> _TargetMeta:
     model_family = normalize_registered_family(model_family, source="蒙版编辑 model_family", allow_aliases=True)
-    preset, row, source, training, root = _context(file, index)
-    path = presets.resolve_dataset_preview_image(file, index, image_file, source="source")
+    preset, row, source, training, root = _context(file, index, light=light)
+    path = presets.resolve_preview_image_in_root(source, image_file)
     _ensure_unique_stem(path)
     relative = path.relative_to(source)
     target = _contained(root, relative.with_name(f"{relative.stem}_mask.png"))
@@ -171,7 +172,7 @@ def _inspect_target(file: str, index: int, image_file: str, model_family: str) -
     stamp = active_path.stat()
     if existing and existing.stat().st_size > MAX_PNG_BYTES:
         raise ValueError("现有蒙版文件过大")
-    mask_bytes = existing.read_bytes() if existing else b""
+    mask_bytes = existing.read_bytes() if read_mask_bytes and existing else b""
     if mask_bytes:
         with Image.open(BytesIO(mask_bytes)) as source_mask:
             check_size(source_mask.size)
@@ -179,7 +180,7 @@ def _inspect_target(file: str, index: int, image_file: str, model_family: str) -
         preset["content"].encode()
         + str((model_family, stamp.st_mtime_ns, stamp.st_size, canvas_size, str(existing))).encode()
         + mask_bytes
-    )
+    ) if read_mask_bytes else ""
     return _TargetMeta(
         preset=preset,
         row=row,
@@ -343,7 +344,7 @@ def read_mask(file: str, index: int, image: str, model_family: str, *, binary: b
 
 
 def read_mask_base_media(file: str, index: int, image: str, model_family: str) -> MaskMediaResponse:
-    meta = _inspect_target(file, index, image, model_family)
+    meta = _inspect_target(file, index, image, model_family, light=True, read_mask_bytes=False)
     w, h = meta.canvas_size
     etag_seed = f"{meta.model_family}\0{meta.active_path}\0{meta.stamp_mtime_ns}\0{meta.stamp_size}\0{w}x{h}\0{int(meta.actual)}".encode()
     etag = f'"{_digest(etag_seed)[:24]}"'
@@ -363,7 +364,7 @@ def read_mask_base_media(file: str, index: int, image: str, model_family: str) -
 
 
 def read_mask_layer_media(file: str, index: int, image: str, model_family: str) -> MaskMediaResponse:
-    meta = _inspect_target(file, index, image, model_family)
+    meta = _inspect_target(file, index, image, model_family, light=True)
     etag = f'"{meta.revision[:24]}"'
     if meta.mask_bytes:
         with Image.open(BytesIO(meta.mask_bytes)) as source_mask:

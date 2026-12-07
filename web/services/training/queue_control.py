@@ -319,9 +319,19 @@ async def clear_canceled_queue_items(self, *, expected_revision: str | None = No
     return await self.clear_queue_items_by_state({"canceled"}, label="已取消")
 
 
-async def clear_queue_items_by_state(self, states: set[str], *, label: str = "") -> dict[str, Any]:
+async def clear_error_queue_items(self, *, expected_revision: str | None = None) -> dict[str, Any]:
+    ensure_queue_revision(self, expected_revision)
+    return await self.clear_queue_items_by_state({"error"}, label="异常", allow_error=True)
+
+
+async def clear_queue_items_by_state(
+    self, states: set[str], *, label: str = "", allow_error: bool = False,
+) -> dict[str, Any]:
     clear_states = {str(state or "").strip() for state in states}
-    if not clear_states or clear_states - QUEUE_CLEARABLE_STATES:
+    allowed = QUEUE_TERMINAL_STATES if allow_error else QUEUE_CLEARABLE_STATES
+    if not clear_states or clear_states - allowed:
+        if allow_error:
+            raise ValueError("只能清理已完成、已取消或异常的队列记录")
         raise ValueError("只能清理已完成或已取消的队列记录")
     before = len(self._queue_items())
     removed_by_state = {state: 0 for state in sorted(clear_states)}

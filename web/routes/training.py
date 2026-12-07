@@ -50,6 +50,7 @@ def setup_training_routes(app: web.Application) -> None:
     app.router.add_post("/api/training/queue/clear", handle_queue_clear)
     app.router.add_post("/api/training/queue/clear-completed", handle_queue_clear_completed)
     app.router.add_post("/api/training/queue/clear-canceled", handle_queue_clear_canceled)
+    app.router.add_post("/api/training/queue/clear-error", handle_queue_clear_error)
     app.router.add_post("/api/training/queue/pause", handle_queue_pause)
     app.router.add_post("/api/training/queue/{item_id}/move", handle_queue_move)
     app.router.add_post("/api/training/queue/{item_id}/retry", handle_queue_retry)
@@ -721,6 +722,10 @@ async def handle_queue_clear_completed(request: web.Request) -> web.Response:
 
 async def handle_queue_clear_canceled(request: web.Request) -> web.Response:
     return await queue_command_response(request, "clear_canceled_queue_items")
+
+
+async def handle_queue_clear_error(request: web.Request) -> web.Response:
+    return await queue_command_response(request, "clear_error_queue_items")
 
 
 async def handle_queue_settings(request: web.Request) -> web.Response:

@@ -37,6 +37,7 @@ force_abort_queue = _queue_control_impl.force_abort_queue
 clear_finished_queue_items = _queue_control_impl.clear_finished_queue_items
 clear_completed_queue_items = _queue_control_impl.clear_completed_queue_items
 clear_canceled_queue_items = _queue_control_impl.clear_canceled_queue_items
+clear_error_queue_items = _queue_control_impl.clear_error_queue_items
 clear_queue_items_by_state = _queue_control_impl.clear_queue_items_by_state
 set_queue_settings = _queue_control_impl.set_queue_settings
 set_queue_paused = _queue_control_impl.set_queue_paused

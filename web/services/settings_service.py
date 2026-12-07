@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +29,18 @@ def _default_settings_file() -> Path:
 
 SETTINGS_FILE = DynamicPath(_default_settings_file)
 CONFIGS_DIR = DynamicPath(lambda: SETTINGS_FILE.parent)
+
+GLOBAL_SHORTCUT_ID_RE = re.compile(r"^[a-z0-9_]+\.[a-z0-9_]+$")
+MAX_SHORTCUT_ENTRIES = 128
+MAX_SHORTCUT_VALUE_LEN = 80
+
+
+def _normalize_ui_shortcuts(value: Any) -> dict[str, str]:
+    if not isinstance(value, dict):
+        return {}
+    keys = sorted(key for key in value if isinstance(key, str) and GLOBAL_SHORTCUT_ID_RE.fullmatch(key) and value[key] is not None)
+    return {key: str(value[key]).strip()[:MAX_SHORTCUT_VALUE_LEN] for key in keys[:MAX_SHORTCUT_ENTRIES]}
+
 
 DEFAULT_OUTPUT_ROOT = "output/runs"
 DEFAULT_UI_SCALE = 100
@@ -446,6 +459,12 @@ def _save_global_settings_locked(data: dict[str, Any], current_settings_file: Pa
         **current_raw,
         **target_raw,
     }
+    if "ui_shortcuts" in data:
+        overrides = _normalize_ui_shortcuts(data["ui_shortcuts"])
+        if overrides:
+            raw["ui_shortcuts"] = overrides
+        else:
+            raw.pop("ui_shortcuts", None)
     raw["global"] = {
         **next_global,
     }
@@ -535,7 +554,7 @@ def _load_settings(settings_file: Path | None = None) -> dict[str, Any]:
     section = raw.get("global", {}) if isinstance(raw, dict) else {}
     if not isinstance(section, dict):
         return defaults
-    settings = {**defaults}
+    settings = {**defaults, "ui_shortcuts": _normalize_ui_shortcuts(raw.get("ui_shortcuts"))}
     try:
         settings["output_root"] = _normalize_output_root(
             str(section.get("output_root", defaults["output_root"]) or ""),
@@ -625,6 +644,7 @@ def _default_global_settings(*, settings_file: Path | None = None) -> dict[str, 
         "history_root": "",
         "queue_root": "",
         "ui_scale": DEFAULT_UI_SCALE,
+        "ui_shortcuts": {},
         "dragon_motion_enabled": True,
         "dragon_config_help_always_visible": False,
         "dragon_config_tags_always_visible": False,

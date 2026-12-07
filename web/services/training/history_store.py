@@ -13,6 +13,8 @@ import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from web.services import config_service as _config_service
+
 from web.services.training.common import (
     _clean_history_text,
     _float_or_none,
@@ -21,6 +23,12 @@ from web.services.training.common import (
 )
 from web.services.training.context import training_facade as _training_facade
 from web.services.training.history_config_chips import history_config_chips_for_task_dir
+from web.services.training.history_cache import (
+    file_stat_sig, task_dir_file_sigs, get_cached_meta_json, set_cached_meta_json,
+    get_cached_history_summary, set_cached_history_summary,
+    get_cached_metric_summary, set_cached_metric_summary,
+    get_cached_progress_metric_count, set_cached_progress_metric_count,
+)
 from web.services.training.history_meta import (
     _default_preprocess_history_name,
     _fill_history_group_meta,
@@ -208,6 +216,19 @@ def _history_task_matches_query(task: dict[str, Any], mode: str, needle: str) ->
     return False
 
 
+_ACTIVE_UNCACHED_STATES = {"running", "compiling", "starting", "training", "caching", "saving"}
+
+
+def _summary_env_sig() -> tuple[Any, ...]:
+    facade = _training_facade()
+    return (
+        str(_project_root()), str(_config_service.CONFIGS_DIR),
+        id(getattr(facade, "_display_project_path", None)), id(getattr(facade, "_resolve_display_path", None)),
+        id(getattr(facade, "_absolute_display_path", None)), id(getattr(facade, "_read_json", None)),
+        id(getattr(facade, "_count_jsonl", None)), id(getattr(facade, "_history_summary", None)),
+    )
+
+
 def _list_history_tasks(*, include_archived: bool = False, limit: int | None = None, search: str = "", cursor: int = 0) -> list[dict[str, Any]]:
     meta_paths = _history_meta_paths()
     records = _history_meta_records(meta_paths, repair=True)
@@ -215,9 +236,21 @@ def _list_history_tasks(*, include_archived: bool = False, limit: int | None = N
     search_mode, search_needle = _history_search_query(search)
 
     tasks = []
+    env_sig = _summary_env_sig()
     for record in records:
         meta_path = record["path"]
-        task = _safe_history_summary(record["meta"], meta_path.parent)
+        task_dir = meta_path.parent
+        meta = record["meta"]
+        task = None
+        if meta.get("state") not in _ACTIVE_UNCACHED_STATES and record.get("meta_sig") is not None:
+            cache_key = (str(task_dir), task_dir_file_sigs(task_dir, meta_sig=record["meta_sig"]), env_sig)
+            task = get_cached_history_summary(cache_key)
+            if task is None:
+                task = _safe_history_summary(meta, task_dir)
+                if task is not None:
+                    set_cached_history_summary(cache_key, task)
+        else:
+            task = _safe_history_summary(meta, task_dir)
         if task is None:
             continue
         if include_archived or not task.get("archived"):
@@ -260,12 +293,24 @@ def _history_meta_records(
     for meta_path in paths:
         if _is_deleting_history_dir(meta_path.parent):
             continue
-        meta = _read_json(meta_path)
-        if not meta:
-            continue
-        if repair:
-            _repair_history_meta(meta_path, meta)
-        records.append(_history_meta_record(meta_path, meta))
+        meta_sig = file_stat_sig(meta_path)
+        use_cache = getattr(_training_facade(), "_read_json", _storage_read_json) is _storage_read_json and meta_sig is not None
+        meta = get_cached_meta_json(meta_path, meta_sig) if use_cache else None
+        if meta is None:
+            meta = _read_json(meta_path)
+            if not meta:
+                continue
+            if use_cache and file_stat_sig(meta_path) == meta_sig:
+                set_cached_meta_json(meta_path, meta_sig, meta)
+            else:
+                meta_sig = None
+        if repair and _repair_history_meta(meta_path, meta):
+            meta_sig = file_stat_sig(meta_path) if use_cache else None
+            if meta_sig is not None:
+                set_cached_meta_json(meta_path, meta_sig, meta)
+        record = _history_meta_record(meta_path, meta)
+        record["meta_sig"] = meta_sig
+        records.append(record)
     return records
 
 
@@ -314,6 +359,10 @@ def _sync_bound_history_collection_groups(
             meta["updated_at_text"] = _format_ts(now)
             try:
                 _write_json_atomic(record["path"], meta)
+                if record.get("meta_sig") is not None:
+                    record["meta_sig"] = file_stat_sig(record["path"])
+                    if record["meta_sig"] is not None:
+                        set_cached_meta_json(record["path"], record["meta_sig"], meta)
                 record["meta"] = meta
                 record["group"] = target_group
                 record["updated_at"] = now
@@ -696,6 +745,13 @@ def _read_history_metric_summary(
     *,
     progress: bool,
 ) -> dict[str, Any]:
+    sig = file_stat_sig(path)
+    if sig is None:
+        return {}
+    cache_key = (str(path), sig, progress, metric_count)
+    cached = get_cached_metric_summary(cache_key)
+    if cached is not None:
+        return cached
     if not _path_exists(path) or not path.is_file():
         return {}
 
@@ -754,21 +810,29 @@ def _read_history_metric_summary(
         summary = {"last_step": last_step} if last_step is not None else {}
         if saw_validation:
             summary.update(final_loss=None, loss_preview=[])
+        set_cached_metric_summary(cache_key, summary)
         return summary
     if not preview or preview[-1] != final_loss:
         preview.append(final_loss)
     if len(preview) > 24:
         preview = preview[:23] + [preview[-1]]
-    return {
+    summary = {
         "final_loss": final_loss,
         "last_step": last_step,
         "loss_preview": preview,
     }
+    set_cached_metric_summary(cache_key, summary)
+    return summary
 
 
 def _count_progress_metric_events(progress_path: Path) -> int:
-    if not _path_exists(progress_path) or not progress_path.is_file():
+    sig = file_stat_sig(progress_path)
+    if sig is None:
         return 0
+    cache_key = (str(progress_path), sig)
+    cached = get_cached_progress_metric_count(cache_key)
+    if cached is not None:
+        return int(cached)
     count = 0
     try:
         with progress_path.open("r", encoding="utf-8") as handle:
@@ -791,6 +855,7 @@ def _count_progress_metric_events(progress_path: Path) -> int:
                     count += 1
     except OSError:
         return 0
+    set_cached_progress_metric_count(cache_key, count)
     return count
 
 
@@ -801,7 +866,7 @@ def _safe_history_summary(meta: dict[str, Any], task_dir: Path) -> dict[str, Any
         return None
 
 
-def _repair_history_meta(meta_path: Path, meta: dict[str, Any]) -> None:
+def _repair_history_meta(meta_path: Path, meta: dict[str, Any]) -> bool:
     before = dict(meta)
     _fill_history_runtime_meta(meta)
     _fill_history_group_meta(meta)
@@ -815,5 +880,7 @@ def _repair_history_meta(meta_path: Path, meta: dict[str, Any]) -> None:
     if meta != before:
         try:
             _write_json_atomic(meta_path, meta)
+            return True
         except OSError:
             pass
+    return False

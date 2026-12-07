@@ -172,6 +172,7 @@ class TrainingService:
         'cancel_queue_item': 'queue',
         'cancel_waiting_queue_items': 'queue',
         'clear_canceled_queue_items': 'queue',
+        'clear_error_queue_items': 'queue',
         'clear_completed_queue_items': 'queue',
         'clear_finished_queue_items': 'queue',
         'clear_queue_items_by_state': 'queue',

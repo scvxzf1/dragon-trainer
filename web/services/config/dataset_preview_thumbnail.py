@@ -1,4 +1,4 @@
-"""Bounded in-memory + ephemeral disk thumbnails for dataset preview and mask lists."""
+"""Bounded in-memory + project-local disk thumbnails for dataset preview and mask lists."""
 
 from __future__ import annotations
 
@@ -42,8 +42,17 @@ def parse_thumbnail_size(
     return (_clamp(raw_width, default[0]), _clamp(raw_height, default[1]))
 
 
+def webui_cache_root() -> Path:
+    override = os.environ.get("DRAGON_WEBUI_CACHE_DIR", "").strip()
+    if override:
+        return Path(override).expanduser()
+    from web.services import config_service
+
+    return Path(config_service.ROOT) / ".cache"
+
+
 def _disk_cache_dir() -> Path:
-    return Path(tempfile.gettempdir()) / "dragon-webui-thumbs-v1"
+    return webui_cache_root() / "webui-thumbs-v1"
 
 
 def _thumb_digest(path: str, mtime_ns: int, size_bytes: int, width: int, height: int) -> str:

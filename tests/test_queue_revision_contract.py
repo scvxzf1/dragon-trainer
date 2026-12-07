@@ -30,7 +30,7 @@ def service(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("method", ["cancel_waiting_queue_items", "cancel_all_queue_items",
     "abort_queue_after_current", "force_abort_queue", "clear_finished_queue_items",
-    "clear_completed_queue_items", "clear_canceled_queue_items"])
+    "clear_completed_queue_items", "clear_canceled_queue_items", "clear_error_queue_items"])
 def test_bulk_command_rejects_a_changed_snapshot_without_side_effects(service, method):
     revision = service.get_queue_snapshot()["revision"]
     service._queue_items().append({"id": "new", "state": "queued"})
