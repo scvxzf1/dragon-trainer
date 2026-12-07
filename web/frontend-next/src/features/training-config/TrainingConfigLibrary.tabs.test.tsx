@@ -2,7 +2,10 @@ import { cleanup, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { renderInApp } from "../../test/renderInApp";
-import { TrainingConfigLibrary } from "./TrainingConfigLibrary";
+import {
+  TRAINING_LIBRARY_GROUP_EXPANDED_KEY,
+  TrainingConfigLibrary,
+} from "./TrainingConfigLibrary";
 
 afterEach(() => {
   cleanup();
@@ -70,5 +73,48 @@ describe("TrainingConfigLibrary dual-tab separation and template derivation", ()
     await user.click(mineTab);
     await user.type(within(library).getByLabelText("搜索配置"), "LoKr");
     expect(within(library).getByText("LoKr 官方变体")).toBeInTheDocument();
+  });
+
+  it("persists group expand/collapse state across remounts and tab switches", async () => {
+    const user = userEvent.setup();
+    const renderLibrary = () =>
+      renderInApp(
+        <TrainingConfigLibrary
+          expanded
+          files={[userFile, templateFile]}
+          libraryGroups={groups}
+          selectedPath={userFile.path}
+          preset="default"
+          gpuIds={["0"]}
+          deviceSummary="GPU 0"
+          deviceIssue=""
+          onSelect={() => {}}
+          onCreate={() => {}}
+        />,
+      );
+
+    const first = renderLibrary();
+    const library = screen.getByRole("complementary", { name: "训练配置库" });
+    const groupToggle = within(library).getByRole("button", { name: /^导入配置/ });
+    expect(groupToggle).toHaveAttribute("aria-expanded", "true");
+    expect(within(library).getByText("my_portrait.toml")).toBeInTheDocument();
+
+    // Collapse the group and verify localStorage persistence
+    await user.click(groupToggle);
+    expect(groupToggle).toHaveAttribute("aria-expanded", "false");
+    expect(within(library).queryByText("my_portrait.toml")).not.toBeInTheDocument();
+    expect(JSON.parse(localStorage.getItem(TRAINING_LIBRARY_GROUP_EXPANDED_KEY) || "{}")).toEqual({
+      imported: false,
+    });
+
+    // Remount (simulating reload / server restart) and verify collapsed state persists
+    first.unmount();
+    renderLibrary();
+    const remounted = screen.getByRole("complementary", { name: "训练配置库" });
+    expect(within(remounted).getByRole("button", { name: /^导入配置/ })).toHaveAttribute(
+      "aria-expanded",
+      "false",
+    );
+    expect(within(remounted).queryByText("my_portrait.toml")).not.toBeInTheDocument();
   });
 });

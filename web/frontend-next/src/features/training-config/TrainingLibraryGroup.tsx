@@ -32,6 +32,8 @@ type Props = {
   groups: TrainingConfigGroup[];
   searchActive: boolean;
   duplicateLabels?: ReadonlySet<string>;
+  expanded?: boolean;
+  onToggleExpanded?: (nextOpen: boolean) => void;
   defaultExpanded?: boolean;
   detailedManagement: boolean;
   preset: string;
@@ -57,6 +59,8 @@ export function TrainingLibraryGroup({
   groups,
   searchActive,
   duplicateLabels,
+  expanded,
+  onToggleExpanded,
   defaultExpanded,
   detailedManagement,
   preset,
@@ -64,7 +68,7 @@ export function TrainingLibraryGroup({
   deviceSummary,
   deviceIssue,
 }: Props) {
-  const [open, setOpen] = useState(
+  const [localOpen, setLocalOpen] = useState(
     () =>
       defaultExpanded ??
       (!group.locked &&
@@ -72,6 +76,11 @@ export function TrainingLibraryGroup({
         group.id !== "gui_methods" &&
         !group.files.every((file) => file.locked || file.readonly)),
   );
+  const open = expanded ?? localOpen;
+  const setOpen = (nextOpen: boolean) => {
+    setLocalOpen(nextOpen);
+    onToggleExpanded?.(nextOpen);
+  };
   const locked = Boolean(
     disabled ||
     dirty ||
@@ -82,8 +91,11 @@ export function TrainingLibraryGroup({
   );
   const feedback = useTrainingDragFeedback();
   useEffect(() => {
-    if (feedback.pendingGroup === group.id) setOpen(true);
-  }, [feedback.pendingGroup, group.id]);
+    if (feedback.pendingGroup === group.id) {
+      setLocalOpen(true);
+      onToggleExpanded?.(true);
+    }
+  }, [feedback.pendingGroup, group.id, onToggleExpanded]);
   const { setNodeRef, isOver } = useDroppable({
     id: groupDropId(group.id),
     disabled: locked,

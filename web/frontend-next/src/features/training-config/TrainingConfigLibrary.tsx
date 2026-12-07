@@ -46,10 +46,35 @@ type Props = {
 type LibraryTab = "mine" | "templates";
 
 export const TRAINING_DETAILED_MANAGEMENT_KEY = "dragon-next:training-configs:detailed-management:v1";
+export const TRAINING_LIBRARY_GROUP_EXPANDED_KEY = "dragon-next:training-configs:group-expanded:v1";
 
 function readDetailedManagement() {
   try { return localStorage.getItem(TRAINING_DETAILED_MANAGEMENT_KEY) === "true"; }
   catch { return false; }
+}
+
+function readGroupExpandedMap(): Record<string, boolean> {
+  try {
+    const raw = localStorage.getItem(TRAINING_LIBRARY_GROUP_EXPANDED_KEY);
+    if (!raw) return {};
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const next: Record<string, boolean> = {};
+    for (const [key, value] of Object.entries(parsed)) {
+      if (typeof value === "boolean") next[key] = value;
+    }
+    return next;
+  } catch {
+    return {};
+  }
+}
+
+function writeGroupExpandedMap(map: Record<string, boolean>) {
+  try {
+    localStorage.setItem(TRAINING_LIBRARY_GROUP_EXPANDED_KEY, JSON.stringify(map));
+  } catch {
+    /* Storage may be unavailable. */
+  }
 }
 
 export function isOfficialTemplateGroup(group: TrainingConfigGroup): boolean {
@@ -80,6 +105,15 @@ export function TrainingConfigLibrary({
   const [query, setQuery] = useState("");
   const [manualTab, setManualTab] = useState<LibraryTab | null>(null);
   const [detailedManagement, setDetailedManagement] = useState(readDetailedManagement);
+  const [groupExpandedMap, setGroupExpandedMap] = useState<Record<string, boolean>>(readGroupExpandedMap);
+  const handleToggleGroupExpanded = useCallback((groupId: string, nextOpen: boolean) => {
+    setGroupExpandedMap((current) => {
+      if (current[groupId] === nextOpen) return current;
+      const next = { ...current, [groupId]: nextOpen };
+      writeGroupExpandedMap(next);
+      return next;
+    });
+  }, []);
   const [contextMenu, setContextMenu] = useState<OpenContextMenuState | null>(null);
   const [contextFeedback, setContextFeedback] = useState<{
     tone: "error" | "status";
@@ -442,6 +476,8 @@ export function TrainingConfigLibrary({
                   groups={libraryGroups}
                   searchActive={Boolean(searchText)}
                   duplicateLabels={duplicateLabels}
+                  expanded={groupExpandedMap[group.id]}
+                  onToggleExpanded={(nextOpen) => handleToggleGroupExpanded(group.id, nextOpen)}
                   defaultExpanded={hasBothBuckets && activeTab === "templates" ? true : undefined}
                   detailedManagement={detailedManagement && activeTab === "mine"}
                   preset={preset}
