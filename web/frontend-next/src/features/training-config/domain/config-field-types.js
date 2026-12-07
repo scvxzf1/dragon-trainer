@@ -64,6 +64,7 @@ const NUMBER_CONFIG_KEYS = new Set([
     'num_experts',
     'save_every_n_epochs',
     'save_every_n_steps',
+    'save_last_n_steps',
     'sigma_feature_dim',
     'lr_warmup_steps',
     'weight_decay',

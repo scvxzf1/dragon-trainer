@@ -435,7 +435,7 @@ def test_training_loader_installs_islands_before_offloader(monkeypatch):
         events.append("load")
         return model
 
-    def prepare(target, mode, *, dtype, compile_enabled):
+    def prepare(target, mode, *, dtype, compile_enabled, device=None):
         assert target is model and dtype == torch.float32
         assert model[0].weight.dtype == torch.float16 and model[2].weight.dtype == torch.float32
         events.append("attention")

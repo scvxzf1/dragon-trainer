@@ -33,10 +33,12 @@ def assert_training_extra_args(
         args.cache_text_encoder_outputs = True
 
     if args.cache_text_encoder_outputs:
-        assert train_dataset_group.is_text_encoder_output_cacheable(
-            cache_supports_dropout=True
-        ), (
-            "when caching Text Encoder output, token_warmup_step or caption_tag_dropout_rate cannot be used"
+        cache_kwargs = {"cache_supports_dropout": True}
+        if getattr(args, "use_shuffled_caption_variants", False):
+            cache_kwargs["cache_supports_tag_dropout"] = True
+        assert train_dataset_group.is_text_encoder_output_cacheable(**cache_kwargs), (
+            "when caching Text Encoder output, token_warmup_step cannot be used; "
+            "caption_tag_dropout_rate requires use_shuffled_caption_variants"
         )
         if getattr(args, "cache_llm_adapter_outputs", False):
             # Adapter output caching is only valid when the adapter is frozen (no LoRA on adapter).

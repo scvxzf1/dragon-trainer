@@ -382,8 +382,12 @@ class TrainingBootstrap:
 
         # Phase 1: refuse DoRA / dora_wd network args early with a clear error.
         net_args = getattr(args, "network_args", None) or []
-        joined = " ".join(str(a) for a in net_args).lower()
-        if "dora_wd" in joined or "use_dora=true" in joined or "dora=true" in joined:
+        dora_enabled = bool(getattr(args, "dora_wd", False) or getattr(args, "use_dora", False))
+        for item in net_args:
+            key, sep, value = str(item).partition("=")
+            if sep and key.strip().lower() in {"dora_wd", "use_dora", "dora"}:
+                dora_enabled = dora_enabled or value.strip().lower() in {"1", "true", "yes", "on"}
+        if dora_enabled:
             raise ValueError(
                 "base_compute ConvRot is not supported with DoRA "
                 "(dora_wd / use_dora). Use plain LoRA or disable ConvRot."

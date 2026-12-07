@@ -58,7 +58,11 @@ class DatasetCacheMixin:
             [not subset.color_aug and not subset.random_crop for subset in self.subsets]
         )
 
-    def is_text_encoder_output_cacheable(self, cache_supports_dropout: bool = False):
+    def is_text_encoder_output_cacheable(
+        self,
+        cache_supports_dropout: bool = False,
+        cache_supports_tag_dropout: bool = False,
+    ):
         return all(
             [
                 not (
@@ -66,6 +70,7 @@ class DatasetCacheMixin:
                     and not cache_supports_dropout
                     or subset.token_warmup_step > 0
                     or subset.caption_tag_dropout_rate > 0
+                    and not cache_supports_tag_dropout
                 )
                 for subset in self.subsets
             ]

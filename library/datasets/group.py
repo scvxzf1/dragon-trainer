@@ -179,11 +179,15 @@ class DatasetGroup(torch.utils.data.ConcatDataset):
         )
 
     def is_text_encoder_output_cacheable(
-        self, cache_supports_dropout: bool = False
+        self,
+        cache_supports_dropout: bool = False,
+        cache_supports_tag_dropout: bool = False,
     ) -> bool:
         return all(
             [
-                dataset.is_text_encoder_output_cacheable(cache_supports_dropout)
+                dataset.is_text_encoder_output_cacheable(
+                    cache_supports_dropout, cache_supports_tag_dropout
+                )
                 for dataset in self.datasets
             ]
         )

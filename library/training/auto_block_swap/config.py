@@ -101,10 +101,6 @@ def configuration_errors(config, *, world_size: int = 1) -> list[str]:
         errors.append("AUTO block swap currently requires a single training process")
     if not get("use_vae_cache", True) or not get("use_text_cache", True):
         errors.append("AUTO block swap requires complete disk latent and text caches")
-    if get("max_data_loader_n_workers", 0) not in (None, 0):
-        errors.append(
-            "AUTO v1 requires max_data_loader_n_workers=0 for reproducible host budgeting"
-        )
     if not get("network_train_unet_only", True):
         errors.append("AUTO v1 requires network_train_unet_only=true")
     if get("network_module", "networks.lora_anima") != "networks.lora_anima" or get(
@@ -153,19 +149,6 @@ def configuration_errors(config, *, world_size: int = 1) -> list[str]:
         or get("initial_epoch")
     ):
         errors.append("AUTO v1 does not support resume or stage schedules")
-    if get("sample_prompts") and any(
-        get(k)
-        for k in (
-            "sample_at_first",
-            "sample_every_n_steps",
-            "sample_every_n_epochs",
-        )
-    ):
-        errors.append(
-            "AUTO v1 calibrates training only; disable preview sampling first"
-        )
-    if get("validate_every_n_steps") or get("validate_every_n_epochs"):
-        errors.append("AUTO v1 requires validation cadence to be disabled")
     try:
         if not 1 <= int(get("auto_block_swap_max_trials", 6)) <= 16:
             errors.append("auto_block_swap_max_trials must be between 1 and 16")

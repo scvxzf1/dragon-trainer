@@ -171,7 +171,6 @@ UNVERIFIED_C1_REASONS = {
 # are the only codes ``allow`` may relax.
 UNVERIFIED_C2_IGNORED_CODES = frozenset({
     "qwen_image_2_1_base_compute",           # qwen loader never quantizes base_compute
-    "qwen_image_2_1_adaptive_precision",     # qwen loader never installs adaptive precision
     "qwen_image_2_1_selective_checkpoint",   # selective checkpoint is anima/krea2 only
     "qwen_image_2_1_timestep_sampling",      # qwen uses fixed dynamic-shift sigmas
     "qwen_image_2_1_layer_start",            # no layer-range targeting for qwen
@@ -190,6 +189,7 @@ UNVERIFIED_C2_IGNORED_CODES = frozenset({
 # silently produces an AttributeError inside the loss/preview path). Always an
 # error, under every policy.
 UNVERIFIED_C2_RAISE_CODES = frozenset({
+    "qwen_image_2_1_adaptive_precision",  # adaptive_runtime/training_config.py rejects unsupported family
     "qwen_image_2_1_compile_backend",        # compile.py raises for cudagraphs
     "qwen_image_2_1_compile_mode",           # compile.py accepts only None/default
     "qwen_image_2_1_auto_block_swap",        # capacity.py raises for unknown family

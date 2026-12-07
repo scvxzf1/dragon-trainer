@@ -177,9 +177,10 @@ def _reject_common_trainer_knobs(config: Mapping[str, Any] | object) -> None:
     _reject(
         config,
         "persistent_data_loader_workers off",
-        bool(_get(config, "persistent_data_loader_workers", False)),
-        "the PP loader rebuilds its per-epoch generator; persistent workers would "
-        "pin a different shuffle contract than the ordinary path",
+        bool(_get(config, "persistent_data_loader_workers", False))
+        and int(_get(config, "max_data_loader_n_workers", 0) or 0) > 0,
+        "the PP loader rebuilds its per-epoch generator; persistent workers with "
+        "active data-loader workers would pin a different shuffle contract than the ordinary path",
     )
     for key in ("torch_compile",):
         _reject(config, f"{key} disabled", bool(_get(config, key, False)),

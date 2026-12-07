@@ -295,6 +295,7 @@ export const FIELD_HELP_ADAPTERS_ZH = {
             { value: 'input', when: '按每层激活特征分流（Hydra 常用，需 route_per_layer=true）。' },
             { value: 'fei', when: '按噪声图频率能量比例分流（FeRA 常用）。' },
             { value: 'sigma', when: '按当前去噪时间步分流专家。' },
+            { value: 'crossattn_emb', when: '按全局文本交叉注意力嵌入分流，需 route_per_layer=false。' }
         ],
         advanced: [{ title: '文本特征路由', paragraphs: ['部分方法在配置文件支持全局 crossattn_emb 路由，但 Chimera 的内容路由由专门字段 content_router_source 控制。'] }],
         relatedKeys: ['use_moe_style', 'route_per_layer'],

@@ -110,14 +110,14 @@ C2_IGNORED_TRIGGERS = {
         "model_family": "krea2_raw",
         "v100_flash_stability": "conservative",
     },
-    "qwen_image_2_1_adaptive_precision": {
-        "model_family": "qwen_image_2_1",
-        "adaptive_precision": "auto",
-    },
 }
 
 # C2-raise: bypassing the gate hits a downstream raise; always an error.
 C2_RAISE_TRIGGERS = {
+    "qwen_image_2_1_adaptive_precision": {
+        "model_family": "qwen_image_2_1",
+        "adaptive_precision": "auto",
+    },
     "qwen_image_2_1_weighted_captions": {
         "model_family": "qwen_image_2_1",
         "weighted_captions": True,
@@ -276,8 +276,8 @@ def test_audit_tables_are_disjoint_and_cover_every_classified_code() -> None:
         "z_image_flow_shift",
         "z_image_weighting_scheme",
     })
-    assert len(UNVERIFIED_C2_IGNORED_CODES) == 14
-    assert len(UNVERIFIED_C2_RAISE_CODES) == 24
+    assert len(UNVERIFIED_C2_IGNORED_CODES) == 13
+    assert len(UNVERIFIED_C2_RAISE_CODES) == 25
     assert UNVERIFIED_C2_CODES == UNVERIFIED_C2_IGNORED_CODES | UNVERIFIED_C2_RAISE_CODES
     assert len(UNVERIFIED_C3_CODES) == 5
     assert len(HARD_BLOCK_CODES) == 25

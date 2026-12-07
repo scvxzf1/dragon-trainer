@@ -72,7 +72,6 @@ def test_system_swap_io_limit_is_configurable():
         {"debug_dataset": True},
         {"stage_schedule": [1]},
         {"resume": "state"},
-        {"sample_prompts": "prompt.txt", "sample_at_first": True},
         {"auto_block_swap_max_trials": 0},
         {"auto_block_swap_timeout": 0},
     ],
@@ -80,6 +79,22 @@ def test_system_swap_io_limit_is_configurable():
 def test_unsupported_contract_fails_closed(update):
     assert configuration_errors(args(**update))
     assert not configuration_errors(args(auto_block_swap=False, **update))
+
+
+def test_main_run_keeps_loader_preview_and_validation_options(tmp_path):
+    config = args(
+        max_data_loader_n_workers=4,
+        sample_prompts="p.txt",
+        sample_at_first=True,
+        sample_every_n_steps=50,
+        validate_every_n_steps=50,
+    )
+    assert configuration_errors(config) == []
+    probe = probe_arguments(config, tmp_path, blocks=3)
+    assert probe.max_data_loader_n_workers == 0
+    assert probe.sample_at_first is False
+    assert probe.sample_every_n_steps is None
+    assert probe.validate_every_n_steps is None
 
 
 def test_single_process_only():

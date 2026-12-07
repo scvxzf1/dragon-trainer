@@ -184,6 +184,7 @@ export function fieldAvailability(
   if (familyCapability && LORA_FAMILY_METHODS.has(effectiveMethod)) {
     if (
       key === "dora_wd" &&
+      effectiveMethod === "lora" &&
       adapter === "lora" &&
       modelFamilyOptionSupported("dora_wd", normalizedFamily, "true", { values })
     ) {

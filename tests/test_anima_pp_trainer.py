@@ -112,6 +112,14 @@ def test_entry_admission_admits_anima():
 # ---------------------------------------------------------------------------
 
 
+def test_persistent_workers_are_irrelevant_without_loader_workers():
+    require_anima_trainer_admission(
+        _config(persistent_data_loader_workers=True, max_data_loader_n_workers=0),
+        world_size=2,
+        where="unit-test",
+    )
+
+
 @pytest.mark.parametrize(
     "overrides",
     [
@@ -119,7 +127,7 @@ def test_entry_admission_admits_anima():
         {"mixed_precision": "bf16"},
         {"sample_prompts": "prompt.txt"},
         {"save_every_n_epochs": 1},
-        {"persistent_data_loader_workers": True},
+        {"persistent_data_loader_workers": True, "max_data_loader_n_workers": 2},
         {"torch_compile": True},
         {"compile_seq_bands": True},
         {"compile_dynamic_seq": True},

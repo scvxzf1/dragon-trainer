@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { availableFieldOptions, fieldAvailability, fieldsForConfig } from "../fieldCatalog";
+import { modelFamilyOptionSupported } from "../domain/model-family.js";
 
 const field = (key: string) => {
   const spec = fieldsForConfig({}).find((candidate) => candidate.key === key);
@@ -30,7 +31,14 @@ describe("legacy Krea-2 field constraints", () => {
     expect(availableFieldOptions(field("compile_inductor_mode"), "anima")).toEqual(
       field("compile_inductor_mode").options,
     );
-    expect(availableFieldOptions(field("selective_checkpoint"), "z_image")).toContain("mlp_only");
+    expect(availableFieldOptions(field("selective_checkpoint"), "z_image")).toEqual(["off"]);
+    expect(availableFieldOptions(field("base_compute"), "z_image")).toEqual(["bf16"]);
+    expect(availableFieldOptions(field("base_compute"), "qwen_image_2_1")).toEqual(["bf16"]);
+    expect(availableFieldOptions(field("base_compute"), "anima")).not.toContain("nf4");
+    expect(availableFieldOptions(field("base_compute"), "krea2_raw")).toContain("nf4");
+    expect(fieldAvailability("dora_wd", { model_family: "anima", use_moe_style: "shared_A" }, "hydralora").visible).toBe(false);
+    expect(fieldAvailability("dora_wd", { model_family: "z_image" }, "lora").visible).toBe(true);
+    expect(modelFamilyOptionSupported("dora_wd", "qwen_image_2_1", "true")).toBe(false);
   });
 
   it("keeps unsupported Krea-2 values editable until corrected without mutating the draft", () => {

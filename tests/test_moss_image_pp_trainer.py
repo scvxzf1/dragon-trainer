@@ -130,7 +130,7 @@ def test_ddp_interior_guards_stay_armed_for_the_wired_family():
         ({"mixed_precision": "bf16"}, "pp_config_invalid"),
         ({"sample_prompts": "prompt.txt"}, "pp_config_invalid"),
         ({"save_every_n_epochs": 1}, "pp_config_invalid"),
-        ({"persistent_data_loader_workers": True}, "pp_config_invalid"),
+        ({"persistent_data_loader_workers": True, "max_data_loader_n_workers": 2}, "pp_config_invalid"),
     ],
 )
 def test_admission_names_unsupported_trainer_knobs(overrides, expected):
@@ -139,6 +139,14 @@ def test_admission_names_unsupported_trainer_knobs(overrides, expected):
             _config(**overrides), world_size=2, where="unit-test"
         )
     assert excinfo.value.code == expected
+
+
+def test_persistent_workers_are_irrelevant_without_loader_workers():
+    require_moss_trainer_admission(
+        _config(persistent_data_loader_workers=True, max_data_loader_n_workers=0),
+        world_size=2,
+        where="unit-test",
+    )
 
 
 def test_admission_keeps_the_stage_schedule_and_oom_supervisor_out():

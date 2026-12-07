@@ -73,7 +73,7 @@ def check_moss_training_contract(out, config):
             out.warning("moss_image_int8_experimental", key, warning)
 
     for key in (
-        "gradient_checkpointing", "network_train_unet_only", "use_vae_cache", "use_text_cache",
+        "network_train_unet_only", "use_vae_cache", "use_text_cache",
     ):
         # Config-facing cache flags imply disk caching in CLI normalization.
         reject(key, not _enabled(_get(config, key, True)), f"requires {key}=true.")
@@ -125,8 +125,14 @@ def check_moss_training_contract(out, config):
                "does not support p2_gamma; set it to 0.")
     reject("step_expert_K", _number(_get(config, "step_expert_K"), 0) > 1,
            "supports a single plain LoRA expert only.")
-    for key in ("layer_start", "layer_end", "t_min", "t_max", "nf4_prequantized_path"):
+    for key in ("layer_start", "layer_end", "nf4_prequantized_path"):
         reject(key, _get(config, key) not in (None, ""), f"does not support {key}.")
+    raw_t_min = _get(config, "t_min")
+    raw_t_max = _get(config, "t_max")
+    t_min = 0.0 if raw_t_min in (None, "") else _number(raw_t_min)
+    t_max = 1.0 if raw_t_max in (None, "") else _number(raw_t_max)
+    reject("t_min/t_max", not (0 <= t_min <= t_max <= 1),
+           "requires 0 <= t_min <= t_max <= 1.")
     reject("discrete_flow_shift", _number(_get(config, "discrete_flow_shift"), 1) != 1,
            "uses a uniform 1000-step flow grid with discrete_flow_shift=1.")
     length = _number(_get(config, "max_token_length"), 4096)
@@ -136,6 +142,8 @@ def check_moss_training_contract(out, config):
     swap = _number(_get(config, "blocks_to_swap"))
     reject("blocks_to_swap", not (0 <= swap <= max_swap and float(swap).is_integer()),
            f"requires an integer blocks_to_swap between 0 and {max_swap}.")
+    reject("gradient_checkpointing", swap > 0 and not _enabled(_get(config, "gradient_checkpointing", True)),
+           "requires gradient_checkpointing=true when blocks_to_swap is enabled.")
     rows = list(_dataset_rows(config))
     for key in ("caption_dropout_rate", "caption_tag_dropout_rate", "caption_dropout_every_n_epochs"):
         reject(key, _number(_get(config, key)) != 0 or

@@ -13,7 +13,7 @@
 
 `check_training_compat` 提供三级策略 `compat_unverified_policy`：
 
-| 档位 | 语义 | C1（7） | C2-ignored（14） | C2-raise（24） | C3（5） | A/B/B+C2（25） |
+| 档位 | 语义 | C1（7） | C2-ignored（13） | C2-raise（25） | C3（5） | A/B/B+C2（25） |
 | --- | --- | --- | --- | --- | --- | --- |
 | `strict` | origin/dev 判定（见下方差异账） | error | error | error | error | error |
 | `warn`（默认） | 只放行“实现会生效、仅缺真机验收”的组合 | **warning** | error | error | error | error |
@@ -58,10 +58,9 @@
 | `z_image_flow_shift` | `library/models/z_image/family.py` 把 `args.discrete_flow_shift` 传给 `shifted_uniform_sigmas` |
 | `z_image_weighting_scheme` | `library/training/noise_target.py` 在 z_image 路径读取 `args.weighting_scheme` |
 
-### 2.1 C2-ignored（allow 可降级，14 个）
+### 2.1 C2-ignored（allow 可降级，13 个）
 
-`qwen_image_2_1_base_compute`、`qwen_image_2_1_adaptive_precision`、
-`qwen_image_2_1_selective_checkpoint`、`qwen_image_2_1_timestep_sampling`、
+`qwen_image_2_1_base_compute`、`qwen_image_2_1_selective_checkpoint`、`qwen_image_2_1_timestep_sampling`、
 `qwen_image_2_1_layer_start`、`qwen_image_2_1_t_min`、`krea2_v100_flash_stability`、
 `z_image_base_compute`、`z_image_selective_checkpoint`、`z_image_layer_range`、
 `z_image_timestep_range`、`z_image_training_sampler`、`z_image_v100_flash_stability`、
@@ -107,8 +106,8 @@ anima/krea2 装配（`library/training/model_loading.py` 仅两处 `enable_selec
   - B+C2 混合（拆 code 之前不放松）：`auto_block_swap_contract`、
     `adaptive_precision_contract`、`sample_vae_decode_contract`、
     `qwen_preview_memory_contract`、`qwen_saved_projection_contract`。
-- C2-raise（24 个，放行即下游 raise/TypeError/AttributeError，永不进 allow）：
-  qwen `compile_backend` / `compile_mode` / `auto_block_swap` /
+- C2-raise（25 个，放行即下游 raise/TypeError/AttributeError，永不进 allow）：
+  qwen `adaptive_precision` / `compile_backend` / `compile_mode` / `auto_block_swap` /
   `cpu_offload_checkpointing` / `network_train_unet_only` / `weighted_captions` /
   `caption_dropout_rate` / `preview_text_cache`，全部 8 个 `qwen_fused_projections_*`，
   `pipeline_parallel_runtime_unavailable`，krea2 `compile_inductor_mode` /
@@ -190,7 +189,7 @@ anima/krea2 装配（`library/training/model_loading.py` 仅两处 `enable_selec
 ## 7. 验证
 
 - `tests/test_compat_unverified_policy.py`：
-  - 审计表完整性与互斥（C1 7 / C2-ignored 14 / C2-raise 24 / C3 5 / A-B-mixed 25 = 75，
+  - 审计表完整性与互斥（C1 7 / C2-ignored 13 / C2-raise 25 / C3 5 / A-B-mixed 25 = 75，
     已扣除 2 个删除的死代码；另有 3 个第 2 轮新增硬 code）；
   - 7 个 C1 的「默认 warn 放行 + strict 恢复 error」定向用例（关键字与配置键两条路径）；
   - C2-ignored 在 `warn` 仍 error、`allow` 降级且文案含“该键在本族未接线/会被忽略”

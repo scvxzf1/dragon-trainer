@@ -294,15 +294,17 @@ export function modelFamilyOptionSupported(fieldKey, family, option, context) {
         if (fieldKey === 'block_swap_transfer_dtype' && Array.isArray(ui.block_swap_transfer_dtypes)) {
             return ui.block_swap_transfer_dtypes.includes(lower);
         }
-        if ((capability.name === 'krea2_raw' || capability.name === 'moss_image')
-            && fieldKey === 'selective_checkpoint'
+        if (fieldKey === 'dora_wd' && capability.plain_lora_only === true) {
+            return ['false', 'off', '0'].includes(lower);
+        }
+        if (fieldKey === 'selective_checkpoint'
             && Array.isArray(ui.selective_checkpoint_modes)) {
             return ui.selective_checkpoint_modes.includes(lower);
         }
         if (capability.name === 'krea2_raw' && fieldKey === 'v100_flash_stability' && ui.supports_v100_flash_stability === false) {
             return lower === 'off';
         }
-        if (capability.name === 'moss_image' && fieldKey === 'base_compute' && Array.isArray(ui.runtime_base_compute)) {
+        if (fieldKey === 'base_compute' && Array.isArray(ui.runtime_base_compute)) {
             return ui.runtime_base_compute.includes(lower);
         }
     }
@@ -311,6 +313,7 @@ export function modelFamilyOptionSupported(fieldKey, family, option, context) {
             lora_adapter_kind: ['lora'], network_module: ['networks.lora_anima'],
             mixed_precision: ['bf16', 'fp16', 'no'], precision_preference: ['bf16', 'fp16', 'fp32'],
             moss_te_quantization: ['nf4', 'bf16'],
+            loss_type: ['l2'],
             timestep_sampling: ['uniform'], weighting_scheme: ['none'], sample_sampler: ['euler'],
             router_source: ['none'],
         }[fieldKey];
