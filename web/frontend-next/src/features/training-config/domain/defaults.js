@@ -4,6 +4,7 @@ export const FORM_UI_DEFAULTS = {
     use_shuffled_caption_variants: false,
     masked_loss: false,
     caption_dropout_rate: 0.0,
+    caption_tag_dropout_rate: 0.1,
     train_batch_size: 1,
     gradient_accumulation_steps: 1,
     sample_prompts: '',

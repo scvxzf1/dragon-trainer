@@ -84,6 +84,7 @@ export const FIELD_HELP_SUMMARY_ZH = Object.freeze({
     "checkpointing_last_n_epochs": "最多保留最近几个完整续训点，默认为 1；仅 -1 表示全部保留。",
     "gradient_accumulation_steps": "连续前向反向积累多少个微批次后再更新一次参数（有效批大小 ≈ 微批 × 累积步数）。",
     "use_shuffled_caption_variants": "训练时随机抽取预处理生成的 caption 打乱/丢词多变体缓存，减少词序过拟合。",
+    "caption_tag_dropout_rate": "预处理多变体中，每个非固定标签独立丢弃的概率（0–1；0.1 = 10%）。",
     "caption_dropout_rate": "按概率随机清空整条 caption 进行无条件训练（0–1，如 0.1 = 10%）。",
     "optimizer_type": "选择梯度更新算法，决定收敛习惯以及优化器状态的显存占用。",
     "optimizer_args": "传递给优化器构造函数的附加 key=value 字符串列表。",

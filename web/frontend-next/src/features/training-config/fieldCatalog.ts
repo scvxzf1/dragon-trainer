@@ -129,7 +129,9 @@ export function fieldsForConfig(
       group: CONFIG_FIELD_CATALOG[key]?.stage || "training",
       kind,
       options: options?.map(String),
-      step: kind === "number" ? "any" : undefined,
+      min: key === "caption_tag_dropout_rate" ? 0 : undefined,
+      max: key === "caption_tag_dropout_rate" ? 1 : undefined,
+      step: key === "caption_tag_dropout_rate" ? 0.01 : kind === "number" ? "any" : undefined,
     });
   }
   return [...fields.values()].map((field) => {

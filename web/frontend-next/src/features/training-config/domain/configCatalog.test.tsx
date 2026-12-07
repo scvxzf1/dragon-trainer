@@ -14,6 +14,18 @@ import { FORM_UI_PERSIST_DEFAULT_FIELDS, NETWORK_ARG_FIELD_SPECS } from "./defau
 
 afterEach(cleanup);
 
+it("exposes caption tag dropout as a 0–1 probability control", () => {
+  const field = fieldsForConfig({}).find((item) => item.key === "caption_tag_dropout_rate");
+  expect(field).toMatchObject({
+    kind: "number",
+    min: 0,
+    max: 1,
+    step: 0.01,
+    label: "普通标签丢弃率",
+  });
+  expect(FIELD_HELP_SUMMARY_ZH.caption_tag_dropout_rate).toContain("0.1 = 10%");
+});
+
 it("keeps LoKr backend defaults, choices, and network args round-trippable", () => {
   const backendFields = [
     ["lokr_grouped_delta_backend", "triton"],

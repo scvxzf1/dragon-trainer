@@ -76,6 +76,7 @@ const CLUSTER_FIELD_ORDER: Record<string, string[]> = {
   captions: [
     "caption_extension",
     "caption_dropout_rate",
+    "caption_tag_dropout_rate",
     "masked_loss",
     "use_shuffled_caption_variants",
   ],

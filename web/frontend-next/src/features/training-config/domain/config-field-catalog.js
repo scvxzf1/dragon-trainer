@@ -89,6 +89,7 @@ const FIELD_GROUPS = Object.freeze([
     group('input', 'captions', [
         'use_shuffled_caption_variants',
         'caption_dropout_rate',
+        'caption_tag_dropout_rate',
         'masked_loss',
     ]),
     group('input', 'filters', [
@@ -407,6 +408,7 @@ const FIELD_RELATIONS = Object.freeze({
     network_alpha: relation(['dim_from_weights'], ['dim_from_weights']),
     dora_wd: relation(['lora_adapter_kind'], ['lora_adapter_kind']),
     huber_schedule: relation(['loss_type'], ['loss_type']),
+    caption_tag_dropout_rate: relation(['use_shuffled_caption_variants'], ['use_shuffled_caption_variants']),
     lokr_factor: relation(['lora_adapter_kind'], ['lora_adapter_kind']),
     lokr_use_einsum: relation(['lora_adapter_kind'], ['lokr_factor']),
     lokr_decompose_w2: relation(['lora_adapter_kind'], ['lokr_factor']),

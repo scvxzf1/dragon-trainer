@@ -79,6 +79,7 @@ const PARENT_BY_CHILD: Record<string, string> = {
   reft_layers: "add_reft",
   discrete_flow_shift: "timestep_sampling",
   huber_schedule: "loss_type",
+  caption_tag_dropout_rate: "use_shuffled_caption_variants",
   min_snr_gamma: "weighting_scheme",
   p2_gamma: "weighting_scheme",
   p2_k: "weighting_scheme",

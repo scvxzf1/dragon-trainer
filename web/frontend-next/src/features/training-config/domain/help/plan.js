@@ -146,6 +146,23 @@ export const FIELD_HELP_PLAN_ZH = {
     ],
     relatedKeys: ['keep_tokens', 'keep_tokens_separator', 'caption_source_mode'],
   },
+  caption_tag_dropout_rate: {
+    version: 2,
+    summary: '预处理多变体中，每个非固定标签独立丢弃的概率（0–1；0.1 = 10%）。',
+    recommendation: '常用 0.1；想轻量正则用 0.05，强化标签顺序扰动可试 0.15–0.2。',
+    examples: [
+      { value: '0.1', label: '每个普通标签有 10% 概率从对应变体中移除' },
+      { value: '0', label: '只打乱标签、不逐项丢弃' },
+    ],
+    cautions: [
+      '需开启 use_shuffled_caption_variants 才会在训练中抽取已缓存的丢词变体；改值后须重新生成文本缓存。',
+      'keep_tokens 和 keep_tokens_separator 固定的触发词不会被逐标签丢弃。',
+    ],
+    constraints: [
+      { text: '当前支持 Anima、Krea-2 与 Z-Image；Qwen Image 2.1 和 MOSS-Image 不支持非零值。', families: ['anima', 'krea2_raw', 'z_image', 'qwen_image_2_1', 'moss_image'] },
+    ],
+    relatedKeys: ['use_shuffled_caption_variants', 'keep_tokens', 'keep_tokens_separator'],
+  },
   caption_dropout_rate: {
     version: 2,
     summary: '按概率随机清空整条 caption 进行无条件训练（0–1，如 0.1 = 10%）。',
