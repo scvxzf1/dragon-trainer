@@ -109,3 +109,42 @@ it("shows a clear fallback for unknown fields and closes on Escape or backdrop c
   expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   view.unmount();
 });
+
+it("renders structured examples and model-family aware constraints", () => {
+  const view = render(
+    <TrainingFieldHelpDialog
+      label="Caption 丢弃率"
+      fieldKey="caption_dropout_rate"
+      value={0}
+      defaultValue={0}
+      kind="number"
+      modelFamily="z_image"
+      draft={{ model_family: "z_image", caption_dropout_rate: 0 }}
+      onClose={vi.fn()}
+    />,
+  );
+  const examples = screen.getByLabelText("参考配置");
+  expect(examples).toHaveTextContent("0.05");
+  expect(examples).toHaveTextContent("0.1");
+  const constraintHeading = screen.getByRole("heading", { name: "适用限制" });
+  const zImageItem = constraintHeading.parentElement!.querySelector("li")!;
+  expect(zImageItem).toHaveAttribute("data-active", "true");
+  expect(zImageItem).not.toHaveAttribute("data-muted");
+
+  view.rerender(
+    <TrainingFieldHelpDialog
+      label="Caption 丢弃率"
+      fieldKey="caption_dropout_rate"
+      value={0}
+      defaultValue={0}
+      kind="number"
+      modelFamily="anima"
+      draft={{ model_family: "anima", caption_dropout_rate: 0 }}
+      onClose={vi.fn()}
+    />,
+  );
+  const animaItem = screen.getByRole("heading", { name: "适用限制" }).parentElement!.querySelector("li")!;
+  expect(animaItem).toHaveAttribute("data-muted", "true");
+  expect(animaItem).not.toHaveAttribute("data-active");
+  view.unmount();
+});

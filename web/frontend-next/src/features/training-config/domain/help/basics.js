@@ -1,55 +1,38 @@
-// Facts checked 2026-10-05 against the family registry, caption reader,
-// preprocess image filter/task wrapper, and shared preview decode policy.
-// Option labels come from the form catalog rather than this content module.
+// 训练基础参数帮助：核对自 family_registry.py、caption_reader 与 preview_decode_policy.py。
 export const FIELD_HELP_BASICS_ZH = {
     model_family: {
         version: 2,
-        summary: '选择你要训练的底模所属模型族，让训练使用对应的模型、文本编码和采样流程。',
-        recommendation: '按底模权重选择模型族。切换后先核对模型路径、训练方法和缓存，再运行预检。',
+        summary: '选择要训练的底模模型族，决定模型加载、文本编码器与预览流程。',
+        recommendation: '按实际底模权重选择。切换后先在顶部核对底模路径、文本编码器和 VAE，再保存或预检。',
         options: [
-            { value: 'moss_image', when: '你使用 MOSS-Image 底模权重时。', detail: '首版普通文生图 plain LoRA，冻结文本编码器，需磁盘文本和 latent 缓存。' },
-            { value: 'anima', when: '你使用 Anima 底模权重时。' },
-            { value: 'krea2_raw', when: '你使用 Krea-2 Raw 底模权重时。' },
-            { value: 'z_image', when: '你使用 Z-Image 底模权重时。', detail: '普通 LoRA 已有真机训练验证，其他组合需要确认验证范围。' },
-            { value: 'qwen_image_2_1', when: '你使用 Qwen-Image 2.1 底模权重时。', detail: '可用于文生图或编辑训练，具体任务另行选择。' },
-        ],
-        guidance: [
-            {
-                title: '切换后检查什么',
-                paragraphs: [
-                    '检查底模、文本编码器和 VAE 路径是否属于目标模型族，再核对所选训练方法的适用范围。界面允许选择某个网络变体，不代表该组合已经过真机验证。',
-                    '切换模型族不会主动下载权重，也不会自动重置全部训练参数。保留下来的编译、块交换和网络配置仍需你重新核对。',
-                ],
-            },
+            { value: 'anima', when: '训练 Anima 底模权重（能力支持最完整）。' },
+            { value: 'krea2_raw', when: '训练 Krea-2 Raw 底模权重（支持 NF4 与双卡 swap）。' },
+            { value: 'z_image', when: '训练 Z-Image 底模权重（需 BF16 + 非编译路径）。' },
+            { value: 'qwen_image_2_1', when: '训练 Qwen-Image 2.1 文生图或参考图编辑权重。' },
+            { value: 'moss_image', when: '训练 MOSS-Image 底模权重（仅标准 LoRA，需磁盘缓存）。' },
         ],
         cautions: [
-            '模型族必须与底模权重匹配。只修改模型族名称不能把另一种底模或 adapter 权重转换成可用格式。',
-            '不要直接沿用其他模型族的文本缓存。图像缓存是否可复用取决于模型族的 VAE 和缓存格式，需要单独确认。',
+            '切换模型族不会自动替换已选的底模、文本编码器或 VAE 路径，也不会自动重置旧配置里的编译和显存设置。',
+            '不同模型族的文本编码缓存互不通用，切换后需要重新预处理生成对应缓存。',
         ],
         relatedKeys: ['pretrained_model_name_or_path', 'qwen3', 'vae'],
     },
     caption_extension: {
         version: 2,
-        summary: '指定与图片同名的文本标注文件扩展名，帮助预处理找到你的文字描述。',
-        recommendation: '图片使用同名 .txt 标注时保留 .txt。只有文本标注实际采用其他扩展名时才修改。',
-        guidance: [
-            {
-                title: '怎样填写',
-                paragraphs: [
-                    '例如 cat.png 对应 cat.txt，填写 .txt。如果标注文件是 cat.caption，则填写 .caption。',
-                    '此项只决定文本标注的文件名，不会把 JSON 解释成普通文本标注。使用结构化 JSON 时，应检查“标注来源”。',
-                ],
-            },
+        summary: '同名文本标注文件的后缀名（如 .txt）。',
+        recommendation: '常见 TXT 标注保持 .txt；若使用其他纯文本后缀（如 .caption），改成对应后缀。',
+        examples: [
+            { value: '.txt', label: '标准同名文本标注（默认，如 img01.png 配 img01.txt）' },
+            { value: '.caption', label: '使用 .caption 后缀的文本标注' },
         ],
         cautions: [
-            '扩展名与实际文件不一致时，预处理可能读不到文本标注。修改标注内容或来源后，已有文本编码缓存需要重建才能反映新描述。',
+            '只控制纯文本文件后缀，不会把 .json 当成纯文本读取；使用 JSON 标注请改设 caption_source_mode。',
         ],
         advanced: [
             {
-                title: '与标注来源的关系',
+                title: '与标注来源的配合',
                 paragraphs: [
-                    '自动来源按目录 captions.json、同名 JSON、同名文本的顺序查找可用标注。查到文本时才使用这里的扩展名。',
-                    '明确选择 JSON 来源时使用对应 JSON 读取规则。旧配置的“优先 JSON 标注”仍可能在 JSON 缺失或无效时回退到文本。',
+                    'caption_source_mode 为 auto 时按“目录 captions.json → 同名 JSON → 同名文本”顺序查找，只有落到文本文件时才用到这个后缀。',
                 ],
             },
         ],
@@ -57,77 +40,49 @@ export const FIELD_HELP_BASICS_ZH = {
     },
     drop_lowres_images: {
         version: 2,
-        summary: '在预处理时跳过原始像素总数低于“最低像素数”的图片。',
-        recommendation: '一般保留开启，并先检查被跳过的图片。若小图包含你必须保留的主体或风格，可降低门槛或关闭过滤。',
+        summary: '预处理时是否过滤掉总像素低于“最低像素数”的小图。',
+        recommendation: '常规训练保持开启，避免模糊小图拉低细节；若小图是重要主体或画风样本，可调低 min_pixels 或关闭。',
         options: [
-            { value: 'true', when: '你希望预处理排除低于门槛的原始图片时。', detail: '具体门槛由“最低像素数”决定，页面默认是 500000。' },
-            { value: 'false', when: '你需要保留小图，或希望自己筛选数据时。', detail: '预处理不再按最低像素数跳过图片。' },
-        ],
-        guidance: [
-            {
-                title: '怎样判断图片太小',
-                paragraphs: [
-                    '门槛比较的是原始宽度 × 高度，不是某一边的长度。在 500000 像素门槛下，512×512 会被跳过，1024×512 会保留。',
-                    '训练分辨率决定后续缩放和分桶，不是这里的过滤门槛。放大小图也不会增加原始细节。',
-                ],
-            },
+            { value: 'true', when: '跳过总像素低于 min_pixels 的小图（默认）。' },
+            { value: 'false', when: '保留全部图片，由自己控制数据集质量。' },
         ],
         cautions: [
-            '这是预处理过滤开关，不是训练中的实时开关。修改它不会自动清理或重新生成已有预处理结果。',
+            '这是预处理阶段的一次性过滤，改动后需要重新运行预处理才会影响训练缓存。',
         ],
         relatedKeys: ['min_pixels', 'resolution'],
     },
     min_pixels: {
         version: 2,
-        summary: '设置预处理允许保留的原始图片最低像素总数，按宽度 × 高度计算。',
-        recommendation: '开启低分辨率过滤时，可先用页面默认的 500000 检查数据。要保留更小的图片就降低门槛，要排除更多小图就提高门槛。',
-        guidance: [
-            {
-                title: '如何选择门槛',
-                paragraphs: [
-                    '只有像素总数严格低于门槛的图片才会被跳过，等于门槛的图片会保留。500000 是像素总数，不要求图片为正方形。',
-                    '例如 512×512 是 262144 像素，1024×512 是 524288 像素。在默认门槛下，前者跳过，后者保留。',
-                    '降低门槛能保留更多小图，但这些图片可能需要放大。提高门槛会减少可用图片，先检查是否丢掉重要样本。',
-                ],
-            },
+        summary: '低分辨率过滤的最低总像素门槛（宽 × 高），默认 500000（约 0.5 MP）。',
+        recommendation: '通用过滤用默认 500000；想保留 512×512 小图请降到 262144 或关闭过滤；只留高清图可升到 786432 以上。',
+        examples: [
+            { value: '262144', label: '512×512 门槛，保留主流小尺寸图' },
+            { value: '500000', label: '约 0.5 MP（默认），跳过 512×512、保留 1024×512' },
+            { value: '786432', label: '约 1024×768 门槛，仅保留中高分辨率素材' },
+            { value: '0', label: '关闭像素门槛过滤' },
         ],
-        cautions: [
-            '关闭“过滤低分辨率图”后，预处理会使用 0 作为过滤门槛，此处数值不再用于过滤。门槛为 0 时也不按像素总数过滤。',
-            '此项不决定训练分辨率，也不会在训练过程中重新筛选已有数据。调整后需要重新执行相应预处理才能应用新门槛。',
+        constraints: [
+            'drop_lowres_images 关闭时此处数值被忽略。',
         ],
         relatedKeys: ['drop_lowres_images', 'resolution'],
     },
     sample_vae_decode: {
         version: 2,
-        summary: '选择训练预览图的解码方式。VAE（图像编解码模型）把生成的中间结果还原成图片。',
-        recommendation: '通常保留页面默认的分块 GPU 解码。若该阶段仍缺显存，可选 CPU 并先确认主机内存余量，或用自动模式允许逐级回退。',
+        summary: '训练中生成预览图时的 VAE 解码设备与分块策略。',
+        recommendation: '默认用 tiled（分块 GPU 解码）；预览图解码阶段显存紧张或 OOM 时改用 auto 或 cpu。',
         options: [
-            {
-                value: 'auto',
-                when: '你希望先按 VAE 当前设置在 GPU 解码，并在明确的 CUDA 显存不足时回退。',
-                detail: '依次尝试常规 GPU、分块 GPU、分块 CPU。常规阶段保留 VAE 原有分块设置，不保证一定整图解码。',
-            },
-            {
-                value: 'tiled',
-                when: '你希望直接分块 GPU 解码，降低预览解码的显存峰值时。',
-                detail: '分块可能增加耗时，显存不足时不会自动改用 CPU。',
-            },
-            {
-                value: 'cpu',
-                when: '你希望把预览 VAE 解码移到 CPU，并且主机内存有足够余量时。',
-                detail: 'CPU 解码也启用分块，并先检查主机内存预算。通常需要等待更久。',
-            },
+            { value: 'tiled', when: '直接分块 GPU 解码，显存峰值低且速度较快（默认）。' },
+            { value: 'auto', when: '优先 GPU 解码，遇到 CUDA OOM 时自动依次降级为分块 GPU、分块 CPU。' },
+            { value: 'cpu', when: 'GPU 显存余量极小，直接放 CPU 分块解码（耗时较长）。' },
         ],
         cautions: [
-            '此项只影响训练预览的 VAE 解码，不处理训练前向或反向传播的显存不足，也不会重启训练。',
-            '自动模式只对明确的 CUDA 显存不足逐级回退，其他错误不会通过换设备自动解决。CPU 内存预算检查通过也不保证实际解码一定成功。',
+            '仅作用于训练预览出图阶段，不改变训练前向/反向传图的显存占用。',
         ],
         advanced: [
             {
-                title: '解码与兼容配置',
+                title: '与旧配置键的兼容',
                 paragraphs: [
-                    'latent 是模型生成的压缩图像表示，VAE 解码负责把它转换成可查看的图片。分块解码把这一阶段拆成较小区域，以控制内存占用。',
-                    '全部五个注册模型族共用这套预览解码策略。旧键 qwen_sample_vae_decode 仍作为兼容入口，可选配置值为 auto、tiled、cpu。',
+                    '五个模型族共用同一套预览解码策略。旧配置键 qwen_sample_vae_decode 会自动映射到此字段，取值同为 auto / tiled / cpu。',
                 ],
             },
         ],

@@ -18,11 +18,12 @@ export function displayHelpValue(value: unknown, labels?: Record<string, string>
   return labels?.[String(value)] || String(value);
 }
 
-export function TrainingFieldHelpContent({ help, value, options, optionLabels }: {
+export function TrainingFieldHelpContent({ help, value, options, optionLabels, modelFamily }: {
   help: FieldHelpV2;
   value: unknown;
   options?: string[];
   optionLabels?: Record<string, string>;
+  modelFamily?: string;
 }) {
   const choices = help.options?.filter((option) => !options || options.includes(option.value));
   const hasDetails = choices?.some((option) => option.detail);
@@ -30,7 +31,18 @@ export function TrainingFieldHelpContent({ help, value, options, optionLabels }:
     <>
       <p className="training-field-help-summary">{help.summary}</p>
       <section className="training-field-help-recommendation">
-        <h3>建议</h3><HelpText paragraphs={help.recommendation.split("\n")} />
+        <h3>建议</h3>
+        <HelpText paragraphs={help.recommendation.split("\n")} />
+        {!!help.examples?.length && (
+          <dl className="training-field-help-examples" aria-label="参考配置">
+            {help.examples.map((item) => (
+              <div key={item.value}>
+                <dt><code>{item.value}</code></dt>
+                <dd>{item.label}</dd>
+              </div>
+            ))}
+          </dl>
+        )}
       </section>
       {!!choices?.length && <section className="training-field-help-section">
         <h3>选项怎么选</h3>
@@ -50,6 +62,23 @@ export function TrainingFieldHelpContent({ help, value, options, optionLabels }:
       {!!help.cautions?.length && <section className="training-field-help-section">
         <h3>注意</h3><ul>{help.cautions.map((text, index) => <li key={index}>{text}</li>)}</ul>
       </section>}
+      {!!help.constraints?.length && (
+        <section className="training-field-help-constraints">
+          <h3>适用限制</h3>
+          <ul>
+            {help.constraints.map((entry, index) => {
+              const item = typeof entry === "string" ? { text: entry } : entry;
+              const active = Boolean(modelFamily && item.families?.includes(modelFamily));
+              const muted = Boolean(modelFamily && item.families?.length && !active);
+              return (
+                <li key={index} data-active={active || undefined} data-muted={muted || undefined}>
+                  {item.text}
+                </li>
+              );
+            })}
+          </ul>
+        </section>
+      )}
       {!!help.advanced?.length && <details className="training-field-help-advanced">
         <summary>进阶</summary>
         {help.advanced.map((section) => <HelpSection key={section.title} {...section} />)}

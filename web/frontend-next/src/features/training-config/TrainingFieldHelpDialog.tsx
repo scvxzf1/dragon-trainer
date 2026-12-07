@@ -50,7 +50,7 @@ export function TrainingFieldHelpDialog({
         {unavailableReason && <dl className="training-field-help-unavailable"><dt>不可用原因</dt><dd>{unavailableReason}</dd></dl>}
         {help ? (
           <div className="training-field-help-content">
-            <TrainingFieldHelpContent help={help} value={value} options={options} optionLabels={optionLabels} />
+            <TrainingFieldHelpContent help={help} value={value} options={options} optionLabels={optionLabels} modelFamily={modelFamily} />
             {fieldKey === "blocks_to_swap" && <section className="training-field-help-section">
               <h3>实际模型结构</h3>
               <TrainingBlockInventory draft={draft} />

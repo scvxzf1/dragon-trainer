@@ -186,6 +186,75 @@
 }
 .training-field-help-recommendation h3 { margin: 0 0 6px; color: var(--accent); font-size: 14px; }
 .training-field-help-recommendation p { margin: 0; font-size: 14px; line-height: 1.7; white-space: pre-line; overflow-wrap: anywhere; }
+.training-field-help-examples {
+  margin: 10px 0 0;
+  padding-top: 10px;
+  border-top: 1px dashed color-mix(in srgb, var(--accent) 26%, var(--line));
+  display: grid;
+  gap: 6px;
+}
+.training-field-help-examples > div {
+  display: grid;
+  grid-template-columns: minmax(96px, auto) 1fr;
+  gap: 8px 12px;
+  align-items: baseline;
+}
+.training-field-help-examples dt {
+  margin: 0;
+}
+.training-field-help-examples dt code {
+  display: inline-block;
+  padding: 2px 7px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink);
+  background: var(--surface-subtle);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  overflow-wrap: anywhere;
+}
+.training-field-help-examples dd {
+  margin: 0;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+.training-field-help-constraints {
+  margin: 12px 0 4px;
+  padding: 12px 14px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+}
+.training-field-help-constraints h3 {
+  margin: 0 0 6px;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+}
+.training-field-help-constraints ul {
+  margin: 0;
+  padding-left: 16px;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.55;
+}
+.training-field-help-constraints li + li {
+  margin-top: 4px;
+}
+.training-field-help-constraints li[data-active="true"] {
+  color: var(--ink);
+  font-weight: 500;
+  list-style: none;
+  margin-left: -16px;
+  padding-left: 10px;
+  border-left: 2px solid var(--accent);
+}
+.training-field-help-constraints li[data-muted="true"] {
+  opacity: 0.68;
+}
 .training-field-help-section p + p, .training-field-help-recommendation p + p { margin-top: 10px; }
 .training-field-help-options { width: 100%; table-layout: fixed; border-collapse: collapse; font-size: 13px; }
 .training-field-help-options th, .training-field-help-options td {

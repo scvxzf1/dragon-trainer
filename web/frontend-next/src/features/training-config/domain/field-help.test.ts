@@ -41,6 +41,24 @@ describe("Next field help catalog", () => {
       for (const legacy of ["fill", "benefit", "cost", "risk", "recommend", "ps"]) {
         expect(Object.hasOwn(help, legacy), `${key}.${legacy}`).toBe(false);
       }
+      for (const example of help.examples ?? []) {
+        expect(example.value.trim(), `${key}.examples.value`).not.toBe("");
+        expect(example.label.trim(), `${key}.examples.label`).not.toBe("");
+      }
+      for (const constraint of help.constraints ?? []) {
+        if (typeof constraint === "string") {
+          expect(constraint.trim(), `${key}.constraints`).not.toBe("");
+        } else {
+          expect(constraint.text.trim(), `${key}.constraints.text`).not.toBe("");
+          if (constraint.families !== undefined) {
+            expect(Array.isArray(constraint.families), `${key}.constraints.families`).toBe(true);
+            expect(constraint.families.length, `${key}.constraints.families.length`).toBeGreaterThan(0);
+            for (const family of constraint.families) {
+              expect(family.trim(), `${key}.constraints.family`).not.toBe("");
+            }
+          }
+        }
+      }
     }
   });
 
