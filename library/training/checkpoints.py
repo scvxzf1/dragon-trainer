@@ -1163,6 +1163,7 @@ class CheckpointSaver:
         accelerator = self.accelerator
         if (
             args.save_every_n_steps is None
+            or args.save_every_n_steps <= 0
             or global_step % args.save_every_n_steps != 0
         ):
             return
@@ -1206,7 +1207,7 @@ class CheckpointSaver:
         """Epoch-cadence save. ``epoch`` is 0-indexed; saver writes ``epoch+1``."""
         args = self.args
         accelerator = self.accelerator
-        if args.save_every_n_epochs is None:
+        if args.save_every_n_epochs is None or args.save_every_n_epochs <= 0:
             return
         epoch_no = epoch + 1
         if epoch_no % args.save_every_n_epochs != 0:

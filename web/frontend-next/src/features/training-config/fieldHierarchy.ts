@@ -1,5 +1,5 @@
 import { normalizeBooleanConfigValue } from "./domain/config-field-types.js";
-import { normalizeModelFamily } from "./domain/model-family.js";
+import { modelFamilyCapability, normalizeModelFamily } from "./domain/model-family.js";
 import type { FieldAvailability } from "./fieldCatalog";
 import {
   sameTrainingValue,
@@ -65,6 +65,7 @@ const LOW_FREQ_ADVANCED_KEYS = new Set([
   "logging_dir",
   "use_cmmd",
   "block_swap_profile_jsonl",
+  "layer_start",
 ]);
 
 const PARENT_BY_CHILD: Record<string, string> = {
@@ -73,7 +74,6 @@ const PARENT_BY_CHILD: Record<string, string> = {
   min_rank: "use_ortho",
   alpha_rank_scale: "use_ortho",
   channel_scaling_alpha: "use_ortho",
-  layer_start: "use_ortho",
   reft_dim: "add_reft",
   reft_alpha: "add_reft",
   reft_layers: "add_reft",
@@ -81,8 +81,8 @@ const PARENT_BY_CHILD: Record<string, string> = {
   min_snr_gamma: "weighting_scheme",
   p2_gamma: "weighting_scheme",
   p2_k: "weighting_scheme",
-  sigmoid_scale: "weighting_scheme",
-  sigmoid_bias: "weighting_scheme",
+  sigmoid_scale: "timestep_sampling",
+  sigmoid_bias: "timestep_sampling",
   diff_output_preservation_class: "diff_output_preservation_trigger",
   qwen_sample_blocks_to_swap: "qwen_sample_swap_mode",
   nf4_dir1: "base_compute",
@@ -150,7 +150,14 @@ export function isScopeHiddenInApplicable(
     return true;
   }
   if (key === "v100_flash_stability" && family !== "anima" && strVal(draft[key], "off") === "off") return true;
-  if ((key === "compile_dynamic_seq" || key === "compile_seq_bands") && family !== "anima" && !boolVal(key, draft)) {
+  if (
+    key === "compile_dynamic_seq"
+    && modelFamilyCapability(family)?.ui_constraints?.compile_dynamic_seq === false
+    && !boolVal(key, draft)
+  ) {
+    return true;
+  }
+  if (key === "compile_seq_bands" && family !== "anima" && !boolVal(key, draft)) {
     return true;
   }
   if ((key === "krea2_attn_fp16" || key === "nf4_dir1") && family !== "krea2_raw" && !boolVal(key, draft)) {
@@ -175,7 +182,7 @@ function isChildConditionActive(
   if (PREVIEW_DEPENDENT_KEYS.has(key) && !previewActive) return false;
   if (key === "min_pixels") return boolVal("drop_lowres_images", draft);
   if (key === "dim_from_weights") return Boolean(strVal(draft.network_weights));
-  if (key === "min_rank" || key === "alpha_rank_scale" || key === "channel_scaling_alpha" || key === "layer_start") {
+  if (key === "min_rank" || key === "alpha_rank_scale" || key === "channel_scaling_alpha") {
     return boolVal("use_ortho", draft) || boolVal("use_timestep_mask", draft);
   }
   if (key === "reft_dim" || key === "reft_alpha" || key === "reft_layers") {
@@ -184,7 +191,9 @@ function isChildConditionActive(
   if (key === "discrete_flow_shift") return sampling === "shift" || sampling === "flux_shift";
   if (key === "min_snr_gamma") return weighting === "min_snr";
   if (key === "p2_gamma" || key === "p2_k") return weighting === "p2";
-  if (key === "sigmoid_scale" || key === "sigmoid_bias") return weighting === "logit_normal";
+  if (key === "sigmoid_scale" || key === "sigmoid_bias") {
+    return sampling === "sigmoid" || sampling === "shift" || sampling === "flux_shift";
+  }
   if (key === "diff_output_preservation_class") return Boolean(strVal(draft.diff_output_preservation_trigger));
   if (key === "nf4_dir1") return strVal(draft.base_compute, "bf16") === "nf4" || boolVal(key, draft);
   if (key === "krea2_attn_fp16") {

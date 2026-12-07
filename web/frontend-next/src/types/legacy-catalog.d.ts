@@ -78,6 +78,10 @@ declare module "*domain/model-family.js" {
     plain_lora_only?: boolean;
     supports_method_adapters?: boolean;
     supported_network_specs?: string[] | null;
+    ui_constraints?: {
+      compile_dynamic_seq?: boolean;
+      [key: string]: unknown;
+    };
   } | null;
   export function modelFamilyOptionSupported(
     key: string,

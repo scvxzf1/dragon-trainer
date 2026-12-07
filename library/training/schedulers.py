@@ -275,8 +275,8 @@ def get_scheduler_fix(args, optimizer: Optimizer, num_processes: int):
 
     def wrap_check_needless_num_warmup_steps(return_vals):
         if num_warmup_steps is not None and num_warmup_steps != 0:
-            raise ValueError(
-                f"{name} does not require `num_warmup_steps`. Set None or 0."
+            logger.warning(
+                f"{name} does not use `num_warmup_steps` (got {num_warmup_steps}); ignoring it."
             )
         return return_vals
 

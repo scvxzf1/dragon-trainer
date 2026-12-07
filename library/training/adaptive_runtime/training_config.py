@@ -99,10 +99,13 @@ def configuration_errors(config, *, world_size=1):
                 "network_module": "networks.lora_anima", "lora_adapter_kind": "lora",
                 "network_train_unet_only": True, "gradient_checkpointing": True,
                 "selective_checkpoint": "off", "block_swap_transfer_dtype": "bf16",
-                "block_swap_restore_mode": "foreach", "max_data_loader_n_workers": 0}
+                "max_data_loader_n_workers": 0}
     for name, value in required.items():
         if get(name, value) != value:
             errors.append(f"FP16/FP32 training requires {name}={value!r}")
+    swap_active = int(get("blocks_to_swap", 0) or 0) > 0 or bool(get("adaptive_oom_retry", False))
+    if swap_active and get("block_swap_restore_mode", "foreach") != "foreach":
+        errors.append("FP16/FP32 training requires block_swap_restore_mode='foreach'")
     attn_mode = str(get("attn_mode", "torch") or "torch").strip().lower()
     if family == "krea2_raw" and attn_mode != "torch":
         errors.append("Krea-2 FP16/FP32 training requires attn_mode='torch'")

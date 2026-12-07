@@ -110,12 +110,19 @@ def check_moss_training_contract(out, config):
     reject("router_source", str(_get(config, "router_source", "none") or "none").lower() != "none",
            "supports router_source=none only.")
     for key in (
-        "functional_loss_weight", "multiscale_loss_weight", "vr_loss_weight", "min_snr_gamma",
+        "functional_loss_weight", "multiscale_loss_weight", "vr_loss_weight",
         "velocity_direction_loss_weight", "prior_preservation_weight", "inverted_mask_prior_weight",
-        "p2_gamma", "balance_loss_weight", "fera_fecl_weight", "contrastive_loss_weight",
+        "balance_loss_weight", "fera_fecl_weight", "contrastive_loss_weight",
         "num_registers", "channel_scaling_alpha",
     ):
         reject(key, _number(_get(config, key)) != 0, f"does not support {key}; set it to 0.")
+    weighting_scheme = str(_get(config, "weighting_scheme", "none") or "none").strip().lower()
+    if weighting_scheme == "min_snr":
+        reject("min_snr_gamma", _number(_get(config, "min_snr_gamma")) != 0,
+               "does not support min_snr_gamma; set it to 0.")
+    if weighting_scheme == "p2":
+        reject("p2_gamma", _number(_get(config, "p2_gamma")) != 0,
+               "does not support p2_gamma; set it to 0.")
     reject("step_expert_K", _number(_get(config, "step_expert_K"), 0) > 1,
            "supports a single plain LoRA expert only.")
     for key in ("layer_start", "layer_end", "t_min", "t_max", "nf4_prequantized_path"):

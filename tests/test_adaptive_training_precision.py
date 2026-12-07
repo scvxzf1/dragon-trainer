@@ -49,11 +49,23 @@ def test_cli_opt_in_and_dtype_defaults():
     {"auto_block_swap": True}, {"use_moe_style": "shared_A"}, {"network_args": ["x=y"]},
     {"attn_mode": "flash"}, {"sample_every_n_steps": 20}, {"network_train_unet_only": False},
     {"adaptive_loss_scale": float("nan")}, {"adaptive_loss_scale": 1},
-    {"adaptive_fp32_modules": "wrong"}, {"block_swap_restore_mode": "slab"},
+    {"adaptive_fp32_modules": "wrong"}, {"blocks_to_swap": 2, "block_swap_restore_mode": "slab"},
 ])
 def test_unsupported_training_contract_fails_closed(change):
     with pytest.raises(ValueError):
         require_training_contract(args(**change))
+
+
+def test_fp16_fp32_allows_slab_restore_without_swap_or_retry():
+    assert configuration_errors(args(blocks_to_swap=0, block_swap_restore_mode="slab")) == []
+    retry_errors = configuration_errors(args(
+        blocks_to_swap=0,
+        adaptive_oom_retry=True,
+        seed=42,
+        gradient_accumulation_steps=1,
+        block_swap_restore_mode="slab",
+    ))
+    assert any("block_swap_restore_mode" in msg for msg in retry_errors)
 
 
 def test_single_process_contract():

@@ -41,7 +41,6 @@ const COMPILE_CHILD_KEYS = new Set([
     'compile_seq_bands',
     'activation_memory_budget',
     'use_custom_down_autograd',
-    'debug_finite_checks',
 ]);
 
 const BLOCK_SWAP_CHILD_KEYS = new Set([

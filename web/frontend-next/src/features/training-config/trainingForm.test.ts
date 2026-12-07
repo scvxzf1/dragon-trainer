@@ -19,6 +19,10 @@ import {
   fieldsForConfig,
   filterTrainingFields,
 } from "./fieldCatalog";
+import {
+  isScopeHiddenInApplicable,
+  partitionClusterFields,
+} from "./fieldHierarchy";
 import { displayConfigValue } from "./domain/config-values.js";
 import {
   CONFIG_FIELD_CATALOG,
@@ -599,5 +603,38 @@ describe("training config form domain", () => {
       .toMatchObject({ visible: true, enabled: true });
     expect(fieldAvailability("qwen_text_encoder_cache_policy", { model_family: "anima" }, "lora"))
       .toMatchObject({ visible: false, enabled: false, code: "qwen-cache-family" });
+  });
+
+  it("keeps debug_finite_checks, layer_start, qwen compile_dynamic_seq, and sigmoid hierarchy accurate", () => {
+    expect(fieldAvailability("debug_finite_checks", { model_family: "anima", torch_compile: false }, "lora"))
+      .toMatchObject({ visible: true, enabled: true });
+
+    expect(fieldAvailability("layer_start", { model_family: "anima", use_ortho: false, use_timestep_mask: false }, "lora"))
+      .toMatchObject({ visible: true, enabled: true });
+
+    const qwenField = fieldsForConfig({ model_family: "qwen_image_2_1", compile_dynamic_seq: false })
+      .find((field) => field.key === "compile_dynamic_seq")!;
+    const krea2Field = fieldsForConfig({ model_family: "krea2_raw", compile_dynamic_seq: false })
+      .find((field) => field.key === "compile_dynamic_seq")!;
+    expect(isScopeHiddenInApplicable(qwenField, { model_family: "qwen_image_2_1", compile_dynamic_seq: false }, { model_family: "qwen_image_2_1", compile_dynamic_seq: false }))
+      .toBe(false);
+    expect(isScopeHiddenInApplicable(krea2Field, { model_family: "krea2_raw", compile_dynamic_seq: false }, { model_family: "krea2_raw", compile_dynamic_seq: false }))
+      .toBe(true);
+
+    const scheduleFields = fieldsForConfig({
+      timestep_sampling: "sigmoid",
+      weighting_scheme: "none",
+      sigmoid_scale: 1.0,
+      sigmoid_bias: 0.0,
+    }).filter((field) => ["timestep_sampling", "weighting_scheme", "sigmoid_scale", "sigmoid_bias"].includes(field.key));
+    const draft = { timestep_sampling: "sigmoid", weighting_scheme: "none", sigmoid_scale: 1.0, sigmoid_bias: 0.0 };
+    const partition = partitionClusterFields(scheduleFields, {
+      draft,
+      baseline: draft,
+      ownKeys: new Set(),
+      getAvailability: (key) => fieldAvailability(key, draft, "lora"),
+    });
+    const tsItem = partition.items.find((item) => item.field.key === "timestep_sampling")!;
+    expect(tsItem.children.map((child) => child.key)).toEqual(["sigmoid_scale", "sigmoid_bias"]);
   });
 });

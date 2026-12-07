@@ -239,3 +239,21 @@ def test_get_scheduler_fix_supports_constant_with_warmup():
         lrs.append(scheduler.get_last_lr()[0])
 
     assert lrs == pytest.approx([0.0, 0.5, 1.0, 1.0, 1.0, 1.0])
+
+
+def test_get_scheduler_fix_constant_ignores_nonzero_warmup_with_warning(caplog):
+    pytest.importorskip("transformers")
+    import logging
+
+    opt = _optimizer()
+    args = _optimizer_args(
+        lr_scheduler="constant",
+        lr_warmup_steps=0.05,
+        max_train_steps=100,
+    )
+
+    with caplog.at_level(logging.WARNING):
+        scheduler = get_scheduler_fix(args, opt, num_processes=1)
+
+    assert scheduler is not None
+    assert "ignoring it" in caplog.text
