@@ -59,6 +59,32 @@ def test_runtime_preview_and_permanent_cleanup_are_confirmed(tmp_path: Path, mon
     assert not target.exists()
 
 
+def test_runtime_nested_generated_file_can_be_cleaned(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    service, runs, _ = _service(tmp_path, monkeypatch)
+    runtime = _runtime_dir(runs)
+    output = runtime / "training_output"
+    weight = output / "nested.safetensors"
+    weight.write_bytes(b"generated")
+
+    preview = service.preview_cleanup("training-runs", ["run-a/training_output/nested.safetensors"])
+    assert preview["blocked"] == []
+    result = service.cleanup(
+        "training-runs", ["run-a/training_output/nested.safetensors"],
+        ["run-a/training_output/nested.safetensors"], preview["plan_revision"], True,
+    )
+    assert result["deleted"] == ["run-a/training_output/nested.safetensors"]
+    assert not weight.exists()
+
+
+def test_list_roots_exposes_disk_capacity(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    service, _, _ = _service(tmp_path, monkeypatch)
+    for include_scan in (False, True):
+        roots = service.list_roots(include_scan=include_scan)["roots"]
+        root = next(item for item in roots if item["id"] == "training-runs")
+        assert root["disk"] is not None
+        assert set(root["disk"]) == {"total_bytes", "used_bytes", "free_bytes", "device_id"}
+
+
 def test_cleanup_rejects_non_runtime_and_symlink_entries(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     service, runs, _ = _service(tmp_path, monkeypatch)
     (runs / "ordinary").mkdir()

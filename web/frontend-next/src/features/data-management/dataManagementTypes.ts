@@ -16,6 +16,7 @@ export type DataEntry = {
 
 export type DataRoot = {
   id: string;
+  disk?: { device_id: string; total_bytes: number; used_bytes: number; free_bytes: number } | null;
   label: string;
   path: string;
   access: DataAccess;

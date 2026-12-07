@@ -60,6 +60,30 @@ def _decisions(response: dict, unit_rel: str) -> dict[str, str]:
     return {item["name"]: item["action"] for item in group["items"]}
 
 
+def test_named_checkpoint_roles_and_encoder_cache_files_are_classified():
+    for name in (
+        "lora_best_step1000.safetensors", "model_final_step500.safetensors",
+        "ema_step200.safetensors", "last_epoch5.safetensors",
+    ):
+        assert classify_file(name)[0] == "final_weight"
+    for name in (
+        "img_anima_te.safetensors", "img_anima_pe.safetensors",
+        "img_moss_image_te_nf4.safetensors", "img_moss_image_te_bf16.safetensors",
+    ):
+        assert classify_file(name)[0] == "data_cache"
+
+
+def test_training_runs_root_scope_accepts_empty_root_and_rejects_unmarked_dirs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    service, runs = _service(tmp_path, monkeypatch)
+    response = service.preview("training-runs", ["."], {})
+    assert response["groups"] == []
+    assert response["summary"]["delete_count"] == 0
+
+    (runs / "ordinary").mkdir()
+    with pytest.raises(DataManagementError, match="runtime 标记"):
+        service.preview("training-runs", ["ordinary"], {})
+
+
 def test_progress_parsing_is_natural_and_date_safe():
     assert progress_of("anima-no-ckpt-step1500.safetensors") == 1500
     assert progress_of("anima-no-ckpt-step1500-step00001000.safetensors") == 1000
@@ -505,12 +529,12 @@ def test_directory_content_change_after_plan_is_rejected(tmp_path: Path, monkeyp
     assert weight.read_bytes() == b"new-value-after-plan"
 
 
-def test_fingerprint_scan_failure_fails_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+def test_tree_snapshot_failure_fails_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     service, runs = _service(tmp_path, monkeypatch)
     unit = _unit(runs, "exp/ckpt/lora")
     _checkpoint(unit, "lora", 100)
     state = unit / "lora-step00000100-state"
-    monkeypatch.setattr(service.base, "_fingerprint_tree", lambda _path: (_ for _ in ()).throw(OSError("denied")))
+    monkeypatch.setattr(service.base, "_snapshot_tree", lambda _path: (_ for _ in ()).throw(OSError("denied")))
 
     response = service.preview("project-output", ["runs/exp"], {"mode": "delete_all_checkpoints"})
     assert response["summary"]["delete_count"] == 0

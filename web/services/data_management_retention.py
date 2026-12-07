@@ -164,6 +164,10 @@ def _is_analysis_dir(name: str) -> bool:
     return name.casefold() in ANALYSIS_DIR_NAMES
 
 
+def _is_encoder_cache_file(name: str) -> bool:
+    return bool(re.search(r"_(?:te|pe)(?:_(?:nf4|bf16))?\.safetensors$", name))
+
+
 def _is_cache_path(name: str, directory_parts: tuple[str, ...]) -> bool:
     if any(part.casefold() in CACHE_DIR_NAMES for part in directory_parts):
         return True
@@ -179,10 +183,12 @@ def _is_analysis_path(name: str, directory_parts: tuple[str, ...]) -> bool:
 
 def classify_file(name: str, directory_parts: tuple[str, ...] = ()) -> tuple[str, int | None]:
     """Classify a regular file into a retention role."""
+    lowered = name.casefold()
+    if _is_encoder_cache_file(lowered):
+        return ROLE_CACHE, None
     ext = _extension(name)
     if ext in PROTECTED_EXTS:
         return ROLE_PROTECTED, None
-    lowered = name.casefold()
     if _is_state_file(lowered):
         return ROLE_STATE, None
     if ext in CACHE_EXTS:
@@ -196,6 +202,9 @@ def classify_file(name: str, directory_parts: tuple[str, ...] = ()) -> tuple[str
     if ext in ANALYSIS_EXTS:
         return ROLE_ANALYSIS, None
     if ext in WEIGHT_EXTS:
+        stem = os.path.splitext(lowered)[0]
+        if re.search(r"(?:^|[_ .-])(final|best|last|ema)(?:[_ .-]|$)", stem):
+            return ROLE_FINAL, None
         progress = progress_of(name)
         if progress is None:
             return ROLE_FINAL, None
@@ -378,7 +387,8 @@ def _atomic_dir_stats(path: Path, budget: _Budget, *, state_bundle: bool = False
     return total, has_foreign
 
 
-def _cache_dir_stats(path: Path, budget: _Budget, allowed_exts: frozenset[str]) -> tuple[int, bool]:
+def _cache_dir_stats(path: Path, budget: _Budget, allowed_exts: frozenset[str],
+                     *, allow_encoder_cache: bool = False) -> tuple[int, bool]:
     """Inspect cache/tensor directories with an allow-list of disposable files."""
     total = 0
     has_foreign = False
@@ -399,7 +409,8 @@ def _cache_dir_stats(path: Path, budget: _Budget, allowed_exts: frozenset[str]) 
                     has_foreign = True
                     continue
                 total += int(info.st_size)
-                if _extension(child.name) not in allowed_exts:
+                if (_extension(child.name) not in allowed_exts
+                        and not (allow_encoder_cache and _is_encoder_cache_file(child.name.casefold()))):
                     has_foreign = True
     except OSError:
         has_foreign = True
@@ -451,7 +462,9 @@ def scan_scope(scope: list[tuple[str, Path]]) -> tuple[list[Record], dict[str, A
                         budget.files += 1
                         role = ROLE_CACHE if _is_cache_dir(child.name) else ROLE_ANALYSIS
                         allowed_exts = CACHE_EXTS if role == ROLE_CACHE else CACHE_EXTS | ANALYSIS_EXTS
-                        size, foreign = _cache_dir_stats(Path(child.path), budget, allowed_exts)
+                        size, foreign = _cache_dir_stats(
+                            Path(child.path), budget, allowed_exts, allow_encoder_cache=role == ROLE_CACHE
+                        )
                         records.append(Record(child_rel, child.name, "directory", role,
                                               size, int(info.st_mtime_ns), None, rel, foreign))
                         continue
@@ -822,8 +835,29 @@ class DataManagementRetentionService:
             raise DataManagementError(f"一次最多处理 {MAX_SCOPE_DIRS} 个目录", 400)
         resolved: list[tuple[str, Path]] = []
         seen: set[str] = set()
+        expanded_root = False
         for value in dirs:
+            normalized_value = value.strip() if isinstance(value, str) else None
+            if normalized_value in {".", ""} and root_id == "training-runs":
+                if "." in seen:
+                    raise DataManagementError("目录不能重复", 400)
+                expanded_root = True
+                root_path = spec["path"]
+                try:
+                    children = sorted(root_path.iterdir(), key=lambda child: child.name.casefold())
+                except FileNotFoundError:
+                    children = []
+                except OSError as exc:
+                    raise DataManagementError("训练运行目录暂时不可用", 503) from exc
+                runtime_dirs = [child for child in children if not child.is_symlink() and child.is_dir() and self.base._is_runtime_dir(child)]
+                resolved.extend((child.name, child) for child in runtime_dirs)
+                seen.add(".")
+                continue
             path, normalized = self.base._resolve_path(spec, value, allow_root=False)
+            if root_id == "training-runs":
+                top = spec["path"] / normalized.split("/", 1)[0]
+                if top.is_symlink() or not self.base._is_runtime_dir(top):
+                    raise DataManagementError("该目录缺少 WebUI runtime 标记", 403)
             if normalized in seen:
                 raise DataManagementError("目录不能重复", 400)
             seen.add(normalized)
@@ -841,6 +875,8 @@ class DataManagementRetentionService:
             if not any(other != rel and rel.startswith(other + "/") for other in seen)
         ]
         if not filtered:
+            if expanded_root:
+                return spec, []
             raise DataManagementError("选择的目录互相嵌套，请只保留最外层目录", 400)
         return spec, filtered
 

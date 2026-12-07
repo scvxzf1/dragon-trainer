@@ -213,10 +213,8 @@ class DataManagementService:
             kind = "other"
         item.update(kind=kind, size_bytes=info.st_size if kind == "file" else None,
                     modified_at=self._modified_at(info.st_mtime), status="ready")
-        root_id = spec["id"]
-        if not direct and root_id not in {"project-output", "postprocessed-dataset"}:
-            item["cleanup_reason"] = "只允许清理固定根目录的直接子项"
-            return item
+        self._apply_entry_policy(item, path, spec, direct=direct)
+        return item
         access = spec["access"]
         if access != "cleanup":
             item["cleanup_reason"] = "该根目录仅允许查看"
@@ -227,15 +225,27 @@ class DataManagementService:
         elif root_id in {"project-output", "postprocessed-dataset"}:
             item.update(cleanup_allowed=True, cleanup_reason="项目生成数据可永久删除")
         elif root_id == "training-runs":
-            if kind != "directory":
+            if nested_runtime:
+                item.update(cleanup_allowed=True, cleanup_reason="WebUI runtime 内生成数据可永久删除")
+            elif kind != "directory":
                 item["cleanup_reason"] = "训练运行目录只允许清理目录"
-            elif self._is_runtime_dir(path):
+            elif direct and self._is_runtime_dir(path):
                 item.update(cleanup_allowed=True, cleanup_reason="WebUI runtime 目录可永久删除")
             else:
                 item["cleanup_reason"] = "缺少 WebUI runtime 标记"
         else:
             item["cleanup_reason"] = "该根目录仅允许查看"
         return item
+
+    def _is_nested_in_runtime_dir(self, path: Path, root: Path) -> bool:
+        try:
+            relative = path.relative_to(root)
+        except ValueError:
+            return False
+        if len(relative.parts) < 2:
+            return False
+        runtime_root = root / relative.parts[0]
+        return not runtime_root.is_symlink() and self._is_runtime_dir(runtime_root)
 
     @staticmethod
     def _is_runtime_dir(path: Path) -> bool:
@@ -397,9 +407,16 @@ class DataManagementService:
         item.update(cleanup_allowed=False, cleanup_reason="仅允许查看")
         kind = item["kind"]
         root_id = spec["id"]
+        root = spec.get("path")
+        nested_runtime = (
+            root_id == "training-runs" and isinstance(root, Path)
+            and self._is_nested_in_runtime_dir(path, root.resolve())
+        )
         if item["status"] != "ready":
             item["cleanup_reason"] = "条目状态暂时不可用"
-        elif not direct and root_id not in {"project-output", "postprocessed-dataset"}:
+        elif not direct and root_id not in {"project-output", "postprocessed-dataset"} and not (
+            nested_runtime
+        ):
             item["cleanup_reason"] = "只允许清理固定根目录的直接子项"
         elif spec["access"] != "cleanup":
             item["cleanup_reason"] = "该根目录仅允许查看"
@@ -409,9 +426,11 @@ class DataManagementService:
             item["cleanup_reason"] = "不支持清理特殊文件"
         elif root_id in {"project-output", "postprocessed-dataset"}:
             item.update(cleanup_allowed=True, cleanup_reason="项目生成数据可永久删除")
+        elif root_id == "training-runs" and not direct and nested_runtime:
+            item.update(cleanup_allowed=True, cleanup_reason="WebUI runtime 内生成数据可永久删除")
         elif root_id == "training-runs" and kind != "directory":
             item["cleanup_reason"] = "训练运行目录只允许清理目录"
-        elif root_id == "training-runs" and self._is_runtime_dir(path):
+        elif root_id == "training-runs" and direct and self._is_runtime_dir(path):
             item.update(cleanup_allowed=True, cleanup_reason="WebUI runtime 目录可永久删除")
         elif root_id == "training-runs":
             item["cleanup_reason"] = "缺少 WebUI runtime 标记"
@@ -460,7 +479,7 @@ class DataManagementService:
             and str(getattr(training, "status", "") or "").strip().lower() in ACTIVE_TRAINING_STATES
         )
         for entry in guarded:
-            reason = by_path.get(str(entry["name"]))
+            reason = by_path.get(str(entry["relative_path"]))
             if reason:
                 entry["cleanup_allowed"] = False
                 entry["cleanup_reason"] = reason
@@ -472,11 +491,26 @@ class DataManagementService:
     def _refresh_requested(refresh: Any) -> bool:
         return refresh is True or (isinstance(refresh, str) and refresh.strip().lower() in {"1", "true", "yes", "on"})
 
+    @staticmethod
+    def _disk_usage(path: Path | None) -> dict[str, Any] | None:
+        if not isinstance(path, Path):
+            return None
+        try:
+            probe = path
+            while not probe.exists() and probe != probe.parent:
+                probe = probe.parent
+            usage = shutil.disk_usage(probe)
+            return {"total_bytes": int(usage.total), "used_bytes": int(usage.used), "free_bytes": int(usage.free),
+                    "device_id": str(probe.stat().st_dev)}
+        except OSError:
+            return None
+
     def _unscanned_root(self, spec: dict[str, Any]) -> dict[str, Any]:
         path = spec["path"]
         return {
             "id": spec["id"], "label": spec["label"],
             "path": self._display_path(path) if isinstance(path, Path) else "",
+            "disk": self._disk_usage(path),
             "access": spec["access"],
             "size_bytes": None, "size_state": "pending",
             "file_count": None, "directory_count": None,
@@ -506,6 +540,7 @@ class DataManagementService:
             roots.append({
                 "id": spec["id"], "label": spec["label"],
                 "path": self._display_path(path) if isinstance(path, Path) else "",
+                "disk": self._disk_usage(path),
                 "access": spec["access"],
                 "size_bytes": scan["size_bytes"], "size_state": scan["size_state"],
                 "file_count": scan["file_count"], "directory_count": scan["directory_count"],
@@ -565,13 +600,30 @@ class DataManagementService:
 
     def _active_blockers(self, targets: list[Path], root_id: str, *, inspect_unknown: bool = True) -> list[dict[str, str]]:
         blocked: list[dict[str, str]] = []
+        try:
+            if root_id == "project-output":
+                root = self._project_root() / "output"
+            elif root_id == "training-runs":
+                root = self._resolve_output_root()
+            elif root_id == "postprocessed-dataset":
+                root = self._project_root() / "post_image_dataset"
+            else:
+                root = None
+        except (DataManagementError, OSError, RuntimeError, ValueError):
+            root = None
+
+        def relative(target: Path) -> str:
+            try:
+                return target.relative_to(root).as_posix() if isinstance(root, Path) else target.name
+            except ValueError:
+                return target.name
         training = self.app.get("training_service") if self.app is not None else None
         if training is None and inspect_unknown:
-            blocked.extend({"relative_path": target.name, "reason": "训练服务不可用，无法确认当前任务或队列引用"} for target in targets)
+            blocked.extend({"relative_path": relative(target), "reason": "训练服务不可用，无法确认当前任务或队列引用"} for target in targets)
         if training is not None:
             state = str(getattr(training, "status", "") or "").strip().lower()
             if root_id == "postprocessed-dataset" and state not in {"", "idle", "stopped", "finished", "failed"}:
-                blocked.extend({"relative_path": target.name, "reason": "训练或预处理正在使用数据目录，已阻止清理"} for target in targets)
+                blocked.extend({"relative_path": relative(target), "reason": "训练或预处理正在使用数据目录，已阻止清理"} for target in targets)
             current_paths: list[Path] = []
             current_paths.extend(self._known_paths(getattr(training, "current_task_dir", None)))
             current_paths.extend(self._known_paths(getattr(training, "current_output_dir", None)))
@@ -581,9 +633,9 @@ class DataManagementService:
                     current_paths.extend(self._known_paths(runtime.get(key)))
             for target in targets:
                 if any(self._same_or_nested(target, path) for path in current_paths):
-                    blocked.append({"relative_path": target.name, "reason": "当前训练任务或 runtime 目录正在使用"})
+                    blocked.append({"relative_path": relative(target), "reason": "当前训练任务或 runtime 目录正在使用"})
             if root_id == "training-runs" and state in ACTIVE_TRAINING_STATES and not current_paths:
-                blocked.extend({"relative_path": target.name, "reason": "当前训练状态活跃，无法可靠确认运行目录"} for target in targets)
+                blocked.extend({"relative_path": relative(target), "reason": "当前训练状态活跃，无法可靠确认运行目录"} for target in targets)
 
             queue_items: list[dict[str, Any]] = []
             queue_inspection_failed = False
@@ -598,7 +650,7 @@ class DataManagementService:
             else:
                 queue_inspection_failed = True
             if queue_inspection_failed and inspect_unknown:
-                blocked.extend({"relative_path": target.name, "reason": "无法可靠读取训练队列引用"} for target in targets)
+                blocked.extend({"relative_path": relative(target), "reason": "无法可靠读取训练队列引用"} for target in targets)
             for item in queue_items:
                 if not isinstance(item, dict) or str(item.get("state") or item.get("status") or "").lower() not in {"queued", "running"}:
                     continue
@@ -608,19 +660,19 @@ class DataManagementService:
                     item_paths.extend(self._known_paths(runtime_info.get(key)))
                     item_paths.extend(self._known_paths(item.get(key)))
                 if root_id == "postprocessed-dataset" and not item_paths and inspect_unknown:
-                    blocked.extend({"relative_path": target.name, "reason": "等待或运行中的队列项无法可靠确认数据目录引用"} for target in targets)
+                    blocked.extend({"relative_path": relative(target), "reason": "等待或运行中的队列项无法可靠确认数据目录引用"} for target in targets)
                 for target in targets:
                     if any(self._same_or_nested(target, path) for path in item_paths):
-                        blocked.append({"relative_path": target.name, "reason": "等待或运行中的队列项仍引用该 runtime 目录"})
+                        blocked.append({"relative_path": relative(target), "reason": "等待或运行中的队列项仍引用该 runtime 目录"})
 
         image_test = self.app.get("image_test_service") if self.app is not None else None
         if image_test is not None and str(getattr(image_test, "status", "") or "").lower() == "running":
             image_paths = self._known_paths(getattr(image_test, "output_dir", None))
             if not image_paths:
-                blocked.extend({"relative_path": target.name, "reason": "生图测试目录不可确认"} for target in targets)
+                blocked.extend({"relative_path": relative(target), "reason": "生图测试目录不可确认"} for target in targets)
             for target in targets:
                 if any(self._same_or_nested(target, path) for path in image_paths):
-                    blocked.append({"relative_path": target.name, "reason": "生图测试正在使用该目录"})
+                    blocked.append({"relative_path": relative(target), "reason": "生图测试正在使用该目录"})
 
         tagging = self.app.get("tagging_service") if self.app is not None else None
         jobs = getattr(getattr(tagging, "jobs", None), "jobs", None) if tagging is not None else None
@@ -636,7 +688,7 @@ class DataManagementService:
                 if paths:
                     for target in targets:
                         if any(self._same_or_nested(target, path) for path in paths):
-                            blocked.append({"relative_path": target.name, "reason": "打标任务正在使用该目录"})
+                            blocked.append({"relative_path": relative(target), "reason": "打标任务正在使用该目录"})
                 elif root_id == "postprocessed-dataset":
                     active_tagging_unknown = True
         elif tagging is not None and root_id == "postprocessed-dataset" and inspect_unknown:
@@ -644,7 +696,7 @@ class DataManagementService:
             # external/embedded implementation; fail closed for dataset cleanup.
             active_tagging_unknown = True
         if active_tagging_unknown:
-            blocked.extend({"relative_path": target.name, "reason": "打标任务正在运行，无法可靠确认数据目录"} for target in targets)
+            blocked.extend({"relative_path": relative(target), "reason": "打标任务正在运行，无法可靠确认数据目录"} for target in targets)
         unique: dict[tuple[str, str], dict[str, str]] = {}
         for item in blocked:
             unique[(item["relative_path"], item["reason"])] = item
@@ -693,62 +745,16 @@ class DataManagementService:
                 except OSError:
                     entry.update(status="unavailable", cleanup_allowed=False,
                                  cleanup_reason="条目状态暂时不可用")
-            if entry["kind"] == "directory" and entry["status"] == "ready":
+            if entry["status"] == "ready" and entry["cleanup_allowed"] and entry["kind"] in {"directory", "file"}:
                 try:
-                    size = files = directories = 0
-                    latest_mtime_ns = int(target_stat.st_mtime_ns) if target_stat is not None else 0
-                    mtime_sum_ns = latest_mtime_ns
-                    ctime_sum_ns = int(target_stat.st_ctime_ns) if target_stat is not None else 0
-                    pending = [candidate]
-                    while pending:
-                        current = pending.pop()
-                        with os.scandir(current) as children:
-                            for child in children:
-                                info = child.stat(follow_symlinks=False)
-                                latest_mtime_ns = max(latest_mtime_ns, int(info.st_mtime_ns))
-                                mtime_sum_ns += int(info.st_mtime_ns)
-                                ctime_sum_ns += int(info.st_ctime_ns)
-                                if stat.S_ISLNK(info.st_mode):
-                                    continue
-                                if stat.S_ISREG(info.st_mode):
-                                    size += info.st_size
-                                    files += 1
-                                elif stat.S_ISDIR(info.st_mode):
-                                    directories += 1
-                                    pending.append(Path(child.path))
-                    entry.update(size_bytes=size, file_count=files, directory_count=directories)
-                    target_states.append((name, {
-                        "file_count": files,
-                        "directory_count": directories,
-                        "size_bytes": size,
-                        "latest_mtime_ns": latest_mtime_ns,
-                        "mtime_sum_ns": mtime_sum_ns,
-                        "ctime_sum_ns": ctime_sum_ns,
-                        "dev": int(target_stat.st_dev) if target_stat is not None else 0,
-                        "ino": int(target_stat.st_ino) if target_stat is not None else 0,
-                        "mode": int(target_stat.st_mode) if target_stat is not None else 0,
-                        "top_ctime_ns": int(target_stat.st_ctime_ns) if target_stat is not None else 0,
-                        "top_size": int(target_stat.st_size) if target_stat is not None else 0,
-                        "tree_hash": self._fingerprint_tree(candidate),
-                    }))
+                    snapshot = self._snapshot_tree(candidate)
+                    if entry["kind"] == "directory":
+                        entry.update(size_bytes=snapshot["size_bytes"], file_count=snapshot["file_count"],
+                                     directory_count=snapshot["directory_count"])
+                    target_states.append((name, snapshot))
                 except OSError:
                     entry.update(status="unavailable", cleanup_allowed=False,
                                  cleanup_reason="删除前目录签名不可用")
-            elif target_stat is not None and entry["kind"] == "file":
-                target_states.append((name, {
-                    "file_count": 1,
-                    "directory_count": 0,
-                    "size_bytes": int(target_stat.st_size),
-                    "latest_mtime_ns": int(target_stat.st_mtime_ns),
-                    "mtime_sum_ns": int(target_stat.st_mtime_ns),
-                    "ctime_sum_ns": int(target_stat.st_ctime_ns),
-                    "dev": int(target_stat.st_dev),
-                    "ino": int(target_stat.st_ino),
-                    "mode": int(target_stat.st_mode),
-                    "top_ctime_ns": int(target_stat.st_ctime_ns),
-                    "top_size": int(target_stat.st_size),
-                    "tree_hash": self._fingerprint_tree(candidate),
-                }))
             if entry["status"] == "missing":
                 blocked.append({"relative_path": name, "reason": "条目不存在"})
                 continue
@@ -799,13 +805,19 @@ class DataManagementService:
                 "target_states": dict(target_states), "blocked": blocked, "plan_revision": plan_revision}
 
     @staticmethod
-    def _fingerprint_tree(path: Path) -> str:
-        """Hash a no-follow tree manifest for plan-to-delete change detection."""
+    def _snapshot_tree(path: Path) -> dict[str, Any]:
+        """Collect a no-follow tree signature and cleanup statistics in one walk."""
         tokens: list[str] = []
-        stack: list[tuple[Path, str]] = [(path, ".")]
+        root_info = path.lstat()
+        file_count = 1 if stat.S_ISREG(root_info.st_mode) else 0
+        directory_count = 0
+        size_bytes = int(root_info.st_size) if file_count else 0
+        latest_mtime_ns = int(root_info.st_mtime_ns)
+        mtime_sum_ns = latest_mtime_ns
+        ctime_sum_ns = int(root_info.st_ctime_ns)
+        stack: list[tuple[Path, str, os.stat_result]] = [(path, ".", root_info)]
         while stack:
-            current, relative = stack.pop()
-            info = current.lstat()
+            current, relative, info = stack.pop()
             tokens.append(
                 f"{relative}:{info.st_dev}:{info.st_ino}:{info.st_mode}:{info.st_size}:"
                 f"{info.st_mtime_ns}:{info.st_ctime_ns}"
@@ -814,16 +826,35 @@ class DataManagementService:
                 continue
             with os.scandir(current) as children:
                 for child in children:
-                    child_rel = f"{relative}/{child.name}" if relative != "." else child.name
                     child_info = child.stat(follow_symlinks=False)
+                    child_rel = f"{relative}/{child.name}" if relative != "." else child.name
+                    latest_mtime_ns = max(latest_mtime_ns, int(child_info.st_mtime_ns))
+                    mtime_sum_ns += int(child_info.st_mtime_ns)
+                    ctime_sum_ns += int(child_info.st_ctime_ns)
                     if stat.S_ISDIR(child_info.st_mode):
-                        stack.append((Path(child.path), child_rel))
+                        directory_count += 1
+                        stack.append((Path(child.path), child_rel, child_info))
                     else:
                         tokens.append(
                             f"{child_rel}:{child_info.st_dev}:{child_info.st_ino}:{child_info.st_mode}:"
                             f"{child_info.st_size}:{child_info.st_mtime_ns}:{child_info.st_ctime_ns}"
                         )
-        return hashlib.sha256("\n".join(sorted(tokens)).encode("utf-8")).hexdigest()
+                        if stat.S_ISREG(child_info.st_mode):
+                            file_count += 1
+                            size_bytes += int(child_info.st_size)
+        return {
+            "file_count": file_count, "directory_count": directory_count, "size_bytes": size_bytes,
+            "latest_mtime_ns": latest_mtime_ns, "mtime_sum_ns": mtime_sum_ns,
+            "ctime_sum_ns": ctime_sum_ns, "dev": int(root_info.st_dev), "ino": int(root_info.st_ino),
+            "mode": int(root_info.st_mode), "top_ctime_ns": int(root_info.st_ctime_ns),
+            "top_size": int(root_info.st_size),
+            "tree_hash": hashlib.sha256("\n".join(sorted(tokens)).encode("utf-8")).hexdigest(),
+        }
+
+    @classmethod
+    def _fingerprint_tree(cls, path: Path) -> str:
+        """Hash a no-follow tree manifest for plan-to-delete change detection."""
+        return str(cls._snapshot_tree(path)["tree_hash"])
 
     def _revalidate_target(self, spec: dict[str, Any], target: Path,
                            expected: dict[str, Any] | None = None) -> None:
@@ -875,7 +906,7 @@ class DataManagementService:
                 if not target.exists():
                     missing.append(item["relative_path"])
                     continue
-                if plan["spec"]["id"] == "training-runs":
+                if plan["spec"]["id"] == "training-runs" and len(Path(item["relative_path"]).parts) == 1:
                     from library.cache_pool.gc import safe_rmtree_run_dir
 
                     safe_rmtree_run_dir(target)
