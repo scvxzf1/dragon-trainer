@@ -122,6 +122,7 @@ export const FIELD_LABEL_ZH = {
     ip_scale: 'IP 条件强度',
     iterations: 'SPD 迭代步数',
     keep_tokens: '保留 Token 数',
+    keep_tokens_separator: '固定前缀分隔符',
     learning_rate: '学习率',
     log_every_n_steps: '日志记录间隔',
     log_with: '日志后端',

@@ -225,6 +225,8 @@ def text_cache_identity(
     compute_dtype: Any = None,
     caption_shuffle_variants: Any = None,
     tag_dropout_rate: Any = None,
+    keep_tokens: int | None = None,
+    keep_tokens_separator: str | None = None,
 ) -> dict[str, Any]:
     """Identity inputs for a text-encoder output cache.
 
@@ -259,6 +261,10 @@ def text_cache_identity(
         identity["caption_shuffle_variants"] = int(caption_shuffle_variants)
     if tag_dropout_rate is not None:
         identity["tag_dropout_rate"] = f"{float(tag_dropout_rate):.6g}"
+    if keep_tokens is not None:
+        identity["keep_tokens"] = max(0, int(keep_tokens))
+    if keep_tokens_separator is not None:
+        identity["keep_tokens_separator"] = str(keep_tokens_separator).strip()
     return identity
 
 

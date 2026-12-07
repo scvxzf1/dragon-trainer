@@ -591,14 +591,33 @@ def _caption_fingerprint_settings(
         {**cfg, **signature_settings},
         environ,
     )
+    keep_tokens_raw = environ.get("KEEP_TOKENS")
+    if keep_tokens_raw is None or not str(keep_tokens_raw).strip():
+        keep_tokens_raw = signature_settings.get("keep_tokens", settings.get("keep_tokens", cfg.get("keep_tokens", 0)))
+    try:
+        keep_tokens = max(0, int(keep_tokens_raw or 0))
+    except (TypeError, ValueError):
+        keep_tokens = 0
+    keep_tokens_separator = environ.get("KEEP_TOKENS_SEPARATOR")
+    if keep_tokens_separator is None:
+        keep_tokens_separator = signature_settings.get(
+            "keep_tokens_separator",
+            settings.get("keep_tokens_separator", cfg.get("keep_tokens_separator", "")),
+        )
+    keep_tokens_separator = str(keep_tokens_separator or "").strip()
     signature_settings.update(
         {
             "caption_source_mode": caption_mode,
             "caption_extension": caption_extension,
             "caption_shuffle_variants": caption_variants,
             "caption_tag_dropout_rate": caption_tag_dropout_rate,
+            "keep_tokens": keep_tokens,
         }
     )
+    if keep_tokens_separator:
+        signature_settings["keep_tokens_separator"] = keep_tokens_separator
+    else:
+        signature_settings.pop("keep_tokens_separator", None)
     return signature_settings, caption_mode, caption_extension
 
 

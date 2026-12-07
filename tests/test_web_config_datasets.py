@@ -36,6 +36,30 @@ globals().update(
     }
 )
 
+def test_preprocess_keep_tokens_precedence_and_args(tmp_path: Path, monkeypatch):
+    from scripts.tasks.preprocess import _dataset_rows, _keep_tokens_args_for_row
+
+    monkeypatch.delenv("KEEP_TOKENS", raising=False)
+    monkeypatch.delenv("KEEP_TOKENS_SEPARATOR", raising=False)
+    config_path = tmp_path / "dataset.toml"
+    config_path.write_text(
+        '''[general]\nkeep_tokens = 3\nkeep_tokens_separator = "|||"\n\n'''
+        '''[[datasets]]\nkeep_tokens = 2\nkeep_tokens_separator = "###"\n'''
+        '''[[datasets.subsets]]\nimage_dir = "images/a"\nkeep_tokens = 1\nkeep_tokens_separator = ""\n'''
+        '''[[datasets.subsets]]\nimage_dir = "images/b"\n''',
+        encoding="utf-8",
+    )
+    rows = _dataset_rows(str(config_path), {})
+    assert rows[0]["keep_tokens"] == 1
+    assert rows[0]["keep_tokens_separator"] == ""
+    assert _keep_tokens_args_for_row(rows[0]) == ["--keep_tokens", "1"]
+    assert rows[1]["keep_tokens"] == 2
+    assert rows[1]["keep_tokens_separator"] == "###"
+    assert _keep_tokens_args_for_row(rows[1]) == [
+        "--keep_tokens", "2", "--keep_tokens_separator", "###"
+    ]
+
+
 def test_datasets_direct_path_and_text_helpers_work_without_facade_snapshot(tmp_path: Path):
     env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
     script = f"""

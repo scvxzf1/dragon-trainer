@@ -8,7 +8,6 @@ import { SettingSwitch } from '../../components/SettingSwitch';
 type Props = {
   form: UseFormReturn<DatasetFormValues>;
   prefix: 'defaults' | `datasets.${number}.settings`;
-  includeKeepTokens?: boolean;
   disabled?: boolean;
 };
 
@@ -19,7 +18,7 @@ const captionModeLabels: Record<typeof captionSourceModes[number], string> = {
   captions_json: 'captions.json',
 };
 
-export function DatasetSettingsFields({ form, prefix, includeKeepTokens = false, disabled = false }: Props) {
+export function DatasetSettingsFields({ form, prefix, disabled = false }: Props) {
   const path = (key: string) => `${prefix}.${key}` as FieldPath<DatasetFormValues>;
   const settingProps = { form, disabled };
 
@@ -54,15 +53,12 @@ export function DatasetSettingsFields({ form, prefix, includeKeepTokens = false,
 
       <SettingsGroup
         title="标注读取"
-        cols={includeKeepTokens ? 3 : 2}
+        cols={2}
         controls={(
           <CheckboxSetting {...settingProps} path={path('prefer_json_caption')} helpField="prefer_json_caption" label="优先 JSON 标注" compact />
         )}
       >
         <TextSetting {...settingProps} path={path('caption_extension')} helpField="caption_extension" label="标注扩展名" placeholder=".txt" />
-        {includeKeepTokens ? (
-          <NumberSetting {...settingProps} path={path('keep_tokens')} helpField="keep_tokens" label="保留 Token 数" min={0} />
-        ) : null}
         <div className="dataset-setting-field">
           <DatasetFieldLabel htmlFor={path('caption_source_mode')} field="caption_source_mode" label="标注来源" />
           <select id={path('caption_source_mode')} disabled={disabled} {...form.register(path('caption_source_mode'))}>
@@ -70,6 +66,8 @@ export function DatasetSettingsFields({ form, prefix, includeKeepTokens = false,
           </select>
           <FieldError form={form} path={path('caption_source_mode')} />
         </div>
+        <NumberSetting {...settingProps} path={path('keep_tokens')} helpField="keep_tokens" label="保留 Token 数" min={0} />
+        <TextSetting {...settingProps} path={path('keep_tokens_separator')} helpField="keep_tokens_separator" label="固定前缀分隔符" placeholder="例如 |||" />
       </SettingsGroup>
     </div>
   );

@@ -34,6 +34,8 @@ def main() -> None:
     parser.add_argument("--overwrite", action="store_true")
     parser.add_argument("--caption_shuffle_variants", type=int, default=0)
     parser.add_argument("--caption_tag_dropout_rate", type=float, default=0.0)
+    parser.add_argument("--keep_tokens", type=int, default=0)
+    parser.add_argument("--keep_tokens_separator", type=str, default=None)
     parser.add_argument("--prefer_json_caption", action="store_true")
     parser.add_argument(
         "--caption_source_mode",
@@ -46,6 +48,8 @@ def main() -> None:
 
     if args.caption_shuffle_variants < 0:
         parser.error("--caption_shuffle_variants must be >= 0")
+    if args.keep_tokens < 0:
+        parser.error("--keep_tokens must be >= 0")
     if not 0.0 <= args.caption_tag_dropout_rate <= 1.0:
         parser.error("--caption_tag_dropout_rate must be between 0 and 1")
 
@@ -89,6 +93,8 @@ def main() -> None:
         caption_shuffle_variants=args.caption_shuffle_variants,
         caption_tag_dropout_rate=args.caption_tag_dropout_rate,
         overwrite=args.overwrite,
+        keep_tokens=args.keep_tokens,
+        keep_tokens_separator=args.keep_tokens_separator,
         caching_strategy=caching_strategy,
         tokenize_strategy=tokenize_strategy,
         encoding_strategy=encoding_strategy,

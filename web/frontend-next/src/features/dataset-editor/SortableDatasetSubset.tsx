@@ -56,6 +56,8 @@ function buildAdvancedBadges(
     || s.max_bucket_reso !== defaults.max_bucket_reso
     || s.caption_extension !== defaults.caption_extension
     || s.caption_source_mode !== defaults.caption_source_mode
+    || s.keep_tokens !== defaults.keep_tokens
+    || s.keep_tokens_separator !== defaults.keep_tokens_separator
   );
   if (hasOverride) badges.push('子集参数覆写');
   return badges;

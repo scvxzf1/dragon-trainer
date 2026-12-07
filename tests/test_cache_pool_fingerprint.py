@@ -119,6 +119,8 @@ def test_caption_cache_content_settings_are_in_signature() -> None:
         "caption_source_mode": "auto",
         "caption_shuffle_variants": 4,
         "caption_tag_dropout_rate": 0.1,
+        "keep_tokens": 2,
+        "keep_tokens_separator": "|||",
     }
     signature = build_preprocess_signature(base)
 
@@ -126,6 +128,9 @@ def test_caption_cache_content_settings_are_in_signature() -> None:
     assert signature["caption_source_mode"] == "auto"
     assert signature["caption_shuffle_variants"] == 4
     assert signature["caption_tag_dropout_rate"] == 0.1
+    assert signature["keep_tokens_separator"] == "|||"
+    assert signature != build_preprocess_signature({**base, "keep_tokens": 3})
+    assert signature != build_preprocess_signature({**base, "keep_tokens_separator": "###"})
     assert signature != build_preprocess_signature({**base, "caption_shuffle_variants": 2})
     assert signature != build_preprocess_signature({**base, "caption_tag_dropout_rate": 0.25})
 

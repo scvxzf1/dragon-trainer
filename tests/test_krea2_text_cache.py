@@ -177,6 +177,8 @@ def test_variant_cache_writer_stamps_generation_settings(tmp_path: Path) -> None
         caption_shuffle_variants=2,
         caption_tag_dropout_rate=0.25,
         caption_dropout_rate=0.0,
+        keep_tokens=2,
+        keep_tokens_separator="|||",
         text_encoder_outputs_npz=str(cache_path),
     )
     strategy = Krea2TextEncoderOutputsCachingStrategy(batch_size=1)
@@ -202,6 +204,8 @@ def test_variant_cache_writer_stamps_generation_settings(tmp_path: Path) -> None
         expected_caption_shuffle_variants=2,
         expected_caption_tag_dropout_rate=0.25,
         expected_multi_source=False,
+        expected_keep_tokens=2,
+        expected_keep_tokens_separator="|||",
     )
     assert not strategy.is_disk_cached_outputs_expected(
         str(cache_path),
@@ -209,6 +213,14 @@ def test_variant_cache_writer_stamps_generation_settings(tmp_path: Path) -> None
         expected_caption_shuffle_variants=2,
         expected_caption_tag_dropout_rate=0.5,
         expected_multi_source=False,
+    )
+    assert not strategy.is_disk_cached_outputs_expected(
+        str(cache_path), expected_keep_tokens=3,
+        expected_keep_tokens_separator="|||",
+    )
+    assert not strategy.is_disk_cached_outputs_expected(
+        str(cache_path), expected_keep_tokens=2,
+        expected_keep_tokens_separator="###",
     )
 
 

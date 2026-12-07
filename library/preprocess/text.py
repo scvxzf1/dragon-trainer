@@ -29,20 +29,50 @@ from library.training.prior_preservation import build_diff_output_prior_caption
 logger = logging.getLogger(__name__)
 
 
-def generate_caption_variants(
-    caption: str | CaptionSource, num_variants: int, tag_dropout_rate: float
-) -> list[str]:
-    """Generate ``num_variants`` caption variants for stochastic train-time sampling.
+def normalize_keep_tokens_separator(value: str | None) -> str:
+    return "" if value is None else str(value).strip()
 
-    v0 = pristine original caption. v1..v{N-1} are smart-shuffled (preserving
-    the @artist prefix and section anchors), then every tag *after* the prefix
-    is independently dropped with probability ``tag_dropout_rate``. The
-    ``@no-artist`` sentinel participates in the boundary but is stripped from
-    every variant (including v0) before it is written.
-    """
+
+def _split_by_keep_tokens_separator(
+    caption: str, separator: str
+) -> tuple[list[str], list[str], list[str]]:
+    fixed_prefix_part, rest = caption.split(separator, 1)
+    if separator in rest:
+        flex_part, fixed_suffix_part = rest.split(separator, 1)
+    else:
+        flex_part, fixed_suffix_part = rest, ""
+
+    def tags(part: str) -> list[str]:
+        return [tag.strip() for tag in part.split(",") if tag.strip()]
+
+    return tags(fixed_prefix_part), tags(flex_part), tags(fixed_suffix_part)
+
+
+def strip_keep_tokens_separator(caption: str, keep_tokens_separator: str | None) -> str:
+    separator = normalize_keep_tokens_separator(keep_tokens_separator)
+    if not separator or separator not in caption:
+        return caption
+    from library.anima import training as anima_train_utils
+
+    parts = _split_by_keep_tokens_separator(caption, separator)
+    tags = anima_train_utils.strip_no_artist_sentinel(parts[0] + parts[1] + parts[2])
+    return ", ".join(tags)
+
+
+def generate_caption_variants(
+    caption: str | CaptionSource,
+    num_variants: int,
+    tag_dropout_rate: float,
+    *,
+    keep_tokens: int = 0,
+    keep_tokens_separator: str | None = None,
+) -> list[str]:
+    """Generate caption variants, protecting prefix tags and separator anchors."""
+    separator = normalize_keep_tokens_separator(keep_tokens_separator)
+    keep_n = max(0, int(keep_tokens or 0))
     if isinstance(caption, CaptionSource):
         if caption.captions is not None:
-            return caption.caption_texts() or [""]
+            return [strip_keep_tokens_separator(text, separator) for text in caption.caption_texts()] or [""]
         if caption.structured is not None:
             return caption.structured.generate_variants(num_variants, tag_dropout_rate)
         caption = caption.text
@@ -50,30 +80,39 @@ def generate_caption_variants(
     from library.anima import training as anima_train_utils
 
     sentinel = anima_train_utils.NO_ARTIST_SENTINEL
+    if separator and separator in caption:
+        fixed_prefix, flex_tags, fixed_suffix = _split_by_keep_tokens_separator(caption, separator)
+        variants = [", ".join(anima_train_utils.strip_no_artist_sentinel(fixed_prefix + flex_tags + fixed_suffix))]
+        for _ in range(max(0, num_variants - 1)):
+            shuffled_flex = anima_train_utils.shuffle_caption_sections(flex_tags.copy())
+            kept_flex = shuffled_flex
+            if tag_dropout_rate > 0.0 and shuffled_flex:
+                kept_flex = [tag for tag in shuffled_flex if random.random() >= tag_dropout_rate]
+                if not kept_flex and not fixed_prefix and not fixed_suffix:
+                    kept_flex = shuffled_flex[:1]
+            joined = anima_train_utils.strip_no_artist_sentinel(fixed_prefix + kept_flex + fixed_suffix)
+            variants.append(", ".join(joined))
+        return variants
 
-    tags = [t.strip() for t in caption.split(",")]
-    split_idx = anima_train_utils.find_anima_prefix_end(tags)
-
-    # v0 stays byte-identical to the source caption unless the sentinel is
-    # actually present — re-joining would normalize whitespace around commas
-    # for every existing dataset otherwise.
-    if sentinel in tags:
-        variants = [", ".join(anima_train_utils.strip_no_artist_sentinel(tags))]
-    else:
-        variants = [caption]
-
+    raw_tags = [tag.strip() for tag in caption.split(",")]
+    tags = [tag for tag in raw_tags if tag]
+    split_idx = max(
+        anima_train_utils.find_anima_prefix_end(tags), min(keep_n, len(tags))
+    )
+    variants = [
+        ", ".join(anima_train_utils.strip_no_artist_sentinel(raw_tags))
+        if sentinel in raw_tags
+        else caption
+    ]
     for _ in range(max(0, num_variants - 1)):
-        shuffled = anima_train_utils.anima_smart_shuffle_caption(tags.copy())
+        shuffled = anima_train_utils.anima_smart_shuffle_caption(tags.copy(), keep_tokens=keep_n)
         if tag_dropout_rate > 0.0 and len(shuffled) > split_idx:
             kept = list(shuffled[:split_idx])
-            for tag in shuffled[split_idx:]:
-                if random.random() >= tag_dropout_rate:
-                    kept.append(tag)
+            kept.extend(tag for tag in shuffled[split_idx:] if random.random() >= tag_dropout_rate)
             if not kept:
                 kept = shuffled[:1]
             shuffled = kept
-        shuffled = anima_train_utils.strip_no_artist_sentinel(shuffled)
-        variants.append(", ".join(shuffled))
+        variants.append(", ".join(anima_train_utils.strip_no_artist_sentinel(shuffled)))
     return variants
 
 
@@ -81,12 +120,22 @@ def _caption_variants_for_cache(
     caption: CaptionSource,
     num_variants: int,
     tag_dropout_rate: float,
+    *,
+    keep_tokens: int = 0,
+    keep_tokens_separator: str | None = None,
 ) -> list[str]:
+    separator = normalize_keep_tokens_separator(keep_tokens_separator)
     if caption.captions is not None:
-        return caption.caption_texts() or [""]
+        return [strip_keep_tokens_separator(text, separator) for text in caption.caption_texts()] or [""]
     if num_variants <= 0:
-        return [caption.render()]
-    return generate_caption_variants(caption, num_variants, tag_dropout_rate)
+        return [strip_keep_tokens_separator(caption.render(), separator)]
+    return generate_caption_variants(
+        caption,
+        num_variants,
+        tag_dropout_rate,
+        keep_tokens=keep_tokens,
+        keep_tokens_separator=separator,
+    )
 
 
 def _nonfinite_summary(tensor: torch.Tensor) -> dict[str, int]:
@@ -286,6 +335,8 @@ def cache_text_embeddings(
     batch_size: int | str = "auto",
     caption_shuffle_variants: int = 0,
     caption_tag_dropout_rate: float = 0.0,
+    keep_tokens: int = 0,
+    keep_tokens_separator: str | None = None,
     prefer_json_caption: bool = False,
     caption_source_mode: str | None = None,
     caption_extension: str = ".txt",
@@ -349,6 +400,8 @@ def cache_text_embeddings(
     caption_dropout_rate = torch.tensor(0.0, dtype=torch.float32)
     n_variants = caption_shuffle_variants
     tag_dropout_rate = float(caption_tag_dropout_rate)
+    keep_tokens_val = max(0, int(keep_tokens or 0))
+    keep_tokens_sep = normalize_keep_tokens_separator(keep_tokens_separator)
     cache_prior_crossattn = bool(
         llm_adapter is not None and str(diff_output_preservation_class or "").strip()
     )
@@ -374,6 +427,8 @@ def cache_text_embeddings(
             compute_dtype=cache_dtype,
             caption_shuffle_variants=n_variants,
             tag_dropout_rate=tag_dropout_rate,
+            keep_tokens=keep_tokens_val,
+            keep_tokens_separator=keep_tokens_sep,
         )
     cache_metadata = _identity.stamp(
         anima_cache_spec.text_cache.metadata(anima_cache_spec.name), identity
@@ -410,7 +465,11 @@ def cache_text_embeddings(
             continue
 
         variants_by_entry = [
-            _caption_variants_for_cache(caption, n_variants, tag_dropout_rate)
+            _caption_variants_for_cache(
+                caption, n_variants, tag_dropout_rate,
+                keep_tokens=keep_tokens_val,
+                keep_tokens_separator=keep_tokens_sep,
+            )
             for _, caption, _ in to_encode
         ]
         use_variant_cache = n_variants > 0 or any(len(variants) > 1 for variants in variants_by_entry)

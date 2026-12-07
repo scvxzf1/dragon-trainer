@@ -18,6 +18,7 @@ function DefaultsSummaryChips({ control }: { control: Control<DatasetFormValues>
           : '分桶关闭'}
       </span>
       <span>{defaults.caption_extension || '.txt'}</span>
+      {defaults.keep_tokens_separator ? <span>分隔符 {defaults.keep_tokens_separator}</span> : null}
     </div>
   );
 }
@@ -47,7 +48,7 @@ export function DatasetDefaultsEditor({
         <DefaultsSummaryChips control={form.control} />
       </div>
       <div className="dataset-defaults-body" hidden={!open}>
-        <DatasetSettingsFields form={form} prefix="defaults" includeKeepTokens disabled={disabled} />
+        <DatasetSettingsFields form={form} prefix="defaults" disabled={disabled} />
       </div>
     </fieldset>
   );

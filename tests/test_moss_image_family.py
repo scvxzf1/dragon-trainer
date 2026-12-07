@@ -227,6 +227,40 @@ def test_cache_precision_identity_is_mandatory_even_when_checks_skipped(tmp_path
     assert not nf4.is_disk_cached_outputs_expected(path)
 
 
+def test_text_cache_tracks_keep_tokens_separator(tmp_path):
+    strategy = MossImageTextCache(True, 1, False, quantization="nf4")
+    path = tmp_path / "text.safetensors"
+    info = SimpleNamespace(
+        caption="arty cherry, ||| 1girl, solo",
+        text_encoder_outputs_npz=str(path),
+        caption_dropout_rate=0,
+        cache_caption_variants=False,
+        caption_variants=[],
+        caption_tag_dropout_rate=0,
+        keep_tokens_separator="|||",
+    )
+
+    class Tokenizer:
+        def tokenize(self, captions):
+            assert captions == [info.caption]
+            return captions
+
+    class Encoder:
+        def encode_tokens(self, _tokenize_strategy, _models, _tokens):
+            return ([torch.ones(2, 4096, dtype=torch.bfloat16)],
+                    [torch.ones(2, dtype=torch.bool)])
+
+    strategy.cache_batch_outputs(Tokenizer(), [SimpleNamespace(quantization="nf4")], Encoder(), [info])
+    assert strategy.is_disk_cached_outputs_expected(
+        path, expected_keep_tokens_separator="|||"
+    )
+    assert not strategy.is_disk_cached_outputs_expected(
+        path, expected_keep_tokens_separator="###"
+    )
+    with safe_open(path, framework="pt") as handle:
+        assert handle.metadata()["caption_keep_tokens_separator"] == "|||"
+
+
 def test_text_runtime_rejects_fp16_and_cpu_nf4_before_loading(tmp_path):
     from library.models.moss_image.text_encoder_runtime import MossTextEncoderRuntime
     (tmp_path / "config.json").write_text("{}")

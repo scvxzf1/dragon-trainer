@@ -151,6 +151,8 @@ def main() -> None:
             "if --caption_tag_dropout_rate > 0)."
         ),
     )
+    parser.add_argument("--keep_tokens", type=int, default=0)
+    parser.add_argument("--keep_tokens_separator", type=str, default=None)
     parser.add_argument(
         "--caption_tag_dropout_rate",
         type=float,
@@ -289,6 +291,8 @@ def main() -> None:
         )
 
     tag_dropout_rate = float(args.caption_tag_dropout_rate)
+    if args.keep_tokens < 0:
+        parser.error("--keep_tokens must be >= 0")
     if N > 0:
         print(
             f"Caption shuffle variants: {N} "
@@ -341,6 +345,8 @@ def main() -> None:
         batch_size=args.batch_size,
         caption_shuffle_variants=N,
         caption_tag_dropout_rate=tag_dropout_rate,
+        keep_tokens=args.keep_tokens,
+        keep_tokens_separator=args.keep_tokens_separator,
         prefer_json_caption=args.prefer_json_caption,
         caption_source_mode=args.caption_source_mode,
         caption_extension=args.caption_extension,

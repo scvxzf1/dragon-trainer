@@ -24,6 +24,7 @@ describe('dataset form domain', () => {
         max_bucket_reso: 960,
         validation_split: 0.1,
         keep_tokens: 5,
+        keep_tokens_separator: '|||',
         caption_source_mode: 'json',
       },
       datasets: [{
@@ -34,7 +35,7 @@ describe('dataset form domain', () => {
         is_reg: false,
         recursive: false,
         path_pattern: 'character_*',
-        settings: { validation_seed: 99, bucket_no_upscale: true },
+        settings: { validation_seed: 99, bucket_no_upscale: true, keep_tokens: 2, keep_tokens_separator: '' },
         nl_tag_mix: { enabled: true, tag_ratio: 70 },
         trigger_clone: { enabled: true, prompt: 'token', num_repeats: 3 },
       }],
@@ -47,12 +48,16 @@ describe('dataset form domain', () => {
       max_bucket_reso: 960,
       validation_split: 0.1,
       keep_tokens: 5,
+      keep_tokens_separator: '|||',
       caption_source_mode: 'json',
     });
     expect(form.datasets[0]).toMatchObject({
       recursive: false,
       path_pattern: 'character_*',
-      settings: { resolution: 768, validation_seed: 99, bucket_no_upscale: true },
+      settings: {
+        resolution: 768, validation_seed: 99, bucket_no_upscale: true,
+        keep_tokens: 2, keep_tokens_separator: '',
+      },
       nl_tag_mix: { enabled: true, tag_ratio: 0.7 },
       trigger_clone: { enabled: true, prompt: 'token', num_repeats: 3 },
     });

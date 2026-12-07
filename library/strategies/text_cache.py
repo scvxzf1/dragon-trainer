@@ -140,6 +140,8 @@ class FamilySafetensorsTextCacheStrategy(VariantSafetensorsTextCacheStrategy):
             "compute_dtype",
             "caption_shuffle_variants",
             "tag_dropout_rate",
+            "keep_tokens",
+            "keep_tokens_separator",
         }
         inputs = {
             key: value
@@ -250,6 +252,8 @@ class FamilySafetensorsTextCacheStrategy(VariantSafetensorsTextCacheStrategy):
         expected_caption_shuffle_variants: Optional[int] = None,
         expected_caption_tag_dropout_rate: Optional[float] = None,
         expected_multi_source: Optional[bool] = None,
+        expected_keep_tokens: Optional[int] = None,
+        expected_keep_tokens_separator: Optional[str] = None,
     ) -> bool:
         if not self.cache_to_disk or not os.path.exists(npz_path):
             return False
@@ -257,8 +261,22 @@ class FamilySafetensorsTextCacheStrategy(VariantSafetensorsTextCacheStrategy):
             return True
         try:
             with safe_open(npz_path, framework="pt") as handle:
-                metadata = handle.metadata()
+                metadata = handle.metadata() or {}
                 self._validate_cache_metadata(metadata, npz_path)
+                if expected_keep_tokens is not None:
+                    expected_value = max(0, int(expected_keep_tokens))
+                    if expected_value > 0 or "caption_keep_tokens" in metadata:
+                        try:
+                            cached_value = int(metadata.get("caption_keep_tokens", 0))
+                        except (TypeError, ValueError):
+                            return False
+                        if cached_value != expected_value:
+                            return False
+                if expected_keep_tokens_separator is not None:
+                    expected_value = str(expected_keep_tokens_separator).strip()
+                    if expected_value or "caption_keep_tokens_separator" in metadata:
+                        if str(metadata.get("caption_keep_tokens_separator") or "").strip() != expected_value:
+                            return False
                 keys = set(handle.keys())
                 has_variants = "num_variants" in keys
                 num_variants = int(handle.get_tensor("num_variants")) if has_variants else 0
@@ -418,10 +436,15 @@ class FamilySafetensorsTextCacheStrategy(VariantSafetensorsTextCacheStrategy):
                     "caption_dropout_rate": rate,
                 }
             if self.cache_to_disk:
+                metadata = self._cache_metadata()
+                if hasattr(info, "keep_tokens"):
+                    metadata["caption_keep_tokens"] = str(max(0, int(getattr(info, "keep_tokens", 0) or 0)))
+                if hasattr(info, "keep_tokens_separator"):
+                    metadata["caption_keep_tokens_separator"] = str(getattr(info, "keep_tokens_separator", "") or "").strip()
                 save_file(
                     save_dict,
                     info.text_encoder_outputs_npz,
-                    metadata=self._cache_metadata(),
+                    metadata=metadata,
                 )
             elif use_variants:
                 end = offset + len(variants)

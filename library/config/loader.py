@@ -61,7 +61,7 @@ class BaseSubsetParams:
     sample_ratio: float = 1.0
     caption_separator: str = (",",)
     keep_tokens: int = 0
-    keep_tokens_separator: str = (None,)
+    keep_tokens_separator: Optional[str] = None
     secondary_separator: Optional[str] = None
     enable_wildcard: bool = False
     color_aug: bool = False

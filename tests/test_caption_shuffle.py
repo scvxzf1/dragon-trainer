@@ -197,6 +197,56 @@ def test_variants_multi_artist_protected_from_dropout():
         assert "@artist3" in toks
 
 
+def test_keep_tokens_preserves_first_n_tags_without_artist():
+    random.seed(0)
+    out = _gen_variants("trigger, 1girl, solo, full body", 4, 1.0, keep_tokens=2)
+    assert out[0] == "trigger, 1girl, solo, full body"
+    for caption in out[1:]:
+        assert caption.startswith("trigger, 1girl")
+        assert caption.split(", ")[:2] == ["trigger", "1girl"]
+
+
+def test_keep_tokens_extends_artist_prefix_boundary():
+    random.seed(0)
+    out = _gen_variants("@artist, trigger, solo, blue hair", 3, 1.0, keep_tokens=2)
+    assert all(caption.startswith("@artist, trigger") for caption in out[1:])
+
+
+def test_custom_separator_keeps_prefix_and_strips_marker():
+    caption = "arty cherry, ||| 1girl, solo, full body, straight-on, kneeling, arms behind back, "
+    out = _gen_variants(caption, 4, 1.0, keep_tokens_separator="|||")
+    assert out[0] == "arty cherry, 1girl, solo, full body, straight-on, kneeling, arms behind back"
+    assert all(value.startswith("arty cherry") and "|||" not in value for value in out)
+    assert all(value == "arty cherry" for value in out[1:])
+
+
+def test_custom_separator_can_fix_suffix_too():
+    out = _gen_variants(
+        "arty cherry, ||| 1girl, solo, blue hair ||| masterpiece, newest",
+        3, 1.0, keep_tokens_separator="|||",
+    )
+    assert out[0] == "arty cherry, 1girl, solo, blue hair, masterpiece, newest"
+    assert out[1:] == ["arty cherry, masterpiece, newest"] * 2
+
+
+def test_single_caption_cache_strips_custom_separator():
+    from library.preprocess.text import _caption_variants_for_cache
+
+    source = CaptionSource(text="arty cherry, ||| 1girl, solo")
+    assert _caption_variants_for_cache(source, 0, 0, keep_tokens_separator="|||") == [
+        "arty cherry, 1girl, solo"
+    ]
+    plain = CaptionSource(text=" 1girl,  solo ")
+    assert _caption_variants_for_cache(plain, 0, 0, keep_tokens_separator="|||") == [plain.text]
+
+
+def test_custom_separator_falls_back_to_keep_tokens_when_missing():
+    random.seed(0)
+    out = _gen_variants("trigger, 1girl, solo, blue hair", 3, 1.0,
+                        keep_tokens=2, keep_tokens_separator="|||")
+    assert all(value.startswith("trigger, 1girl") for value in out[1:])
+
+
 # ----- JSON caption format -----------------------------------------------
 
 

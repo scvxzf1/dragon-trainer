@@ -55,7 +55,7 @@ _PRESERVED_CUSTOM_ATTRIBUTES = "preserved_custom_attributes"
 _PRESERVED_GENERAL_FIELDS = "preserved_general_fields"
 _PRESERVED_GENERAL_CUSTOM_ATTRIBUTES = "preserved_general_custom_attributes"
 _MANAGED_GENERAL_FIELDS = frozenset(
-    {"caption_extension", "keep_tokens", "custom_attributes"}
+    {"caption_extension", "keep_tokens", "keep_tokens_separator", "custom_attributes"}
 )
 _MANAGED_GENERAL_CUSTOM_ATTRIBUTES = frozenset(
     {WEBUI_DATASET_DEFAULTS_ATTR_KEY, LAYOUT_KEY}
@@ -202,7 +202,12 @@ def _dataset_defaults_from_config(
             "caption_extension",
             (data.get("general") or {}).get("caption_extension") or ".txt",
         )),
-        "keep_tokens": _nonnegative_int((data.get("general") or {}).get("keep_tokens"), 3),
+        "keep_tokens": _nonnegative_int(
+            _first_dataset_value(data, "keep_tokens", (data.get("general") or {}).get("keep_tokens")), 3
+        ),
+        "keep_tokens_separator": str(
+            _first_dataset_value(data, "keep_tokens_separator", (data.get("general") or {}).get("keep_tokens_separator")) or ""
+        ).strip(),
         "prefer_json_caption": _bool_value(_first_dataset_value(data, "prefer_json_caption"), False),
         "caption_source_mode": normalize_caption_source_mode(
             _first_dataset_value(data, "caption_source_mode"),
@@ -449,6 +454,7 @@ def _normalize_dataset_defaults(raw: dict[str, Any]) -> dict[str, Any]:
     out["validation_seed"] = _nonnegative_int(raw.get("validation_seed"), 42)
     out["caption_extension"] = str(raw.get("caption_extension") or ".txt").strip() or ".txt"
     out["keep_tokens"] = _nonnegative_int(raw.get("keep_tokens"), 3)
+    out["keep_tokens_separator"] = str(raw.get("keep_tokens_separator") or "").strip()
     prefer_json = _bool_value(raw.get("prefer_json_caption"), False)
     out["prefer_json_caption"] = prefer_json
     out["caption_source_mode"] = normalize_caption_source_mode(
@@ -663,7 +669,11 @@ def _build_dataset_config_doc(
         _MANAGED_GENERAL_FIELDS,
     )
     general.add("caption_extension", str(cfg.get("caption_extension") or ".txt"))
-    general.add("keep_tokens", _nonnegative_int(cfg.get("keep_tokens"), 3))
+    general_keep_tokens = _nonnegative_int(cfg.get("keep_tokens"), 3)
+    general_sep = str(cfg.get("keep_tokens_separator") or "").strip()
+    general.add("keep_tokens", general_keep_tokens)
+    if general_sep:
+        general.add("keep_tokens_separator", general_sep)
     # UI defaults are distinct from the effective settings stored on each dataset row.
     custom_attributes = tomlkit.table()
     _add_preserved_fields(
@@ -707,6 +717,20 @@ def _build_dataset_config_doc(
         )
         dataset.add("caption_source_mode", caption_source_mode)
         dataset.add("caption_extension", str(row_cfg.get("caption_extension") or cfg.get("caption_extension") or ".txt"))
+        raw_row_settings = row.get("settings") if isinstance(row.get("settings"), dict) else {}
+        row_keep_tokens = (
+            _nonnegative_int(raw_row_settings.get("keep_tokens"), general_keep_tokens)
+            if "keep_tokens" in raw_row_settings
+            else general_keep_tokens
+        )
+        row_sep = (
+            str(raw_row_settings.get("keep_tokens_separator") or "").strip()
+            if "keep_tokens_separator" in raw_row_settings
+            else general_sep
+        )
+        dataset.add("keep_tokens", row_keep_tokens)
+        if row_sep or general_sep:
+            dataset.add("keep_tokens_separator", row_sep)
         dataset.add(
             "prefer_json_caption",
             caption_source_mode == CAPTION_SOURCE_JSON

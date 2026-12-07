@@ -9,7 +9,7 @@ describe('dataset field help', () => {
     const required = [
       'resolution', 'batch_size', 'prior_loss_weight', 'enable_bucket', 'min_bucket_reso',
       'max_bucket_reso', 'bucket_reso_steps', 'bucket_no_upscale', 'validation_split',
-      'validation_split_num', 'validation_seed', 'caption_extension', 'keep_tokens', 'prefer_json_caption',
+      'validation_split_num', 'validation_seed', 'caption_extension', 'keep_tokens', 'keep_tokens_separator', 'prefer_json_caption',
       'caption_source_mode', 'source_dir', 'image_dir', 'cache_dir', 'num_repeats',
       'recursive', 'path_pattern', 'is_reg', 'edit_role', 'edit_pair_id', 'mask_mode', 'mask_dir',
       'nl_tag_mix_enabled', 'tag_ratio', 'trigger_clone_enabled', 'trigger_clone_prompt',

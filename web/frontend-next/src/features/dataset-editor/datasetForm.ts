@@ -28,6 +28,8 @@ const settingsShape = {
   validation_split_num: z.number().int().min(0, '验证集数量不能小于 0'),
   validation_seed: z.number().int().min(0, '验证随机种子不能小于 0'),
   caption_extension: z.string().trim().min(1, '请填写标注扩展名'),
+  keep_tokens: z.number().int().min(0, '保留 Token 数不能小于 0'),
+  keep_tokens_separator: z.string().trim(),
   prefer_json_caption: z.boolean(),
   caption_source_mode: z.enum(captionSourceModes),
 };
@@ -35,7 +37,6 @@ const settingsShape = {
 const datasetSettingsSchema = z.object(settingsShape).catchall(z.unknown());
 const datasetDefaultsSchema = z.object({
   ...settingsShape,
-  keep_tokens: z.number().int().min(0, '保留 Token 数不能小于 0'),
   qwen_edit_enabled: z.boolean(),
 }).catchall(z.unknown());
 
@@ -264,7 +265,6 @@ function normalizeDefaults(raw: Record<string, unknown>): DatasetFormValues['def
   return {
     ...raw,
     ...normalizeSettings(raw),
-    keep_tokens: nonnegativeInt(raw.keep_tokens, 3),
     qwen_edit_enabled: Boolean(raw.qwen_edit_enabled),
   };
 }
@@ -286,6 +286,8 @@ function normalizeSettings(raw: Record<string, unknown>): DatasetSettingsValues 
     validation_split_num: nonnegativeInt(raw.validation_split_num, 0),
     validation_seed: nonnegativeInt(raw.validation_seed, 42),
     caption_extension: String(raw.caption_extension || '.txt').trim() || '.txt',
+    keep_tokens: nonnegativeInt(raw.keep_tokens, 3),
+    keep_tokens_separator: String(raw.keep_tokens_separator || '').trim(),
     prefer_json_caption: Boolean(raw.prefer_json_caption),
     caption_source_mode: captionModeOr(raw.caption_source_mode),
   };

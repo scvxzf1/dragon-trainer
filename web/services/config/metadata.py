@@ -85,6 +85,8 @@ DATASET_SETTING_KEYS = frozenset({
     "prefer_json_caption",
     "caption_extension",
     "caption_source_mode",
+    "keep_tokens",
+    "keep_tokens_separator",
 })
 PREPROCESS_DATASET_SETTING_ORDER = (
     "resolution",

@@ -177,6 +177,7 @@ export const FORM_UI_DEFAULTS = {
     validation_seed: 42,
     caption_extension: '.txt',
     keep_tokens: 3,
+    keep_tokens_separator: '',
     prefer_json_caption: false,
     caption_source_mode: 'auto',
 };
@@ -283,6 +284,7 @@ export const DATASET_BLUEPRINT_FIELDS = new Set([
     'validation_seed',
     'caption_extension',
     'keep_tokens',
+    'keep_tokens_separator',
     'prefer_json_caption',
     'caption_source_mode',
 ]);
@@ -298,6 +300,8 @@ export const DATASET_SETTING_KEYS = new Set([
     'validation_seed',
     'prior_loss_weight',
     'caption_extension',
+    'keep_tokens',
+    'keep_tokens_separator',
     'caption_source_mode',
 ]);
 export const DEFAULT_NL_TAG_MIX = Object.freeze({

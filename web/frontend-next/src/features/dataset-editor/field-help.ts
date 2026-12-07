@@ -73,9 +73,14 @@ export const DATASET_FIELD_HELP = {
     advanced: ['标注来源设为 auto 时，先查 captions.json 和同名 JSON，最后才尝试这个后缀。预处理、缓存和预览支持这些来源，无缓存训练直接读取文本时仍使用本项。'],
   },
   keep_tokens: {
-    summary: '在标签丢弃或逐步加入标签时，保护标注开头指定数量的标签片段。',
-    recommendation: '按你放在开头的固定标签数量设置。没有需要保护的标签时可以设为 0。',
-    note: '数量按标注分隔符（默认逗号）拆开的片段计数，不是文本编码器的分词数。整条标注丢弃不受这一项保护。',
+    summary: '在预处理生成打乱或标签丢弃变体时，保护标注开头指定数量的标签片段。',
+    recommendation: '按你放在开头的固定标签数量设置；若位置不固定，优先用固定前缀分隔符。',
+    note: '数量按逗号拆分的标注片段计算，不是文本编码器的分词数。整条标注 dropout 不受此项保护。',
+  },
+  keep_tokens_separator: {
+    summary: '用自定义标记划定固定前缀与可打乱标签的边界。',
+    recommendation: '例如 `arty cherry, ||| 1girl, solo, ...`，分隔符填 `|||`。',
+    note: '编码前会移除分隔符；两侧各放一个分隔符可同时固定前缀和后缀。未找到分隔符时回退到“保留 Token 数”和艺术家标签规则。',
   },
   prefer_json_caption: {
     summary: '兼容旧配置的标注开关：未指定来源模式时优先读取同名 JSON，再回退文本。',

@@ -72,12 +72,21 @@ class MossImageTextCache(TextEncoderOutputsCachingStrategy):
             return [handle.get_tensor("hiddens"), handle.get_tensor("mask"),
                     handle.get_tensor("caption_dropout_rate")]
 
-    def is_disk_cached_outputs_expected(self, npz_path, **kwargs):
+    def is_disk_cached_outputs_expected(
+        self, npz_path, expected_keep_tokens_separator=None, **kwargs
+    ):
         if not self.cache_to_disk or not Path(npz_path).is_file():
             return False
         try:
             with safe_open(npz_path, framework="pt") as handle:
                 self._validate(handle, npz_path)
+                metadata = handle.metadata() or {}
+                if expected_keep_tokens_separator is not None:
+                    expected = str(expected_keep_tokens_separator or "").strip()
+                    if expected or "caption_keep_tokens_separator" in metadata:
+                        actual = str(metadata.get("caption_keep_tokens_separator") or "").strip()
+                        if actual != expected:
+                            return False
             return True
         except (OSError, ValueError, RuntimeError, KeyError, SafetensorError):
             return False
@@ -107,8 +116,12 @@ class MossImageTextCache(TextEncoderOutputsCachingStrategy):
             if self.cache_to_disk:
                 path = Path(info.text_encoder_outputs_npz)
                 path.parent.mkdir(parents=True, exist_ok=True)
-                save_file(tensors, str(path), metadata=text_cache_metadata(
-                    self.quantization, self.max_text_tokens))
+                metadata = text_cache_metadata(self.quantization, self.max_text_tokens)
+                if hasattr(info, "keep_tokens_separator"):
+                    metadata["caption_keep_tokens_separator"] = str(
+                        getattr(info, "keep_tokens_separator", "") or ""
+                    ).strip()
+                save_file(tensors, str(path), metadata=metadata)
             else:
                 info.text_encoder_outputs = list(tensors.values())
 

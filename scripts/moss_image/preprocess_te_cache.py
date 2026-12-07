@@ -48,6 +48,7 @@ def run_task(row, extra, shuffle_variants=None, tag_dropout_rate=None):
         str(tasks._path_overrides_value().get("max_token_length", 4096) or 4096),
         "--caption_shuffle_variants", shuffle,
         "--caption_tag_dropout_rate", dropout,
+        *tasks._keep_tokens_args_for_row(row),
         *tasks._caption_source_args(source_mode, prefer_json),
         *tasks._caption_extension_args_for_row(row),
         *(["--prefer_json_caption"] if prefer_json else []),
@@ -68,6 +69,8 @@ def main() -> None:
     parser.add_argument("--max_token_length", type=int, default=4096)
     parser.add_argument("--caption_shuffle_variants", type=int, default=0)
     parser.add_argument("--caption_tag_dropout_rate", type=float, default=0.0)
+    parser.add_argument("--keep_tokens", type=int, default=0)
+    parser.add_argument("--keep_tokens_separator", type=str, default=None)
     parser.add_argument("--path_pattern", default="*")
     parser.add_argument("--min_pixels", type=int, default=0)
     parser.add_argument("--overwrite", action="store_true")
@@ -78,6 +81,8 @@ def main() -> None:
     args = parser.parse_args()
     if args.batch_size not in (1, "auto"):
         parser.error("MOSS text caching requires --batch_size 1 (auto resolves to 1)")
+    if args.keep_tokens < 0:
+        parser.error("--keep_tokens must be >= 0")
     if args.caption_shuffle_variants or args.caption_tag_dropout_rate:
         parser.error("MOSS caption variants and tag dropout are unsupported")
 
@@ -109,7 +114,8 @@ def main() -> None:
         written, skipped = _cache_items(
             items, data_dir=data_dir, cache_dir=cache_dir, batch_size=1,
             caption_shuffle_variants=0, caption_tag_dropout_rate=0,
-            overwrite=args.overwrite, caching_strategy=caching,
+            overwrite=args.overwrite, keep_tokens=args.keep_tokens,
+            keep_tokens_separator=args.keep_tokens_separator, caching_strategy=caching,
             tokenize_strategy=tokenizer, encoding_strategy=MossImageTextEncodingStrategy(),
             text_encoder=encoder,
         )

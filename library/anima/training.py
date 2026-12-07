@@ -145,24 +145,8 @@ def strip_no_artist_sentinel(tags: List[str]) -> List[str]:
     return [t for t in tags if t != NO_ARTIST_SENTINEL]
 
 
-def anima_smart_shuffle_caption(flex_tokens: List[str]) -> List[str]:
-    """Shuffle caption tags with awareness of @artist prefix and 'on the ...' sections.
-
-    - Tags up to and including the trailing artist tag of the leading run are
-      kept in order (see :func:`find_anima_prefix_end`). Multi-artist captions
-      and the ``@no-artist`` sentinel both preserve the full handle run.
-    - Remaining tags are split into sections by 'on the ...' / 'in the ...'
-      delimiters; tags within each section are shuffled independently.
-    - The ``@no-artist`` sentinel is preserved in the output so the boundary
-      index stays usable; callers that feed the result to a tokenizer must
-      call :func:`strip_no_artist_sentinel` before joining.
-    """
-    split_idx = find_anima_prefix_end(flex_tokens)
-
-    prefix = flex_tokens[:split_idx]
-    suffix = flex_tokens[split_idx:]
-
-    # Split suffix into sections delimited by "on the ..." tags
+def shuffle_caption_sections(suffix: List[str]) -> List[str]:
+    """Shuffle tags within caption sections while retaining section anchors."""
     sections: list[list[str]] = [[]]
     for tag in suffix:
         if tag.startswith("On the ") or tag.startswith("In the "):
@@ -170,7 +154,7 @@ def anima_smart_shuffle_caption(flex_tokens: List[str]) -> List[str]:
         else:
             sections[-1].append(tag)
 
-    result = list(prefix)
+    result: list[str] = []
     for section in sections:
         if not section:
             continue
@@ -182,6 +166,16 @@ def anima_smart_shuffle_caption(flex_tokens: List[str]) -> List[str]:
         random.shuffle(shuffled)
         result.extend(header + shuffled)
     return result
+
+
+def anima_smart_shuffle_caption(
+    flex_tokens: List[str], *, keep_tokens: int = 0
+) -> List[str]:
+    """Shuffle caption tags, preserving artist handles and the first N tags."""
+    artist_end = find_anima_prefix_end(flex_tokens)
+    keep_n = min(max(0, int(keep_tokens or 0)), len(flex_tokens))
+    split_idx = max(artist_end, keep_n)
+    return list(flex_tokens[:split_idx]) + shuffle_caption_sections(flex_tokens[split_idx:])
 
 
 # Anima-specific training arguments

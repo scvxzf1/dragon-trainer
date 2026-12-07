@@ -18,13 +18,20 @@ from library.models.qwen_image_2_1.cache_policy import QWEN_TEXT_ENCODER_CACHE_P
 from scripts.krea2.preprocess_te_cache import _cache_items, _iter_caption_sources, _caption_variants
 
 
-def _pending_items(items, *, data_dir, cache_dir, strategy, variants, overwrite):
+def _pending_items(
+    items, *, data_dir, cache_dir, strategy, variants, overwrite,
+    keep_tokens=0, keep_tokens_separator=None,
+):
     """Avoid loading the encoder when all T2I outputs are already valid."""
     if overwrite:
         return items
     pending = []
     for image_path, source in items:
-        captions = _caption_variants(source, variants, 0.0)
+        captions = _caption_variants(
+            source, variants, 0.0,
+            keep_tokens=keep_tokens,
+            keep_tokens_separator=keep_tokens_separator,
+        )
         variant_layout = variants > 0 or len(captions) > 1
         cache_path = strategy.get_outputs_npz_path(
             str(image_path), cache_dir=str(cache_dir), image_dir=str(data_dir),
@@ -34,6 +41,8 @@ def _pending_items(items, *, data_dir, cache_dir, strategy, variants, overwrite)
             expected_num_variants=len(captions) if variant_layout else 0,
             expected_caption_shuffle_variants=variants,
             expected_caption_tag_dropout_rate=0.0,
+            expected_keep_tokens=keep_tokens,
+            expected_keep_tokens_separator=keep_tokens_separator or "",
             expected_multi_source=bool(variant_layout and source.captions is not None),
         ):
             pending.append((image_path, source))
@@ -52,6 +61,8 @@ def main() -> None:
     parser.add_argument("--overwrite", action="store_true")
     parser.add_argument("--caption_shuffle_variants", type=int, default=0)
     parser.add_argument("--caption_tag_dropout_rate", type=float, default=0.0)
+    parser.add_argument("--keep_tokens", type=int, default=0)
+    parser.add_argument("--keep_tokens_separator", type=str, default=None)
     parser.add_argument("--prefer_json_caption", action="store_true")
     parser.add_argument("--caption_source_mode", choices=["auto", "txt", "json", "captions_json"])
     parser.add_argument("--caption_extension", default=".txt")
@@ -62,6 +73,8 @@ def main() -> None:
     args = parser.parse_args()
     if args.caption_tag_dropout_rate != 0:
         parser.error("Qwen Image 2.1 does not support caption tag dropout")
+    if args.keep_tokens < 0:
+        parser.error("--keep_tokens must be >= 0")
     resolve_cache_policy(args.cache_policy, device=args.device, offload=args.offload)
 
     data_dir = Path(args.dir)
@@ -77,9 +90,11 @@ def main() -> None:
         caption_extension=args.caption_extension,
     ))
     strategy = QwenImage21TextCache(True, args.batch_size)
-    pending = _pending_items(items, data_dir=data_dir, cache_dir=cache_dir,
+    pending = _pending_items(
+        items, data_dir=data_dir, cache_dir=cache_dir,
                              strategy=strategy, variants=args.caption_shuffle_variants,
-                             overwrite=args.overwrite)
+                             overwrite=args.overwrite, keep_tokens=args.keep_tokens,
+                              keep_tokens_separator=args.keep_tokens_separator)
     reused = len(items) - len(pending)
     if not pending:
         print(f"Qwen3-VL cache policy: requested={args.cache_policy}; valid text caches reused, encoder not loaded")
@@ -97,6 +112,8 @@ def main() -> None:
             caption_shuffle_variants=args.caption_shuffle_variants,
             caption_tag_dropout_rate=0.0,
             overwrite=args.overwrite,
+            keep_tokens=args.keep_tokens,
+            keep_tokens_separator=args.keep_tokens_separator,
             caching_strategy=strategy,
             tokenize_strategy=QwenImage21TokenizeStrategy(args.qwen3),
             encoding_strategy=QwenImage21TextEncodingStrategy(),

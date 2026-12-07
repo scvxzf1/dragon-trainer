@@ -99,6 +99,14 @@ def _te_tensors():
     }
 
 
+def test_text_cache_identity_tracks_caption_keep_settings():
+    base = identity.text_cache_identity(family="anima", keep_tokens=2, keep_tokens_separator=" ||| ")
+    assert base["keep_tokens"] == 2
+    assert base["keep_tokens_separator"] == "|||"
+    assert identity.compare(base, {"keep_tokens": 3}) == "mismatch"
+    assert identity.compare(base, {"keep_tokens_separator": "###"}) == "mismatch"
+
+
 def test_te_cache_rejects_changed_text_encoder(tmp_path):
     encoder = tmp_path / "qwen3.safetensors"
     encoder.write_bytes(b"e" * 32)

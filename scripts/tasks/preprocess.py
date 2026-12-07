@@ -141,6 +141,30 @@ def _first_explicit_caption_source_mode(*values: Any) -> Any:
     return None
 
 
+def _optional_nonnegative_int(value: Any) -> int | None:
+    if value is None or str(value).strip() == "":
+        return None
+    try:
+        return max(0, int(value))
+    except (TypeError, ValueError):
+        return None
+
+
+def _keep_tokens_args_for_row(row: dict[str, Any]) -> list[str]:
+    env_tokens = os.environ.get("KEEP_TOKENS")
+    tokens = _optional_nonnegative_int(env_tokens) if env_tokens and env_tokens.strip() else _optional_nonnegative_int(row.get("keep_tokens"))
+    separator = os.environ.get("KEEP_TOKENS_SEPARATOR")
+    if separator is None:
+        separator = row.get("keep_tokens_separator")
+    out: list[str] = []
+    if tokens is not None and tokens > 0:
+        out.extend(["--keep_tokens", str(tokens)])
+    separator = str(separator or "").strip()
+    if separator:
+        out.extend(["--keep_tokens_separator", separator])
+    return out
+
+
 def _positive_int(value: Any) -> int | None:
     if isinstance(value, (list, tuple)):
         nums = [_positive_int(item) for item in value]
@@ -383,6 +407,8 @@ def _dataset_rows(dataset_config: Any, overrides: dict[str, Any] | None = None) 
         general.get("prefer_json_caption", general.get("prefer_json"))
     )
     general_caption_source_mode = str(general.get("caption_source_mode") or "").strip()
+    general_keep_tokens = general.get("keep_tokens")
+    general_keep_tokens_separator = general.get("keep_tokens_separator")
 
     rows: list[dict[str, Any]] = []
     fallback_source = str(overrides.get("source_image_dir") or "")
@@ -460,6 +486,15 @@ def _dataset_rows(dataset_config: Any, overrides: dict[str, Any] | None = None) 
             ).strip()
             if caption_extension:
                 row["caption_extension"] = caption_extension
+            keep_tokens = subset.get("keep_tokens", dataset.get("keep_tokens", general_keep_tokens))
+            if keep_tokens is not None:
+                row["keep_tokens"] = keep_tokens
+            if "keep_tokens_separator" in subset:
+                row["keep_tokens_separator"] = subset["keep_tokens_separator"]
+            elif "keep_tokens_separator" in dataset:
+                row["keep_tokens_separator"] = dataset["keep_tokens_separator"]
+            elif "keep_tokens_separator" in general:
+                row["keep_tokens_separator"] = general_keep_tokens_separator
             rows.append(row)
     return rows
 
@@ -769,6 +804,7 @@ def _run_preprocess_te_from_plugin(
     optional_args = [
         *_caption_source_args(source_mode, prefer_json),
         *_caption_extension_args_for_row(row),
+        *_keep_tokens_args_for_row(row),
         *( ["--prefer_json_caption"] if prefer_json else [] ),
         *_recursive_args(row),
         *_path_pattern_args(row),
@@ -816,6 +852,7 @@ def _run_preprocess_te_qwen_image_2_1(
         "--caption_shuffle_variants", str(shuffle_variants or 0),
         *_caption_source_args(source_mode, prefer_json),
         *_caption_extension_args_for_row(row),
+        *_keep_tokens_args_for_row(row),
         *(["--prefer_json_caption"] if prefer_json else []),
         *_recursive_args(row),
         *_path_pattern_args(row),
@@ -902,6 +939,7 @@ def _run_preprocess_te_krea2(
             shuffle_variants,
             "--caption_tag_dropout_rate",
             tag_dropout_rate,
+            *_keep_tokens_args_for_row(row),
             *source_args,
             *_caption_extension_args_for_row(row),
             *json_args,
@@ -961,6 +999,7 @@ def _run_preprocess_te_z_image(
             "--caption_tag_dropout_rate",
             tag_dropout_rate,
             *_caption_source_args(source_mode, prefer_json),
+            *_keep_tokens_args_for_row(row),
             *_caption_extension_args_for_row(row),
             *(["--prefer_json_caption"] if prefer_json else []),
             *_recursive_args(row),
@@ -1013,6 +1052,7 @@ def _run_preprocess_te_anima(
             shuffle_variants,
             "--caption_tag_dropout_rate",
             tag_dropout_rate,
+            *_keep_tokens_args_for_row(row),
             "--batch_size",
             str(text_batch_size),
             "--dtype",
@@ -1243,6 +1283,8 @@ def cmd_preprocess_config(extra):
     general_prefer_json = _optional_bool(general.get("prefer_json_caption", general.get("prefer_json")))
     general_caption_source_mode = str(general.get("caption_source_mode") or "").strip()
     general_caption_extension = str(general.get("caption_extension") or ".txt").strip() or ".txt"
+    general_keep_tokens = general.get("keep_tokens")
+    general_keep_tokens_separator = general.get("keep_tokens_separator")
 
     subset_entries: list[dict[str, Any]] = []
     for dataset in cfg.get("datasets") or []:
@@ -1272,8 +1314,17 @@ def cmd_preprocess_config(extra):
                 )
                 or ".txt"
             ).strip() or ".txt"
+            keep_tokens = subset.get("keep_tokens", dataset.get("keep_tokens", general_keep_tokens))
+            if "keep_tokens_separator" in subset:
+                keep_tokens_separator = subset["keep_tokens_separator"]
+            elif "keep_tokens_separator" in dataset:
+                keep_tokens_separator = dataset["keep_tokens_separator"]
+            else:
+                keep_tokens_separator = general_keep_tokens_separator
             subset_entries.append({
                 "subset": subset,
+                "keep_tokens": keep_tokens,
+                "keep_tokens_separator": keep_tokens_separator,
                 "prefer_json": prefer_json,
                 "caption_source_mode": caption_source_mode,
                 "caption_extension": caption_extension,
@@ -1297,6 +1348,7 @@ def cmd_preprocess_config(extra):
         json_args = ["--prefer_json_caption"] if prefer_json else []
         source_args = _caption_source_args(entry.get("caption_source_mode"), prefer_json)
         caption_extension_args = ["--caption_extension", str(entry.get("caption_extension") or ".txt")]
+        keep_tokens_args = _keep_tokens_args_for_row(entry)
         filter_row = {
             "recursive": entry.get("recursive", True),
             "path_pattern": entry.get("path_pattern", "*"),
@@ -1346,7 +1398,9 @@ def cmd_preprocess_config(extra):
                 {**filter_row, "source_image_dir": src_dir, "text_cache_dir": text_cache_dir,
                  "prefer_json_caption": prefer_json,
                  "caption_source_mode": entry.get("caption_source_mode"),
-                 "caption_extension": entry.get("caption_extension")},
+                 "caption_extension": entry.get("caption_extension"),
+                 "keep_tokens": entry.get("keep_tokens"),
+                 "keep_tokens_separator": entry.get("keep_tokens_separator")},
                 ["--qwen3", qwen3_path, "--min_pixels", "0"],
             )
             continue
@@ -1369,6 +1423,7 @@ def cmd_preprocess_config(extra):
                 dtype,
                 *source_args,
                 *caption_extension_args,
+                *keep_tokens_args,
                 *json_args,
                 *_diff_output_preservation_args(explicit_dop_args),
                 *_recursive_args(filter_row),

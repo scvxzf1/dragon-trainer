@@ -46,6 +46,8 @@ from library.preprocess.text import (
     cache_pooled_text,
     cache_text_embeddings,
     generate_caption_variants,
+    normalize_keep_tokens_separator,
+    strip_keep_tokens_separator,
 )
 
 __all__ = [
@@ -63,6 +65,8 @@ __all__ = [
     "cache_text_embeddings",
     "cache_pooled_text",
     "generate_caption_variants",
+    "normalize_keep_tokens_separator",
+    "strip_keep_tokens_separator",
     "cache_pe_features",
     "compute_pe_centroid",
     "write_pe_centroid",

@@ -919,6 +919,7 @@ describe('DatasetWorkspace', () => {
     const defaults = screen.getByRole('group', { name: '默认训练参数' });
     await user.clear(within(defaults).getByLabelText('保留 Token 数'));
     await user.type(within(defaults).getByLabelText('保留 Token 数'), '5');
+    await user.type(within(defaults).getByLabelText('固定前缀分隔符'), '|||');
     await user.clear(within(defaults).getByLabelText('标注扩展名'));
     await user.type(within(defaults).getByLabelText('标注扩展名'), '.caption');
     await user.selectOptions(within(defaults).getByLabelText('标注来源'), 'captions_json');
@@ -940,6 +941,7 @@ describe('DatasetWorkspace', () => {
     const body = requestBody(fetchMock, '/api/config/dataset-presets', 'PUT');
     expect(body.defaults).toMatchObject({
       keep_tokens: 5,
+      keep_tokens_separator: '|||',
       caption_extension: '.caption',
       caption_source_mode: 'captions_json',
     });

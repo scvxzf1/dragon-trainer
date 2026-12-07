@@ -33,6 +33,7 @@ def test_dataset_preset_roundtrips_defaults_independently_from_first_row(
         "validation_seed": 17,
         "caption_extension": ".caption",
         "keep_tokens": 9,
+        "keep_tokens_separator": "|||",
         "prefer_json_caption": True,
         "caption_source_mode": "auto",
     }
@@ -72,7 +73,30 @@ def test_dataset_preset_roundtrips_defaults_independently_from_first_row(
     assert row_settings["caption_extension"] == ".txt"
     assert row_settings["prefer_json_caption"] is False
     assert row_settings["caption_source_mode"] == "txt"
+    assert data["datasets"][0]["keep_tokens"] == 9
+    assert data["datasets"][0]["keep_tokens_separator"] == "|||"
 
+    ConfigSanitizer(support_dropout=True).sanitize_user_config(data)
+
+
+def test_subset_can_clear_default_keep_tokens_separator(tmp_path: Path, monkeypatch):
+    _write_minimal_config_tree(tmp_path)
+    _patch_config_service_paths(monkeypatch, tmp_path)
+    saved = config_service.save_dataset_preset(
+        "configs/datasets/clear-separator.toml",
+        [{
+            "source_dir": "image_dataset/a",
+            "image_dir": "post_image_dataset/a_resized",
+            "cache_dir": "post_image_dataset/a_cache",
+            "num_repeats": 1,
+            "settings": {"keep_tokens": 1, "keep_tokens_separator": ""},
+        }],
+        {"keep_tokens": 3, "keep_tokens_separator": "|||"},
+    )
+    data = toml.loads(saved["content"])
+    assert data["general"]["keep_tokens_separator"] == "|||"
+    assert data["datasets"][0]["keep_tokens"] == 1
+    assert data["datasets"][0]["keep_tokens_separator"] == ""
     ConfigSanitizer(support_dropout=True).sanitize_user_config(data)
 
 

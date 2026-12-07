@@ -27,6 +27,7 @@ _PREPROCESS_KEYS = (
     "caption_shuffle_variants",
     "caption_tag_dropout_rate",
     "keep_tokens",
+    "keep_tokens_separator",
 )
 
 _CAPTIONS_JSON = "captions.json"
