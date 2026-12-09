@@ -9,9 +9,12 @@ from collections.abc import Mapping
 import torch
 from safetensors import safe_open
 from safetensors.torch import save_file
+from .aqlora import AQLoRAPlan, plan_aqlora_mixed_nf4
 from .format import MANIFEST_KEY, inspect_mixed_nf4, validate_mixed_nf4_payload
 from .nf4 import STATE_KEYS, quant_state, restore_nf4_linear
-from .policy import ANIMA_SELECTIVE_POLICY, POLICY, model_paths
+from .constants import NF4_BLOCKSIZE, NF4_COMPRESS_STATISTICS, NF4_QUANT_STORAGE, NF4_QUANT_TYPE
+from .policy import ANIMA_SELECTIVE_POLICY, AQLORA_POLICY, FAMILIES, POLICY, aqlora_candidate_paths, model_paths
+from library.models.family_registry import MODEL_FAMILY_REGISTRY
 
 
 def _model_inventory(model, paths, *, conversion, prefix=''):
@@ -62,7 +65,14 @@ def load_mixed_nf4_into(model, path, *, family, dtype, device):
     manifest = inspect_mixed_nf4(path, family=family)
     if manifest is None:
         raise ValueError('Not a canonical mixed NF4 checkpoint')
-    paths = model_paths(model, family, manifest['policy'])
+    if manifest['policy'] == AQLORA_POLICY:
+        aqlora_meta = manifest['aqlora']
+        candidates = aqlora_candidate_paths(model, family, scope=aqlora_meta['scope'])
+        if sorted(manifest['modules'] + aqlora_meta['kept_bf16_modules']) != candidates:
+            raise ValueError('AQLoRA mixed NF4 partition differs from model')
+        paths = list(manifest['modules'])
+    else:
+        paths = model_paths(model, family, manifest['policy'])
     if any(v.device.type != 'meta' for v in model.state_dict().values()):
         raise ValueError('Mixed NF4 loading requires a meta model')
     _validate_model(model, manifest, paths)
@@ -99,6 +109,8 @@ def load_mixed_nf4_into(model, path, *, family, dtype, device):
         raise ValueError(f'Mixed NF4 state mismatch: missing={missing}, unexpected={unexpected}')
     model._mixed_nf4_family = family
     model._mixed_nf4_policy = manifest['policy']
+    if manifest['policy'] == AQLORA_POLICY:
+        model._mixed_nf4_aqlora = manifest['aqlora']
     return model
 
 
@@ -113,6 +125,7 @@ def _write_mixed_nf4_state_dict(
     prefix='',
     metadata=None,
     quantize_device='cpu',
+    aqlora_metadata=None,
 ):
     """Write a canonical artifact from an already validated CPU state map."""
     import bitsandbytes
@@ -148,7 +161,8 @@ def _write_mixed_nf4_state_dict(
     manifest = {'version': 1, 'family': family, 'policy': policy, 'compute_dtype': 'bfloat16',
         'blocksize': 64, 'double_quant': True, 'modules': modules, 'source_tensors': inventory,
         'source_sha256': source_sha256, 'bitsandbytes_version': bitsandbytes.__version__,
-        **({'prefix': prefix} if prefix else {})}
+        **({'prefix': prefix} if prefix else {}),
+        **({'aqlora': aqlora_metadata} if aqlora_metadata is not None else {})}
     payload = {key: value for key, value in state_dict.items()}
     for p in modules:
         key = prefix + p + '.weight'
@@ -156,8 +170,8 @@ def _write_mixed_nf4_state_dict(
             raise ValueError(f'NF4 policy target must be a BF16 matrix: {p}')
         if any(d % 64 for d in inventory[key]['shape']):
             raise ValueError(f'NF4 dimensions must be divisible by 64: {p}')
-        packed, qs = quantize_4bit(payload[key].to(quantize_device), blocksize=64, compress_statistics=True,
-                                    quant_type='nf4', quant_storage=torch.uint8)
+        packed, qs = quantize_4bit(payload[key].to(quantize_device), blocksize=NF4_BLOCKSIZE, compress_statistics=NF4_COMPRESS_STATISTICS,
+                                    quant_type=NF4_QUANT_TYPE, quant_storage=getattr(torch, NF4_QUANT_STORAGE))
         payload[key] = packed.cpu().contiguous()
         payload.update({key + '.' + k: v.cpu().contiguous() for k, v in qs.as_dict(packed=True).items()})
         quant_state(payload, key, inventory[key]['shape'])
@@ -196,6 +210,7 @@ def save_mixed_nf4_state_dict(
     prefix='',
     metadata=None,
     quantize_device='cpu',
+    aqlora_metadata=None,
 ):
     """Publish canonical mixed NF4 from a raw, CPU safetensors state map."""
     if Path(path).expanduser().exists():
@@ -212,22 +227,81 @@ def save_mixed_nf4_state_dict(
         prefix=prefix,
         metadata=metadata,
         quantize_device=quantize_device,
+        aqlora_metadata=aqlora_metadata,
     )
     return result
 
 
-def save_mixed_nf4(model, path, *, family, source_sha256, policy=None, prefix=''):
-    """Quantize CPU BF16 MLP weights without changing the source model."""
+def save_mixed_nf4(
+    model,
+    path,
+    *,
+    family,
+    source_sha256,
+    policy=None,
+    prefix='',
+    aqlora_scope=None,
+    aqlora_metric='rel_l2',
+    aqlora_budget_mode='layer_ratio',
+    keep_bf16_ratio=0.15,
+    score_device='cpu',
+    quantize_device='cpu',
+    aqlora_plan=None,
+):
+    """Quantize CPU BF16 weights without changing the source model."""
     if Path(path).expanduser().exists():
         raise FileExistsError(f'Refusing to overwrite: {path}')
     policy = POLICY if policy is None else policy
     if family == 'anima' and policy == POLICY:
         policy = ANIMA_SELECTIVE_POLICY
-    paths = model_paths(model, family, policy)
     serialized_state = {
         prefix + key: value
         for key, value in model.state_dict().items()
     }
+    aqlora_metadata = None
+    if policy == AQLORA_POLICY:
+        spec = MODEL_FAMILY_REGISTRY.get(family)
+        if spec is None or family not in FAMILIES:
+            raise ValueError('Unsupported mixed NF4 family')
+        scope = spec.topology.aqlora_default_scope if aqlora_scope is None else aqlora_scope
+        if scope is None:
+            raise ValueError(f'AQLoRA is unsupported for family: {family}')
+        candidates = aqlora_candidate_paths(model, family, scope=scope)
+        if aqlora_plan is None:
+            aqlora_plan = plan_aqlora_mixed_nf4(
+                serialized_state,
+                candidates,
+                family=family,
+                scope=scope,
+                metric=aqlora_metric,
+                budget_mode=aqlora_budget_mode,
+                keep_bf16_ratio=keep_bf16_ratio,
+                prefix=prefix,
+                score_device=score_device,
+            )
+        elif (
+            not isinstance(aqlora_plan, AQLoRAPlan)
+            or not aqlora_plan.quantized_modules
+            or tuple(aqlora_plan.quantized_modules) != tuple(sorted(set(aqlora_plan.quantized_modules)))
+            or tuple(aqlora_plan.kept_bf16_modules) != tuple(sorted(set(aqlora_plan.kept_bf16_modules)))
+            or aqlora_plan.family != family
+            or aqlora_plan.scope != scope
+            or aqlora_plan.metric != aqlora_metric
+            or aqlora_plan.budget_mode != aqlora_budget_mode
+            or float(aqlora_plan.keep_bf16_ratio) != float(keep_bf16_ratio)
+            or tuple(sorted(aqlora_plan.candidate_modules)) != tuple(candidates)
+            or set(aqlora_plan.kept_bf16_modules) & set(aqlora_plan.quantized_modules)
+            or set(aqlora_plan.kept_bf16_modules) | set(aqlora_plan.quantized_modules) != set(candidates)
+        ):
+            raise ValueError('Supplied AQLoRA plan does not match model, policy, or budget')
+        if any(value.device.type != 'cpu' for value in serialized_state.values()):
+            raise ValueError('Mixed NF4 conversion requires a CPU model')
+        if any('quant_state' in key or 'lora_' in key for key in serialized_state):
+            raise ValueError('Expected ordinary model without packed weights or adapters')
+        paths = list(aqlora_plan.quantized_modules)
+        aqlora_metadata = aqlora_plan.to_manifest_section()
+    else:
+        paths = model_paths(model, family, policy)
     result = save_mixed_nf4_state_dict(
         serialized_state,
         path,
@@ -236,5 +310,9 @@ def save_mixed_nf4(model, path, *, family, source_sha256, policy=None, prefix=''
         modules=paths,
         policy=policy,
         prefix=prefix,
+        quantize_device=quantize_device,
+        aqlora_metadata=aqlora_metadata,
     )
+    if aqlora_plan is not None:
+        result['aqlora'] = aqlora_plan.to_manifest_section()
     return result

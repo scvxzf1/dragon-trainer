@@ -76,4 +76,10 @@ def load_mixed_state(model, path, *, dtype, lora_weights_list, rename_hook, conc
     missing, unexpected = model.load_state_dict(transformed, strict=False, assign=True)
     expected_missing = {p + '.weight' for p in quantized}
     expected_missing.update(p + '.bias' for p, new in quantized.items() if new.bias is not None)
+    model._mixed_nf4_family = 'anima'
+    model._mixed_nf4_policy = manifest.get('policy', 'legacy-anima-selective')
+    if canonical and 'aqlora' in manifest:
+        model._mixed_nf4_aqlora = manifest['aqlora']
+    elif hasattr(model, '_mixed_nf4_aqlora'):
+        delattr(model, '_mixed_nf4_aqlora')
     return [k for k in missing if k not in expected_missing], unexpected

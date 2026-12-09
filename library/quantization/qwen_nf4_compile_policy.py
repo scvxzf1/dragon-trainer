@@ -17,10 +17,13 @@ def _nonzero_dropout(value):
         return True
 
 
-def qwen_nf4_compile_experiment_errors(family, args):
+def qwen_nf4_compile_experiment_errors(family, args, *, policy=None):
     values = dict(args) if isinstance(args, Mapping) else vars(args).copy()
     if values.get("qwen_nf4_compile_experiment") is not True:
         return []
+    from .policy import AQLORA_POLICY
+    if policy == AQLORA_POLICY or values.get("mixed_nf4_policy") == AQLORA_POLICY:
+        return ["mixed_nf4_policy!=aqlora-nf4-v1 (Qwen compile experiment requires all-linear NF4)"]
     from library.quantization.training import mixed_nf4_training_errors
 
     try:

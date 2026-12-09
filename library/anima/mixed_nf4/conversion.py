@@ -56,11 +56,17 @@ def verify_checkpoint(path, source=None) -> dict:
                     for key, shape in shapes.items()
                 } != manifest['source_tensors']:
                     raise ValueError('Source inventory differs from manifest')
-        return {
+        result = {
             'quantized_weights': len(manifest['modules']),
-            'retained_layer1_hotspots': 7,
+            'policy': manifest['policy'],
+            'source_sha256': manifest['source_sha256'],
             'bytes': Path(path).stat().st_size,
         }
+        if manifest['policy'] == ANIMA_SELECTIVE_POLICY:
+            result['retained_layer1_hotspots'] = 7
+        if 'aqlora' in manifest:
+            result['aqlora'] = manifest['aqlora']
+        return result
     with safe_open(str(path), framework='pt', device='cpu') as f:
         for p in manifest['modules']:
             w = manifest['prefix'] + p + '.weight'
@@ -77,7 +83,7 @@ def verify_checkpoint(path, source=None) -> dict:
                 for k in base.keys():
                     if k not in targets and not torch.equal(base.get_tensor(k).view(torch.uint8), f.get_tensor(k).view(torch.uint8)):
                         raise ValueError(f'Retained source tensor changed: {k}')
-    return {'quantized_weights': 49, 'retained_layer1_hotspots': 7, 'bytes': Path(path).stat().st_size}
+    return {'quantized_weights': 49, 'retained_layer1_hotspots': 7, 'policy': 'legacy-anima-selective', 'bytes': Path(path).stat().st_size}
 
 
 def convert_checkpoint(source, output, *, device='cpu', threads=None, progress=None) -> dict:

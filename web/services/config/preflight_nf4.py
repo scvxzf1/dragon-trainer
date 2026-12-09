@@ -1,6 +1,6 @@
 """Header-only mixed NF4 preflight using the canonical loader contract."""
 from library.quantization import inspect_mixed_nf4
-from library.quantization.policy import FAMILIES
+from library.quantization.policy import AQLORA_POLICY, FAMILIES
 from library.quantization.training import (
     COMPILE_RISK_FAMILIES, COMPILE_RISK_MESSAGE, mixed_nf4_training_errors,
 )
@@ -24,8 +24,12 @@ def check_mixed_nf4(cfg, path, add, *, skip_experiment_policy_errors: bool = Fal
     if errors:
         add('error', 'mixed_nf4', 'Mixed NF4 training requires ' + '; '.join(errors), path)
     if cfg.get('qwen_nf4_compile_experiment') is True:
+        if manifest.get('policy') == AQLORA_POLICY:
+            add('error', 'qwen_nf4_compile_experiment',
+                'Qwen NF4 编译实验不支持 AQLoRA mixed-NF4 策略', path)
+            return
         from library.quantization.qwen_nf4_compile_policy import qwen_nf4_compile_experiment_errors
-        experiment_errors = qwen_nf4_compile_experiment_errors(family, cfg)
+        experiment_errors = qwen_nf4_compile_experiment_errors(family, cfg, policy=manifest.get('policy'))
         if experiment_errors:
             if not skip_experiment_policy_errors:
                 add('error', 'qwen_nf4_compile_experiment', '; '.join(experiment_errors), path)

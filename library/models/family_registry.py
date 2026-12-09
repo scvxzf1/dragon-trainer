@@ -140,6 +140,8 @@ MODEL_FAMILY_REGISTRY: dict[str, ModelFamilySpec] = {
             known_num_blocks=frozenset({28, 40}),
             supports_adaptive_swap_capacity=True,
             mixed_nf4_mlp_spec=("mlp", ("layer1", "layer2")),
+            aqlora_allowed_scopes=frozenset({"main-mlp"}),
+            aqlora_default_scope="main-mlp",
         ),
         attention=AttentionCapabilitySpec(
             canonical_modes=frozenset(
@@ -214,6 +216,8 @@ MODEL_FAMILY_REGISTRY: dict[str, ModelFamilySpec] = {
             known_num_blocks=frozenset({28}),
             supports_adaptive_swap_capacity=True,
             mixed_nf4_mlp_spec=("mlp", ("gate", "up", "down")),
+            aqlora_allowed_scopes=frozenset({"main-blocks", "all-linear", "main-mlp"}),
+            aqlora_default_scope="main-blocks",
         ),
         attention=AttentionCapabilitySpec(
             canonical_modes=frozenset({"torch", "flash"}),
@@ -279,6 +283,8 @@ MODEL_FAMILY_REGISTRY: dict[str, ModelFamilySpec] = {
             known_num_blocks=frozenset({30}),
             supports_adaptive_swap_capacity=True,
             mixed_nf4_mlp_spec=("feed_forward", ("w1", "w2", "w3")),
+            aqlora_allowed_scopes=frozenset({"main-blocks", "all-linear", "main-mlp"}),
+            aqlora_default_scope="main-blocks",
         ),
         attention=AttentionCapabilitySpec(
             canonical_modes=frozenset({"torch", "flash"}),
@@ -335,6 +341,8 @@ MODEL_FAMILY_REGISTRY: dict[str, ModelFamilySpec] = {
             known_num_blocks=frozenset({32}),
             mixed_nf4_mlp_spec=("img_mlp", ("gate_layer", "proj", "out")),
             supports_all_linear_nf4=True,
+            aqlora_allowed_scopes=frozenset({"main-blocks", "all-linear", "main-mlp"}),
+            aqlora_default_scope="main-blocks",
         ),
         attention=AttentionCapabilitySpec(
             canonical_modes=frozenset({"torch", "flash"}),

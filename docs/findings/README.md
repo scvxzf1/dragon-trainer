@@ -66,6 +66,7 @@
 | [krea2_adapter_variants_170hx_300step_20260904.md](krea2_adapter_variants_170hx_300step_20260904.md) | 阶段快照 | Krea-2 在 CMP 170HX 上的 adapter 变体 smoke 与部分 300-step 训练：Flash/checkpoint/swap/compile/fused 组合、显存、loss、checkpoint 身份和固定 prompt 预览对比 |
 | [krea2_native_fp16_smoke_90hx_20261002.md](krea2_native_fp16_smoke_90hx_20261002.md) | 阶段快照 | 官方非量化 plain-LoRA 配置，BF16/FP16 各 3 次有效更新、零跳步、588 个初始 LoRA hash 匹配并保存 state；非质量或长期稳定性认证。 |
 | [krea2_nf4_ablation_findings.md](krea2_nf4_ablation_findings.md) | 含勘误指针 | PG199 30 步五格：峰值 29.454→10.492 GB，降 64.38%；loss 按首末五步均值验收。 |
+| **[krea2_aqlora_mixed_nf4_ga102_20261207.md](krea2_aqlora_mixed_nf4_ga102_20261207.md)** | 阶段快照 | Krea-2 13B `aqlora-nf4-v1` 25 步热测与 Dr.Relax 400 步生成对照：`scope=main-blocks` 在 11.9 GiB 峰值下前向误差 `0.01495`、低噪声 MSE 最优；400 步 `multiplier=1.0` 因权重幅度偏轻现发色漂移，`multiplier=1.25` 探针 2/2 恢复奶油白发。 |
 | [krea2_nf4_adapter_repair_20260905.md](krea2_nf4_adapter_repair_20260905.md) | 阶段快照 | DoRA / OrthoLoRA / ReFT 的 NF4 数值、checkpoint/compile、保存重载与 CMP 170HX 短训修复验证 |
 | [krea2_nf4_correction_pg199.md](krea2_nf4_correction_pg199.md) | 阶段快照 | Krea-2 NF4 激活加权 rank-16 回补实测：层级误差下降但端到端收益不足，暂不生产化 |
 | [krea2_nf4_correction_rollout_3080.md](krea2_nf4_correction_rollout_3080.md) | 否定结果（保留） | Krea-2 NF4 rank-16 回补的 RTX 3080 完整 rollout 否定结果 |

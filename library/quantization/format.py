@@ -4,8 +4,17 @@ import json
 from pathlib import Path
 import re
 from safetensors import safe_open
+from .aqlora import validate_aqlora_manifest_section
 from .constants import STATE_KEYS
-from .policy import ANIMA_SELECTIVE_POLICY, ALL_LINEAR_POLICY, FAMILIES, POLICY, policy_paths
+from .policy import (
+    ALL_LINEAR_POLICY,
+    ANIMA_SELECTIVE_POLICY,
+    AQLORA_POLICY,
+    FAMILIES,
+    POLICY,
+    aqlora_state_dict_candidates,
+    policy_paths,
+)
 
 MANIFEST_KEY = 'diffusion.mixed_nf4.manifest'
 DTYPES = {'bfloat16': 'BF16', 'float32': 'F32', 'int64': 'I64', 'int32': 'I32',
@@ -15,16 +24,19 @@ DTYPES = {'bfloat16': 'BF16', 'float32': 'F32', 'int64': 'I64', 'int32': 'I32',
 def _validate_manifest(m, family):
     fields = {'version', 'family', 'policy', 'compute_dtype', 'blocksize', 'double_quant',
               'modules', 'source_tensors', 'source_sha256', 'bitsandbytes_version'}
-    if not isinstance(m, dict) or not set(m).issubset(fields | {'prefix'}) or not fields.issubset(m):
+    optional_fields = {'prefix', 'aqlora'}
+    if not isinstance(m, dict) or not set(m).issubset(fields | optional_fields) or not fields.issubset(m):
         raise ValueError('Invalid mixed NF4 manifest fields')
     prefix = m.get('prefix', '')
     if not isinstance(prefix, str) or (prefix and not prefix.endswith('.')):
         raise ValueError('Invalid mixed NF4 tensor prefix')
     if (type(m['version']) is not int or m['version'] != 1 or m['family'] not in FAMILIES
             or (family is not None and m['family'] != family)
-            or m['policy'] not in (POLICY, ANIMA_SELECTIVE_POLICY, ALL_LINEAR_POLICY)
+            or m['policy'] not in (POLICY, ANIMA_SELECTIVE_POLICY, ALL_LINEAR_POLICY, AQLORA_POLICY)
             or (m['policy'] == ALL_LINEAR_POLICY and m['family'] != 'qwen_image_2_1')
             or (m['policy'] == ANIMA_SELECTIVE_POLICY and m['family'] != 'anima')
+            or (m['policy'] != AQLORA_POLICY and 'aqlora' in m)
+            or (m['policy'] == AQLORA_POLICY and 'aqlora' not in m)
             or m['compute_dtype'] != 'bfloat16' or type(m['blocksize']) is not int
             or m['blocksize'] != 64 or m['double_quant'] is not True
             or not isinstance(m['source_sha256'], str)
@@ -68,6 +80,22 @@ def _validate_manifest(m, family):
         ]
         if m['modules'] != available_targets:
             raise ValueError('Incomplete mixed NF4 policy modules')
+    elif m['policy'] == AQLORA_POLICY:
+        aqlora_section = m['aqlora']
+        if not isinstance(aqlora_section, dict) or not isinstance(aqlora_section.get('scope'), str):
+            raise ValueError('Invalid AQLoRA manifest metadata')
+        if aqlora_section['scope'] in {'main-blocks', 'main-mlp'}:
+            if not ids or ids != {str(i) for i in range(len(ids))}:
+                raise ValueError('Incomplete mixed NF4 main block inventory')
+        expected_candidates = aqlora_state_dict_candidates(
+            inventory, m['family'], scope=aqlora_section['scope'], prefix=prefix
+        )
+        validate_aqlora_manifest_section(
+            aqlora_section,
+            family=m['family'],
+            quantized_modules=m['modules'],
+            expected_candidates=expected_candidates,
+        )
     else:
         candidates = [
             key.removeprefix(prefix).removesuffix('.weight') for key, entry in inventory.items()

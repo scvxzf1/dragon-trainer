@@ -65,7 +65,8 @@ def validate_mixed_nf4_training(model, args):
         from .qwen_nf4_compile_policy import qwen_nf4_compile_experiment_errors
         if family != "qwen_image_2_1":
             raise ValueError("Qwen NF4 compile experiment requires actual mixed NF4 weights")
-        errors = qwen_nf4_compile_experiment_errors(family, args)
+        policy = getattr(model, "_mixed_nf4_policy", None)
+        errors = qwen_nf4_compile_experiment_errors(family, args, policy=policy)
         if errors:
             raise ValueError("Qwen NF4 compile experiment requires " + "; ".join(errors))
     if family is None:

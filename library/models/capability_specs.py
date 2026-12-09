@@ -22,6 +22,8 @@ class TopologyCapabilitySpec:
     supports_adaptive_swap_capacity: bool = False
     mixed_nf4_mlp_spec: tuple[str, tuple[str, ...]] | None = None
     supports_all_linear_nf4: bool = False
+    aqlora_allowed_scopes: frozenset[str] = frozenset()
+    aqlora_default_scope: str | None = None
 
     @property
     def max_blocks_to_swap(self) -> int:
