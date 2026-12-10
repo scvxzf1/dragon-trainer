@@ -1,6 +1,6 @@
 # Jetfire Triton M2.1
 
-状态：实验实现，待 GA102 真机验收
+状态：阶段快照（GA102 20 GiB 验收已完成，81 项 CPU+CUDA 单测全过，单层预量化提速 `1.582×–1.887×`、Krea-2 13B 整模提速 `1.196×–1.396×`，详见 [Jetfire Triton M2.1 GA102 实测报告](../findings/jetfire_triton_m21_ga102_20261210.md)）
 
 M2.1 将 32×32 分块量化和 INT8 GEMM 接入 Triton 3.6，提供 `forward_int8_backward_bf16` 线性层。此前 GA102 测到的原生 INT8 上限与 PyTorch 参考开销见[阶段一报告](../findings/jetfire_block_int8_ga102_20261210.md)。下列探针用于验证融合实现的数值与实测收益。
 
