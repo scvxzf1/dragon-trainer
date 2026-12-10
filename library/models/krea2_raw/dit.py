@@ -498,6 +498,18 @@ class TextFusionTransformer(torch.nn.Module):
         )
 
     def forward(self, x: Tensor, mask: Tensor | None = None) -> Tensor:
+        if (
+            mask is not None
+            and self.refiner_blocks[0].attn.attn_mode == "flash"
+            and not torch.compiler.is_compiling()
+            and not bool(mask.diagonal(dim1=-2, dim2=-1).bool().any(dim=-1).all())
+        ):
+            raise ValueError(
+                "Krea-2 attn_mode='flash' cannot process an all-masked empty text "
+                "sequence (e.g. whole-caption dropout); disable caption_dropout_rate "
+                "or switch to attn_mode='torch'"
+            )
+
         b, l, n, d = x.shape
         x = x.reshape(b * l, n, d)
         for block in self.layerwise_blocks:

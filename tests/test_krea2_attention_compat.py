@@ -1,7 +1,12 @@
 from __future__ import annotations
 
-import pytest
+from functools import partial
 
+import pytest
+import torch
+
+from library.models.krea2_raw import attention_backend
+from library.models.krea2_raw.dit import TextFusionTransformer, _mask
 from library.training.compat_matrix import check_training_compat
 
 
@@ -23,6 +28,61 @@ def test_krea2_compat_accepts_supported_attention_modes(attn_mode) -> None:
     )
 
     assert result.ok
+
+
+@pytest.mark.parametrize("policy", ["strict", "warn", "allow"])
+@pytest.mark.parametrize(
+    "dropout_config",
+    [
+        {"caption_dropout_rate": "0.25"},
+        {"datasets": [{"caption_dropout_rate": 0.25}]},
+        {"datasets": [{"subsets": [{"caption_dropout_rate": 0.25}]}]},
+    ],
+    ids=["top-level", "dataset", "subset"],
+)
+def test_krea2_compat_rejects_flash_with_whole_caption_dropout(policy, dropout_config) -> None:
+    result = check_training_compat(
+        {"model_family": "krea2_raw", "attn_mode": " FLASH ", **dropout_config},
+        unverified_policy=policy,
+    )
+
+    assert ("krea2_flash_caption_dropout", "caption_dropout_rate") in {
+        (issue.code, issue.key) for issue in result.errors
+    }
+
+
+@pytest.mark.parametrize("attn_mode", ["", "torch", "sdpa"])
+def test_krea2_compat_preserves_caption_dropout_without_explicit_flash(attn_mode) -> None:
+    result = check_training_compat(
+        {"model_family": "krea2_raw", "attn_mode": attn_mode, "caption_dropout_rate": 0.25}
+    )
+
+    assert result.ok
+
+
+@pytest.mark.parametrize(
+    ("attn_mode", "second_sample_has_text"),
+    [("flash", False), ("flash", True), ("torch", False)],
+)
+def test_krea2_text_refiner_rejects_only_empty_flash_sequences(
+    monkeypatch, attn_mode, second_sample_has_text
+) -> None:
+    fusion = TextFusionTransformer(num_txt_layers=1, txt_dim=8, heads=2, multiplier=1)
+    for block in fusion.refiner_blocks:
+        block.attn.attn_mode = attn_mode
+    monkeypatch.setattr(
+        attention_backend,
+        "_flash_varlen_attention",
+        partial(attention_backend._cudnn_attention, gqa=False),
+    )
+    context = torch.ones(2, 3, 1, 8)
+    mask = _mask(torch.tensor([[True, False, True], [False, second_sample_has_text, False]]))
+
+    if attn_mode == "flash" and not second_sample_has_text:
+        with pytest.raises(ValueError, match="all-masked empty text sequence"):
+            fusion(context, mask=mask)
+    else:
+        assert fusion(context, mask=mask).shape == (2, 3, 8)
 
 
 @pytest.mark.parametrize(

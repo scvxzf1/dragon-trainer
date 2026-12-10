@@ -29,6 +29,64 @@ from library.training.anima_strategies import (
 from scripts.krea2.preprocess_te_cache import _iter_caption_sources
 
 
+@pytest.fixture
+def tiny_qwen3_vl_config(monkeypatch) -> None:
+    from transformers import Qwen3VLConfig
+
+    config = Qwen3VLConfig(
+        text_config={
+            "hidden_size": 32,
+            "intermediate_size": 64,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 8,
+            "vocab_size": 64,
+        },
+        vision_config={
+            "hidden_size": 32,
+            "intermediate_size": 64,
+            "depth": 2,
+            "num_heads": 4,
+            "out_hidden_size": 32,
+            "deepstack_visual_indexes": [0],
+        },
+        tie_word_embeddings=False,
+    )
+    monkeypatch.setattr(Qwen3VLConfig, "from_pretrained", lambda *args, **kwargs: config)
+
+
+@pytest.mark.usefixtures("tiny_qwen3_vl_config")
+@pytest.mark.parametrize(
+    ("key", "shape"),
+    [
+        (None, ()),
+        ("wrong.language_model.layers.0.self_attn.q_proj.weight", (32, 32)),
+        ("model.language_model.layers.9.self_attn.q_proj.weight", (32, 32)),
+        ("model.language_model.embed_tokens.weight", (64, 32)),
+    ],
+    ids=["empty", "wrong-prefix", "unknown-layer", "embedding-only"],
+)
+def test_krea_text_encoder_rejects_weights_without_language_layers(tmp_path, key, shape) -> None:
+    path = tmp_path / "encoder.safetensors"
+    save_file({} if key is None else {key: torch.ones(shape)}, str(path))
+
+    with pytest.raises(ValueError, match="No Qwen3-VL language backbone layer parameters matched"):
+        krea_strategy_module.load_krea2_text_encoder(str(path))
+
+
+@pytest.mark.usefixtures("tiny_qwen3_vl_config")
+@pytest.mark.parametrize("prefix", ["", "model."])
+def test_krea_text_encoder_accepts_text_only_weights(tmp_path, prefix) -> None:
+    path = tmp_path / "encoder.safetensors"
+    weight = torch.full((32, 32), 3.0)
+    save_file({f"{prefix}language_model.layers.0.self_attn.q_proj.weight": weight}, str(path))
+
+    model, _ = krea_strategy_module.load_krea2_text_encoder(str(path), dtype=torch.float32)
+
+    torch.testing.assert_close(model.model.language_model.layers[0].self_attn.q_proj.weight, weight)
+
+
 def _write_variant_cache(
     path: Path,
     *,

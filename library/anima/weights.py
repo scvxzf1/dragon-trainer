@@ -339,10 +339,6 @@ def load_llm_adapter(
     if any(k.startswith("llm_adapter.") for k in keys):
         prefix = "llm_adapter."
     else:
-        # Prefixed DiT checkpoints: net.llm_adapter. or
-        # model.diffusion_model.llm_adapter. (see _DIT_PREFIXES). Missing one
-        # here falls through to prefix=None, which treats the whole DiT as
-        # adapter weights — no exception, just a silently untrained adapter.
         prefix = next(
             (
                 c
@@ -352,20 +348,6 @@ def load_llm_adapter(
             None,  # adapter-only weights file (no prefix)
         )
 
-    state_dict: Dict[str, torch.Tensor] = {}
-    with safe_open(weight_path, framework="pt", device="cpu") as f:
-        for key in f.keys():
-            if prefix is not None:
-                if not key.startswith(prefix):
-                    continue
-                stripped = key[len(prefix) :]
-            else:
-                stripped = key
-            state_dict[stripped] = f.get_tensor(key)
-
-    if prefix is not None and len(state_dict) == 0:
-        raise ValueError(f"No llm_adapter weights found in {weight_path}")
-
     adapter = anima_models.LLMAdapter(
         source_dim=1024,
         target_dim=1024,
@@ -373,7 +355,23 @@ def load_llm_adapter(
         num_layers=6,
         self_attn=True,
     )
-    missing, unexpected = adapter.load_state_dict(state_dict, strict=False)
+    adapter_keys = adapter.state_dict().keys()
+    state_dict: Dict[str, torch.Tensor] = {}
+    unexpected = []
+    with safe_open(weight_path, framework="pt", device="cpu") as f:
+        for key in keys:
+            if prefix is not None and not key.startswith(prefix):
+                continue
+            stripped = key[len(prefix) :] if prefix is not None else key
+            if stripped in adapter_keys:
+                state_dict[stripped] = f.get_tensor(key)
+            else:
+                unexpected.append(stripped)
+
+    if not state_dict:
+        raise ValueError(f"No LLM adapter parameters matched in {weight_path}")
+
+    missing, _ = adapter.load_state_dict(state_dict, strict=False)
     if unexpected:
         logger.warning(
             f"Unexpected keys in LLM adapter weights: {unexpected[:10]}{'...' if len(unexpected) > 10 else ''}"

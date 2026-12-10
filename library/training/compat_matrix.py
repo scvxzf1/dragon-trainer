@@ -1296,6 +1296,17 @@ def check_training_compat(
                 "Krea-2 attn_mode supports torch and flash; sdpa/cudnn/cudnn_sdpa "
                 f"are torch aliases; got {krea2_attn_mode!r}.",
             )
+        if krea2_attn_mode == "flash" and (
+            _float_value(_get(config, "caption_dropout_rate"), 0.0) > 0
+            or _nested_caption_dropout_enabled(config)
+        ):
+            out.error(
+                "krea2_flash_caption_dropout",
+                "caption_dropout_rate",
+                "Krea-2 attn_mode='flash' cannot process empty text sequences from "
+                "whole-caption dropout; disable caption_dropout_rate or switch to "
+                "attn_mode='torch'.",
+            )
         if compile_dynamic_seq:
             message = (
                 "Krea-2 compile uses two fixed padded token-family graphs; "

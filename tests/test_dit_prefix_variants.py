@@ -79,13 +79,11 @@ def test_adaln_down_fusion_concatenates_in_branch_order(prefix):
 
 @pytest.mark.parametrize("prefix", _DIT_PREFIXES)
 def test_load_llm_adapter_finds_weights_under_either_prefix(tmp_path, prefix):
-    """load_llm_adapter sniffs prefixes independently of the DiT hooks. If it
-    misses one it falls through to ``prefix=None`` and treats the whole DiT as
-    adapter weights — no exception, just a silently untrained adapter."""
+    """load_llm_adapter sniffs prefixes independently of the DiT hooks."""
     path = tmp_path / f"dit_{prefix.replace('.', '_')}.safetensors"
     sd = {
         # A real adapter tensor, plus a non-adapter DiT key that must be ignored.
-        f"{prefix}llm_adapter.blocks.0.cross_attn.k_norm.weight": torch.ones(64),
+        f"{prefix}llm_adapter.blocks.0.cross_attn.k_norm.weight": torch.full((64,), 3.0),
         f"{prefix}blocks.0.self_attn.q_proj.weight": torch.zeros(2048, 2048),
     }
     save_file(sd, str(path))
@@ -95,7 +93,20 @@ def test_load_llm_adapter_finds_weights_under_either_prefix(tmp_path, prefix):
     )
 
     loaded = adapter.blocks[0].cross_attn.k_norm.weight
-    assert torch.allclose(loaded, torch.ones_like(loaded)), (
+    assert torch.allclose(loaded, torch.full_like(loaded, 3.0)), (
         "adapter weight was not loaded from the checkpoint — prefix sniffing "
         f"missed {prefix!r}"
     )
+
+
+@pytest.mark.parametrize(
+    "key",
+    [None, "net.blocks.0.self_attn.q_proj.weight", "net.llm_adapter.unknown.weight"],
+    ids=["empty", "no-adapter-prefix", "unmatched-adapter-key"],
+)
+def test_load_llm_adapter_rejects_zero_matching_parameters(tmp_path, key):
+    path = tmp_path / "unmatched.safetensors"
+    save_file({} if key is None else {key: torch.ones(1)}, str(path))
+
+    with pytest.raises(ValueError, match="No LLM adapter parameters matched"):
+        load_llm_adapter(dit_path=str(path))
