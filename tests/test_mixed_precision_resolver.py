@@ -40,6 +40,20 @@ def test_switch_on_t4(monkeypatch):
     assert args.mixed_precision == "fp16"
 
 
+@pytest.mark.parametrize(
+    ("family", "expected"), [("krea2_raw", "bf16"), ("anima", "fp16")]
+)
+def test_pre_ampere_nf4_precision_exemption_is_krea2_only(monkeypatch, family, expected):
+    monkeypatch.setattr("torch.cuda.is_available", lambda: True)
+    args = types.SimpleNamespace(
+        model_family=family, base_compute="nf4", mixed_precision="bf16"
+    )
+
+    resolve_mixed_precision(args, get_capability=lambda: (7, 0))
+
+    assert args.mixed_precision == expected
+
+
 def test_explicit_fp16_left_alone(monkeypatch):
     monkeypatch.setattr("torch.cuda.is_available", lambda: True)
     monkeypatch.setattr("torch.cuda.get_device_capability", lambda *a, **k: (7, 0))

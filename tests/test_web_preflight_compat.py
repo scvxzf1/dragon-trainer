@@ -132,7 +132,7 @@ def test_nf4_dir1_without_nf4_base_only_warns() -> None:
 
 
 def test_krea2_attn_fp16_outside_krea2_only_warns() -> None:
-    result = _compat({"model_family": "anima", "krea2_attn_fp16": True})
+    result = _compat({"model_family": "anima", "base_compute": "bf16", "krea2_attn_fp16": True})
 
     assert result.ok
     assert "krea2_attn_fp16_ignored" in _codes(result.warnings)
