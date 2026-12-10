@@ -19,19 +19,27 @@ __all__ = [
     'POLICY',
     'STATE_KEYS',
     'BF16AutocastLinear4bit',
+    'BlockInt8Bytes',
+    'BlockInt8Tensor',
     'HiggsConfig',
     'HybridLayerScore',
     'HybridQuantPlan',
     'HybridWeightSource',
+    'JetfireLinearFunction',
+    'block_int8_matmul',
     'build_hybrid_manifest',
     'compare_hybrid_rd',
+    'dequantize_block_int8_2d',
+    'estimate_block_int8_bytes',
     'estimate_weight_bytes',
     'inspect_hybrid_manifest',
     'inspect_mixed_nf4',
     'is_attention_projection',
+    'jetfire_linear',
     'load_mixed_nf4_into',
     'plan_aqlora_mixed_nf4',
     'plan_hybrid_quantization',
+    'quantize_block_int8_2d',
     'quant_state',
     'restore_nf4_linear',
     'save_hybrid_manifest',
@@ -55,4 +63,9 @@ def __getattr__(name):
         return getattr(import_module('.aqlora', __name__), name)
     if name in {'BF16AutocastLinear4bit', 'quant_state', 'restore_nf4_linear'}:
         return getattr(import_module('.nf4', __name__), name)
+    if name in {'BlockInt8Bytes', 'BlockInt8Tensor', 'block_int8_matmul', 'dequantize_block_int8_2d',
+                'estimate_block_int8_bytes', 'quantize_block_int8_2d'}:
+        return getattr(import_module('.jetfire_block_int8', __name__), name)
+    if name in {'JetfireLinearFunction', 'jetfire_linear'}:
+        return getattr(import_module('.jetfire_autograd', __name__), name)
     raise AttributeError(name)
