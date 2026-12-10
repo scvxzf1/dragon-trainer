@@ -26,11 +26,17 @@ __all__ = [
     'HybridQuantPlan',
     'HybridWeightSource',
     'JetfireLinearFunction',
+    'QtipConfig',
+    'QtipReferenceLinear',
+    'QtipTrellisTensor',
     'block_int8_matmul',
     'build_hybrid_manifest',
     'compare_hybrid_rd',
     'dequantize_block_int8_2d',
+    'decode_qtip_states',
+    'dequantize_qtip_trellis',
     'estimate_block_int8_bytes',
+    'estimate_qtip_bytes',
     'estimate_weight_bytes',
     'inspect_hybrid_manifest',
     'inspect_mixed_nf4',
@@ -40,6 +46,7 @@ __all__ = [
     'plan_aqlora_mixed_nf4',
     'plan_hybrid_quantization',
     'quantize_block_int8_2d',
+    'quantize_qtip_trellis',
     'quant_state',
     'restore_nf4_linear',
     'save_hybrid_manifest',
@@ -68,4 +75,9 @@ def __getattr__(name):
         return getattr(import_module('.jetfire_block_int8', __name__), name)
     if name in {'JetfireLinearFunction', 'jetfire_linear'}:
         return getattr(import_module('.jetfire_autograd', __name__), name)
+    if name == 'QtipReferenceLinear':
+        return getattr(import_module('.qtip_linear', __name__), name)
+    if name in {'QtipConfig', 'QtipTrellisTensor', 'decode_qtip_states', 'dequantize_qtip_trellis',
+                'estimate_qtip_bytes', 'quantize_qtip_trellis'}:
+        return getattr(import_module('.qtip_trellis', __name__), name)
     raise AttributeError(name)
