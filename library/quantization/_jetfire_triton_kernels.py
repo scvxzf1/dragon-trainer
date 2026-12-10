@@ -1,0 +1,96 @@
+"""Triton 3.6 kernels for the compact Jetfire payload."""
+import triton
+import triton.language as tl
+from triton.language.extra.cuda import libdevice
+
+
+@triton.jit
+def _quantize_block_int8_2d_kernel(X, Q, S, M, K, STRIDE_M, STRIDE_K, K_TILES, IS_E8M0: tl.constexpr):
+    tile_m, tile_k = tl.program_id(0), tl.program_id(1)
+    rows = tile_m * 32 + tl.arange(0, 32)
+    cols = tile_k * 32 + tl.arange(0, 32)
+    tile = tl.load(
+        X + rows[:, None] * STRIDE_M + cols[None, :] * STRIDE_K,
+        (rows[:, None] < M) & (cols[None, :] < K), other=0,
+    ).to(tl.float32)
+    abs_bits = tile.to(tl.uint32, bitcast=True) & 0x7FFFFFFF
+    max_bits = tl.max(tl.max(abs_bits, 1), 0)
+    tl.device_assert(max_bits < 0x7F800000, "Jetfire input must be finite")
+    raw = tl.div_rn(max_bits.to(tl.float32, bitcast=True), 127.0)
+    bits = raw.to(tl.uint32, bitcast=True)
+    if IS_E8M0:
+        biased_exp = (bits >> 23) + ((bits & 0x7FFFFF) != 0).to(tl.uint32)
+        encoded = tl.where(bits == 0, 127, tl.minimum(tl.maximum(biased_exp, 1), 254))
+        stored = tl.where(max_bits == 0, 0, encoded).to(tl.uint8)
+        inverse = ((254 - encoded) << 23).to(tl.float32, bitcast=True)
+        scaled = tile * inverse
+    else:
+        decoded = tl.maximum(bits, 1).to(tl.float32, bitcast=True)
+        stored = tl.where(max_bits == 0, 0.0, decoded)
+        scaled = tl.div_rn(tile, tl.where(max_bits == 0, 1.0, decoded))
+    codes = tl.minimum(tl.maximum(libdevice.rint(scaled), -127.0), 127.0).to(tl.int8)
+    tl.store(Q + rows[:, None] * (K_TILES * 32) + cols[None, :], codes)
+    tl.store(S + tile_m * K_TILES + tile_k, stored)
+
+
+_CONFIGS = [
+    triton.Config(
+        {"BLOCK_M": rows, "BLOCK_N": cols, "BLOCK_K": 32, "GROUP_SIZE_M": 8},
+        num_warps=warps, num_stages=stages,
+    )
+    for rows, cols, warps, stages in (
+        (64, 64, 4, 2), (64, 64, 4, 3), (64, 128, 4, 3), (64, 128, 4, 4),
+        (128, 64, 4, 3), (128, 64, 8, 4), (128, 128, 4, 3), (128, 128, 8, 3),
+    )
+]
+
+
+@triton.jit
+def _decode_e8m0(scales):
+    bits = scales.to(tl.uint32) << 23
+    return (bits | tl.where(scales == 255, 0x400000, 0).to(tl.uint32)).to(tl.float32, bitcast=True)
+
+
+@triton.autotune(configs=_CONFIGS, key=["M", "N", "K", "IS_E8M0"])
+@triton.jit
+def _jetfire_block_int8_gemm_kernel(
+    A, B, SA, SB, BIAS, Y, M, N, K,
+    AM, AK, BK, BN, SAM, SAK, SBK, SBN, BIAS_STRIDE,
+    IS_E8M0: tl.constexpr, HAS_BIAS: tl.constexpr,
+    BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr, GROUP_SIZE_M: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    grids_m, grids_n = tl.cdiv(M, BLOCK_M), tl.cdiv(N, BLOCK_N)
+    group_width = GROUP_SIZE_M * grids_n
+    first_m = (pid // group_width) * GROUP_SIZE_M
+    group_m = tl.minimum(grids_m - first_m, GROUP_SIZE_M)
+    start_m = (first_m + (pid % group_width) % group_m) * BLOCK_M
+    start_n = ((pid % group_width) // group_m) * BLOCK_N
+    rows = start_m + tl.arange(0, BLOCK_M)
+    cols = start_n + tl.arange(0, BLOCK_N)
+    inner = tl.arange(0, BLOCK_K)
+    sub_m = start_m // 32 + tl.arange(0, BLOCK_M // 32)
+    sub_n = start_n // 32 + tl.arange(0, BLOCK_N // 32)
+    a_ptr = A + rows[:, None] * AM + inner[None, :] * AK
+    b_ptr = B + inner[:, None] * BK + cols[None, :] * BN
+    acc = tl.full((BLOCK_M // 32, 32, BLOCK_N // 32, 32), 0, tl.float32)
+    for tile_k in range(tl.cdiv(K, BLOCK_K)):
+        a = tl.load(a_ptr + tile_k * BLOCK_K * AK, rows[:, None] < tl.cdiv(M, 32) * 32, other=0)
+        b = tl.load(b_ptr + tile_k * BLOCK_K * BK, cols[None, :] < tl.cdiv(N, 32) * 32, other=0)
+        dot = tl.dot(a, b, out_dtype=tl.int32).to(tl.float32)
+        sa = tl.load(SA + sub_m * SAM + tile_k * SAK, sub_m < tl.cdiv(M, 32), other=0)
+        sb = tl.load(SB + tile_k * SBK + sub_n * SBN, sub_n < tl.cdiv(N, 32), other=0)
+        if IS_E8M0 & 1:
+            sa = _decode_e8m0(sa)
+        if IS_E8M0 & 2:
+            sb = _decode_e8m0(sb)
+        sa = sa[:, None, None, None]
+        sb = sb[None, None, :, None]
+        smaller = tl.minimum(sa, sb, propagate_nan=tl.PropagateNan.ALL)
+        larger = tl.maximum(sa, sb, propagate_nan=tl.PropagateNan.ALL)
+        blocks = tl.reshape(dot, (BLOCK_M // 32, 32, BLOCK_N // 32, 32))
+        acc += (blocks * smaller) * larger
+    result = tl.reshape(acc, (BLOCK_M, BLOCK_N))
+    if HAS_BIAS:
+        result += tl.load(BIAS + cols * BIAS_STRIDE, cols < N, other=0).to(tl.float32)[None, :]
+    tl.store(Y + rows[:, None] * N + cols[None, :], result, (rows[:, None] < M) & (cols[None, :] < N))

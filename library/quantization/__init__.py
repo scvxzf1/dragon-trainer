@@ -26,6 +26,9 @@ __all__ = [
     'HybridQuantPlan',
     'HybridWeightSource',
     'JetfireLinearFunction',
+    'JetfireTritonLinear',
+    'JetfireTritonLinearFunction',
+    'PackedBlockInt8Matrix',
     'QtipConfig',
     'QtipReferenceLinear',
     'QtipTrellisTensor',
@@ -33,6 +36,7 @@ __all__ = [
     'build_hybrid_manifest',
     'compare_hybrid_rd',
     'dequantize_block_int8_2d',
+    'decode_e8m0_scales_u8',
     'decode_qtip_states',
     'dequantize_qtip_trellis',
     'estimate_block_int8_bytes',
@@ -42,7 +46,9 @@ __all__ = [
     'inspect_mixed_nf4',
     'is_attention_projection',
     'jetfire_linear',
+    'jetfire_triton_linear',
     'load_mixed_nf4_into',
+    'pack_reference_to_triton',
     'plan_aqlora_mixed_nf4',
     'plan_hybrid_quantization',
     'quantize_block_int8_2d',
@@ -53,6 +59,9 @@ __all__ = [
     'save_mixed_nf4',
     'save_mixed_nf4_state_dict',
     'score_nf4_reconstruction_errors',
+    'triton_block_int8_matmul',
+    'triton_quantize_block_int8_2d',
+    'unpack_triton_to_reference',
     'validate_hybrid_manifest',
     'validate_mixed_nf4_payload',
 ]
@@ -75,6 +84,10 @@ def __getattr__(name):
         return getattr(import_module('.jetfire_block_int8', __name__), name)
     if name in {'JetfireLinearFunction', 'jetfire_linear'}:
         return getattr(import_module('.jetfire_autograd', __name__), name)
+    if name in {'JetfireTritonLinear', 'JetfireTritonLinearFunction', 'PackedBlockInt8Matrix',
+                'decode_e8m0_scales_u8', 'jetfire_triton_linear', 'pack_reference_to_triton',
+                'triton_block_int8_matmul', 'triton_quantize_block_int8_2d', 'unpack_triton_to_reference'}:
+        return getattr(import_module('.jetfire_triton', __name__), name)
     if name == 'QtipReferenceLinear':
         return getattr(import_module('.qtip_linear', __name__), name)
     if name in {'QtipConfig', 'QtipTrellisTensor', 'decode_qtip_states', 'dequantize_qtip_trellis',

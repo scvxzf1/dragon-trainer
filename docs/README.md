@@ -24,6 +24,7 @@
 | 对比 NF4 / HIGGS 的 CPU 权重重建误差 | [AQLoRA × HIGGS 率失真对照](experimental/multi-family-mixed-nf4.md#cpu-静态率失真对照) |
 | 对比 QTIP 2/3/4-bit 率失真、LoRA 梯度与解码延迟 | [QTIP Trellis 参考与探针](experimental/qtip-trellis-ref.md) |
 | 对比 Jetfire INT8 块 scale 与微小梯度误差 | [Jetfire CPU 静态对照](experimental/jetfire-block-int8-ref.md) |
+| 验收 Jetfire Triton 融合前向与冻结底模 LoRA | [Jetfire Triton M2.1](experimental/jetfire-triton-m21.md) |
 | 计划 GPU 热测、记录结果或更正历史实验 | [GPU 实验 Skill](../.agents/skills/gpu-experiment/SKILL.md) |
 | 查阅实验结论、失败路径与真机审计报告 | [研究结论索引](findings/README.md) |
 | 评估活跃提案、贡献代码或认领待办 | [提案索引](proposal/README.md)、[PR 规范](../CONTRIBUTING.md)、[贡献优先事项](contribution-priorities.md) |

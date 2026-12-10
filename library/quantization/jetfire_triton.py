@@ -1,0 +1,303 @@
+"""Experimental Jetfire INT8 forward with dense first-order gradients."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import torch
+from torch.autograd.function import once_differentiable
+
+from ._hybrid_spec import ceil_div
+from .jetfire_block_int8 import BlockInt8Tensor, _matrix_shape, _tile_grid
+
+
+_BLOCK = 32
+_SCALE_DTYPES = {"e8m0": torch.uint8, "fp32": torch.float32}
+_FLOAT_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
+
+
+def _scale_dtype(scale_format: str) -> torch.dtype:
+    if scale_format not in _SCALE_DTYPES:
+        raise ValueError("scale_format must be e8m0 or fp32")
+    return _SCALE_DTYPES[scale_format]
+
+
+@dataclass(frozen=True)
+class PackedBlockInt8Matrix:
+    """Zero-padded row-major codes and one scale per 32×32 tile."""
+
+    shape: tuple[int, ...]
+    codes: torch.Tensor
+    scales: torch.Tensor
+    scale_format: str
+    block_size: int = _BLOCK
+
+    def __post_init__(self):
+        row_tiles, col_tiles = _tile_grid(self.shape, self.block_size)
+        if self.block_size != _BLOCK:
+            raise ValueError("Packed block size must be 32")
+        if (self.codes.layout != torch.strided or self.codes.shape != (row_tiles * _BLOCK, col_tiles * _BLOCK)
+                or self.codes.dtype != torch.int8 or not self.codes.is_contiguous()):
+            raise ValueError("Expected contiguous int8 codes with both axes padded to 32")
+        if (self.scales.layout != torch.strided or self.scales.shape != (row_tiles, col_tiles)
+                or self.scales.dtype != _scale_dtype(self.scale_format)
+                or not self.scales.is_contiguous()):
+            raise ValueError("Expected contiguous scales matching the tile grid and scale_format")
+        if self.codes.device != self.scales.device:
+            raise ValueError("Codes and scales must be on the same device")
+
+
+def decode_e8m0_scales_u8(scales: torch.Tensor) -> torch.Tensor:
+    """Decode reference E8M0, including zero sentinel and reserved NaN."""
+    if scales.dtype != torch.uint8:
+        raise ValueError("Expected uint8 E8M0 scales")
+    return (scales.to(torch.int32) << 23).view(torch.float32).masked_fill(scales == 255, torch.nan)
+
+
+def pack_reference_to_triton(packed: BlockInt8Tensor) -> PackedBlockInt8Matrix:
+    """Permute the reference code layout without requantizing the data."""
+    scale_format = {dtype: name for name, dtype in _SCALE_DTYPES.items()}.get(packed.scales.dtype)
+    if scale_format is None:
+        raise ValueError("Expected reference E8M0 or FP32 scales")
+    row_tiles, col_tiles = _tile_grid(packed.shape, _BLOCK)
+    if packed.codes.shape != (row_tiles, col_tiles, _BLOCK, _BLOCK):
+        raise ValueError("Expected reference codes with a matching 32×32 tile grid")
+    codes = packed.codes.transpose(1, 2).reshape(row_tiles * _BLOCK, col_tiles * _BLOCK)
+    return PackedBlockInt8Matrix(packed.shape, codes.contiguous(), packed.scales.contiguous(), scale_format)
+
+
+def unpack_triton_to_reference(packed: PackedBlockInt8Matrix) -> BlockInt8Tensor:
+    row_tiles, col_tiles = packed.scales.shape
+    codes = packed.codes.reshape(row_tiles, _BLOCK, col_tiles, _BLOCK).transpose(1, 2).contiguous()
+    return BlockInt8Tensor(packed.shape, codes, packed.scales)
+
+
+def _check_float(tensor: torch.Tensor, name: str):
+    if tensor.layout != torch.strided or tensor.dtype not in _FLOAT_DTYPES:
+        raise ValueError(f"{name} must be a dense BF16, FP16 or FP32 tensor")
+
+
+def triton_quantize_block_int8_2d(
+    tensor: torch.Tensor, *, scale_format: str = "e8m0",
+) -> PackedBlockInt8Matrix:
+    """Quantize the last axis against flattened leading axes on CUDA."""
+    scale_dtype = _scale_dtype(scale_format)
+    _check_float(tensor, "tensor")
+    shape = tuple(tensor.shape)
+    rows, columns = _matrix_shape(shape)
+    if tensor.device.type != "cuda":
+        raise ValueError("Triton quantization requires CUDA")
+    row_tiles, col_tiles = _tile_grid(shape, _BLOCK)
+    codes = torch.empty((row_tiles * _BLOCK, col_tiles * _BLOCK), dtype=torch.int8, device=tensor.device)
+    scales = torch.empty((row_tiles, col_tiles), dtype=scale_dtype, device=tensor.device)
+    if rows and columns:
+        from ._jetfire_triton_kernels import _quantize_block_int8_2d_kernel
+
+        matrix = tensor.reshape(rows, columns)
+        with torch.cuda.device(tensor.device):
+            _quantize_block_int8_2d_kernel[(row_tiles, col_tiles)](
+                matrix, codes, scales, rows, columns, *matrix.stride(), col_tiles,
+                IS_E8M0=scale_format == "e8m0", num_warps=4, debug=True,
+            )
+    return PackedBlockInt8Matrix(shape, codes, scales, scale_format)
+
+
+def _check_bias(bias: torch.Tensor, columns: int, device: torch.device):
+    _check_float(bias, "bias")
+    if bias.shape != (columns,) or bias.device != device:
+        raise ValueError("bias must have shape (N,) and be on the input device")
+
+
+def triton_block_int8_matmul(
+    left: PackedBlockInt8Matrix,
+    right: PackedBlockInt8Matrix,
+    *,
+    transpose_left: bool = False,
+    transpose_right: bool = False,
+    bias: torch.Tensor | None = None,
+    dtype: torch.dtype = torch.float32,
+) -> torch.Tensor:
+    """Scale each 32-wide integer dot independently before FP32 accumulation."""
+    left_shape, right_shape = _matrix_shape(left.shape), _matrix_shape(right.shape)
+    rows, inner = left_shape[::-1] if transpose_left else left_shape
+    right_inner, columns = right_shape[::-1] if transpose_right else right_shape
+    if inner != right_inner:
+        raise ValueError(f"MATMUL inner dimensions differ: {inner} and {right_inner}")
+    device = left.codes.device
+    if device != right.codes.device:
+        raise ValueError("MATMUL operands must be on the same device")
+    if dtype not in _FLOAT_DTYPES:
+        raise ValueError("Output dtype must be BF16, FP16 or FP32")
+    if bias is not None:
+        _check_bias(bias, columns, device)
+    if device.type != "cuda":
+        raise ValueError("Triton MATMUL requires CUDA")
+    out_shape = (rows, columns) if transpose_left else (*left.shape[:-1], columns)
+    if not (rows and columns and inner):
+        if bias is not None and not inner:
+            return bias.to(dtype).expand(out_shape).clone()
+        return torch.zeros(out_shape, dtype=dtype, device=device)
+
+    from ._jetfire_triton_kernels import _jetfire_block_int8_gemm_kernel
+
+    left_codes = left.codes.T if transpose_left else left.codes
+    right_codes = right.codes.T if transpose_right else right.codes
+    left_scales = left.scales.T if transpose_left else left.scales
+    right_scales = right.scales.T if transpose_right else right.scales
+    result = torch.empty(out_shape, dtype=dtype, device=device)
+    formats = int(left.scale_format == "e8m0") + 2 * int(right.scale_format == "e8m0")
+
+    def grid(meta):
+        return (ceil_div(rows, meta["BLOCK_M"]) * ceil_div(columns, meta["BLOCK_N"]),)
+
+    with torch.cuda.device(device):
+        _jetfire_block_int8_gemm_kernel[grid](
+            left_codes, right_codes, left_scales, right_scales, bias, result,
+            rows, columns, inner, *left_codes.stride(), *right_codes.stride(),
+            *left_scales.stride(), *right_scales.stride(), bias.stride(0) if bias is not None else 0,
+            IS_E8M0=formats, HAS_BIAS=bias is not None,
+        )
+    return result
+
+
+def _dequantize_weight(codes: torch.Tensor, scales: torch.Tensor, shape: tuple[int, int]) -> torch.Tensor:
+    if scales.dtype == torch.uint8:
+        scales = decode_e8m0_scales_u8(scales)
+    row_tiles, col_tiles = scales.shape
+    tiles = codes.reshape(row_tiles, _BLOCK, col_tiles, _BLOCK)
+    dense = (tiles * scales[:, None, :, None]).reshape(codes.shape)
+    return dense[:shape[0], :shape[1]].to(torch.bfloat16)
+
+
+class JetfireTritonLinearFunction(torch.autograd.Function):
+    """INT8 forward and dense BF16 gradient products."""
+
+    @staticmethod
+    def forward(ctx, x, weight, bias, scale_format, prequantized_weight, weight_bf16_for_backward):
+        _scale_dtype(scale_format)
+        _check_float(x, "x")
+        if weight is not None:
+            _check_float(weight, "weight")
+        weight_shape = tuple(weight.shape) if weight is not None else (
+            prequantized_weight.shape if prequantized_weight is not None else ()
+        )
+        if x.ndim < 1 or len(weight_shape) != 2 or x.shape[-1] != weight_shape[1]:
+            raise ValueError("Expected x shaped (*, K) and weight shaped (N, K)")
+        if weight is not None and weight.device != x.device:
+            raise ValueError("x and weight must be on the same device")
+        if bias is not None:
+            _check_bias(bias, weight_shape[0], x.device)
+        packed_weight = prequantized_weight
+        if packed_weight is not None and (packed_weight.shape != weight_shape
+                                          or packed_weight.codes.device != x.device):
+            raise ValueError("Prequantized weight must match the weight shape and input device")
+        if packed_weight is not None and weight is not None and weight.requires_grad:
+            raise ValueError("Prequantized weight requires a frozen or omitted dense weight")
+        if weight_bf16_for_backward is not None:
+            _check_float(weight_bf16_for_backward, "Backward weight")
+            if weight_bf16_for_backward.shape != weight_shape or weight_bf16_for_backward.device != x.device:
+                raise ValueError("Backward weight must match the weight shape and input device")
+
+        packed_x = triton_quantize_block_int8_2d(x, scale_format=scale_format)
+        if packed_weight is None:
+            packed_weight = triton_quantize_block_int8_2d(weight, scale_format=scale_format)
+        result = triton_block_int8_matmul(packed_x, packed_weight, transpose_right=True, bias=bias, dtype=x.dtype)
+        needs_x, needs_weight = ctx.needs_input_grad[:2]
+        dense_weight = weight_bf16_for_backward
+        if dense_weight is None and prequantized_weight is None:
+            dense_weight = weight
+        use_packed = needs_x and dense_weight is None
+        ctx.save_for_backward(
+            x if needs_weight else None, dense_weight if needs_x else None,
+            packed_weight.codes if use_packed else None, packed_weight.scales if use_packed else None,
+        )
+        ctx.x_shape, ctx.weight_shape = tuple(x.shape), weight_shape
+        ctx.x_dtype = x.dtype
+        ctx.weight_dtype = weight.dtype if weight is not None else None
+        ctx.bias_dtype = bias.dtype if bias is not None else None
+        return result
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_output):
+        x, dense_weight, codes, scales = ctx.saved_tensors
+        needs_x, needs_weight, needs_bias = ctx.needs_input_grad[:3]
+        dy = grad_output.reshape(_matrix_shape(tuple(grad_output.shape)))
+        dx = dw = db = None
+        with torch.autocast(device_type=dy.device.type, enabled=False):
+            if needs_x:
+                if dense_weight is None:
+                    dense_weight = _dequantize_weight(codes, scales, ctx.weight_shape)
+                dx = dy.to(torch.bfloat16) @ dense_weight.to(torch.bfloat16)
+                dx = dx.reshape(ctx.x_shape).to(ctx.x_dtype)
+            if needs_weight:
+                dw = (dy.to(torch.bfloat16).T @ x.reshape(_matrix_shape(ctx.x_shape)).to(torch.bfloat16))
+                dw = dw.to(ctx.weight_dtype)
+            if needs_bias:
+                db = dy.sum(dim=0, dtype=torch.float32).to(ctx.bias_dtype)
+        return dx, dw, db, None, None, None
+
+
+def jetfire_triton_linear(
+    x: torch.Tensor,
+    weight: torch.Tensor | None,
+    bias: torch.Tensor | None = None,
+    *,
+    scale_format: str = "e8m0",
+    prequantized_weight: PackedBlockInt8Matrix | None = None,
+    weight_bf16_for_backward: torch.Tensor | None = None,
+) -> torch.Tensor:
+    return JetfireTritonLinearFunction.apply(
+        x, weight, bias, scale_format, prequantized_weight, weight_bf16_for_backward,
+    )
+
+
+class JetfireTritonLinear(torch.nn.Module):
+    """Wrap a linear weight or a frozen packed payload for additive LoRA."""
+
+    def __init__(
+        self,
+        weight: torch.Tensor | PackedBlockInt8Matrix,
+        bias: torch.Tensor | None = None,
+        *,
+        scale_format: str = "e8m0",
+        trainable: bool = False,
+        weight_bf16_for_backward: torch.Tensor | None = None,
+    ):
+        super().__init__()
+        packed = weight if isinstance(weight, PackedBlockInt8Matrix) else None
+        if len(weight.shape) != 2:
+            raise ValueError("Linear weight must have shape (N, K)")
+        self.out_features, self.in_features = weight.shape
+        if trainable:
+            if packed is not None or weight_bf16_for_backward is not None:
+                raise ValueError("Trainable weights require an online dense weight")
+            _check_float(weight, "weight")
+            self.weight = torch.nn.Parameter(weight.detach())
+            self.bias = torch.nn.Parameter(bias.detach()) if bias is not None else None
+            self.scale_format = scale_format
+            self.compute_dtype = weight.dtype
+        else:
+            if packed is None:
+                packed = triton_quantize_block_int8_2d(weight, scale_format=scale_format)
+            self.register_parameter("weight", None)
+            self.register_buffer("bias", bias.detach() if bias is not None else None)
+            self.register_buffer("codes", packed.codes)
+            self.register_buffer("scale_bits", packed.scales.view(torch.int32)
+                                 if packed.scale_format == "fp32" else packed.scales)
+            self.scale_format = packed.scale_format
+            self.compute_dtype = weight.dtype if isinstance(weight, torch.Tensor) else torch.bfloat16
+        self.register_buffer("weight_bf16_for_backward", weight_bf16_for_backward.detach()
+                             if weight_bf16_for_backward is not None else None)
+
+    @property
+    def packed_weight(self) -> PackedBlockInt8Matrix | None:
+        if self.weight is not None:
+            return None
+        scales = self.scale_bits.view(torch.float32) if self.scale_format == "fp32" else self.scale_bits
+        return PackedBlockInt8Matrix((self.out_features, self.in_features), self.codes, scales, self.scale_format)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return jetfire_triton_linear(
+            x, self.weight, self.bias, scale_format=self.scale_format,
+            prequantized_weight=self.packed_weight, weight_bf16_for_backward=self.weight_bf16_for_backward,
+        )
