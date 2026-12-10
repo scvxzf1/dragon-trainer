@@ -11,10 +11,11 @@ _UINT32_MASK = (1 << 32) - 1
 
 
 def gaussian_codewords(states: torch.Tensor, mode: str, lanes: int) -> torch.Tensor:
-    """Apply the QTIP scalar formulas with fixed unit-variance scaling.
+    """Apply the QTIP scalar bitshift formulas without a lookup table.
 
-    Lane 2 uses a separate LCG input domain. The 3INST halfword sum rounds in
-    FP16 like the paper's decoder before the reference standardizes its scale.
+    Lane 2 uses a separate LCG input domain. 1MAD standardizes its uniform-byte
+    sum to unit variance; 3INST returns the raw FP16 halfword sum from the paper
+    so Gaussian tails are not clipped by an extra shrink factor.
     """
     values = states.to(torch.int64).unsqueeze(-1)
     if lanes == 2:
@@ -28,7 +29,7 @@ def gaussian_codewords(states: torch.Tensor, mode: str, lanes: int) -> torch.Ten
     halves = (hashed & 0x8FFF8FFF) ^ 0x3B603B60
     low = halves.to(torch.int16).view(torch.float16)
     high = (halves >> 16).to(torch.int16).view(torch.float16)
-    return (low + high).float() / 1.244
+    return (low + high).float()
 
 
 def _check_width(K: int) -> None:

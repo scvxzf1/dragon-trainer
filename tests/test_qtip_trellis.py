@@ -75,7 +75,11 @@ def test_decoder_is_deterministic_with_near_gaussian_moments(mode, lanes):
     assert values.shape == (256, lanes)
     assert torch.equal(values, decode_qtip_states(states, config))
     assert torch.all(values.mean(dim=0).abs() < 0.06)
-    assert torch.all((values.var(dim=0, unbiased=False) - 1).abs() < 0.16)
+    var = values.var(dim=0, unbiased=False)
+    if mode == "1mad":
+        assert torch.all((var - 1).abs() < 0.16)
+    else:
+        assert torch.all((var > 1.1) & (var < 1.8))
     if lanes == 2:
         assert torch.corrcoef(values.T)[0, 1].abs() < 0.3
 
@@ -84,7 +88,7 @@ def test_decoder_numerical_reference_vectors():
     state = torch.tensor([1])
     hashed = (34038481 + 76625530).to_bytes(4, "little")
     expected_1mad = (sum(hashed) - 510) / math.sqrt((256**2 - 1) / 3)
-    expected_3inst = torch.tensor([-17573], dtype=torch.int16).view(torch.float16).float() / 1.244
+    expected_3inst = torch.tensor([-17573], dtype=torch.int16).view(torch.float16).float()
     torch.testing.assert_close(decode_qtip_states(state, QtipConfig(decoder_mode="1mad"))[0, 0],
                                torch.tensor(expected_1mad))
     torch.testing.assert_close(decode_qtip_states(state, QtipConfig(decoder_mode="3inst"))[0], expected_3inst)

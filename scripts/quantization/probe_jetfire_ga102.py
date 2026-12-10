@@ -14,7 +14,8 @@ import torch
 from safetensors import safe_open
 from torch.nn.functional import linear, mse_loss
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+REPO_ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO_ROOT))
 
 from library.quantization import (
     block_int8_matmul,
@@ -24,7 +25,7 @@ from library.quantization import (
 )
 
 
-DEFAULT_SOURCE = Path("/mnt/ssd/训练器相关/dragon-trainer/models/diffusion_models/krea2_raw_bf16.safetensors")
+DEFAULT_SOURCE = REPO_ROOT / "models/diffusion_models/krea2_raw_bf16.safetensors"
 WEIGHT_KEYS = ("blocks.0.attn.wq.weight", "blocks.0.mlp.gate.weight")
 DEFAULT_MM_SHAPES = ((4096, 4096, 4096), (4096, 4096, 12288))
 SCALE_FORMATS = ("fp16", "e8m0", "fp32")

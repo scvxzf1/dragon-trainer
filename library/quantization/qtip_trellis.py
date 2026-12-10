@@ -26,7 +26,7 @@ class QtipConfig:
     bits: int = 4
     L: int = 8
     V: int = 1
-    decoder_mode: str = "3inst"
+    decoder_mode: str = "1mad"
     hadamard_block_size: int = 64
     seq_len: int = 256
     seed: int = 0

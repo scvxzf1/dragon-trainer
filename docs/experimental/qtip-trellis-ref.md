@@ -1,24 +1,24 @@
 # QTIP Trellis 2/3/4-bit 参考实现
 
-状态：已完成静态参考实现与首轮 GA102 真机热测（见 [GA102 实测报告](../findings/qtip_trellis_ref_ga102_20261210.md)）
+状态：已完成静态参考实现与 GA102 全尺寸实测及去 `/1.244` 复测（见 [GA102 实测报告](../findings/qtip_trellis_ref_ga102_20261210.md)）
 
 PyTorch 参考实现面向冻结的二维权重矩阵。`QtipReferenceLinear` 以 packed buffer 存储底座，每次前向重建 FP32 权重、转成输入 dtype，再交给 `F.linear`。它是独立实验入口，可与 LoRA 旁路组合，适合比较量化误差、存储成本和梯度对齐。QTIP 论文使用 Hessian 加权编码、环形 trellis 与融合 GPU 解码。本实验采用欧氏误差、固定起点分段、缩小的寄存器及通用 PyTorch 算子，论文的模型质量及内核性能结果适用于论文设置。见 [QTIP 论文 §3](https://arxiv.org/html/2406.11235)。
 
 ## 变换、编码与存储
 
-- 默认 `L=8, V=1, bits=4, decoder_mode="3inst"`。每步消耗 `K = bits × V` 位，输出 `V` 个标量。状态更新为 `((old_state << K) | code) & (2**L - 1)`，跨步保留 `L - K` 位。`V=1` 在三档位宽均保留记忆。`V=2, bits=4, L=8` 等价于无记忆二维 VQ。增大 `L` 可恢复记忆，参考实现支持 `K <= L <= 12`。
+- 默认 `L=8, V=1, bits=4, decoder_mode="1mad"`。每步消耗 `K = bits × V` 位，输出 `V` 个标量。状态更新为 `((old_state << K) | code) & (2**L - 1)`，跨步保留 `L - K` 位。`V=1` 在三档位宽均保留记忆。`V=2, bits=4, L=8` 等价于无记忆二维 VQ。增大 `L` 可恢复记忆，参考实现支持 `K <= L <= 12`。
 - 默认每行按 64 列分块，先用固定种子的 ±1 符号翻转，再做正交归一化 Sylvester Hadamard。`two_sided=True` 或 `--two-sided` 额外启用独立种子的行轴变换，此时两轴均补齐到块边界。`V` 单独控制码字维度。逆变换按相反顺序执行，最后移除零填充。
 - 每个列轴块保存一个 FP32 RMS。按行主序将归一化旋转后的值拼成流。每 `seq_len=256` 步归零一次，末段按实际步数编码。Viterbi 合并具有相同保留位的前驱，保存最优前驱供回溯。终点自由，固定零起点无需额外存储状态，也会限制每段前几步的候选。
-- 1MAD 用整数乘加混合状态，再将四个字节加总、中心化并标准化。3INST 用整数乘加、AND 和 XOR 构造两个 FP16 半字，按 FP16 舍入求和，再用固定系数 `1/1.244` 近似标准化。`V=2` 的第二坐标用偏移后的状态作为哈希输入。Viterbi 编码时批量生成候选码字，前向解码从 packed stream 恢复状态并直接计算码字。
+- 1MAD 用整数乘加混合状态，再将四个字节加总、中心化并标准化。3INST 按论文原始公式用整数乘加、AND 和 XOR 构造两个 FP16 半字并按 FP16 舍入求和（不额外除以 `1.244`，避免压缩高斯尾部导致低状态宽度下 4-bit 误差显著放大）。`V=2` 的第二坐标用偏移后的状态作为哈希输入。Viterbi 编码时批量生成候选码字，前向解码从 packed stream 恢复状态并直接计算码字。
 - 码流按低位优先紧凑存储，支持 `K=2/3/4/6/8`，末字节不足时补零。`estimate_qtip_bytes` 统计实际码流与 FP32 scale 两块 payload，包含两轴适用的补齐和字节对齐。每个原始权重的有效位数为 `8 × total_bytes / (rows × cols)`。默认 64 列整块时，2/3/4-bit 分别为 2.5/3.5/4.5 bpw。配置、容器和可选偏置另计。`QtipReferenceLinear.state_dict()` 保存形状和配置，加载前校验与目标模块一致。
 - 双边模式用 FP64 执行行轴变换，防止蝶形中间值超出 FP32。块 RMS 超出 FP32 scale 范围时编码报错。重建值饱和到 FP32 可表示范围。
 
 ## 复现实验
 
-从仓库根目录运行。此 worktree 使用共享解释器。
+从仓库根目录运行：
 
 ```bash
-QTIP_PY='/mnt/ssd/训练器相关/dragon-trainer/.venv/bin/python'
+QTIP_PY='.venv/bin/python'
 "$QTIP_PY" scripts/quantization/compare_qtip_rd.py --device cpu
 "$QTIP_PY" scripts/quantization/compare_qtip_rd.py --device cpu --state-bits 10
 "$QTIP_PY" scripts/quantization/compare_qtip_rd.py --device cpu \
@@ -51,7 +51,7 @@ Xeon E5-2686 v4，Python 3.13，PyTorch `2.10.0+cu129`，单线程。合成权�
 | HIGGS 2D | — | — | 21.16 | 0.00764535 |
 | NF4 | — | — | 20.72 | 0.00844433 |
 
-2/3/4-bit 的有效存储分别为 2.5/3.5/4.5 bpw，两个基线均为 4.5 bpw。默认 `L=8` 时，4-bit 1MAD 比 NF4 高 0.44 dB，4-bit 3INST 低 2.58 dB。`L=10` 时两种 4-bit 解码均超过 NF4，保持同样的 payload，在本次 CPU 记录中编码耗时约为 `L=8` 的三倍。
+2/3/4-bit 的有效存储分别为 2.5/3.5/4.5 bpw，两个基线均为 4.5 bpw。上表中的 `3INST` 为历史初测（含额外 `/ 1.244` 缩放）；2026-12-10 19:20 移除 `/ 1.244` 恢复论文原版 `3INST` 并将默认 `decoder_mode` 切换为 `1mad` 后，同批 `128×512` 高斯矩阵上 `3INST, L=8` 2/3/4-bit 提升至 **10.29 / 15.47 / 19.99 dB**（4-bit 提升 `+1.85 dB`，MSE `0.015290 → 0.009999`），`3INST, L=10` 4-bit 提升至 **21.81 dB**（`+0.29 dB`，MSE `0.007023 → 0.006569`）。`L=10` 时两种 4-bit 解码均显著超过 NF4 与 HIGGS 2D，保持同样的 payload。
 
 同一 CPU 还对 `krea2_raw_bf16.safetensors` 的默认四层执行了 `256×256` 左上切片探针。`L=8` 的 4-bit 1MAD 得到 21.19–21.30 dB，HIGGS 为 21.10–21.27 dB，NF4 为 19.89–20.55 dB。4-bit 1MAD 的步 0 LoRA 梯度余弦在 `attn.wq` 为 0.9890，在 `mlp.gate` 为 0.9538。两层各臂完成五步更新，底座 payload 逐位一致。合成和真实切片的 JSON 与 Markdown 产物位于 `output/qtip-trellis-ref-20261210/`。
 
@@ -66,4 +66,4 @@ CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES='GPU-<uuid>' \
   --output-dir output/qtip-ga102-001
 ```
 
-当前沙箱的 `nvidia-smi` 无法连接驱动。CUDA 编解码、跨设备数值一致性、GA102 两种大矩阵的峰值显存和吞吐仍待实测。当前 CPU 证据覆盖参考编解码、真实切片率失真与小型 LoRA 对齐。
+GA102 20 GiB 真机全尺寸四层（`6144×6144` 与 `16384×6144`）`L=8`/`L=10` 初测及移除 `/1.244` 后的原版 `3INST` 复测均已完成，完整数值、LoRA 对齐与解码延迟见 [GA102 实测报告](../findings/qtip_trellis_ref_ga102_20261210.md)。当前待验证项为融合 Triton/CUDA 解码-GEMM 内核与全模型 13B 多步训练出图对照。
