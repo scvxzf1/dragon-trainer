@@ -4,6 +4,7 @@ from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
 import torch
 
 from library.models.z_image import training_preview
@@ -80,10 +81,10 @@ class _FakeScheduler:
         return (sample - model_output,)
 
 
-class _FakeTransformer:
+class _FakeTransformer(torch.nn.Module):
     in_channels = 16
 
-    def __call__(self, *, x, t, cap_feats):
+    def forward(self, *, x, t, cap_feats):
         del t
         samples = [
             torch.full_like(image, float(embedding.mean()))
@@ -192,6 +193,41 @@ def test_generate_z_image_uses_official_sign_and_cfg(monkeypatch) -> None:
         scheduler.model_output, torch.full_like(scheduler.model_output, 2.0)
     )
     assert result.shape == (1, 16, 128, 128)
+
+
+@pytest.mark.parametrize("was_training", [True, False])
+@pytest.mark.parametrize("fail_forward", [False, True])
+def test_generate_z_image_disables_grad_and_restores_mode(
+    monkeypatch, was_training, fail_forward,
+) -> None:
+    monkeypatch.setattr(training_preview, "_make_scheduler", lambda _shift: _FakeScheduler())
+
+    class DiT(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.ones(()))
+
+        def forward(self, *, x, t, cap_feats):
+            assert not self.training
+            assert not torch.is_grad_enabled()
+            if fail_forward:
+                raise RuntimeError("forward failed")
+            return SimpleNamespace(sample=[image * self.weight for image in x])
+
+    dit = DiT().train(was_training)
+    expectation = pytest.raises(RuntimeError, match="forward failed") if fail_forward else nullcontext()
+    with torch.enable_grad():
+        with expectation:
+            result = training_preview.generate_z_image(
+                dit, [torch.zeros(8, 4)], None,
+                height=32, width=32, sample_steps=1, guidance_scale=0.0,
+                flow_shift=6.0, seed=114, device=torch.device("cpu"), dtype=torch.float32,
+            )
+            assert not result.requires_grad
+        assert torch.is_grad_enabled()
+
+    assert dit.training is was_training
+    assert dit.weight.requires_grad
 
 
 def test_generate_z_image_refreshes_router_for_each_cfg_branch(monkeypatch) -> None:

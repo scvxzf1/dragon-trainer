@@ -105,7 +105,7 @@ class ZImageInferenceRunner:
                 args.dit,
                 dtype=dtype,
                 device=device,
-            ),
+            ).eval().requires_grad_(False),
             lambda dit: (
                 prepare_z_image_attention(
                     dit,

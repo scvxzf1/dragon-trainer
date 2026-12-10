@@ -64,7 +64,7 @@ class GenerationRequest:
     image_size: Tuple[int, int] = (1024, 1024)  # (height, width), as --image_size
     infer_steps: int = 50
     guidance_scale: float = 3.5
-    flow_shift: float = 3.0
+    flow_shift: Optional[float] = None
     sampler: str = "euler"
     seed: Optional[int] = None
 
@@ -117,7 +117,6 @@ class GenerationRequest:
         argv += ["--image_size", str(self.image_size[0]), str(self.image_size[1])]
         argv += ["--infer_steps", str(self.infer_steps)]
         argv += ["--guidance_scale", str(self.guidance_scale)]
-        argv += ["--flow_shift", str(self.flow_shift)]
         argv += ["--sampler", self.sampler]
         argv += ["--attn_mode", self.attn_mode]
         argv += ["--output_type", self.output_type]
@@ -125,6 +124,8 @@ class GenerationRequest:
         # Optional scalars — emit only when set.
         if self.prompt is not None:
             argv += ["--prompt", self.prompt]
+        if self.flow_shift is not None:
+            argv += ["--flow_shift", str(self.flow_shift)]
         if self.seed is not None:
             argv += ["--seed", str(self.seed)]
         if self.dit is not None:

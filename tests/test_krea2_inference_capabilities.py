@@ -24,8 +24,9 @@ def _args(**overrides):
     return SimpleNamespace(**values)
 
 
-def test_krea2_accepts_single_prompt_official_euler_defaults() -> None:
-    validate_krea2_inference_args(_args(), mode="single")
+@pytest.mark.parametrize("flow_shift", [None, 3.0])
+def test_krea2_accepts_single_prompt_official_euler_defaults(flow_shift) -> None:
+    validate_krea2_inference_args(_args(flow_shift=flow_shift), mode="single")
 
 
 @pytest.mark.parametrize("mode", ["batch", "interactive"])

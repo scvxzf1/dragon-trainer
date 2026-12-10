@@ -112,6 +112,34 @@ def test_inference_cli_exposes_moss_text_quantization():
     )
 
 
+def test_moss_sampler_uses_default_flow_shift(monkeypatch):
+    from inference import parse_args
+
+    args = parse_args([
+        "--model_family", "moss_image", "--prompt", "p",
+        "--dit", "dit", "--text_encoder", "te", "--save_path", "out",
+        "--device", "cpu", "--moss_te_quantization", "bf16", "--seed", "7",
+    ])
+    latent = object()
+
+    def sample(*_args, flow_shift, **_kwargs):
+        assert flow_shift == 5.0
+        return latent
+
+    monkeypatch.setattr(moss_runner, "load_moss_text_encoder", lambda *args, **kwargs: object())
+    monkeypatch.setattr(MossImageInferenceRunner, "_encode_conditions", lambda *args: (None, None))
+    monkeypatch.setattr(moss_runner, "load_moss_transformer", lambda *args, **kwargs: object())
+    monkeypatch.setattr(moss_runner, "generate_moss_image", sample)
+
+    result = MossImageInferenceRunner().generate_latent(
+        args,
+        SimpleNamespace(device=torch.device("cpu"), runtime_dtype=torch.bfloat16),
+    )
+
+    assert result is latent
+    assert args.flow_shift is None
+
+
 @pytest.mark.parametrize("fail_operation", [False, True])
 def test_moss_text_stage_releases_encoder_on_success_and_failure(
     tmp_path,
