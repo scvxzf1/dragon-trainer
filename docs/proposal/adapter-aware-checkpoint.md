@@ -255,6 +255,8 @@ unselected branch 不计算 / 不保存
 
 ### P3：HyC-LoRA / VeLoRA 式 activation compression
 
+阶段性否定结果见 [Anima 整块检查点边界激活量化实测](../findings/anima_checkpoint_activation_quant_20261210.md)（GA102 4200-token 下朴素对称分组 INT8 梯度相对 L2 达 `48.49%`、INT4 达 `2029.15×`，已止损封存于分支 `codex/agoq-ckpt-act-quant`）。
+
 进一步做：
 
 - adapter-aware compression；

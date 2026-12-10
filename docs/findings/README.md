@@ -51,6 +51,7 @@
 | [block_swap_zimage_hot_50hx_20261019.md](block_swap_zimage_hot_50hx_20261019.md) | 阶段快照 | 给探针加 `--family` 族预设（各族 TE 缓存入口、缓存后缀、运行时键。 |
 | [blockswap_baseline_20260806.md](blockswap_baseline_20260806.md) | 历史基线 | 8 月 RTX 3080/CMP 90HX 测量，保留预取 K≥2 失败。 |
 | [int8_encoding_floor_50hx_20261019.md](int8_encoding_floor_50hx_20261019.md) | 否定结果（保留） | 分开行级 MSE、相对 L2 与训练 loss，保留编码地板和高斯行反例。 |
+| [anima_checkpoint_activation_quant_20261210.md](anima_checkpoint_activation_quant_20261210.md) | 否定结果（保留） | Anima 整块检查点边界 INT8/INT4 对称分组量化 GA102 4200-token 热测否定结果与 Krea-2 容量 ROI 止损评估；原型封存于 `codex/agoq-ckpt-act-quant` 分支。 |
 | [training_profiling_hot_test_20260629.md](training_profiling_hot_test_20260629.md) | 阶段快照 | 训练 profiling 热测记录 |
 
 ## Krea-2 迁移、速度与 NF4
