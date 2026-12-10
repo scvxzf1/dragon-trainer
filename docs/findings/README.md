@@ -22,6 +22,7 @@
 
 | 记录 | 状态 | 阅读范围 |
 | --- | --- | --- |
+| **[moss_ga102_triton_fusion_ab_20261210.md](moss_ga102_triton_fusion_ab_20261210.md)** | 实验原型 A/B | GA102 20GB `1024×1024` / `bs=2` / BF16 下 `situ_glu` + `rms_norm_mod` Triton 融合 A-B-A 实测（稳态 `7.16→5.60 s/step`，−22%，alloc 降 `1.53 GiB`）。 |
 | **[moss_ga102_1024_bf16_bs2_20261210.md](moss_ga102_1024_bf16_bs2_20261210.md)** | 实测快照 | GA102 20GB / `1024×1024` / BF16 / `dim=32` / `bs=2` / `swap=0` 50 步热测（`7.144 s/step`，alloc `14.52 GiB`）。 |
 | **[moss_six_axis_final_20261020.md](moss_six_axis_final_20261020.md)** | 专题入口 | CMP 50HX / 512 档六轴定稿；逐轴给出计数器、比较口径和未测边界。 |
 | **[moss_historical_measurements_audit_20261020.md](moss_historical_measurements_audit_20261020.md)** | 含勘误指针 | H1–H8 回审，两条旧归因推翻、五条需限定、一条保留。 |
