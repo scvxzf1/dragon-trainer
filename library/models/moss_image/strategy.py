@@ -56,7 +56,7 @@ class MossImageTextCache(TextEncoderOutputsCachingStrategy):
         hidden = handle.get_slice("hiddens")
         mask = handle.get_slice("mask")
         shape = hidden.get_shape()
-        if (len(shape) != 2 or not 0 < shape[0] <= 4096
+        if (len(shape) != 2 or not 0 < shape[0] <= self.max_text_tokens
                 or shape[1] != MOSS_HIDDEN_SIZE or hidden.get_dtype() != "BF16"
                 or mask.get_shape() != [shape[0]] or mask.get_dtype() != "BOOL"):
             raise ValueError(f"Invalid MOSS text cache layout: {path}")

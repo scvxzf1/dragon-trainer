@@ -16,7 +16,12 @@ from safetensors import safe_open
 from safetensors.torch import save_file
 
 from library.models.moss_image.dit import MOSSImageTransformer
-from library.models.moss_image.family import compute_noise_pred_and_target, forward_for_loss, uniform_grid_sigmas
+from library.models.moss_image.family import (
+    compute_noise_pred_and_target,
+    forward_for_loss,
+    sample_moss_flow,
+    uniform_grid_sigmas,
+)
 from library.models.moss_image.latent import encode_moss_latents, decode_moss_latents, pack_moss_latents
 from library.models.moss_image.lora_targets import moss_image_target_kwargs
 from library.models.moss_image.sampling import MOSSImageScheduler, generate_moss_image
@@ -77,6 +82,13 @@ def test_moss_plugin_honors_validation_sigma_args():
         4, 16, 16, SimpleNamespace(t_min=0.5, t_max=0.5), "cpu", context=None
     )
     assert torch.equal(sigmas, torch.full((4,), 0.5))
+
+
+def test_sample_moss_flow_honors_sigma_bounds():
+    latents = torch.ones(4, 128, 2, 3)
+    noise, sigmas, noisy_input = sample_moss_flow(latents, t_min=0.5, t_max=0.5)
+    assert torch.equal(sigmas, torch.full((4,), 0.5))
+    torch.testing.assert_close(noisy_input, 0.5 * latents + 0.5 * noise, rtol=0, atol=0)
 
 
 def test_official_state_dict_math_and_padding(tiny_model, official):

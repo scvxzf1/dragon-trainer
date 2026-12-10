@@ -297,7 +297,7 @@ def _build_pair_runtime(rank):
     )
 
 
-def _pair_inputs(rank, *, overflow: bool = False):
+def _pair_inputs(rank, *, overflow: bool = False, **sigma_bounds):
     from library.training.pp.trainer_inputs import build_step_inputs
 
     latents, text, mask, _sigmas, _times, _target = tiny_batch()
@@ -308,7 +308,7 @@ def _pair_inputs(rank, *, overflow: bool = False):
     }
     return build_step_inputs(
         _FakeTrainer(),
-        Namespace(seed=0),
+        Namespace(seed=0, **sigma_bounds),
         batch,
         accelerator=_fake_accelerator(rank),
         vae=None,
@@ -316,6 +316,12 @@ def _pair_inputs(rank, *, overflow: bool = False):
         weight_dtype=torch.float16,
         is_first=(rank == 0),
     )
+
+
+def test_pp_step_inputs_honor_sigma_bounds():
+    inputs = _pair_inputs(0, t_min=0.5, t_max=0.5)
+    assert torch.equal(inputs.sigmas, torch.full((inputs.batch_size,), 0.5))
+    assert torch.equal(inputs.timesteps, torch.full((inputs.batch_size,), 500.0))
 
 
 def _worker_step_semantics(rank, init_path, output_dir):

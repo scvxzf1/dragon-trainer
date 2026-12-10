@@ -17,8 +17,12 @@ import tomllib
 from pathlib import Path
 
 import pytest
+import torch
+from safetensors.torch import save_file
 
 from library.datasets.buckets import CONSTANT_TOKEN_BUCKETS, BucketManager
+from library.models.moss_image.cache_policy import MOSS_HIDDEN_SIZE, text_cache_metadata
+from library.models.moss_image.strategy import MossImageTextCache
 from library.preprocess.bucket_geometry import select_resize_bucket
 from tests.conftest import iter_method_names
 
@@ -212,6 +216,31 @@ def test_text_cap_tier_keeps_image_buckets_identical():
     assert cap_cfg["max_token_length"] == 1024
     assert base_cfg["max_token_length"] == 4096
     assert _resos(cap_cfg) == _resos(base_cfg)
+
+
+@pytest.mark.parametrize("extra_tokens", [0, 1])
+def test_text_cache_enforces_tier_token_cap(tmp_path, extra_tokens):
+    token_cap = _load(TECAP_PATH)["max_token_length"]
+    cache = MossImageTextCache(True, 1, True, max_text_tokens=token_cap)
+    path = tmp_path / "text.safetensors"
+    token_count = token_cap + extra_tokens
+    save_file(
+        {
+            "hiddens": torch.zeros(token_count, MOSS_HIDDEN_SIZE, dtype=torch.bfloat16),
+            "mask": torch.ones(token_count, dtype=torch.bool),
+            "caption_dropout_rate": torch.tensor(0.0, dtype=torch.float32),
+        },
+        path,
+        metadata=text_cache_metadata("nf4", token_cap),
+    )
+
+    if extra_tokens:
+        assert not cache.is_disk_cached_outputs_expected(path)
+        with pytest.raises(ValueError, match="Invalid MOSS text cache layout"):
+            cache.load_outputs_npz(path)
+    else:
+        assert cache.is_disk_cached_outputs_expected(path)
+        assert cache.load_outputs_npz(path)[0].shape == (token_cap, MOSS_HIDDEN_SIZE)
 
 
 def test_tiers_are_loadable_as_method_configs():

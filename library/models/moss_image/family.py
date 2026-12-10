@@ -32,14 +32,14 @@ def uniform_grid_sigmas(
     return sigmas.to(dtype=dtype)
 
 
-def sample_moss_flow(latents, *, generator=None):
+def sample_moss_flow(latents, *, generator=None, t_min=None, t_max=None):
     """The MOSS flow-matching training inputs from clean latents.
 
     Returns ``(noise, sigmas, noisy_input)``. This is the exact input/noise
     policy of :func:`compute_noise_pred_and_target`, extracted so the PP trainer
     can reuse it (and synchronize it across stages) without re-implementing the
-    math. With ``generator=None`` the draw comes from the default global RNG in
-    the same order as before, so the non-PP path is unchanged.
+    math. ``t_min`` and ``t_max`` bound the sigma grid as in non-PP training.
+    With ``generator=None`` the draws use the default global RNG.
     """
 
     noise = (
@@ -50,7 +50,8 @@ def sample_moss_flow(latents, *, generator=None):
         )
     )
     sigmas = uniform_grid_sigmas(
-        latents.shape[0], device=latents.device, generator=generator
+        latents.shape[0], device=latents.device, generator=generator,
+        t_min=t_min, t_max=t_max,
     )
     from library.training.flow_step import mix_latents
 
