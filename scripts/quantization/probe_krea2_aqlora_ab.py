@@ -66,12 +66,12 @@ BUCKET_SUFFIX = "_0896x1200_anima.npz"
 SEED = 20261207
 
 
-def query_gpu_telemetry() -> dict:
+def query_gpu_telemetry(gpu_id: str = "0") -> dict:
     try:
         out = subprocess.check_output(
             [
                 "nvidia-smi",
-                "--id=0",
+                f"--id={gpu_id}",
                 "--query-gpu=name,uuid,pci.bus_id,pcie.link.gen.current,pcie.link.gen.max,"
                 "pcie.link.width.current,pcie.link.width.max,temperature.gpu,clocks.sm,"
                 "power.draw,memory.used,memory.total",
@@ -404,7 +404,7 @@ def _write_oracle_result(args, run_dir, plan_meta, train_samples, val_samples, p
     return 0
 
 
-def _run_training_steps(dit, network, args, train_samples, train_noises, device):
+def _run_training_steps(dit, network, args, train_samples, train_noises, device, *, telemetry_gpu_id="0"):
     opt = torch.optim.AdamW(network.parameters(), lr=args.lr, weight_decay=0.0)
     torch.cuda.synchronize()
     torch.cuda.reset_peak_memory_stats(device)
@@ -436,7 +436,7 @@ def _run_training_steps(dit, network, args, train_samples, train_noises, device)
         lv = float(loss.item())
         losses.append(lv)
         if step == args.warmup_steps + 2:
-            telemetry_under_load = query_gpu_telemetry()
+            telemetry_under_load = query_gpu_telemetry(telemetry_gpu_id)
         if not np.isfinite(lv):
             raise RuntimeError(f"Non-finite loss at step {step}: {lv}")
     peak_alloc_mib = torch.cuda.max_memory_allocated(device) / (1024 ** 2)

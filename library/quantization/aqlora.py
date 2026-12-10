@@ -223,6 +223,30 @@ def score_nf4_reconstruction_errors(
     return scores
 
 
+def _select_budgeted_bf16(
+    ranked: Sequence[tuple[str, int]], budget_mode: str, keep_bf16_ratio: float,
+) -> set[str]:
+    """Apply the shared AQLoRA budget to (module, BF16 bytes) in score order."""
+    if budget_mode == "layer_ratio":
+        keep_count = math.ceil(keep_bf16_ratio * len(ranked))
+        if keep_count >= len(ranked):
+            raise ValueError(
+                f"keep_bf16_ratio={keep_bf16_ratio} leaves 0 layers to quantize "
+                f"(candidates={len(ranked)})"
+            )
+        return {name for name, _ in ranked[:keep_count]}
+    byte_budget = keep_bf16_ratio * sum(size for _, size in ranked)
+    used_bytes = 0
+    kept: set[str] = set()
+    for name, size in ranked:
+        if len(kept) + 1 >= len(ranked):
+            break
+        if used_bytes + size <= byte_budget:
+            kept.add(name)
+            used_bytes += size
+    return kept
+
+
 def select_aqlora_partition(
     scores: Sequence[LayerErrorScore],
     *,
@@ -249,30 +273,10 @@ def select_aqlora_partition(
         replace(item, score=float(metric_value(item)))
         for item in sorted(scores, key=lambda item: (-metric_value(item), item.module))
     ]
-    total_layers = len(ranked)
     total_bf16_bytes = sum(item.bf16_bytes for item in ranked)
-
-    kept: list[LayerErrorScore] = []
-    if keep_bf16_ratio > 0.0:
-        if budget_mode == "layer_ratio":
-            keep_count = math.ceil(keep_bf16_ratio * total_layers)
-            if keep_count >= total_layers:
-                raise ValueError(
-                    f"keep_bf16_ratio={keep_bf16_ratio} leaves 0 layers to quantize "
-                    f"(candidates={total_layers})"
-                )
-            kept = list(ranked[:keep_count])
-        else:
-            byte_budget = keep_bf16_ratio * total_bf16_bytes
-            used_bytes = 0
-            for item in ranked:
-                if len(kept) + 1 >= total_layers:
-                    break
-                if used_bytes + item.bf16_bytes <= byte_budget:
-                    kept.append(item)
-                    used_bytes += item.bf16_bytes
-
-    kept_set = {item.module for item in kept}
+    kept_set = _select_budgeted_bf16(
+        [(item.module, item.bf16_bytes) for item in ranked], budget_mode, keep_bf16_ratio
+    )
     kept_modules = tuple(sorted(kept_set))
     quantized_modules = tuple(sorted(item.module for item in ranked if item.module not in kept_set))
     if not quantized_modules:

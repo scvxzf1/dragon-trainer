@@ -41,6 +41,46 @@ class _RegistryMixedNf4Families(Mapping[str, tuple[str, str, tuple[str, ...]]]):
 FAMILIES: Mapping[str, tuple[str, str, tuple[str, ...]]] = _RegistryMixedNf4Families()
 
 
+def _in_main_blocks(path: str, root: str) -> bool:
+    return path.startswith(f"{root}.")
+
+
+def static_mlp_spec(family: str) -> tuple[str, tuple[str, ...]] | None:
+    """Projection paths for the static planner, independent of NF4 runtime support."""
+    spec = MODEL_FAMILY_REGISTRY.get(family)
+    if spec is not None and spec.topology.mixed_nf4_mlp_spec is not None:
+        return spec.topology.mixed_nf4_mlp_spec
+    return {"moss_image": ("proj", ("ffn_up_gate", "ffn_down"))}.get(family)
+
+
+def static_scope_candidates(paths, family: str, scope: str) -> tuple[str, ...]:
+    if scope == "all-linear":
+        return tuple(sorted(paths))
+    if scope not in ("main-blocks", "main-mlp"):
+        raise ValueError(f"Unsupported static scope: {scope!r}")
+    spec = MODEL_FAMILY_REGISTRY.get(family)
+    if spec is None:
+        raise ValueError(f"No main-block topology for {family!r}")
+    root = spec.topology.block_container
+    mlp = static_mlp_spec(family)
+    if scope == "main-mlp" and mlp is None:
+        raise ValueError(f"No main-MLP topology for {family!r}")
+    mlp_paths = {f"{mlp[0]}.{name}" for name in mlp[1]} if mlp is not None else set()
+    if family == "qwen_image_2_1":
+        mlp_paths.add("img_mlp.gate_up")
+
+    candidates = []
+    for path in paths:
+        if not _in_main_blocks(path, root):
+            continue
+        parts = path.split(".", 2)
+        if len(parts) != 3 or not parts[1].isascii() or not parts[1].isdecimal():
+            continue
+        if scope == "main-blocks" or parts[2] in mlp_paths:
+            candidates.append(path)
+    return tuple(sorted(candidates))
+
+
 def policy_paths(family, count, policy=POLICY):
     if family not in FAMILIES or type(count) is not int or count <= 0:
         raise ValueError('Unsupported mixed NF4 family or empty main blocks')
@@ -151,19 +191,18 @@ def aqlora_candidate_paths(model, family, scope='main-blocks'):
             if linear.in_features % 64 or linear.out_features % 64:
                 raise ValueError(f'NF4 dimensions must be divisible by 64: {path}')
         return paths
-    block_prefix = f'{root}.' if scope == 'main-blocks' else ''
     paths = []
     eligible_parameters = set()
     for name, parameter in model.named_parameters():
         if (name.endswith('.weight') and len(parameter.shape) == 2
                 and parameter.dtype == torch.bfloat16
                 and all(int(dim) % 64 == 0 for dim in parameter.shape)
-                and (not block_prefix or name.startswith(block_prefix))):
+                and (scope != 'main-blocks' or _in_main_blocks(name, root))):
             eligible_parameters.add(name[:-7])
     for name, module in model.named_modules():
         if not name or type(module) is not torch.nn.Linear:
             continue
-        if block_prefix and not name.startswith(block_prefix):
+        if scope == 'main-blocks' and not _in_main_blocks(name, root):
             continue
         if module.in_features % 64 or module.out_features % 64:
             continue
@@ -198,12 +237,11 @@ def aqlora_state_dict_candidates(inventory, family, scope='main-blocks', prefix=
         return sorted(
             path for path in candidates if prefix + path + '.weight' in inventory
         )
-    block_prefix = f'{root}.' if scope == 'main-blocks' else ''
     eligible = {
         key.removeprefix(prefix).removesuffix('.weight')
         for key, entry in inventory.items()
         if key.startswith(prefix) and key.endswith('.weight')
-        and (not block_prefix or key.removeprefix(prefix).startswith(block_prefix))
+        and (scope != 'main-blocks' or _in_main_blocks(key.removeprefix(prefix), root))
         and len(entry['shape']) == 2 and entry['dtype'] == 'bfloat16'
         and entry['shape'][0] % 64 == 0 and entry['shape'][1] % 64 == 0
     }

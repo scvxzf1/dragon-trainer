@@ -116,3 +116,46 @@ Anima实测减少638MiB训练峰值的数字不能直接外推给这三族。
 下一阶段应逐族使用同一初始LoRA、数据与采样参数，分别测加载、前向、反向、采样和恢复
 训练，评估权重体积、训练峰值、VAE主导的全程峰值及长期质量；之后再扩展compile和
 Qwen融合路径。当前未自动转换真实模型文件、注册模型组或启动长训练。
+
+## CPU 静态率失真对照
+
+本节的 CPU 静态对照以二维权重的重建误差和预计存储量衡量不同分区。
+[GA102 复盘 §4.2](../findings/krea2_aqlora_mixed_nf4_ga102_20261207.md)的同预算消融中，偏 Attention 的保留策略让步 0 梯度余弦从 `0.45185` 升到 `0.51008`，但前向相对误差从 `0.01503` 升到 `0.01978`。这为测试 Attention 加权提供了动机，不代表 CPU 权重重建误差可以预测训练梯度。
+
+```bash
+python scripts/quantization/compare_aqlora_higgs_rd.py \
+  --synthetic-fixture --output-json hybrid-rd.json
+
+python scripts/quantization/compare_aqlora_higgs_rd.py \
+  --checkpoint /path/to/dit.safetensors --family krea2_raw \
+  --scope main-blocks --budget-mode param_ratio --keep-bf16-ratio 0.25 \
+  --metric rel_l2 --alpha-attn 2 --threads 4
+```
+
+`--checkpoint` 只读本地 safetensors，逐层处理权重。它用浮点二维 `.weight` 及路径判断 Linear，排除常见 embedding 命名；checkpoint header 无法证明任意自定义模块的类型。CLI 从常见前缀中按主块路径匹配，遇到歧义或自定义前缀时传 `--prefix`（裸权重也可指定 `--prefix ""`）。大型 checkpoint 的精确码本搜索可能耗时较长。
+
+- `plan_hybrid_quantization` 和 `compare_hybrid_rd` 接受 state dict 或 `HybridWeightSource`。`main-blocks` 仅在注册表指定的数字索引主块中量化；`first`、`last`、`tmlp`、`tproj` 等块外条件/IO 权重自动留在 BF16，不占候选预算。`main-mlp` 进一步限定到主块 MLP；`all-linear` 不额外保护块外权重。
+- 逐层 `raw_score` 取 `rel_l2`、`mse` 或 `frobenius`。仅 Attention 投影乘 `alpha_attn`，默认 `1.0` 不改变原始排序；可通过 `attention_classifier` 覆盖分类。最终按分数降序，同分按模块路径排序。`layer_ratio` 对候选层数向上取整；`param_ratio` 用候选 BF16 字节作上限，按优先级贪心保留，允许因层不可拆分而少用预算。层尺寸不同时，排序加权不保证 Attention 保留层数或误差单调改善。始终至少量化一层。
+- 四臂共享候选和 BF16 保留预算，不保证各格式产物字节或有效 bpw 相同。两种格式各评分一次，再复用误差计算 `alpha_attn=1` 和加权分区。总体、Attention、MLP 均按层求均值；原本是 BF16 的保留层误差为零，非 BF16 的保留层计入舍入误差。无样本的组报告 `null`。
+- NF4 将权重展平并补零到 64 值块，每值 4 bit，每块一个 FP32 absmax；不是旧 mixed-NF4 的 bitsandbytes 双量化。HIGGS 沿每行填充到 Hadamard 块（默认 `1024`），采用正交 Sylvester 变换与 RMS 缩放，每对坐标存一个 8 bit 最近邻码，每块一个 FP32 scale。`gaussian-lloyd-2d-256-v1` 网格由第一象限的高斯加权网格做 Lloyd 优化再反射得到，不是 FLUTE 或 Transformers 的打包格式。字节估算只含二维权重、padding 和 scales，不含共享码本、容器 header、bias 或其他张量。
+
+`build_hybrid_manifest(plan, source_sha256=...)` 构造 JSON header，`save_hybrid_manifest(manifest, path)` 写入独立 JSON 文件。`inspect_hybrid_manifest(path)` 只读该文件，用标准库校验字段、逐层形状和估算字节、分区与预算，不读取源 checkpoint，可传 `expected_source_sha256` 与外部可信摘要比较。码本指纹按索引顺序对小端 float32 字节计算；`manifest_sha256` 检测改写和损坏，不是签名，不能防止同时重算摘要的改写。静态规划兼容五族，不改变旧 mixed-NF4 格式或运行时支持范围。
+
+## Krea-2 GA102 五臂探针
+
+在宿主上用同一空闲 GA102、同一 BF16 源权重和同一 6 样本缓存运行五个独立进程。`KREA_SOURCE`、`KREA_CACHE_DIR` 和 `RUN_DIR` 使用宿主路径。为两份 mixed-NF4 缓存预留磁盘空间，转换前用 `df -h` 确认可用空间至少为预计写入量的两倍。用已确认空闲的 GPU UUID 设置 `CUDA_VISIBLE_DEVICES`。
+
+```bash
+(
+  export CUDA_DEVICE_ORDER=PCI_BUS_ID
+  export CUDA_VISIBLE_DEVICES="$GA102_UUID"
+  for arm in bf16_oracle nf4_aqlora_alpha1 nf4_aqlora_alpha2 higgs_weff_alpha1 higgs_weff_alpha2; do
+    python scripts/quantization/probe_krea2_hybrid_ab.py \
+      --arm "$arm" --run-dir "$RUN_DIR" --source "$KREA_SOURCE" --dataset-dir "$KREA_CACHE_DIR" || exit "$?"
+  done
+)
+```
+
+`bf16_oracle` 先写 `oracle_ref.pt`。五臂使用相同的 4 训 2 留出样本、固定噪声及 σ，并按原探针在第一训练样本上以 σ=0.50 采集步 0 LoRA 梯度。NF4 以 `main-blocks` 候选范围内 15% BF16 参数预算做排序，走实际 bitsandbytes 双量化加载，运行 10 步并以第 3–10 步统计稳态。缓存存于 `RUN_DIR/mixed_nf4`。`plan.effective_bpw` 对应参考编解码器的二维权重预算，`packed_nf4.effective_bpw` 对应实际双量化二维 payload，文件总字节另见 `packed_nf4.artifact_bytes`。
+
+HIGGS 默认使用 64 点 Hadamard 块，将同一参考编解码器恢复的 `W_eff` 写入内存中的 BF16 权重，并以 swap20 运行一轮样本 × σ 的前向评估及一次步 0 梯度采集。`estimated_packed_bytes` 和 `estimated_packed_effective_bpw` 只估算二维权重及 scale。`pre_eval_memory` 测量的是当前运行表示下的评估与梯度采集窗口，HIGGS 在该窗口的 `memory_mode` 为 `weff_bf16_simulation_not_packed_vram`。
