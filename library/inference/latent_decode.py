@@ -53,11 +53,14 @@ def _decode_shared_latent_files(args, device):
         spatial_chunk_size=args.vae_chunk_size,
         disable_cache=args.vae_disable_cache,
     )
-    vae.to(dtype=resolve_runtime_dtype(args))
-    vae.eval()
-    for name, latent, seed in records:
-        args.seed = seed
-        save_output(args, vae, latent, device, name)
+    try:
+        vae.to(dtype=resolve_runtime_dtype(args))
+        vae.eval()
+        for name, latent, seed in records:
+            args.seed = seed
+            save_output(args, vae, latent, device, name)
+    finally:
+        vae.to("cpu")
 
 
 def _decode_native_latent_files(args, device, *, load_vae, decode, spatial_scale):

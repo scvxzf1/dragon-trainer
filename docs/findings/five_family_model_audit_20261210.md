@@ -205,7 +205,7 @@
 | `ZIMG-03` / `XFAM-01` | P1 | 已静态修复 + CPU 闭环 | `7ed430b5` | `--latent_path` 按模型族分派 VAE 解码；Z-Image 真实 Flux VAE 解码待 GPU 冒烟。 |
 | `ZIMG-08` | P1 | 已静态修复 + CPU 闭环 | `7ed430b5` | 独立推理未显式传 `--flow_shift` 时使用族默认值。 |
 | `ZIMG-02` | P1 | 已静态修复 + CPU 闭环 | `7ed430b5` | 推理关闭梯度并进入 eval 态，训练预览后恢复原状态；真实 DiT 推理待 GPU 冒烟。 |
-| `ANIMA-09` | P1 | 已静态修复 + CPU 闭环 | `7ed430b5` | 批量推理分阶段迁移组件，CMMD 异常时也卸载 VAE；未测真实显存峰值。 |
+| `ANIMA-09` | P1 | 部分静态修复（CMMD 已闭环；批量推理待处理） | `7ed430b5` | `library/anima/training.py` CMMD 阶段已改为 `try...finally` 恢复 VAE 设备；`inference.py:782-810` 批量推理多组件常驻显存问题尚未修改（保留待后续立项，未测真实显存峰值）。 |
 | `KREA2-01` | P1 | 已静态修复 + CPU 闭环 | `25665d80` | 预检拦截 Flash 整句 dropout，运行时拒绝全空文本掩码；建议补真实 Flash GPU 冒烟。 |
 | `ANIMA-08` | P1 | 已静态修复 + CPU 闭环 | `25665d80` | LLM adapter 零参数命中时拒绝加载。 |
 | `KREA2-03` | P1 | 已静态修复 + CPU 闭环 | `25665d80` | Krea-2 文本编码器拒绝缺语言主干的权重；建议补真实权重 GPU 加载验证。 |

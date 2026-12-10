@@ -1393,11 +1393,12 @@ def sample_image_to_tensor(
     gc.collect()
     synchronize_device(accelerator.device)
     clean_memory_on_device(accelerator.device)
+    org_vae_device = getattr(vae, "device", "cpu")
     try:
         vae.to(accelerator.device)
         decoded = vae.decode_to_pixels(latents)
     finally:
-        vae.to("cpu")
+        vae.to(org_vae_device)
         clean_memory_on_device(accelerator.device)
 
     image = decoded.float()[0]

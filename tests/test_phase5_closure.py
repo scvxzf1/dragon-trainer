@@ -366,6 +366,37 @@ def test_anima_cmmd_releases_vae_on_failure(monkeypatch, failure_stage):
     assert moves == [device, "cpu"]
 
 
+def test_anima_cmmd_restores_original_vae_device(monkeypatch):
+    from library.anima import training
+
+    origin = torch.device("meta")
+    target_device = torch.device("cpu")
+    latents = torch.zeros(1, 16, 1, 8, 8)
+    moves = []
+
+    class VAE:
+        device = origin
+
+        def to(self, target):
+            moves.append(target)
+
+        def decode_to_pixels(self, latent):
+            return torch.zeros(1, 3, 1, 8, 8)
+
+    monkeypatch.setattr(training, "do_sample", lambda *args, **kwargs: latents)
+    out = training.sample_image_to_tensor(
+        accelerator=SimpleNamespace(device=target_device),
+        dit=SimpleNamespace(dtype=torch.float32),
+        vae=VAE(),
+        height=64,
+        width=64,
+        crossattn_emb=torch.zeros(1, 4, 8),
+    )
+
+    assert out.shape == (3, 8, 8)
+    assert moves == [target_device, origin]
+
+
 def test_mixed_nf4_cli_excludes_moss_image():
     from scripts.quantization import convert_mixed_nf4 as cli
 

@@ -85,6 +85,17 @@ def test_krea2_text_refiner_rejects_only_empty_flash_sequences(
         assert fusion(context, mask=mask).shape == (2, 3, 8)
 
 
+def test_krea2_text_refiner_accepts_2d_mask_check() -> None:
+    fusion = TextFusionTransformer(num_txt_layers=1, txt_dim=8, heads=2, multiplier=1)
+    for block in fusion.refiner_blocks:
+        block.attn.attn_mode = "flash"
+    context = torch.ones(2, 3, 1, 8)
+    empty_2d_mask = torch.tensor([[True, False, True], [False, False, False]])
+
+    with pytest.raises(ValueError, match="all-masked empty text sequence"):
+        fusion(context, mask=empty_2d_mask)
+
+
 @pytest.mark.parametrize(
     ("patch", "code"),
     [
