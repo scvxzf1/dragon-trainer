@@ -19,7 +19,8 @@
 | `moss_image` | `moss`, `moss_image` | 文生图 plain LoRA 首版（T2I） | `plain_lora_only=True`：仅 `lora` | 支持（T2I，Euler shift=5） | `single` + `euler`（族 runner 入口） | `torch` / `sdpa` | **已接线**（42 `layers` 21/21 均分） |
 
 说明：
-- WebUI 模型选择下拉框暴露全部 5 个模型族；独立 CLI 推理目前只开放各族 runner 声明的 `single` 模式，`batch`/`interactive` 仍仅 Anima 支持，且这两个 Anima 模式继续走入口内 legacy `process_batch_prompts` / `process_interactive`，不经过 runner 的 `generate_latent` / `save_output`。WebUI `image-test` 的族接线需单独验收。
+- 独立 CLI 推理的 `single` 模式由各族 runner 提供；`batch`/`interactive` 仅 Anima 支持，仍走入口内 legacy `process_batch_prompts` / `process_interactive`，不经过 runner 的 `generate_latent` / `save_output`。
+- WebUI 模型选择下拉框暴露全部 5 个模型族。`web/services/image_test_service.py` 的 `image-test` 后端按注册表的 `supported_inference_modes` 非空通过模型族门禁（不按族硬拒绝 Z-Image、Qwen Image 2.1 或 MOSS-Image），仍固定校验 `qwen3` 文本编码器路径非空，并向 `inference.py` 透传 `--model_family`。后端已接线不等于页面端到端验收：Qwen（尤其 Edit 多图）与 MOSS 的 WebUI `image-test` 在线交互尚未完成端到端正式验收。
 - Anima、Krea-2 与 Z-Image 的 `supported_network_specs=None` 表示接口层允许尝试网络变体（不套用“非 Anima 仅 plain LoRA”白名单），不代表所有变体组合已完成长训质量验收；`supports_method_adapters=False` 仍拦截 IP-Adapter、EasyControl、BYG 等依赖专属训练 hook 的方法。
 
 ## Pipeline Parallel（PP v0）现状与契约
@@ -41,6 +42,7 @@
 
 ### 1. 预处理先行与训练加载路由
 - `train.py` 保留 `AnimaTrainer` 兼容门面，底层由 `library/training/model_loading.py` 与 `batch_step.py::_get_noise_pred_and_target` 按 `model_family` 全覆盖分派。
+- **Anima 变体门禁**：`library/anima/compat.py::require_training_compatibility` 对 28 层保留 `legacy_28` 兼容放行，仅对 40 层等新变体应用严格配置分类器。Anima 的 `attn_mode="flex"` 不使用 cross-attention padding 掩码，保留 max-padded 文本的 softmax sinks。
 - **强制磁盘缓存**：`library/training/train_session.py` 要求训练启动前已由 `preprocess` 生成完整的 latent 与 text cache；常规缓存齐备且不开启采样预览或 CMMD 时，`train.py` 跳过加载文本编码器与 VAE。
 - **采样批次块交换生命周期**：训练预览在一批样张进出时统一切换块交换并恢复 adapter 状态与 RNG（见 [采样生命周期验收](findings/sampling_batch_lifecycle_20261002.md)）；通用预览 VAE 分块解码策略 `sample_vae_decode` 覆盖全部 5 个模型族（见 [训练预览显存策略](configuration/sample-preview-memory.md)）。
 
@@ -48,7 +50,7 @@
 - **Pre-Ampere（`sm<80`）精度复检**：`library/training/precision_policy.py::resolve_mixed_precision` 在不支持原生 BF16 Tensor Core 的设备（如 V100 `sm70`、Turing `sm75`）上会将默认 `bf16` 改写为 `fp16`，随后 `train_session.py` 强制执行 `recheck_compat_after_precision_resolve` 二次门禁，确保改写后的精度仍满足目标模型族契约。
 - **NF4 路径区分**：
   - Krea-2 支持 `base_compute="nf4"`（外层 `compute_dtype` 恒为 BF16）；在 `sm<80` 上可通过显式实验开关 `--nf4_dir1` + `--krea2_attn_fp16`（`configs/methods/krea2_lora_nf4_fp16.toml`）启用外层 BF16 + 内层 FP16 逐层缩放路径（豁免全局 `bf16->fp16` 改写）。
-  - Anima、Krea-2、Z-Image、Qwen Image 2.1 另支持按权重文件自动识别的预量化主干 MLP 混合 BF16/NF4 实验格式（限 BF16 eager + full checkpoint，不等同于开放 `base_compute="nf4"`，详见 [多模型族混合 NF4](experimental/multi-family-mixed-nf4.md)）；MOSS-Image 不支持 DiT NF4（仅文本编码器缓存支持 NF4）。
+  - Anima 拒绝通用 `base_compute="nf4"`。Anima、Krea-2、Z-Image、Qwen Image 2.1 另支持按权重文件自动识别的预量化主干 MLP 混合 BF16/NF4 实验格式（限 BF16 eager + full checkpoint，不等同于开放 `base_compute="nf4"`，详见 [多模型族混合 NF4](experimental/multi-family-mixed-nf4.md)）；MOSS-Image 不支持 DiT NF4（仅文本编码器缓存支持 NF4）。
 
 ### 3. 跨族产物严格隔离
 不同模型族的权重、缓存与 adapter 无兼容面（回归测试见 `tests/test_adapter_family_isolation.py`）：
@@ -68,6 +70,7 @@ LoRA checkpoint 通过 `ss_model_family` metadata stamp（未标记旧权重视�
 ### Krea-2 (`krea2_raw`)
 - 起始配置：`configs/methods/krea2_lora.toml`（`sm<80` NF4 内层 FP16 为 `configs/methods/krea2_lora_nf4_fp16.toml`）。
 - 单流 28-block MMDiT + Qwen3-VL 文本缓存；默认 full checkpoint、fixed resident block compile（拒绝 dynamic-seq 与 CUDA Graph compile 模式）及 `flash`/`torch`/`sdpa` attention。
+- `blocks_to_swap` 上限为 `26`（28 块中至少 2 块常驻）。`attn_mode="flash"` 不允许 `caption_dropout_rate > 0`（预检报 `krea2_flash_caption_dropout`）；需要整句 dropout 时使用 `torch` 或 `sdpa`。
 - 独立推理走 `library/models/krea2_raw/inference_runner.py`（`single` + `euler`，自动 flow shift），拒绝 Anima 专属增强参数。性能与显存消融结论见 [Krea-2 速度总结](findings/krea2_3080_speed_final.md) 及 [PP 显存与 WebUI 验收](findings/krea2_pp_webui_acceptance_20261117.md)。
 
 ### Z-Image (`z_image`)
@@ -79,7 +82,8 @@ LoRA checkpoint 通过 `ss_model_family` metadata stamp（未标记旧权重视�
 - 起始配置：`configs/methods/qwen_image_2_1_lora.toml`。组件为 32-block DiT、Qwen3-VL 8B 与 64-channel RGBA VAE。单文件 TE 需同级或上层存在匹配的 Qwen3-VL `tokenizer/` 目录（ComfyUI `qwen25_tokenizer` 仅作词表不等价的兼容回退）。
 - 支持 `qwen_image_2_1_task = "t2i" | "edit"`：
   - **训练**：BF16、full checkpoint、`torch`/`sdpa`（默认 `torch`）或 opt-in packed varlen `flash`、`transformer_blocks` 块交换与 apply 后 per-block `torch.compile`。T2I 开放实验 `lokr`/`loha`（[变体热测](findings/qwen_image_2_1_adapter_variants_90hx_20260929.md)）；Edit 数据集按同配对名“编辑前/编辑后”子集一对一配对，要求 `batch_size=1`、关闭随机几何/颜色增强且仅支持 plain LoRA（见 [模型训练能力与编辑数据集](configuration/model-training-capabilities.md)）。受限 NF4 Edit 编译实验开关见 [Qwen NF4 编译实验](experimental/qwen-nf4-compile.md)。
-  - **训练预览与独立推理**：预览块交换覆盖与 VAE 解码见 [训练预览显存策略](configuration/sample-preview-memory.md#qwen-预览块交换覆盖)，可选 `use_kv_cache=true` 前缀缓存见 [A/B/C 验收](findings/qwen_sampling_kv_abc_90hx_20261002.md)。独立 CLI 推理（`library/models/qwen_image_2_1/inference_runner.py`）支持 `single` + `euler` 的 T2I/Edit（1–4 张参考图）、最多 1 个 plain LoRA 与 `--latent_path` 再解码（[独立推理验收](findings/qwen_standalone_inference_20261005.md)）；不支持 WebUI `image-test`、`batch`/`interactive` 或 LoKr/LoHa 推理。
+  - **训练预览与独立推理**：预览块交换覆盖与 VAE 解码见 [训练预览显存策略](configuration/sample-preview-memory.md#qwen-预览块交换覆盖)，可选 `use_kv_cache=true` 前缀缓存见 [A/B/C 验收](findings/qwen_sampling_kv_abc_90hx_20261002.md)。独立 CLI 推理（`library/models/qwen_image_2_1/inference_runner.py`）支持 `single` + `euler` 的 T2I/Edit（1–4 张参考图）、最多 1 个 plain LoRA 与 `--latent_path` 再解码（[独立推理验收](findings/qwen_standalone_inference_20261005.md)）；不支持 `batch`/`interactive` 或 LoKr/LoHa 推理。
+  - **WebUI `image-test`**：后端已通过模型族门禁并向 `inference.py` 透传 `--model_family`，仍要求 `qwen3` 路径非空；Qwen 在线交互（尤其 Edit 多图）尚未完成端到端正式验收，不能用独立 CLI 的验收代替。
 
 ### MOSS-Image (`moss_image`)
 - 起始配置：`configs/methods/moss_image_lora.toml`（及分辨率/文本上限档位 `_t768`、`_t512`、`_tecap1024`，完整使用说明见 [MOSS-Image 配置](configuration/moss-image.md)）。

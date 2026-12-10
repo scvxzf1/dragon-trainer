@@ -177,3 +177,43 @@
 1. **立即修（P0 + 高风险 P1）**：`[ANIMA-01]`（`flex` 不得屏蔽 Anima padding sinks）、`[ANIMA-02]`（Anima 封堵通用 `base_compute="nf4"`）、`[ZIMG-01]`（`network_args` 禁止遮蔽顶层配置）、`[XFAM-02]`（`merge_to_dit.py` 传入 `model_family`）、`[QWEN-TEST]`（修复过时单测正则让 6 组 CPU 测试全绿）。
 2. **近期修（模型族健壮性与体验）**：`[KREA2-01]`（dropout+Flash 空序列防护）、`[ZIMG-02/03/08]`（推理 `no_grad`、按族默认值与 `--latent_path` 分派）、`[MOSS-01]`（PP 透传或拒绝 `t_min`/`t_max`）、非 Anima 族预处理补齐 `--require_cache_identity`（`[KREA2-02]`/`[ZIMG-04]`/`[QWEN-01/02]`）。
 3. **顺带同步（P2 与文档漂移）**：修正 `configs/methods/krea2_lora_nf4_fp16.toml:39` 注释与 `web/services/image_test_service.py` 能力边界声明。
+
+---
+
+## 9. 静态修复与验证闭环追踪
+
+§1–§8 保留修复前的审计基线。下表覆盖 §4/§5 的全部条目；“CPU 闭环”指修复批次的定向 CPU 回归（L1），不是本轮文档同步重跑的结果，也不等同于 GPU 冒烟或 WebUI 端到端验收。
+
+| 编号 | 级别 | 状态 | Commit | 验证边界 |
+| --- | --- | --- | --- | --- |
+| `QWEN-TEST` | P2（测试） | 已修复 + CPU 闭环 | `48f5753b` | Packed QKV 异常正则对齐当前报错，继续验证预检在任何 MLP 融合之前失败。 |
+| `KREA2-09` | 配置注释 | 已修复（注释同步） | `48f5753b` | `blocks_to_swap` 上限改为 `26`（28 块至少保留 2 块常驻），不改生产逻辑。 |
+| `ANIMA-02` | P0 | 已修复 + CPU 闭环 | `21ba8094` | 预检与加载拒绝通用 `base_compute="nf4"`，pre-Ampere 的 NF4 精度豁免收窄至 Krea-2。 |
+| `ZIMG-01` | P1 | 已修复 + CPU 闭环 | `21ba8094` | `network_args` 不再遮蔽顶层训练系统开关。 |
+| `ANIMA-01` | P0 | 已静态修复 + CPU 闭环 | `13037f14` | `flex` cross-attention 保留 padding sinks；建议补一次 GPU `flex` 冒烟确认数值与性能。 |
+| `ANIMA-03` | P1 | 已修复 + CPU 闭环 | `13037f14` | 混合 NF4 加载前执行 BF16 eager + full checkpoint 契约校验。 |
+| `KREA2-05` | P2 | 已修复 + CPU 闭环 | `13037f14` | 混合 v1 NF4 overlay 加载路径拒绝非 BF16 dtype。 |
+| `XFAM-02` | P1 | 已修复 + CPU 闭环 | `96fe98aa` | `merge_to_dit.py` 显式传入 `model_family="anima"`，恢复跨族 adapter 拦截。 |
+| `MOSS-01` | P1 | 已修复 + CPU 闭环 | `96fe98aa` | PP 步输入透传 `t_min` / `t_max`，CPU 回归覆盖采样窗口。 |
+| `MOSS-03` | P2 | 已修复 + CPU 闭环 | `96fe98aa` | TE 缓存长度按当前 `max_text_tokens` 校验，不再以固定 `4096` 作为唯一上限。 |
+| `ANIMA-05` | P1 | 已修复 + CPU 闭环 | `8842852d` | 独立 TE 预处理转发 Qwen3 / T5 的 token 长度配置。 |
+| `ANIMA-06` | P1 | 已修复 + CPU 闭环 | `8842852d` | 缺失或超限的词表包身份记录不能匹配。 |
+| `KREA2-02` | P1 | 已修复 + CPU 闭环 | `8842852d` | TE 缓存预处理接入身份信息与 `--require_cache_identity`。 |
+| `ZIMG-04` | P1 | 已修复 + CPU 闭环 | `8842852d` | TE 缓存预处理接入身份信息与 `--require_cache_identity`。 |
+| `QWEN-01` | P1 | 已修复 + CPU 闭环 | `8842852d` | T2I TE 缓存预处理接入身份信息与 `--require_cache_identity`。 |
+| `QWEN-02` | P1 | 已修复 + CPU 闭环 | `8842852d` | Edit 底层预处理接入严格缓存身份开关，直接读取参考 latent 时复核 fingerprint；任务包装器仍待转发。 |
+| `ZIMG-03` / `XFAM-01` | P1 | 已静态修复 + CPU 闭环 | `7ed430b5` | `--latent_path` 按模型族分派 VAE 解码；Z-Image 真实 Flux VAE 解码待 GPU 冒烟。 |
+| `ZIMG-08` | P1 | 已静态修复 + CPU 闭环 | `7ed430b5` | 独立推理未显式传 `--flow_shift` 时使用族默认值。 |
+| `ZIMG-02` | P1 | 已静态修复 + CPU 闭环 | `7ed430b5` | 推理关闭梯度并进入 eval 态，训练预览后恢复原状态；真实 DiT 推理待 GPU 冒烟。 |
+| `ANIMA-09` | P1 | 已静态修复 + CPU 闭环 | `7ed430b5` | 批量推理分阶段迁移组件，CMMD 异常时也卸载 VAE；未测真实显存峰值。 |
+| `KREA2-01` | P1 | 已静态修复 + CPU 闭环 | `25665d80` | 预检拦截 Flash 整句 dropout，运行时拒绝全空文本掩码；建议补真实 Flash GPU 冒烟。 |
+| `ANIMA-08` | P1 | 已静态修复 + CPU 闭环 | `25665d80` | LLM adapter 零参数命中时拒绝加载。 |
+| `KREA2-03` | P1 | 已静态修复 + CPU 闭环 | `25665d80` | Krea-2 文本编码器拒绝缺语言主干的权重；建议补真实权重 GPU 加载验证。 |
+| `XFAM-10` | 文档 | 已修正表述对齐源码 | 本轮文档同步 | 记录 `image-test` 模型族放行、`qwen3` 非空校验及 `--model_family` 透传；Qwen（尤其 Edit 多图）与 MOSS 的 WebUI 端到端正式验收仍未完成。 |
+| `ANIMA-04` | 文档 | 已修正表述对齐源码 | 本轮文档同步 | 28 层保留 `legacy_28` 兼容放行，仅对 40 层等新变体执行严格分类。 |
+| `ANIMA-10` | P2 | 保留记录（延后按需优化） | — | 保留编译范围与前缀块限幅设计，不改生产逻辑。 |
+| `KREA2-06` | P2 | 保留记录（延后按需优化） | — | 保留 `compile_block_scope="all"` 选项，按需评估块交换开销，不改生产逻辑。 |
+| `KREA2-08` | P2 | 保留记录（延后按需优化） | — | 保留长序列四分片重计算，后续算子融合需对齐该分支，不改生产逻辑。 |
+
+- **后续任务包装器**：`scripts/tasks/qwen_edit_preprocess.py` 仍未转发 `--require_cache_identity`，按需补齐；上表的 CPU 闭环不涵盖此包装器转发。
+- **ComfyUI vendor 检查**：修复批次已执行 `python tasks.py vendor-sync --check`，输出 `vendor trees fresh.`；该批 live 代码改动未引起 ComfyUI `_vendor/` 漂移。本轮仅同步文档，未重跑 vendor 检查。
