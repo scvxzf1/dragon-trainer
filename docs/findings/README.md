@@ -153,6 +153,7 @@
 | 记录 | 状态 | 阅读范围 |
 | --- | --- | --- |
 | **[compat_unverified_policy_20261109.md](compat_unverified_policy_20261109.md)** | 专题入口 | 未验证类兼容拦截的降级策略（compat_unverified_policy） |
+| **[five_family_model_audit_20261210.md](five_family_model_audit_20261210.md)** | 专题入口 | 全 5 模型族只读代码审计、6 组 CPU pytest 实测与 P0/P1/P2 分级结论 |
 | **[z_image_170hx_100step_20260905.md](z_image_170hx_100step_20260905.md)** | 专题入口 | Z-Image 在 CMP 170HX 上的 100-step BF16 Flash varlen + full checkpoint + swap8 + fused AdamW 真机测试：运行时 PASS，单图过拟合在 step 100 出现明显曝光和细节退化 |
 | [adapter_registry_capabilities_audit_20260704.md](adapter_registry_capabilities_audit_20260704.md) | 阶段快照 | Adapter registry、merge、推理加载和续训能力边界审计 |
 | [adaptive_oom_bounds_math_20260930.md](adaptive_oom_bounds_math_20260930.md) | 阶段快照 | 结构/用户/host 上限归纳、指数尝试界、CPU 预算模型及不完备搜索反例；仅 CPU 验证。 |
