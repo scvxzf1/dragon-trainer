@@ -320,6 +320,7 @@ class QwenImage21EditTextCache(QwenImage21TextCache):
                     return False
                 if metadata.get("edit_cache_schema") != self.EDIT_CACHE_SCHEMA:
                     return False
+                self._validate_cache_metadata(metadata, path)
                 keys = set(handle.keys())
                 if not {"hiddens", "mask", "image_slots", "caption_dropout_rate"} <= keys:
                     return False
@@ -342,6 +343,7 @@ class QwenImage21EditTextCache(QwenImage21TextCache):
             metadata = handle.metadata() or {}
             if metadata.get("edit_cache_schema") != self.EDIT_CACHE_SCHEMA:
                 raise ValueError(f"invalid Qwen Image 2.1 Edit text cache: {path}")
+            self._validate_cache_metadata(metadata, path)
             outputs = [
                 handle.get_tensor("hiddens"),
                 handle.get_tensor("mask"),
@@ -362,7 +364,6 @@ class QwenImage21EditTextCache(QwenImage21TextCache):
 
     def cache_batch_outputs(self, tokenize_strategy, models, text_encoding_strategy, batch):
         model = models[0]
-        spec = get_model_family_spec(self.MODEL_FAMILY)
         for info in batch:
             image, _pixels = prepare_reference_image(
                 info.reference_image_path, info.bucket_reso
@@ -384,7 +385,7 @@ class QwenImage21EditTextCache(QwenImage21TextCache):
                     tensors,
                     info.text_encoder_outputs_npz,
                     metadata={
-                        **spec.text_cache.metadata(spec.name),
+                        **self._cache_metadata(),
                         "edit_cache_schema": self.EDIT_CACHE_SCHEMA,
                         "edit_condition_fingerprint": fingerprint,
                     },
@@ -523,6 +524,11 @@ class QwenImage21LatentCache(FamilyLatentCacheStrategy):
                 metadata = handle.metadata() or {}
                 if metadata.get("edit_cache_schema") != self.EDIT_LATENT_CACHE_SCHEMA:
                     raise ValueError(f"invalid Qwen edit reference latent cache: {path}")
+                expected = edit_condition_fingerprint(
+                    info.reference_image_path, info.caption, info.bucket_reso
+                )
+                if metadata.get("edit_condition_fingerprint") != expected:
+                    raise ValueError(f"Qwen edit reference latent fingerprint mismatch: {path}")
                 latent = handle.get_tensor("latent")
         if tuple(latent.shape) != _expected_edit_reference_latent_shape(info):
             raise ValueError(f"Qwen edit reference latent shape mismatch: {path}")

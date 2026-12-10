@@ -14,6 +14,7 @@ from library.anima.text_strategies import (
     TextEncodingStrategy,
     TokenizeStrategy,
 )
+from library.cache_identity import latent_cache_identity
 from library.config import loader as config_util
 from library.models.qwen_image_2_1.strategy import (
     QwenImage21EditTextCache,
@@ -81,7 +82,8 @@ def build_edit_datasets(config_path: str):
 
 def cache_edit(config_path: str, *, vae_path: str, qwen3_path: str,
                dtype: str = "bfloat16", device: str = "auto", offload: str = "auto",
-               overwrite: bool = False, cache_policy: str = "auto") -> None:
+               overwrite: bool = False, cache_policy: str = "auto",
+               require_cache_identity: bool = False) -> None:
     # Validate even when all caches exist; TE policy never changes VAE placement.
     resolve_cache_policy(cache_policy, device=device, offload=offload)
     groups = build_edit_datasets(config_path)
@@ -89,10 +91,19 @@ def cache_edit(config_path: str, *, vae_path: str, qwen3_path: str,
         raise ValueError("Qwen Image 2.1 Edit dataset contains no training images")
     compute_device = torch.device("cuda" if device == "auto" and torch.cuda.is_available() else
                                   "cpu" if device == "auto" else device)
+    compute_dtype = str_to_dtype(dtype)
     accelerator = _SingleProcess(compute_device)
-    latent_cache = QwenImage21LatentCache(True, 1, False)
+    latent_cache = QwenImage21LatentCache(
+        True, 1, False,
+        cache_identity=latent_cache_identity(family="qwen_image_2_1", vae=vae_path),
+        require_cache_identity=require_cache_identity,
+    )
     LatentsCachingStrategy.set_strategy(latent_cache)
-    text_cache = QwenImage21EditTextCache(True, 1, False)
+    text_cache = QwenImage21EditTextCache(
+        True, 1, False,
+        identity_inputs={"text_encoder": qwen3_path, "compute_dtype": compute_dtype},
+        require_cache_identity=require_cache_identity,
+    )
     TextEncoderOutputsCachingStrategy.set_strategy(text_cache)
     if overwrite or any(not group.is_text_encoder_outputs_cache_complete() for group in groups):
         from library.models.qwen_image_2_1.text_encoder_runtime import text_encoder_for_cache
@@ -103,7 +114,7 @@ def cache_edit(config_path: str, *, vae_path: str, qwen3_path: str,
         if overwrite:
             text_cache.is_expected_for_info = lambda *_args: False
         with text_encoder_for_cache(
-            qwen3_path, dtype=str_to_dtype(dtype), device=device, offload=offload,
+            qwen3_path, dtype=compute_dtype, device=device, offload=offload,
             cache_policy=cache_policy,
         ) as model:
             try:
@@ -120,9 +131,9 @@ def cache_edit(config_path: str, *, vae_path: str, qwen3_path: str,
     if needs_vae:
         from library.models.qwen_image_2_1.weights import load_qwen_image_2_1_vae
 
-        vae = load_qwen_image_2_1_vae(vae_path, dtype=str_to_dtype(dtype), device="cpu")
+        vae = load_qwen_image_2_1_vae(vae_path, dtype=compute_dtype, device="cpu")
         try:
-            vae.to(compute_device, dtype=str_to_dtype(dtype)).requires_grad_(False).eval()
+            vae.to(compute_device, dtype=compute_dtype).requires_grad_(False).eval()
             valid_target = latent_cache.is_disk_cached_latents_expected
             valid_reference = latent_cache.is_edit_reference_cache_expected
             if overwrite:
@@ -154,10 +165,12 @@ def main() -> None:
     parser.add_argument("--offload", choices=["auto", "on", "off"], default="auto")
     parser.add_argument("--cache_policy", choices=QWEN_TEXT_ENCODER_CACHE_POLICIES, default="auto")
     parser.add_argument("--overwrite", action="store_true")
+    parser.add_argument("--require_cache_identity", action="store_true")
     args = parser.parse_args()
     cache_edit(args.dataset_config, vae_path=args.vae, qwen3_path=args.qwen3,
                dtype=args.dtype, device=args.device, offload=args.offload,
-               overwrite=args.overwrite, cache_policy=args.cache_policy)
+               overwrite=args.overwrite, cache_policy=args.cache_policy,
+               require_cache_identity=args.require_cache_identity)
 
 
 if __name__ == "__main__":

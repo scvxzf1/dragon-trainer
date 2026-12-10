@@ -169,6 +169,11 @@ class QwenImage21Plugin:
             use_shuffled_caption_variants=getattr(
                 args, "use_shuffled_caption_variants", False
             ),
+            identity_inputs={
+                "text_encoder": getattr(args, "qwen3", None),
+                "compute_dtype": weight_dtype,
+            },
+            require_cache_identity=bool(getattr(args, "require_cache_identity", False)),
         )
 
 

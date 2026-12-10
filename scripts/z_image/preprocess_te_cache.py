@@ -32,6 +32,7 @@ def main() -> None:
     parser.add_argument("--path_pattern", default="*")
     parser.add_argument("--min_pixels", type=int, default=0)
     parser.add_argument("--overwrite", action="store_true")
+    parser.add_argument("--require_cache_identity", action="store_true")
     parser.add_argument("--caption_shuffle_variants", type=int, default=0)
     parser.add_argument("--caption_tag_dropout_rate", type=float, default=0.0)
     parser.add_argument("--keep_tokens", type=int, default=0)
@@ -73,6 +74,15 @@ def main() -> None:
         cache_to_disk=True,
         batch_size=args.batch_size,
         skip_disk_cache_validity_check=False,
+        identity_inputs={
+            "text_encoder": args.qwen3,
+            "compute_dtype": dtype,
+            "caption_shuffle_variants": args.caption_shuffle_variants,
+            "tag_dropout_rate": args.caption_tag_dropout_rate,
+            "keep_tokens": args.keep_tokens,
+            "keep_tokens_separator": args.keep_tokens_separator,
+        },
+        require_cache_identity=args.require_cache_identity,
     )
     items = list(
         _iter_caption_sources(

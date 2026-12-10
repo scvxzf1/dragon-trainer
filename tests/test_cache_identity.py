@@ -6,9 +6,15 @@ caches. The Anima vocab-pack producer/consumer round trip lives in
 tests/test_anima_vocab_pack_cache_identity.py.
 """
 
+import sys
+from contextlib import nullcontext
+from importlib import import_module
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 import torch
+from PIL import Image
 from safetensors import safe_open
 from safetensors.torch import save_file
 
@@ -105,6 +111,85 @@ def test_text_cache_identity_tracks_caption_keep_settings():
     assert base["keep_tokens_separator"] == "|||"
     assert identity.compare(base, {"keep_tokens": 3}) == "mismatch"
     assert identity.compare(base, {"keep_tokens_separator": "###"}) == "mismatch"
+
+
+@pytest.mark.parametrize("family", ["krea2_raw", "z_image", "qwen_image_2_1"])
+def test_family_text_cache_cli_rebuilds_unstamped_cache_for_training(
+    family, tmp_path, monkeypatch
+):
+    from library.models.family_registry import get_model_family_spec
+    from library.training.anima_strategies import get_text_encoder_outputs_caching_strategy
+
+    encoder = tmp_path / "qwen3.safetensors"
+    encoder.write_bytes(b"encoder")
+    image = tmp_path / "sample.png"
+    Image.new("RGB", (16, 16)).save(image)
+    image.with_suffix(".txt").write_text("tag, other tag", encoding="utf-8")
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    strategy = get_text_encoder_outputs_caching_strategy(
+        SimpleNamespace(
+            model_family=family,
+            qwen3=str(encoder),
+            cache_text_encoder_outputs=True,
+            cache_text_encoder_outputs_to_disk=True,
+            text_encoder_batch_size=1,
+            skip_cache_check=False,
+            require_cache_identity=True,
+        ),
+        torch.bfloat16,
+    )
+    path = strategy.get_outputs_npz_path(
+        str(image), cache_dir=str(cache_dir), image_dir=str(tmp_path)
+    )
+    width = get_model_family_spec(family).text_cache.hidden_width
+    shape = (2, 1, width) if family == "krea2_raw" else (2, width)
+    hiddens = torch.zeros(shape, dtype=torch.bfloat16)
+    mask = torch.ones(2, dtype=torch.bool)
+    save_file(
+        {"hiddens": hiddens, "mask": mask, "caption_dropout_rate": torch.tensor(0.0)},
+        path,
+        metadata={"caption_keep_tokens": "2", "caption_keep_tokens_separator": "|||"},
+    )
+    assert not strategy.is_disk_cached_outputs_expected(path)
+
+    module = import_module(f"library.models.{family}.strategy")
+    script_family = "krea2" if family == "krea2_raw" else family
+    cli = import_module(f"scripts.{script_family}.preprocess_te_cache")
+    model = torch.nn.Identity()
+    if family == "krea2_raw":
+        monkeypatch.setattr(module, "load_krea2_text_encoder", lambda *_a, **_kw: (model, None))
+        monkeypatch.setattr(module, "Krea2TokenizeStrategy", lambda: None)
+    elif family == "z_image":
+        weights = import_module("library.models.z_image.weights")
+        monkeypatch.setattr(weights, "load_z_image_text_encoder", lambda *_a, **_kw: model)
+        monkeypatch.setattr(module, "ZImageTokenizeStrategy", lambda _path: None)
+    else:
+        monkeypatch.setattr(cli, "text_encoder_for_cache", lambda *_a, **_kw: nullcontext(model))
+        monkeypatch.setattr(cli, "QwenImage21TokenizeStrategy", lambda _path: None)
+    monkeypatch.setattr(type(strategy), "_encode_captions", lambda *_: (hiddens[None], mask[None]))
+    monkeypatch.setattr(
+        sys, "argv",
+        ["preprocess_te_cache", "--dir", str(tmp_path), "--cache_dir", str(cache_dir),
+         "--qwen3", str(encoder), "--require_cache_identity", "--batch_size", "1",
+         "--keep_tokens", "2", "--keep_tokens_separator", "|||"],
+    )
+
+    cli.main()
+
+    with safe_open(path, framework="pt") as handle:
+        assert identity.read_stamp(handle.metadata()) == identity.text_cache_identity(
+            family=family,
+            text_encoder=encoder,
+            compute_dtype=torch.bfloat16,
+            caption_shuffle_variants=0,
+            tag_dropout_rate=0.0,
+            keep_tokens=2,
+            keep_tokens_separator="|||",
+        )
+    assert strategy.is_disk_cached_outputs_expected(path)
+    encoder.write_bytes(b"replacement encoder")
+    assert not strategy.is_disk_cached_outputs_expected(path)
 
 
 def test_te_cache_rejects_changed_text_encoder(tmp_path):

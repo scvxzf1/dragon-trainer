@@ -10,6 +10,7 @@ import torch
 from safetensors import safe_open
 from safetensors.torch import save_file
 
+from library import cache_identity
 from library.datasets.dataset_getitem_sample import load_text_fields
 from library.models.krea2_raw import strategy as krea_strategy_module
 from library.models.krea2_raw.family import prepare_text_embedding_for_training
@@ -89,9 +90,12 @@ def test_shuffle_enabled_rejects_single_variant_cache(tmp_path: Path) -> None:
     assert not strategy.is_disk_cached_outputs_expected(str(cache_path))
 
 
-def test_krea_cache_factory_receives_variant_selection_flag() -> None:
+def test_krea_cache_factory_receives_variant_and_tokenizer_settings(tmp_path: Path) -> None:
+    tokenizer = tmp_path / "tokenizer.json"
+    tokenizer.write_text("{}", encoding="utf-8")
     args = SimpleNamespace(
         model_family="krea2_raw",
+        tokenizer_path=str(tokenizer),
         cache_text_encoder_outputs=True,
         cache_text_encoder_outputs_to_disk=True,
         text_encoder_batch_size=2,
@@ -103,6 +107,7 @@ def test_krea_cache_factory_receives_variant_selection_flag() -> None:
 
     assert isinstance(strategy, Krea2TextEncoderOutputsCachingStrategy)
     assert strategy.use_shuffled_caption_variants is True
+    assert strategy.expected_cache_identity()["tokenizer"] == cache_identity.path_identity(tokenizer)
 
 
 def test_shuffled_variant_selection_pins_v0_when_disabled(

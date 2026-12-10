@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
 import pytest
 from PIL import Image
 
+from library import cache_identity
 from scripts.qwen_image_2_1.preprocess_edit_cache import build_edit_datasets
 from scripts.tasks.qwen_edit_preprocess import run_edit_preprocess, uses_qwen_edit
 from scripts.tasks.qwen_edit_preprocess import snapshot_edit_captions, split_edit_options
@@ -82,7 +84,10 @@ def test_edit_caption_snapshot_preserves_custom_suffix_and_relative_path(tmp_pat
     assert not (resized / "excluded.prompt").exists()
 
 
-def test_edit_preprocess_reuses_complete_caches_without_loading_models(monkeypatch) -> None:
+@pytest.mark.parametrize("strict", [False, True])
+def test_edit_preprocess_reuses_complete_caches_without_loading_models(
+    tmp_path: Path, monkeypatch, strict: bool
+) -> None:
     from scripts.qwen_image_2_1 import preprocess_edit_cache as edit
 
     class CompleteGroup:
@@ -95,7 +100,33 @@ def test_edit_preprocess_reuses_complete_caches_without_loading_models(monkeypat
             return True
 
     monkeypatch.setattr(edit, "build_edit_datasets", lambda _path: [CompleteGroup()])
-    edit.cache_edit("unused.toml", vae_path="unused", qwen3_path="unused", device="cpu")
+    monkeypatch.setattr(edit.LatentsCachingStrategy, "_strategy", None)
+    monkeypatch.setattr(edit.TextEncoderOutputsCachingStrategy, "_strategy", None)
+    vae = tmp_path / "vae.safetensors"
+    encoder = tmp_path / "qwen3.safetensors"
+    vae.touch()
+    encoder.touch()
+    if strict:
+        monkeypatch.setattr(
+            sys, "argv",
+            ["preprocess_edit_cache", "--dataset_config", "unused.toml",
+             "--vae", str(vae), "--qwen3", str(encoder), "--device", "cpu",
+             "--require_cache_identity"],
+        )
+        edit.main()
+    else:
+        edit.cache_edit("unused.toml", vae_path=str(vae), qwen3_path=str(encoder), device="cpu")
+
+    latent_strategy = edit.LatentsCachingStrategy.get_strategy()
+    text_strategy = edit.TextEncoderOutputsCachingStrategy.get_strategy()
+    assert latent_strategy.require_cache_identity is strict
+    assert text_strategy.require_cache_identity is strict
+    assert latent_strategy.cache_identity == cache_identity.latent_cache_identity(
+        family="qwen_image_2_1", vae=vae
+    )
+    assert text_strategy.expected_cache_identity() == cache_identity.text_cache_identity(
+        family="qwen_image_2_1", text_encoder=encoder, compute_dtype="bfloat16"
+    )
 
 
 def test_edit_task_without_references_fails_closed(tmp_path: Path, monkeypatch) -> None:

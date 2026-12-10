@@ -132,6 +132,8 @@ def main() -> None:
         default=None,
         help="Path to T5 tokenizer (default: library/anima/configs/t5_old/)",
     )
+    parser.add_argument("--qwen3_max_token_length", type=int, default=512)
+    parser.add_argument("--t5_max_token_length", type=int, default=512)
     parser.add_argument(
         "--vocab_pack_path",
         type=str,
@@ -265,7 +267,10 @@ def main() -> None:
         )
 
     tokenize_strategy = AnimaTokenizeStrategy(
-        qwen3_tokenizer=qwen3_tokenizer, t5_tokenizer=t5_tokenizer
+        qwen3_tokenizer=qwen3_tokenizer,
+        t5_tokenizer=t5_tokenizer,
+        qwen3_max_length=args.qwen3_max_token_length,
+        t5_max_length=args.t5_max_token_length,
     )
     encoding_strategy = AnimaTextEncodingStrategy()
 

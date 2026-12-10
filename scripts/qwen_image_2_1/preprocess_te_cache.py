@@ -59,6 +59,7 @@ def main() -> None:
     parser.add_argument("--path_pattern", default="*")
     parser.add_argument("--min_pixels", type=int, default=0)
     parser.add_argument("--overwrite", action="store_true")
+    parser.add_argument("--require_cache_identity", action="store_true")
     parser.add_argument("--caption_shuffle_variants", type=int, default=0)
     parser.add_argument("--caption_tag_dropout_rate", type=float, default=0.0)
     parser.add_argument("--keep_tokens", type=int, default=0)
@@ -89,7 +90,20 @@ def main() -> None:
         caption_source_mode=args.caption_source_mode,
         caption_extension=args.caption_extension,
     ))
-    strategy = QwenImage21TextCache(True, args.batch_size)
+    dtype = str_to_dtype(args.dtype)
+    strategy = QwenImage21TextCache(
+        True,
+        args.batch_size,
+        identity_inputs={
+            "text_encoder": args.qwen3,
+            "compute_dtype": dtype,
+            "caption_shuffle_variants": args.caption_shuffle_variants,
+            "tag_dropout_rate": args.caption_tag_dropout_rate,
+            "keep_tokens": args.keep_tokens,
+            "keep_tokens_separator": args.keep_tokens_separator,
+        },
+        require_cache_identity=args.require_cache_identity,
+    )
     pending = _pending_items(
         items, data_dir=data_dir, cache_dir=cache_dir,
                              strategy=strategy, variants=args.caption_shuffle_variants,
@@ -101,7 +115,7 @@ def main() -> None:
         print(f"Qwen Image 2.1 TE cache: 0 written, {reused} reused")
         return
     with text_encoder_for_cache(
-        args.qwen3, dtype=str_to_dtype(args.dtype), device=args.device, offload=args.offload,
+        args.qwen3, dtype=dtype, device=args.device, offload=args.offload,
         cache_policy=args.cache_policy,
     ) as text_encoder:
         written, skipped = _cache_items(
