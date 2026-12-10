@@ -4,6 +4,7 @@ from datetime import timedelta
 from multiprocessing import get_context
 from pathlib import Path
 import traceback
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -308,6 +309,48 @@ def test_merged_adapter_uses_formal_inference_loader(tmp_path):
         actual = full(*inputs[:3], padding_mask=inputs[3])
     # The public export intentionally stores BF16 adapter tensors.
     torch.testing.assert_close(actual, expected, rtol=3e-3, atol=3e-4)
+
+
+@pytest.mark.parametrize("precomputed_seqlens", [False, True])
+def test_flex_cross_attention_preserves_text_padding(monkeypatch, precomputed_seqlens):
+    from networks import attention_dispatch
+
+    model, _ = _model(checkpoint=False)
+    model.attn_mode = "flex"
+    inputs, _ = _batch(1)
+    latents, timesteps, context, padding_mask = inputs
+    crossattn_mask = torch.tensor([[True, True, False]])
+    context = context.masked_fill(~crossattn_mask.unsqueeze(-1), 0)
+    crossattn_seqlens = (
+        crossattn_mask.sum(dim=-1, dtype=torch.int32) if precomputed_seqlens else None
+    )
+    create_block_mask = Mock()
+    crossattn_context_lengths = []
+
+    def dispatch(qkv, *, attn_params):
+        query, keys, _ = qkv
+        if query.shape[1] != keys.shape[1]:
+            crossattn_context_lengths.append(keys.shape[1])
+            assert attn_params.attn_mode == "flex"
+            assert attn_params.crossattn_block_mask is None
+            assert attn_params.seqlens is None
+            assert attn_params.attention_mask is None
+        return query.flatten(2)
+
+    monkeypatch.setattr(attention_dispatch, "create_block_mask", create_block_mask)
+    monkeypatch.setattr(attention_dispatch, "dispatch_attention", dispatch)
+    with torch.no_grad():
+        model(
+            latents,
+            timesteps,
+            context,
+            padding_mask=padding_mask,
+            source_attention_mask=crossattn_mask,
+            crossattn_seqlens=crossattn_seqlens,
+        )
+
+    assert crossattn_context_lengths == [context.shape[1]] * len(model.blocks)
+    create_block_mask.assert_not_called()
 
 
 @pytest.mark.parametrize(

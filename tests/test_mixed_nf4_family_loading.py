@@ -1,6 +1,7 @@
 """Exercise real small official models through production family loaders on CPU."""
 
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -151,6 +152,62 @@ def test_family_loader_roundtrip(checkpoint):
     other = "z_image" if family != "z_image" else "krea2_raw"
     with pytest.raises(ValueError):
         inspect_mixed_nf4(mixed, family=other)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
+def test_krea2_v1_nf4_overlay_rejects_non_bf16_dtype(tmp_path, monkeypatch, dtype):
+    from library.models.krea2_raw import weights
+    from library.models.krea2_raw.quantize import NF4_METADATA_KEYS
+
+    base = tmp_path / "base.safetensors"
+    overlay = tmp_path / "overlay.safetensors"
+    save_file({"weight": torch.ones(1, dtype=torch.bfloat16)}, str(base))
+    save_file(
+        {key: torch.empty(0, dtype=torch.uint8) for key in NF4_METADATA_KEYS},
+        str(overlay),
+    )
+    construct_model = Mock()
+    monkeypatch.setattr(weights, "SingleStreamDiT", construct_model)
+
+    with pytest.raises(ValueError, match="dtype=bfloat16"):
+        weights.load_krea2_dit(base, dtype=dtype, nf4_path=overlay)
+    construct_model.assert_not_called()
+
+
+def test_anima_training_loader_rejects_mixed_nf4_compile(monkeypatch):
+    from library.anima import checkpoint
+    from library.training import model_loading
+
+    layout = checkpoint.AnimaCheckpointLayout(
+        arch="anima-2048-28",
+        variant="anima-28-block",
+        num_blocks=28,
+        model_channels=2048,
+        num_heads=16,
+        key_prefix="",
+    )
+    model = SimpleNamespace(_mixed_nf4_family="anima")
+    install_adaptive_precision = Mock()
+    monkeypatch.setattr(checkpoint, "inspect_anima_checkpoint", lambda path: layout)
+    monkeypatch.setattr(
+        model_loading.anima_utils, "load_anima_model", lambda *args, **kwargs: model
+    )
+    monkeypatch.setattr(
+        model_loading, "_install_adaptive_precision", install_adaptive_precision
+    )
+    args = SimpleNamespace(
+        pretrained_model_name_or_path="mixed.safetensors",
+        xformers=False,
+        attn_mode="torch",
+        gradient_checkpointing=True,
+        torch_compile=True,
+    )
+    trainer = SimpleNamespace(is_swapping_blocks=False)
+    accelerator = SimpleNamespace(device=torch.device("cpu"))
+
+    with pytest.raises(ValueError, match="Mixed NF4 training requires torch_compile disabled"):
+        model_loading._load_anima_dit(trainer, args, torch.bfloat16, accelerator, [])
+    install_adaptive_precision.assert_not_called()
 
 
 @pytest.mark.parametrize(

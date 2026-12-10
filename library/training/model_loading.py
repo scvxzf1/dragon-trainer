@@ -631,6 +631,7 @@ def _load_anima_dit(trainer, args, weight_dtype, accelerator, text_encoders):
         checkpoint_layout=layout,
         anima_base_sha256=base_sha256,
     )
+    validate_mixed_nf4_training(model, args)
     _install_adaptive_precision(model, args, accelerator, "anima", trainer=trainer)
     _maybe_probe_components(
         trainer,

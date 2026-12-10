@@ -2526,7 +2526,7 @@ class Anima(ExplicitBlockSwapMixin, nn.Module):
             source_attention_mask: Optional attention mask for Qwen3 embeddings (used with LLM adapter)
             t5_input_ids: Optional T5 token IDs (triggers LLM adapter when provided)
             t5_attn_mask: Optional T5 attention mask
-            crossattn_seqlens: Optional per-sample text token counts [B] for flex cross-attention masking
+            crossattn_seqlens: Optional per-sample text token counts [B], not used for attention masking
             h_offset: Height offset in patched space for tiled diffusion RoPE
             w_offset: Width offset in patched space for tiled diffusion RoPE
             pooled_text_override: Optional pre-computed pooled text (B, 1024) for modulation guidance.
@@ -2631,28 +2631,8 @@ class Anima(ExplicitBlockSwapMixin, nn.Module):
             debug_finite_checks=self.debug_finite_checks,
         )
 
-        # Pre-compute cross-attention BlockMask once for all blocks (flex mode only)
-        if (
-            self.attn_mode == "flex"
-            and crossattn_seqlens is not None
-            and attention_dispatch.create_block_mask is not None
-        ):
-            B, T, H, W, _D = x_B_T_H_W_D.shape
-            q_len = T * H * W
-            kv_len = crossattn_emb.shape[1]
-            seqlens = crossattn_seqlens
-
-            def _crossattn_mask_mod(b, h, q_idx, kv_idx):
-                return kv_idx < seqlens[b]
-
-            attn_params.crossattn_block_mask = attention_dispatch.create_block_mask(
-                _crossattn_mask_mod,
-                B,
-                None,
-                q_len,
-                kv_len,
-                device=x_B_T_H_W_D.device,
-            )
+        # Max-padded Qwen3/T5 tokens are softmax sinks for Anima cross-attention.
+        # Never mask or trim them using crossattn_seqlens, even in flex mode.
 
         # No self-attention pad-mask: native shapes never have padded KV
         # positions, so attn_params.selfattn_block_mask stays None (the legacy
@@ -2802,10 +2782,8 @@ class Anima(ExplicitBlockSwapMixin, nn.Module):
             context = source_hidden_states
             crossattn_mask = source_attention_mask
 
-        # Compute per-sample text token counts from the mask. Used only by the
-        # flex-attention BlockMask path (attn_mode="flex"); the default sink-
-        # padded attention modes ignore it and treat zero keys as attention
-        # sinks, which is what the pretrained model expects.
+        # Keep per-sample counts for Soft Tokens/BYG splice positions, not
+        # for masking the padding sinks in cross-attention.
         crossattn_seqlens = None
         if crossattn_mask is not None:
             crossattn_seqlens = crossattn_mask.sum(dim=-1).to(torch.int32)
