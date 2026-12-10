@@ -5,7 +5,15 @@ from triton.language.extra.cuda import libdevice
 
 
 @triton.jit
-def _quantize_block_int8_2d_kernel(X, Q, S, M, K, STRIDE_M, STRIDE_K, K_TILES, IS_E8M0: tl.constexpr):
+def _inverse_e8m0(encoded):
+    inv_bits = tl.where(encoded == 254, 0x00400000, (254 - encoded) << 23).to(tl.uint32)
+    return inv_bits.to(tl.float32, bitcast=True)
+
+
+@triton.jit
+def _quantize_block_int8_2d_kernel(
+    X, Q, S, M, K, STRIDE_M, STRIDE_K, K_TILES, IS_E8M0: tl.constexpr, CHECK_FINITE: tl.constexpr = False,
+):
     tile_m, tile_k = tl.program_id(0), tl.program_id(1)
     rows = tile_m * 32 + tl.arange(0, 32)
     cols = tile_k * 32 + tl.arange(0, 32)
@@ -15,15 +23,15 @@ def _quantize_block_int8_2d_kernel(X, Q, S, M, K, STRIDE_M, STRIDE_K, K_TILES, I
     ).to(tl.float32)
     abs_bits = tile.to(tl.uint32, bitcast=True) & 0x7FFFFFFF
     max_bits = tl.max(tl.max(abs_bits, 1), 0)
-    tl.device_assert(max_bits < 0x7F800000, "Jetfire input must be finite")
+    if CHECK_FINITE:
+        tl.device_assert(max_bits < 0x7F800000, "Jetfire input must be finite")
     raw = tl.div_rn(max_bits.to(tl.float32, bitcast=True), 127.0)
     bits = raw.to(tl.uint32, bitcast=True)
     if IS_E8M0:
         biased_exp = (bits >> 23) + ((bits & 0x7FFFFF) != 0).to(tl.uint32)
         encoded = tl.where(bits == 0, 127, tl.minimum(tl.maximum(biased_exp, 1), 254))
         stored = tl.where(max_bits == 0, 0, encoded).to(tl.uint8)
-        inverse = ((254 - encoded) << 23).to(tl.float32, bitcast=True)
-        scaled = tile * inverse
+        scaled = tile * _inverse_e8m0(encoded)
     else:
         decoded = tl.maximum(bits, 1).to(tl.float32, bitcast=True)
         stored = tl.where(max_bits == 0, 0.0, decoded)
@@ -51,12 +59,13 @@ def _decode_e8m0(scales):
     return (bits | tl.where(scales == 255, 0x400000, 0).to(tl.uint32)).to(tl.float32, bitcast=True)
 
 
-@triton.autotune(configs=_CONFIGS, key=["M", "N", "K", "IS_E8M0"])
+@triton.autotune(configs=_CONFIGS, key=["M", "N", "K", "LEFT_IS_E8M0", "RIGHT_IS_E8M0", "TRANS_A", "TRANS_B"])
 @triton.jit
 def _jetfire_block_int8_gemm_kernel(
     A, B, SA, SB, BIAS, Y, M, N, K,
     AM, AK, BK, BN, SAM, SAK, SBK, SBN, BIAS_STRIDE,
-    IS_E8M0: tl.constexpr, HAS_BIAS: tl.constexpr,
+    LEFT_IS_E8M0: tl.constexpr, RIGHT_IS_E8M0: tl.constexpr,
+    TRANS_A: tl.constexpr, TRANS_B: tl.constexpr, HAS_BIAS: tl.constexpr,
     BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr, GROUP_SIZE_M: tl.constexpr,
 ):
     pid = tl.program_id(0)
@@ -80,9 +89,9 @@ def _jetfire_block_int8_gemm_kernel(
         dot = tl.dot(a, b, out_dtype=tl.int32).to(tl.float32)
         sa = tl.load(SA + sub_m * SAM + tile_k * SAK, sub_m < tl.cdiv(M, 32), other=0)
         sb = tl.load(SB + tile_k * SBK + sub_n * SBN, sub_n < tl.cdiv(N, 32), other=0)
-        if IS_E8M0 & 1:
+        if LEFT_IS_E8M0:
             sa = _decode_e8m0(sa)
-        if IS_E8M0 & 2:
+        if RIGHT_IS_E8M0:
             sb = _decode_e8m0(sb)
         sa = sa[:, None, None, None]
         sb = sb[None, None, :, None]

@@ -26,6 +26,7 @@ __all__ = [
     'HybridQuantPlan',
     'HybridWeightSource',
     'JetfireLinearFunction',
+    'JetfireReplaceSummary',
     'JetfireTritonLinear',
     'JetfireTritonLinearFunction',
     'PackedBlockInt8Matrix',
@@ -54,6 +55,7 @@ __all__ = [
     'quantize_block_int8_2d',
     'quantize_qtip_trellis',
     'quant_state',
+    'replace_linear_with_jetfire_triton',
     'restore_nf4_linear',
     'save_hybrid_manifest',
     'save_mixed_nf4',
@@ -84,6 +86,8 @@ def __getattr__(name):
         return getattr(import_module('.jetfire_block_int8', __name__), name)
     if name in {'JetfireLinearFunction', 'jetfire_linear'}:
         return getattr(import_module('.jetfire_autograd', __name__), name)
+    if name in {'JetfireReplaceSummary', 'replace_linear_with_jetfire_triton'}:
+        return getattr(import_module('.jetfire_runtime', __name__), name)
     if name in {'JetfireTritonLinear', 'JetfireTritonLinearFunction', 'PackedBlockInt8Matrix',
                 'decode_e8m0_scales_u8', 'jetfire_triton_linear', 'pack_reference_to_triton',
                 'triton_block_int8_matmul', 'triton_quantize_block_int8_2d', 'unpack_triton_to_reference'}:
