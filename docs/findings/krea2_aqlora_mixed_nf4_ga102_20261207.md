@@ -1,6 +1,6 @@
 # Krea-2 13B AQLoRA (`aqlora-nf4-v1`) 热测与 400 步生成对照综合报告（2026-12-07 ~ 2026-12-09）
 
-状态：阶段快照（`scope="main-blocks"` 在显存效率、前向数值保真与留出集全档位 velocity MSE 上优于全量 NF4，并以 11.9 GiB 峰值显存逼近 15.3 GiB `main_mlp_nf4`；Dr.Relax 400 步单 seed 实战中，三个混合精度臂在 `multiplier=1.0` 下因权重范数偏轻出现发色漂移，但 `multiplier=1.25` 低成本探针已证实 `dit_aqlora_main_blocks` 2/2 样本恢复完整奶油白发与琥珀金瞳，确认为 400 步短训有效强度偏轻而非学偏；长训与人类正式盲评待后续验证）
+状态：阶段快照（含 2026-12-10 ~ 2026-12-11 `nf4_aqlora_alpha2` 400 步同口径补测，见 §9；`scope="main-blocks"` 在显存效率、前向数值保真与留出集全档位 velocity MSE 上优于全量 NF4，并以 11.9 GiB 峰值显存逼近 15.3 GiB `main_mlp_nf4`；Dr.Relax 400 步单 seed 实战中，三个混合精度臂在 `multiplier=1.0` 下因权重范数偏轻出现发色漂移，但 `multiplier=1.25` 低成本探针已证实 `dit_aqlora_main_blocks` 2/2 样本恢复完整奶油白发与琥珀金瞳，确认为 400 步短训有效强度偏轻而非学偏；长训与人类正式盲评待后续验证）
 测试类型与证据层级：L1 CPU 单元/契约测试（133 项，含本轮新增 9 个 AQLoRA 契约场景；`test_aqlora_mixed_nf4.py` 当前 22 项通过）+ L2/L3 GA102 六臂 25 步受控热测与四臂条件主干消融 + L3 GA102 Dr.Relax 24 图四臂 400 步真实训练、48-case 留出集评测与 120 张统一 BF16 底座生成对照（含先盲后揭 AI 审图）
 日期、分支、commit、工作树差异：2026-12-07 ~ 2026-12-09，`codex/aqlora-drrelax-400`（基于 `e8fb2576`；含 `library/quantization/aqlora.py`、`policy.py`、`format.py`、`mixed_nf4.py`、`__init__.py`、`scripts/quantization/convert_mixed_nf4.py`、`scripts/quantization/probe_krea2_aqlora_ab.py`、`tests/test_aqlora_mixed_nf4.py`）
 GPU 型号、UUID、bus、占用、负载下 PCIe gen×width、功耗/时钟：GPU 0 `NVIDIA Graphics Device`（GA102 20 GiB，`UUID=GPU-9bbe681a-4cef-322d-bac9-bc67f2dc0b8e`，`00000000:04:00.0`），热测初始占用 51 MiB，负载下 PCIe Gen3 ×8（max Gen3 ×16），功率上限 300 W，稳态 288–293 W / 1710–1770 MHz / 73–75 °C
@@ -190,3 +190,21 @@ CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0 \
 - **当前工程选型建议**：
   - 若目标是在 16 GiB 级显卡上降低训练峰值显存（相对 `main_mlp_nf4` 省 ~3.4 GiB）并避免 `full_nf4` 的低噪声底座失配，**`dit_aqlora_main_blocks` 具备明确的显存与数值保真优势**；
   - 若目标是**直接追求角色 LoRA 短训视觉还原度**，当前 400 步实测**不支持**将 `dit_aqlora_main_blocks` 宣传为“画质/还原度全面超越 `full_nf4` 或 `main_mlp_nf4`”的默认方案——在完成高步数/超参校准与人类盲评复核前，应将其定位为**显存-数值保真实验选项**，而非已证实的视觉质量升级方案。
+
+---
+
+## 9. 补测：`nf4_aqlora_alpha2`（`alpha_attn=2.0`）400 步 Dr.Relax 同口径实战对照（2026-12-10 ~ 2026-12-11）
+
+承接 [AQLoRA × HIGGS GA102 实测](aqlora_higgs_hybrid_ga102_20261210.md) 中 `alpha_attn=2.0` 修复步 0 梯度余弦的结果，在严格同口径（与 §5 相同的 Krea-2 源权重、`keep_bf16_ratio=0.103`、同一 `10_Dr.Relax` 划分、400 步、`rank=16, alpha=8, lr=1e-4, seed=20261207`、`blocks_to_swap=0`）下，在隔离目录 `output/tests/aqlora_drrelax_400_alpha2_20261210/` 补测 `nf4_aqlora_alpha2`：
+
+- **产物与显存/步时对照**：
+  - `nf4_aqlora_alpha2` 量化分布：**155 NF4（71 Attn / 84 MLP / 0 Non-Block）+ 69 主块 Attn + 39 非主块 BF16**，产物 **`9,449,555,770` B（`9,011.8 MiB`）**，与 `dit_aqlora_main_blocks`（`9,011.8 MiB`）与 `non_block_plus_top_attn`（`9,011.8 MiB`）逐 MiB 对齐；
+  - 400 有效步零跳步完成（`skipped=0`），训练峰值显存 **`11.916 GiB` alloc / `12.332 GiB` res**，中位步时 **`12.734 s/step`**；
+  - **训练末 loss 全场最低**：前 20 条记录均值 `0.08627` → 末 25 条均值 **`0.07729`**（优于旧 `dit_aqlora_main_blocks` 的 `0.07794`、`main_mlp_nf4` 的 `0.07911` 与 `full_nf4` 的 `0.08001`）；
+  - **Step-400 LoRA 有效范数**：Total **`17.8067`**（Attn `4.4716` / MLP `17.2361`），因更高底座保真度下收敛更快，有效增量幅度甚至比 `dit_aqlora_main_blocks`（`18.2737` / `4.6276`）更轻约 `2.6%`。
+- **48-case 统一 BF16 底座留出集 Velocity MSE**：
+  - `nf4_aqlora_alpha2` 总体均值 **`0.096069`**（`σ=0.15: 0.162234`、`0.35: 0.081614`、`0.65: 0.063797`、`0.85: 0.076630`），整体略优于旧 `dit_aqlora_main_blocks`（`0.096113`），继续显著优于 `full_nf4`（`0.099995`）与 `bf16_base`（`0.100920`）。
+- **24 张统一 BF16 底座出图审阅（`multiplier=1.0` + `multiplier=1.25` 2 图探针）**：
+  - `multiplier=1.0` 下 24 张图线条干净、构图稳定，**零触发词文本泄露**（旧版 `dit_aqlora_main_blocks` 的 `"Relax"` 与 `non_block_plus_top_attn` 的 `"1 Dr-Relay"` 均未再出现）；奶油白发/白尾还原约 **5–6 / 24**（`P03_41027`、`P07_41028`、`P10_41027`、`P11_41027`、`P11_41028` 及偏浅 `P04_41028`），略高于旧 `dit_aqlora_main_blocks`（`2–4 / 24`），但仍受 Step-400 偏轻范数（`17.81` vs `full_nf4` `20.38`）制约；
+  - `multiplier=1.25` 2 图探针（`eval/probe_1p25/images/`）：`P02_41027` **完全恢复奶油白发 + 大尖狐耳 + 琥珀金瞳 + 圆框眼镜**；`P09_41027` 恢复琥珀金瞳、狐耳与眼镜，发色从深蓝黑转为栗棕色（仍比 `dit_aqlora_main_blocks @ 1.25` 略深，与其更低的 Step-400 Attn 范数 `4.4716` vs `4.6276` 一致）。
+- **AQLoRA v2 结论裁定**：在同 `aqlora-nf4-v1` 字节预算下，**`alpha_attn=2.0` 在步 0 梯度方向（`0.649` vs `0.400`）、400 步训练 loss（`0.07729` vs `0.07794`）、48-case 留出集 MSE（`0.096069` vs `0.096113`）、零文本泄露与 `1.0×` 角色还原上全面优于 `alpha_attn=1.0`**，可定型为 **AQLoRA 体系内推荐评分策略（v2）**；但在无外貌描述词的 400 步短训中，“底座保真度越高的混合精度 LoRA 有效范数越轻”的规律依然存在，实务中仍需配合适当增步、打标外貌或温和提高训练 LR。
