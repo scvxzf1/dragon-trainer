@@ -166,7 +166,9 @@ def test_bootstrap_installation_order_source_contract():
     assert body.index("_pin_lokr_checkpoint_compile_budget(") < body.index("compile_qwen_image_2_1_blocks(")
 
 
-def test_cli_toml_and_snapshot_keep_experiment_opt_in():
+def test_cli_toml_and_snapshot_keep_experiment_opt_in(monkeypatch):
+    monkeypatch.setattr(config_schema, "CONFIG_SCHEMA", {})
+    monkeypatch.setattr(config_schema, "ALIAS_MAP", {})
     parser = argparse.ArgumentParser()
     add_sd_models_arguments(parser)
     config_schema.populate_schema(parser)
