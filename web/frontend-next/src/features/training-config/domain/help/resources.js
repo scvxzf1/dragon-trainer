@@ -278,32 +278,40 @@ export const FIELD_HELP_RESOURCES_ZH = {
   base_compute: {
     version: 2,
     summary: '冻结 DiT 主模型的计算精度或底模量化模式（不改变 LoRA 精度）。',
-    recommendation: '常规训练保持 bf16；Krea-2 16 GB 以下低显存卡切 nf4；Anima 显存极紧且带量化需求可试用 ConvRot。',
+    recommendation: '常规精度首选 bf16；RTX 30/40/50 系（sm80+）上对 Anima / Krea-2 做 8-bit 省显存与提速时优先选 w8a8_jetfire（冻结权重约减半、前向保存激活约减半、eager 同 swap 速度优于 ConvRot 且略快于 BF16）；Krea-2 16 GB 以下极限压显存切 nf4；ConvRot 保留作旧方案对照。',
     options: [
-      { value: 'bf16', when: '标准非量化底模路径（大多数模型默认）。' },
-      { value: 'w8a16_convrot', when: 'Anima / Krea-2 8-bit 权重 + 16-bit 激活旋转量化。' },
-      { value: 'w8a8_convrot', when: 'Anima / Krea-2 8-bit 权重与激活旋转量化。' },
+      { value: 'bf16', when: '标准非量化底模路径（大多数模型默认，出图基线最稳）。' },
+      { value: 'w8a16_convrot', when: 'Anima / Krea-2 旧版 8-bit 权重 + 16-bit 激活旋转量化（对照保留）。' },
+      { value: 'w8a8_convrot', when: 'Anima / Krea-2 旧版 8-bit 权重与激活旋转量化（对照保留）。' },
       { value: 'nf4', when: 'Krea-2 加载 4-bit NF4 量化底模以大幅降显存。', detail: '外层 compute 需保持 BF16（不能改用 FP16）。' },
       {
         value: 'w8a8_jetfire',
-        when: 'Anima / Krea-2 实验用：对冻结线性层做 32×32 分块 INT8 计算。',
-        detail: 'GA102 已跑通 Krea-2 eager、无块交换的 6 步冒烟；400 步 Dr.Relax 出图质量待评测。',
+        when: 'Anima / Krea-2 首选 8-bit 实验路径：32×32 分块 INT8 Triton 训练，兼顾降显存与吞吐。',
+        detail: 'GA102 20 GB 上 Krea-2 13B real train.py `swap=0` eager 实测约 8.60–8.88 s/step、峰值 ~15.7 GiB（权重由 24.31 GB 压至 12.17 GB）；400 步 Dr.Relax 出图质量待评测。',
+      },
+    ],
+    guidance: [
+      {
+        title: 'Jetfire 推荐起步组合',
+        paragraphs: [
+          '初次启用建议保持默认组合：base_compute=w8a8_jetfire、jetfire_mode=bidirectional_int8、jetfire_scope=main_blocks、jetfire_backward_scale=fp32，并关闭 blocks_to_swap（0）与 torch_compile（false）跑通 eager 基线。',
+        ],
       },
     ],
     constraints: [
       { text: '运行时 nf4 仅支持 krea2_raw（其他族预量化 mixed-NF4 文件请保持此项为 bf16）。', families: ['krea2_raw', 'anima', 'z_image', 'qwen_image_2_1', 'moss_image'] },
       { text: 'Z-Image、Qwen 2.1 与 MOSS 运行时仅支持 bf16。', families: ['z_image', 'qwen_image_2_1', 'moss_image'] },
-      { text: 'Jetfire 与 INT8 块交换传输、DoRA 和 PP v0 互斥。开启普通块交换或编译仅提示未验收，首次试用请关闭两者。', families: ['anima', 'krea2_raw'] },
+      { text: 'Jetfire 目前面向 Anima / Krea-2（sm80+）；与 INT8 块交换传输、DoRA 和 PP v0 互斥，首次试用请先关闭普通块交换与 torch_compile。', families: ['anima', 'krea2_raw'] },
     ],
     relatedKeys: ['mixed_precision', 'convrot_scope', 'jetfire_mode', 'jetfire_scope', 'jetfire_backward_scale', 'block_swap_transfer_dtype'],
   },
   jetfire_mode: {
     version: 2,
     summary: '选择冻结线性层的 Jetfire 前向与反向计算路径。',
-    recommendation: '先用默认双向 INT8 跑短程对照；若要隔离反向量化误差，切到 BF16 反向。',
+    recommendation: '优先保持默认 bidirectional_int8（前向与输入梯度均走 INT8 且前向保存激活约减半）；仅在怀疑反向 INT8 精度异常时切 forward_int8_backward_bf16 对照。',
     options: [
-      { value: 'bidirectional_int8', when: '前向和输入梯度均走 INT8 矩阵乘法（默认）。' },
-      { value: 'forward_int8_backward_bf16', when: '保留 INT8 前向，用反量化后的 BF16 权重计算输入梯度。' },
+      { value: 'bidirectional_int8', when: '前向和输入梯度均走 INT8 矩阵乘法（默认推荐，省激活显存且速度更快）。' },
+      { value: 'forward_int8_backward_bf16', when: '保留 INT8 前向，用反量化后的 BF16 权重计算输入梯度（排查误差对照用）。' },
     ],
     cautions: [
       'BF16 反向仍使用量化载荷恢复的权重，不等同于原始 BF16 底模。',
@@ -314,10 +322,10 @@ export const FIELD_HELP_RESOURCES_ZH = {
   jetfire_scope: {
     version: 2,
     summary: '选择参与 Jetfire 量化的冻结线性层范围。',
-    recommendation: '先选 main_blocks；对照注意力层的量化影响时，切到 mlp，仅量化主块的 MLP 投影。',
+    recommendation: '主力推荐 main_blocks（覆盖注意力与 MLP 主干线性层并避开敏感输出与时间嵌入）；想极端保守只压大矩阵时切 mlp。',
     options: [
-      { value: 'main_blocks', when: '量化主块中符合条件的线性层，排除归一化、嵌入、时间与输出层（默认）。' },
-      { value: 'mlp', when: '仅量化主块内的 MLP 投影，保留注意力层原路径。' },
+      { value: 'main_blocks', when: '量化主块中符合条件的线性层，排除归一化、嵌入、时间与输出层（默认推荐）。' },
+      { value: 'mlp', when: '仅量化主块内的 MLP 投影，保留注意力层原路径（更保守）。' },
       { value: 'all', when: '扩大到主块外，不按层名筛选。' },
     ],
     cautions: [
@@ -329,10 +337,10 @@ export const FIELD_HELP_RESOURCES_ZH = {
   jetfire_backward_scale: {
     version: 2,
     summary: '设置 Jetfire INT8 反向的梯度缩放格式。',
-    recommendation: '保持 fp32 作基线；要测试 2 的幂缩放时，改用 e8m0 并对照梯度或出图结果。',
+    recommendation: '主力推荐保持 fp32（在极小梯度 1e-9–1e-7 区间最稳、无额外量化误差）；仅做 2 的幂硬件缩放对比时切 e8m0。',
     options: [
-      { value: 'fp32', when: '使用单精度梯度量化缩放因子（默认）。' },
-      { value: 'e8m0', when: '用 2 的幂表示梯度量化缩放因子。' },
+      { value: 'fp32', when: '使用单精度梯度量化缩放因子（默认推荐，数值更稳）。' },
+      { value: 'e8m0', when: '用 2 的幂表示梯度量化缩放因子（微调/实验对照）。' },
     ],
     constraints: ['仅影响 Jetfire 的 bidirectional_int8 反向；不改变前向的 E8M0 缩放。'],
     relatedKeys: ['base_compute', 'jetfire_mode'],

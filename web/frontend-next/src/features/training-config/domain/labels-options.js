@@ -469,7 +469,7 @@ export const FIELD_OPTION_LABELS = {
         nf4: 'NF4 4-bit 量化底模',
         w8a16_convrot: 'W8A16 ConvRot 量化',
         w8a8_convrot: 'W8A8 ConvRot 量化',
-        w8a8_jetfire: 'W8A8 Jetfire 量化（实验）',
+        w8a8_jetfire: 'W8A8 Jetfire 量化（8-bit 推荐 / 实验）',
     },
     jetfire_mode: {
         bidirectional_int8: '双向 INT8',

@@ -13,7 +13,7 @@ describe("Jetfire family constraints", () => {
     const baseCompute = field("base_compute");
     expect(availableFieldOptions(baseCompute, family)).toContain("w8a8_jetfire");
     expect(availableFieldOptions(baseCompute, family)).not.toContain("jetfire");
-    expect(baseCompute.optionLabels?.w8a8_jetfire).toBe("W8A8 Jetfire 量化（实验）");
+    expect(baseCompute.optionLabels?.w8a8_jetfire).toBe("W8A8 Jetfire 量化（8-bit 推荐 / 实验）");
   });
 
   it.each(["z_image", "qwen_image_2_1", "moss_image"])("keeps %s on bf16", (family) => {
