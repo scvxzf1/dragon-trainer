@@ -98,13 +98,18 @@ def _make_base_forward(
     shape = (layer.out_features, layer.in_features)
 
     def forward(inputs: torch.Tensor) -> torch.Tensor:
-        codes = layer._jetfire_codes.to(device=inputs.device)
-        scale_bits = layer._jetfire_scale_bits.to(device=inputs.device)
+        device = inputs.device
+        codes, scale_bits, bias = layer._jetfire_codes, layer._jetfire_scale_bits, layer.bias
+        if codes.device != device:
+            codes = codes.to(device=device)
+        if scale_bits.device != device:
+            scale_bits = scale_bits.to(device=device)
+        if bias is not None and bias.device != device:
+            bias = bias.to(device=device)
         scales = scale_bits.view(torch.float32) if scale_format == "fp32" else scale_bits
-        packed = PackedBlockInt8Matrix(shape, codes, scales, scale_format)
-        bias = layer.bias
+        packed = PackedBlockInt8Matrix._from_trusted(shape, codes, scales, scale_format)
         return jetfire_triton_linear(
-            inputs, None, bias.to(device=inputs.device) if bias is not None else None,
+            inputs, None, bias,
             scale_format=scale_format, prequantized_weight=packed, mode=mode,
             backward_scale_format=backward_scale_format,
         )

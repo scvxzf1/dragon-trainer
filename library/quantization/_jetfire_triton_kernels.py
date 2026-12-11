@@ -12,17 +12,18 @@ def _inverse_e8m0(encoded):
 
 @triton.jit
 def _quantize_block_int8_2d_kernel(
-    X, Q, S, M, K, STRIDE_M, STRIDE_K, K_TILES, IS_E8M0: tl.constexpr, CHECK_FINITE: tl.constexpr = False,
+    X, Q, S, M, K, STRIDE_M, STRIDE_K, K_TILES,
+    ROW_TILES: tl.constexpr, COL_TILES: tl.constexpr, IS_E8M0: tl.constexpr, CHECK_FINITE: tl.constexpr = False,
 ):
-    tile_m, tile_k = tl.program_id(0), tl.program_id(1)
-    rows = tile_m * 32 + tl.arange(0, 32)
-    cols = tile_k * 32 + tl.arange(0, 32)
+    start_m, start_k = tl.program_id(0) * ROW_TILES, tl.program_id(1) * COL_TILES
+    rows = start_m * 32 + tl.arange(0, ROW_TILES * 32)
+    cols = start_k * 32 + tl.arange(0, COL_TILES * 32)
     tile = tl.load(
         X + rows[:, None] * STRIDE_M + cols[None, :] * STRIDE_K,
         (rows[:, None] < M) & (cols[None, :] < K), other=0,
-    ).to(tl.float32)
+    ).to(tl.float32).reshape((ROW_TILES, 32, COL_TILES, 32))
     abs_bits = tile.to(tl.uint32, bitcast=True) & 0x7FFFFFFF
-    max_bits = tl.max(tl.max(abs_bits, 1), 0)
+    max_bits = tl.max(tl.max(abs_bits, 3), 1)
     if CHECK_FINITE:
         tl.device_assert(max_bits < 0x7F800000, "Jetfire input must be finite")
     raw = tl.div_rn(max_bits.to(tl.float32, bitcast=True), 127.0)
@@ -31,14 +32,22 @@ def _quantize_block_int8_2d_kernel(
         biased_exp = (bits >> 23) + ((bits & 0x7FFFFF) != 0).to(tl.uint32)
         encoded = tl.where(bits == 0, 127, tl.minimum(tl.maximum(biased_exp, 1), 254))
         stored = tl.where(max_bits == 0, 0, encoded).to(tl.uint8)
-        scaled = tile * _inverse_e8m0(encoded)
+        scaled = tile * _inverse_e8m0(encoded)[:, None, :, None]
     else:
         decoded = tl.maximum(bits, 1).to(tl.float32, bitcast=True)
         stored = tl.where(max_bits == 0, 0.0, decoded)
-        scaled = tl.div_rn(tile, tl.where(max_bits == 0, 1.0, decoded))
+        scaled = tl.div_rn(tile, tl.where(max_bits == 0, 1.0, decoded)[:, None, :, None])
     codes = tl.minimum(tl.maximum(libdevice.rint(scaled), -127.0), 127.0).to(tl.int8)
-    tl.store(Q + rows[:, None] * (K_TILES * 32) + cols[None, :], codes)
-    tl.store(S + tile_m * K_TILES + tile_k, stored)
+    m_tiles = tl.cdiv(M, 32)
+    tl.store(
+        Q + rows[:, None] * (K_TILES * 32) + cols[None, :],
+        codes.reshape((ROW_TILES * 32, COL_TILES * 32)),
+        (rows[:, None] < m_tiles * 32) & (cols[None, :] < K_TILES * 32),
+    )
+    tile_m = start_m + tl.arange(0, ROW_TILES)
+    tile_k = start_k + tl.arange(0, COL_TILES)
+    tl.store(S + tile_m[:, None] * K_TILES + tile_k[None, :], stored,
+             (tile_m[:, None] < m_tiles) & (tile_k[None, :] < K_TILES))
 
 
 _CONFIGS = [
