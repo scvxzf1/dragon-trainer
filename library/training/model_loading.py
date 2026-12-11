@@ -366,19 +366,21 @@ def _load_krea2_dit(trainer, args, weight_dtype, accelerator, text_encoders):
     # ever ran (measured: 15.18 GiB allocated, 192 MiB short).
     from library.training.pp.gate import pipeline_parallel_enabled
 
+    base_compute = str(getattr(args, "base_compute", "bf16") or "bf16").strip().lower()
     loading_device = (
         "cpu"
-        if (trainer.is_swapping_blocks or pipeline_parallel_enabled(args))
+        if (
+            trainer.is_swapping_blocks
+            or pipeline_parallel_enabled(args)
+            or base_compute in {"w8a8_jetfire", "jetfire"}
+        )
         else accelerator.device
     )
     # NF4 (Krea-2 QLoRA): compat_matrix 对 nf4×block_swap 已降级 warning (方向 A
     # 端到端探针验证通过). NF4 v1 通过 nf4_prequantized_path 覆盖 BF16;
     # 自包含 v2 可用同一参数，也可直接作为 pretrained_model_name_or_path，
     # 两者都跳过在线量化。未给磁盘 NF4 时才回退 quantize_dit_to_nf4。
-    nf4_active = (
-        str(getattr(args, "base_compute", "bf16") or "bf16").strip().lower()
-        == "nf4"
-    )
+    nf4_active = base_compute == "nf4"
     nf4_path = getattr(args, "nf4_prequantized_path", None)
     requested_attn_mode = validate_krea2_attention_mode(
         getattr(args, "attn_mode", None),

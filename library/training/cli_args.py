@@ -961,6 +961,27 @@ def add_masked_loss_arguments(parser: argparse.ArgumentParser):
     )
 
 
+def _add_jetfire_training_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--jetfire_mode",
+        choices=["bidirectional_int8", "forward_int8_backward_bf16"],
+        default="bidirectional_int8",
+        help="[EXPERIMENTAL] Backward path for --base_compute w8a8_jetfire.",
+    )
+    parser.add_argument(
+        "--jetfire_scope",
+        choices=["main_blocks", "mlp", "all"],
+        default="main_blocks",
+        help="[EXPERIMENTAL] Frozen DiT Linear targets for Jetfire.",
+    )
+    parser.add_argument(
+        "--jetfire_backward_scale",
+        choices=["fp32", "e8m0"],
+        default="fp32",
+        help="[EXPERIMENTAL] Gradient block scale format for bidirectional Jetfire INT8.",
+    )
+
+
 def add_dit_training_arguments(parser: argparse.ArgumentParser):
     parser.add_argument(
         "--use_text_cache",
@@ -1127,14 +1148,14 @@ def add_dit_training_arguments(parser: argparse.ArgumentParser):
             "bf16 keeps the current path; fp8_e4m3 is experimental and only "
             "quantizes frozen base weights while restoring them to the execution dtype. "
             "int8 is a narrower experiment for selected frozen MLP/attention Linear weights. "
-            "Mutually exclusive with --base_compute w8a16_convrot/w8a8_convrot."
+            "Mutually exclusive with --base_compute w8a16_convrot/w8a8_convrot/w8a8_jetfire."
         ),
     )
     parser.add_argument(
         "--base_compute",
         type=str,
         default="bf16",
-        choices=["bf16", "w8a16_convrot", "w8a8_convrot", "nf4"],
+        choices=["bf16", "w8a16_convrot", "w8a8_convrot", "nf4", "w8a8_jetfire"],
         help=(
             "[EXPERIMENTAL] Frozen DiT base Linear compute path. "
             "bf16 is the default high-precision path. "
@@ -1145,9 +1166,11 @@ def add_dit_training_arguments(parser: argparse.ArgumentParser):
             "nf4 (Krea-2 only) quantizes frozen base to 4-bit NormalFloat via bnb, "
             "13B->6.6GB, enables 24GB training; verified with block_swap (offloader "
             "NF4 path via Params4bit integral transport). Mutually exclusive with "
-            "ConvRot."
+            "ConvRot. w8a8_jetfire uses experimental 32x32 INT8 Triton training "
+            "(Anima/Krea-2); see --jetfire_mode and --jetfire_scope."
         ),
     )
+    _add_jetfire_training_arguments(parser)
     parser.add_argument(
         "--nf4_prequantized_path",
         type=str,

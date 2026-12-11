@@ -1,7 +1,7 @@
 """Opt-in replacement of frozen linears before explicit LoRA attachment."""
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
 
@@ -11,10 +11,12 @@ from torch import nn
 from .jetfire_block_int8 import quantize_block_int8_2d
 from .jetfire_triton import (
     JetfireTritonLinear,
+    PackedBlockInt8Matrix,
     _check_backward_options,
     _check_float,
     _scale_dtype,
     pack_reference_to_triton,
+    triton_quantize_block_int8_2d,
 )
 
 
@@ -48,17 +50,38 @@ def _linear_aliases(root_module: nn.Module) -> Iterable[list[str]]:
     return paths_by_layer.values()
 
 
-def _replace_layer(layer: nn.Linear, scale_format: str, mode: str, backward_scale_format: str):
-    weight = layer.weight.detach()
-    _check_float(weight, "weight")
-    payload = (
-        pack_reference_to_triton(quantize_block_int8_2d(weight, scale_format=scale_format))
-        if weight.device.type == "cpu" else weight
+def _is_frozen_linear(layer: nn.Linear, min_features: int) -> bool:
+    weight = layer.weight
+    return (
+        min(layer.in_features, layer.out_features) >= min_features
+        and weight is not None and not weight.requires_grad and not weight.is_meta
+        and weight.untyped_storage().size() > 0
+        and (layer.bias is None or not layer.bias.requires_grad)
     )
+
+
+def _pack_frozen_weight(
+    weight: torch.Tensor, scale_format: str, pack_device: torch.device | str | None,
+) -> PackedBlockInt8Matrix:
+    _check_float(weight, "weight")
+    source = weight.detach().to(device=pack_device or weight.device)
+    if source.device.type == "cpu":
+        payload = pack_reference_to_triton(quantize_block_int8_2d(source, scale_format=scale_format))
+    else:
+        payload = triton_quantize_block_int8_2d(source, scale_format=scale_format)
+    if payload.codes.device == weight.device:
+        return payload
+    return PackedBlockInt8Matrix(
+        payload.shape, payload.codes.to(weight.device), payload.scales.to(weight.device), scale_format,
+    )
+
+
+def _replace_layer(layer: nn.Linear, scale_format: str, mode: str, backward_scale_format: str, pack_device):
+    payload = _pack_frozen_weight(layer.weight, scale_format, pack_device)
     replacement = JetfireTritonLinear(
         payload, layer.bias, scale_format=scale_format, mode=mode, backward_scale_format=backward_scale_format,
     )
-    replacement.compute_dtype = weight.dtype
+    replacement.compute_dtype = layer.weight.dtype
     return replacement.train(layer.training)
 
 
@@ -67,16 +90,19 @@ def replace_linear_with_jetfire_triton(
     *,
     include_patterns: str | Iterable[str] | None = None,
     exclude_patterns: str | Iterable[str] | None = None,
+    include_names: Collection[str] | None = None,
     scale_format: str = "e8m0",
     mode: str = "bidirectional_int8",
     backward_scale_format: str = "fp32",
     min_features: int = 32,
+    pack_device: torch.device | str | None = None,
 ) -> JetfireReplaceSummary:
     """Replace plain frozen child linears in place; attach LoRA after converting.
 
-    Match qualified names by glob or substring (exclude wins). Counts are per
-    unique layer. Shared layers are replaced only if all their paths match.
-    Already patched forwards are left intact. CPU inputs are packed on CPU.
+    Match qualified names by glob or substring (exclude wins), or restrict
+    them further by exact ``include_names``. Counts are per unique layer and
+    all aliases must match. Already patched forwards are left intact.
+    ``pack_device`` overrides where quantization runs, not layer residency.
     """
     _scale_dtype(scale_format)
     _check_backward_options(mode, backward_scale_format)
@@ -85,14 +111,14 @@ def replace_linear_with_jetfire_triton(
     for paths in _linear_aliases(root_module):
         layer = root_module.get_submodule(paths[0])
         if (
-            any((include and not _matches(name, include)) or _matches(name, exclude) for name in paths)
-            or min(layer.in_features, layer.out_features) < min_features
-            or layer.weight.requires_grad or (layer.bias is not None and layer.bias.requires_grad)
+            (include_names is not None and any(name not in include_names for name in paths))
+            or any((include and not _matches(name, include)) or _matches(name, exclude) for name in paths)
+            or not _is_frozen_linear(layer, min_features)
             or "forward" in vars(layer)
         ):
             skipped += 1
             continue
-        replacement = _replace_layer(layer, scale_format, mode, backward_scale_format)
+        replacement = _replace_layer(layer, scale_format, mode, backward_scale_format, pack_device)
         for name in paths:
             root_module.set_submodule(name, replacement)
         converted += 1

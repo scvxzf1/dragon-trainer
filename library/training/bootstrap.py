@@ -474,6 +474,42 @@ class TrainingBootstrap:
         return True
 
     @staticmethod
+    def maybe_apply_jetfire_base(args, network, *, unet=None, accelerator=None) -> bool:
+        """Attach Jetfire after adapter apply/load, before projection packing or compile."""
+        from library.runtime.convrot.checks import normalize_base_compute
+
+        if normalize_base_compute(getattr(args, "base_compute", "bf16")) != "w8a8_jetfire":
+            return False
+
+        from library.env import resolve_model_family
+        from library.models.family_registry import get_model_family_spec
+
+        family = get_model_family_spec(resolve_model_family(args))
+        if "w8a8_jetfire" not in family.quantization.runtime_base_compute:
+            return False
+        if unet is None:
+            raise ValueError("Jetfire requires the DiT module to pack frozen base weights.")
+
+        from library.quantization import apply_jetfire_to_training_model
+
+        unet.requires_grad_(False)
+        summary = apply_jetfire_to_training_model(
+            unet, network,
+            mode=getattr(args, "jetfire_mode", "bidirectional_int8"),
+            scope=getattr(args, "jetfire_scope", "main_blocks"),
+            backward_scale_format=getattr(args, "jetfire_backward_scale", "fp32"),
+            pack_device=getattr(accelerator, "device", None),
+        )
+        logger.info(
+            "[jetfire] mode=%s scope=%s scale_format=%s backward_scale_format=%s "
+            "lora_patched=%d module_replaced=%d skipped=%d freed_base_bytes=%d packed_bytes=%d",
+            summary.mode, summary.scope, summary.scale_format, summary.backward_scale_format,
+            summary.lora_patched, summary.module_replaced, summary.skipped,
+            summary.freed_base_bytes, summary.packed_bytes,
+        )
+        return True
+
+    @staticmethod
     def should_auto_enable_lora_fp32_compute(args, accelerator, net_kwargs: dict) -> bool:
         if "lora_fp32_compute" in net_kwargs:
             return False
@@ -751,6 +787,7 @@ class TrainingBootstrap:
         # Optional ConvRot W8A* base path — MUST run after org_forward capture
         # (apply_to/load/grad-ckpt/fp32 residual) and before compile_blocks.
         self.maybe_apply_convrot_base(args, network, unet=unet)
+        self.maybe_apply_jetfire_base(args, network, unet=unet, accelerator=accelerator)
 
         target_dev = getattr(accelerator, "device", None)
 

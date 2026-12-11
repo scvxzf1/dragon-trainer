@@ -49,6 +49,7 @@
 - **NF4 路径区分**：
   - Krea-2 支持 `base_compute="nf4"`（外层 `compute_dtype` 恒为 BF16）；在 `sm<80` 上可通过显式实验开关 `--nf4_dir1` + `--krea2_attn_fp16`（`configs/methods/krea2_lora_nf4_fp16.toml`）启用外层 BF16 + 内层 FP16 逐层缩放路径（豁免全局 `bf16->fp16` 改写）。
   - Anima、Krea-2、Z-Image、Qwen Image 2.1 另支持按权重文件自动识别的预量化主干 MLP 混合 BF16/NF4 实验格式（限 BF16 eager + full checkpoint，不等同于开放 `base_compute="nf4"`，详见 [多模型族混合 NF4](experimental/multi-family-mixed-nf4.md)）；MOSS-Image 不支持 DiT NF4（仅文本编码器缓存支持 NF4）。
+- **Jetfire INT8**：Anima、Krea-2 的普通训练入口支持实验参数 `--base_compute w8a8_jetfire`；硬件验收与组合边界见 [Jetfire Triton M2.3](experimental/jetfire-triton-m23.md)。
 
 ### 3. 跨族产物严格隔离
 不同模型族的权重、缓存与 adapter 无兼容面（回归测试见 `tests/test_adapter_family_isolation.py`）：

@@ -10,6 +10,13 @@ from torch import nn
 from library.runtime.convrot.rht import assert_group_divides
 
 
+def _is_compiled_forward(forward: Any) -> bool:
+    return (
+        getattr(forward, "_torchdynamo_orig_callable", None) is not None
+        and not getattr(forward, "_torchdynamo_disable", False)
+    )
+
+
 def raise_if_compiled(root: Any, *, context: str = "apply_convrot") -> None:
     """Raise if any submodule already has a compiled forward / dynamo mark."""
     if root is None:
@@ -18,7 +25,7 @@ def raise_if_compiled(root: Any, *, context: str = "apply_convrot") -> None:
     if bool(getattr(root, "_anima_blocks_compiled", False)):
         raise RuntimeError(
             f"{context}: refused — blocks already compiled "
-            "(_anima_blocks_compiled=True). Apply ConvRot before compile_blocks."
+            "(_anima_blocks_compiled=True). Apply base quantization before compile_blocks."
         )
     for name, module in getattr(root, "named_modules", lambda: [])():
         # OptimizedModule from torch.compile
@@ -26,14 +33,25 @@ def raise_if_compiled(root: Any, *, context: str = "apply_convrot") -> None:
         if cls_name in {"OptimizedModule", "OptimizedModuleWithMetadata"}:
             raise RuntimeError(
                 f"{context}: refused — found compiled module at '{name}' "
-                f"({cls_name}). Apply ConvRot before torch.compile."
+                f"({cls_name}). Apply base quantization before torch.compile."
             )
         if getattr(module, "_orig_mod", None) is not None and cls_name.startswith(
             "Optimized"
         ):
             raise RuntimeError(
                 f"{context}: refused — found compiled module at '{name}'. "
-                "Apply ConvRot before torch.compile."
+                "Apply base quantization before torch.compile."
+            )
+        block_forward = getattr(module, "_forward", None)
+        if (
+            getattr(module, "_compiled_call_impl", None) is not None
+            or _is_compiled_forward(getattr(module, "forward", None))
+            or _is_compiled_forward(block_forward)
+            or block_forward != getattr(module, "_anima_compile_base_forward", block_forward)
+        ):
+            raise RuntimeError(
+                f"{context}: refused — found compiled forward at '{name}'. "
+                "Apply base quantization before torch.compile."
             )
 
 
@@ -80,11 +98,13 @@ def normalize_base_compute(value: Any) -> str:
         # 返回 None 让 maybe_apply_convrot_base 跳过 ConvRot 应用. 量化已在
         # load_krea2_dit 内完成 (quantize_dit_to_nf4), 此处不应再碰权重.
         "nf4": "nf4",
+        "w8a8_jetfire": "w8a8_jetfire",
+        "jetfire": "w8a8_jetfire",
     }
     if text not in aliases:
         raise ValueError(
             f"unknown base_compute={value!r}; expected bf16 | "
-            "w8a16_convrot | w8a8_convrot | nf4"
+            "w8a16_convrot | w8a8_convrot | nf4 | w8a8_jetfire"
         )
     return aliases[text]
 

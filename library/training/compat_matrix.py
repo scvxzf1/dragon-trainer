@@ -953,6 +953,44 @@ def _check_qwen_image_2_1_contract(out: _CompatBuilder, config, *,
            f"{family} uses the full sigma range")
 
 
+def _check_jetfire_compat(
+    out: _CompatBuilder,
+    config: Mapping[str, Any] | object,
+    *,
+    active: bool,
+    block_swap_enabled: bool,
+    transfer_dtype: str,
+    torch_compile: bool,
+) -> None:
+    for key, choices in (
+        ("jetfire_mode", ("bidirectional_int8", "forward_int8_backward_bf16")),
+        ("jetfire_scope", ("main_blocks", "mlp", "all")),
+        ("jetfire_backward_scale", ("fp32", "e8m0")),
+    ):
+        value = _get(config, key, choices[0])
+        if value not in choices:
+            out.error(f"invalid_{key}", key, f"Expected {' | '.join(choices)}, got {value!r}.")
+    if not active:
+        return
+    if transfer_dtype in {"int8", "int8_linear", "i8"}:
+        out.error(
+            "jetfire_block_swap_int8_mutex", "block_swap_transfer_dtype",
+            "base_compute=w8a8_jetfire is incompatible with block_swap_transfer_dtype=int8. "
+            "Use block_swap_transfer_dtype=bf16 with Jetfire.",
+        )
+    if block_swap_enabled:
+        out.warning(
+            "jetfire_block_swap", "blocks_to_swap",
+            "Jetfire with blocks_to_swap>0 is unverified. Packed weight buffers may stay "
+            "resident on the training device and may not provide the expected swap savings.",
+        )
+    if torch_compile:
+        out.warning(
+            "jetfire_torch_compile", "torch_compile",
+            "Jetfire with torch_compile=True is unverified. Use eager mode for the initial run.",
+        )
+
+
 def check_training_compat(
     config: Mapping[str, Any] | object,
     *,
@@ -1581,6 +1619,11 @@ def check_training_compat(
         "w8a8",
     }
     nf4_active = base_compute == "nf4"
+    _check_jetfire_compat(
+        out, config, active=base_compute in {"w8a8_jetfire", "jetfire"},
+        block_swap_enabled=block_swap_enabled, transfer_dtype=block_swap_transfer_dtype,
+        torch_compile=torch_compile,
+    )
     if convrot_active and block_swap_transfer_dtype in {"int8", "int8_linear", "i8"}:
         out.error(
             "convrot_block_swap_int8_mutex",
@@ -1641,12 +1684,14 @@ def check_training_compat(
         "w8a16",
         "w8a8",
         "nf4",
+        "w8a8_jetfire",
+        "jetfire",
     }:
         out.error(
             "invalid_base_compute",
             "base_compute",
             f"unknown base_compute={base_compute!r}; expected bf16 | fp16 | "
-            "none | off | w8a16_convrot | w8a8_convrot | w8a16 | w8a8 | nf4",
+            "none | off | w8a16_convrot | w8a8_convrot | w8a16 | w8a8 | nf4 | w8a8_jetfire | jetfire",
         )
 
     # ConvRot on attention linears + flash + torch.compile can materialize

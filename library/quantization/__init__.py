@@ -25,6 +25,7 @@ __all__ = [
     'HybridLayerScore',
     'HybridQuantPlan',
     'HybridWeightSource',
+    'JetfireApplySummary',
     'JetfireLinearFunction',
     'JetfireReplaceSummary',
     'JetfireTritonLinear',
@@ -33,6 +34,7 @@ __all__ = [
     'QtipConfig',
     'QtipReferenceLinear',
     'QtipTrellisTensor',
+    'apply_jetfire_to_training_model',
     'block_int8_matmul',
     'build_hybrid_manifest',
     'compare_hybrid_rd',
@@ -88,6 +90,8 @@ def __getattr__(name):
         return getattr(import_module('.jetfire_autograd', __name__), name)
     if name in {'JetfireReplaceSummary', 'replace_linear_with_jetfire_triton'}:
         return getattr(import_module('.jetfire_runtime', __name__), name)
+    if name in {'JetfireApplySummary', 'apply_jetfire_to_training_model'}:
+        return getattr(import_module('.jetfire_wiring', __name__), name)
     if name in {'JetfireTritonLinear', 'JetfireTritonLinearFunction', 'PackedBlockInt8Matrix',
                 'decode_e8m0_scales_u8', 'jetfire_triton_linear', 'pack_reference_to_triton',
                 'triton_block_int8_matmul', 'triton_quantize_block_int8_2d', 'unpack_triton_to_reference'}:

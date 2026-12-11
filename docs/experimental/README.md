@@ -27,6 +27,7 @@
 | [jetfire-block-int8-ref.md](jetfire-block-int8-ref.md) | Jetfire 2D INT8 CPU 参考，三种块 scale、微小梯度和双档 autograd 对照 |
 | [jetfire-triton-m21.md](jetfire-triton-m21.md) | Jetfire 32×32 INT8 Triton 融合前向、BF16 反向与 GA102 验收探针 |
 | [jetfire-triton-m22.md](jetfire-triton-m22.md) | Jetfire 双向 INT8 反向、保存激活字节与 Krea-2 同 swap 对照探针 |
+| [jetfire-triton-m23.md](jetfire-triton-m23.md) | Jetfire 训练 CLI、兼容预检、LoRA 挂载与原生 BF16 回载 |
 | [qtip-trellis-ref.md](qtip-trellis-ref.md) | QTIP 2/3/4-bit Trellis 参考、HIGGS/NF4 率失真对照与 GA102 探针 |
 | [adapter-qkv-fuse-compat.md](adapter-qkv-fuse-compat.md) | Adapter QKV Fuse/Defuse 统一入口、旧 helper 兼容边界与审计结论 |
 | [anima_tagger.md](anima_tagger.md) | Anima Tagger，多标签 tagger 与 DirectEdit 文本入口 |
