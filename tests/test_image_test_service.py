@@ -8,6 +8,7 @@ from aiohttp import web
 from PIL import Image
 import pytest
 
+from library.models.family_registry import get_model_family_spec, model_family_capability_catalog
 from web.services import image_test_service
 
 
@@ -156,6 +157,210 @@ def test_image_test_rejects_krea2_non_euler_and_flow_shift(monkeypatch) -> None:
     payload["flow_shift"] = "1.0"
     with pytest.raises(ValueError, match="mu shift"):
         image_test_service._normalize_image_test_request(payload)
+
+
+def test_image_test_capability_catalog_exposes_inference_options() -> None:
+    for capability in model_family_capability_catalog():
+        spec = get_model_family_spec(capability["name"])
+        assert capability["supported_inference_modes"] == sorted(spec.supported_inference_modes)
+        assert capability["supported_inference_samplers"] == sorted(spec.supported_inference_samplers)
+        assert capability["image_test_flow_shift_default"] == spec.image_test_flow_shift_default
+        assert capability["automatic_flow_shift"] == spec.automatic_flow_shift
+        assert capability["flash_runtime_dtypes"] == (
+            sorted(spec.flash_runtime_dtypes) if spec.flash_runtime_dtypes is not None else None
+        )
+
+
+@pytest.mark.parametrize("task_override", [None, " T2I "])
+def test_image_test_qwen_t2i_normalization_and_cli(monkeypatch, task_override) -> None:
+    _stub_image_test_model_resolution(monkeypatch, global_family="anima")
+    payload = _minimal_image_test_payload(model_family="qwen_image_2_1")
+    if task_override is not None:
+        payload["config"]["qwen_image_2_1_task"] = "edit"
+        payload.update(qwen_image_2_1_task=task_override, reference_image=" ", reference_images=[])
+
+    normalized = image_test_service._normalize_image_test_request(payload)
+    command = image_test_service._build_generation_command(normalized)
+    summary = image_test_service._request_summary(normalized)
+
+    assert normalized["qwen_image_2_1_task"] == "t2i"
+    assert normalized["flow_shift"] == 1.0
+    assert normalized["runtime_dtype"] == "bf16"
+    assert command[command.index("--model_family"):] == [
+        "--model_family", "qwen_image_2_1", "--qwen_image_2_1_task", "t2i",
+    ]
+    assert summary["model_family"] == "qwen_image_2_1"
+    assert summary["qwen_image_2_1_task"] == "t2i"
+    assert "reference_images" not in summary
+
+
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        ({"reference_image": "reference.png"}, "Qwen Image 2.1 文生图模式不能携带参考图"),
+        ({"reference_images": ["reference.png"]}, "Qwen Image 2.1 文生图模式不能携带参考图"),
+        ({"runtime_dtype": "fp16", "attn_mode": "flash"}, "Qwen Image 2.1 生图测试仅支持 bf16 推理精度"),
+        ({"runtime_dtype": "fp32"}, "Qwen Image 2.1 生图测试仅支持 bf16 推理精度"),
+        ({"width": 1040}, "Qwen Image 2.1 分辨率必须为 32 的倍数"),
+        ({"height": 1040}, "Qwen Image 2.1 分辨率必须为 32 的倍数"),
+        ({"flow_shift": 3.0}, "mu shift"),
+        ({"flow_shift": "nan"}, "mu shift"),
+        ({"qwen_image_2_1_task": "unknown"}, "Qwen Image 2.1 任务"),
+    ],
+)
+def test_image_test_qwen_t2i_rejects_invalid_options(monkeypatch, overrides, message) -> None:
+    _stub_image_test_model_resolution(monkeypatch, global_family="anima")
+    payload = _minimal_image_test_payload(model_family="qwen_image_2_1")
+    with pytest.raises(ValueError, match=message):
+        image_test_service._normalize_image_test_request({**payload, **overrides})
+
+
+@pytest.mark.parametrize(
+    ("reference_field", "count"),
+    [("reference_image", 1), ("reference_images", 1), ("reference_images", 2), ("reference_images", 4)],
+)
+def test_image_test_qwen_edit_normalizes_and_forwards_references(
+    monkeypatch, tmp_path, reference_field, count
+) -> None:
+    _stub_image_test_model_resolution(monkeypatch, global_family="anima")
+    monkeypatch.setenv("ANIMA_HOME", str(tmp_path))
+    payload = _minimal_image_test_payload(model_family="qwen_image_2_1")
+    payload["config"]["qwen_image_2_1_task"] = " Edit "
+    filenames = [f"reference {index}.png" for index in range(count, 0, -1)]
+    with Image.new("RGB", (32, 32)) as image:
+        for filename in filenames:
+            image.save(tmp_path / filename)
+    payload[reference_field] = filenames[0] if reference_field == "reference_image" else filenames
+    expected_references = [str((tmp_path / filename).resolve()) for filename in filenames]
+
+    normalized = image_test_service._normalize_image_test_request(payload)
+    command = image_test_service._build_generation_command(normalized)
+    summary = image_test_service._request_summary(normalized)
+
+    assert normalized["qwen_image_2_1_task"] == "edit"
+    assert normalized["reference_images"] == expected_references
+    assert command[command.index("--qwen_image_2_1_task"):] == [
+        "--qwen_image_2_1_task", "edit", "--reference_images", *expected_references,
+    ]
+    assert summary["qwen_image_2_1_task"] == "edit"
+    assert summary["reference_images"] == expected_references
+
+
+@pytest.mark.parametrize(
+    ("references", "message"),
+    [
+        ({}, "Qwen Image 2.1 Edit 需要 1–4 张参考图"),
+        ({"reference_images": []}, "Qwen Image 2.1 Edit 需要 1–4 张参考图"),
+        ({"reference_images": [f"ref{index}.png" for index in range(5)]}, "Qwen Image 2.1 Edit 最多支持 4 张参考图"),
+        (
+            {"reference_image": "first.png", "reference_images": ["second.png"]},
+            "reference_image 与 reference_images 不能同时设置",
+        ),
+        ({"reference_image": 12}, "reference_image 须为参考图路径字符串"),
+        ({"reference_images": None}, "reference_images 须为参考图路径列表"),
+        ({"reference_images": "reference.png"}, "reference_images 须为参考图路径列表"),
+        ({"reference_images": ["reference.png", 12]}, "reference_images 须为参考图路径列表"),
+        ({"reference_images": ["reference.png", " "]}, "reference_images 须为参考图路径列表"),
+    ],
+)
+def test_image_test_qwen_edit_rejects_invalid_reference_fields(monkeypatch, references, message) -> None:
+    _stub_image_test_model_resolution(monkeypatch, global_family="anima")
+    payload = _minimal_image_test_payload(model_family="qwen_image_2_1")
+    with pytest.raises(ValueError, match=message):
+        image_test_service._normalize_image_test_request(
+            {**payload, "qwen_image_2_1_task": "edit", **references}
+        )
+
+
+@pytest.mark.parametrize(
+    ("corrupt", "message"),
+    [(False, "参考图不存在"), (True, "无法读取参考图片")],
+)
+def test_image_test_qwen_edit_rejects_unreadable_reference(monkeypatch, tmp_path, corrupt, message) -> None:
+    _stub_image_test_model_resolution(monkeypatch, global_family="anima")
+    payload = _minimal_image_test_payload(model_family="qwen_image_2_1")
+    path = tmp_path / "reference.png"
+    if corrupt:
+        path.write_bytes(b"not a png")
+    payload.update(qwen_image_2_1_task="edit", reference_images=[str(path)])
+
+    with pytest.raises(ValueError, match=message):
+        image_test_service._normalize_image_test_request(payload)
+
+
+@pytest.mark.parametrize("model_family", ["anima", "krea2_raw", "moss_image"])
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"reference_image": "reference.png"},
+        {"reference_images": ["reference.png"]},
+        {"qwen_image_2_1_task": " EDIT "},
+    ],
+)
+def test_image_test_non_qwen_rejects_edit_options(monkeypatch, model_family, overrides) -> None:
+    _stub_image_test_model_resolution(monkeypatch, global_family="anima")
+    payload = _minimal_image_test_payload(model_family=model_family)
+    display_name = get_model_family_spec(model_family).display_name
+    with pytest.raises(ValueError, match=f"{display_name} 暂不支持参考图编辑推理"):
+        image_test_service._normalize_image_test_request({**payload, **overrides})
+
+
+@pytest.mark.parametrize(
+    ("config_quantization", "quantization_override", "expected"),
+    [(None, None, "nf4"), (" BF16 ", None, "bf16"), ("nf4", " BF16 ", "bf16")],
+)
+def test_image_test_moss_normalization_and_cli(
+    monkeypatch, config_quantization, quantization_override, expected
+) -> None:
+    _stub_image_test_model_resolution(monkeypatch, global_family="anima")
+    payload = _minimal_image_test_payload(model_family="moss_image")
+    payload.pop("flow_shift")
+    payload["width"] = 528
+    payload["config"]["qwen_image_2_1_task"] = "edit"
+    if config_quantization is not None:
+        payload["config"]["moss_te_quantization"] = config_quantization
+    if quantization_override is not None:
+        payload["moss_te_quantization"] = quantization_override
+
+    normalized = image_test_service._normalize_image_test_request(payload)
+    command = image_test_service._build_generation_command(normalized)
+    summary = image_test_service._request_summary(normalized)
+
+    assert normalized["moss_te_quantization"] == expected
+    assert normalized["flow_shift"] == 5.0
+    assert command[command.index("--moss_te_quantization") + 1] == expected
+    assert summary["model_family"] == "moss_image"
+    assert summary["moss_te_quantization"] == expected
+    assert "qwen_image_2_1_task" not in summary
+
+
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        ({"attn_mode": "flash"}, "MOSS-Image 注意力后端不支持 'flash'"),
+        ({"weight_path": "missing.safetensors"}, "MOSS-Image 独立生图测试当前暂不支持加载 LoRA 权重"),
+        ({"runtime_dtype": "fp16", "text_encoder_dtype": "bf16"}, "MOSS-Image 生图测试仅支持 bf16"),
+        ({"text_encoder_dtype": "fp32"}, "MOSS-Image 文本编码器仅支持 bf16"),
+        ({"width": 1000}, "MOSS-Image 分辨率必须为 16 的倍数"),
+        ({"height": 1000}, "MOSS-Image 分辨率必须为 16 的倍数"),
+        ({"moss_te_quantization": "int8"}, "MOSS-Image 文本编码器量化"),
+    ],
+)
+def test_image_test_moss_rejects_invalid_options(monkeypatch, overrides, message) -> None:
+    _stub_image_test_model_resolution(monkeypatch, global_family="anima")
+    payload = _minimal_image_test_payload(model_family="moss_image")
+    with pytest.raises(ValueError, match=message):
+        image_test_service._normalize_image_test_request({**payload, **overrides})
+
+
+def test_image_test_z_image_defaults_omitted_flow_shift(monkeypatch) -> None:
+    _stub_image_test_model_resolution(monkeypatch, global_family="anima")
+    payload = _minimal_image_test_payload(model_family="z_image")
+    payload.pop("flow_shift")
+
+    normalized = image_test_service._normalize_image_test_request(payload)
+
+    assert normalized["flow_shift"] == 6.0
 
 
 def test_build_generation_command_includes_expected_cli_flags(monkeypatch) -> None:

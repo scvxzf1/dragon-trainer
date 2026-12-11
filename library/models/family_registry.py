@@ -540,6 +540,15 @@ def model_family_capability_catalog() -> tuple[dict[str, object], ...]:
                 "supported_tasks": sorted(spec.supported_tasks),
                 "supported_preview_tasks": sorted(spec.supported_preview_tasks),
                 "max_preview_references": spec.max_preview_references,
+                "supported_inference_modes": sorted(spec.supported_inference_modes),
+                "supported_inference_samplers": sorted(spec.supported_inference_samplers),
+                "image_test_flow_shift_default": spec.image_test_flow_shift_default,
+                "automatic_flow_shift": spec.automatic_flow_shift,
+                "flash_runtime_dtypes": (
+                    sorted(spec.flash_runtime_dtypes)
+                    if spec.flash_runtime_dtypes is not None
+                    else None
+                ),
                 "supported_attention_modes": sorted(spec.supported_attention_modes),
                 "supported_attention_aliases": dict(spec.attention.mode_aliases),
                 "ui_constraints": _build_ui_constraints(spec),

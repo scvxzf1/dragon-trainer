@@ -172,3 +172,65 @@ def test_moss_text_stage_releases_encoder_on_success_and_failure(
         assert runtime.run_text(lambda: text_encoder, operation) == "encoded"
 
     assert text_encoder._encoder is None
+
+
+def test_moss_vae_loader_disables_parameter_gradients(monkeypatch, tmp_path):
+    import diffusers
+    from library.models.moss_image.weights import load_moss_vae
+
+    (tmp_path / "vae").mkdir()
+    (tmp_path / "vae" / "config.json").write_text("{}", encoding="utf-8")
+
+    class _DummyVae(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.ones(1, dtype=torch.bfloat16))
+            self.config = SimpleNamespace(latent_channels=32, patch_size=(2, 2))
+            self.bn = SimpleNamespace(num_features=128)
+
+    dummy = _DummyVae()
+    assert dummy.weight.requires_grad is True
+    monkeypatch.setattr(
+        diffusers.AutoencoderKLFlux2,
+        "from_pretrained",
+        classmethod(lambda cls, *_args, **_kwargs: (dummy, {})),
+    )
+
+    loaded = load_moss_vae(str(tmp_path), dtype=torch.bfloat16, device="cpu")
+    assert loaded is dummy
+    assert loaded.training is False
+    assert all(not param.requires_grad for param in loaded.parameters())
+
+
+def test_decode_moss_latent_runs_under_no_grad():
+    from PIL import Image
+    from library.models.moss_image.training_preview import decode_moss_latent
+
+    seen = {}
+
+    class _DummyDecodeVae(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.scale = torch.nn.Parameter(torch.zeros(1, dtype=torch.float32))
+            self.config = SimpleNamespace(batch_norm_eps=1e-5)
+            self.bn = SimpleNamespace(
+                running_mean=torch.zeros(128, dtype=torch.float32),
+                running_var=torch.ones(128, dtype=torch.float32),
+            )
+
+        @property
+        def dtype(self):
+            return self.scale.dtype
+
+        def decode(self, native, return_dict=False):
+            seen["grad_enabled"] = torch.is_grad_enabled()
+            pixels = native[:, :3] + self.scale
+            return (pixels,)
+
+    vae = _DummyDecodeVae()
+    latent = torch.zeros(1, 128, 4, 4, dtype=torch.float32, requires_grad=True)
+    image = decode_moss_latent(vae, latent)
+
+    assert seen == {"grad_enabled": False}
+    assert isinstance(image, Image.Image)
+    assert image.size == (8, 8)

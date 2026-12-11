@@ -1,13 +1,19 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Play, RefreshCw, Square, Trash2 } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { useModelCapabilities } from "../../api/modelCapabilities";
 import { fetchMergedTrainingConfig, fetchTrainingConfigGroups, fetchTrainingPresets } from "../../api/trainingContext";
 import { QueryFeedback } from "../../components/QueryFeedback";
+import { SampleReferenceInput } from "../training-config/SampleReferenceInput";
 import { deleteImages, fetchImages, fetchImageStatus, fetchImageWeights, imageKeys, startImage, stopImage } from "./api";
-import { IMAGE_TEST_CONFIG_FIELDS, IMAGE_TEST_HISTORY_RANGES, readImageTestState, writeImageTestState, type ImageTestDraft, type ImageTestHistoryRange } from "./storage";
+import {
+  buildImageTestStartPayload, resolveImageTestConfigDefaults, resolveImageTestFamilyRules, resolveImageTestOptions, resolveImageTestQwenTask,
+} from "./familyRules";
+import {
+  IMAGE_TEST_CONFIG_FIELDS, IMAGE_TEST_HISTORY_RANGES, IMAGE_TEST_RUNTIME_DTYPES, readImageTestState, writeImageTestState,
+  type ImageTestHistoryRange, type ImageTestStringField,
+} from "./storage";
 import "../tools.css";
-
-type Draft = ImageTestDraft;
 
 export function ImageTestPage() {
   const client = useQueryClient();
@@ -16,10 +22,12 @@ export function ImageTestPage() {
   const [preset, setPreset] = useState(stored.preset);
   const [draft, setDraft] = useState(stored.draft);
   const [days, setDays] = useState<ImageTestHistoryRange>(stored.history_range);
-  const protectedFields = useRef(new Set<keyof Draft>(stored.dirty_fields));
+  const protectedFields = useRef(new Set(stored.dirty_fields));
   const forceGpuRefresh = useRef(false);
   const [notice, setNotice] = useState("");
+  const [refBusy, setRefBusy] = useState(false);
   const wasRunning = useRef(false);
+  const capabilities = useModelCapabilities();
   const groups = useQuery({ queryKey: ["image-test", "configs"], queryFn: ({ signal }) => fetchTrainingConfigGroups(signal), retry: false });
   const presets = useQuery({ queryKey: ["image-test", "presets"], queryFn: ({ signal }) => fetchTrainingPresets(signal), retry: false });
   const files = groups.data?.flatMap((group) => group.files).filter((file) => file.trainable !== false) || [];
@@ -37,31 +45,28 @@ export function ImageTestPage() {
   }
   const selected = files.find((item) => item.path === filePath);
   const config = useQuery({ queryKey: ["image-test", "config", filePath, preset], queryFn: ({ signal }) => fetchMergedTrainingConfig(selected!, preset, signal), enabled: Boolean(selected), retry: false });
-  const family = String(config.data?.model_family || "anima").toLowerCase();
+  const family = config.data?.model_family || "anima";
+  const rules = useMemo(() => resolveImageTestFamilyRules(family, capabilities.data?.items), [family, capabilities.data?.items]);
+  const { normalizedFamily } = rules;
+  const effectiveOptions = resolveImageTestOptions(draft, rules);
+  const runtimeDtypes = rules.requiresBf16 ? ["bf16"] : IMAGE_TEST_RUNTIME_DTYPES;
+  const effectiveQwenTask = resolveImageTestQwenTask(draft.qwen_image_2_1_task);
+  const isReferenceEdit = rules.supportsReferenceEdit && effectiveQwenTask === "edit";
+  const referenceIssue = !isReferenceEdit ? ""
+    : refBusy ? "请先完成参考图载入。"
+    : !draft.reference_images.length ? "参考图编辑至少需要一张参考图。"
+    : draft.reference_images.length > rules.maxReferences ? `参考图最多 ${rules.maxReferences} 张。` : "";
   useEffect(() => {
-    const value = config.data;
-    if (!value) return;
-    const resolution = Number(value.resolution) > 0 ? String(value.resolution) : "1024";
-    const nextFamily = String(value.model_family || "anima").toLowerCase();
-    const sampler = String(value.sample_sampler || "euler").toLowerCase();
-    const attention = String(value.attn_mode || "flash").toLowerCase();
-    const precision = String(value.precision_preference || "bf16").toLowerCase();
-    const values: Partial<Draft> = {
-      width: resolution, height: resolution,
-      infer_steps: String(value.sample_steps ?? value.infer_steps ?? 28),
-      guidance_scale: String(value.guidance_scale ?? value.cfg_scale ?? 4),
-      sampler: nextFamily === "krea2_raw" ? "euler" : ["euler", "er_sde", "lcm"].includes(sampler) ? sampler : "euler",
-      attn_mode: nextFamily === "krea2_raw" ? (["flash", "torch"].includes(attention) ? attention : "torch") : (["flash", "torch", "sdpa", "sageattn", "flex", "xformers"].includes(attention) ? attention : "flash"),
-      runtime_dtype: ["bf16", "fp16", "fp32"].includes(precision) ? precision : "bf16",
-    };
+    if (!config.data) return;
+    const values = resolveImageTestConfigDefaults(config.data, rules);
     setDraft((current) => {
       const next = { ...current };
-      for (const [key, nextValue] of Object.entries(values) as [keyof Draft, string][]) {
-        if (!protectedFields.current.has(key)) next[key] = nextValue;
+      for (const key of Object.keys(values) as (keyof typeof values)[]) {
+        if (!protectedFields.current.has(key)) next[key] = values[key];
       }
       return next;
     });
-  }, [config.data]);
+  }, [config.data, rules]);
   const status = useQuery({ queryKey: imageKeys.status, queryFn: ({ signal }) => fetchImageStatus(signal), refetchInterval: (query) => query.state.data?.running ? 3000 : false, retry: false });
   useEffect(() => {
     if (!status.data) return;
@@ -77,7 +82,7 @@ export function ImageTestPage() {
   useEffect(() => {
     writeImageTestState({ file_path: filePath, preset, draft, history_range: days, dirty_fields: [...protectedFields.current] });
   }, [filePath, preset, draft, days]);
-  function update(key: keyof Draft, value: string) {
+  function update(key: ImageTestStringField, value: string) {
     protectedFields.current.add(key);
     setDraft((current) => ({ ...current, [key]: value }));
   }
@@ -86,10 +91,12 @@ export function ImageTestPage() {
   const start = useMutation({ mutationFn: startImage, retry: false, onSuccess: async () => { setNotice("生图测试已启动"); await client.invalidateQueries({ queryKey: imageKeys.status }); } });
   const stop = useMutation({ mutationFn: stopImage, retry: false, onSuccess: async () => { setNotice("停止请求已发送"); await client.invalidateQueries({ queryKey: imageKeys.status }); } });
   const remove = useMutation({ mutationFn: deleteImages, retry: false, onSuccess: async (result) => { setNotice(`已删除 ${result.deleted_count} 张图片`); await Promise.all([client.invalidateQueries({ queryKey: imageKeys.images(days) }), client.invalidateQueries({ queryKey: imageKeys.status })]); } });
+  const startBlocked = !config.data || Boolean(config.error) || Boolean(status.error) || status.data?.running
+    || gpuBlocked || Boolean(referenceIssue) || start.isPending;
   function submit(event: React.FormEvent) {
     event.preventDefault(); setNotice("");
-    if (!config.data || !selected || status.error || status.data?.running || gpuBlocked || !draft.prompt.trim()) return;
-    start.mutate({ ...draft, flow_shift: family === "krea2_raw" ? "" : String(config.data.flow_shift ?? 1), sampler: family === "krea2_raw" ? "euler" : draft.sampler, attn_mode: family === "krea2_raw" && !["flash", "torch"].includes(draft.attn_mode) ? "flash" : draft.attn_mode, config: config.data });
+    if (!config.data || !selected || startBlocked || !draft.prompt.trim()) return;
+    start.mutate(buildImageTestStartPayload(draft, config.data, normalizedFamily, rules));
   }
   return <main className="tool-page">
     <header className="tool-heading"><div><h1>生图测试</h1><p>独立推理任务</p></div><button type="button" onClick={refresh} disabled={status.isFetching || images.isFetching}><RefreshCw size={16} />刷新</button></header>
@@ -108,13 +115,25 @@ export function ImageTestPage() {
         <label className="tool-field tool-field-wide">正向提示词<textarea rows={3} value={draft.prompt} onChange={(event) => update("prompt", event.target.value)} required /></label>
         <label className="tool-field tool-field-wide">负向提示词<textarea rows={2} value={draft.negative_prompt} onChange={(event) => update("negative_prompt", event.target.value)} /></label>
         {([ ["width", "宽度"], ["height", "高度"], ["infer_steps", "采样步数"], ["guidance_scale", "CFG"], ["seed", "种子"], ["lora_multiplier", "LoRA 强度"] ] as const).map(([key, label]) => <label className="tool-field" key={key}>{label}<input type="number" min={key === "seed" ? undefined : 0} step={["guidance_scale", "lora_multiplier"].includes(key) ? "0.1" : "1"} value={draft[key]} onChange={(event) => update(key, event.target.value)} /></label>)}
-        <label className="tool-field">采样器<select value={family === "krea2_raw" ? "euler" : draft.sampler} disabled={family === "krea2_raw"} onChange={(event) => update("sampler", event.target.value)}>{["euler", "er_sde", "lcm"].map((value) => <option key={value} value={value}>{value}</option>)}</select></label>
-        <label className="tool-field">注意力后端<select value={draft.attn_mode} onChange={(event) => update("attn_mode", event.target.value)}>{(family === "krea2_raw" ? ["flash", "torch"] : ["flash", "torch", "sdpa", "sageattn", "flex", "xformers"]).map((value) => <option key={value}>{value}</option>)}</select></label>
-        <label className="tool-field">推理精度<select value={draft.runtime_dtype} onChange={(event) => update("runtime_dtype", event.target.value)}>{["bf16", "fp16", "fp32"].map((value) => <option key={value}>{value}</option>)}</select></label>
-        <label className="tool-field">文本编码器精度<select value={draft.text_encoder_dtype} onChange={(event) => update("text_encoder_dtype", event.target.value)}>{["same", "bf16", "fp16", "fp32"].map((value) => <option key={value}>{value}</option>)}</select></label>
+        <label className="tool-field">采样器<select value={effectiveOptions.sampler} disabled={rules.samplers.length <= 1} onChange={(event) => update("sampler", event.target.value)}>{rules.samplers.map((value) => <option key={value}>{value}</option>)}</select></label>
+        <label className="tool-field">注意力后端<select value={effectiveOptions.attn_mode} onChange={(event) => update("attn_mode", event.target.value)}>{rules.attentionModes.map((value) => <option key={value}>{value}</option>)}</select></label>
+        <label className="tool-field">推理精度<select value={effectiveOptions.runtime_dtype} disabled={runtimeDtypes.length <= 1} onChange={(event) => update("runtime_dtype", event.target.value)}>{runtimeDtypes.map((value) => <option key={value}>{value}</option>)}</select></label>
+        <label className="tool-field">文本编码器精度<select value={effectiveOptions.text_encoder_dtype} onChange={(event) => update("text_encoder_dtype", event.target.value)}>{rules.supportedTextEncoderDtypes.map((value) => <option key={value}>{value}</option>)}</select></label>
+        {rules.supportsReferenceEdit && <label className="tool-field">Qwen 任务<select value={effectiveQwenTask} onChange={(event) => update("qwen_image_2_1_task", event.target.value)}>
+          <option value="t2i">文生图</option><option value="edit">参考图编辑</option>
+        </select></label>}
+        {isReferenceEdit && <div className="tool-field-wide">
+          <SampleReferenceInput value={draft.reference_images} disabled={Boolean(status.data?.running)}
+            onChange={(paths) => setDraft((current) => ({ ...current, reference_images: paths }))}
+            onBusyChange={setRefBusy} maxReferences={rules.maxReferences} />
+          {referenceIssue && <p role="alert" className="tool-error">{referenceIssue}</p>}
+        </div>}
+        {normalizedFamily === "moss_image" && <label className="tool-field">MOSS 文本编码器精度<select value={draft.moss_te_quantization} onChange={(event) => update("moss_te_quantization", event.target.value)}>
+          <option>nf4</option><option>bf16</option>
+        </select></label>}
         <label className="tool-field">GPU<select value={draft.gpu_index} onChange={(event) => update("gpu_index", event.target.value)}><option value="">自动</option>{draft.gpu_index && !selectedGpuExists && <option value={draft.gpu_index}>GPU {draft.gpu_index}（不可用）</option>}{gpus.data?.gpus?.map((gpu, index) => <option key={index} value={String(gpu.index ?? index)}>{String(gpu.name || `GPU ${index}`)}</option>)}</select></label>
-        <label className="tool-field tool-field-wide">LoRA 权重路径<input list="image-test-weights" value={draft.weight_path} onChange={(event) => update("weight_path", event.target.value)} placeholder="可选；从列表选择或输入路径" /><datalist id="image-test-weights">{weights.data?.weights?.map((weight) => <option value={weight.abs_path || weight.file} key={weight.file}>{weight.name}</option>)}</datalist></label>
-      </div><div className="tool-row" style={{ marginTop: 16 }}><button type="submit" disabled={!config.data || Boolean(config.error) || Boolean(status.error) || status.data?.running || gpuBlocked || start.isPending}><Play size={16} />{start.isPending ? "启动中" : "开始生成"}</button><button type="button" disabled={!status.data?.running || stop.isPending} onClick={() => stop.mutate()}><Square size={16} />停止</button></div>
+        <label className="tool-field tool-field-wide">LoRA 权重路径<input list="image-test-weights" disabled={!rules.supportsLora} value={rules.supportsLora ? draft.weight_path : ""} onChange={(event) => update("weight_path", event.target.value)} placeholder={rules.supportsLora ? "可选；从列表选择或输入路径" : "MOSS-Image 暂不支持加载 LoRA"} /><datalist id="image-test-weights">{weights.data?.weights?.map((weight) => <option value={weight.abs_path || weight.file} key={weight.file}>{weight.name}</option>)}</datalist></label>
+      </div><div className="tool-row" style={{ marginTop: 16 }}><button type="submit" disabled={startBlocked}><Play size={16} />{start.isPending ? "启动中" : "开始生成"}</button><button type="button" disabled={!status.data?.running || stop.isPending} onClick={() => stop.mutate()}><Square size={16} />停止</button></div>
       {(gpus.error || gpus.data?.stale) && <p role="alert" className="tool-error">GPU 列表读取失败：{gpus.error?.message || "采样未更新"} <button type="button" disabled={gpus.isFetching} onClick={() => void refreshGpus()}>重试</button></p>}{gpuBlocked && !gpus.error && <p role="alert" className="tool-error">GPU 状态未验证或所选 GPU 不可用；请刷新 GPU 列表后选择有效 GPU 或自动模式。</p>}
       {config.error && <p role="alert" className="tool-error">配置读取失败：{config.error.message}</p>}{groups.error && <p role="alert" className="tool-error">配置列表读取失败：{groups.error.message}</p>}
     </form></section>

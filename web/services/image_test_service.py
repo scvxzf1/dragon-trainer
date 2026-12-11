@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 from library.env import anima_home, normalize_model_family, resolve_model_family
-from library.models.family_registry import get_model_family_spec
+from library.models.family_registry import ModelFamilySpec, get_model_family_spec
 
 import asyncio
 from collections import deque
 from datetime import datetime
+import math
 import os
 from pathlib import Path
 import stat as stat_module
@@ -241,13 +242,23 @@ def _normalize_image_test_request(
             f"{family_spec.display_name} 推理不支持采样器 {sampler!r}；"
             f"当前仅支持 {supported}"
         )
-    if family_spec.automatic_flow_shift:
-        if raw_flow_shift not in (None, "") and abs(
-            flow_shift - family_spec.image_test_flow_shift_default
-        ) > 1e-9:
-            raise ValueError(
-                f"{family_spec.display_name} 使用自动 mu shift；请勿设置 Anima Flow Shift"
-            )
+    if family_spec.automatic_flow_shift and not math.isclose(
+        flow_shift, family_spec.image_test_flow_shift_default, rel_tol=0.0, abs_tol=1e-9
+    ):
+        raise ValueError(
+            f"{family_spec.display_name} 使用自动 mu shift；请勿设置 Anima Flow Shift"
+        )
+    weight_path_raw = str(payload.get("weight_path") or "").strip()
+    family_options = _normalize_image_test_family_options(
+        payload,
+        cfg,
+        family_spec,
+        runtime_dtype=runtime_dtype,
+        text_encoder_dtype=text_encoder_dtype,
+        width=width,
+        height=height,
+        weight_path=weight_path_raw,
+    )
     if attn_mode not in family_spec.supported_attention_modes:
         raise ValueError(
             f"{family_spec.display_name} 注意力后端不支持 {attn_mode!r}"
@@ -272,7 +283,6 @@ def _normalize_image_test_request(
         payload.get("gpu_index"),
         available_gpus=available_gpus,
     )
-    weight_path_raw = str(payload.get("weight_path") or "").strip()
     weight_path = str(_resolve_image_test_weight_path(weight_path_raw, app=app)) if weight_path_raw else ""
     anima_selective_lora = _normalize_bool(payload.get("anima_selective_lora"))
     anima_selective_preset = normalize_anima_selective_preset(
@@ -350,7 +360,128 @@ def _normalize_image_test_request(
             or resolve_image_test_save_root()
         ),
         "config": cfg,
+        **family_options,
     }
+
+
+def _normalize_image_test_family_options(
+    payload: dict[str, Any],
+    cfg: dict[str, Any],
+    family_spec: ModelFamilySpec,
+    *,
+    runtime_dtype: str,
+    text_encoder_dtype: str,
+    width: int,
+    height: int,
+    weight_path: str,
+) -> dict[str, Any]:
+    if "qwen_reference" in family_spec.supported_inference_option_groups:
+        return _normalize_qwen_image_test_options(
+            payload, cfg, family_spec, runtime_dtype=runtime_dtype, width=width, height=height
+        )
+    if (
+        str(payload.get("reference_image") or "").strip()
+        or payload.get("reference_images")
+        or str(payload.get("qwen_image_2_1_task") or "").strip().lower() == "edit"
+    ):
+        raise ValueError(f"{family_spec.display_name} 暂不支持参考图编辑推理")
+    if family_spec.name == "moss_image":
+        return _normalize_moss_image_test_options(
+            payload,
+            cfg,
+            runtime_dtype=runtime_dtype,
+            text_encoder_dtype=text_encoder_dtype,
+            width=width,
+            height=height,
+            weight_path=weight_path,
+        )
+    return {}
+
+
+def _parse_image_test_references(payload: dict[str, Any]) -> list[str]:
+    reference = payload.get("reference_image")
+    if reference is not None and not isinstance(reference, str):
+        raise ValueError("reference_image 须为参考图路径字符串")
+    reference = (reference or "").strip()
+    references = payload.get("reference_images", [])
+    if reference and references:
+        raise ValueError("reference_image 与 reference_images 不能同时设置")
+    if not isinstance(references, list) or any(
+        not isinstance(path, str) or not path.strip() for path in references
+    ):
+        raise ValueError("reference_images 须为参考图路径列表，且每项为非空字符串")
+    return [reference] if reference else references
+
+
+def _normalize_qwen_image_test_options(
+    payload: dict[str, Any],
+    cfg: dict[str, Any],
+    family_spec: ModelFamilySpec,
+    *,
+    runtime_dtype: str,
+    width: int,
+    height: int,
+) -> dict[str, Any]:
+    task = _normalize_choice(
+        payload.get("qwen_image_2_1_task") or cfg.get("qwen_image_2_1_task") or "t2i",
+        {"t2i", "edit"},
+        "Qwen Image 2.1 任务",
+    )
+    references = _parse_image_test_references(payload)
+    if runtime_dtype != "bf16":
+        raise ValueError("Qwen Image 2.1 生图测试仅支持 bf16 推理精度")
+    if width % 32 or height % 32:
+        raise ValueError("Qwen Image 2.1 分辨率必须为 32 的倍数")
+
+    options: dict[str, Any] = {"qwen_image_2_1_task": task}
+    if task == "t2i":
+        if references:
+            raise ValueError("Qwen Image 2.1 文生图模式不能携带参考图")
+        return options
+    if not references:
+        raise ValueError("Qwen Image 2.1 Edit 需要 1–4 张参考图")
+    if len(references) > family_spec.max_preview_references:
+        raise ValueError(f"Qwen Image 2.1 Edit 最多支持 {family_spec.max_preview_references} 张参考图")
+
+    from library.training.preview_spec import read_reference, reference_path
+
+    resolved_references: list[str] = []
+    for reference in references:
+        path = reference_path(reference)
+        image = read_reference(path)
+        try:
+            resolved_references.append(str(path))
+        finally:
+            image.close()
+    options["reference_images"] = resolved_references
+    return options
+
+
+def _normalize_moss_image_test_options(
+    payload: dict[str, Any],
+    cfg: dict[str, Any],
+    *,
+    runtime_dtype: str,
+    text_encoder_dtype: str,
+    width: int,
+    height: int,
+    weight_path: str,
+) -> dict[str, str]:
+    quantization = _normalize_choice(
+        payload.get("moss_te_quantization") or cfg.get("moss_te_quantization") or "nf4",
+        {"nf4", "bf16"},
+        "MOSS-Image 文本编码器量化",
+    )
+    if weight_path:
+        raise ValueError("MOSS-Image 独立生图测试当前暂不支持加载 LoRA 权重")
+    if runtime_dtype != "bf16":
+        raise ValueError("MOSS-Image 生图测试仅支持 bf16 推理精度")
+    effective_text_encoder_dtype = runtime_dtype if text_encoder_dtype == "same" else text_encoder_dtype
+    if effective_text_encoder_dtype != "bf16":
+        raise ValueError("MOSS-Image 文本编码器仅支持 bf16 计算精度")
+    if width % 16 or height % 16:
+        raise ValueError("MOSS-Image 分辨率必须为 16 的倍数")
+    return {"moss_te_quantization": quantization}
 
 
 def _resolve_image_test_model_family(cfg: dict[str, Any]) -> str:
@@ -739,6 +870,24 @@ def _build_generation_env(request: dict[str, Any]) -> dict[str, str]:
 
 def _build_generation_command(request: dict[str, Any]) -> list[str]:
     cfg = request["config"]
+    model_family = request["model_family"]
+    extra_argv = [
+        "--runtime_dtype",
+        request["runtime_dtype"],
+        "--text_encoder_dtype",
+        request["text_encoder_dtype"],
+        "--model_family",
+        model_family,
+        *_build_selective_lora_argv(request),
+    ]
+    if model_family == "qwen_image_2_1":
+        task = request["qwen_image_2_1_task"]
+        extra_argv.extend(["--qwen_image_2_1_task", task])
+        if task == "edit":
+            extra_argv.extend(["--reference_images", *request["reference_images"]])
+    elif model_family == "moss_image":
+        extra_argv.extend(["--moss_te_quantization", request["moss_te_quantization"]])
+
     generation_request = GenerationRequest(
         prompt=request["prompt"],
         negative_prompt=request["negative_prompt"],
@@ -756,15 +905,7 @@ def _build_generation_command(request: dict[str, Any]) -> list[str]:
         device=request["device"],
         attn_mode=request["attn_mode"],
         save_path=request["save_path"],
-        extra_argv=[
-            "--runtime_dtype",
-            request["runtime_dtype"],
-            "--text_encoder_dtype",
-            request["text_encoder_dtype"],
-            "--model_family",
-            request["model_family"],
-            *_build_selective_lora_argv(request),
-        ],
+        extra_argv=extra_argv,
     )
     return [
         resolve_web_python_executable(),
@@ -784,6 +925,7 @@ def _request_summary(request: dict[str, Any]) -> dict[str, Any]:
         "flow_shift": request["flow_shift"],
         "sampler": request["sampler"],
         "attn_mode": request["attn_mode"],
+        "model_family": request["model_family"],
         "runtime_dtype": request["runtime_dtype"],
         "text_encoder_dtype": request["text_encoder_dtype"],
         "device": request["device"],
@@ -800,6 +942,11 @@ def _request_summary(request: dict[str, Any]) -> dict[str, Any]:
         "anima_selective_block_strengths": {
             block: request["anima_selective_block_strengths"].get(block, 0.0)
             for block in request["anima_selective_blocks"]
+        },
+        **{
+            key: request[key]
+            for key in ("qwen_image_2_1_task", "reference_images", "moss_te_quantization")
+            if key in request
         },
     }
 

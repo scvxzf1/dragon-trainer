@@ -10,6 +10,12 @@ export type ModelCapability = {
   plain_lora_only?: boolean;
   supported_preview_tasks?: string[];
   max_preview_references?: number;
+  supported_inference_modes?: string[];
+  supported_inference_samplers?: string[];
+  supported_attention_modes?: string[];
+  image_test_flow_shift_default?: number;
+  automatic_flow_shift?: boolean;
+  flash_runtime_dtypes?: string[] | null;
 };
 
 export function useModelCapabilities(enabled = true) {
