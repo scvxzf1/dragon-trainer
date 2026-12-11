@@ -104,12 +104,10 @@ def flash_attn_device_supported(
 ) -> bool:
     """Return whether the installed Flash build can run on the target/current GPU.
 
-    The dtype/provider checks below only prove that a Python provider exists.
-    A wheel built for Ampere+ still imports on Turing and then raises
-    "FlashAttention only supports Ampere GPUs or newer" at kernel launch, so
-    callers that only know a dtype need this guard to fall back to SDPA instead
-    of crashing mid-forward. The bundled V100 provider targets sm_70, so it is
-    the one pre-Ampere build this dispatch treats as usable.
+    An importable provider can still fail at kernel launch on an unsupported
+    GPU. For the bundled V100 provider, only Volta (7, 0) (sm_70) is supported.
+    With that provider, return False on Turing (sm_75) and Ampere+ (sm_80+) so
+    callers can fall back to SDPA. The standard provider requires Ampere or newer.
     """
     if not torch.cuda.is_available():
         return False
@@ -118,13 +116,13 @@ def flash_attn_device_supported(
             dev = torch.device(device) if not isinstance(device, torch.device) else device
             if dev.type != "cuda":
                 return False
-            major, _minor = torch.cuda.get_device_capability(dev)
+            major, minor = torch.cuda.get_device_capability(dev)
         else:
-            major, _minor = torch.cuda.get_device_capability()
+            major, minor = torch.cuda.get_device_capability()
     except (RuntimeError, AssertionError, ValueError):
         return False
     if flash_attn_v100_provider:
-        return major >= 7
+        return (major, minor) == (7, 0)
     return major >= 8
 
 

@@ -210,7 +210,11 @@ def test_flash_availability_requires_supported_device(monkeypatch):
     assert attention_dispatch.flash_attn_available_for_dtype(torch.float16)
 
 
-def test_v100_provider_keeps_pre_ampere_support(monkeypatch):
+@pytest.mark.parametrize(
+    ("capability", "supported"),
+    [((7, 0), True), ((7, 5), False), ((8, 0), False), ((8, 6), False)],
+)
+def test_v100_provider_only_supports_volta(monkeypatch, capability, supported):
     from networks import attention_dispatch
 
     monkeypatch.setattr(attention_dispatch, "flash_attn_func", object())
@@ -218,9 +222,11 @@ def test_v100_provider_keeps_pre_ampere_support(monkeypatch):
     monkeypatch.setattr(attention_dispatch, "flash_attn_v100_provider", True)
     monkeypatch.setattr(attention_dispatch.torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(
-        attention_dispatch.torch.cuda, "get_device_capability", lambda *a, **k: (7, 0)
+        attention_dispatch.torch.cuda, "get_device_capability", lambda *args, **kwargs: capability
     )
-    assert attention_dispatch.flash_attn_device_supported()
+    assert attention_dispatch.flash_attn_device_supported() is supported
+    assert attention_dispatch.flash_attn_available_for_dtype(torch.float16) is supported
+    assert attention_dispatch.flash_attn_supports_outer_dtype(torch.bfloat16) is supported
 
 
 def test_v100_outer_bf16_bridge_preserves_attention_scale():
