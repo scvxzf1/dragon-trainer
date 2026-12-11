@@ -60,6 +60,18 @@ def _is_frozen_linear(layer: nn.Linear, min_features: int) -> bool:
     )
 
 
+def _uses_block_swap(model: nn.Module) -> bool:
+    if not getattr(model, "blocks_to_swap", 0):
+        return False
+    offloader = getattr(model, "offloader", None)
+    if offloader is not None:
+        if offloader.transfer_dtype != "bf16":
+            raise ValueError("Jetfire block swap requires block_swap_transfer_dtype=bf16")
+        if offloader._cpu_weight_masters is not None:
+            raise RuntimeError("Pack Jetfire weights before block swap prepares its CPU masters")
+    return True
+
+
 def _pack_frozen_weight(
     weight: torch.Tensor, scale_format: str, pack_device: torch.device | str | None,
 ) -> PackedBlockInt8Matrix:
@@ -69,17 +81,16 @@ def _pack_frozen_weight(
         payload = pack_reference_to_triton(quantize_block_int8_2d(source, scale_format=scale_format))
     else:
         payload = triton_quantize_block_int8_2d(source, scale_format=scale_format)
-    if payload.codes.device == weight.device:
-        return payload
-    return PackedBlockInt8Matrix(
-        payload.shape, payload.codes.to(weight.device), payload.scales.to(weight.device), scale_format,
-    )
+    return payload.to(weight.device)
 
 
-def _replace_layer(layer: nn.Linear, scale_format: str, mode: str, backward_scale_format: str, pack_device):
+def _replace_layer(
+    layer: nn.Linear, scale_format: str, mode: str, backward_scale_format: str, pack_device, *, block_swap: bool,
+):
     payload = _pack_frozen_weight(layer.weight, scale_format, pack_device)
     replacement = JetfireTritonLinear(
         payload, layer.bias, scale_format=scale_format, mode=mode, backward_scale_format=backward_scale_format,
+        block_swap=block_swap,
     )
     replacement.compute_dtype = layer.weight.dtype
     return replacement.train(layer.training)
@@ -106,6 +117,7 @@ def replace_linear_with_jetfire_triton(
     """
     _scale_dtype(scale_format)
     _check_backward_options(mode, backward_scale_format)
+    block_swap = _uses_block_swap(root_module)
     include, exclude = _patterns(include_patterns), _patterns(exclude_patterns)
     converted = skipped = original_bytes = packed_bytes = 0
     for paths in _linear_aliases(root_module):
@@ -118,7 +130,9 @@ def replace_linear_with_jetfire_triton(
         ):
             skipped += 1
             continue
-        replacement = _replace_layer(layer, scale_format, mode, backward_scale_format, pack_device)
+        replacement = _replace_layer(
+            layer, scale_format, mode, backward_scale_format, pack_device, block_swap=block_swap,
+        )
         for name in paths:
             root_module.set_submodule(name, replacement)
         converted += 1

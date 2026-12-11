@@ -7,6 +7,7 @@ from dataclasses import dataclass
 import torch
 from torch import nn
 
+from library.runtime.block_swap_payload import BlockSwapManagedTensor
 from library.runtime.convrot.checks import is_dora_module, raise_if_compiled
 from library.runtime.convrot.free_base import free_linear_weight_storage
 
@@ -14,11 +15,16 @@ from .jetfire_runtime import (
     _is_frozen_linear,
     _linear_aliases,
     _pack_frozen_weight,
+    _uses_block_swap,
     replace_linear_with_jetfire_triton,
 )
 from .jetfire_triton import (
     PackedBlockInt8Matrix,
+    _SWAP_BIAS,
+    _SWAP_CODES,
+    _SWAP_SCALE_BITS,
     _check_backward_options,
+    _packed_for_input,
     _scale_dtype,
     jetfire_triton_linear,
 )
@@ -93,21 +99,26 @@ def _loras_by_linear(network: nn.Module) -> dict[int, list[nn.Module]]:
 
 
 def _make_base_forward(
-    layer: nn.Linear, scale_format: str, mode: str, backward_scale_format: str,
+    layer: nn.Linear, scale_format: str, mode: str, backward_scale_format: str, *, block_swap: bool = False,
 ):
     shape = (layer.out_features, layer.in_features)
 
+    def pack() -> PackedBlockInt8Matrix:
+        if block_swap:
+            codes = getattr(layer, _SWAP_CODES).weight
+            scale_bits = getattr(layer, _SWAP_SCALE_BITS).weight
+        else:
+            codes, scale_bits = layer._jetfire_codes, layer._jetfire_scale_bits
+        scales = scale_bits.view(torch.float32) if scale_format == "fp32" else scale_bits
+        return PackedBlockInt8Matrix._from_trusted(shape, codes, scales, scale_format)
+
     def forward(inputs: torch.Tensor) -> torch.Tensor:
         device = inputs.device
-        codes, scale_bits, bias = layer._jetfire_codes, layer._jetfire_scale_bits, layer.bias
-        if codes.device != device:
-            codes = codes.to(device=device)
-        if scale_bits.device != device:
-            scale_bits = scale_bits.to(device=device)
+        packed = _packed_for_input(layer, pack, device)
+        bias_payload = layer._modules.get(_SWAP_BIAS)
+        bias = bias_payload.weight if bias_payload is not None else layer.bias
         if bias is not None and bias.device != device:
             bias = bias.to(device=device)
-        scales = scale_bits.view(torch.float32) if scale_format == "fp32" else scale_bits
-        packed = PackedBlockInt8Matrix._from_trusted(shape, codes, scales, scale_format)
         return jetfire_triton_linear(
             inputs, None, bias,
             scale_format=scale_format, prequantized_weight=packed, mode=mode,
@@ -117,12 +128,19 @@ def _make_base_forward(
     return forward
 
 
-def _patch_lora_base(layer, loras, *, mode, scale_format, backward_scale_format, pack_device):
+def _patch_lora_base(layer, loras, *, mode, scale_format, backward_scale_format, pack_device, block_swap):
     packed = _pack_frozen_weight(layer.weight, scale_format, pack_device)
     scale_bits = packed.scales.view(torch.int32) if scale_format == "fp32" else packed.scales
-    layer.register_buffer("_jetfire_codes", packed.codes, persistent=False)
-    layer.register_buffer("_jetfire_scale_bits", scale_bits, persistent=False)
-    base_forward = _make_base_forward(layer, scale_format, mode, backward_scale_format)
+    if block_swap:
+        layer.add_module(_SWAP_CODES, BlockSwapManagedTensor(packed.codes))
+        layer.add_module(_SWAP_SCALE_BITS, BlockSwapManagedTensor(scale_bits))
+        if layer.bias is not None:
+            layer.add_module(_SWAP_BIAS, BlockSwapManagedTensor(layer.bias))
+            layer.bias = None
+    else:
+        layer.register_buffer("_jetfire_codes", packed.codes, persistent=False)
+        layer.register_buffer("_jetfire_scale_bits", scale_bits, persistent=False)
+    base_forward = _make_base_forward(layer, scale_format, mode, backward_scale_format, block_swap=block_swap)
     adapter_ids = {id(lora) for lora in loras}
     for lora in loras:
         if id(_org_forward_owner(lora)) not in adapter_ids:
@@ -147,6 +165,7 @@ def apply_jetfire_to_training_model(
 
     Unpatched aliases must all match the selected scope. Stacked adapters
     keep their call chain, with the shared base projection packed only once.
+    With block swap, install the carriers before the offloader captures masters.
     """
     _check_backward_options(mode, backward_scale_format)
     _scale_dtype(scale_format)
@@ -154,6 +173,7 @@ def apply_jetfire_to_training_model(
         raise ValueError(f"scope must be main_blocks, mlp or all, got {scope!r}")
     raise_if_compiled(unet, context="Jetfire")
     raise_if_compiled(network, context="Jetfire")
+    block_swap = _uses_block_swap(unet)
     loras_by_linear = _loras_by_linear(network)
 
     aliases = tuple(_linear_aliases(unet))
@@ -171,7 +191,7 @@ def apply_jetfire_to_training_model(
             continue
         freed, packed = _patch_lora_base(
             layer, loras, mode=mode, scale_format=scale_format,
-            backward_scale_format=backward_scale_format, pack_device=pack_device,
+            backward_scale_format=backward_scale_format, pack_device=pack_device, block_swap=block_swap,
         )
         lora_patched += len(loras)
         patched_bases += 1

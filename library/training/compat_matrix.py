@@ -1036,11 +1036,11 @@ def _check_jetfire_compat(
             "base_compute=w8a8_jetfire is incompatible with block_swap_transfer_dtype=int8. "
             "Use block_swap_transfer_dtype=bf16 with Jetfire.",
         )
-    if block_swap_enabled:
-        out.warning(
-            "jetfire_block_swap", "blocks_to_swap",
-            "Jetfire with blocks_to_swap>0 is unverified. Packed weight buffers may stay "
-            "resident on the training device and may not provide the expected swap savings.",
+    if block_swap_enabled and transfer_dtype in {"fp8_e4m3", "float8_e4m3", "float8_e4m3fn", "e4m3"}:
+        out.error(
+            "jetfire_block_swap_fp8_mutex", "block_swap_transfer_dtype",
+            "FP8 block-swap transfer would alter Jetfire's packed codes and scale bits. "
+            "Use block_swap_transfer_dtype=bf16 with Jetfire.",
         )
     if torch_compile:
         out.warning(

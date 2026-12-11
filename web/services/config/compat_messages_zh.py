@@ -25,6 +25,10 @@ STATIC_COMPAT_MESSAGES_ZH: dict[str, str] = {
     "jetfire_block_swap_int8_mutex": (
         "W8A8 Jetfire 与 block_swap_transfer_dtype=int8 互斥；请改用 block_swap_transfer_dtype=bf16。"
     ),
+    "jetfire_block_swap_fp8_mutex": (
+        "W8A8 Jetfire 与 FP8 block-swap 传输互斥（FP8 转换会破坏已打包的 INT8 编码与尺度位型）；"
+        "请改用 block_swap_transfer_dtype=bf16。"
+    ),
     "jetfire_block_swap": (
         "Jetfire 与 blocks_to_swap > 0 的组合尚未验收；打包权重可能常驻训练设备，"
         "无法达到预期的显存节省。"

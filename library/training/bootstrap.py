@@ -23,6 +23,7 @@ import torch
 from library.config import loader as config_util
 from library.config.io import load_dataset_config_from_base
 from library.config.loader import BlueprintGenerator, ConfigSanitizer
+from library.config.normalize import normalize_base_compute
 from library.datasets import (
     collator_class,
     load_arbitrary_dataset,
@@ -475,9 +476,11 @@ class TrainingBootstrap:
 
     @staticmethod
     def maybe_apply_jetfire_base(args, network, *, unet=None, accelerator=None) -> bool:
-        """Attach Jetfire after adapter apply/load, before projection packing or compile."""
-        from library.runtime.convrot.checks import normalize_base_compute
+        """Attach Jetfire after adapter apply/load, before offloader master capture.
 
+        The accelerator device is temporary packing workspace. Packed weights
+        return to the source device until accelerator preparation places blocks.
+        """
         if normalize_base_compute(getattr(args, "base_compute", "bf16")) != "w8a8_jetfire":
             return False
 
@@ -1197,7 +1200,10 @@ class TrainingBootstrap:
             if t_enc.device.type != "cpu" and trainer.cast_text_encoder(args):
                 t_enc.to(dtype=te_weight_dtype)
 
-        if train_unet:
+        if train_unet or (
+            getattr(unet, "blocks_to_swap", 0)
+            and normalize_base_compute(getattr(args, "base_compute", "bf16")) == "w8a8_jetfire"
+        ):
             unet = trainer.prepare_unet_with_accelerator(args, accelerator, unet)
         else:
             unet.to(

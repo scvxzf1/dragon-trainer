@@ -191,6 +191,18 @@ def test_jetfire_web_preflight_accepts_eager_without_swap(tmp_path, monkeypatch,
     }.intersection((*JETFIRE_VALUES, "blocks_to_swap", "torch_compile", "block_swap_transfer_dtype"))
 
 
+@pytest.mark.parametrize("family", list(MODEL_FAMILY_REGISTRY))
+def test_jetfire_web_preflight_accepts_eager_with_native_swap(tmp_path, monkeypatch, family):
+    _, result = _web_preflight(
+        tmp_path, monkeypatch, model_family=family, blocks_to_swap=2,
+        gradient_checkpointing=True, block_swap_transfer_dtype="bf16",
+    )
+    assert result["ok"], result["errors"]
+    assert not {"blocks_to_swap", "block_swap_transfer_dtype"}.intersection(
+        item["key"] for item in result["warnings"]
+    )
+
+
 @pytest.mark.parametrize(
     ("overrides", "level", "code"),
     [
@@ -198,7 +210,7 @@ def test_jetfire_web_preflight_accepts_eager_without_swap(tmp_path, monkeypatch,
         ({"model_family": "qwen_image_2_1", "base_compute": "w8a16_convrot"}, "error", "qwen_image_2_1_base_compute"),
         ({"model_family": "moss_image", "base_compute": "w8a8_convrot"}, "error", "moss_image_base_compute"),
         ({"block_swap_transfer_dtype": "int8"}, "error", "jetfire_block_swap_int8_mutex"),
-        ({"blocks_to_swap": 2}, "warning", "jetfire_block_swap"),
+        ({"blocks_to_swap": 2, "block_swap_transfer_dtype": "fp8_e4m3"}, "error", "jetfire_block_swap_fp8_mutex"),
         ({"torch_compile": True}, "warning", "jetfire_torch_compile"),
         ({"jetfire_mode": "invalid"}, "error", "invalid_jetfire_mode"),
         ({"jetfire_scope": "invalid"}, "error", "invalid_jetfire_scope"),

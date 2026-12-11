@@ -114,21 +114,24 @@ def test_cli_defaults_and_opt_in():
 
 @pytest.mark.parametrize("family", list(MODEL_FAMILY_REGISTRY))
 @pytest.mark.parametrize("compute", ["w8a8_jetfire", "jetfire"])
-def test_jetfire_compat_allows_and_warns(family, compute):
+def test_jetfire_compat_allows_eager_swap_and_warns_for_compile(family, compute):
     supported = {name for name, spec in MODEL_FAMILY_REGISTRY.items()
                  if "w8a8_jetfire" in spec.quantization.runtime_base_compute}
     assert supported == {"anima", "krea2_raw", "z_image", "qwen_image_2_1", "moss_image"}
     config = {"model_family": family, "base_compute": compute}
     result = check_training_compat(config, cuda_available=False)
     assert result.ok and not result.warnings
+    swapped = dict(config, blocks_to_swap=2, gradient_checkpointing=True)
+    eager = check_training_compat(swapped, unverified_policy="strict", cuda_available=False)
+    assert eager.ok and not eager.warnings
     result = check_training_compat(
-        dict(config, blocks_to_swap=2, torch_compile=True, gradient_checkpointing=True),
+        dict(swapped, torch_compile=True),
         unverified_policy="strict", device_capability=(7, 5),
     )
     expected_errors = {f"{family}_torch_compile"} if family in {"z_image", "moss_image"} else set()
     assert {issue.code for issue in result.errors} == expected_errors
     assert not result.relaxed
-    assert {warning.code for warning in result.warnings} >= {"jetfire_block_swap", "jetfire_torch_compile"}
+    assert "jetfire_torch_compile" in {warning.code for warning in result.warnings}
 
 
 @pytest.mark.parametrize("transfer", ["int8", "int8_linear", "i8"])
