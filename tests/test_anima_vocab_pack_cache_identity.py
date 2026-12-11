@@ -1,7 +1,10 @@
 """CPU-only regression tests for Anima vocab-pack TE cache identity."""
 
 import os
+import sys
+from types import SimpleNamespace
 
+import pytest
 import torch
 from PIL import Image
 from safetensors import safe_open
@@ -35,6 +38,20 @@ def test_vocab_pack_digest_detects_same_size_same_mtime_edit(tmp_path):
     after = cache_identity.vocab_pack_identity(pack)
 
     assert before["sha256"] != after["sha256"]
+
+
+@pytest.mark.parametrize("over_limit", [False, True], ids=["missing", "over-limit"])
+def test_invalid_vocab_pack_records_never_match(tmp_path, over_limit):
+    pack = tmp_path / "jp_v1"
+    if over_limit:
+        pack.mkdir()
+        (pack / "tokenizer.json").touch()
+        (pack / "manifest.json").touch()
+
+    recorded = {"vocab_pack": cache_identity.vocab_pack_identity(pack, max_entries=1)}
+    expected = {"vocab_pack": cache_identity.vocab_pack_identity(pack, max_entries=1)}
+    assert recorded == expected
+    assert cache_identity.compare(recorded, expected) == "mismatch"
 
 
 def test_anima_strategy_rejects_legacy_cache_when_vocab_pack_selected(tmp_path):
@@ -122,3 +139,33 @@ def test_preprocess_reencodes_after_vocab_pack_change(tmp_path, monkeypatch):
     with safe_open(tmp_path / "cache" / "cjk_anima_te.safetensors", framework="pt") as handle:
         identity = cache_identity.read_stamp(handle.metadata())
     assert identity["vocab_pack"]["sha256"] == cache_identity.vocab_pack_identity(pack)["sha256"]
+
+
+@pytest.mark.parametrize(
+    "length_args, expected",
+    [
+        ([], (512, 512)),
+        (["--qwen3_max_token_length", "192", "--t5_max_token_length", "384"], (192, 384)),
+    ],
+)
+def test_anima_preprocess_cli_passes_token_lengths(tmp_path, monkeypatch, length_args, expected):
+    from library.anima import weights
+    from scripts.preprocess import cache_text_embeddings as cli
+
+    monkeypatch.setattr(
+        weights, "load_qwen3_text_encoder", lambda *_args, **_kwargs: (torch.nn.Identity(), object())
+    )
+    monkeypatch.setattr(weights, "load_t5_tokenizer", lambda _path: object())
+    monkeypatch.setattr(
+        sys, "argv", ["cache_text_embeddings", "--dir", str(tmp_path), "--qwen3", "unused", *length_args]
+    )
+    lengths = []
+
+    def cache_embeddings(_data_dir, tokenize_strategy, *_args, **_kwargs):
+        lengths.append((tokenize_strategy.qwen3_max_length, tokenize_strategy.t5_max_length))
+        return SimpleNamespace(written=0, skipped=0)
+
+    monkeypatch.setattr(cli, "cache_text_embeddings", cache_embeddings)
+    cli.main()
+
+    assert lengths == [expected]

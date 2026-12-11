@@ -312,7 +312,7 @@ def test_preflight_matrix_matches_design():
 
     # 场景 3：非 Krea-2 开 krea2_attn_fp16 → warning（该族从不走 Krea-2 attention）。
     result = _compat_result(
-        {"model_family": "anima", "base_compute": "nf4", "krea2_attn_fp16": True},
+        {"model_family": "anima", "base_compute": "bf16", "krea2_attn_fp16": True},
         cuda_available=True,
         device_capability=SM70,
     )

@@ -35,6 +35,11 @@ from library.inference.sampler_context import SamplerSideChannels
 logger = logging.getLogger(__name__)
 
 
+def _anima_flow_shift(args) -> float:
+    flow_shift = getattr(args, "flow_shift", None)
+    return 3.0 if flow_shift is None else flow_shift
+
+
 def _build_cns_recolorer(args):
     """Build CNS noise recoloring for er_sde, or return None."""
     spec = getattr(args, "cns", None)
@@ -321,7 +326,7 @@ def generate_body_tiled(
     negative_embed = negative_embed.to(runtime_dtype)
 
     timesteps, sigmas = inference_utils.get_timesteps_sigmas(
-        args.infer_steps, args.flow_shift, device
+        args.infer_steps, _anima_flow_shift(args), device
     )
     timesteps = timesteps.to(device, dtype=runtime_dtype)  # σ∈[0,1] — DiT time arg
 
@@ -603,7 +608,7 @@ def generate_body(
 
     # Prepare timesteps
     timesteps, sigmas = inference_utils.get_timesteps_sigmas(
-        args.infer_steps, args.flow_shift, device
+        args.infer_steps, _anima_flow_shift(args), device
     )
     timesteps = timesteps.to(device, dtype=runtime_dtype)  # σ∈[0,1] — DiT time arg
 

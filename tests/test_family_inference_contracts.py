@@ -1,9 +1,12 @@
 """Contract tests for the generic family plugin and inference runner surface."""
 
 from pathlib import Path
+import sys
 from types import SimpleNamespace
 
+from PIL import Image
 import pytest
+from safetensors.torch import save_file
 import torch
 
 from library.inference.family_runtime import (
@@ -209,6 +212,81 @@ def test_runtime_and_family_runners_do_not_restore_reverse_dependencies():
     assert "from inference import" not in "\n".join(
         path.read_text(encoding="utf-8") for path in runner_paths
     )
+
+
+@pytest.mark.parametrize(
+    "family,channels,scale,vae_loader,decoder",
+    [
+        (
+            "z_image", 16, 8, "library.models.z_image.weights.load_z_image_vae",
+            "library.training.preview_decode.decode_z_image_latent",
+        ),
+        (
+            "moss_image", 128, 16, "library.models.moss_image.weights.load_moss_vae",
+            "library.models.moss_image.training_preview.decode_moss_latent",
+        ),
+    ],
+)
+@pytest.mark.parametrize("fail_decode", [False, True])
+def test_cli_decodes_with_native_family_vae(
+    monkeypatch, tmp_path, family, channels, scale, vae_loader, decoder, fail_decode,
+):
+    import inference
+
+    device = torch.device("cpu")
+    moves = []
+    vae = SimpleNamespace(to=moves.append)
+    latent = torch.zeros(1, channels, 2, 4)
+    width, height = 4 * scale, 2 * scale
+    color = (1, 64, 254)
+    output = tmp_path / "out"
+    first = tmp_path / "first.safetensors"
+    second = tmp_path / "second.pt"
+    save_file({"latent": latent}, str(first), metadata={"seeds": "17"})
+    torch.save(latent, second)
+    monkeypatch.setattr(sys, "argv", [
+        "inference.py", "--model_family", family, "--device", "cpu",
+        "--text_encoder", "unused", "--vae", "family-vae", "--save_path", str(output),
+        "--latent_path", str(first), str(second),
+    ])
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("latent decode must not load the shared Qwen VAE or prepare generation")
+
+    def load(path, *, dtype, device):
+        assert (path, dtype, device) == ("family-vae", torch.bfloat16, "cpu")
+        return vae
+
+    def decode(model, loaded_latent):
+        assert model is vae
+        assert moves == [device]
+        assert not torch.is_grad_enabled()
+        assert torch.equal(loaded_latent, latent)
+        if fail_decode:
+            raise RuntimeError("decode failed")
+        return Image.new("RGB", (width, height), color)
+
+    monkeypatch.setattr(inference, "prepare_inference_family", forbidden)
+    monkeypatch.setattr(inference.qwen_image_autoencoder_kl, "load_vae", forbidden)
+    monkeypatch.setattr(vae_loader, load)
+    monkeypatch.setattr(decoder, decode)
+    monkeypatch.setattr("library.inference.output.get_time_flag", lambda: "decode")
+
+    if fail_decode:
+        with pytest.raises(RuntimeError, match="decode failed"):
+            inference.main()
+        assert not output.exists()
+    else:
+        inference.main()
+        for seed, name in ((17, "first"), (0, "second")):
+            with Image.open(output / f"decode_{seed}_{name}.png") as image:
+                assert image.size == (width, height)
+                assert image.getpixel((0, 0)) == color
+                assert image.info["seed"] == str(seed)
+                assert image.info["height"] == str(height)
+                assert image.info["width"] == str(width)
+
+    assert moves == [device, "cpu"]
 
 
 @pytest.mark.parametrize(

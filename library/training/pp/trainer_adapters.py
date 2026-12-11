@@ -117,7 +117,9 @@ class MossTrainerAdapter:
     def sample_flow(self, args, trainer, latents: Tensor, *, accelerator, weight_dtype) -> FlowSample:
         from library.models.moss_image.family import sample_moss_flow
 
-        noise, sigmas, noisy_input = sample_moss_flow(latents)
+        noise, sigmas, noisy_input = sample_moss_flow(
+            latents, t_min=getattr(args, "t_min", None), t_max=getattr(args, "t_max", None),
+        )
         return FlowSample(
             noisy_input=noisy_input,
             broadcast={"noise": noise, "sigmas": sigmas},

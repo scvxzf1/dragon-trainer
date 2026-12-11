@@ -73,7 +73,7 @@ def _edit_info(target: Path, reference: Path):
     )
 
 
-def test_reference_latent_cache_requires_exact_expected_grid(tmp_path: Path) -> None:
+def test_reference_latent_cache_requires_exact_grid_and_fingerprint(tmp_path: Path) -> None:
     target = tmp_path / "targets" / "target.png"
     reference = tmp_path / "references" / "target.png"
     _image(target)
@@ -92,6 +92,12 @@ def test_reference_latent_cache_requires_exact_expected_grid(tmp_path: Path) -> 
     save_file({"latent": torch.zeros(64, 2, 4)}, path, metadata=metadata)
     assert strategy.is_edit_reference_cache_expected(info, subset)
     assert strategy.load_edit_reference_latent(info, subset).shape == (64, 2, 4)
+
+    original_caption = info.caption
+    info.caption = "make the background red"
+    with pytest.raises(ValueError, match="reference latent fingerprint mismatch"):
+        strategy.load_edit_reference_latent(info, subset)
+    info.caption = original_caption
 
     save_file({"latent": torch.zeros(64, 3, 4)}, path, metadata=metadata)
     assert not strategy.is_edit_reference_cache_expected(info, subset)
@@ -129,6 +135,53 @@ def test_edit_text_cache_requires_reference_slot_count_and_fingerprint(tmp_path:
     tensors["image_slots"] = torch.tensor([False, True, False, False, False])
     save_file(tensors, path, metadata=metadata)
     assert not strategy.is_expected_for_info(path, info)
+
+
+def test_edit_text_cache_checks_encoder_identity_on_probe_and_load(tmp_path, monkeypatch) -> None:
+    from library.models.qwen_image_2_1 import strategy as qwen_strategy
+    from library.models.qwen_image_2_1.plugin import PLUGIN
+
+    target = tmp_path / "target.png"
+    reference = tmp_path / "reference.png"
+    encoder = tmp_path / "qwen3.safetensors"
+    _image(target)
+    _image(reference)
+    encoder.write_bytes(b"encoder")
+    info = _edit_info(target, reference)
+    legacy_cache = QwenImage21EditTextCache()
+    path = legacy_cache.get_outputs_npz_path_for_info(info, SimpleNamespace())
+    info.text_encoder_outputs_npz = path
+    strategy = PLUGIN.build_text_cache_strategy(
+        SimpleNamespace(
+            qwen_image_2_1_task="edit",
+            qwen3=str(encoder),
+            cache_text_encoder_outputs_to_disk=True,
+            text_encoder_batch_size=1,
+            skip_cache_check=False,
+            require_cache_identity=True,
+        ),
+        torch.bfloat16,
+    )
+    monkeypatch.setattr(
+        qwen_strategy, "encode_edit_prompt",
+        lambda *_: (torch.zeros(4, 4096), torch.ones(4, dtype=torch.bool),
+                    torch.tensor([False, True, False, True])),
+    )
+
+    legacy_cache.cache_batch_outputs(None, [None], None, [info])
+    assert legacy_cache.is_expected_for_info(path, info)
+    assert not strategy.is_expected_for_info(path, info)
+    with pytest.raises(ValueError, match="stale .* text cache identity"):
+        strategy.load_outputs_npz(path)
+
+    strategy.cache_batch_outputs(None, [None], None, [info])
+    assert strategy.is_expected_for_info(path, info)
+    assert strategy.load_outputs_npz(path)[0].shape == (4, 4096)
+
+    encoder.write_bytes(b"replacement encoder")
+    assert not strategy.is_expected_for_info(path, info)
+    with pytest.raises(ValueError, match="stale .* text cache identity"):
+        strategy.load_outputs_npz(path)
 
 
 def test_edit_tokenizer_strategy_provides_required_qwen3_video_processor(monkeypatch) -> None:

@@ -16,7 +16,10 @@ from __future__ import annotations
 
 import inference
 import pytest
+import torch
 
+from library.inference import generation
+from library.inference.args import build_default_args
 from library.inference.generation import resolve_seed
 from library.inference.request import GenerationRequest
 
@@ -24,7 +27,7 @@ from library.inference.request import GenerationRequest
 # "bare parser defaults" baseline.
 _BASELINE_ARGV = ["--text_encoder", "te", "--save_path", "out.png", "--prompt", "p"]
 
-# Fields GenerationRequest always emits with a parser-mirroring default.
+# Core defaults that must match the parser, including omitted optional fields.
 _CORE_DEFAULT_FIELDS = [
     "negative_prompt",
     "image_size",
@@ -43,6 +46,44 @@ def test_core_defaults_match_parser():
     args = GenerationRequest(prompt="p").to_args()
     for fld in _CORE_DEFAULT_FIELDS:
         assert getattr(args, fld) == getattr(baseline, fld), f"drift on {fld!r}"
+
+
+def test_default_flow_shift_is_omitted_from_argv():
+    request = GenerationRequest(prompt="p")
+    assert "--flow_shift" not in request.to_argv()
+    assert request.to_args().flow_shift is None
+    assert request.to_args(build_default_args).flow_shift is None
+
+
+@pytest.mark.parametrize(
+    "generate_body",
+    [generation.generate_body, generation.generate_body_tiled],
+    ids=["dense", "tiled"],
+)
+def test_anima_sampler_uses_default_flow_shift(generate_body):
+    args = GenerationRequest(
+        prompt="p",
+        image_size=(64, 64),
+        infer_steps=2,
+        guidance_scale=1.0,
+        extra_argv=("--tile_size", "8", "--tile_overlap", "0"),
+    ).to_args()
+    sigmas = []
+
+    class DiT(torch.nn.Module):
+        patch_spatial = 2
+
+        def forward(self, latents, timesteps, *_args, **_kwargs):
+            sigmas.append(float(timesteps[0]))
+            return torch.zeros_like(latents)
+
+    generate_body(
+        args, DiT(), {"prompt": "p", "embed": [torch.zeros(1, 4, 8)]},
+        None, torch.device("cpu"), seed=0,
+    )
+
+    assert sigmas == [1.0, 0.75]
+    assert args.flow_shift is None
 
 
 def test_scalar_and_path_fields_thread_through():

@@ -96,7 +96,7 @@ def test_rejects_unsupported_modes_before_mutating_model(override):
 def test_all_preflights_qkv_before_fusing_any_mlp():
     model, network = _fixture()
     network.unet_loras.pop()
-    with pytest.raises(TypeError, match="three plain"):
+    with pytest.raises(TypeError, match="packed QKV requires exactly three LoRA-family adapters"):
         install_training_block_projections(_args(qwen_fused_projections="all"), model, network)
     assert all(isinstance(block.img_mlp, QwenImage21SwiGLUFeedForward) for block in model.transformer_blocks)
 

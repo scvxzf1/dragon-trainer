@@ -158,66 +158,75 @@ def generate_z_image(
     scheduler.set_timesteps(sample_steps, device=device)
 
     use_cfg = guidance_scale > 0 and uncond_embeds is not None
-    for index, timestep in enumerate(scheduler.timesteps):
-        sigma = (timestep.float() / 1000.0).reshape(1)
-        if use_cfg:
-            preview_network = getattr(dit, "_preview_network", None)
-            apply_preview_router_conditioning(
-                preview_network,
-                latents,
-                sigma,
-                step_index=index,
-                crossattn_emb=cond_embeds[0].unsqueeze(0),
-            )
-            positive = (
-                forward_for_loss(
-                    dit,
-                    latents.to(dtype=dtype).unsqueeze(2),
-                    cond_embeds,
-                    sigma,
-                )
-                .squeeze(2)
-                .float()
-            )
-            apply_preview_router_conditioning(
-                preview_network,
-                latents,
-                sigma,
-                step_index=index,
-                crossattn_emb=uncond_embeds[0].unsqueeze(0),
-            )
-            negative = (
-                forward_for_loss(
-                    dit,
-                    latents.to(dtype=dtype).unsqueeze(2),
-                    uncond_embeds,
-                    sigma,
-                )
-                .squeeze(2)
-                .float()
-            )
-            velocity = positive + guidance_scale * (positive - negative)
+    was_training = getattr(dit, "training", False)
+    try:
+        dit.eval()
+        with torch.no_grad():
+            for index, timestep in enumerate(scheduler.timesteps):
+                sigma = (timestep.float() / 1000.0).reshape(1)
+                if use_cfg:
+                    preview_network = getattr(dit, "_preview_network", None)
+                    apply_preview_router_conditioning(
+                        preview_network,
+                        latents,
+                        sigma,
+                        step_index=index,
+                        crossattn_emb=cond_embeds[0].unsqueeze(0),
+                    )
+                    positive = (
+                        forward_for_loss(
+                            dit,
+                            latents.to(dtype=dtype).unsqueeze(2),
+                            cond_embeds,
+                            sigma,
+                        )
+                        .squeeze(2)
+                        .float()
+                    )
+                    apply_preview_router_conditioning(
+                        preview_network,
+                        latents,
+                        sigma,
+                        step_index=index,
+                        crossattn_emb=uncond_embeds[0].unsqueeze(0),
+                    )
+                    negative = (
+                        forward_for_loss(
+                            dit,
+                            latents.to(dtype=dtype).unsqueeze(2),
+                            uncond_embeds,
+                            sigma,
+                        )
+                        .squeeze(2)
+                        .float()
+                    )
+                    velocity = positive + guidance_scale * (positive - negative)
+                else:
+                    apply_preview_router_conditioning(
+                        getattr(dit, "_preview_network", None),
+                        latents,
+                        sigma,
+                        step_index=index,
+                        crossattn_emb=cond_embeds[0].unsqueeze(0),
+                    )
+                    velocity = (
+                        forward_for_loss(
+                            dit,
+                            latents.to(dtype=dtype).unsqueeze(2),
+                            cond_embeds,
+                            sigma,
+                        )
+                        .squeeze(2)
+                        .float()
+                    )
+                latents = scheduler.step(velocity, timestep, latents, return_dict=False)[
+                    0
+                ].float()
+    finally:
+        if was_training:
+            dit.train()
         else:
-            apply_preview_router_conditioning(
-                getattr(dit, "_preview_network", None),
-                latents,
-                sigma,
-                step_index=index,
-                crossattn_emb=cond_embeds[0].unsqueeze(0),
-            )
-            velocity = (
-                forward_for_loss(
-                    dit,
-                    latents.to(dtype=dtype).unsqueeze(2),
-                    cond_embeds,
-                    sigma,
-                )
-                .squeeze(2)
-                .float()
-            )
-        latents = scheduler.step(velocity, timestep, latents, return_dict=False)[
-            0
-        ].float()
+            dit.eval()
     return latents
 
 

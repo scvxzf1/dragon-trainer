@@ -56,8 +56,11 @@ MOSS 不使用 P2 加权，方法配置固定 `p2_gamma=0`。默认每轮保存�
 
 训练预览使用 Euler，默认 50 步、CFG 3、shift 5。训练 shift 与预览 shift 分开处理。
 预览默认值由 MOSS 专属预览实现提供。独立 CLI 推理以族 runner 注册的
-`single` + `euler` 为边界；`batch`/`interactive`、LoRA 与 WebUI `image-test`
-仍在独立接线验收范围内。
+`single` + `euler` 为边界，不支持 `batch`/`interactive` 或 LoRA 推理。
+
+WebUI `image-test` 后端因 MOSS 的 `supported_inference_modes` 非空而通过模型族门禁，
+仍固定校验 `qwen3` 文本编码器路径非空，并向 `inference.py` 透传 `--model_family`。
+MOSS 的 WebUI `image-test` 在线交互尚未完成端到端正式验收。
 
 配置预检（`library/training/moss_compat.py`）明确拒绝 compile、DiT NF4、其他 adapter、
 选择性/卸载 checkpoint、自适应精度、AUTO block swap、weighted caption、TE 训练和高级损失。

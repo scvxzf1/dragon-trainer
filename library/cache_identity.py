@@ -362,11 +362,18 @@ def compare(
 
     Subset semantics: every key in `expected` must be present and equal in
     `recorded`; extra recorded keys are provenance and are ignored.
+    A missing or errored vocab-pack record never matches.
     """
     if not recorded:
         return "absent"
     for key, value in dict(expected or {}).items():
         if recorded.get(key) != value:
+            return "mismatch"
+        if (
+            key == "vocab_pack"
+            and isinstance(value, Mapping)
+            and (value.get("exists") is False or "error" in value)
+        ):
             return "mismatch"
     return "match"
 

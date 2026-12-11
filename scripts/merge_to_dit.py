@@ -245,7 +245,8 @@ def main() -> int:
     logger.info(f"building adapter network from weights (multiplier={args.multiplier})")
     network_module = importlib.import_module(args.network_module)
     network, weights_sd = network_module.create_network_from_weights(
-        args.multiplier, str(adapter), None, None, unet, for_inference=True
+        args.multiplier, str(adapter), None, None, unet, for_inference=True,
+        model_family="anima",
     )
 
     logger.info("merging adapter into DiT")

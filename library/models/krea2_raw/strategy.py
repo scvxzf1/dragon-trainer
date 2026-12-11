@@ -275,6 +275,15 @@ def load_krea2_text_encoder(
             new_sd[k] = v
         else:
             new_sd[f"model.{k}"] = v
+    if not any(
+        name.startswith("model.language_model.layers.") and name in new_sd
+        for name, _ in model.named_parameters()
+    ):
+        raise ValueError(
+            f"No Qwen3-VL language backbone layer parameters matched in {te_path}; "
+            "expected keys under model.language_model.layers."
+        )
+
     info = model.load_state_dict(new_sd, strict=False)
     n_missing = len(info.missing_keys)
     n_unexpected = len(info.unexpected_keys)

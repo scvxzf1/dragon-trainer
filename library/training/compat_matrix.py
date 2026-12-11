@@ -430,8 +430,31 @@ def _get(config: Mapping[str, Any] | object, key: str, default: Any = None) -> A
     return getattr(config, key, default)
 
 
+_NETWORK_ARGS_PROTECTED_KEYS = frozenset({
+    "model_family", "network_module", "network_args",
+    "torch_compile", "compile_dynamic_seq", "compile_seq_bands",
+    "compile_block_scope", "compile_inductor_mode", "dynamo_backend",
+    "mixed_precision", "full_fp16", "full_bf16", "adaptive_precision",
+    "base_compute", "attn_mode", "blocks_to_swap", "auto_block_swap",
+    "gradient_checkpointing", "selective_checkpoint", "cpu_offload_checkpointing",
+    "unsloth_offload_checkpointing", "pipeline_parallel",
+    "caption_dropout_rate", "weighted_captions", COMPAT_UNVERIFIED_POLICY_KEY,
+    "nf4_prequantized_path", "nf4_dir1", "krea2_attn_fp16",
+    "jetfire_mode", "jetfire_scope", "jetfire_backward_scale",
+    "qwen_image_2_1_task", "moss_te_quantization",
+})
+
+_NETWORK_ARGS_EXTRA_KEYS = frozenset({
+    "lora_adapter_kind",
+    "network_alpha", "network_dim",
+    "network_train_text_encoder_only", "network_train_unet_only",
+    "pgraft", "use_byg", "use_controlnet", "use_dora",
+    "use_easycontrol", "use_ip_adapter", "use_repa",
+})
+
+
 def _with_network_args(config: Mapping[str, Any] | object) -> Mapping[str, Any] | object:
-    """Overlay network_args using the same precedence as training bootstrap."""
+    """Overlay adapter options for preflight without changing trainer settings."""
     if isinstance(config, Mapping):
         values = dict(config)
     else:
@@ -440,13 +463,17 @@ def _with_network_args(config: Mapping[str, Any] | object) -> Mapping[str, Any] 
         except TypeError:
             return config
     arguments = values.get("network_args")
-    if not isinstance(arguments, (list, tuple)):
+    if not isinstance(arguments, (list, tuple)) or not arguments:
         return values
+
+    from networks import all_network_kwargs
+
+    overlay_keys = _NETWORK_ARGS_EXTRA_KEYS.union(all_network_kwargs()) - _NETWORK_ARGS_PROTECTED_KEYS
     for argument in arguments:
         if not isinstance(argument, str) or "=" not in argument:
             continue
         key, value = argument.split("=", 1)
-        if key not in {"model_family", "network_module"}:
+        if key in overlay_keys:
             values[key] = value
     return values
 
@@ -1346,6 +1373,17 @@ def check_training_compat(
                 "Krea-2 attn_mode supports torch and flash; sdpa/cudnn/cudnn_sdpa "
                 f"are torch aliases; got {krea2_attn_mode!r}.",
             )
+        if krea2_attn_mode == "flash" and (
+            _float_value(_get(config, "caption_dropout_rate"), 0.0) > 0
+            or _nested_caption_dropout_enabled(config)
+        ):
+            out.error(
+                "krea2_flash_caption_dropout",
+                "caption_dropout_rate",
+                "Krea-2 attn_mode='flash' cannot process empty text sequences from "
+                "whole-caption dropout; disable caption_dropout_rate or switch to "
+                "attn_mode='torch'.",
+            )
         if compile_dynamic_seq:
             message = (
                 "Krea-2 compile uses two fixed padded token-family graphs; "
@@ -1646,6 +1684,13 @@ def check_training_compat(
         block_swap_enabled=block_swap_enabled, transfer_dtype=block_swap_transfer_dtype,
         torch_compile=torch_compile,
     )
+    if family_spec.name == "anima" and nf4_active:
+        out.error(
+            "anima_base_compute_nf4",
+            "base_compute",
+            "Anima does not support generic base_compute='nf4'; "
+            "pre-quantized mixed-NF4 weights load under base_compute='bf16'.",
+        )
     if convrot_active and block_swap_transfer_dtype in {"int8", "int8_linear", "i8"}:
         out.error(
             "convrot_block_swap_int8_mutex",

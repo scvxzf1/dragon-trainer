@@ -116,7 +116,11 @@ def load_krea2_dit(
 
     # NF4 量化要求 bf16 输入权重 (Params4bit 喂 bf16). 与 ConvRot 不同, NF4
     # 不接受 fp16 compute_dtype 训练路径, 这里强制对齐.
-    if (nf4 or self_contained_path) and dtype is not None and dtype != torch.bfloat16:
+    if (
+        (nf4 or self_contained_path or resolved_nf4_path)
+        and dtype is not None
+        and dtype != torch.bfloat16
+    ):
         raise ValueError(
             f"NF4 量化要求 dtype=bfloat16, got dtype={dtype}. "
             f"NF4 compute_dtype 固定 bf16 (见 quantize.py COMPUTE_DTYPE)."

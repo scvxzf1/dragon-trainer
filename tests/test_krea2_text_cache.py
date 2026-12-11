@@ -10,6 +10,7 @@ import torch
 from safetensors import safe_open
 from safetensors.torch import save_file
 
+from library import cache_identity
 from library.datasets.dataset_getitem_sample import load_text_fields
 from library.models.krea2_raw import strategy as krea_strategy_module
 from library.models.krea2_raw.family import prepare_text_embedding_for_training
@@ -26,6 +27,64 @@ from library.training.anima_strategies import (
     get_text_encoder_outputs_caching_strategy,
 )
 from scripts.krea2.preprocess_te_cache import _iter_caption_sources
+
+
+@pytest.fixture
+def tiny_qwen3_vl_config(monkeypatch) -> None:
+    from transformers import Qwen3VLConfig
+
+    config = Qwen3VLConfig(
+        text_config={
+            "hidden_size": 32,
+            "intermediate_size": 64,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 8,
+            "vocab_size": 64,
+        },
+        vision_config={
+            "hidden_size": 32,
+            "intermediate_size": 64,
+            "depth": 2,
+            "num_heads": 4,
+            "out_hidden_size": 32,
+            "deepstack_visual_indexes": [0],
+        },
+        tie_word_embeddings=False,
+    )
+    monkeypatch.setattr(Qwen3VLConfig, "from_pretrained", lambda *args, **kwargs: config)
+
+
+@pytest.mark.usefixtures("tiny_qwen3_vl_config")
+@pytest.mark.parametrize(
+    ("key", "shape"),
+    [
+        (None, ()),
+        ("wrong.language_model.layers.0.self_attn.q_proj.weight", (32, 32)),
+        ("model.language_model.layers.9.self_attn.q_proj.weight", (32, 32)),
+        ("model.language_model.embed_tokens.weight", (64, 32)),
+    ],
+    ids=["empty", "wrong-prefix", "unknown-layer", "embedding-only"],
+)
+def test_krea_text_encoder_rejects_weights_without_language_layers(tmp_path, key, shape) -> None:
+    path = tmp_path / "encoder.safetensors"
+    save_file({} if key is None else {key: torch.ones(shape)}, str(path))
+
+    with pytest.raises(ValueError, match="No Qwen3-VL language backbone layer parameters matched"):
+        krea_strategy_module.load_krea2_text_encoder(str(path))
+
+
+@pytest.mark.usefixtures("tiny_qwen3_vl_config")
+@pytest.mark.parametrize("prefix", ["", "model."])
+def test_krea_text_encoder_accepts_text_only_weights(tmp_path, prefix) -> None:
+    path = tmp_path / "encoder.safetensors"
+    weight = torch.full((32, 32), 3.0)
+    save_file({f"{prefix}language_model.layers.0.self_attn.q_proj.weight": weight}, str(path))
+
+    model, _ = krea_strategy_module.load_krea2_text_encoder(str(path), dtype=torch.float32)
+
+    torch.testing.assert_close(model.model.language_model.layers[0].self_attn.q_proj.weight, weight)
 
 
 def _write_variant_cache(
@@ -89,9 +148,12 @@ def test_shuffle_enabled_rejects_single_variant_cache(tmp_path: Path) -> None:
     assert not strategy.is_disk_cached_outputs_expected(str(cache_path))
 
 
-def test_krea_cache_factory_receives_variant_selection_flag() -> None:
+def test_krea_cache_factory_receives_variant_and_tokenizer_settings(tmp_path: Path) -> None:
+    tokenizer = tmp_path / "tokenizer.json"
+    tokenizer.write_text("{}", encoding="utf-8")
     args = SimpleNamespace(
         model_family="krea2_raw",
+        tokenizer_path=str(tokenizer),
         cache_text_encoder_outputs=True,
         cache_text_encoder_outputs_to_disk=True,
         text_encoder_batch_size=2,
@@ -103,6 +165,7 @@ def test_krea_cache_factory_receives_variant_selection_flag() -> None:
 
     assert isinstance(strategy, Krea2TextEncoderOutputsCachingStrategy)
     assert strategy.use_shuffled_caption_variants is True
+    assert strategy.expected_cache_identity()["tokenizer"] == cache_identity.path_identity(tokenizer)
 
 
 def test_shuffled_variant_selection_pins_v0_when_disabled(

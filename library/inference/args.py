@@ -178,8 +178,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--flow_shift",
         type=float,
-        default=3.0,
-        help="Shift factor for flow matching schedulers. Default is 3.0 (matches the official Anima scheduler config).",
+        default=None,
+        help="Shift factor for flow matching schedulers. Defaults by model family "
+        "(Anima: 3.0, Z-Image: 6.0, MOSS-Image: 5.0).",
     )
     parser.add_argument(
         "--sampler",

@@ -186,6 +186,7 @@ def test_anima_easycontrol_reference_vae_finishes_before_dit_load(monkeypatch):
 
 
 def test_z_image_runner_uses_shared_text_then_dit_stages(monkeypatch):
+    from inference import parse_args
     from library.models.z_image import inference_runner as z_image_runner
 
     events = []
@@ -202,6 +203,17 @@ def test_z_image_runner_uses_shared_text_then_dit_stages(monkeypatch):
             return super().to(*args, **kwargs)
 
     dit = StageModule("dit")
+
+    def prepare_attention(module, *_args, **_kwargs):
+        assert not module.training
+        assert not module.weight.requires_grad
+        events.append("dit:prepare")
+
+    def generate(*_args, flow_shift, **_kwargs):
+        assert flow_shift == 6.0
+        events.append("dit:sample")
+        return latent
+
     monkeypatch.setattr(
         z_image_runner,
         "clean_memory_on_device",
@@ -226,28 +238,19 @@ def test_z_image_runner_uses_shared_text_then_dit_stages(monkeypatch):
     monkeypatch.setattr(
         z_image_runner,
         "prepare_z_image_attention",
-        lambda *args, **kwargs: events.append("dit:prepare"),
+        prepare_attention,
     )
     monkeypatch.setattr(
         z_image_runner,
         "generate_z_image",
-        lambda *args, **kwargs: events.append("dit:sample") or latent,
+        generate,
     )
-    args = SimpleNamespace(
-        sampler="euler",
-        image_size=[64, 64],
-        lora_weight=None,
-        prompt="prompt",
-        negative_prompt="",
-        guidance_scale=1.0,
-        dit="dit",
-        text_encoder="te",
-        infer_steps=1,
-        flow_shift=1.0,
-        seed=7,
-        attn_mode="torch",
-        text_encoder_dtype="bf16",
-    )
+    args = parse_args([
+        "--model_family", "z_image", "--prompt", "prompt",
+        "--dit", "dit", "--text_encoder", "te", "--save_path", "out",
+        "--image_size", "64", "64", "--infer_steps", "1",
+        "--guidance_scale", "1.0", "--seed", "7",
+    ])
 
     result = z_image_runner.ZImageInferenceRunner().generate_latent(
         args,
@@ -258,6 +261,7 @@ def test_z_image_runner_uses_shared_text_then_dit_stages(monkeypatch):
     )
 
     assert result is latent
+    assert args.flow_shift is None
     assert events == [
         "te:load",
         "te:encode",
@@ -327,6 +331,70 @@ def test_z_image_runner_uses_shared_vae_stage(monkeypatch, tmp_path):
         "vae:release",
         "allocator",
     ]
+
+
+@pytest.mark.parametrize("failure_stage", ["transfer", "decode"])
+def test_anima_cmmd_releases_vae_on_failure(monkeypatch, failure_stage):
+    from library.anima import training
+
+    device = torch.device("cpu")
+    latents = torch.zeros(1, 16, 1, 8, 8)
+    moves = []
+
+    class VAE:
+        def to(self, target):
+            moves.append(target)
+            if target is device and failure_stage == "transfer":
+                raise RuntimeError("transfer failed")
+
+        def decode_to_pixels(self, latent):
+            assert latent is latents
+            raise RuntimeError("decode failed")
+
+    monkeypatch.setattr(training, "do_sample", lambda *args, **kwargs: latents)
+
+    with pytest.raises(RuntimeError, match=f"{failure_stage} failed"):
+        training.sample_image_to_tensor(
+            accelerator=SimpleNamespace(device=device),
+            dit=SimpleNamespace(dtype=torch.float32),
+            vae=VAE(),
+            height=64,
+            width=64,
+            crossattn_emb=torch.zeros(1, 4, 8),
+        )
+
+    assert moves == [device, "cpu"]
+
+
+def test_anima_cmmd_restores_original_vae_device(monkeypatch):
+    from library.anima import training
+
+    origin = torch.device("meta")
+    target_device = torch.device("cpu")
+    latents = torch.zeros(1, 16, 1, 8, 8)
+    moves = []
+
+    class VAE:
+        device = origin
+
+        def to(self, target):
+            moves.append(target)
+
+        def decode_to_pixels(self, latent):
+            return torch.zeros(1, 3, 1, 8, 8)
+
+    monkeypatch.setattr(training, "do_sample", lambda *args, **kwargs: latents)
+    out = training.sample_image_to_tensor(
+        accelerator=SimpleNamespace(device=target_device),
+        dit=SimpleNamespace(dtype=torch.float32),
+        vae=VAE(),
+        height=64,
+        width=64,
+        crossattn_emb=torch.zeros(1, 4, 8),
+    )
+
+    assert out.shape == (3, 8, 8)
+    assert moves == [target_device, origin]
 
 
 def test_mixed_nf4_cli_excludes_moss_image():

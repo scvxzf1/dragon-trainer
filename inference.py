@@ -8,8 +8,6 @@ import random
 from typing import List, Dict, Any
 
 import torch
-from safetensors.torch import load_file
-from safetensors import safe_open
 from diffusers.utils.torch_utils import randn_tensor
 
 from library.anima import models as anima_models
@@ -31,9 +29,9 @@ from library.inference import (
 from library.inference.precision import (
     RUNTIME_DTYPE_CHOICES,
     TEXT_ENCODER_DTYPE_CHOICES,
-    resolve_runtime_dtype,
     resolve_text_encoder_dtype,
 )
+from library.inference.latent_decode import decode_latent_files
 from library.env import KNOWN_MODEL_FAMILIES, resolve_model_family
 from library.inference.family_runtime import (
     prepare_inference_family,
@@ -268,8 +266,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--flow_shift",
         type=float,
-        default=3.0,
-        help="Shift factor for flow matching schedulers. Default is 3.0 (matches the official Anima scheduler config).",
+        default=None,
+        help="Shift factor for flow matching schedulers. Defaults by model family "
+        "(Anima: 3.0, Z-Image: 6.0, MOSS-Image: 5.0).",
     )
     parser.add_argument(
         "--sampler",
@@ -1045,7 +1044,8 @@ def _generate_qwen_image_2_1_latent(args, gen_settings) -> torch.Tensor:
 
 def main():
     args = parse_args()
-    validate_inference_family_options(args, resolve_model_family(args))
+    model_family = resolve_model_family(args)
+    validate_inference_family_options(args, model_family)
 
     # Check if latents are provided
     latents_mode = args.latent_path is not None and len(args.latent_path) > 0
@@ -1062,71 +1062,9 @@ def main():
     logger.info(f"Using device: {device}")
     args.device = device
 
-    if latents_mode and resolve_model_family(args) == "qwen_image_2_1":
-        from library.models.qwen_image_2_1.inference_latents import decode_qwen_latent_files
-
-        decode_qwen_latent_files(args, device)
-        logger.info("Done!")
-        return
-
     if latents_mode:
-        # Original latent decode mode
-        original_base_names = []
-        latents_list = []
-        seeds = []
-
-        for latent_path in args.latent_path:
-            original_base_names.append(
-                os.path.splitext(os.path.basename(latent_path))[0]
-            )
-            seed = 0
-
-            if os.path.splitext(latent_path)[1] != ".safetensors":
-                latents = torch.load(latent_path, map_location="cpu")
-            else:
-                latents = load_file(latent_path)["latent"]
-                with safe_open(latent_path, framework="pt") as f:
-                    metadata = f.metadata()
-                if metadata is None:
-                    metadata = {}
-                logger.info(f"Loaded metadata: {metadata}")
-
-                if "seeds" in metadata:
-                    seed = int(metadata["seeds"])
-                if "height" in metadata and "width" in metadata:
-                    height = int(metadata["height"])
-                    width = int(metadata["width"])
-                    args.image_size = [height, width]
-
-            seeds.append(seed)
-            logger.info(f"Loaded latent from {latent_path}. Shape: {latents.shape}")
-
-            if latents.ndim == 5:  # [BCTHW]
-                if latents.shape[0] != 1:
-                    raise ValueError(
-                        f"Latent batch size must be 1 for decode path, got "
-                        f"shape {tuple(latents.shape)} from {latent_path}"
-                    )
-                latents = latents.squeeze(0)  # [CTHW]
-
-            latents_list.append(latents)
-
-        vae = qwen_image_autoencoder_kl.load_vae(
-            args.vae,
-            device=device,
-            disable_mmap=True,
-            spatial_chunk_size=args.vae_chunk_size,
-            disable_cache=args.vae_disable_cache,
-        )
-        vae.to(dtype=resolve_runtime_dtype(args))
-        vae.eval()
-
-        for i, latent in enumerate(latents_list):
-            args.seed = seeds[i]
-            save_output(args, vae, latent, device, original_base_names[i])
-
+        decode_latent_files(args, device)
     else:
-        model_family = resolve_model_family(args)
         inference_mode = (
             "batch" if args.from_file else "interactive" if args.interactive else "single"
         )

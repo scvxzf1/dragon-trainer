@@ -497,6 +497,13 @@ def _load_krea2_dit(trainer, args, weight_dtype, accelerator, text_encoders):
 
 
 def _load_anima_dit(trainer, args, weight_dtype, accelerator, text_encoders):
+    base_compute = str(getattr(args, "base_compute", "bf16") or "bf16").strip().lower()
+    if base_compute == "nf4":
+        raise ValueError(
+            "Anima does not support generic base_compute='nf4'; "
+            "pre-quantized mixed-NF4 weights load under base_compute='bf16'"
+        )
+
     from library.anima.checkpoint import (
         anima_checkpoint_sha256,
         apply_layout_to_args,
@@ -629,6 +636,7 @@ def _load_anima_dit(trainer, args, weight_dtype, accelerator, text_encoders):
         checkpoint_layout=layout,
         anima_base_sha256=base_sha256,
     )
+    validate_mixed_nf4_training(model, args)
     _install_adaptive_precision(model, args, accelerator, "anima", trainer=trainer)
     _maybe_probe_components(
         trainer,
