@@ -34,6 +34,9 @@ const RESOURCE_FIELD_ORDER: Record<string, string[]> = {
   compute: [
     "mixed_precision",
     "base_compute",
+    "jetfire_mode",
+    "jetfire_scope",
+    "jetfire_backward_scale",
     "attn_mode",
     "nf4_dir1",
     "krea2_attn_fp16",

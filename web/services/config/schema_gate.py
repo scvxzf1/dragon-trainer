@@ -143,6 +143,8 @@ def normalize_patch_values(
             warnings.append(f"unknown key: {key}")
             continue
         spec = schema[resolved]
+        if resolved == "base_compute" and isinstance(value, str) and value.strip().lower() == "jetfire":
+            value = "w8a8_jetfire"
         try:
             coerced = config_schema._coerce_value(spec, value)
         except (TypeError, ValueError) as exc:

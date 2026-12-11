@@ -10,6 +10,7 @@ import {
 import { normalizeBooleanConfigValue } from './config-field-types.js';
 import {
     modelFamilyCapability,
+    modelFamilyOptionSupported,
     modelFamilyPipelineCapability,
     modelFamilySupportsPipelineParallel,
     normalizeModelFamily,
@@ -24,6 +25,8 @@ const CONVROT_FIELD_KEYS = new Set([
     'convrot_large_layer_mode',
     'convrot_large_min_in_features',
 ]);
+
+export const JETFIRE_FIELD_KEYS = new Set(['jetfire_mode', 'jetfire_scope', 'jetfire_backward_scale']);
 
 const PIPELINE_PARALLEL_FIELD_KEYS = new Set([
     'pipeline_parallel',
@@ -382,6 +385,14 @@ export function configFieldAvailability(key, context = {}) {
             `当前基础计算类型为 ${baseCompute}；ConvRot 仅适用于 W8A16 或 W8A8。请先切换基础计算类型。`,
             'convrot-base-compute',
         );
+    }
+    if (JETFIRE_FIELD_KEYS.has(key)) {
+        if (!['w8a8_jetfire', 'jetfire'].includes(baseCompute)) {
+            return unavailable('请先将底模计算路径切换为 W8A8 Jetfire。', 'jetfire-base-compute');
+        }
+        if (!modelFamilyOptionSupported('base_compute', modelFamily, 'w8a8_jetfire')) {
+            return unavailable('当前模型族不支持 W8A8 Jetfire；仅 Anima 与 Krea-2 支持。', 'jetfire-model-family');
+        }
     }
 
     const methodScope = METHOD_SCOPED_CONFIG_FORM_FIELDS.get(key);

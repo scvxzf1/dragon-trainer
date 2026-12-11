@@ -50,6 +50,7 @@ declare module "*domain/config-values.js" {
   ): Record<string, unknown>;
 }
 declare module "*domain/config-field-availability.js" {
+  export const JETFIRE_FIELD_KEYS: ReadonlySet<string>;
   export function configFieldAvailability(
     key: string,
     context: Record<string, unknown>,

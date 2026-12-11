@@ -15,7 +15,22 @@ STATIC_COMPAT_MESSAGES_ZH: dict[str, str] = {
     ),
     "invalid_base_compute": (
         "base_compute 取值不受支持；允许取值：bf16、fp16、none、off、"
-        "w8a16_convrot、w8a8_convrot、w8a16、w8a8、nf4。"
+        "w8a16_convrot、w8a8_convrot、w8a16、w8a8、nf4、w8a8_jetfire、jetfire。"
+    ),
+    "invalid_jetfire_mode": (
+        "jetfire_mode 仅支持 bidirectional_int8 或 forward_int8_backward_bf16。"
+    ),
+    "invalid_jetfire_scope": "jetfire_scope 仅支持 main_blocks、mlp 或 all。",
+    "invalid_jetfire_backward_scale": "jetfire_backward_scale 仅支持 fp32 或 e8m0。",
+    "jetfire_block_swap_int8_mutex": (
+        "W8A8 Jetfire 与 block_swap_transfer_dtype=int8 互斥；请改用 block_swap_transfer_dtype=bf16。"
+    ),
+    "jetfire_block_swap": (
+        "Jetfire 与 blocks_to_swap > 0 的组合尚未验收；打包权重可能常驻训练设备，"
+        "无法达到预期的显存节省。"
+    ),
+    "jetfire_torch_compile": (
+        "Jetfire 与 torch_compile=True 的组合尚未验收；初次尝试请关闭编译，使用 eager 模式。"
     ),
     "loss_type_huber_schedule_unsupported": (
         "huber/smooth_l1 损失不支持 huber_schedule=snr：SNR 调度需要 "
@@ -78,7 +93,7 @@ STATIC_COMPAT_MESSAGES_ZH: dict[str, str] = {
         "直接报错，compat_unverified_policy 任何档位都不会放行。"
     ),
     "qwen_image_2_1_base_compute": (
-        "Qwen Image 2.1 无运行期 NF4/ConvRot 在线量化；请保持 base_compute=bf16"
+        "Qwen Image 2.1 不支持运行期底模量化；请保持 base_compute=bf16"
         "（预量化 mixed-NF4 权重同样在 bf16 下加载）。"
     ),
     "qwen_image_2_1_adaptive_precision": (
@@ -188,7 +203,7 @@ STATIC_COMPAT_MESSAGES_ZH: dict[str, str] = {
         "Z-Image 默认要求 mixed_precision=bf16；自适应 FP16/FP32 或纯 FP32 路径需配合 torch/sdpa 注意力。"
     ),
     "z_image_base_compute": (
-        "Z-Image 无运行期 NF4/ConvRot 在线量化；预量化 mixed-NF4 权重同样要求 base_compute=bf16。"
+        "Z-Image 运行期仅支持 base_compute=bf16；预量化 mixed-NF4 权重同样要求此设置。"
     ),
     "z_image_torch_compile": "Z-Image 暂不支持 torch_compile，请保持 torch_compile=false。",
     "z_image_block_swap_range": (
@@ -211,7 +226,8 @@ STATIC_COMPAT_MESSAGES_ZH: dict[str, str] = {
     "z_image_caption_dropout": (
         "Z-Image 暂不支持 caption_dropout_rate > 0（含子集配置），请设为 0。"
     ),
-    # MOSS-Image warning
+    # MOSS-Image codes
+    "moss_image_base_compute": "MOSS-Image 运行期仅支持 base_compute=bf16。",
     "moss_image_int8_experimental": (
         "MOSS-Image 的 int8 分块交换传输属于实验特性：单步 loss 相对未量化路径约有 "
         "0.3%–2.0% 偏移，正式训练前请先核对生成质量。"

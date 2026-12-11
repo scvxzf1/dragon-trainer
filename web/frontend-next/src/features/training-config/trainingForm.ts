@@ -5,6 +5,7 @@ import {
 } from "./domain/config-values.js";
 import { normalizeBooleanConfigValue } from "./domain/config-field-types.js";
 import { FORM_UI_DEFAULTS } from "./domain/defaults.js";
+import { FIELD_OPTIONS } from "./domain/labels-options.js";
 
 export type TrainingFieldKind =
   "text" | "number" | "boolean" | "select" | "json";
@@ -317,7 +318,7 @@ export const TRAINING_FIELDS: TrainingFieldSpec[] = [
     label: "底模计算路径",
     group: "resources",
     kind: "select",
-    options: ["bf16", "nf4", "fp8"],
+    options: FIELD_OPTIONS.base_compute.map(String),
   },
   {
     key: "attn_mode",

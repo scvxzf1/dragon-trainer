@@ -11,12 +11,12 @@
 | [basics.js](basics.js) | 5 | 模型族、标注后缀、图片过滤、预览解码 | `library/models/family_registry.py`、`library/preprocess/captions.py`、`images.py`、`library/training/preview_decode_policy.py` |
 | [input.js](input.js) | 24 | 数据集、验证切分、标注来源、keep_tokens、日志、Qwen 任务 | `library/datasets/`、`library/preprocess/captions.py`、`library/preprocess/text.py`、`web/services/config/dataset_edit_pairs.py` |
 | [plan.js](plan.js) | 41 | 预算、批量、优化器、损失、预览和保存 | `library/training/bootstrap.py`、`schedulers.py`、`checkpoints.py`、各模型族 `training_preview.py` |
-| [resources.js](resources.js) | 57 | 注意力、检查点、块交换、量化、PP、诊断和预处理 | `library/training/compat_matrix.py`、`moss_compat.py`、`pp/`、`auto_block_swap/`、`gradient_flow_probe.py`、`library/runtime/offloading.py` |
+| [resources.js](resources.js) | 60 | 注意力、检查点、块交换、量化、PP、诊断和预处理 | `library/training/compat_matrix.py`、`moss_compat.py`、`pp/`、`auto_block_swap/`、`gradient_flow_probe.py`、`library/runtime/offloading.py` |
 | [runtime.js](runtime.js) | 37 | 编译、精度、OOM 重试、缓存、路径和格式 | `library/training/adaptive_runtime/`、`bootstrap.py`、`mask_loss.py`、`web/services/training/runtime_prepare.py` |
 | [adapters.js](adapters.js) | 67 | 网络容量、专家路由和适配器变体 | `networks/lora_anima/config.py`、`routing_state.py`、`networks/plugins/`、`library/training/losses.py` |
 | [advanced.js](advanced.js) | 58 | Chimera、对比目标、PE-LoRA、Soft Tokens、EasyControl、SPD | `networks/methods/ip_adapter.py`、`ip_adapter_pe_lora.py`、`soft_tokens.py`、`configs/methods/spd.toml` |
 
-合计 289 项：覆盖当前全量表单字段目录（含 `keep_tokens` / `keep_tokens_separator`）及退役迁移说明键（`use_hydra`、`use_sigma_router`、`batch_size`、`is_reg`、`use_custom_down_autograd`、`timestep_mask_mode`、`timestep_mask_at_inference`）。
+合计 292 项：覆盖当前全量表单字段目录（含 `keep_tokens` / `keep_tokens_separator`）及退役迁移说明键（`use_hydra`、`use_sigma_router`、`batch_size`、`is_reg`、`use_custom_down_autograd`、`timestep_mask_mode`、`timestep_mask_at_inference`）。
 
 ## 写作规范（调参速查卡）
 

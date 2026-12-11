@@ -182,6 +182,22 @@ FIELD_HELP: dict[str, dict[str, str]] = {
         "en": "V100 Flash diagnostic mode. off keeps full Flash; hybrid routes cross-attention through Torch SDPA; safe enables fail-fast finite checks. Flash remains diagnostic-only until strict validation passes.",
         "ko": "V100 Flash 진단 모드. off는 전체 Flash, hybrid는 크로스 어텐션을 Torch SDPA로 라우팅, safe는 유한성 검사를 즉시 수행합니다.",
     },
+    "base_compute": {
+        "en": "Frozen base model compute: standard bf16, Krea-2 nf4, or ConvRot and experimental w8a8_jetfire for Anima/Krea-2.",
+        "ko": "동결된 베이스 모델 연산 방식입니다. 기본 bf16, Krea-2의 nf4, 또는 Anima/Krea-2의 ConvRot 및 실험적 w8a8_jetfire를 선택합니다.",
+    },
+    "jetfire_mode": {
+        "en": "[Experimental] With W8A8 Jetfire, use INT8 for both passes (bidirectional_int8) or BF16 for input gradients (forward_int8_backward_bf16).",
+        "ko": "[실험적] W8A8 Jetfire에서 순전파와 역전파를 모두 INT8로 실행하거나(bidirectional_int8), 입력 기울기만 BF16으로 계산합니다(forward_int8_backward_bf16).",
+    },
+    "jetfire_scope": {
+        "en": "[Experimental] W8A8 Jetfire target layers: eligible frozen Linear layers in main blocks, only their MLP projections, or all eligible layers.",
+        "ko": "[실험적] W8A8 Jetfire의 적용 범위입니다. 주요 블록의 적용 가능한 동결 Linear(main_blocks), 해당 MLP 투영만(mlp), 또는 적용 가능한 전체 레이어(all)를 선택합니다.",
+    },
+    "jetfire_backward_scale": {
+        "en": "[Experimental] Scale format for gradients in bidirectional INT8 Jetfire: fp32 (default) or power-of-two e8m0.",
+        "ko": "[실험적] 양방향 INT8 Jetfire의 기울기 스케일 형식입니다. fp32(기본값) 또는 2의 거듭제곱인 e8m0를 선택합니다.",
+    },
     "nf4_dir1": {
         "en": "[Experimental] Run the NF4 Linear inner GEMM in fp16 with per-layer frexp/ldexp rescaling. Only meaningful with base_compute=nf4, and only beneficial on GPUs without native bf16 tensor cores (sm70/sm75); enabling it on sm80+ raises. compute_dtype stays bfloat16.",
         "ko": "[실험적] NF4 Linear 내부 GEMM을 fp16으로 실행하고 레이어별 frexp/ldexp 스케일링을 적용합니다. base_compute=nf4에서만 의미가 있고, bf16 텐서 코어가 없는 GPU(sm70/sm75)에서만 이득이 있습니다. sm80+에서 켜면 오류가 발생합니다. compute_dtype은 bfloat16으로 유지됩니다.",
@@ -455,6 +471,9 @@ FORM_GROUPS = {
         "pipeline_parallel_schedule",
         "pipeline_parallel_split",
         "base_compute",
+        "jetfire_mode",
+        "jetfire_scope",
+        "jetfire_backward_scale",
         "convrot_group_size",
         "convrot_scope",
         "convrot_hadamard",

@@ -219,6 +219,7 @@ def test_patch_save_merge_runtime_and_argparse_roundtrip(tmp_path, monkeypatch):
         "imported",
         "--config_file",
         str(runtime_path),
+        "--no-config-snapshot",
     ]
     parsed = read_config_from_file(parser.parse_args(argv), parser, argv=argv)
     assert parsed.nf4_dir1 is True, "runtime TOML 里的 nf4_dir1 没有进入 argparse"

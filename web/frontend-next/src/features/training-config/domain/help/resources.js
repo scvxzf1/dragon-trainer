@@ -281,15 +281,61 @@ export const FIELD_HELP_RESOURCES_ZH = {
     recommendation: '常规训练保持 bf16；Krea-2 16 GB 以下低显存卡切 nf4；Anima 显存极紧且带量化需求可试用 ConvRot。',
     options: [
       { value: 'bf16', when: '标准非量化底模路径（大多数模型默认）。' },
-      { value: 'nf4', when: 'Krea-2 加载 4-bit NF4 量化底模以大幅降显存。', detail: '外层 compute 需保持 BF16（不能改用 FP16）。' },
       { value: 'w8a16_convrot', when: 'Anima / Krea-2 8-bit 权重 + 16-bit 激活旋转量化。' },
       { value: 'w8a8_convrot', when: 'Anima / Krea-2 8-bit 权重与激活旋转量化。' },
+      { value: 'nf4', when: 'Krea-2 加载 4-bit NF4 量化底模以大幅降显存。', detail: '外层 compute 需保持 BF16（不能改用 FP16）。' },
+      {
+        value: 'w8a8_jetfire',
+        when: 'Anima / Krea-2 实验用：对冻结线性层做 32×32 分块 INT8 计算。',
+        detail: 'GA102 已跑通 Krea-2 eager、无块交换的 6 步冒烟；400 步 Dr.Relax 出图质量待评测。',
+      },
     ],
     constraints: [
       { text: '运行时 nf4 仅支持 krea2_raw（其他族预量化 mixed-NF4 文件请保持此项为 bf16）。', families: ['krea2_raw', 'anima', 'z_image', 'qwen_image_2_1', 'moss_image'] },
       { text: 'Z-Image、Qwen 2.1 与 MOSS 运行时仅支持 bf16。', families: ['z_image', 'qwen_image_2_1', 'moss_image'] },
+      { text: 'Jetfire 与 INT8 块交换传输、DoRA 和 PP v0 互斥。开启普通块交换或编译仅提示未验收，首次试用请关闭两者。', families: ['anima', 'krea2_raw'] },
     ],
-    relatedKeys: ['mixed_precision', 'convrot_scope', 'block_swap_transfer_dtype'],
+    relatedKeys: ['mixed_precision', 'convrot_scope', 'jetfire_mode', 'jetfire_scope', 'jetfire_backward_scale', 'block_swap_transfer_dtype'],
+  },
+  jetfire_mode: {
+    version: 2,
+    summary: '选择冻结线性层的 Jetfire 前向与反向计算路径。',
+    recommendation: '先用默认双向 INT8 跑短程对照；若要隔离反向量化误差，切到 BF16 反向。',
+    options: [
+      { value: 'bidirectional_int8', when: '前向和输入梯度均走 INT8 矩阵乘法（默认）。' },
+      { value: 'forward_int8_backward_bf16', when: '保留 INT8 前向，用反量化后的 BF16 权重计算输入梯度。' },
+    ],
+    cautions: [
+      'BF16 反向仍使用量化载荷恢复的权重，不等同于原始 BF16 底模。',
+    ],
+    constraints: ['仅在 W8A8 Jetfire 底模计算路径下生效。'],
+    relatedKeys: ['base_compute', 'jetfire_backward_scale'],
+  },
+  jetfire_scope: {
+    version: 2,
+    summary: '选择参与 Jetfire 量化的冻结线性层范围。',
+    recommendation: '先选 main_blocks；对照注意力层的量化影响时，切到 mlp，仅量化主块的 MLP 投影。',
+    options: [
+      { value: 'main_blocks', when: '量化主块中符合条件的线性层，排除归一化、嵌入、时间与输出层（默认）。' },
+      { value: 'mlp', when: '仅量化主块内的 MLP 投影，保留注意力层原路径。' },
+      { value: 'all', when: '扩大到主块外，不按层名筛选。' },
+    ],
+    cautions: [
+      '前向直接读取稠密权重的路径不宜使用 all，例如 Anima 的 FP32 residual 输出投影。',
+    ],
+    constraints: ['仅在 W8A8 Jetfire 下生效；目标必须为冻结线性层，输入和输出维度均至少为 32。'],
+    relatedKeys: ['base_compute', 'jetfire_mode'],
+  },
+  jetfire_backward_scale: {
+    version: 2,
+    summary: '设置 Jetfire INT8 反向的梯度缩放格式。',
+    recommendation: '保持 fp32 作基线；要测试 2 的幂缩放时，改用 e8m0 并对照梯度或出图结果。',
+    options: [
+      { value: 'fp32', when: '使用单精度梯度量化缩放因子（默认）。' },
+      { value: 'e8m0', when: '用 2 的幂表示梯度量化缩放因子。' },
+    ],
+    constraints: ['仅影响 Jetfire 的 bidirectional_int8 反向；不改变前向的 E8M0 缩放。'],
+    relatedKeys: ['base_compute', 'jetfire_mode'],
   },
   convrot_group_size: {
     version: 2,

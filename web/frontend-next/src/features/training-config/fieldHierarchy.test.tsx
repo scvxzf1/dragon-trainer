@@ -9,6 +9,43 @@ import { draftFromMerged, type TrainingDraft } from "./trainingForm";
 
 afterEach(cleanup);
 
+it("nests Jetfire fields under base compute only when Jetfire is active", () => {
+  const fields = fieldsForConfig({}).filter((field) =>
+    ["base_compute", "jetfire_mode", "jetfire_scope", "jetfire_backward_scale"].includes(field.key),
+  );
+  const jetfireFields = fields.filter((field) => field.key !== "base_compute");
+  const baseline: TrainingDraft = { ...draftFromMerged({ base_compute: "bf16" }, fields), model_family: "anima" };
+  const compute = (draft: TrainingDraft) => (
+    <TrainingStageFields
+      stage="resources"
+      search=""
+      view="applicable"
+      expandedGroups={{ "resources\0\0applicable": { compute: true } }}
+      fields={filterTrainingFields(fields, draft, baseline, "", "applicable", "lora")}
+      draft={draft}
+      baseline={baseline}
+      ownKeys={new Set()}
+      disabled={false}
+      onChange={vi.fn()}
+    />
+  );
+
+  const view = render(compute(baseline));
+  expect(screen.getByLabelText("底模计算路径")).toBeEnabled();
+  for (const field of jetfireFields) expect(screen.queryByLabelText(field.label)).not.toBeInTheDocument();
+
+  for (const base_compute of ["w8a8_jetfire", "jetfire"]) {
+    view.rerender(compute({ ...baseline, base_compute }));
+    const panel = view.container.querySelector<HTMLElement>('.training-dependent-panel[data-parent-key="base_compute"]');
+    expect(panel).not.toBeNull();
+    for (const field of jetfireFields) expect(within(panel!).getByLabelText(field.label)).toBeEnabled();
+  }
+
+  view.rerender(compute({ ...baseline, model_family: "z_image", base_compute: "w8a8_jetfire" }));
+  expect(screen.getByLabelText("底模计算路径")).toBeEnabled();
+  for (const field of jetfireFields) expect(screen.queryByLabelText(field.label)).not.toBeInTheDocument();
+});
+
 it("hides cross-family and inactive topology noise in applicable view while surfacing invalid legacy values", () => {
   const cleanKrea2: TrainingDraft = {
     model_family: "krea2_raw",

@@ -1,0 +1,207 @@
+"""CPU coverage for the Jetfire M2.3 WebUI config and preflight paths."""
+
+from __future__ import annotations
+
+import asyncio
+import re
+from ast import literal_eval
+from pathlib import Path
+
+import pytest
+import toml
+from aiohttp import web
+from aiohttp.test_utils import TestClient, TestServer
+
+from library.config.io import read_config_from_file
+from library.models.family_registry import MODEL_FAMILY_REGISTRY
+from library.training.cli_args import setup_parser
+from library.training.compat_matrix import check_training_compat
+from library.training.pp.contract import validate_no_quantization
+from library.training.pp.errors import PipelineParallelError
+from tests.training_resume_test_support import (
+    _patch_runtime_service_paths,
+    _write_runtime_config_tree,
+)
+from tests.web_config_test_support import _write_selected_checkpoint_preflight_config
+from web.routes import config as config_routes
+from web.services import config_service, training_service
+from web.services.config import metadata, schema_gate
+from web.services.config.compat_messages_zh import STATIC_COMPAT_MESSAGES_ZH
+
+FRONTEND_DOMAIN = (
+    Path(__file__).resolve().parents[1]
+    / "web/frontend-next/src/features/training-config/domain"
+)
+JETFIRE_VALUES = {
+    "base_compute": "w8a8_jetfire",
+    "jetfire_mode": "forward_int8_backward_bf16",
+    "jetfire_scope": "mlp",
+    "jetfire_backward_scale": "e8m0",
+}
+
+
+def test_jetfire_runtime_base_compute_family_parity():
+    fallback_source = (FRONTEND_DOMAIN / "model-family.js").read_text(encoding="utf-8")
+    fallback = {
+        family: set(literal_eval(choices))
+        for family, choices in re.findall(
+            r"^\s+name: '([^']+)',\n.*?^\s+runtime_base_compute: (\[[^\n]+\]),",
+            fallback_source,
+            re.MULTILINE | re.DOTALL,
+        )
+    }
+    registered = {
+        family: spec.quantization.runtime_base_compute
+        for family, spec in MODEL_FAMILY_REGISTRY.items()
+    }
+    assert fallback == registered
+    assert {family for family, choices in registered.items() if "w8a8_jetfire" in choices} == {
+        "anima", "krea2_raw",
+    }
+    for family in ("z_image", "qwen_image_2_1", "moss_image"):
+        assert registered[family] == {"bf16"}
+
+
+def test_jetfire_form_surfaces_match_cli_schema():
+    catalog = (FRONTEND_DOMAIN / "config-field-catalog.js").read_text(encoding="utf-8")
+    labels = (FRONTEND_DOMAIN / "labels-options.js").read_text(encoding="utf-8")
+    summaries = (FRONTEND_DOMAIN / "field-help-summary.js").read_text(encoding="utf-8")
+    help_resources = (FRONTEND_DOMAIN / "help/resources.js").read_text(encoding="utf-8")
+    schema = schema_gate.ensure_schema_populated()
+    performance = metadata.get_groups()["groups"]["Performance"]
+
+    for key in JETFIRE_VALUES:
+        assert key not in metadata.RETIRED_TOP_LEVEL_CONFIG_FIELDS
+        assert key not in metadata.UI_ONLY_CONFIG_FIELDS
+        assert key in metadata.FORM_GROUPS["Performance"]
+        assert key in performance
+        assert metadata.FIELD_HELP[key]["en"].strip()
+        assert metadata.FIELD_HELP[key]["ko"].strip()
+        assert re.search(rf"^\s*'{key}',", catalog, re.MULTILINE)
+        assert re.search(rf"^\s*{key}: '[^']+'", labels, re.MULTILINE)
+        choices = re.search(rf"^\s*{key}: (\[[^\n]+\]),", labels, re.MULTILINE)
+        assert choices, key
+        assert tuple(literal_eval(choices[1])) == tuple(schema[key].choices)
+        help_entry = re.search(rf"^  {key}: \{{\n(.*?)^  \}},", help_resources, re.MULTILINE | re.DOTALL)
+        assert help_entry, key
+        assert tuple(re.findall(r"\{\s*value: '([^']+)'", help_entry[1])) == tuple(schema[key].choices)
+        assert re.search(rf'^\s*"{key}": ".+"', summaries, re.MULTILINE)
+        if key != "base_compute":
+            assert metadata.FIELD_HELP[key]["en"].startswith("[Experimental]")
+            assert metadata.FIELD_HELP[key]["ko"].startswith("[실험적]")
+
+
+@pytest.mark.parametrize("imported_alias", [False, True], ids=["canonical", "imported-alias"])
+def test_jetfire_raw_patch_merge_runtime_and_cli_roundtrip(tmp_path, monkeypatch, imported_alias):
+    _write_runtime_config_tree(tmp_path)
+    _patch_runtime_service_paths(monkeypatch, tmp_path)
+    source_rel = "configs/imported/522.toml"
+    values = dict(JETFIRE_VALUES)
+    if imported_alias:
+        with (tmp_path / source_rel).open("a", encoding="utf-8") as source:
+            source.write('\nbase_compute = "jetfire"\n')
+        del values["base_compute"]
+
+    async def patch_config():
+        app = web.Application()
+        config_routes.setup_config_routes(app)
+        async with TestClient(TestServer(app)) as client:
+            response = await client.patch(
+                "/api/config/raw", json={"file": source_rel, "values": values}
+            )
+            payload = await response.json()
+            assert response.status == 200, payload
+            return payload
+
+    payload = asyncio.run(patch_config())
+    assert set(payload["changed"]) == JETFIRE_VALUES.keys()
+    assert not payload["warnings"], payload
+
+    saved = toml.load(tmp_path / source_rel)
+    merged = config_service.load_merged_config("522", "default", "imported")
+    runtime = training_service._prepare_web_runtime_config(
+        "522", "default", "imported", source_config_file=source_rel
+    )
+    runtime_path = tmp_path / runtime["runtime_config_file"]
+    runtime_cfg = toml.load(runtime_path)
+    argv = [
+        "--method", "522", "--preset", "default", "--methods_subdir", "imported",
+        "--config_file", str(runtime_path), "--no-config-snapshot",
+    ]
+    parser = setup_parser()
+    parsed = read_config_from_file(parser.parse_args(argv), parser, argv=argv)
+
+    for stage, config in (
+        ("saved TOML", saved),
+        ("merged config", merged),
+        ("runtime TOML", runtime_cfg),
+        ("CLI args", vars(parsed)),
+    ):
+        assert {key: config.get(key) for key in JETFIRE_VALUES} == JETFIRE_VALUES, stage
+
+
+def _web_preflight(tmp_path, monkeypatch, **overrides):
+    config = {
+        "model_family": "krea2_raw",
+        "attn_mode": "torch",
+        "torch_compile": False,
+        "blocks_to_swap": 0,
+        **JETFIRE_VALUES,
+        **overrides,
+    }
+    _write_selected_checkpoint_preflight_config(tmp_path, monkeypatch, [toml.dumps(config)])
+    result = config_service.preflight_training_config(
+        "lora", "default", "imported",
+        config_file="configs/imported/selected.toml", world_size=1,
+    )
+    return config, result
+
+
+@pytest.mark.parametrize(
+    ("family", "base_compute"),
+    [("anima", "w8a8_jetfire"), ("krea2_raw", "w8a8_jetfire"), ("krea2_raw", "jetfire")],
+)
+def test_jetfire_web_preflight_accepts_eager_without_swap(tmp_path, monkeypatch, family, base_compute):
+    _, result = _web_preflight(tmp_path, monkeypatch, model_family=family, base_compute=base_compute)
+    assert result["ok"], result["errors"]
+    assert not {
+        item["key"] for item in result["warnings"]
+    }.intersection((*JETFIRE_VALUES, "blocks_to_swap", "torch_compile", "block_swap_transfer_dtype"))
+
+
+@pytest.mark.parametrize(
+    ("overrides", "level", "code"),
+    [
+        ({"model_family": "z_image"}, "error", "z_image_base_compute"),
+        ({"model_family": "qwen_image_2_1"}, "error", "qwen_image_2_1_base_compute"),
+        ({"model_family": "moss_image"}, "error", "moss_image_base_compute"),
+        ({"block_swap_transfer_dtype": "int8"}, "error", "jetfire_block_swap_int8_mutex"),
+        ({"blocks_to_swap": 2}, "warning", "jetfire_block_swap"),
+        ({"torch_compile": True}, "warning", "jetfire_torch_compile"),
+        ({"jetfire_mode": "invalid"}, "error", "invalid_jetfire_mode"),
+        ({"jetfire_scope": "invalid"}, "error", "invalid_jetfire_scope"),
+        ({"jetfire_backward_scale": "invalid"}, "error", "invalid_jetfire_backward_scale"),
+        ({"base_compute": "invalid"}, "error", "invalid_base_compute"),
+    ],
+    ids=lambda value: value if isinstance(value, str) else "",
+)
+def test_jetfire_web_preflight_severity_and_translation(tmp_path, monkeypatch, overrides, level, code):
+    config, result = _web_preflight(tmp_path, monkeypatch, **overrides)
+    compat = check_training_compat(config, world_size=1, cuda_available=False)
+    issues = compat.errors if level == "error" else compat.warnings
+    issue = next(issue for issue in issues if issue.code == code)
+    translated = STATIC_COMPAT_MESSAGES_ZH[code]
+
+    assert re.search(r"[\u4e00-\u9fff]", translated), code
+    assert translated != issue.message
+    assert {"level": level, "key": issue.key, "message": translated} in result["checks"]
+    assert result["ok"] == (level == "warning"), result["errors"]
+    if code == "invalid_base_compute":
+        assert "w8a8_jetfire、jetfire" in translated
+
+
+def test_jetfire_is_rejected_by_pp_v0():
+    validate_no_quantization({"base_compute": "bf16"})
+    with pytest.raises(PipelineParallelError, match="base_compute=w8a8_jetfire") as exc:
+        validate_no_quantization(JETFIRE_VALUES)
+    assert exc.value.code == "pp_quantization_unsupported"

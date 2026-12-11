@@ -53,7 +53,7 @@ export const FALLBACK_MODEL_FAMILIES = Object.freeze([
             compile_seq_bands: true,
             compile_inductor_modes: ['default', 'max-autotune', 'max-autotune-no-cudagraphs', 'reduce-overhead'],
             allows_cudagraphs: true,
-            runtime_base_compute: ['bf16', 'w8a16_convrot', 'w8a8_convrot'],
+            runtime_base_compute: ['bf16', 'w8a16_convrot', 'w8a8_convrot', 'w8a8_jetfire'],
             mixed_precisions: ['bf16', 'fp16', 'no'],
             block_swap_transfer_dtypes: ['bf16', 'fp8_e4m3', 'int8'],
             selective_checkpoint_modes: [
@@ -95,7 +95,7 @@ export const FALLBACK_MODEL_FAMILIES = Object.freeze([
             compile_seq_bands: false,
             compile_inductor_modes: ['default'],
             allows_cudagraphs: false,
-            runtime_base_compute: ['bf16', 'nf4', 'w8a16_convrot', 'w8a8_convrot'],
+            runtime_base_compute: ['bf16', 'nf4', 'w8a16_convrot', 'w8a8_convrot', 'w8a8_jetfire'],
             mixed_precisions: ['bf16', 'fp16', 'no'],
             block_swap_transfer_dtypes: ['bf16', 'fp8_e4m3', 'int8'],
             selective_checkpoint_modes: ['every_other', 'off'],
@@ -280,10 +280,13 @@ export function modelFamilyOptionSupported(fieldKey, family, option, context) {
         return isKrea2ModelFamily(family);
     }
     const capability = modelFamilyCapability(family);
-    if (!capability) return true;
     const value = String(option ?? '').trim();
     const lower = value.toLowerCase();
-    const ui = capability.ui_constraints || null;
+    const ui = capability?.ui_constraints || null;
+    if (fieldKey === 'base_compute' && lower === 'w8a8_jetfire') {
+        return Array.isArray(ui?.runtime_base_compute) && ui.runtime_base_compute.includes(lower);
+    }
+    if (!capability) return true;
     if (ui) {
         if (fieldKey === 'attn_mode' && Array.isArray(ui.accepted_attention_modes)) {
             return ui.accepted_attention_modes.includes(lower);

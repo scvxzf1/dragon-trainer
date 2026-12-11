@@ -1,8 +1,8 @@
-# Jetfire Triton M2.3：训练器接线
+# Jetfire Triton M2.3：训练器与 WebUI 接线
 
-状态：GA102 真机 CLI/训练器冒烟验收通过（见 [M2.3 实测报告](../findings/jetfire_m23_wiring_ga102_20261211.md)；250 项单测全绿，Krea-2 13B 真实 `train.py` `swap=0` 跑通 `8.60–8.88 s/step`；暂未暴露 WebUI，待 400 步出图质量评测）
+状态：已在 WebUI 暴露实验选项。GA102 上 Krea-2 13B 的 CLI/训练器通过 eager、`swap=0` 的 6 步冒烟（见 [M2.3 实测报告](../findings/jetfire_m23_wiring_ga102_20261211.md)）；400 步 Dr.Relax 出图质量评测待完成。
 
-M2.3 将 [M2.2](jetfire-triton-m22.md) 的 32×32 分块 INT8 线性层接入普通训练入口。仅 Anima 和 Krea-2 注册此实验能力，首轮验收用 plain LoRA。默认 `base_compute=bf16` 不加载或应用 Jetfire；本轮不开放 WebUI 配置。
+M2.3 将 [M2.2](jetfire-triton-m22.md) 的 32×32 分块 INT8 线性层接入普通训练入口。仅 Anima 和 Krea-2 注册此实验能力，首轮验收用 plain LoRA。默认 `base_compute=bf16` 不加载或应用 Jetfire。
 
 ## CLI
 
@@ -21,6 +21,12 @@ Krea-2 使用原有 Krea-2 LoRA 方法配置和缓存；Jetfire 路径先在 CPU
 | `--jetfire_mode` | `bidirectional_int8` | `forward_int8_backward_bf16` 保留 INT8 前向，反向从冻结载荷恢复 BF16 权重计算输入梯度 |
 | `--jetfire_scope` | `main_blocks` | 在 `blocks` / `layers` / `transformer_blocks` / `single_blocks` / `double_blocks` 中选择冻结 Linear，跳过 norm、embed、time、final、head；`mlp` 进一步只选 MLP 投影；`all` 不按名称筛选 |
 | `--jetfire_backward_scale` | `fp32` | `e8m0` 可用于双向 INT8 的梯度 scale；前向 scale 按 E8M0 打包 |
+
+## WebUI
+
+Anima 和 Krea-2 可在「资源 → 精度与计算后端」的「底模计算路径」中选用「W8A8 Jetfire 量化（实验）」；`base_compute=w8a8_jetfire` 会展开 `jetfire_mode`、`jetfire_scope` 和 `jetfire_backward_scale`。导入的 `jetfire` 别名也会展开这些字段，保存时统一写为 `w8a8_jetfire`。Z-Image、Qwen Image 2.1 与 MOSS-Image 不开放此选项。
+
+WebUI 沿用训练器预检：Jetfire 与 `block_swap_transfer_dtype=int8` 互斥，`blocks_to_swap > 0` 或 `torch_compile=True` 则提示未验收，不因 Jetfire 组合本身阻断。建议先用 `blocks_to_swap=0`、`torch_compile=false` 做 eager 对照；短程冒烟不代表 400 步 Dr.Relax 出图质量已通过。
 
 ## 运行边界
 

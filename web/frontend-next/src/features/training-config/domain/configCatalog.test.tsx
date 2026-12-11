@@ -3,6 +3,8 @@ import { afterEach, expect, it } from "vitest";
 
 import { fieldAvailability, fieldsForConfig } from "../fieldCatalog";
 import { TrainingFieldEditor } from "../TrainingFieldEditor";
+import { configFieldAvailability } from "../domain/config-field-availability.js";
+import { configFieldDisclosure } from "../domain/config-field-disclosure-rules.js";
 import { FIELD_HELP_SUMMARY_ZH } from "./field-help-summary.js";
 // @ts-expect-error Legacy domain JS modules do not yet ship TypeScript declarations.
 import { FIELD_OPTIONS } from "./labels-options.js";
@@ -13,6 +15,47 @@ import { NETWORK_ARG_FIELD_MAP } from "./defaults.js";
 import { FORM_UI_PERSIST_DEFAULT_FIELDS, NETWORK_ARG_FIELD_SPECS } from "./defaults.js";
 
 afterEach(cleanup);
+
+const jetfireFields = [
+  ["jetfire_mode", ["bidirectional_int8", "forward_int8_backward_bf16"]],
+  ["jetfire_scope", ["main_blocks", "mlp", "all"]],
+  ["jetfire_backward_scale", ["fp32", "e8m0"]],
+] as const;
+
+it.each(jetfireFields)("registers %s as a Jetfire child select with CLI-aligned defaults", (key, options) => {
+  const field = fieldsForConfig({}).find((candidate) => candidate.key === key);
+  expect(field).toMatchObject({ kind: "select", group: "resources", options });
+  expect(Object.keys(field?.optionLabels ?? {})).toEqual(options);
+  expect(displayConfigValue(key, {})).toBe(options[0]);
+  expect(FIELD_HELP_SUMMARY_ZH[key]).toBeTruthy();
+});
+
+it.each([
+  ["bf16", false],
+  ["nf4", false],
+  ["w8a8_convrot", false],
+  ["w8a8_jetfire", true],
+  ["jetfire", true],
+] as const)("gates Jetfire disclosure and availability for %s", (baseCompute, active) => {
+  const values = { model_family: "krea2_raw", base_compute: baseCompute };
+  const context = { values, modelFamily: values.model_family, baseCompute, method: "lora" };
+
+  for (const [key] of jetfireFields) {
+    expect(configFieldDisclosure(key, context)).toMatchObject({
+      visible: active,
+      controlledBy: ["base_compute"],
+      reason: active ? "" : expect.stringContaining("W8A8 Jetfire"),
+    });
+    expect(configFieldAvailability(key, context)).toMatchObject({
+      enabled: active,
+      reason: active ? "" : expect.stringContaining("W8A8 Jetfire"),
+    });
+    expect(fieldAvailability(key, values, "lora")).toMatchObject({ visible: active, enabled: active });
+  }
+  expect(fieldAvailability("base_compute", values, "lora")).toEqual({
+    visible: true, enabled: true, reason: "", code: null,
+  });
+});
 
 it("exposes caption tag dropout as a 0–1 probability control", () => {
   const field = fieldsForConfig({}).find((item) => item.key === "caption_tag_dropout_rate");

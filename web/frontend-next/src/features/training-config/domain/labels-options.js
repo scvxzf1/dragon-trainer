@@ -32,6 +32,9 @@ export const FIELD_LABEL_ZH = {
     block_swap_int8_dual_stream: 'INT8 双流解耦（仅 fused）',
     block_swap_int8_restore_chunk_rows: 'INT8 分块恢复行数（仅 reuse_storage）',
     base_compute: '底模计算路径',
+    jetfire_mode: 'Jetfire 前反向模式',
+    jetfire_scope: 'Jetfire 量化范围',
+    jetfire_backward_scale: 'Jetfire 反向缩放格式',
     max_token_length: '文本编码上限（token）',
     blocks_to_swap: 'CPU/GPU 交换块数',
     auto_block_swap: 'AUTO 块交换（实验）',
@@ -312,7 +315,10 @@ export const FIELD_OPTIONS = {
     // 0 = one buffer per swapped slot (fastest, swap x 48 MiB); 1 = one shared
     // buffer (lowest footprint, makes swap 6/7 fit); 2 = two-buffer ring.
     block_swap_int8_staging_ring: [0, 1, 2],
-    base_compute: ['bf16', 'w8a16_convrot', 'w8a8_convrot', 'nf4'],
+    base_compute: ['bf16', 'w8a16_convrot', 'w8a8_convrot', 'nf4', 'w8a8_jetfire'],
+    jetfire_mode: ['bidirectional_int8', 'forward_int8_backward_bf16'],
+    jetfire_scope: ['main_blocks', 'mlp', 'all'],
+    jetfire_backward_scale: ['fp32', 'e8m0'],
     convrot_group_size: [64, 256, 1024],
     // Product profiles: mlp (speed default), all (VRAM), attention_out (mid).
     convrot_scope: ['mlp', 'all', 'attention_out', 'attn', 'mlp,attn'],
@@ -463,6 +469,20 @@ export const FIELD_OPTION_LABELS = {
         nf4: 'NF4 4-bit 量化底模',
         w8a16_convrot: 'W8A16 ConvRot 量化',
         w8a8_convrot: 'W8A8 ConvRot 量化',
+        w8a8_jetfire: 'W8A8 Jetfire 量化（实验）',
+    },
+    jetfire_mode: {
+        bidirectional_int8: '双向 INT8',
+        forward_int8_backward_bf16: 'INT8 前向 / BF16 反向',
+    },
+    jetfire_scope: {
+        main_blocks: '主块线性层',
+        mlp: '仅主块 MLP 投影',
+        all: '所有符合条件的线性层',
+    },
+    jetfire_backward_scale: {
+        fp32: 'FP32 缩放',
+        e8m0: 'E8M0（2 的幂缩放）',
     },
     weighting_scheme: {
         none: '无额外加权 (none)',

@@ -8,6 +8,25 @@ const field = (key: string) => {
   return spec;
 };
 
+describe("Jetfire family constraints", () => {
+  it.each(["anima", "krea2_raw"])("offers the canonical Jetfire option for %s", (family) => {
+    const baseCompute = field("base_compute");
+    expect(availableFieldOptions(baseCompute, family)).toContain("w8a8_jetfire");
+    expect(availableFieldOptions(baseCompute, family)).not.toContain("jetfire");
+    expect(baseCompute.optionLabels?.w8a8_jetfire).toBe("W8A8 Jetfire 量化（实验）");
+  });
+
+  it.each(["z_image", "qwen_image_2_1", "moss_image"])("keeps %s on bf16", (family) => {
+    expect(availableFieldOptions(field("base_compute"), family)).toEqual(["bf16"]);
+    expect(fieldAvailability("jetfire_mode", { model_family: family, base_compute: "w8a8_jetfire" }, "lora"))
+      .toMatchObject({ enabled: false, code: "jetfire-model-family" });
+  });
+
+  it("does not offer Jetfire without a registered model-family capability", () => {
+    expect(availableFieldOptions(field("base_compute"), "future_family")).not.toContain("w8a8_jetfire");
+  });
+});
+
 describe("legacy Krea-2 field constraints", () => {
   it("keeps the Krea-2 attention and selective-checkpoint choices", () => {
     expect(availableFieldOptions(field("attn_mode"), "krea2_raw")).toEqual([
@@ -32,8 +51,6 @@ describe("legacy Krea-2 field constraints", () => {
       field("compile_inductor_mode").options,
     );
     expect(availableFieldOptions(field("selective_checkpoint"), "z_image")).toEqual(["off"]);
-    expect(availableFieldOptions(field("base_compute"), "z_image")).toEqual(["bf16"]);
-    expect(availableFieldOptions(field("base_compute"), "qwen_image_2_1")).toEqual(["bf16"]);
     expect(availableFieldOptions(field("base_compute"), "anima")).not.toContain("nf4");
     expect(availableFieldOptions(field("base_compute"), "krea2_raw")).toContain("nf4");
     expect(fieldAvailability("dora_wd", { model_family: "anima", use_moe_style: "shared_A" }, "hydralora").visible).toBe(false);

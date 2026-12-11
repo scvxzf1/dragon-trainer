@@ -1,5 +1,6 @@
 import { normalizeBooleanConfigValue } from "./domain/config-field-types.js";
-import { modelFamilyCapability, normalizeModelFamily } from "./domain/model-family.js";
+import { JETFIRE_FIELD_KEYS } from "./domain/config-field-availability.js";
+import { modelFamilyCapability, modelFamilyOptionSupported, normalizeModelFamily } from "./domain/model-family.js";
 import type { FieldAvailability } from "./fieldCatalog";
 import {
   sameTrainingValue,
@@ -88,6 +89,9 @@ const PARENT_BY_CHILD: Record<string, string> = {
   diff_output_preservation_class: "diff_output_preservation_trigger",
   qwen_sample_blocks_to_swap: "qwen_sample_swap_mode",
   nf4_dir1: "base_compute",
+  jetfire_mode: "base_compute",
+  jetfire_scope: "base_compute",
+  jetfire_backward_scale: "base_compute",
   krea2_attn_fp16: "attn_mode",
   auto_block_swap_mode: "auto_block_swap",
   auto_block_swap_interval: "auto_block_swap",
@@ -165,6 +169,9 @@ export function isScopeHiddenInApplicable(
   if ((key === "krea2_attn_fp16" || key === "nf4_dir1") && family !== "krea2_raw" && !boolVal(key, draft)) {
     return true;
   }
+  if (JETFIRE_FIELD_KEYS.has(key) && !modelFamilyOptionSupported("base_compute", family, "w8a8_jetfire")) {
+    return true;
+  }
   return false;
 }
 
@@ -198,6 +205,7 @@ function isChildConditionActive(
   }
   if (key === "diff_output_preservation_class") return Boolean(strVal(draft.diff_output_preservation_trigger));
   if (key === "nf4_dir1") return strVal(draft.base_compute, "bf16") === "nf4" || boolVal(key, draft);
+  if (JETFIRE_FIELD_KEYS.has(key)) return ["w8a8_jetfire", "jetfire"].includes(strVal(draft.base_compute, "bf16"));
   if (key === "krea2_attn_fp16") {
     const attn = strVal(draft.attn_mode, "flash");
     return attn === "torch" || attn === "sdpa" || boolVal(key, draft);
