@@ -7,6 +7,12 @@ import torch
 from torch.autograd.function import once_differentiable
 
 from ._hybrid_spec import ceil_div
+from ._jetfire_cache import (
+    _activation_cache_owner,
+    clear_prequantized_activation_cache,
+    lookup_prequantized_activation,
+    register_prequantized_activation,
+)
 from .jetfire_block_int8 import BlockInt8Tensor, _matrix_shape, _tile_grid
 
 
@@ -242,7 +248,10 @@ class JetfireTritonLinearFunction(torch.autograd.Function):
             if weight_bf16_for_backward.shape != weight_shape or weight_bf16_for_backward.device != x.device:
                 raise ValueError("Backward weight must match the weight shape and input device")
 
-        packed_x = triton_quantize_block_int8_2d(x, scale_format=scale_format)
+        packed_x = lookup_prequantized_activation(x, scale_format=scale_format)
+        if packed_x is None:
+            packed_x = triton_quantize_block_int8_2d(x, scale_format=scale_format)
+            register_prequantized_activation(x, packed_x)
         if packed_weight is None:
             packed_weight = triton_quantize_block_int8_2d(weight, scale_format=scale_format)
         result = triton_block_int8_matmul(packed_x, packed_weight, transpose_right=True, bias=bias, dtype=x.dtype)
@@ -267,11 +276,15 @@ class JetfireTritonLinearFunction(torch.autograd.Function):
         ctx.x_dtype = x.dtype
         ctx.weight_dtype = weight.dtype if weight is not None else None
         ctx.bias_dtype = bias.dtype if bias is not None else None
+        ctx.activation_cache_owner = _activation_cache_owner()
         return result
 
     @staticmethod
     @once_differentiable
     def backward(ctx, grad_output):
+        clear_prequantized_activation_cache()
+        if ctx.activation_cache_owner is not None and (owner := ctx.activation_cache_owner()) is not None:
+            owner.clear()
         dy = grad_output.reshape(_matrix_shape(tuple(grad_output.shape)))
         with torch.autocast(device_type=dy.device.type, enabled=False):
             gradients = _packed_gradients if ctx.mode == _INT8_BACKWARD else _dense_gradients
