@@ -1191,8 +1191,11 @@ def cmd_preprocess(extra):
     if uses_qwen_edit(_model_family(), overrides):
         rows = _preprocess_rows()
         resize_extra, _ = split_edit_options(non_te_extra)
-        rebuild = {kind: any(_reuse_overwrite_args({**overrides, **row}, kind=kind) for row in rows)
-                   for kind in ("vae", "te")}
+        rebuild = {
+            kind: any("--overwrite" in _reuse_overwrite_args({**overrides, **row}, kind=kind) for row in rows)
+            for kind in ("vae", "te")
+        }
+        require_identity = any(_require_cache_identity_args({**overrides, **row}) for row in rows)
         if rebuild["vae"] != rebuild["te"] and "--overwrite" not in extra:
             raise ValueError("Qwen Image 2.1 Edit cannot rebuild only VAE or TE caches; use `preprocess --overwrite` to rebuild both")
         for row in rows:
@@ -1204,7 +1207,11 @@ def cmd_preprocess(extra):
         run_edit_preprocess(
             overrides, run=run, python=PY, path=_path,
             dtype=_preprocess_precision_dtype(),
-            extra=[*extra, *(["--overwrite"] if rebuild["vae"] else [])],
+            extra=[
+                *extra,
+                *(["--overwrite"] if rebuild["vae"] else []),
+                *(["--require_cache_identity"] if require_identity else []),
+            ],
         )
         return
     _, vae_extra = _resolve_lowres_filter(non_te_extra)

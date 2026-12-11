@@ -10,7 +10,7 @@ from library import cache_identity
 from scripts.qwen_image_2_1.preprocess_edit_cache import build_edit_datasets
 from scripts.tasks.qwen_edit_preprocess import run_edit_preprocess, uses_qwen_edit
 from scripts.tasks.qwen_edit_preprocess import snapshot_edit_captions, split_edit_options
-from scripts.tasks import preprocess
+from scripts.tasks import _common, preprocess
 
 
 def _dataset(tmp_path: Path, *, caption: str = "make the sky blue\n") -> Path:
@@ -70,6 +70,42 @@ def test_edit_overwrite_is_not_forwarded_to_resize():
     resize, runtime = split_edit_options(["--overwrite", "--offload=on", "--min_pixels", "0"])
     assert resize == ["--min_pixels", "0"]
     assert runtime == ["--offload", "on"]
+
+
+def test_edit_cache_identity_is_only_forwarded_to_runtime() -> None:
+    resize, runtime = split_edit_options(
+        ["--require_cache_identity", "--min_pixels", "0", "--require_cache_identity"]
+    )
+    assert resize == ["--min_pixels", "0"]
+    assert runtime == ["--require_cache_identity"]
+
+
+@pytest.mark.parametrize(
+    ("identity_overrides", "extra", "expected_count"),
+    [
+        ({}, [], 0),
+        ({}, ["--require_cache_identity"], 1),
+        ({"require_cache_identity": True}, [], 1),
+        ({"require_cache_identity": True}, ["--require_cache_identity"] * 2, 1),
+        ({"require_cache_identity": " YeS "}, [], 1),
+        ({"require_cache_identity": "false"}, [], 0),
+        ({"require_cache_identity": "false"}, ["--require_cache_identity"], 1),
+    ],
+)
+def test_edit_preprocess_forwards_cache_identity(
+    tmp_path: Path, identity_overrides: dict, extra: list[str], expected_count: int,
+) -> None:
+    config = tmp_path / "dataset.toml"
+    config.touch()
+    calls: list[list[str]] = []
+    run_edit_preprocess(
+        {"dataset_config": str(config), **identity_overrides},
+        run=calls.append, python="python", path=lambda key, default: default,
+        dtype="bfloat16", extra=extra,
+    )
+    assert len(calls) == 1
+    assert calls[0].count("--require_cache_identity") == expected_count
+    assert "--overwrite" not in calls[0]
 
 
 def test_edit_caption_snapshot_preserves_custom_suffix_and_relative_path(tmp_path):
@@ -145,14 +181,30 @@ def test_edit_task_without_references_fails_closed(tmp_path: Path, monkeypatch) 
         preprocess.cmd_preprocess_vae([])
 
 
-def test_edit_dispatch_runtime_options_and_rebuild_policy(tmp_path: Path, monkeypatch) -> None:
+@pytest.mark.parametrize(
+    ("policy", "row_options", "cache_flag"),
+    [
+        ({"force_rebuild_preprocess_cache": True}, {}, "--overwrite"),
+        ({"require_cache_identity": True}, {}, "--require_cache_identity"),
+        ({}, {"require_cache_identity": True}, "--require_cache_identity"),
+    ],
+    ids=["rebuild", "identity-from-config", "identity-from-row"],
+)
+def test_edit_dispatch_runtime_options_and_rebuild_policy(
+    tmp_path: Path, monkeypatch, policy: dict, row_options: dict, cache_flag: str,
+) -> None:
     config = _dataset(tmp_path)
     overrides = {"model_family": "qwen_image_2_1", "qwen_image_2_1_task": "edit",
-                 "dataset_config": str(config), "force_rebuild_preprocess_cache": True}
+                 "dataset_config": str(config), **policy}
+    row = {
+        "source_image_dir": str(tmp_path / "target"),
+        "resized_image_dir": str(tmp_path / "resized"),
+        "lora_cache_dir": str(tmp_path / "cache"),
+        **row_options,
+    }
     calls: list[list[str]] = []
-    monkeypatch.setattr(preprocess, "_path_overrides_value", lambda: overrides)
-    monkeypatch.setattr(preprocess, "_preprocess_rows", lambda: [{"source_image_dir": str(tmp_path / "target"),
-        "resized_image_dir": str(tmp_path / "resized"), "lora_cache_dir": str(tmp_path / "cache")}])
+    monkeypatch.setattr(_common, "_path_overrides", lambda: overrides)
+    monkeypatch.setattr(preprocess, "_preprocess_rows", lambda: [row])
     monkeypatch.setattr(preprocess, "_run_caption_backup", lambda _row: None)
     monkeypatch.setattr(preprocess, "_preprocess_precision_dtype", lambda: "bfloat16")
     monkeypatch.setattr(preprocess, "run", calls.append)
@@ -161,9 +213,10 @@ def test_edit_dispatch_runtime_options_and_rebuild_policy(tmp_path: Path, monkey
     assert "--no_copy_captions" not in calls[0]
     assert "--device" not in calls[0] and "--device=cpu" not in calls[0]
     assert "--offload" not in calls[0] and "off" not in calls[0]
+    assert "--require_cache_identity" not in calls[0]
     assert calls[1][calls[1].index("--device") + 1] == "cpu"
     assert calls[1][calls[1].index("--offload") + 1] == "off"
-    assert "--overwrite" in calls[1]
+    assert [arg for arg in calls[1] if arg in {"--require_cache_identity", "--overwrite"}] == [cache_flag]
 
 
 def test_edit_rejects_partial_rebuild_and_individual_tasks(tmp_path: Path, monkeypatch) -> None:
