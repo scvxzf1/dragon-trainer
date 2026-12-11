@@ -205,7 +205,7 @@
 | `ZIMG-03` / `XFAM-01` | P1 | 已修复 + L1 CPU / L3 GPU 复验 | `7ed430b5` / `3d3fd868` | `--latent_path` 按族分派，补修共享路径的 5D batch 维后，`s3a` 五族均用真实 VAE 解码合成 latent 并写出 PNG；不含 DiT 生成。 |
 | `ZIMG-08` | P1 | 已修复 + CPU 闭环 + Z-Image 路径冒烟 | `7ed430b5` | `s3b` 核对两处解析器在省略 `--flow_shift` 时返回 `None`，Z-Image 预览解析出族默认值 `6.0` 并用于本次 GPU 采样；未测全族独立 CLI 默认值。 |
 | `ZIMG-02` | P1 | 已修复 + CPU 闭环 + L3 冒烟 | `7ed430b5` | `s3b` 用 FP8 转 BF16 的真实 DiT 核对推理和预览前向均为无梯度、eval 态，调用后恢复原状态；原生 BF16 权重未测。 |
-| `ANIMA-09` | P1 | 部分静态修复（CMMD 已闭环；批量推理待处理） | `7ed430b5` | `library/anima/training.py` CMMD 阶段已改为 `try...finally` 恢复 VAE 设备；`inference.py:782-810` 批量推理多组件常驻显存问题尚未修改（保留待后续立项，未测真实显存峰值）。 |
+| `ANIMA-09` | P1 | 已修复 + L1 CPU / L3 GPU A/B 复验 | `7ed430b5` / `f98988d5` | `library/anima/training.py` CMMD 阶段已改为 `try...finally` 恢复 VAE 设备；`library/inference/batch_runner.py` 将 `inference.py` `--from_file` 批量推理拆分为 TE → DiT → VAE 严格三阶段隔离（CPU 回归 `68 passed`；GA102 2-prompt 实测峰值并发组件 `3 -> 1`，峰值显存 `5451.69 -> 4117.01 MiB` 且与基线 PNG 逐像素一致）。 |
 | `KREA2-01` | P1 | 已修复 + CPU 闭环 + L3 / L2 冒烟 | `25665d80` | `s2b` 用真实 NF4 DiT 完成 Flash / `torch` 前向对照（L3）；两种全空掩码均在进入 Flash varlen 前拒绝（L2），未运行完整 dropout 训练。 |
 | `ANIMA-08` | P1 | 已修复 + L1 CPU 反例 | `25665d80` | `s1c` 用合成权重确认 LLM adapter 零参数命中时拒绝加载；这不是 GPU 验收。 |
 | `KREA2-03` | P1 | 已修复 + CPU 闭环 + L3 冒烟 | `25665d80` | `s2a` 用真实 Qwen3-VL BF16 权重完成 GPU 加载与编码；缺语言主干的零命中反例走 CPU（L1）。 |
@@ -224,7 +224,7 @@
 
 状态：主测指定路径通过；保留首跑失败记录，环境兼容性与未覆盖场景待验收。
 测试类型与证据层级：功能冒烟。L3 为真实权重的指定路径，L2 为局部 GPU 探针，L1 为 CPU 契约或回归。
-分支：`codex/fix-five-family-static-20261211`。`d2fdb95f` 用于 S1、S2、S3-B 与 S3-A 初跑（两份环境快照均记录工作树干净）；`3d3fd868` 收录 `library/inference/latent_decode.py` 的 5D 修复及 CPU 回归用例，用于 S3-A 五族复跑；`102fd7c5` 将 Volta Flash 门禁收窄至 `sm_70`，用于 `.venv-v100` 在 GA102 上的回退路径复跑；`bd3235f2` 修复 `QWEN-02` 包装器的 `--require_cache_identity` 透传。
+分支：`codex/fix-five-family-static-20261211`。`d2fdb95f` 用于 S1、S2、S3-B 与 S3-A 初跑（两份环境快照均记录工作树干净）；`3d3fd868` 收录 `library/inference/latent_decode.py` 的 5D 修复及 CPU 回归用例，用于 S3-A 五族复跑；`102fd7c5` 将 Volta Flash 门禁收窄至 `sm_70`，用于 `.venv-v100` 在 GA102 上的回退路径复跑；`bd3235f2` 修复 `QWEN-02` 包装器的 `--require_cache_identity` 透传。另在 `codex/anima09-batch-vram-20261211` 分支（候选提交 `f98988d5`）完成 `ANIMA-09` 批量推理分阶段显存 A/B 复验。
 证据根：`output/runs/five-family-gpu-smoke-20261211/`。
 
 ### 结论与边界
@@ -272,6 +272,22 @@
    - [实测] CPU 定向回归（L1）运行 `tests/test_v100_flash_stability.py` 等 3 个文件，结果为 `74 passed, 1 skipped`；`python tasks.py vendor-sync --check` 输出 `vendor trees fresh.`。
    - [实测] `.venv-v100` 在同一 GA102 上复跑 `s1a`，结果为 `PASS`（L3）。`torch` 前向中位数 `85.17257299899939 ms`、峰值显存 `4077.94873046875 MiB`；`flex` 前向中位数 `303.3323150011711 ms`、峰值显存 `4101.958984375 MiB`。相对 `torch`：`cosine_sim=0.9999749660491943`、`rel_l2_diff=0.007566718850284815`、`max_abs_diff=0.0625`；整段耗时 `elapsed_s=23.32143421100045 s`，`rc=0`。结果 `output/runs/five-family-gpu-smoke-20261211/s1_anima/results_v100_env_fixed.json`，日志 `output/runs/five-family-gpu-smoke-20261211/s1_anima/run_v100_env_fixed.log`。
 
+### ANIMA-09 批量推理分阶段显存 A/B 复验（f98988d5）
+
+- **环境与入口**：两臂在同一 GA102 20 GB（`cuda:0`）上用 `.venv-cu130` 各运行一次（PyTorch `2.12.0+cu130`、CUDA `13.0`；环境快照 `output/runs/anima09-batch-vram-20261211/env/env_snapshot_cu130.json`）。`output/runs/anima09-batch-vram-20261211/scripts/measure_batch_vram.py` 调用 `inference.main()` 的 `--from_file` 路径，使用 BF16 与夹具 `output/runs/anima09-batch-vram-20261211/prompts/two_prompts.txt`（2 条 `512 × 512`，每条 2 步，seed `123` / `456`）。
+- **权重**：DiT `/mnt/SD_Dataset/训练器测试/comfyui/models/diffusion_models/anima/anima-base-v1.0.safetensors`；TE `/mnt/SD_Dataset/训练器相关/anima_lora/models/text_encoders/qwen_3_06b_base.safetensors`；VAE `/mnt/ssd/训练器相关/dragon-trainer/models/vae/qwen_image_vae.safetensors`。
+
+| 指标 | Baseline（`ed761e2f`） | Candidate（`f98988d5`） | 差值（Candidate − Baseline） |
+| --- | --- | --- | --- |
+| `max_concurrent_gpu_components` | `3`（`dit`、`text_encoder`、`vae`） | `1`（`dit`） | `-2` |
+| `peak_allocated_mib` | `5451.68603515625 MiB` | `4117.0126953125 MiB` | `-1334.67333984375 MiB` |
+| `peak_reserved_mib` | `5558.0 MiB` | `4150.0 MiB` | `-1408.0 MiB` |
+| `elapsed_s` | `21.931290561002243 s`；`rc=0` | `23.429235400002653 s`；`rc=0` | `+1.4979448390004109 s` |
+
+- [实测] 原始结果见 `output/runs/anima09-batch-vram-20261211/baseline/results.json` 和 `output/runs/anima09-batch-vram-20261211/candidate/results.json`。并发组件峰值取自插桩事件采样，显存是 PyTorch 峰值而非整卡占用，耗时覆盖 `inference.main()` 至 CUDA 同步。结果仅代表本次两条输入，不用于判断稳态性能。
+- [实测] `output/runs/anima09-batch-vram-20261211/ab_comparison.json` 记录 PNG 逐像素对照：seed `123` 和 `456` 的两臂输出均为 `512 × 512`，两组均为 `max_abs_pixel_diff=0`、`mean_abs_pixel_diff=0.0`、`exact_match=true`。
+- **CPU 与 vendor 回执**：定向 CPU 回归（L1）`68 passed`，见 `output/runs/anima09-batch-vram-20261211/logs/s2_batch_runner_resume.jsonl`；ComfyUI vendor 检查沿用 §9 的历史回执 `vendor trees fresh.`，本轮未重跑。
+
 ### 复现与产物
 
 入口为证据根下的 `scripts/smoke_s1_anima.py`、`scripts/smoke_s2_krea2.py`、`scripts/smoke_s3_zimage_and_decode.py`，可用 `--phase` 选择表中用例；S3-A 实际 CLI 参数保存在逐族 `command`。S1/S2 的阶段日志为各自目录的 `run.log`，S3-A 复跑总日志为 `output/runs/five-family-gpu-smoke-20261211/s4_latent_decode/run_s3a_fixed.log`。S3-B 预览 PNG 位于 `output/runs/five-family-gpu-smoke-20261211/s3_z_image/samples/`，具体文件见结果 JSON 的 `sample_images.png`。
@@ -280,4 +296,3 @@
 
 - [未验证] Z-Image 原生 BF16 DiT 权重的真机冒烟。`s3b` 的 `dit_path`、`weight_source` 与 `dit_dtype` 证明用的是 `/mnt/pac/models/diffusion_models/z-image/z_image_fp8_e4m3fn.safetensors` 转 `torch.bfloat16` 加载；JSON 的 `real_bf16_dit_unverified=false` 随 L3 标记生成，不能作为原生 BF16 的证据。
 - [未验证] `XFAM-10`：Qwen（尤其 Edit 多图）与 MOSS 的 WebUI `image-test` 在线端到端验收；S3-A 只覆盖 CLI latent 再解码。
-- [未验证] `ANIMA-09` 后半段：`inference.py:782-810` 批量推理的多组件显存释放。

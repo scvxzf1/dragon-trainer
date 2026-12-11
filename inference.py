@@ -2,34 +2,23 @@
 
 import argparse
 import copy
-import gc
 import os
-import random
 from typing import List, Dict, Any
 
 import torch
-from diffusers.utils.torch_utils import randn_tensor
 
-from library.anima import models as anima_models
 from library.models import qwen_vae as qwen_image_autoencoder_kl
-from library.runtime.device import clean_memory_on_device
 from library.inference import (
     get_generation_settings,
     resolve_seed,
-    check_inputs,
-    load_dit_model,
-    load_text_encoder,
     load_shared_models,
-    prepare_text_inputs,
     generate,
-    generate_body,
-    save_latent,
     save_output,
 )
+from library.inference.batch_runner import run_anima_batch_prompts
 from library.inference.precision import (
     RUNTIME_DTYPE_CHOICES,
     TEXT_ENCODER_DTYPE_CHOICES,
-    resolve_text_encoder_dtype,
 )
 from library.inference.latent_decode import decode_latent_files
 from library.env import KNOWN_MODEL_FAMILIES, resolve_model_family
@@ -767,178 +756,8 @@ def preprocess_prompts_for_batch(
 
 
 def process_batch_prompts(prompts_data: List[Dict], args: argparse.Namespace) -> None:
-    """Process multiple prompts with model reuse and batched precomputation."""
-    if not prompts_data:
-        logger.warning("No valid prompts found")
-        return
-
-    gen_settings = get_generation_settings(args)
-    runtime_dtype = gen_settings.runtime_dtype
-    device = gen_settings.device
-
-    # 1. Prepare VAE
-    logger.info("Loading VAE for batch generation...")
-    vae_for_batch = qwen_image_autoencoder_kl.load_vae(
-        args.vae,
-        device="cpu",
-        disable_mmap=True,
-        spatial_chunk_size=args.vae_chunk_size,
-        disable_cache=args.vae_disable_cache,
-    )
-    vae_for_batch.to(device, dtype=runtime_dtype)
-    vae_for_batch.eval()
-
-    all_prompt_args_list = [apply_overrides(args, pd) for pd in prompts_data]
-    for prompt_args in all_prompt_args_list:
-        check_inputs(prompt_args)
-
-    # 2. Load DiT Model once
-    logger.info("Loading DiT model for batch generation...")
-    first_prompt_args = all_prompt_args_list[0]
-    anima = load_dit_model(first_prompt_args, device, runtime_dtype)
-
-    # 3. Precompute Text Data (Text Encoder)
-    logger.info("Loading Text Encoder for batch text preprocessing...")
-
-    text_encoder_dtype = resolve_text_encoder_dtype(args)
-    text_encoder_batch = load_text_encoder(
-        args, dtype=text_encoder_dtype, device=torch.device("cpu")
-    )
-
-    text_encoder_device = torch.device("cpu") if args.text_encoder_cpu else device
-    text_encoder_batch.to(text_encoder_device)
-
-    all_precomputed_text_data = []
-    conds_cache_batch = {}
-
-    logger.info("Preprocessing text and LLM/TextEncoder encoding for all prompts...")
-    temp_shared_models_txt = {
-        "text_encoder": text_encoder_batch,
-        "conds_cache": conds_cache_batch,
-    }
-
-    for i, prompt_args_item in enumerate(all_prompt_args_list):
-        logger.info(
-            f"Text preprocessing for prompt {i + 1}/{len(all_prompt_args_list)}: {prompt_args_item.prompt}"
-        )
-
-        context, context_null = prepare_text_inputs(
-            prompt_args_item, device, anima, temp_shared_models_txt
-        )
-        text_data = {"context": context, "context_null": context_null}
-        all_precomputed_text_data.append(text_data)
-
-    del text_encoder_batch, temp_shared_models_txt, conds_cache_batch
-    gc.collect()
-    clean_memory_on_device(device)
-
-    # 4. Setup modulation guidance once (shared across all prompts)
-    if (
-        getattr(args, "pooled_text_proj", None) is not None
-        and getattr(args, "mod_w", 0.0) != 0.0
-    ):
-        from library.inference.corrections.mod_guidance import setup_mod_guidance
-
-        setup_mod_guidance(args, anima, device)
-    else:
-        anima.reset_mod_guidance()
-
-    # 5. Group prompts by text content for batched denoising
-    infer_batch_size = getattr(args, "infer_batch_size", 1)
-
-    groups = []
-    for i, prompt_args_item in enumerate(all_prompt_args_list):
-        key = (prompt_args_item.prompt, tuple(prompt_args_item.image_size))
-        if groups and groups[-1][0] == key and len(groups[-1][1]) < infer_batch_size:
-            groups[-1][1].append(i)
-        else:
-            groups.append((key, [i]))
-
-    logger.info(
-        f"Generating latents: {len(all_prompt_args_list)} prompts in {len(groups)} group(s) (batch_size={infer_batch_size})"
-    )
-
-    with torch.no_grad():
-        for (_prompt_text, _img_size), indices in groups:
-            batch_size = len(indices)
-            first_args = all_prompt_args_list[indices[0]]
-            first_text_data = all_precomputed_text_data[indices[0]]
-            height, width = check_inputs(first_args)
-
-            logger.info(
-                f"Batched generation ({batch_size}x) for: {first_args.prompt[:80]}... "
-                f"size={height}x{width}, steps={first_args.infer_steps}"
-            )
-
-            try:
-                # Collect seeds and create batched latent noise
-                seeds = []
-                num_channels_latents = anima_models.Anima.LATENT_CHANNELS
-                single_shape = (1, num_channels_latents, 1, height // 8, width // 8)
-                latent_list = []
-
-                for idx in indices:
-                    pa = all_prompt_args_list[idx]
-                    s = pa.seed if pa.seed is not None else random.randint(0, 2**32 - 1)
-                    seeds.append(s)
-                    g = torch.Generator(device=device)
-                    g.manual_seed(s)
-                    latent_list.append(
-                        randn_tensor(
-                            single_shape,
-                            generator=g,
-                            device=device,
-                            dtype=runtime_dtype,
-                        )
-                    )
-
-                batched_latents = torch.cat(latent_list, dim=0)  # (B, C, T, H, W)
-
-                # Store first seed on args for ER-SDE sampler
-                first_args.seed = seeds[0]
-
-                # Run unified denoising loop
-                latents = generate_body(
-                    first_args,
-                    anima,
-                    first_text_data["context"],
-                    first_text_data["context_null"],
-                    device,
-                    seeds,
-                    latents=batched_latents,
-                )
-
-                # Split batch and save
-                for j, idx in enumerate(indices):
-                    single_latent = latents[j : j + 1]
-                    all_prompt_args_list[idx].seed = seeds[j]
-                    if all_prompt_args_list[idx].output_type in [
-                        "latent",
-                        "latent_images",
-                    ]:
-                        save_latent(
-                            single_latent, all_prompt_args_list[idx], height, width
-                        )
-
-                    if args.output_type != "latent":
-                        current_args = all_prompt_args_list[idx]
-                        if current_args.output_type == "latent_images":
-                            current_args.output_type = "images"
-                        save_output(current_args, vae_for_batch, single_latent, device)
-
-                logger.info(f"Saved {batch_size} image(s) to disk")
-
-            except Exception as e:
-                logger.error(
-                    f"Error generating batch for prompt: {first_args.prompt}. Error: {e}",
-                    exc_info=True,
-                )
-                continue
-
-    # Free models
-    logger.info("Releasing models from memory...")
-    del anima, vae_for_batch
-    clean_memory_on_device(device)
+    """Run the staged Anima batch pipeline."""
+    run_anima_batch_prompts(prompts_data, args, apply_overrides=apply_overrides)
 
 
 def process_interactive(args: argparse.Namespace) -> None:
