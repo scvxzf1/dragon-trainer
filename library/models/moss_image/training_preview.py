@@ -151,8 +151,9 @@ def decode_moss_latent(vae, latent):
 
     if latent.ndim != 4 or latent.shape[1] != 128:
         raise ValueError("MOSS preview decoder expects [B,128,H,W]")
-    latent = latent.to(device=model_device(vae), dtype=vae.dtype)
-    return pixels_to_image(decode_moss_latents(vae, latent))
+    with torch.no_grad():
+        latent = latent.to(device=model_device(vae), dtype=vae.dtype)
+        return pixels_to_image(decode_moss_latents(vae, latent))
 
 
 def decode_pending_samples(accelerator, args, vae):

@@ -39,4 +39,4 @@ def load_moss_vae(path, *, dtype, device="cpu"):
         raise ValueError("MOSS requires FLUX.2 VAE with native 32c / packed 128c")
     if tuple(vae.config.patch_size) != (2, 2):
         raise ValueError("MOSS requires FLUX.2 VAE patch_size=(2,2)")
-    return vae
+    return vae.requires_grad_(False)
