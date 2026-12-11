@@ -201,7 +201,7 @@
 | `KREA2-02` | P1 | 已修复 + CPU 闭环 | `8842852d` | TE 缓存预处理接入身份信息与 `--require_cache_identity`。 |
 | `ZIMG-04` | P1 | 已修复 + CPU 闭环 | `8842852d` | TE 缓存预处理接入身份信息与 `--require_cache_identity`。 |
 | `QWEN-01` | P1 | 已修复 + CPU 闭环 | `8842852d` | T2I TE 缓存预处理接入身份信息与 `--require_cache_identity`。 |
-| `QWEN-02` | P1 | 已修复 + CPU 闭环 | `8842852d` | Edit 底层预处理接入严格缓存身份开关，直接读取参考 latent 时复核 fingerprint；任务包装器仍待转发。 |
+| `QWEN-02` | P1 | 已修复 + CPU 闭环 | `8842852d` / `bd3235f2` | Edit 底层预处理接入严格缓存身份开关，直接读取参考 latent 时复核 fingerprint；`scripts/tasks/qwen_edit_preprocess.py` 与 `scripts/tasks/preprocess.py` 透传并去重 `--require_cache_identity`，不会误触发 `--overwrite`（CPU 回归：`44 passed`）。 |
 | `ZIMG-03` / `XFAM-01` | P1 | 已修复 + L1 CPU / L3 GPU 复验 | `7ed430b5` / `3d3fd868` | `--latent_path` 按族分派，补修共享路径的 5D batch 维后，`s3a` 五族均用真实 VAE 解码合成 latent 并写出 PNG；不含 DiT 生成。 |
 | `ZIMG-08` | P1 | 已修复 + CPU 闭环 + Z-Image 路径冒烟 | `7ed430b5` | `s3b` 核对两处解析器在省略 `--flow_shift` 时返回 `None`，Z-Image 预览解析出族默认值 `6.0` 并用于本次 GPU 采样；未测全族独立 CLI 默认值。 |
 | `ZIMG-02` | P1 | 已修复 + CPU 闭环 + L3 冒烟 | `7ed430b5` | `s3b` 用 FP8 转 BF16 的真实 DiT 核对推理和预览前向均为无梯度、eval 态，调用后恢复原状态；原生 BF16 权重未测。 |
@@ -215,7 +215,7 @@
 | `KREA2-06` | P2 | 保留记录（延后按需优化） | — | 保留 `compile_block_scope="all"` 选项，按需评估块交换开销，不改生产逻辑。 |
 | `KREA2-08` | P2 | 保留记录（延后按需优化） | — | 保留长序列四分片重计算，后续算子融合需对齐该分支，不改生产逻辑。 |
 
-- **后续任务包装器**：`scripts/tasks/qwen_edit_preprocess.py` 仍未转发 `--require_cache_identity`，按需补齐；上表的 CPU 闭环不涵盖此包装器转发。
+- **后续任务包装器**：`scripts/tasks/qwen_edit_preprocess.py` 的 `--require_cache_identity` 透传已由 `bd3235f2` 修复并完成 CPU 回归。
 - **ComfyUI vendor 检查**：修复批次已执行 `python tasks.py vendor-sync --check`，输出 `vendor trees fresh.`；该批 live 代码改动未引起 ComfyUI `_vendor/` 漂移。本轮仅同步文档，未重跑 vendor 检查。
 
 ---
@@ -224,7 +224,7 @@
 
 状态：主测指定路径通过；保留首跑失败记录，环境兼容性与未覆盖场景待验收。
 测试类型与证据层级：功能冒烟。L3 为真实权重的指定路径，L2 为局部 GPU 探针，L1 为 CPU 契约或回归。
-分支：`codex/fix-five-family-static-20261211`。`d2fdb95f` 用于 S1、S2、S3-B 与 S3-A 初跑（两份环境快照均记录工作树干净）；`3d3fd868` 收录 `library/inference/latent_decode.py` 的 5D 修复及 CPU 回归用例，用于 S3-A 五族复跑。
+分支：`codex/fix-five-family-static-20261211`。`d2fdb95f` 用于 S1、S2、S3-B 与 S3-A 初跑（两份环境快照均记录工作树干净）；`3d3fd868` 收录 `library/inference/latent_decode.py` 的 5D 修复及 CPU 回归用例，用于 S3-A 五族复跑；`102fd7c5` 将 Volta Flash 门禁收窄至 `sm_70`，用于 `.venv-v100` 在 GA102 上的回退路径复跑；`bd3235f2` 修复 `QWEN-02` 包装器的 `--require_cache_identity` 透传。
 证据根：`output/runs/five-family-gpu-smoke-20261211/`。
 
 ### 结论与边界
@@ -267,8 +267,10 @@
 1. **已修复并复验闭合（`3d3fd868`）**：[实测] `d2fdb95f` 的 S3-A 初跑中，`anima` 与 `krea2_raw` 的 `--latent_path` 均报 `ValueError: decode_latent expects batch size 1, got pixel shape (16, 3, 512, 512)`，两族均为 `rc=1`；其余三族通过，整轮 `rc=1`，耗时 `98.47119927600215 s`。失败保存在 `output/runs/five-family-gpu-smoke-20261211/s4_latent_decode/results_d2fdb95f_fail.json`，异常原文见对应两族 `log_path`。
    - [代码事实] `d2fdb95f` 的 `library/inference/latent_decode.py:40-46` 沿用 `inference.py` 的历史 `squeeze(0)`，移除了 `[1, 16, 1, H, W]` 的 batch 维；`library/models/qwen_vae.py` 的 `decode_to_pixels` 将其作为 4D 输入，把 `C=16` 误作 `B=16`。`3d3fd868` 保留 5D batch 维，并在加载 VAE 前校验 4D / 5D 的 batch 大小。
    - [实测] 修复批次在 CPU（L1）运行 `tests/test_family_inference_contracts.py`、`tests/test_inference_output_png_metadata.py` 和 `tests/test_phase5_closure.py`，`58 passed`、`rc=0`，原始回执见 `output/runs/five-family-gpu-smoke-20261211/logs/s3_fix.jsonl`。随后按上表复跑 S3-A，五族全部通过（L3，`rc=0`，约 `63.45 s`）。
-2. **待跟进旁证问题（本轮未改源码）**：[实测] 同一 GA102 首次用 `.venv`（指向 `.venv-v100`）跑 `s1a`，在 `LLMAdapterAttention` 的 `flash_attn_v100_compat` 路径报 `RuntimeError: Kernel supports only Volta GPUs.`，`rc=1`，耗时 `55.68590196100013 s`，未完成 DiT 对照。该失败保存在 `output/runs/five-family-gpu-smoke-20261211/s1_anima/results_v100_env.json`；同轮 `s1b`、`s1c` 通过。随后切换 `.venv-cu130` 完成主测。
-   - [代码事实] `d2fdb95f` 的 `networks/attention_dispatch.py:126-127` 在 `flash_attn_v100_provider=True` 时返回 `major >= 7`，未将 provider 限于 Volta（至少应限定 `major == 7`），因而把 GA102（`sm_86`）交给了 Volta 内核。切换环境绕过了这条路径，未修复 provider 门禁。
+2. **已修复并复验闭合（`102fd7c5`）**：[实测] 同一 GA102 首次用 `.venv`（指向 `.venv-v100`）跑 `s1a`，在 `LLMAdapterAttention` 的 `flash_attn_v100_compat` 路径报 `RuntimeError: Kernel supports only Volta GPUs.`，`rc=1`，耗时 `55.68590196100013 s`，未完成 DiT 对照。该失败保存在 `output/runs/five-family-gpu-smoke-20261211/s1_anima/results_v100_env.json`；同轮 `s1b`、`s1c` 通过。随后切换 `.venv-cu130` 完成主测。
+   - [代码事实] `d2fdb95f` 的 `networks/attention_dispatch.py:126-127` 在 `flash_attn_v100_provider=True` 时返回 `major >= 7`，因而把 GA102（`sm_86`）交给了 Volta 内核。`102fd7c5` 在 `networks/attention_dispatch.py:124-126` 将 `flash_attn_v100_provider=True` 的支持范围限定为 `(major, minor) == (7, 0)`。
+   - [实测] CPU 定向回归（L1）运行 `tests/test_v100_flash_stability.py` 等 3 个文件，结果为 `74 passed, 1 skipped`；`python tasks.py vendor-sync --check` 输出 `vendor trees fresh.`。
+   - [实测] `.venv-v100` 在同一 GA102 上复跑 `s1a`，结果为 `PASS`（L3）。`torch` 前向中位数 `85.17257299899939 ms`、峰值显存 `4077.94873046875 MiB`；`flex` 前向中位数 `303.3323150011711 ms`、峰值显存 `4101.958984375 MiB`。相对 `torch`：`cosine_sim=0.9999749660491943`、`rel_l2_diff=0.007566718850284815`、`max_abs_diff=0.0625`；整段耗时 `elapsed_s=23.32143421100045 s`，`rc=0`。结果 `output/runs/five-family-gpu-smoke-20261211/s1_anima/results_v100_env_fixed.json`，日志 `output/runs/five-family-gpu-smoke-20261211/s1_anima/run_v100_env_fixed.log`。
 
 ### 复现与产物
 
@@ -279,4 +281,3 @@
 - [未验证] Z-Image 原生 BF16 DiT 权重的真机冒烟。`s3b` 的 `dit_path`、`weight_source` 与 `dit_dtype` 证明用的是 `/mnt/pac/models/diffusion_models/z-image/z_image_fp8_e4m3fn.safetensors` 转 `torch.bfloat16` 加载；JSON 的 `real_bf16_dit_unverified=false` 随 L3 标记生成，不能作为原生 BF16 的证据。
 - [未验证] `XFAM-10`：Qwen（尤其 Edit 多图）与 MOSS 的 WebUI `image-test` 在线端到端验收；S3-A 只覆盖 CLI latent 再解码。
 - [未验证] `ANIMA-09` 后半段：`inference.py:782-810` 批量推理的多组件显存释放。
-- [未验证] `scripts/tasks/qwen_edit_preprocess.py` 仍未转发 `--require_cache_identity`，底层 CPU 回归不覆盖此包装器。
