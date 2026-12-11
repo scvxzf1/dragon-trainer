@@ -1,6 +1,6 @@
 # Jetfire Order 1（激活 sidecar 缓存）与 Order 2（宽 K GEMM）GA102 实测报告
 
-状态：阶段快照
+状态：否定与边界结果（保留）
 
 本报告记录分支 `codex/jetfire-int8-dataflow-survey` 在 `ad7f02ca` 基础上实现 Order 1（零侵入每线程单槽激活 sidecar 缓存）与 Order 2（`BLOCK_K=32/64/128` 分组缩放 Triton GEMM 内核）后的 GA102 20GB 全量 CUDA 单测、因素隔离微基准，以及 `MOSS-Image`（42 层 `512×512` 与 `1024×1024`）和 `Anima Base v1.0`（28 层 `4200` token）真实 `train.py` 端到端 A/B 验收结果。
 
@@ -9,7 +9,7 @@
 - 环境快照：`output/tests/jetfire_order12_ga102_20261211/env_snapshot.json`（采样于 `2026-12-11T19:32:44+08:00`）。
 - 物理设备：`GPU-9bbe681a-4cef-322d-bac9-bc67f2dc0b8e`（`00000000:04:00.0`，GA102 `sm_86`，`20480 MiB`，驱动 `580.196.07`，空载 `24 °C` / `51 MiB`，测试窗口仅桌面合成器 `kwin_wayland` 占 `14 MiB`）。
 - 软件栈：Python `3.13.9`、PyTorch `2.10.0+cu129`、CUDA `12.9`、Triton `3.6.0`。
-- 代码状态：`codex/jetfire-int8-dataflow-survey @ ad7f02ca` 上未提交工作区补丁（`_jetfire_cache.py` 含 `data_ptr()` / `stream` / `inference_mode` / `torch.compiler` 校验、`jetfire_triton.py`、`_jetfire_triton_kernels.py` 16 配置、`__init__.py`、`tests/test_jetfire_act_cache_and_widek.py`、`docs/experimental/jetfire-triton-m23.md`）。
+- 代码状态：实测时基于 `codex/jetfire-int8-dataflow-survey @ ad7f02ca` 叠加 Order 1 + Order 2 原型补丁（完整原型与 GA102 用例已固化封存于提交 `420a2d99`：含 `_jetfire_cache.py`、`jetfire_triton.py`、`_jetfire_triton_kernels.py` 16 配置、`__init__.py`、`tests/test_jetfire_act_cache_and_widek.py`、`docs/experimental/jetfire-triton-m23.md`）。本轮整理复位后，运行期与实验文档已完整回退至 `dev @ c9c138ac` 基线，仅保留本报告与调研静态资产。
 
 ## 2. GA102 CUDA 数值与契约门禁（0 失败 / 0 跳过）
 
@@ -72,10 +72,12 @@
 | Anima Base v1.0 28L (`4200 tok`) | `anima_cache_on` (`0`) | `12` | `96.75s`（含冷 JIT） | `1.87–1.90 s`（末步 `1.87s`） | `4.32 / 5.07 GB` | `0.159` | `840` tensors、`280/280` 非零、`nonfinite=0` |
 | Anima Base v1.0 28L (`4200 tok`) | `anima_cache_off` (`1`) | `12` | `75.81s`（热缓存） | `1.84–1.85 s`（末步 `1.85s`） | `4.31 / 5.18 GB` | `0.159` | `cos_f64=0.99998636`, `rel_l2=0.005224`, `max_diff=0.001782` |
 
-## 5. 事实归因与下一步结论
+## 5. 事实归因、封存与复位结论
 
-1. **为什么 Order 1 在 `MOSS-Image` 与 `Anima` 的真实 `train.py` 端到端上几乎零提速（`moss1024` 持平，`moss512`/`anima` 反多 `~0.03–0.04 s/step` 查表开销）？**
-   - 事实核查：`MOSS-Image` 内部已经融合 `qkv_proj` 与 `ffn_up_gate`，`Anima` 亦默认融合自注意力 `qkv_proj` 且交叉注意力 `q_proj`/`kv_proj` 输入不同、MLP 为单路 `fc1 -> fc2`。因此两族在 `nn.Linear` 消费侧几乎**没有同输入多路扇出**，Order 1 单靠“上次 `Linear` 命中复用”触发率接近 `0%`，反而多付出每层 `lookup/register` 元数据检查；Order 1 的直接扇出加速（`1.047×–1.329×`）只兑现在未融合 `q/k/v` / `gate/up` 的模型族（如 Z-Image / Qwen 2.1 / Krea-2 未融合层）。
-2. **为什么仍需保留 Order 1 的单槽 sidecar 通道并推进 Order 3？**
-   - 在 MOSS-Image / Anima 上真正存在激活量化重复读写的是 **非线性 Producer → 单路 fused Linear 消费端**（例如 `RMSNorm+AdaLN -> qkv_proj / ffn_up_gate` 与 `SiTU-GLU -> ffn_down`）。Order 1 已验证安全边界（零显存泄漏、`torch.compile` / `CUDA Graph` / `inference_mode` / 多线程 / `data_ptr` 替换均安全），可直接作为 **Order 3**（MOSS Triton Producer 核内产出 `(y_bf16, codes, scales)` 并调用 `register_prequantized_activation`）的零侵入传输通道。
-3. **Order 2 建议**：GA102 实测证实 `BLOCK_K=64/128` 对分组 `32×32` 缩放核无正收益且拉长首次 autotune 时间，建议下一步清理 `_CONFIGS` 中的宽 K 条目，只保留 `BLOCK_K=32` 配置与 Order 1 缓存通道，随后在 MOSS-Image 上验证 Order 3。
+1. **Order 2（`BLOCK_K=64/128` 宽 K GEMM）证伪结论**：GA102 实测证实，由于每 32 宽子块仍需独立 `tl.reshape/permute/split` 并伴随高寄存器压力（`154–255` 寄存器），`BLOCK_K=64`（慢 `24%–38%`）与 `BLOCK_K=128`（慢 `2×` 以上）在 **9/9** 典型形状上均被 autotuner 淘汰并回选 `BLOCK_K=32`，且使冷启动 autotune 编译耗时翻倍，因此确认证伪并已从运行期回退。
+2. **Order 1（单槽激活 sidecar 缓存）边界与端到端无效归因**：
+   - 在分离 `Q/K/V` / `SwiGLU` 扇出微基准上，Order 1 前向输出与 `x.grad` 与禁用缓存逐位一致且前向提速 `1.047×–1.329×`（计入反向后 Fwd+Bwd 为 `1.004×–1.044×`）。
+   - 但在真实 `MOSS-Image` 与 `Anima` 的 `train.py` 中，`MOSS-Image` 内部已融合 `qkv_proj` 与 `ffn_up_gate`，`Anima` 亦默认融合自注意力 `qkv_proj` 且交叉注意力输入不同、MLP 为单路 `fc1 -> fc2`，消费侧几乎**没有同输入多路扇出**。因此 Order 1 单独开启的命中率接近 `0%`，`moss1024` 稳态持平（`3.06–3.10s` vs `3.08–3.11s`），`moss512` 与 `anima` 反多约 `0.03–0.04 s/step` 查表开销。
+3. **原型封存与运行期复位**：
+   - 为保持运行期 `jetfire_triton` 零额外开销并清除无收益内核分支，Order 1 与 Order 2 的运行期代码与实验边界改动已全部复位至 `dev @ c9c138ac` 基线。
+   - 经完整 GA102 验证（CUDA `559 passed, 0 failed`）的 Order 1 + Order 2 代码与测试用例完整封存于 git 历史提交 `codex/jetfire-int8-dataflow-survey @ 420a2d99`；若后续按方案推进 **Order 3**（MOSS Triton Producer 核内产出 `(y_bf16, codes, scales)` 并侧写单槽缓存以消除 `RMSNorm+AdaLN` / `SiTU-GLU` 下游量化），可直接从 `420a2d99` 恢复 `library/quantization/_jetfire_cache.py` 及其轻量 hook，不再携带 `BLOCK_K=64/128`。

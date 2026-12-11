@@ -1,10 +1,15 @@
 # Jetfire 全链路 INT8 数据流演进：开源源码调研与纯 CPU 静态方案提案
 
-状态：调研与静态方案提案（纯 CPU 静态验证，未占用 GPU）
+状态：含勘误提案（Order 2 已证伪，Order 1/2 运行期已复位，原型封存于 `420a2d99`）
 分支：`codex/jetfire-int8-dataflow-survey`
 基线：`dev @ c9c138ac`
-关联文档：[Jetfire Triton M2.3](../experimental/jetfire-triton-m23.md) · [多族 GA102 实测](../findings/jetfire_three_families_ga102_20261211.md) · [MOSS Triton 融合 A/B](../findings/moss_ga102_triton_fusion_ab_20261210.md)
+关联文档：[Jetfire Triton M2.3](../experimental/jetfire-triton-m23.md) · [多族 GA102 实测](../findings/jetfire_three_families_ga102_20261211.md) · [Order 1/2 否定与边界复测](../findings/jetfire_order12_ga102_20261211.md) · [MOSS Triton 融合 A/B](../findings/moss_ga102_triton_fusion_ab_20261210.md)
 静态产出：[jetfire_dataflow.py](../../library/quantization/jetfire_dataflow.py) · [analyze_jetfire_dataflow_static.py](../../scripts/quantization/analyze_jetfire_dataflow_static.py) · [test_jetfire_dataflow_static.py](../../tests/test_jetfire_dataflow_static.py)
+
+> [!WARNING]
+> **2026-12-11 GA102 真机勘误**（依据 [jetfire_order12_ga102_20261211.md](../findings/jetfire_order12_ga102_20261211.md)）：
+> 1. **§1.3 / §3 `M3` / §5 Phase C 宽 K（`BLOCK_K=64/128`）假设已证伪**：GA102 实测 9/9 形状上 `BK=64/128` 虽与 `BK=32` 逐元素等效（`max_abs_diff=0.0`），但因高寄存器占用与子块拆分反而慢 `24%–100%+`、冷启动 JIT 翻倍且 `0/9` 被 autotuner 选中。
+> 2. **§1.1 / §3 `M2` 扇出假设修订**：`MOSS-Image` 与 `Anima` 模型内部已融合 `qkv_proj` / `ffn_up_gate`，消费侧单靠同输入缓存（Order 1）命中率接近 `0%`，真实 `train.py` 端到端无加速（`+0.03–0.04 s/step` 查表开销）；消费端扇出缓存仅在未融合 `q/k/v` / `SwiGLU` 族（如 Z-Image / Qwen 2.1）前向提速 `1.047×–1.329×`。Order 1/2 运行期已复位回 `dev @ c9c138ac`，验证原型封存于 `codex/jetfire-int8-dataflow-survey @ 420a2d99`；若继续推进 `MOSS-Image` 端到端提速，需转向 §5 Phase A（Producer 核内侧写）。
 
 ---
 

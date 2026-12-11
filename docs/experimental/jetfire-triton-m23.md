@@ -31,8 +31,6 @@ WebUI 沿用训练器预检。`blocks_to_swap > 0` 或在支持编译的家族�
 ## 运行边界
 
 - 在 `network.apply_to` 和 adapter 权重加载之后、投影打包与块编译之前挂载。符合维度门槛（输入、输出均至少 32）的冻结 Linear 每层只打包一次；有 LoRA 的层保留 adapter 链与 bias，释放原权重存储，无 LoRA 的层就地替换。`[jetfire]` 启动日志列出模式、覆盖计数及权重字节。
-- Eager 前向每个线程只缓存一份打包激活。同一 CUDA stream 上的 Q/K/V 等投影复用同一 Tensor 对象时可命中；版本、元数据及 scale 格式也必须匹配。反向开始时清空缓存，不缓存权重、梯度或 inference tensor 载荷。用 `JETFIRE_DISABLE_ACT_CACHE=1` 或 `jetfire_activation_cache(False)` 做无缓存对照；Torch 编译和 CUDA Graph 捕获时自动旁路。
-- GEMM 可按 `BLOCK_K=32/64/128` 加载，载荷仍按 32 补齐。每个 32 宽子块先独立做 INT32 dot 并施加两侧 scale，再按顺序加入 FP32 累加器。
 - Jetfire 与 DoRA、`block_swap_transfer_dtype=int8`、PP v0 互斥。预量化 mixed-NF4 权重与 `qwen_fused_projections` 均要求 `base_compute=bf16`，不能与 Jetfire 同用。运行期 `nf4` 仍仅限 Krea-2，ConvRot 仍仅限 Anima / Krea-2。
 - 已编译模型不可挂载。保留既有模型子变体限制（如 Anima 40 层的底模精度门禁）。打包 buffer 不受普通权重块交换管理，可能常驻训练设备。
 - 首轮用 BF16 eager、`main_blocks`。`all` 保留 Z-Image 的 `t_embedder.mlp.0` 为稠密 Linear，因为上游前向直接读取其 `.weight.dtype`；仍不适用于 Anima 的 FP32 residual 输出投影等直接消费稠密权重的路径。

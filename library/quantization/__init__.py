@@ -40,7 +40,6 @@ __all__ = [
     'apply_qtip_aqlora_to_model',
     'block_int8_matmul',
     'build_hybrid_manifest',
-    'clear_prequantized_activation_cache',
     'compare_hybrid_rd',
     'dequantize_block_int8_2d',
     'decode_e8m0_scales_u8',
@@ -52,12 +51,9 @@ __all__ = [
     'inspect_hybrid_manifest',
     'inspect_mixed_nf4',
     'is_attention_projection',
-    'is_prequantized_activation_cache_enabled',
-    'jetfire_activation_cache',
     'jetfire_linear',
     'jetfire_triton_linear',
     'load_mixed_nf4_into',
-    'lookup_prequantized_activation',
     'pack_reference_to_triton',
     'plan_aqlora_mixed_nf4',
     'plan_hybrid_quantization',
@@ -66,7 +62,6 @@ __all__ = [
     'quantize_qtip_trellis',
     'quant_state',
     'qtip_triton_linear',
-    'register_prequantized_activation',
     'replace_linear_with_jetfire_triton',
     'restore_nf4_linear',
     'save_hybrid_manifest',
@@ -102,9 +97,6 @@ def __getattr__(name):
         return getattr(import_module('.jetfire_runtime', __name__), name)
     if name in {'JetfireApplySummary', 'apply_jetfire_to_training_model'}:
         return getattr(import_module('.jetfire_wiring', __name__), name)
-    if name in {'clear_prequantized_activation_cache', 'is_prequantized_activation_cache_enabled',
-                'jetfire_activation_cache', 'lookup_prequantized_activation', 'register_prequantized_activation'}:
-        return getattr(import_module('._jetfire_cache', __name__), name)
     if name in {'JetfireTritonLinear', 'JetfireTritonLinearFunction', 'PackedBlockInt8Matrix',
                 'decode_e8m0_scales_u8', 'jetfire_triton_linear', 'pack_reference_to_triton',
                 'triton_block_int8_matmul', 'triton_quantize_block_int8_2d', 'unpack_triton_to_reference'}:
