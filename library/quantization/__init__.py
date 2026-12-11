@@ -31,10 +31,13 @@ __all__ = [
     'JetfireTritonLinear',
     'JetfireTritonLinearFunction',
     'PackedBlockInt8Matrix',
+    'QtipAqloraSummary',
     'QtipConfig',
     'QtipReferenceLinear',
     'QtipTrellisTensor',
+    'QtipTritonLinear',
     'apply_jetfire_to_training_model',
+    'apply_qtip_aqlora_to_model',
     'block_int8_matmul',
     'build_hybrid_manifest',
     'compare_hybrid_rd',
@@ -54,9 +57,11 @@ __all__ = [
     'pack_reference_to_triton',
     'plan_aqlora_mixed_nf4',
     'plan_hybrid_quantization',
+    'plan_qtip_aqlora_layers',
     'quantize_block_int8_2d',
     'quantize_qtip_trellis',
     'quant_state',
+    'qtip_triton_linear',
     'replace_linear_with_jetfire_triton',
     'restore_nf4_linear',
     'save_hybrid_manifest',
@@ -98,6 +103,10 @@ def __getattr__(name):
         return getattr(import_module('.jetfire_triton', __name__), name)
     if name == 'QtipReferenceLinear':
         return getattr(import_module('.qtip_linear', __name__), name)
+    if name in {'QtipTritonLinear', 'qtip_triton_linear'}:
+        return getattr(import_module('.qtip_triton', __name__), name)
+    if name in {'QtipAqloraSummary', 'plan_qtip_aqlora_layers', 'apply_qtip_aqlora_to_model'}:
+        return getattr(import_module('.qtip_aqlora', __name__), name)
     if name in {'QtipConfig', 'QtipTrellisTensor', 'decode_qtip_states', 'dequantize_qtip_trellis',
                 'estimate_qtip_bytes', 'quantize_qtip_trellis'}:
         return getattr(import_module('.qtip_trellis', __name__), name)

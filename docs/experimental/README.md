@@ -29,6 +29,7 @@
 | [jetfire-triton-m22.md](jetfire-triton-m22.md) | Jetfire 双向 INT8 反向、保存激活字节与 Krea-2 同 swap 对照探针 |
 | [jetfire-triton-m23.md](jetfire-triton-m23.md) | Jetfire 训练 CLI、兼容预检、LoRA 挂载与原生 BF16 回载 |
 | [qtip-trellis-ref.md](qtip-trellis-ref.md) | QTIP 2/3/4-bit Trellis 参考、HIGGS/NF4 率失真对照与 GA102 探针 |
+| [qtip-triton-m21.md](qtip-triton-m21.md) | QTIP 1MAD 双向 Triton 融合、AQLoRA v2 分层缓存与 GA102 验收探针 |
 | [adapter-qkv-fuse-compat.md](adapter-qkv-fuse-compat.md) | Adapter QKV Fuse/Defuse 统一入口、旧 helper 兼容边界与审计结论 |
 | [anima_tagger.md](anima_tagger.md) | Anima Tagger，多标签 tagger 与 DirectEdit 文本入口 |
 | [byg.md](byg.md) | BYG unpaired instruction-editing：训练可用，专用推理仍是占位 |

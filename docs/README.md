@@ -23,6 +23,7 @@
 | 查阅稳定方法 / 可运行实验 / 架构原理 | [方法索引](methods/README.md)、[实验索引](experimental/README.md)、[结构索引](structure/README.md) |
 | 对比 NF4 / HIGGS 的 CPU 权重重建误差 | [AQLoRA × HIGGS 率失真对照](experimental/multi-family-mixed-nf4.md#cpu-静态率失真对照) |
 | 对比 QTIP 2/3/4-bit 率失真、LoRA 梯度与解码延迟 | [QTIP Trellis 参考与探针](experimental/qtip-trellis-ref.md) |
+| 验收 QTIP 1MAD 双向融合与 AQLoRA v2 | [QTIP Triton M2.1](experimental/qtip-triton-m21.md) |
 | 对比 Jetfire INT8 块 scale 与微小梯度误差 | [Jetfire CPU 静态对照](experimental/jetfire-block-int8-ref.md) |
 | 验收 Jetfire Triton 融合前向与冻结底模 LoRA | [Jetfire Triton M2.1](experimental/jetfire-triton-m21.md) |
 | 验收 Jetfire 双向 INT8、保存激活与 Krea-2 同 swap 性能 | [Jetfire Triton M2.2](experimental/jetfire-triton-m22.md) |
