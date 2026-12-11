@@ -1,6 +1,6 @@
 # Jetfire Triton M2.3：训练器与 WebUI 接线
 
-状态：五个模型族的 CLI 和 WebUI 均开放实验选项。GA102 上 Krea-2 13B 与 MOSS-Image 42 层已通过 eager、`swap=0` 的真实 `train.py` 冒烟，Z-Image 与 Qwen Image 2.1 已通过官方宽度 4 层 Diffusers 架构探针（见 [M2.3 实测报告](../findings/jetfire_m23_wiring_ga102_20261211.md) 与 [三族解锁 GA102 实测报告](../findings/jetfire_three_families_ga102_20261211.md)）。Anima、Z-Image 与 Qwen Image 2.1 完整权重训练器冒烟及 400 步 Dr.Relax 出图质量评测仍待完成。
+状态：五个模型族的 CLI 和 WebUI 均开放实验选项。GA102 上 Krea-2 13B、MOSS-Image 42 层（`512×512` 与 `1024×1024 bs=1/2`）与 Anima 28 层已通过 eager、`swap=0` 的真实 `train.py` 冒烟，Z-Image 与 Qwen Image 2.1 已通过官方宽度 4 层 Diffusers 架构探针（见 [M2.3 实测报告](../findings/jetfire_m23_wiring_ga102_20261211.md) 与 [多族实测报告](../findings/jetfire_three_families_ga102_20261211.md)）。Z-Image 与 Qwen Image 2.1 完整权重训练器冒烟及各族 400 步 Dr.Relax 出图质量评测仍待完成。
 
 M2.3 将 [M2.2](jetfire-triton-m22.md) 的 32×32 分块 INT8 线性层接入普通训练入口。首轮验收用 plain LoRA，目标硬件为 `sm80+`，不是已验收矩阵。默认 `base_compute=bf16` 不加载或应用 Jetfire。
 
@@ -19,7 +19,7 @@ python tasks.py lora --base_compute w8a8_jetfire \
 | 选项 | 默认值 | 可选值与语义 |
 | --- | --- | --- |
 | `--jetfire_mode` | `bidirectional_int8` | `forward_int8_backward_bf16` 保留 INT8 前向，反向从冻结载荷恢复 BF16 权重计算输入梯度 |
-| `--jetfire_scope` | `main_blocks` | 在 `blocks` / `layers` / `transformer_blocks` / `single_blocks` / `double_blocks` 中选择冻结 Linear，跳过 norm、embed、time、final、head；`mlp` 进一步只选 MLP 投影（含 MOSS-Image 的 `ffn_up_gate` / `ffn_down`）；`all` 扩展到主干之外的合格 Linear |
+| `--jetfire_scope` | `main_blocks` | 在 `blocks` / `layers` / `transformer_blocks` / `single_blocks` / `double_blocks` 中选择冻结 Linear，跳过 norm、embed、time、final、head、adaln 与调制层；`mlp` 进一步只选 MLP 投影（含 MOSS-Image 的 `ffn_up_gate` / `ffn_down`）；`all` 扩展到主干之外的合格 Linear |
 | `--jetfire_backward_scale` | `fp32` | `e8m0` 可用于双向 INT8 的梯度 scale；前向 scale 按 E8M0 打包 |
 
 ## WebUI
@@ -48,4 +48,4 @@ CUDA_VISIBLE_DEVICES="" timeout 90 python -m pytest \
   tests/test_compat_unverified_policy.py -q
 ```
 
-GA102 真机 CLI 冒烟与三族架构探针验收结果见 [M2.3 实测报告](../findings/jetfire_m23_wiring_ga102_20261211.md) 与 [三族解锁 GA102 实测报告](../findings/jetfire_three_families_ga102_20261211.md)。后续如推进完整权重补测或 400 步长程出图评测，请按 [GPU 实验规范](../../.agents/skills/gpu-experiment/SKILL.md) 保留设备快照与生成对照。
+GA102 真机 CLI 冒烟与架构探针验收结果见 [M2.3 实测报告](../findings/jetfire_m23_wiring_ga102_20261211.md) 与 [多族实测报告](../findings/jetfire_three_families_ga102_20261211.md)。后续如推进 Z-Image / Qwen 2.1 完整权重补测或 400 步长程出图评测，请按 [GPU 实验规范](../../.agents/skills/gpu-experiment/SKILL.md) 保留设备快照与生成对照。

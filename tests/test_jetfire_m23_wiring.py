@@ -194,7 +194,8 @@ def test_callable_compile_marker_distinguishes_disabled_forward(disabled):
     ("main_blocks", {"blocks.0.mlp.up", "blocks.0.attn.gate", "blocks.0.fc1"}),
     ("mlp", {"blocks.0.mlp.up", "blocks.0.fc1"}),
     ("all", {"blocks.0.mlp.up", "blocks.0.attn.gate", "blocks.0.fc1",
-             "blocks.0.norm_proj", "blocks.0.time_embed", "final_head"}),
+             "blocks.0.norm_proj", "blocks.0.time_embed",
+             "blocks.0.adaln_up_mlp", "blocks.0.img_mod", "final_head"}),
 ])
 def test_scope_respects_frozen_dense_targets(scope, expected):
     model = nn.ModuleDict({
@@ -204,6 +205,8 @@ def test_scope_respects_frozen_dense_targets(scope, expected):
             "fc1": nn.Linear(32, 32),
             "norm_proj": nn.Linear(32, 32),
             "time_embed": nn.Linear(32, 32),
+            "adaln_up_mlp": nn.Linear(32, 32),
+            "img_mod": nn.Linear(32, 32),
             "small": nn.Linear(32, 16),
             "trainable_weight": nn.Linear(32, 32),
             "trainable_bias": nn.Linear(32, 32),
@@ -219,7 +222,7 @@ def test_scope_respects_frozen_dense_targets(scope, expected):
     summary = apply_jetfire_to_training_model(model, nn.Module(), scope=scope)
     actual = {name for name, module in model.named_modules() if isinstance(module, JetfireTritonLinear)}
     assert actual == expected
-    assert summary.module_replaced == len(expected) and summary.skipped == 11 - len(expected)
+    assert summary.module_replaced == len(expected) and summary.skipped == 13 - len(expected)
 
 
 def test_shared_linear_is_packed_once_and_keeps_adapter_chain():

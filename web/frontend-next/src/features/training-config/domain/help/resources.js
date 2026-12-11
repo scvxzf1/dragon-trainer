@@ -286,8 +286,8 @@ export const FIELD_HELP_RESOURCES_ZH = {
       { value: 'nf4', when: 'Krea-2 加载 4-bit NF4 量化底模以大幅降显存。', detail: '外层 compute 需保持 BF16（不能改用 FP16）。' },
       {
         value: 'w8a8_jetfire',
-        when: '五个模型族首选 8-bit 实验路径：32×32 分块 INT8 Triton 训练，兼顾降显存与吞吐。',
-        detail: 'GA102 20 GB 上 Krea-2 13B（swap=0 峰值约 15.7 GiB、8.60–8.88 s/step）与 MOSS-Image 42 层（t512 swap=0 峰值 10.3→6.02 GiB、-41.6%、约 0.98–1.00 s/step）已通过真实 train.py 冒烟，Z-Image / Qwen 2.1 通过官方宽度 4 层架构探针；两族完整权重冒烟与 400 步 Dr.Relax 出图质量待评测。',
+        when: '五个模型族首选 8-bit 实验路径：32×32 分块 INT8 Triton 训练，兼顾降显存与大分辨率吞吐。',
+        detail: 'GA102 20 GB 上 Krea-2 13B（swap=0 峰值 ~15.7 GiB、8.60–8.88 s/step）、MOSS-Image 42 层（1024×1024 bs=1/2 均提速 1.16×，峰值显存分别降至 7.52 / 9.96 GB；512 档降 41.6%）、Anima 28 层（稳态显存降 39.4%，small-dim eager 步时 1.80–1.81s vs BF16 1.55s）均已通过真实 train.py 冒烟，Z-Image / Qwen 2.1 通过 4 层架构探针；两族完整权重冒烟与 400 步 Dr.Relax 出图质量待评测。',
       },
     ],
     guidance: [

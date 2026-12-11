@@ -51,7 +51,7 @@ def _tiny_dit(family):
     "family,stack,attention,mlp,other_mlp,main_counts,mlp_counts",
     [
         ("z_image", "layers.0", "attention.to_q", "feed_forward.w1",
-         {"feed_forward.w2", "feed_forward.w3"}, (2, 6, 21), (1, 2, 26)),
+         {"feed_forward.w2", "feed_forward.w3"}, (2, 5, 22), (1, 2, 26)),
         ("qwen_image_2_1", "transformer_blocks.0", "attn.to_q", "img_mlp.gate_layer",
          {"img_mlp.proj", "img_mlp.out"}, (2, 5, 8), (1, 2, 12)),
         ("moss_image", "layers.0", "proj.q", "proj.ffn_up_gate",
@@ -90,6 +90,8 @@ def test_jetfire_wires_native_model_hierarchies(family, stack, attention, mlp, o
     assert mlp_paths <= replaced
     if scope == "mlp":
         assert replaced == mlp_paths
+    if family == "z_image":
+        assert isinstance(model.layers[0].adaLN_modulation[0], nn.Linear)
 
 
 @pytest.fixture

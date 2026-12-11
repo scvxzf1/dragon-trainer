@@ -25,7 +25,8 @@ from .jetfire_triton import (
 
 
 _MAIN_STACKS = {"blocks", "layers", "transformer_blocks", "single_blocks", "double_blocks"}
-_EXCLUDED_FRAGMENTS = ("norm", "embed", "time", "final", "head")
+_EXCLUDED_FRAGMENTS = ("norm", "embed", "time", "final", "head", "adaln", "modulation")
+_EXCLUDED_SEGMENTS = {"mod", "img_mod", "txt_mod"}
 _MLP_PATHS = {"mlp", "feed_forward", "img_mlp", "txt_mlp"}
 _MLP_PROJECTIONS = {
     "w1", "w2", "w3", "gate", "up", "down", "layer1", "layer2", "fc1", "fc2", "ffn_up_gate", "ffn_down",
@@ -55,7 +56,7 @@ def _in_scope(name: str, scope: str) -> bool:
     parts = path.split(".")
     if not _MAIN_STACKS.intersection(parts[:-1]) or "llm_adapter" in parts:
         return False
-    if any(fragment in path for fragment in _EXCLUDED_FRAGMENTS):
+    if any(fragment in path for fragment in _EXCLUDED_FRAGMENTS) or _EXCLUDED_SEGMENTS.intersection(parts):
         return False
     if scope == "main_blocks" or _MLP_PATHS.intersection(parts):
         return True
