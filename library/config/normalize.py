@@ -53,6 +53,30 @@ def is_flag_enabled(value: Any) -> bool:
     return str(value).strip().lower() not in _DISABLED_STRINGS
 
 
+def normalize_base_compute(value: Any) -> str:
+    """Canonical frozen DiT compute mode, independent of mixed precision."""
+    text = str(value or "bf16").strip().lower()
+    aliases = {
+        "bf16": "bf16",
+        "fp16": "bf16",
+        "none": "bf16",
+        "off": "bf16",
+        "w8a16": "w8a16_convrot",
+        "w8a16_convrot": "w8a16_convrot",
+        "w8a8": "w8a8_convrot",
+        "w8a8_convrot": "w8a8_convrot",
+        "nf4": "nf4",
+        "w8a8_jetfire": "w8a8_jetfire",
+        "jetfire": "w8a8_jetfire",
+    }
+    if text not in aliases:
+        raise ValueError(
+            f"unknown base_compute={value!r}; expected bf16 | "
+            "w8a16_convrot | w8a8_convrot | nf4 | w8a8_jetfire"
+        )
+    return aliases[text]
+
+
 def to_plain_config(value: Any) -> Any:
     """Recursively convert config mapping/list containers to pickle-safe types."""
     if isinstance(value, Mapping):

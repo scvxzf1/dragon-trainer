@@ -293,7 +293,7 @@ MODEL_FAMILY_REGISTRY: dict[str, ModelFamilySpec] = {
         ),
         compile_spec=CompileCapabilitySpec(supported=False),
         quantization=QuantizationCapabilitySpec(
-            runtime_base_compute=frozenset({"bf16"}),
+            runtime_base_compute=frozenset({"bf16", "w8a8_jetfire"}),
             mixed_precisions=frozenset({"bf16", "fp16", "no"}),
             block_swap_transfer_dtypes=frozenset({"bf16", "fp8_e4m3", "int8"}),
             selective_checkpoint_modes=frozenset({"off"}),
@@ -357,7 +357,7 @@ MODEL_FAMILY_REGISTRY: dict[str, ModelFamilySpec] = {
             allows_cudagraphs=False,
         ),
         quantization=QuantizationCapabilitySpec(
-            runtime_base_compute=frozenset({"bf16"}),
+            runtime_base_compute=frozenset({"bf16", "w8a8_jetfire"}),
             mixed_precisions=frozenset({"bf16", "fp16", "no"}),
             block_swap_transfer_dtypes=frozenset({"bf16", "fp8_e4m3", "int8"}),
             selective_checkpoint_modes=frozenset({"off"}),
@@ -399,7 +399,7 @@ MODEL_FAMILY_REGISTRY: dict[str, ModelFamilySpec] = {
         ),
         compile_spec=CompileCapabilitySpec(supported=False),
         quantization=QuantizationCapabilitySpec(
-            runtime_base_compute=frozenset({"bf16"}),
+            runtime_base_compute=frozenset({"bf16", "w8a8_jetfire"}),
             mixed_precisions=frozenset({"bf16", "fp16", "no"}),
             block_swap_transfer_dtypes=frozenset({"bf16", "int8"}),
             selective_checkpoint_modes=frozenset({"off"}),

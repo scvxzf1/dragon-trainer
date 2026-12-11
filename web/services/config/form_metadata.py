@@ -183,8 +183,8 @@ FIELD_HELP: dict[str, dict[str, str]] = {
         "ko": "V100 Flash 진단 모드. off는 전체 Flash, hybrid는 크로스 어텐션을 Torch SDPA로 라우팅, safe는 유한성 검사를 즉시 수행합니다.",
     },
     "base_compute": {
-        "en": "Frozen base model compute: standard bf16, Krea-2 nf4, or ConvRot and experimental w8a8_jetfire for Anima/Krea-2.",
-        "ko": "동결된 베이스 모델 연산 방식입니다. 기본 bf16, Krea-2의 nf4, 또는 Anima/Krea-2의 ConvRot 및 실험적 w8a8_jetfire를 선택합니다.",
+        "en": "Frozen base model compute: bf16 or experimental w8a8_jetfire for all five families; nf4 only for Krea-2, ConvRot only for Anima/Krea-2.",
+        "ko": "동결된 베이스 모델 연산 방식입니다. 5개 모델 계열 모두 bf16과 실험적 w8a8_jetfire를 지원합니다. nf4는 Krea-2, ConvRot은 Anima/Krea-2 전용입니다.",
     },
     "jetfire_mode": {
         "en": "[Experimental] With W8A8 Jetfire, use INT8 for both passes (bidirectional_int8) or BF16 for input gradients (forward_int8_backward_bf16).",

@@ -161,7 +161,7 @@ export const FIELD_HELP_SUMMARY_ZH = Object.freeze({
     "pipeline_parallel_schedule": "双卡流水线执行调度器（当前固定 1f1b）。",
     "pipeline_parallel_split": "将连续模型层分配给两张 GPU 的切分策略（当前固定 balanced）。",
     "block_swap_transfer_dtype": "块交换时底模权重在 CPU 侧的存放与搬运格式（bf16 无损 / int8 或 fp8 压缩搬运）。",
-    "base_compute": "冻结 DiT 主模型的计算精度或底模量化模式（不改变 LoRA 精度）。",
+    "base_compute": "冻结 DiT 主模型的计算精度或底模量化模式；五个模型族均可优先试用 W8A8 Jetfire（不改变 LoRA 精度）。",
     "jetfire_mode": "选择冻结线性层的 Jetfire 前向与反向计算路径。",
     "jetfire_scope": "选择参与 Jetfire 量化的冻结线性层范围。",
     "jetfire_backward_scale": "设置 Jetfire INT8 反向的梯度缩放格式。",

@@ -78,7 +78,7 @@ runtime 并接线专用训练会话（仅限 `PP=2` / `1F1B` / `FP16` / plain Lo
 | --- | --- |
 | `model_family` | `moss_image`（别名 `moss`） |
 | `mixed_precision` | `bf16` / `fp16` / `no` |
-| `base_compute` | 仅接受 `bf16`（`nf4` 不代表文本编码器量化，会被拒绝） |
+| `base_compute` | `bf16` 或实验性 `w8a8_jetfire`（见 [Jetfire M2.3](../experimental/jetfire-triton-m23.md)）；`nf4` 不代表文本编码器量化，会被拒绝 |
 | `moss_te_quantization` | `nf4`（默认，BF16 compute）/ `bf16`；失败即报错，不静默回退 |
 | `attn_mode` | `torch` / `sdpa` |
 | `blocks_to_swap` | 整数 `0..40`（`0 <= n <= len(layers) - 2`，当前 42 层即上界 40）；`> 0` 时训练及所有 dataset 的 `batch_size` 必须为 1 |

@@ -12,6 +12,7 @@ from .math import (
     _TextProjection,
     _Block,
     _RoPE,
+    _module_dtype,
     _validate_skip_layers,
     run_moss_block_sequence,
     time_sinusoid,
@@ -88,22 +89,23 @@ class MOSSImageTransformer(MOSSBlockSwapMixin, ModelMixin, ConfigMixin):
         times = times.expand(batch)
         # Training computes the sinusoid in float64 and feeds float32 into its MLP.
         embedding = time_sinusoid(times, self.config.freq_dim, times.device)
-        time = self.time_embedding(embedding.to(self.time_embedding[0].weight.dtype)).float()
-        mod = self.shared_block_modulation(time.to(self.shared_block_modulation.weight.dtype)).view(batch, 6, -1)
-        head = self.video_head_modulation(time.to(self.video_head_modulation.weight.dtype)).view(batch, 2, -1)
+        time = self.time_embedding(embedding.to(_module_dtype(self.time_embedding[0]))).float()
+        mod = self.shared_block_modulation(time.to(_module_dtype(self.shared_block_modulation))).view(batch, 6, -1)
+        head = self.video_head_modulation(time.to(_module_dtype(self.video_head_modulation))).view(batch, 2, -1)
         image_tokens = height * width
         samples: list[torch.Tensor] = []
         ropes: list[torch.Tensor] = []
         rope_cache: dict[int, torch.Tensor] = {}
+        video_dtype = _module_dtype(self.video_embedder)
         if batch > 1 and hidden_states.device.type == 'cuda':
             videos_all = self.video_embedder(
-                hidden_states.flatten(2).transpose(1, 2).to(self.video_embedder.weight.dtype).contiguous()
+                hidden_states.flatten(2).transpose(1, 2).to(video_dtype).contiguous()
             )
             videos = list(videos_all.split(1, dim=0))
         else:
             videos = [
                 self.video_embedder(
-                    hidden_states[index:index + 1].flatten(2).transpose(1, 2).to(self.video_embedder.weight.dtype).contiguous()
+                    hidden_states[index:index + 1].flatten(2).transpose(1, 2).to(video_dtype).contiguous()
                 )
                 for index in range(batch)
             ]
@@ -131,18 +133,19 @@ class MOSSImageTransformer(MOSSBlockSwapMixin, ModelMixin, ConfigMixin):
             blocks_to_swap=self.blocks_to_swap,
         )
 
+        output_dtype = _module_dtype(self.final_linear_video)
         if batch > 1 and hidden_states.device.type == 'cuda':
             video_out = torch.cat([s[:, :image_tokens] for s in samples], dim=0)
             video_out = self.final_norm_video(video_out.to(self.final_norm_video.weight.dtype))
             video_out = video_out * (1 + head[:, 1, None]) + head[:, 0, None]
-            video_out = self.final_linear_video(video_out.to(self.final_linear_video.weight.dtype))
+            video_out = self.final_linear_video(video_out.to(output_dtype))
             sample = video_out.transpose(1, 2).reshape(batch, -1, height, width)
         else:
             outputs = []
             for index, x in enumerate(samples):
                 x = self.final_norm_video(x[:, :image_tokens].to(self.final_norm_video.weight.dtype))
                 x = x * (1 + head[index:index + 1, 1, None]) + head[index:index + 1, 0, None]
-                x = self.final_linear_video(x.to(self.final_linear_video.weight.dtype))
+                x = self.final_linear_video(x.to(output_dtype))
                 outputs.append(x.transpose(1, 2).reshape(1, -1, height, width))
             sample = torch.cat(outputs)
         return Transformer2DModelOutput(sample=sample) if return_dict else (sample,)

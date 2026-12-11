@@ -93,8 +93,12 @@ STATIC_COMPAT_MESSAGES_ZH: dict[str, str] = {
         "直接报错，compat_unverified_policy 任何档位都不会放行。"
     ),
     "qwen_image_2_1_base_compute": (
-        "Qwen Image 2.1 不支持运行期底模量化；请保持 base_compute=bf16"
-        "（预量化 mixed-NF4 权重同样在 bf16 下加载）。"
+        "Qwen Image 2.1 的底模计算仅支持 bf16 和实验性 w8a8_jetfire，不支持运行期 NF4 或 ConvRot。"
+        "预量化 mixed-NF4 权重必须使用 base_compute=bf16。"
+    ),
+    "qwen_image_2_1_mixed_nf4_base_compute": (
+        "Qwen Image 2.1 的预量化 mixed-NF4 权重必须使用 base_compute=bf16。"
+        "如需启用 w8a8_jetfire，请改用未量化底模。"
     ),
     "qwen_image_2_1_adaptive_precision": (
         "Qwen Image 2.1 不支持 adaptive_precision 自适应精度，请保持 off。"
@@ -203,7 +207,12 @@ STATIC_COMPAT_MESSAGES_ZH: dict[str, str] = {
         "Z-Image 默认要求 mixed_precision=bf16；自适应 FP16/FP32 或纯 FP32 路径需配合 torch/sdpa 注意力。"
     ),
     "z_image_base_compute": (
-        "Z-Image 运行期仅支持 base_compute=bf16；预量化 mixed-NF4 权重同样要求此设置。"
+        "Z-Image 的底模计算仅支持 bf16 和实验性 w8a8_jetfire，不支持运行期 NF4 或 ConvRot。"
+        "预量化 mixed-NF4 权重必须使用 base_compute=bf16。"
+    ),
+    "z_image_mixed_nf4_base_compute": (
+        "Z-Image 的预量化 mixed-NF4 权重必须使用 base_compute=bf16。"
+        "如需启用 w8a8_jetfire，请改用未量化底模。"
     ),
     "z_image_torch_compile": "Z-Image 暂不支持 torch_compile，请保持 torch_compile=false。",
     "z_image_block_swap_range": (
@@ -227,7 +236,10 @@ STATIC_COMPAT_MESSAGES_ZH: dict[str, str] = {
         "Z-Image 暂不支持 caption_dropout_rate > 0（含子集配置），请设为 0。"
     ),
     # MOSS-Image codes
-    "moss_image_base_compute": "MOSS-Image 运行期仅支持 base_compute=bf16。",
+    "moss_image_base_compute": (
+        "MOSS-Image 的底模计算仅支持 bf16 和实验性 w8a8_jetfire，不支持 DiT NF4 或 ConvRot。"
+        "文本编码器量化由 moss_te_quantization 单独控制。"
+    ),
     "moss_image_int8_experimental": (
         "MOSS-Image 的 int8 分块交换传输属于实验特性：单步 loss 相对未量化路径约有 "
         "0.3%–2.0% 偏移，正式训练前请先核对生成质量。"

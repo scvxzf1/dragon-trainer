@@ -9,21 +9,21 @@ const field = (key: string) => {
 };
 
 describe("Jetfire family constraints", () => {
-  it.each(["anima", "krea2_raw"])("offers the canonical Jetfire option for %s", (family) => {
+  it.each(["anima", "krea2_raw", "z_image", "qwen_image_2_1", "moss_image"])("offers the canonical Jetfire option for %s", (family) => {
     const baseCompute = field("base_compute");
     expect(availableFieldOptions(baseCompute, family)).toContain("w8a8_jetfire");
     expect(availableFieldOptions(baseCompute, family)).not.toContain("jetfire");
     expect(baseCompute.optionLabels?.w8a8_jetfire).toBe("W8A8 Jetfire 量化（8-bit 推荐 / 实验）");
   });
 
-  it.each(["z_image", "qwen_image_2_1", "moss_image"])("keeps %s on bf16", (family) => {
-    expect(availableFieldOptions(field("base_compute"), family)).toEqual(["bf16"]);
-    expect(fieldAvailability("jetfire_mode", { model_family: family, base_compute: "w8a8_jetfire" }, "lora"))
-      .toMatchObject({ enabled: false, code: "jetfire-model-family" });
+  it.each(["z_image", "qwen_image_2_1", "moss_image"])("offers %s only bf16 and Jetfire", (family) => {
+    expect(availableFieldOptions(field("base_compute"), family)).toEqual(["bf16", "w8a8_jetfire"]);
   });
 
   it("does not offer Jetfire without a registered model-family capability", () => {
     expect(availableFieldOptions(field("base_compute"), "future_family")).not.toContain("w8a8_jetfire");
+    expect(fieldAvailability("jetfire_mode", { model_family: "future_family", base_compute: "w8a8_jetfire" }, "lora"))
+      .toMatchObject({ enabled: false, code: "jetfire-model-family" });
   });
 });
 

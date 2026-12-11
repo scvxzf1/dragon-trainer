@@ -112,20 +112,22 @@ def test_cli_defaults_and_opt_in():
     assert convrot_mode_from_base_compute(args.base_compute) is None
 
 
-@pytest.mark.parametrize("family", ["anima", "krea2_raw"])
+@pytest.mark.parametrize("family", list(MODEL_FAMILY_REGISTRY))
 @pytest.mark.parametrize("compute", ["w8a8_jetfire", "jetfire"])
 def test_jetfire_compat_allows_and_warns(family, compute):
     supported = {name for name, spec in MODEL_FAMILY_REGISTRY.items()
                  if "w8a8_jetfire" in spec.quantization.runtime_base_compute}
-    assert supported == {"anima", "krea2_raw"}
+    assert supported == {"anima", "krea2_raw", "z_image", "qwen_image_2_1", "moss_image"}
     config = {"model_family": family, "base_compute": compute}
     result = check_training_compat(config, cuda_available=False)
     assert result.ok and not result.warnings
     result = check_training_compat(
-        dict(config, blocks_to_swap=2, torch_compile=True),
+        dict(config, blocks_to_swap=2, torch_compile=True, gradient_checkpointing=True),
         unverified_policy="strict", device_capability=(7, 5),
     )
-    assert result.ok and not result.relaxed
+    expected_errors = {f"{family}_torch_compile"} if family in {"z_image", "moss_image"} else set()
+    assert {issue.code for issue in result.errors} == expected_errors
+    assert not result.relaxed
     assert {warning.code for warning in result.warnings} >= {"jetfire_block_swap", "jetfire_torch_compile"}
 
 
@@ -269,22 +271,19 @@ def test_cpu_wiring_with_real_lora_and_bf16_checkpoint_roundtrip(tmp_path):
     torch.testing.assert_close(native(inputs), expected_output, rtol=0, atol=0)
 
 
-def test_bootstrap_default_and_unwired_families_remain_noops():
+def test_bootstrap_default_remains_noop():
     model = ToyDiT()
     network = _attach(model)
     weight = model.blocks[0].attn.weight
     assert not TrainingBootstrap.maybe_apply_jetfire_base(SimpleNamespace(base_compute="bf16"), network, unet=model)
-    opts = dict(base_compute="w8a8_jetfire", model_family="z_image", compat_unverified_policy="allow")
-    result = check_training_compat(opts)
-    assert result.ok and "z_image_base_compute" in result.relaxed
-    assert not TrainingBootstrap.maybe_apply_jetfire_base(SimpleNamespace(**opts), network, unet=model)
     assert model.blocks[0].attn.weight is weight and weight.requires_grad
 
 
-def test_bootstrap_applies_jetfire_on_cpu(caplog):
+@pytest.mark.parametrize("family", list(MODEL_FAMILY_REGISTRY))
+def test_bootstrap_applies_jetfire_on_cpu(caplog, family):
     model = ToyDiT()
     network = _attach(model)
-    args = SimpleNamespace(base_compute="jetfire", model_family="anima", jetfire_scope="mlp",
+    args = SimpleNamespace(base_compute="jetfire", model_family=family, jetfire_scope="mlp",
                            jetfire_mode="forward_int8_backward_bf16", jetfire_backward_scale="e8m0")
     assert not TrainingBootstrap.maybe_apply_convrot_base(args, network, unet=model)
     assert args.base_compute == "w8a8_jetfire"

@@ -1161,13 +1161,13 @@ def add_dit_training_arguments(parser: argparse.ArgumentParser):
             "bf16 is the default high-precision path. "
             "w8a16_convrot applies group Regular Hadamard (ConvRot) + int8 "
             "weights with bf16/fp16 activations on selected scope (default mlp). "
-            "w8a8_convrot additionally fake-quants activations (default off). "
+            "w8a8_convrot additionally fake-quants activations (Anima/Krea-2 only for both ConvRot modes). "
             "Not the same as --block_swap_transfer_dtype int8. "
             "nf4 (Krea-2 only) quantizes frozen base to 4-bit NormalFloat via bnb, "
             "13B->6.6GB, enables 24GB training; verified with block_swap (offloader "
             "NF4 path via Params4bit integral transport). Mutually exclusive with "
             "ConvRot. w8a8_jetfire uses experimental 32x32 INT8 Triton training "
-            "(Anima/Krea-2); see --jetfire_mode and --jetfire_scope."
+            "for all five model families; see --jetfire_mode and --jetfire_scope."
         ),
     )
     _add_jetfire_training_arguments(parser)

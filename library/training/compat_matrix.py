@@ -14,7 +14,9 @@ import logging
 from dataclasses import dataclass
 from typing import Any, Mapping
 
+from library.config.normalize import normalize_base_compute
 from library.models.family_registry import (
+    ModelFamilySpec,
     get_model_family_spec,
     normalize_registered_family,
 )
@@ -170,13 +172,13 @@ UNVERIFIED_C1_REASONS = {
 # the switch), so bypassing the gate leaves training behaviour unchanged. These
 # are the only codes ``allow`` may relax.
 UNVERIFIED_C2_IGNORED_CODES = frozenset({
-    "qwen_image_2_1_base_compute",           # qwen loader never quantizes base_compute
+    "qwen_image_2_1_base_compute",           # qwen loader does not support runtime NF4/ConvRot
     "qwen_image_2_1_selective_checkpoint",   # selective checkpoint is anima/krea2 only
     "qwen_image_2_1_timestep_sampling",      # qwen uses fixed dynamic-shift sigmas
     "qwen_image_2_1_layer_start",            # no layer-range targeting for qwen
     "qwen_image_2_1_t_min",                  # qwen uses the full sigma range
     "krea2_v100_flash_stability",            # Anima-only diagnostic, never read by krea2
-    "z_image_base_compute",                  # z_image loader never quantizes base_compute
+    "z_image_base_compute",                  # Z-Image loader does not support runtime NF4/ConvRot
     "z_image_selective_checkpoint",          # selective checkpoint is anima/krea2 only
     "z_image_layer_range",                   # no layer-range targeting for z_image
     "z_image_timestep_range",                # fixed official scheduler grid
@@ -513,12 +515,42 @@ def _loads_mixed_nf4_weights(config: Mapping[str, Any] | object, family: str) ->
     path = _get(config, "pretrained_model_name_or_path", None)
     if not path:
         return False
+    from safetensors import SafetensorError
+
     try:
         from library.quantization.format import inspect_mixed_nf4
 
         return inspect_mixed_nf4(str(path), family=family) is not None
-    except (OSError, ValueError):
+    except (OSError, ValueError, SafetensorError):
         return False
+
+
+def _check_family_base_compute(
+    out: _CompatBuilder,
+    config: Mapping[str, Any] | object,
+    spec: ModelFamilySpec,
+    base_compute: str | None,
+) -> None:
+    if base_compute is None:
+        return
+    if base_compute not in spec.quantization.runtime_base_compute:
+        out.error(
+            f"{spec.name}_base_compute",
+            "base_compute",
+            f"{spec.display_name} has no runtime NF4/ConvRot base quantization; "
+            "use base_compute=bf16 or experimental w8a8_jetfire (pre-quantized "
+            "mixed-NF4 weights load only with base_compute=bf16).",
+        )
+    elif (
+        str(_get(config, "base_compute", "bf16") or "bf16").strip().lower() != "bf16"
+        and _loads_mixed_nf4_weights(config, spec.name)
+    ):
+        out.error(
+            f"{spec.name}_mixed_nf4_base_compute",
+            "base_compute",
+            f"{spec.display_name} pre-quantized mixed-NF4 weights require "
+            "base_compute=bf16 and cannot be combined with w8a8_jetfire.",
+        )
 
 
 def _normalized_capability(value: Any) -> tuple[int, int] | None:
@@ -865,6 +897,7 @@ def _check_fp16_inner_path_flags(
 
 
 def _check_qwen_image_2_1_contract(out: _CompatBuilder, config, *,
+                                   base_compute: str | None,
                                    selective_checkpoint: str, blocks_to_swap: int,
                                    torch_compile: bool, cpu_offload_checkpointing: bool,
                                    unsloth_offload_checkpointing: bool) -> None:
@@ -898,12 +931,10 @@ def _check_qwen_image_2_1_contract(out: _CompatBuilder, config, *,
         else:
             unverified("mixed_precision", True,
                        f"{family} requires mixed_precision=bf16")
-    forbid("base_compute", str(_get(config, "base_compute", "bf16") or "bf16").lower() != "bf16",
-           f"{family} has no runtime NF4/ConvRot base quantization; keep "
-           "base_compute=bf16 (pre-quantized mixed-NF4 weights load under bf16)")
+    qwen_spec = get_model_family_spec("qwen_image_2_1")
+    _check_family_base_compute(out, config, qwen_spec, base_compute)
     forbid("adaptive_precision", str(_get(config, "adaptive_precision", "off") or "off").lower() != "off",
            f"{family} does not support adaptive precision")
-    qwen_spec = get_model_family_spec("qwen_image_2_1")
     mode = str(_get(config, "attn_mode", "torch") or "torch").lower()
     forbid(
         "attn_mode",
@@ -1061,6 +1092,12 @@ def check_training_compat(
     from library.training.adaptive_runtime.training_config import configuration_errors as precision_errors
     for message in precision_errors(config, world_size=world_size or 1):
         out.error("adaptive_precision_contract", "adaptive_precision", message)
+
+    raw_base_compute = _get(config, "base_compute", "bf16")
+    try:
+        base_compute = normalize_base_compute(raw_base_compute)
+    except ValueError:
+        base_compute = None
 
     selective_checkpoint = (
         str(_get(config, "selective_checkpoint", "off") or "off").strip().lower()
@@ -1292,6 +1329,7 @@ def check_training_compat(
     if qwen_image_2_1_family:
         _check_qwen_image_2_1_contract(
             out, config,
+            base_compute=base_compute,
             selective_checkpoint=selective_checkpoint,
             blocks_to_swap=blocks_to_swap,
             torch_compile=torch_compile,
@@ -1407,17 +1445,7 @@ def check_training_compat(
                 "Z-Image v1 is validated with mixed_precision=bf16; adaptive "
                 "FP16/FP32 or pure FP32 paths require torch/sdpa attention.",
             )
-        base_compute = (
-            str(_get(config, "base_compute", "bf16") or "bf16").strip().lower()
-        )
-        if base_compute != "bf16":
-            out.error(
-                "z_image_base_compute",
-                "base_compute",
-                "Z-Image v1 has no runtime NF4/ConvRot base quantization; "
-                "pre-quantized mixed-NF4 weights are supported but must load "
-                "with base_compute=bf16.",
-            )
+        _check_family_base_compute(out, config, family_spec, base_compute)
         if torch_compile:
             out.error(
                 "z_image_torch_compile",
@@ -1608,19 +1636,13 @@ def check_training_compat(
             "in-graph; blocks_to_swap remains independent.",
         )
 
-    base_compute = str(_get(config, "base_compute", "bf16") or "bf16").strip().lower()
     block_swap_transfer_dtype = (
         str(_get(config, "block_swap_transfer_dtype", "bf16") or "bf16").strip().lower()
     )
-    convrot_active = base_compute in {
-        "w8a16_convrot",
-        "w8a8_convrot",
-        "w8a16",
-        "w8a8",
-    }
+    convrot_active = base_compute in {"w8a16_convrot", "w8a8_convrot"}
     nf4_active = base_compute == "nf4"
     _check_jetfire_compat(
-        out, config, active=base_compute in {"w8a8_jetfire", "jetfire"},
+        out, config, active=base_compute == "w8a8_jetfire",
         block_swap_enabled=block_swap_enabled, transfer_dtype=block_swap_transfer_dtype,
         torch_compile=torch_compile,
     )
@@ -1674,23 +1696,12 @@ def check_training_compat(
         selected_device_capabilities=selected_device_capabilities,
         selection_unresolved=selection_unresolved,
     )
-    if base_compute not in {
-        "bf16",
-        "fp16",
-        "none",
-        "off",
-        "w8a16_convrot",
-        "w8a8_convrot",
-        "w8a16",
-        "w8a8",
-        "nf4",
-        "w8a8_jetfire",
-        "jetfire",
-    }:
+    if base_compute is None:
+        unknown_base_compute = str(raw_base_compute or "bf16").strip().lower()
         out.error(
             "invalid_base_compute",
             "base_compute",
-            f"unknown base_compute={base_compute!r}; expected bf16 | fp16 | "
+            f"unknown base_compute={unknown_base_compute!r}; expected bf16 | fp16 | "
             "none | off | w8a16_convrot | w8a8_convrot | w8a16 | w8a8 | nf4 | w8a8_jetfire | jetfire",
         )
 

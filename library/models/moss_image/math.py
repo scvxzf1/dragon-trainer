@@ -7,6 +7,11 @@ from torch import nn
 from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
 
+
+def _module_dtype(module):
+    return getattr(module, "compute_dtype", None) or module.weight.dtype
+
+
 class _RMSNorm(nn.Module):
     def __init__(self, dim):
         super().__init__()
@@ -107,7 +112,7 @@ class _TextProjection(nn.Module):
         self.blocks = nn.ModuleList([_TextBlock(dim, ffn_dim, heads) for _ in range(2)])
 
     def forward(self, x, rope):
-        x = self.proj(x.to(self.proj.weight.dtype))
+        x = self.proj(x.to(_module_dtype(self.proj)))
         for block in self.blocks:
             x = block(x, rope)
         return x
@@ -161,7 +166,7 @@ class _Block(nn.Module):
     def _forward(self, x, rope, modulation):
         shift_a, scale_a, gate_a, shift_f, scale_f, gate_f = modulation.unbind(1)
         y = self.norm1(x) * (1 + scale_a[:, None]) + shift_a[:, None]
-        dtype = self.proj['q'].weight.dtype
+        dtype = _module_dtype(self.proj['q'])
         y = y.to(dtype)
         q = self.q_norm(self.proj['q'](y).unflatten(-1, (self.heads, -1))).flatten(2)
         k = self.k_norm(self.proj['k'](y).unflatten(-1, (self.heads, -1))).flatten(2)
@@ -180,7 +185,7 @@ class _Block(nn.Module):
             ],
             dim=1,
         )
-        dtype = self.proj['q'].weight.dtype
+        dtype = _module_dtype(self.proj['q'])
         y = y.to(dtype)
         q = self.q_norm(self.proj['q'](y).unflatten(-1, (self.heads, -1))).flatten(2)
         k = self.k_norm(self.proj['k'](y).unflatten(-1, (self.heads, -1))).flatten(2)

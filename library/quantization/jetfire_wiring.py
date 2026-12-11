@@ -27,7 +27,10 @@ from .jetfire_triton import (
 _MAIN_STACKS = {"blocks", "layers", "transformer_blocks", "single_blocks", "double_blocks"}
 _EXCLUDED_FRAGMENTS = ("norm", "embed", "time", "final", "head")
 _MLP_PATHS = {"mlp", "feed_forward", "img_mlp", "txt_mlp"}
-_MLP_PROJECTIONS = {"w1", "w2", "w3", "gate", "up", "down", "layer1", "layer2", "fc1", "fc2"}
+_MLP_PROJECTIONS = {
+    "w1", "w2", "w3", "gate", "up", "down", "layer1", "layer2", "fc1", "fc2", "ffn_up_gate", "ffn_down",
+}
+_Z_IMAGE_TIMESTEP_DTYPE_PROJECTION = "t_embedder.mlp.0"
 
 
 @dataclass(frozen=True)
@@ -47,7 +50,7 @@ class JetfireApplySummary:
 
 def _in_scope(name: str, scope: str) -> bool:
     if scope == "all":
-        return True
+        return name != _Z_IMAGE_TIMESTEP_DTYPE_PROJECTION
     path = name.lower()
     parts = path.split(".")
     if not _MAIN_STACKS.intersection(parts[:-1]) or "llm_adapter" in parts:

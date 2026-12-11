@@ -49,7 +49,7 @@
 - **NF4 路径区分**：
   - Krea-2 支持 `base_compute="nf4"`（外层 `compute_dtype` 恒为 BF16）；在 `sm<80` 上可通过显式实验开关 `--nf4_dir1` + `--krea2_attn_fp16`（`configs/methods/krea2_lora_nf4_fp16.toml`）启用外层 BF16 + 内层 FP16 逐层缩放路径（豁免全局 `bf16->fp16` 改写）。
   - Anima、Krea-2、Z-Image、Qwen Image 2.1 另支持按权重文件自动识别的预量化主干 MLP 混合 BF16/NF4 实验格式（限 BF16 eager + full checkpoint，不等同于开放 `base_compute="nf4"`，详见 [多模型族混合 NF4](experimental/multi-family-mixed-nf4.md)）；MOSS-Image 不支持 DiT NF4（仅文本编码器缓存支持 NF4）。
-- **Jetfire INT8**：Anima、Krea-2 的普通训练入口支持实验参数 `--base_compute w8a8_jetfire`；硬件验收与组合边界见 [Jetfire Triton M2.3](experimental/jetfire-triton-m23.md)。
+- **Jetfire INT8**：全部 5 个模型族的普通训练入口开放实验参数 `--base_compute w8a8_jetfire`。Krea-2 13B 与 MOSS-Image 42 层已在 GA102 上通过无块交换 eager `train.py` 冒烟，Z-Image 与 Qwen Image 2.1 已通过官方宽度 4 层 Diffusers 架构探针（见 [三族解锁实测](findings/jetfire_three_families_ga102_20261211.md)）；Z-Image / Qwen 2.1 / Anima 完整权重冒烟与 400 步出图评测待完成。预量化 mixed-NF4 与 `qwen_fused_projections` 仍只接受 `base_compute=bf16`，PP v0 不接受 Jetfire。其他边界见 [Jetfire Triton M2.3](experimental/jetfire-triton-m23.md)。
 
 ### 3. 跨族产物严格隔离
 不同模型族的权重、缓存与 adapter 无兼容面（回归测试见 `tests/test_adapter_family_isolation.py`）：
@@ -74,7 +74,7 @@ LoRA checkpoint 通过 `ss_model_family` metadata stamp（未标记旧权重视�
 ### Z-Image (`z_image`)
 - 起始配置：`configs/methods/z_image_lora.toml`。
 - 官方 Diffusers 30-layer transformer + Qwen3 ChatML 倒数第二层 512-token 缓存 + Flux VAE（shift `6`）；`blocks_to_swap` 支持 `0` 或 `1..28`（仅交换 30 个 main layers，refiner 与首尾层常驻）。
-- 要求所有层级 `caption_dropout_rate = 0`；不支持 `torch.compile`、selective/offloaded checkpoint、`base_compute="nf4"`（预量化混合文件除外）。独立 CLI 推理走 `library/models/z_image/inference_runner.py`，仅 `single` + `euler`；`batch`/`interactive` 与 LoRA 尚未开放。
+- 要求所有层级 `caption_dropout_rate = 0`；不支持 `torch.compile`、selective/offloaded checkpoint、运行期 NF4 或 ConvRot；预量化 mixed-NF4 只在 `base_compute="bf16"` 下加载。独立 CLI 推理走 `library/models/z_image/inference_runner.py`，仅 `single` + `euler`；`batch`/`interactive` 与 LoRA 尚未开放。
 
 ### Qwen Image 2.1 (`qwen_image_2_1`)
 - 起始配置：`configs/methods/qwen_image_2_1_lora.toml`。组件为 32-block DiT、Qwen3-VL 8B 与 64-channel RGBA VAE。单文件 TE 需同级或上层存在匹配的 Qwen3-VL `tokenizer/` 目录（ComfyUI `qwen25_tokenizer` 仅作词表不等价的兼容回退）。

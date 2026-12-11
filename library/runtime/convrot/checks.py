@@ -7,6 +7,7 @@ from typing import Any
 import torch
 from torch import nn
 
+from library.config.normalize import normalize_base_compute
 from library.runtime.convrot.rht import assert_group_divides
 
 
@@ -81,32 +82,6 @@ def is_dora_module(lora: Any) -> bool:
         if "dora" in cls_name.lower():
             return True
     return False
-
-
-def normalize_base_compute(value: Any) -> str:
-    text = str(value or "bf16").strip().lower()
-    aliases = {
-        "bf16": "bf16",
-        "fp16": "bf16",  # compute flag is orthogonal to mixed precision
-        "none": "bf16",
-        "off": "bf16",
-        "w8a16": "w8a16_convrot",
-        "w8a16_convrot": "w8a16_convrot",
-        "w8a8": "w8a8_convrot",
-        "w8a8_convrot": "w8a8_convrot",
-        # NF4 (Krea-2 QLoRA) 直通: 不映射到 ConvRot, convrot_mode_from_base_compute
-        # 返回 None 让 maybe_apply_convrot_base 跳过 ConvRot 应用. 量化已在
-        # load_krea2_dit 内完成 (quantize_dit_to_nf4), 此处不应再碰权重.
-        "nf4": "nf4",
-        "w8a8_jetfire": "w8a8_jetfire",
-        "jetfire": "w8a8_jetfire",
-    }
-    if text not in aliases:
-        raise ValueError(
-            f"unknown base_compute={value!r}; expected bf16 | "
-            "w8a16_convrot | w8a8_convrot | nf4 | w8a8_jetfire"
-        )
-    return aliases[text]
 
 
 def convrot_mode_from_base_compute(base_compute: str) -> str | None:

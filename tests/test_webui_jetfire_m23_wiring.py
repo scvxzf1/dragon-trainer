@@ -18,6 +18,7 @@ from library.training.cli_args import setup_parser
 from library.training.compat_matrix import check_training_compat
 from library.training.pp.contract import validate_no_quantization
 from library.training.pp.errors import PipelineParallelError
+from tests.test_mixed_nf4_preflight_risks import header_checkpoint
 from tests.training_resume_test_support import (
     _patch_runtime_service_paths,
     _write_runtime_config_tree,
@@ -56,10 +57,10 @@ def test_jetfire_runtime_base_compute_family_parity():
     }
     assert fallback == registered
     assert {family for family, choices in registered.items() if "w8a8_jetfire" in choices} == {
-        "anima", "krea2_raw",
+        "anima", "krea2_raw", "z_image", "qwen_image_2_1", "moss_image",
     }
     for family in ("z_image", "qwen_image_2_1", "moss_image"):
-        assert registered[family] == {"bf16"}
+        assert registered[family] == {"bf16", "w8a8_jetfire"}
 
 
 def test_jetfire_form_surfaces_match_cli_schema():
@@ -140,7 +141,7 @@ def test_jetfire_raw_patch_merge_runtime_and_cli_roundtrip(tmp_path, monkeypatch
         assert {key: config.get(key) for key in JETFIRE_VALUES} == JETFIRE_VALUES, stage
 
 
-def _web_preflight(tmp_path, monkeypatch, **overrides):
+def _web_preflight(tmp_path, monkeypatch, *, world_size=1, mixed_nf4=False, **overrides):
     config = {
         "model_family": "krea2_raw",
         "attn_mode": "torch",
@@ -149,10 +150,31 @@ def _web_preflight(tmp_path, monkeypatch, **overrides):
         **JETFIRE_VALUES,
         **overrides,
     }
-    _write_selected_checkpoint_preflight_config(tmp_path, monkeypatch, [toml.dumps(config)])
+    _write_selected_checkpoint_preflight_config(tmp_path, monkeypatch, [])
+    selected_path = tmp_path / "configs" / "imported" / "selected.toml"
+    selected = {**toml.load(selected_path), **config}
+    family = selected["model_family"]
+    if family in {"moss_image", "z_image"}:
+        model_root = tmp_path / "models" / family
+        for component in ("transformer", "text_encoder", "vae"):
+            component_dir = model_root / component
+            component_dir.mkdir(parents=True)
+            (component_dir / "config.json").write_text("{}", encoding="utf-8")
+            (component_dir / "model.safetensors").touch()
+        tokenizer = model_root / "tokenizer"
+        tokenizer.mkdir()
+        for name in ("tokenizer_config.json", "tokenizer.json"):
+            (tokenizer / name).write_text("{}", encoding="utf-8")
+        selected.update(pretrained_model_name_or_path=str(model_root), qwen3=str(model_root), vae=str(model_root))
+    if mixed_nf4:
+        relative_checkpoint = "models/mixed_nf4.safetensors"
+        header_checkpoint(tmp_path / relative_checkpoint, family=family)
+        selected["pretrained_model_name_or_path"] = relative_checkpoint
+        config["pretrained_model_name_or_path"] = str(tmp_path / relative_checkpoint)
+    selected_path.write_text(toml.dumps(selected), encoding="utf-8")
     result = config_service.preflight_training_config(
         "lora", "default", "imported",
-        config_file="configs/imported/selected.toml", world_size=1,
+        config_file="configs/imported/selected.toml", world_size=world_size,
     )
     return config, result
 
@@ -172,9 +194,9 @@ def test_jetfire_web_preflight_accepts_eager_without_swap(tmp_path, monkeypatch,
 @pytest.mark.parametrize(
     ("overrides", "level", "code"),
     [
-        ({"model_family": "z_image"}, "error", "z_image_base_compute"),
-        ({"model_family": "qwen_image_2_1"}, "error", "qwen_image_2_1_base_compute"),
-        ({"model_family": "moss_image"}, "error", "moss_image_base_compute"),
+        ({"model_family": "z_image", "base_compute": "nf4"}, "error", "z_image_base_compute"),
+        ({"model_family": "qwen_image_2_1", "base_compute": "w8a16_convrot"}, "error", "qwen_image_2_1_base_compute"),
+        ({"model_family": "moss_image", "base_compute": "w8a8_convrot"}, "error", "moss_image_base_compute"),
         ({"block_swap_transfer_dtype": "int8"}, "error", "jetfire_block_swap_int8_mutex"),
         ({"blocks_to_swap": 2}, "warning", "jetfire_block_swap"),
         ({"torch_compile": True}, "warning", "jetfire_torch_compile"),

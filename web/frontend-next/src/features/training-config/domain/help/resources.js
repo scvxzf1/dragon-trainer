@@ -277,8 +277,8 @@ export const FIELD_HELP_RESOURCES_ZH = {
   },
   base_compute: {
     version: 2,
-    summary: '冻结 DiT 主模型的计算精度或底模量化模式（不改变 LoRA 精度）。',
-    recommendation: '常规精度首选 bf16；RTX 30/40/50 系（sm80+）上对 Anima / Krea-2 做 8-bit 省显存与提速时优先选 w8a8_jetfire（冻结权重约减半、前向保存激活约减半、eager 同 swap 速度优于 ConvRot 且略快于 BF16）；Krea-2 16 GB 以下极限压显存切 nf4；ConvRot 保留作旧方案对照。',
+    summary: '冻结 DiT 主模型的计算精度或底模量化模式；五个模型族均可优先试用 W8A8 Jetfire（不改变 LoRA 精度）。',
+    recommendation: '常规精度首选 bf16；RTX 30/40/50 系（sm80+）上五个模型族做 8-bit 省显存与提速时优先选 w8a8_jetfire（冻结权重约减半、前向保存激活约减半、eager 同 swap 速度优于 ConvRot）；Krea-2 16 GB 以下极限压显存切 nf4；ConvRot 仅限 Anima / Krea-2 作旧方案对照。',
     options: [
       { value: 'bf16', when: '标准非量化底模路径（大多数模型默认，出图基线最稳）。' },
       { value: 'w8a16_convrot', when: 'Anima / Krea-2 旧版 8-bit 权重 + 16-bit 激活旋转量化（对照保留）。' },
@@ -286,8 +286,8 @@ export const FIELD_HELP_RESOURCES_ZH = {
       { value: 'nf4', when: 'Krea-2 加载 4-bit NF4 量化底模以大幅降显存。', detail: '外层 compute 需保持 BF16（不能改用 FP16）。' },
       {
         value: 'w8a8_jetfire',
-        when: 'Anima / Krea-2 首选 8-bit 实验路径：32×32 分块 INT8 Triton 训练，兼顾降显存与吞吐。',
-        detail: 'GA102 20 GB 上 Krea-2 13B real train.py `swap=0` eager 实测约 8.60–8.88 s/step、峰值 ~15.7 GiB（权重由 24.31 GB 压至 12.17 GB）；400 步 Dr.Relax 出图质量待评测。',
+        when: '五个模型族首选 8-bit 实验路径：32×32 分块 INT8 Triton 训练，兼顾降显存与吞吐。',
+        detail: 'GA102 20 GB 上 Krea-2 13B（swap=0 峰值约 15.7 GiB、8.60–8.88 s/step）与 MOSS-Image 42 层（t512 swap=0 峰值 10.3→6.02 GiB、-41.6%、约 0.98–1.00 s/step）已通过真实 train.py 冒烟，Z-Image / Qwen 2.1 通过官方宽度 4 层架构探针；两族完整权重冒烟与 400 步 Dr.Relax 出图质量待评测。',
       },
     ],
     guidance: [
@@ -299,9 +299,10 @@ export const FIELD_HELP_RESOURCES_ZH = {
       },
     ],
     constraints: [
-      { text: '运行时 nf4 仅支持 krea2_raw（其他族预量化 mixed-NF4 文件请保持此项为 bf16）。', families: ['krea2_raw', 'anima', 'z_image', 'qwen_image_2_1', 'moss_image'] },
-      { text: 'Z-Image、Qwen 2.1 与 MOSS 运行时仅支持 bf16。', families: ['z_image', 'qwen_image_2_1', 'moss_image'] },
-      { text: 'Jetfire 目前面向 Anima / Krea-2（sm80+）；与 INT8 块交换传输、DoRA 和 PP v0 互斥，首次试用请先关闭普通块交换与 torch_compile。', families: ['anima', 'krea2_raw'] },
+      '运行期 nf4 仅限 Krea-2，ConvRot 仅限 Anima / Krea-2；预量化 mixed-NF4 权重必须使用 base_compute=bf16。',
+      'Jetfire 面向全部五个模型族（目标 sm80+），与 INT8 块交换传输、DoRA 和 PP v0 互斥；首次试用请用 eager 模式，关闭普通块交换。',
+      { text: 'qwen_fused_projections 仅支持 base_compute=bf16，不能与 Jetfire 同用。', families: ['qwen_image_2_1'] },
+      { text: 'Z-Image 和 MOSS-Image 仍不支持 torch_compile。', families: ['z_image', 'moss_image'] },
     ],
     relatedKeys: ['mixed_precision', 'convrot_scope', 'jetfire_mode', 'jetfire_scope', 'jetfire_backward_scale', 'block_swap_transfer_dtype'],
   },

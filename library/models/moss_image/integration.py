@@ -2,6 +2,8 @@
 
 import torch
 
+from library.config.normalize import normalize_base_compute
+
 
 def load_text_encoder(args, weight_dtype):
     from .text_encoder_runtime import load_moss_text_encoder
@@ -27,9 +29,10 @@ def load_dit(trainer, args, weight_dtype, accelerator, text_encoders):
 
     swap = int(getattr(args, "blocks_to_swap", 0) or 0)
     trainer.is_swapping_blocks = bool(swap)
+    jetfire = normalize_base_compute(getattr(args, "base_compute", "bf16")) == "w8a8_jetfire"
     loading_device = (
         "cpu"
-        if (swap or pipeline_parallel_enabled(args))
+        if swap or pipeline_parallel_enabled(args) or jetfire
         else accelerator.device
     )
     model = load_moss_transformer(

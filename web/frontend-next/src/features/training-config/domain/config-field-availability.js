@@ -204,7 +204,7 @@ export function configFieldAvailability(key, context = {}) {
             gradient_checkpointing: true, use_vae_cache: true, use_text_cache: true,
             network_train_unet_only: true, weighted_captions: false, masked_loss: false,
             use_shuffled_caption_variants: false, cache_llm_adapter_outputs: false,
-            auto_block_swap: false, selective_checkpoint: 'off', base_compute: 'bf16',
+            auto_block_swap: false, selective_checkpoint: 'off',
         };
         if (Object.prototype.hasOwnProperty.call(fixed, key)) {
             const required = fixed[key];
@@ -391,7 +391,7 @@ export function configFieldAvailability(key, context = {}) {
             return unavailable('请先将底模计算路径切换为 W8A8 Jetfire。', 'jetfire-base-compute');
         }
         if (!modelFamilyOptionSupported('base_compute', modelFamily, 'w8a8_jetfire')) {
-            return unavailable('当前模型族不支持 W8A8 Jetfire；仅 Anima 与 Krea-2 支持。', 'jetfire-model-family');
+            return unavailable('当前模型族未声明 W8A8 Jetfire 支持。', 'jetfire-model-family');
         }
     }
 

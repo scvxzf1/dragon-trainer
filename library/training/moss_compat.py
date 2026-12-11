@@ -3,7 +3,7 @@
 from collections.abc import Mapping
 import logging
 
-from library.config.normalize import is_flag_enabled
+from library.config.normalize import is_flag_enabled, normalize_base_compute
 from library.models.family_registry import get_model_family_spec
 
 
@@ -61,7 +61,13 @@ def check_moss_training_contract(out, config):
         ("block_swap_transfer_dtype", "bf16", set(moss_spec.quantization.block_swap_transfer_dtypes)),
         ("v100_flash_stability", "off", {"off"}),
     ):
-        value = str(_get(config, key, default) or default).strip().lower()
+        raw_value = _get(config, key, default)
+        value = str(raw_value or default).strip().lower()
+        if key == "base_compute":
+            try:
+                value = normalize_base_compute(raw_value)
+            except ValueError:
+                pass
         reject(key, value not in accepted, f"requires {key} in {sorted(accepted)}; got {value!r}.")
         if key == "block_swap_transfer_dtype" and value == "int8":
             warning = (

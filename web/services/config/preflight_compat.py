@@ -235,8 +235,13 @@ def _check_checkpointing_config(
     gpu_whitelist: Any = None,
 ) -> None:
     device = _fp16_inner_path_hardware(cfg, gpu_whitelist=gpu_whitelist)
+    compat_cfg = cfg
+    if checkpoint := cfg.get("pretrained_model_name_or_path"):
+        compat_cfg = dict(
+            cfg, pretrained_model_name_or_path=str(_resolve_project_path(str(checkpoint)))
+        )
     compat = check_training_compat(
-        cfg,
+        compat_cfg,
         world_size=world_size,
         cuda_available=None if device is None else device.cuda_available,
         device_capability=None if device is None else device.capability,
