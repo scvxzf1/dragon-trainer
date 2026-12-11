@@ -7,10 +7,18 @@ from torch import nn
 from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
 
-
 def _module_dtype(module):
     return getattr(module, "compute_dtype", None) or module.weight.dtype
 
+
+from .triton_ops import (
+    build_span_sample_ids,
+    fast_rms_norm,
+    fused_rms_norm_mod,
+    fused_situ_glu,
+    norm_fusion_enabled,
+    situ_fusion_enabled,
+)
 
 class _RMSNorm(nn.Module):
     def __init__(self, dim):
@@ -18,6 +26,8 @@ class _RMSNorm(nn.Module):
         self.weight = nn.Parameter(torch.ones(dim))
 
     def forward(self, x):
+        if x.is_cuda and norm_fusion_enabled():
+            return fast_rms_norm(x, self.weight)
         y = x.float() * torch.rsqrt(x.float().square().mean(-1, keepdim=True) + 1e-6)
         return y.to(x.dtype) * self.weight
 
@@ -165,28 +175,44 @@ class _Block(nn.Module):
 
     def _forward(self, x, rope, modulation):
         shift_a, scale_a, gate_a, shift_f, scale_f, gate_f = modulation.unbind(1)
-        y = self.norm1(x) * (1 + scale_a[:, None]) + shift_a[:, None]
         dtype = _module_dtype(self.proj['q'])
-        y = y.to(dtype)
+        use_norm = x.is_cuda and norm_fusion_enabled()
+        use_situ = x.is_cuda and situ_fusion_enabled()
+        if use_norm:
+            y = fused_rms_norm_mod(x, self.norm1.weight, scale_a, shift_a, dtype)
+        else:
+            y = (self.norm1(x) * (1 + scale_a[:, None]) + shift_a[:, None]).to(dtype)
         q = self.q_norm(self.proj['q'](y).unflatten(-1, (self.heads, -1))).flatten(2)
         k = self.k_norm(self.proj['k'](y).unflatten(-1, (self.heads, -1))).flatten(2)
         x = x + self.proj['o'](_attention(q, k, self.proj['v'](y), rope, self.heads)) * gate_a[:, None]
-        y = self.norm2(x) * (1 + scale_f[:, None]) + shift_f[:, None]
-        hidden, gate = self.proj['ffn_up_gate'](y.to(dtype)).chunk(2, -1)
-        return x + self.proj['ffn_down'](_situ(hidden, gate)) * gate_f[:, None]
+        if use_norm:
+            y = fused_rms_norm_mod(x, self.norm2.weight, scale_f, shift_f, dtype)
+        else:
+            y = (self.norm2(x) * (1 + scale_f[:, None]) + shift_f[:, None]).to(dtype)
+        if use_situ:
+            ffn_in = fused_situ_glu(self.proj['ffn_up_gate'](y))
+        else:
+            hidden, gate = self.proj['ffn_up_gate'](y).chunk(2, -1)
+            ffn_in = _situ(hidden, gate)
+        return x + self.proj['ffn_down'](ffn_in) * gate_f[:, None]
 
     def _forward_packed(self, x, rope, modulation, spans):
         shift_a, scale_a, gate_a, shift_f, scale_f, gate_f = modulation.unbind(1)
-        normed1 = self.norm1(x)
-        y = torch.cat(
-            [
-                normed1[:, s:e] * (1 + scale_a[i : i + 1, None]) + shift_a[i : i + 1, None]
-                for i, (s, e) in enumerate(spans)
-            ],
-            dim=1,
-        )
         dtype = _module_dtype(self.proj['q'])
-        y = y.to(dtype)
+        use_norm = x.is_cuda and norm_fusion_enabled()
+        use_situ = x.is_cuda and situ_fusion_enabled()
+        sample_ids = build_span_sample_ids(spans, x.device) if use_norm else None
+        if use_norm:
+            y = fused_rms_norm_mod(x, self.norm1.weight, scale_a, shift_a, dtype, sample_ids=sample_ids)
+        else:
+            normed1 = self.norm1(x)
+            y = torch.cat(
+                [
+                    normed1[:, s:e] * (1 + scale_a[i : i + 1, None]) + shift_a[i : i + 1, None]
+                    for i, (s, e) in enumerate(spans)
+                ],
+                dim=1,
+            ).to(dtype)
         q = self.q_norm(self.proj['q'](y).unflatten(-1, (self.heads, -1))).flatten(2)
         k = self.k_norm(self.proj['k'](y).unflatten(-1, (self.heads, -1))).flatten(2)
         v = self.proj['v'](y)
@@ -196,16 +222,23 @@ class _Block(nn.Module):
             [proj_o[:, s:e] * gate_a[i : i + 1, None] for i, (s, e) in enumerate(spans)],
             dim=1,
         )
-        normed2 = self.norm2(x)
-        y = torch.cat(
-            [
-                normed2[:, s:e] * (1 + scale_f[i : i + 1, None]) + shift_f[i : i + 1, None]
-                for i, (s, e) in enumerate(spans)
-            ],
-            dim=1,
-        )
-        hidden, gate = self.proj['ffn_up_gate'](y.to(dtype)).chunk(2, -1)
-        ffn_out = self.proj['ffn_down'](_situ(hidden, gate))
+        if use_norm:
+            y = fused_rms_norm_mod(x, self.norm2.weight, scale_f, shift_f, dtype, sample_ids=sample_ids)
+        else:
+            normed2 = self.norm2(x)
+            y = torch.cat(
+                [
+                    normed2[:, s:e] * (1 + scale_f[i : i + 1, None]) + shift_f[i : i + 1, None]
+                    for i, (s, e) in enumerate(spans)
+                ],
+                dim=1,
+            ).to(dtype)
+        if use_situ:
+            ffn_in = fused_situ_glu(self.proj['ffn_up_gate'](y))
+        else:
+            hidden, gate = self.proj['ffn_up_gate'](y).chunk(2, -1)
+            ffn_in = _situ(hidden, gate)
+        ffn_out = self.proj['ffn_down'](ffn_in)
         return x + torch.cat(
             [ffn_out[:, s:e] * gate_f[i : i + 1, None] for i, (s, e) in enumerate(spans)],
             dim=1,
