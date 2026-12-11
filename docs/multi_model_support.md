@@ -20,7 +20,7 @@
 
 说明：
 - 独立 CLI 推理的 `single` 模式由各族 runner 提供；`batch`/`interactive` 仅 Anima 支持，仍走入口内 legacy `process_batch_prompts` / `process_interactive`，不经过 runner 的 `generate_latent` / `save_output`。
-- WebUI 模型选择下拉框暴露全部 5 个模型族。`web/services/image_test_service.py` 的 `image-test` 后端按注册表的 `supported_inference_modes` 非空通过模型族门禁（不按族硬拒绝 Z-Image、Qwen Image 2.1 或 MOSS-Image），仍固定校验 `qwen3` 文本编码器路径非空，并向 `inference.py` 透传 `--model_family`。后端已接线不等于页面端到端验收：Qwen（尤其 Edit 多图）与 MOSS 的 WebUI `image-test` 在线交互尚未完成端到端正式验收。
+- WebUI 模型选择下拉框暴露全部 5 个模型族。能力目录接口 `/api/config/model-families` 向前端暴露 `supported_inference_modes`、`supported_inference_samplers`、`supported_attention_modes`、`image_test_flow_shift_default`、`automatic_flow_shift` 与 `flash_runtime_dtypes`，`web/services/image_test_service.py` 与 Next `ImageTestPage` 均据此按族动态约束采样器、注意力后端、精度、`flow_shift`、Qwen T2I/Edit 参考图（1–4 张）与 MOSS `moss_te_quantization`（`nf4`/`bf16`，禁用 LoRA）；Qwen T2I、Qwen Edit 双参考图与 MOSS-Image T2I 已在 GA102 20GB 上通过隔离 WebUI 在线 HTTP + 真实权重端到端验收（记录见 [五模型族审计与验收 §10](findings/five_family_model_audit_20261210.md)）。
 - Anima、Krea-2 与 Z-Image 的 `supported_network_specs=None` 表示接口层允许尝试网络变体（不套用“非 Anima 仅 plain LoRA”白名单），不代表所有变体组合已完成长训质量验收；`supports_method_adapters=False` 仍拦截 IP-Adapter、EasyControl、BYG 等依赖专属训练 hook 的方法。
 
 ## Pipeline Parallel（PP v0）现状与契约
@@ -84,12 +84,12 @@ LoRA checkpoint 通过 `ss_model_family` metadata stamp（未标记旧权重视�
 - 支持 `qwen_image_2_1_task = "t2i" | "edit"`：
   - **训练**：BF16、full checkpoint、`torch`/`sdpa`（默认 `torch`）或 opt-in packed varlen `flash`、`transformer_blocks` 块交换与 apply 后 per-block `torch.compile`。T2I 开放实验 `lokr`/`loha`（[变体热测](findings/qwen_image_2_1_adapter_variants_90hx_20260929.md)）；Edit 数据集按同配对名“编辑前/编辑后”子集一对一配对，要求 `batch_size=1`、关闭随机几何/颜色增强且仅支持 plain LoRA（见 [模型训练能力与编辑数据集](configuration/model-training-capabilities.md)）。受限 NF4 Edit 编译实验开关见 [Qwen NF4 编译实验](experimental/qwen-nf4-compile.md)。
   - **训练预览与独立推理**：预览块交换覆盖与 VAE 解码见 [训练预览显存策略](configuration/sample-preview-memory.md#qwen-预览块交换覆盖)，可选 `use_kv_cache=true` 前缀缓存见 [A/B/C 验收](findings/qwen_sampling_kv_abc_90hx_20261002.md)。独立 CLI 推理（`library/models/qwen_image_2_1/inference_runner.py`）支持 `single` + `euler` 的 T2I/Edit（1–4 张参考图）、最多 1 个 plain LoRA 与 `--latent_path` 再解码（[独立推理验收](findings/qwen_standalone_inference_20261005.md)）；不支持 `batch`/`interactive` 或 LoKr/LoHa 推理。
-  - **WebUI `image-test`**：后端已通过模型族门禁并向 `inference.py` 透传 `--model_family`，仍要求 `qwen3` 路径非空；Qwen 在线交互（尤其 Edit 多图）尚未完成端到端正式验收，不能用独立 CLI 的验收代替。
+  - **WebUI `image-test`**：前后端已接入 `qwen_image_2_1_task`（`t2i`/`edit`）、有序 1–4 张 `reference_images`（复用 `/api/config/sample-references` 上传/路径导入与预览）、Euler + BF16 + 32 对齐校验与自动 `flow_shift`；Qwen T2I 与双参考图 Edit 已通过 GA102 隔离 WebUI 在线 HTTP + 真权重端到端验收（`wall_s ≈ 42.1 s`，见 [五模型族审计与验收 §10](findings/five_family_model_audit_20261210.md)）。
 
 ### MOSS-Image (`moss_image`)
 - 起始配置：`configs/methods/moss_image_lora.toml`（及分辨率/文本上限档位 `_t768`、`_t512`、`_tecap1024`，完整使用说明见 [MOSS-Image 配置](configuration/moss-image.md)）。
 - 42-layer 4D DiT（training shift=1，预览 Euler shift=5），仅支持文生图 plain LoRA、`torch`/`sdpa` attention、full checkpoint、`blocks_to_swap = 0..40` 及全层级 `caption_dropout_rate = 0`。
-- 文本编码器默认 `moss_te_quantization="nf4"`（可选 `"bf16"`），缓存保存真实 token 长度并将 `max_token_length`（`1..4096`）写入 `moss_image_te_v2` 身份；切换量化方式或 `max_token_length` 必须重建文本缓存。支持双卡 1F1B PP 训练会话，不支持 `torch.compile` 或 DiT NF4。独立 CLI 推理走 `library/models/moss_image/inference_runner.py`，仅 `single` + `euler`，不支持 LoRA 与 `batch`/`interactive`；TE 量化由 `--moss_te_quantization` 控制（默认 `nf4`），NF4 要求 TE stage 位于 CUDA，CPU 推理必须显式使用 `--moss_te_quantization bf16`，不会隐式回退精度。
+- 文本编码器默认 `moss_te_quantization="nf4"`（可选 `"bf16"`），缓存保存真实 token 长度并将 `max_token_length`（`1..4096`）写入 `moss_image_te_v2` 身份；切换量化方式或 `max_token_length` 必须重建文本缓存。支持双卡 1F1B PP 训练会话，不支持 `torch.compile` 或 DiT NF4。独立 CLI 推理走 `library/models/moss_image/inference_runner.py`，仅 `single` + `euler`，不支持 LoRA 与 `batch`/`interactive`；TE 量化由 `--moss_te_quantization` 控制（默认 `nf4`），NF4 要求 TE stage 位于 CUDA，CPU 推理必须显式使用 `--moss_te_quantization bf16`，不会隐式回退精度。WebUI `image-test` 已按族约束为 `euler`、`torch`/`sdpa`、BF16、`flow_shift=5.0`、禁 LoRA 与 `moss_te_quantization`（`nf4`/`bf16`），并在修复 VAE 无梯度解码后通过 GA102 隔离在线 HTTP + 真权重端到端验收。
 
 ## 仍存在的架构耦合与修改清单
 

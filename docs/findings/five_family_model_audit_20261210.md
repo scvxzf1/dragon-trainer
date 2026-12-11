@@ -209,7 +209,7 @@
 | `KREA2-01` | P1 | 已修复 + CPU 闭环 + L3 / L2 冒烟 | `25665d80` | `s2b` 用真实 NF4 DiT 完成 Flash / `torch` 前向对照（L3）；两种全空掩码均在进入 Flash varlen 前拒绝（L2），未运行完整 dropout 训练。 |
 | `ANIMA-08` | P1 | 已修复 + L1 CPU 反例 | `25665d80` | `s1c` 用合成权重确认 LLM adapter 零参数命中时拒绝加载；这不是 GPU 验收。 |
 | `KREA2-03` | P1 | 已修复 + CPU 闭环 + L3 冒烟 | `25665d80` | `s2a` 用真实 Qwen3-VL BF16 权重完成 GPU 加载与编码；缺语言主干的零命中反例走 CPU（L1）。 |
-| `XFAM-10` | 文档 | 已修正表述对齐源码 | 本轮文档同步 | 记录 `image-test` 模型族放行、`qwen3` 非空校验及 `--model_family` 透传；Qwen（尤其 Edit 多图）与 MOSS 的 WebUI 端到端正式验收仍未完成。 |
+| `XFAM-10` | 文档 / 联调 | 已修复 + GA102 在线联调闭环 | `4273d509` / `64d29c4e` | 能力目录暴露推理元数据，补齐 `image_test_service.py` 与前端 `ImageTestPage` 的 Qwen T2I/Edit（1–4 参考图）与 MOSS-Image（`moss_te_quantization`、禁 LoRA、`torch`/`sdpa`、默认 `flow_shift=5.0`）校验，并修复 MOSS VAE 解码缺少 `no_grad` 的缺陷；GA102 隔离 WebUI 在线 `S0–S3` 真权重端到端全通过。 |
 | `ANIMA-04` | 文档 | 已修正表述对齐源码 | 本轮文档同步 | 28 层保留 `legacy_28` 兼容放行，仅对 40 层等新变体执行严格分类。 |
 | `ANIMA-10` | P2 | 保留记录（延后按需优化） | — | 保留编译范围与前缀块限幅设计，不改生产逻辑。 |
 | `KREA2-06` | P2 | 保留记录（延后按需优化） | — | 保留 `compile_block_scope="all"` 选项，按需评估块交换开销，不改生产逻辑。 |
@@ -288,6 +288,17 @@
 - [实测] `output/runs/anima09-batch-vram-20261211/ab_comparison.json` 记录 PNG 逐像素对照：seed `123` 和 `456` 的两臂输出均为 `512 × 512`，两组均为 `max_abs_pixel_diff=0`、`mean_abs_pixel_diff=0.0`、`exact_match=true`。
 - **CPU 与 vendor 回执**：定向 CPU 回归（L1）`68 passed`，见 `output/runs/anima09-batch-vram-20261211/logs/s2_batch_runner_resume.jsonl`；ComfyUI vendor 检查沿用 §9 的历史回执 `vendor trees fresh.`，本轮未重跑。
 
+### XFAM-10 WebUI `image-test` 在线端到端验收（4273d509 / 64d29c4e，GA102 20GB）
+
+- **环境与入口**：在同一 GA102 20 GB（`cuda:0`）上用 `.venv-cu130` 启动隔离 WebUI 服务（`ANIMA_WEBUI_SETTINGS_FILE` 指向 `output/runs/xfam10-webui-image-test-20261211/settings.toml`，端口 `20199`；环境快照 `output/runs/xfam10-webui-image-test-20261211/env/env_snapshot_cu130.json`），由 `output/runs/xfam10-webui-image-test-20261211/scripts/e2e_webui_image_test.py` 走真实 HTTP API 与生产 `/next` 构建产物完成端到端验收；所有 `512 × 512` 请求均使用 `infer_steps=2`、`guidance_scale=1.0`、`sampler="euler"`、`attn_mode="torch"`、`runtime_dtype="bf16"`。
+- **首跑失败与修复闭环（`64d29c4e`）**：[实测] 首轮联调中 `S0`、`S1`（Qwen T2I，冷盘首跑 `wall_s=769.21 s`）、`S2`（Qwen Edit 2-ref，`wall_s=92.20 s`）通过，但 `S3`（MOSS-Image NF4 TE）在 DiT 采样完成进入 VAE 解码写盘时失败，返回 `exit_code=1`、`wall_s=140.23 s`，报错 `RuntimeError: Can't call numpy() on Tensor that requires grad. Use tensor.detach().numpy() instead.`（原始快照保留于 `output/runs/xfam10-webui-image-test-20261211/s3_moss_first_run_fail.json`）。根因为 `library/models/moss_image/weights.py::load_moss_vae` 未关闭参数梯度，且 `library/models/moss_image/training_preview.py::decode_moss_latent` 未包裹 `torch.no_grad()`。`64d29c4e` 修复两处并补充 CPU 回归单测（`71 passed, 4 skipped`）后进入第二轮全链路复跑。
+- **复跑实测结果**（`output/runs/xfam10-webui-image-test-20261211/results.json`，输出根目录 `outputs_pass2`）：
+  - `S0`（前端与能力目录）：`GET /next` 返回 HTTP `200` 且包含构建资源；`GET /api/config/model-families` 返回 HTTP `200`，核对 `qwen_image_2_1`（`supported_inference_samplers=["euler"]`、`automatic_flow_shift=true`、`max_preview_references=4`）与 `moss_image`（`supported_attention_modes=["sdpa", "torch"]`、`image_test_flow_shift_default=5.0`）。
+  - `S1`（Qwen Image 2.1 T2I）：负例 `t2i` 携带 `reference_images` 返回 HTTP `400`；正例使用 `/mnt/SD_Dataset/ComfyUI/local_models/diffusion_models/Qwen-Image-2.1/qwen_image_2.1_bf16.safetensors` + `/mnt/SD_Dataset/ComfyUI/local_models/text_encoders/Qwen-Image-2.1/qwen3vl_8b_bf16.safetensors` + `/mnt/SD_Dataset/ComfyUI/local_models/vae/Qwen-Image-2.1/qwen_image_2.1_vae_bf16.safetensors`，`wall_s=42.09317717399972 s`、`exit_code=0`，`/api/preview/image` 返回 HTTP `200`（`512 × 512` RGB PNG，`bytes=255973`、`min=13`、`max=205`、`std=42.16808319091797`）。
+  - `S2`（Qwen Image 2.1 Edit 双参考图）：通过 `POST /api/config/sample-references` 分别完成 multipart 上传（`ref_a.png`）与服务器路径导入（`ref_b.png`），缩略图预览返回 HTTP `200`（`bytes=2701`）；负例 `edit` 空参考图返回 HTTP `400`；正例 `last_request` 保持 `qwen_image_2_1_task="edit"` 与 2 张有序 `reference_images`，`wall_s=42.10413490300198 s`、`exit_code=0`，`/api/preview/image` 返回 HTTP `200`（`512 × 512` RGB PNG，`bytes=112747`、`min=0`、`max=255`、`std=93.06812286376953`）；测试后已自动删除 `configs/sample-references/` 中的 2 个临时哈希文件。
+  - `S3`（MOSS-Image T2I）：负例 `attn_mode="flash"` 与传 `weight_path` 均返回 HTTP `400`；正例使用 `/mnt/ssd/训练器相关/dragon-trainer/models/moss_image/{MOSS-Image-DiT,MOSS-Image-TextEncoder-NF4,MOSS-Image-VAE}`，`last_request` 解析 `flow_shift=5.0`、`moss_te_quantization="nf4"`，`wall_s=64.1078390799994 s`、`exit_code=0`，`/api/preview/image` 返回 HTTP `200`（`512 × 512` RGB PNG，`bytes=180115`、`min=63`、`max=188`、`std=30.824142456054688`）。
+- **静态与前端校验边界**：Python 定向回归（含 `tests/test_image_test_service.py`、`tests/test_moss_image_inference_contract.py`、`tests/test_dragon_config_stage_catalog_frontend.py`、`tests/test_model_family_registry.py`、`tests/test_web_http_contracts.py`、`tests/test_web_route_registry.py` 等 8 个测试文件）为 `200 passed, 4 skipped`；前端定向 Vitest（`ImageTestPage.test.tsx` + `SampleReferenceInput.test.tsx`）为 `29 passed`、`tsc -b --pretty false` 与 `tasks.py web-next-build` 均退出码 `0`、`tasks.py vendor-sync --check` 输出 `vendor trees fresh.`。注意 `tasks.py web-next-check` 全量套件中 `historySummary.test.ts`、`TrainingMetricsVisibility.test.tsx`、`TrainingHistoryChart.test.tsx` 存在基线 `dev`（`5376dced`）既有的无关失败，本轮未触碰相关模块。
+
 ### 复现与产物
 
 入口为证据根下的 `scripts/smoke_s1_anima.py`、`scripts/smoke_s2_krea2.py`、`scripts/smoke_s3_zimage_and_decode.py`，可用 `--phase` 选择表中用例；S3-A 实际 CLI 参数保存在逐族 `command`。S1/S2 的阶段日志为各自目录的 `run.log`，S3-A 复跑总日志为 `output/runs/five-family-gpu-smoke-20261211/s4_latent_decode/run_s3a_fixed.log`。S3-B 预览 PNG 位于 `output/runs/five-family-gpu-smoke-20261211/s3_z_image/samples/`，具体文件见结果 JSON 的 `sample_images.png`。
@@ -295,4 +306,4 @@
 ### 仍未验证
 
 - [未验证] Z-Image 原生 BF16 DiT 权重的真机冒烟。`s3b` 的 `dit_path`、`weight_source` 与 `dit_dtype` 证明用的是 `/mnt/pac/models/diffusion_models/z-image/z_image_fp8_e4m3fn.safetensors` 转 `torch.bfloat16` 加载；JSON 的 `real_bf16_dit_unverified=false` 随 L3 标记生成，不能作为原生 BF16 的证据。
-- [未验证] `XFAM-10`：Qwen（尤其 Edit 多图）与 MOSS 的 WebUI `image-test` 在线端到端验收；S3-A 只覆盖 CLI latent 再解码。
+- [未验证] `ImageTestPage` 新增交互控件的真实浏览器 Playwright DOM 点击回放（当前 UI 交互由 Vitest `ImageTestPage.test.tsx` 组件单测与真实 HTTP + 真权重 E2E 联调共同覆盖，尚未追加专门 Playwright E2E 用例）。

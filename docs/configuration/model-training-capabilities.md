@@ -14,7 +14,7 @@
 `max_preview_references` 声明，不从训练标签推断。当前 Qwen Image 2.1 支持文生图和最多 4 张参考图的
 编辑采样；单条样张中所有参考图按目标尺寸缩放后的总像素数不得超过 4 Mi，整份样张文件中所有参考图缩放后的累计像素数不得超过 16 Mi（16777216 像素）。参考图在启动时复制为本次运行的快照，正向/负向条件与参考 latent 由采样提示词缓存机制（`library/training/sample_prompt_cache.py`）管理并在 DiT 加载前就绪。采样使用训练中当前 LoRA 权重，输出编辑对比图并保留原始结果。此外，Qwen T2I / Edit 的 `single` + `euler` 独立 CLI 推理（`inference.py`）与采样提示词缓存均已落地，CMP 90HX 上的单 / 双 / 四参考图编辑采样热测与独立 CLI 推理验证均已通过（见 [编辑采样热测](../findings/qwen_edit_sampling_hot_20260928.md) 与 [独立推理记录](../findings/qwen_standalone_inference_20261005.md)）。
 
-WebUI 通用 `image-test` 与训练预览是不同入口。后端按注册表的 `supported_inference_modes` 非空通过模型族门禁，固定校验 `qwen3` 路径非空，并向 `inference.py` 透传 `--model_family`；Qwen（尤其 Edit 多图）与 MOSS 的 WebUI `image-test` 在线交互尚未完成端到端正式验收。
+WebUI 通用 `image-test` 与训练预览是不同入口。前后端基于 `/api/config/model-families` 的推理能力目录与注册表门禁联动：对全部 5 个模型族动态约束采样器、注意力后端、推理精度、默认/自动 `flow_shift`、Qwen Image 2.1 `t2i`/`edit`（有序 1–4 张参考图）及 MOSS-Image `moss_te_quantization`（`nf4`/`bf16`，禁用 LoRA）并向 `inference.py` 透传对应参数；Qwen T2I、Qwen Edit 双参考图与 MOSS-Image T2I 的在线 WebUI HTTP + 真实权重端到端联调已通过 GA102 验收（详情见 [五模型族审计与验收 §10](../findings/five_family_model_audit_20261210.md) 与 [多模型支持现状](../multi_model_support.md)）。
 
 ## 使用流程
 
