@@ -37,13 +37,11 @@ def _decode_shared_latent_files(args, device):
         if "height" in metadata and "width" in metadata:
             args.image_size = [int(metadata["height"]), int(metadata["width"])]
         logger.info("Loaded latent from %s. Shape: %s", path, latent.shape)
-        if latent.ndim == 5:
-            if latent.shape[0] != 1:
-                raise ValueError(
-                    f"Latent batch size must be 1 for decode path, got "
-                    f"shape {tuple(latent.shape)} from {path}"
-                )
-            latent = latent.squeeze(0)
+        if latent.ndim in (4, 5) and latent.shape[0] != 1:
+            raise ValueError(
+                f"Latent batch size must be 1 for decode path, got "
+                f"shape {tuple(latent.shape)} from {path}"
+            )
         records.append((os.path.splitext(os.path.basename(path))[0], latent, seed))
 
     vae = qwen_image_autoencoder_kl.load_vae(

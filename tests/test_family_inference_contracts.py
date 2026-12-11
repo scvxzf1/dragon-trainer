@@ -3,6 +3,7 @@
 from pathlib import Path
 import sys
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 from PIL import Image
 import pytest
@@ -15,6 +16,7 @@ from library.inference.family_runtime import (
     validate_family_inference_options,
 )
 from library.inference.family_runner import FamilyInferenceRunner
+from library.inference.latent_decode import _decode_shared_latent_files
 from library.models.family_plugins import (
     get_family_plugin,
     validate_plugin_contract,
@@ -211,6 +213,58 @@ def test_runtime_and_family_runners_do_not_restore_reverse_dependencies():
     assert "from library.anima.training import decode_samples_for_live_preview" not in common
     assert "from inference import" not in "\n".join(
         path.read_text(encoding="utf-8") for path in runner_paths
+    )
+
+
+def test_decode_shared_latent_files_preserves_5d_shape(monkeypatch, tmp_path):
+    path = tmp_path / "latent.safetensors"
+    shape = (1, 16, 1, 8, 8)
+    save_file({"latent": torch.zeros(shape)}, str(path))
+    decoded_shapes = []
+
+    def decode_to_pixels(latent):
+        decoded_shapes.append(tuple(latent.shape))
+        return torch.zeros(1, 3, 1, 64, 64)
+
+    vae = Mock(dtype=torch.float32, decode_to_pixels=decode_to_pixels)
+    monkeypatch.setattr("library.models.qwen_vae.load_vae", lambda *args, **kwargs: vae)
+    args = SimpleNamespace(
+        latent_path=[str(path)],
+        vae="unused",
+        vae_chunk_size=None,
+        vae_disable_cache=False,
+        output_type="images",
+        save_path=str(tmp_path),
+        no_metadata=True,
+    )
+
+    _decode_shared_latent_files(args, torch.device("cpu"))
+
+    assert decoded_shapes == [shape]
+    vae.to.assert_called_with("cpu")
+
+
+@pytest.mark.parametrize("shape", [(2, 16, 1, 8, 8), (16, 1, 8, 8)])
+def test_decode_shared_latent_files_rejects_invalid_batch(monkeypatch, tmp_path, shape):
+    path = tmp_path / "latent.safetensors"
+    save_file({"latent": torch.zeros(shape)}, str(path))
+    args = SimpleNamespace(
+        latent_path=[str(path)],
+        vae="unused",
+        vae_chunk_size=None,
+        vae_disable_cache=False,
+    )
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("invalid latent batch must be rejected before loading the VAE")
+
+    monkeypatch.setattr("library.models.qwen_vae.load_vae", forbidden)
+
+    with pytest.raises(ValueError) as error:
+        _decode_shared_latent_files(args, torch.device("cpu"))
+
+    assert str(error.value) == (
+        f"Latent batch size must be 1 for decode path, got shape {shape} from {path}"
     )
 
 

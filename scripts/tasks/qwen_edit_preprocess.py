@@ -67,6 +67,10 @@ def split_edit_options(extra: list[str]) -> tuple[list[str], list[str]]:
         elif arg == "--overwrite":
             # This belongs to cache generation, not resize_images argparse.
             i += 1
+        elif arg == "--require_cache_identity":
+            if arg not in edit:
+                edit.append(arg)
+            i += 1
         else:
             resize.append(arg)
             i += 1
@@ -75,11 +79,15 @@ def split_edit_options(extra: list[str]) -> tuple[list[str], list[str]]:
 
 def run_edit_preprocess(overrides: dict, *, run, python: str, path, dtype: str,
                         extra: list[str]) -> None:
+    from .preprocess import _truthy
+
     config_path = str(overrides["dataset_config"])
     policy = validate_cache_policy(overrides.get("qwen_text_encoder_cache_policy", "auto"))
     if not Path(config_path).is_file():
         raise FileNotFoundError(config_path)
     _, forwarded = split_edit_options(extra)
+    if "--require_cache_identity" not in forwarded and _truthy(overrides.get("require_cache_identity")):
+        forwarded.append("--require_cache_identity")
     if "--overwrite" in extra:
         forwarded.append("--overwrite")
     run([

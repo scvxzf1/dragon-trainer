@@ -182,7 +182,7 @@
 
 ## 9. 静态修复与验证闭环追踪
 
-§1–§8 保留修复前的审计基线。下表覆盖 §4/§5 的全部条目；“CPU 闭环”指修复批次的定向 CPU 回归（L1），不是本轮文档同步重跑的结果，也不等同于 GPU 冒烟或 WebUI 端到端验收。
+页首与 §1–§8 保留修复前的审计基线。下表覆盖 §4/§5 的全部条目；“CPU 闭环”指修复批次的定向 CPU 回归（L1）。2026-12-11 的 GPU 冒烟、CPU 反例及验证边界见 §10，不等同于完整训练或 WebUI 端到端验收。
 
 | 编号 | 级别 | 状态 | Commit | 验证边界 |
 | --- | --- | --- | --- | --- |
@@ -190,8 +190,8 @@
 | `KREA2-09` | 配置注释 | 已修复（注释同步） | `48f5753b` | `blocks_to_swap` 上限改为 `26`（28 块至少保留 2 块常驻），不改生产逻辑。 |
 | `ANIMA-02` | P0 | 已修复 + CPU 闭环 | `21ba8094` | 预检与加载拒绝通用 `base_compute="nf4"`，pre-Ampere 的 NF4 精度豁免收窄至 Krea-2。 |
 | `ZIMG-01` | P1 | 已修复 + CPU 闭环 | `21ba8094` | `network_args` 不再遮蔽顶层训练系统开关。 |
-| `ANIMA-01` | P0 | 已静态修复 + CPU 闭环 | `13037f14` | `flex` cross-attention 保留 padding sinks；建议补一次 GPU `flex` 冒烟确认数值与性能。 |
-| `ANIMA-03` | P1 | 已修复 + CPU 闭环 | `13037f14` | 混合 NF4 加载前执行 BF16 eager + full checkpoint 契约校验。 |
+| `ANIMA-01` | P0 | 已修复 + CPU 闭环 + L3 冒烟 | `13037f14` | `s1a` 在 GA102 上用真实权重对照 `torch` / `flex`，确认 `flex` cross-attention 未屏蔽 padding sinks；数值和耗时只代表该样本。 |
+| `ANIMA-03` | P1 | 已修复 + CPU 闭环 + L3 冒烟 | `13037f14` | `s1b` 用真实混合 NF4 权重完成 BF16 eager 加载和单次前向，拒绝 FP16 与开启 compile；未实测 full checkpoint 训练。 |
 | `KREA2-05` | P2 | 已修复 + CPU 闭环 | `13037f14` | 混合 v1 NF4 overlay 加载路径拒绝非 BF16 dtype。 |
 | `XFAM-02` | P1 | 已修复 + CPU 闭环 | `96fe98aa` | `merge_to_dit.py` 显式传入 `model_family="anima"`，恢复跨族 adapter 拦截。 |
 | `MOSS-01` | P1 | 已修复 + CPU 闭环 | `96fe98aa` | PP 步输入透传 `t_min` / `t_max`，CPU 回归覆盖采样窗口。 |
@@ -201,19 +201,83 @@
 | `KREA2-02` | P1 | 已修复 + CPU 闭环 | `8842852d` | TE 缓存预处理接入身份信息与 `--require_cache_identity`。 |
 | `ZIMG-04` | P1 | 已修复 + CPU 闭环 | `8842852d` | TE 缓存预处理接入身份信息与 `--require_cache_identity`。 |
 | `QWEN-01` | P1 | 已修复 + CPU 闭环 | `8842852d` | T2I TE 缓存预处理接入身份信息与 `--require_cache_identity`。 |
-| `QWEN-02` | P1 | 已修复 + CPU 闭环 | `8842852d` | Edit 底层预处理接入严格缓存身份开关，直接读取参考 latent 时复核 fingerprint；任务包装器仍待转发。 |
-| `ZIMG-03` / `XFAM-01` | P1 | 已静态修复 + CPU 闭环 | `7ed430b5` | `--latent_path` 按模型族分派 VAE 解码；Z-Image 真实 Flux VAE 解码待 GPU 冒烟。 |
-| `ZIMG-08` | P1 | 已静态修复 + CPU 闭环 | `7ed430b5` | 独立推理未显式传 `--flow_shift` 时使用族默认值。 |
-| `ZIMG-02` | P1 | 已静态修复 + CPU 闭环 | `7ed430b5` | 推理关闭梯度并进入 eval 态，训练预览后恢复原状态；真实 DiT 推理待 GPU 冒烟。 |
+| `QWEN-02` | P1 | 已修复 + CPU 闭环 | `8842852d` / `bd3235f2` | Edit 底层预处理接入严格缓存身份开关，直接读取参考 latent 时复核 fingerprint；`scripts/tasks/qwen_edit_preprocess.py` 与 `scripts/tasks/preprocess.py` 透传并去重 `--require_cache_identity`，不会误触发 `--overwrite`（CPU 回归：`44 passed`）。 |
+| `ZIMG-03` / `XFAM-01` | P1 | 已修复 + L1 CPU / L3 GPU 复验 | `7ed430b5` / `3d3fd868` | `--latent_path` 按族分派，补修共享路径的 5D batch 维后，`s3a` 五族均用真实 VAE 解码合成 latent 并写出 PNG；不含 DiT 生成。 |
+| `ZIMG-08` | P1 | 已修复 + CPU 闭环 + Z-Image 路径冒烟 | `7ed430b5` | `s3b` 核对两处解析器在省略 `--flow_shift` 时返回 `None`，Z-Image 预览解析出族默认值 `6.0` 并用于本次 GPU 采样；未测全族独立 CLI 默认值。 |
+| `ZIMG-02` | P1 | 已修复 + CPU 闭环 + L3 冒烟 | `7ed430b5` | `s3b` 用 FP8 转 BF16 的真实 DiT 核对推理和预览前向均为无梯度、eval 态，调用后恢复原状态；原生 BF16 权重未测。 |
 | `ANIMA-09` | P1 | 部分静态修复（CMMD 已闭环；批量推理待处理） | `7ed430b5` | `library/anima/training.py` CMMD 阶段已改为 `try...finally` 恢复 VAE 设备；`inference.py:782-810` 批量推理多组件常驻显存问题尚未修改（保留待后续立项，未测真实显存峰值）。 |
-| `KREA2-01` | P1 | 已静态修复 + CPU 闭环 | `25665d80` | 预检拦截 Flash 整句 dropout，运行时拒绝全空文本掩码；建议补真实 Flash GPU 冒烟。 |
-| `ANIMA-08` | P1 | 已静态修复 + CPU 闭环 | `25665d80` | LLM adapter 零参数命中时拒绝加载。 |
-| `KREA2-03` | P1 | 已静态修复 + CPU 闭环 | `25665d80` | Krea-2 文本编码器拒绝缺语言主干的权重；建议补真实权重 GPU 加载验证。 |
+| `KREA2-01` | P1 | 已修复 + CPU 闭环 + L3 / L2 冒烟 | `25665d80` | `s2b` 用真实 NF4 DiT 完成 Flash / `torch` 前向对照（L3）；两种全空掩码均在进入 Flash varlen 前拒绝（L2），未运行完整 dropout 训练。 |
+| `ANIMA-08` | P1 | 已修复 + L1 CPU 反例 | `25665d80` | `s1c` 用合成权重确认 LLM adapter 零参数命中时拒绝加载；这不是 GPU 验收。 |
+| `KREA2-03` | P1 | 已修复 + CPU 闭环 + L3 冒烟 | `25665d80` | `s2a` 用真实 Qwen3-VL BF16 权重完成 GPU 加载与编码；缺语言主干的零命中反例走 CPU（L1）。 |
 | `XFAM-10` | 文档 | 已修正表述对齐源码 | 本轮文档同步 | 记录 `image-test` 模型族放行、`qwen3` 非空校验及 `--model_family` 透传；Qwen（尤其 Edit 多图）与 MOSS 的 WebUI 端到端正式验收仍未完成。 |
 | `ANIMA-04` | 文档 | 已修正表述对齐源码 | 本轮文档同步 | 28 层保留 `legacy_28` 兼容放行，仅对 40 层等新变体执行严格分类。 |
 | `ANIMA-10` | P2 | 保留记录（延后按需优化） | — | 保留编译范围与前缀块限幅设计，不改生产逻辑。 |
 | `KREA2-06` | P2 | 保留记录（延后按需优化） | — | 保留 `compile_block_scope="all"` 选项，按需评估块交换开销，不改生产逻辑。 |
 | `KREA2-08` | P2 | 保留记录（延后按需优化） | — | 保留长序列四分片重计算，后续算子融合需对齐该分支，不改生产逻辑。 |
 
-- **后续任务包装器**：`scripts/tasks/qwen_edit_preprocess.py` 仍未转发 `--require_cache_identity`，按需补齐；上表的 CPU 闭环不涵盖此包装器转发。
+- **后续任务包装器**：`scripts/tasks/qwen_edit_preprocess.py` 的 `--require_cache_identity` 透传已由 `bd3235f2` 修复并完成 CPU 回归。
 - **ComfyUI vendor 检查**：修复批次已执行 `python tasks.py vendor-sync --check`，输出 `vendor trees fresh.`；该批 live 代码改动未引起 ComfyUI `_vendor/` 漂移。本轮仅同步文档，未重跑 vendor 检查。
+
+---
+
+## 10. GPU 真机冒烟验收（2026-12-11，GA102 20GB）
+
+状态：主测指定路径通过；保留首跑失败记录，环境兼容性与未覆盖场景待验收。
+测试类型与证据层级：功能冒烟。L3 为真实权重的指定路径，L2 为局部 GPU 探针，L1 为 CPU 契约或回归。
+分支：`codex/fix-five-family-static-20261211`。`d2fdb95f` 用于 S1、S2、S3-B 与 S3-A 初跑（两份环境快照均记录工作树干净）；`3d3fd868` 收录 `library/inference/latent_decode.py` 的 5D 修复及 CPU 回归用例，用于 S3-A 五族复跑；`102fd7c5` 将 Volta Flash 门禁收窄至 `sm_70`，用于 `.venv-v100` 在 GA102 上的回退路径复跑；`bd3235f2` 修复 `QWEN-02` 包装器的 `--require_cache_identity` 透传。
+证据根：`output/runs/five-family-gpu-smoke-20261211/`。
+
+### 结论与边界
+
+- [实测] GA102 主测通过 Anima `torch` / `flex` 前向与混合 NF4 加载、Krea-2 文本编码与 NF4 Flash 前向、Z-Image 推理与预览，以及修复后的五族 `--latent_path` 解码（L3）。Krea-2 全空掩码的 CUDA 拒绝探针为 L2；Anima adapter 零命中和 Krea-2 文本编码器坏权重拒绝为 L1。
+- [未验证] 跨分辨率数值一致性、性能是否退化及训练稳定性。固定样本的结果仅适用于下列权重、输入、后端与测量窗口；合成 latent 的 VAE 解码只验证分派、形状与 PNG 写盘，不验证从文本到图像的完整生成链路或图像质量。
+
+### 环境与生效配置
+
+- **设备**：`NVIDIA Graphics Device`（GA102 20 GB，`20480 MiB`，compute capability `8.6`），UUID `GPU-9bbe681a-4cef-322d-bac9-bc67f2dc0b8e`，PCI bus `00000000:04:00.0`，驱动 `580.196.07`。两份快照均为总占用 `48 MiB`，其中桌面 `kwin_wayland` 占 `14 MiB`；功耗上限 `350.0 W`，快照 SM 时钟 `210 MHz`。快照空闲 PCIe Gen3 上限、当前 Gen1 ×16；`s1a` 的 `flex.pcie_snapshot` 和 `s2b` 的 `pcie_snapshot` 在试验中记录到 Gen3 ×16，不是持续带宽或时钟测量。
+- **GA102 主测**：`.venv-cu130`，Python `3.13.9`、PyTorch `2.12.0+cu130`、CUDA `13.0`，原生 `flash_attn 2.8.3`（`s2b.flash_attn`）。快照 `output/runs/five-family-gpu-smoke-20261211/env/env_snapshot_cu130.json`。
+- **对照环境**：`.venv` 指向 `.venv-v100`，Python `3.13.9`、PyTorch `2.10.0+cu129`、CUDA `12.9`、`flash_attn_v100 26.6`。快照 `output/runs/five-family-gpu-smoke-20261211/env/env_snapshot.json`；provider 版本由 `.venv-v100` 安装元数据核对。两环境 GPU 用例均为 `CUDA_DEVICE_ORDER=PCI_BUS_ID`、`CUDA_VISIBLE_DEVICES=0`、`cuda:0`。
+
+### 实测结果
+
+以下保留 JSON 原值。`s1a` 与 `s2b` 每臂 1 次预热、3 次 CUDA 同步前向取中位数，前向峰值窗口含预热且 DiT 已驻留；逐次 `samples_ms` 保留在对应 JSON。峰值显存是 PyTorch 分配峰值（MiB），不是整卡占用。用例 `elapsed_s` 为整段墙钟耗时，不等于单次前向延迟。
+
+| 用例 / 层级 | 真实权重与输入 | 实测行为与原始指标 | 用例耗时 / 退出码 | 证据 |
+| --- | --- | --- | --- | --- |
+| `s1a` · `ANIMA-01`（L3） | TE：`/mnt/SD_Dataset/训练器相关/anima_lora/models/text_encoders/qwen_3_06b_base.safetensors`；DiT：`/mnt/SD_Dataset/训练器测试/comfyui/models/diffusion_models/anima/anima-base-v1.0.safetensors` | 真实文本编码，BF16 DiT（`torch_compile=false`），两臂输出 `[1, 16, 1, 32, 32]`、均有限。`flex` cross K/V 保持 `512`，未构造 cross block mask，保留 padding sinks。`torch`：`90.93038600076397 ms`、`4076.94873046875 MiB`；`flex`：`315.0489210001979 ms`、`4113.958984375 MiB`。相对 `torch`：`cosine_sim=0.9999750256538391`、`rel_l2_diff=0.007540375459939241`、`max_abs_diff=0.06634521484375`、`mean_abs_diff=0.008892953395843506`。 | `26.87760649199845 s`；`rc=0` | `output/runs/five-family-gpu-smoke-20261211/s1_anima/results.json` |
+| `s1b` · `ANIMA-03`（L3） | 混合 NF4 DiT：`/mnt/pac/models/diffusion_models/anima/anima-base-v1.0-bf16-nf4-mlp-hot14-20.safetensors`；合成条件 | BF16 eager 加载并前向一次，输出 `[1, 16, 1, 32, 32]`、均有限；加载与单次前向峰值 `2935.57568359375 MiB`。FP16 和开启 compile 均按预期拒绝。 | `10.201343208000253 s`；`rc=0` | `output/runs/five-family-gpu-smoke-20261211/s1_anima/results.json` |
+| `s1c` · `ANIMA-08`（L1） | 无真实权重；CPU 合成夹具 `output/runs/five-family-gpu-smoke-20261211/s1_anima/tmp_bad_adapter.safetensors` | 零命中时报 `No LLM adapter parameters matched`，符合预期；无 GPU 峰值。 | `3.896798070998557 s`；`rc=0` | `output/runs/five-family-gpu-smoke-20261211/s1_anima/results.json` |
+| `s2a` · `KREA2-03`（L3；反例 L1） | TE：`/mnt/ssd/训练器相关/dragon-trainer/models/text_encoders/qwen3vl_4b_bf16.safetensors` | BF16 真权重加载与 GPU 编码峰值 `8913.345703125 MiB`；语言主干命中 `396` 个参数键，有限输出 `[1, 512, 12, 2560]` 与有效 token `15` 的 mask 回传 CPU。CPU 零语言主干命中反例按预期拒绝。 | `297.6651322230009 s`；`rc=0` | `output/runs/five-family-gpu-smoke-20261211/s2_krea2/results.json` |
+| `s2b` · `KREA2-01`（L3；拒绝探针 L2） | NF4 v2 DiT：`/mnt/ssd/训练器相关/dragon-trainer/models/diffusion_models/krea2_raw_nf4_self_contained.safetensors`；合成条件，latent `[1, 16, 32, 32]`、有效文本 token `16` | 加载峰值 `6324.21728515625 MiB`；BF16 前向均有限。`flash`：`730.8057509981154 ms`（预热命中 `32` 次 varlen）；`torch`：`699.474758002907 ms`；两臂前向峰值均为 `6574.7568359375 MiB`。相对 `torch`：`cosine_sim=0.9999961853027344`（门槛 `0.999`）、`rel_l2_diff=0.0036030455958098173`、`max_abs_diff=0.0625`、`mean_abs_diff=0.005947861820459366`。`txtfusion` 的 2D / 4D 全空掩码均按预期拒绝，varlen 调用均为 `0`。 | `39.66010279499824 s`；`rc=0` | `output/runs/five-family-gpu-smoke-20261211/s2_krea2/results.json` |
+| `s3b` · `ZIMG-02` / `ZIMG-08`（L3） | FP8 DiT 转 BF16 加载：`/mnt/pac/models/diffusion_models/z-image/z_image_fp8_e4m3fn.safetensors`；Flux VAE：`/mnt/pac/models/vae/z-image-base.safetensors`；合成文本条件 | `generate_z_image`（`0.5073522870006855 s`）与 `sample_images`（`10.154601436999656 s`）的 CUDA 前向均有限、关闭梯度且处于 eval 态，调用后恢复原状态；峰值 `11861.3720703125 MiB`。省略 `--flow_shift` 时 `inference.py` 和推理库解析器均为 `None`，Z-Image 预览解析出 `6.0` 并用于本用例。预览 RGB PNG `128 × 128`，像素 `min=0`、`max=244`、`std=45.138933450006434`。 | `121.21681639500093 s`；`rc=0` | `output/runs/five-family-gpu-smoke-20261211/s3_z_image/results.json` |
+| `s3a` · `ZIMG-03` / `XFAM-01`（L3，修复后） | 合成 BF16 latent（seed `123`，夹具标准差 `0.25`）与五族真实 VAE，见下表 | 五族均用 `inference.py --latent_path` 写出空间上有变化的 RGB PNG；未记录峰值显存。 | `63.45461591500134 s`（约 `63.45 s`）；`rc=0` | `output/runs/five-family-gpu-smoke-20261211/s4_latent_decode/results.json` |
+
+`s3a` 复跑（`run_id=1f5648021190495f8cac5c3f9ffe71c1`）逐族结果；每族的实际 CLI、输入文件、日志和 PNG 路径见 `output/runs/five-family-gpu-smoke-20261211/s4_latent_decode/results.json` 的 `families`。
+
+| 模型族 | VAE 权重 | BF16 latent 形状 | PNG 分辨率 / 像素原值 | 耗时 / 退出码 |
+| --- | --- | --- | --- | --- |
+| `anima` | `/mnt/ssd/训练器相关/dragon-trainer/models/vae/qwen_image_vae.safetensors` | `[1, 16, 1, 64, 64]` | `512 × 512`；`min=0`、`max=210`、`std=23.347266515173928` | `8.524829400997987 s`；`rc=0` |
+| `krea2_raw` | `/mnt/ssd/训练器相关/dragon-trainer/models/vae/qwen_image_vae.safetensors` | `[1, 16, 1, 64, 64]` | `512 × 512`；`min=0`、`max=210`、`std=23.347266515173928` | `8.622262378001324 s`；`rc=0` |
+| `z_image` | `/mnt/pac/models/vae/z-image-base.safetensors` | `[1, 16, 64, 64]` | `512 × 512`；`min=0`、`max=255`、`std=25.482526350132872` | `14.60934301999805 s`；`rc=0` |
+| `qwen_image_2_1` | `/mnt/SD_Dataset/ComfyUI/local_models/vae/Qwen-Image-2.1/qwen_image_2.1_vae_bf16.safetensors` | `[1, 64, 32, 32]` | `512 × 512`；`min=0`、`max=247`、`std=27.42437005017027` | `15.440119483999297 s`；`rc=0` |
+| `moss_image` | `/mnt/ssd/训练器相关/dragon-trainer/models/moss_image/MOSS-Image-VAE` | `[1, 128, 32, 32]` | `512 × 512`；`min=16`、`max=191`、`std=12.535606068779567` | `14.622056888998486 s`；`rc=0` |
+
+### 首跑异常与复验
+
+1. **已修复并复验闭合（`3d3fd868`）**：[实测] `d2fdb95f` 的 S3-A 初跑中，`anima` 与 `krea2_raw` 的 `--latent_path` 均报 `ValueError: decode_latent expects batch size 1, got pixel shape (16, 3, 512, 512)`，两族均为 `rc=1`；其余三族通过，整轮 `rc=1`，耗时 `98.47119927600215 s`。失败保存在 `output/runs/five-family-gpu-smoke-20261211/s4_latent_decode/results_d2fdb95f_fail.json`，异常原文见对应两族 `log_path`。
+   - [代码事实] `d2fdb95f` 的 `library/inference/latent_decode.py:40-46` 沿用 `inference.py` 的历史 `squeeze(0)`，移除了 `[1, 16, 1, H, W]` 的 batch 维；`library/models/qwen_vae.py` 的 `decode_to_pixels` 将其作为 4D 输入，把 `C=16` 误作 `B=16`。`3d3fd868` 保留 5D batch 维，并在加载 VAE 前校验 4D / 5D 的 batch 大小。
+   - [实测] 修复批次在 CPU（L1）运行 `tests/test_family_inference_contracts.py`、`tests/test_inference_output_png_metadata.py` 和 `tests/test_phase5_closure.py`，`58 passed`、`rc=0`，原始回执见 `output/runs/five-family-gpu-smoke-20261211/logs/s3_fix.jsonl`。随后按上表复跑 S3-A，五族全部通过（L3，`rc=0`，约 `63.45 s`）。
+2. **已修复并复验闭合（`102fd7c5`）**：[实测] 同一 GA102 首次用 `.venv`（指向 `.venv-v100`）跑 `s1a`，在 `LLMAdapterAttention` 的 `flash_attn_v100_compat` 路径报 `RuntimeError: Kernel supports only Volta GPUs.`，`rc=1`，耗时 `55.68590196100013 s`，未完成 DiT 对照。该失败保存在 `output/runs/five-family-gpu-smoke-20261211/s1_anima/results_v100_env.json`；同轮 `s1b`、`s1c` 通过。随后切换 `.venv-cu130` 完成主测。
+   - [代码事实] `d2fdb95f` 的 `networks/attention_dispatch.py:126-127` 在 `flash_attn_v100_provider=True` 时返回 `major >= 7`，因而把 GA102（`sm_86`）交给了 Volta 内核。`102fd7c5` 在 `networks/attention_dispatch.py:124-126` 将 `flash_attn_v100_provider=True` 的支持范围限定为 `(major, minor) == (7, 0)`。
+   - [实测] CPU 定向回归（L1）运行 `tests/test_v100_flash_stability.py` 等 3 个文件，结果为 `74 passed, 1 skipped`；`python tasks.py vendor-sync --check` 输出 `vendor trees fresh.`。
+   - [实测] `.venv-v100` 在同一 GA102 上复跑 `s1a`，结果为 `PASS`（L3）。`torch` 前向中位数 `85.17257299899939 ms`、峰值显存 `4077.94873046875 MiB`；`flex` 前向中位数 `303.3323150011711 ms`、峰值显存 `4101.958984375 MiB`。相对 `torch`：`cosine_sim=0.9999749660491943`、`rel_l2_diff=0.007566718850284815`、`max_abs_diff=0.0625`；整段耗时 `elapsed_s=23.32143421100045 s`，`rc=0`。结果 `output/runs/five-family-gpu-smoke-20261211/s1_anima/results_v100_env_fixed.json`，日志 `output/runs/five-family-gpu-smoke-20261211/s1_anima/run_v100_env_fixed.log`。
+
+### 复现与产物
+
+入口为证据根下的 `scripts/smoke_s1_anima.py`、`scripts/smoke_s2_krea2.py`、`scripts/smoke_s3_zimage_and_decode.py`，可用 `--phase` 选择表中用例；S3-A 实际 CLI 参数保存在逐族 `command`。S1/S2 的阶段日志为各自目录的 `run.log`，S3-A 复跑总日志为 `output/runs/five-family-gpu-smoke-20261211/s4_latent_decode/run_s3a_fixed.log`。S3-B 预览 PNG 位于 `output/runs/five-family-gpu-smoke-20261211/s3_z_image/samples/`，具体文件见结果 JSON 的 `sample_images.png`。
+
+### 仍未验证
+
+- [未验证] Z-Image 原生 BF16 DiT 权重的真机冒烟。`s3b` 的 `dit_path`、`weight_source` 与 `dit_dtype` 证明用的是 `/mnt/pac/models/diffusion_models/z-image/z_image_fp8_e4m3fn.safetensors` 转 `torch.bfloat16` 加载；JSON 的 `real_bf16_dit_unverified=false` 随 L3 标记生成，不能作为原生 BF16 的证据。
+- [未验证] `XFAM-10`：Qwen（尤其 Edit 多图）与 MOSS 的 WebUI `image-test` 在线端到端验收；S3-A 只覆盖 CLI latent 再解码。
+- [未验证] `ANIMA-09` 后半段：`inference.py:782-810` 批量推理的多组件显存释放。
