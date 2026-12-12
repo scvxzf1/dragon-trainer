@@ -33,6 +33,8 @@ __all__ = [
     'JetfireTritonLinearFunction',
     'PackedBlockInt8Matrix',
     'QtipAqloraSummary',
+    'QTIP_AQLORA_POLICY',
+    'QTIP_MANIFEST_KEY',
     'QtipConfig',
     'QtipReferenceLinear',
     'QtipTrellisTensor',
@@ -56,11 +58,13 @@ __all__ = [
     'fused_swiglu_quantize_block_int8_2d',
     'inspect_hybrid_manifest',
     'inspect_mixed_nf4',
+    'inspect_qtip_checkpoint',
     'is_attention_projection',
     'jetfire_linear',
     'jetfire_triton_linear',
     'jetfire_triton_prequantized_linear',
     'load_mixed_nf4_into',
+    'load_qtip_into',
     'pack_reference_to_triton',
     'plan_aqlora_mixed_nf4',
     'plan_hybrid_quantization',
@@ -74,12 +78,14 @@ __all__ = [
     'save_hybrid_manifest',
     'save_mixed_nf4',
     'save_mixed_nf4_state_dict',
+    'save_qtip_checkpoint',
     'score_nf4_reconstruction_errors',
     'triton_block_int8_matmul',
     'triton_quantize_block_int8_2d',
     'unpack_triton_to_reference',
     'validate_hybrid_manifest',
     'validate_mixed_nf4_payload',
+    'validate_qtip_payload',
 ]
 
 
@@ -120,6 +126,10 @@ def __getattr__(name):
         return getattr(import_module('.qtip_triton', __name__), name)
     if name in {'QtipAqloraSummary', 'plan_qtip_aqlora_layers', 'apply_qtip_aqlora_to_model'}:
         return getattr(import_module('.qtip_aqlora', __name__), name)
+    if name in {'QTIP_MANIFEST_KEY', 'QTIP_AQLORA_POLICY', 'inspect_qtip_checkpoint', 'validate_qtip_payload'}:
+        return getattr(import_module('.qtip_format', __name__), name)
+    if name in {'load_qtip_into', 'save_qtip_checkpoint'}:
+        return getattr(import_module('.qtip_checkpoint', __name__), name)
     if name in {'QtipConfig', 'QtipTrellisTensor', 'decode_qtip_states', 'dequantize_qtip_trellis',
                 'estimate_qtip_bytes', 'quantize_qtip_trellis'}:
         return getattr(import_module('.qtip_trellis', __name__), name)

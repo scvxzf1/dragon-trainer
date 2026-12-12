@@ -231,7 +231,7 @@ def _seed_vera_max_dims(cfg: LoRANetworkCfg, nominal_spec, non_skipped) -> None:
     linear_candidates = [
         child_module
         for _lora_name, child_module, _dim, _alpha, _original_name in non_skipped
-        if isinstance(child_module, torch.nn.Linear)
+        if isinstance(child_module, torch.nn.Linear) or bool(getattr(child_module, "_is_lora_linear_target", False))
     ]
     if not linear_candidates:
         return

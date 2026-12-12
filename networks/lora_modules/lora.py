@@ -85,6 +85,11 @@ class LoRAModule(BaseLoRAModule):
         self._fused = False
 
     def _init_down_weight_svd(self, org_module: torch.nn.Module) -> None:
+        if not hasattr(org_module, "weight"):
+            raise ValueError(
+                f"down_init='weight_svd' requires a dense Linear.weight "
+                f"(unsupported for quantized module {self.lora_name})"
+            )
         if not isinstance(self.lora_down, torch.nn.Linear):
             logger.warning(
                 "down_init='weight_svd' is Linear-only; %s keeps Kaiming.",

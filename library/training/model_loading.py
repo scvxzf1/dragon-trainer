@@ -17,7 +17,7 @@ from library.config.normalize import normalize_base_compute
 from library.env import resolve_model_family
 from library.models import qwen_vae as qwen_image_autoencoder_kl
 from library.models.family_registry import dispatch_model_family, get_model_family_spec
-from library.quantization.training import validate_mixed_nf4_training
+from library.quantization.training import validate_mixed_nf4_training, validate_qtip_training
 from library.runtime.block_swap_controller import BlockSwapConfig
 from library.training.probes import maybe_probe_components as _maybe_probe_components
 from library.training.train_bootstrap import resolve_block_swap_profile_jsonl
@@ -232,7 +232,9 @@ def load_unet_lazily(trainer, args, weight_dtype, accelerator, text_encoders) ->
             "moss_image": _load_moss_dit,
         },
     )
-    return loader(trainer, args, weight_dtype, accelerator, text_encoders)
+    model, loaded_text_encoders = loader(trainer, args, weight_dtype, accelerator, text_encoders)
+    validate_qtip_training(model, args)
+    return model, loaded_text_encoders
 
 
 def _load_moss_dit(*args, **kwargs):
@@ -414,6 +416,7 @@ def _load_krea2_dit(trainer, args, weight_dtype, accelerator, text_encoders):
         nf4_path=nf4_path if nf4_active else None,
     )
     validate_mixed_nf4_training(model, args)
+    validate_qtip_training(model, args)
     _install_adaptive_precision(model, args, accelerator, "krea2_raw", trainer=trainer)
     attn_mode = prepare_krea2_attention(
         model,
