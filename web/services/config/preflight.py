@@ -350,6 +350,19 @@ def preflight_training_config(
         if root.is_dir():
             check_diffusers_component(key, label, component)
         elif root.is_file():
+            if component == "transformer":
+                from safetensors import SafetensorError
+                from library.quantization.qtip_format import inspect_qtip_checkpoint
+
+                try:
+                    if inspect_qtip_checkpoint(root, family="z_image") is not None:
+                        add("ok", key, f"{label} Z-Image QTIP 1MAD 预量化权重存在且格式匹配", root)
+                        return
+                except ValueError as exc:
+                    if "QTIP" in str(exc):
+                        return
+                except (OSError, SafetensorError):
+                    pass
             from library.models.z_image.weights import (
                 ZImageCheckpointError,
                 validate_z_image_single_file,
@@ -410,6 +423,19 @@ def preflight_training_config(
             add("error", key, f"{label} 不存在", root)
             return
         if not root.is_dir():
+            if root.is_file() and component == "transformer":
+                from safetensors import SafetensorError
+                from library.quantization.qtip_format import inspect_qtip_checkpoint
+
+                try:
+                    if inspect_qtip_checkpoint(root, family="moss_image") is not None:
+                        add("ok", key, f"{label} MOSS QTIP 1MAD 预量化权重存在且格式匹配", root)
+                        return
+                except ValueError as exc:
+                    if "QTIP" in str(exc):
+                        return
+                except (OSError, SafetensorError):
+                    pass
             add("error", key, f"{label} 需要本地 Diffusers 目录", root)
             return
 

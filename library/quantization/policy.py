@@ -215,6 +215,48 @@ def aqlora_candidate_paths(model, family, scope='main-blocks'):
     return sorted(paths)
 
 
+def qtip_candidate_paths(model, family: str, scope: str = "main-blocks") -> list[str]:
+    """Return sorted ordinary BF16 Linear paths eligible for QTIP 1MAD AQLoRA scoring."""
+    import torch
+    from .aqlora import AQLORA_SCOPES, aqlora_allowed_scopes
+
+    if family not in MODEL_FAMILY_REGISTRY:
+        raise ValueError(f"Unsupported QTIP family: {family!r}")
+    if scope not in AQLORA_SCOPES:
+        raise ValueError(f"Unsupported QTIP AQLoRA scope: {scope!r}")
+    allowed_scopes = aqlora_allowed_scopes(family)
+    if allowed_scopes and scope not in allowed_scopes:
+        raise ValueError(f"Unsupported AQLoRA scope for {family}: {scope}")
+    for name, module in model.named_modules():
+        if (
+            "forward" in module.__dict__
+            or hasattr(module, "packed_codes")
+            or hasattr(module, "scales")
+            or hasattr(module, "quant_state")
+            or hasattr(module, "lora_down")
+            or hasattr(module, "lora_up")
+        ):
+            raise ValueError(f"Model already has packed weights or adapter: {name}")
+    raw_paths: list[str] = []
+    for name, module in model.named_modules():
+        if not name or type(module) is not torch.nn.Linear:
+            continue
+        weight = module.weight
+        if (
+            not isinstance(weight, torch.Tensor)
+            or weight.ndim != 2
+            or weight.dtype != torch.bfloat16
+            or module.in_features % 64
+            or module.out_features % 64
+        ):
+            continue
+        raw_paths.append(name)
+    candidates = static_scope_candidates(raw_paths, family, scope)
+    if not candidates:
+        raise ValueError(f"{family} model has no mod-64 eligible ordinary Linear modules for scope={scope}")
+    return sorted(candidates)
+
+
 def aqlora_state_dict_candidates(inventory, family, scope='main-blocks', prefix=''):
     """Header-only equivalent of ``aqlora_candidate_paths`` without torch/bnb."""
     from .aqlora import aqlora_allowed_scopes

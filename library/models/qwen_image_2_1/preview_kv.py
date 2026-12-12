@@ -42,6 +42,8 @@ def supports_preview_kv(dit, forward) -> bool:
     """Fail closed for custom forwards, training/dropout and dynamic adapters."""
     if forward is not forward_for_loss or not isinstance(dit, QwenImage21Transformer2DModel):
         return False
+    if getattr(dit, "_qtip_family", None) is not None:
+        return False
     if dit.training or not dit.config.causal_condition:
         return False
     for module in dit.modules():

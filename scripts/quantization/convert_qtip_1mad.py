@@ -13,10 +13,58 @@ from library.quantization.aqlora import AQLORA_BUDGET_MODES, AQLORA_METRICS, AQL
 from library.quantization.qtip_format import QTIP_RUNTIME_FAMILIES
 
 SUPPORTED_FAMILIES = tuple(sorted(QTIP_RUNTIME_FAMILIES))
+_DIR_ALLOWED_FAMILIES = frozenset({"z_image", "moss_image"})
+_SINGLE_FILE_FAMILIES = frozenset({"krea2_raw", "z_image", "qwen_image_2_1"})
+_MAX_INDEX_BYTES = 64 * 1024 * 1024
+
+
+def _resolve_diffusers_component_files(source: Path) -> tuple[Path, list[Path]]:
+    comp_dir = source / "transformer" if (source / "transformer" / "config.json").is_file() else source
+    config_file = comp_dir / "config.json"
+    if not config_file.is_file():
+        raise ValueError(f"Diffusers transformer directory missing config.json: {comp_dir}")
+    indexes = sorted(comp_dir.glob("*.safetensors.index.json"))
+    if indexes:
+        if len(indexes) != 1:
+            raise ValueError(f"Multiple safetensors index files in {comp_dir}; specify transformer/ directly")
+        index_path = indexes[0]
+        if index_path.stat().st_size > _MAX_INDEX_BYTES:
+            raise ValueError(f"Oversized safetensors index: {index_path}")
+        payload = json.loads(index_path.read_text(encoding="utf-8"))
+        weight_map = payload.get("weight_map") if isinstance(payload, dict) else None
+        if not isinstance(weight_map, dict) or not weight_map:
+            raise ValueError(f"Safetensors index missing weight_map: {index_path}")
+        comp_root = comp_dir.resolve()
+        shards: list[Path] = []
+        for name in sorted({str(v) for v in weight_map.values()}):
+            rel = Path(name)
+            if rel.is_absolute() or ".." in rel.parts:
+                raise ValueError(f"Illegal shard path in index: {name!r}")
+            shard = (comp_root / rel).resolve()
+            if not shard.is_relative_to(comp_root) or shard.suffix != ".safetensors" or not shard.is_file():
+                raise ValueError(f"Missing or invalid shard file: {name!r}")
+            shards.append(shard)
+        return comp_dir, shards
+    shards = sorted(comp_dir.glob("*.safetensors"))
+    if not shards:
+        raise ValueError(f"No .safetensors files found in Diffusers transformer directory: {comp_dir}")
+    return comp_dir, shards
 
 
 def _source_sha256(path: Path) -> str:
     digest = hashlib.sha256()
+    if path.is_dir():
+        comp_dir, shards = _resolve_diffusers_component_files(path)
+        digest.update(b"config.json\0")
+        digest.update((comp_dir / "config.json").read_bytes())
+        comp_root = comp_dir.resolve()
+        for shard in shards:
+            rel_name = shard.resolve().relative_to(comp_root).as_posix()
+            digest.update(rel_name.encode("utf-8") + b"\0")
+            with shard.open("rb") as stream:
+                for chunk in iter(lambda: stream.read(16 * 1024 * 1024), b""):
+                    digest.update(chunk)
+        return digest.hexdigest()
     with path.open("rb") as stream:
         for chunk in iter(lambda: stream.read(16 * 1024 * 1024), b""):
             digest.update(chunk)
@@ -32,6 +80,18 @@ def _load_source_model(family: str, source: Path, dtype):
         from library.models.krea2_raw.weights import load_krea2_dit
 
         return load_krea2_dit(source, dtype=dtype, device="cpu", eval=False)
+    if family == "z_image":
+        from library.models.z_image.weights import load_z_image_transformer
+
+        return load_z_image_transformer(str(source), dtype=dtype, device="cpu")
+    if family == "qwen_image_2_1":
+        from library.models.qwen_image_2_1.weights import load_qwen_image_2_1_transformer
+
+        return load_qwen_image_2_1_transformer(str(source), dtype=dtype, device="cpu")
+    if family == "moss_image":
+        from library.models.moss_image.weights import load_moss_transformer
+
+        return load_moss_transformer(source, dtype=dtype, device="cpu")
     raise ValueError(f"Unsupported QTIP family: {family!r}")
 
 
@@ -53,8 +113,32 @@ def _validate_conversion_args(
         raise ValueError("output is required unless plan_only=True")
     if output is not None and output.exists():
         raise FileExistsError(f"Refusing to overwrite: {output}")
-    if not source.is_file() or source.suffix != ".safetensors":
-        raise ValueError("Source must be a local single BF16 .safetensors file")
+    if source.is_dir():
+        if family not in _DIR_ALLOWED_FAMILIES:
+            raise ValueError(f"Family {family!r} requires a single BF16 .safetensors file, not a directory")
+        _resolve_diffusers_component_files(source)
+        return
+    if not source.is_file() or source.suffix != ".safetensors" or family not in _SINGLE_FILE_FAMILIES:
+        if family not in _SINGLE_FILE_FAMILIES and source.exists():
+            raise ValueError(f"Family {family!r} requires a local Diffusers directory as source")
+        raise ValueError("Source must be a local single BF16 .safetensors file or supported Diffusers directory")
+
+
+def _validate_ordinary_safetensors(files: list[Path]) -> None:
+    from safetensors import safe_open
+    from library.quantization.format import inspect_mixed_nf4
+    from library.quantization.qtip_format import inspect_qtip_checkpoint
+
+    for file_path in files:
+        if inspect_mixed_nf4(file_path) is not None or inspect_qtip_checkpoint(file_path) is not None:
+            raise ValueError("Source must be an ordinary BF16/FP32 checkpoint, not already quantized")
+        with safe_open(str(file_path), framework="pt", device="cpu") as handle:
+            metadata = dict(handle.metadata() or {})
+            if (
+                any("nf4" in key.lower() or "qtip" in key.lower() for key in metadata)
+                or any(handle.get_slice(key).get_dtype() not in ("BF16", "F32") for key in handle.keys())
+            ):
+                raise ValueError("Source must contain ordinary BF16/FP32 tensors, without quantization")
 
 
 def _build_aqlora_metadata(plan) -> dict:
@@ -98,13 +182,10 @@ def convert(
     progress_every: int = 10,
 ) -> dict:
     import torch
-    from safetensors import safe_open
 
-    from library.quantization.format import inspect_mixed_nf4
     from library.quantization.hybrid_scorer import plan_hybrid_quantization
-    from library.quantization.policy import aqlora_candidate_paths
+    from library.quantization.policy import qtip_candidate_paths
     from library.quantization.qtip_checkpoint import save_qtip_checkpoint
-    from library.quantization.qtip_format import inspect_qtip_checkpoint
     from library.quantization.qtip_trellis import QtipConfig
 
     resolved_L = _default_L(bits) if L is None else int(L)
@@ -119,19 +200,16 @@ def convert(
         L=resolved_L,
         seq_len=seq_len,
     )
-    if inspect_mixed_nf4(source_path) is not None or inspect_qtip_checkpoint(source_path) is not None:
-        raise ValueError("Source must be an ordinary BF16/FP32 checkpoint, not already quantized")
-    with safe_open(str(source_path), framework="pt", device="cpu") as handle:
-        metadata = dict(handle.metadata() or {})
-        if (
-            any("nf4" in key.lower() or "qtip" in key.lower() for key in metadata)
-            or any(handle.get_slice(key).get_dtype() not in ("BF16", "F32") for key in handle.keys())
-        ):
-            raise ValueError("Source must contain ordinary BF16/FP32 tensors, without quantization")
+    source_files = (
+        _resolve_diffusers_component_files(source_path)[1]
+        if source_path.is_dir()
+        else [source_path]
+    )
+    _validate_ordinary_safetensors(source_files)
 
     source_sha = _source_sha256(source_path)
     loaded_model = model if model is not None else _load_source_model(family, source_path, torch.bfloat16)
-    candidates = aqlora_candidate_paths(loaded_model, family, scope=aqlora_scope)
+    candidates = qtip_candidate_paths(loaded_model, family, scope=aqlora_scope)
     weights = {
         f"{name}.weight": module.weight
         for name, module in loaded_model.named_modules()

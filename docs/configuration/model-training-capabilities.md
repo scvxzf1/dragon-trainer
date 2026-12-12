@@ -77,7 +77,7 @@ Jetfire 是五族普通训练的实验性基座计算选项，不改变模型任
 
 ### QTIP 1MAD 离线预量化导入
 
-离线预量化 QTIP 1MAD `.safetensors` 权重（由 `python tasks.py convert-qtip` 导出）不设独立 WebUI 切换开关：直接在 `pretrained_model_name_or_path` 填写该权重路径，并保持 `base_compute="bf16"`，由加载器按 header manifest 自动识别。CLI 启动与 WebUI 预检共用 `check_training_compat()`：跨族错配、未开放模型族、损坏或篡改的 QTIP header（`qtip_invalid_checkpoint`）以及运行合同冲突（须 `mixed_precision="bf16"`、`blocks_to_swap=0`、`torch_compile=false`、full checkpoint 与 plain LoRA）在全部 `--compat_unverified_policy` 档位下均为硬错误。当前仅 `krea2_raw` 开放运行期支持。
+离线预量化 QTIP 1MAD `.safetensors` 权重（由 `python tasks.py convert-qtip` 导出，支持单文件及 `z_image`/`moss_image` Diffusers `transformer/` 源目录）不设独立 WebUI 切换开关：直接在 `pretrained_model_name_or_path` 填写导出后的 `.safetensors` 路径，并保持 `base_compute="bf16"`，由加载器按 header manifest 自动识别。CLI 启动与 WebUI 预检共用 `check_training_compat()`：跨族错配、未开放模型族、损坏或篡改的 QTIP header（`qtip_invalid_checkpoint`）以及运行合同冲突（须 `mixed_precision="bf16"`、`blocks_to_swap=0`、`torch_compile=false`、full checkpoint 与 plain LoRA；`qwen_image_2_1` 另禁融合/分段/KV 预览）在全部 `--compat_unverified_policy` 档位下均为硬错误。当前开放 `krea2_raw`（已完成 GA102 400 步质量对照）以及 `z_image`、`qwen_image_2_1`、`moss_image`（已完成官方架构 CUDA 探针，完整权重真机冒烟待补）；`anima` 维持拦截。
 
 ## 实现入口
 

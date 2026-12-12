@@ -419,10 +419,10 @@ def cmd_moss_tier_hot(extra):
 
 
 def cmd_convert_qtip(extra):
-    """Convert a local BF16 DiT safetensors to canonical QTIP 1MAD x AQLoRA v2.
+    """Convert a local BF16 DiT safetensors or Diffusers directory to canonical QTIP 1MAD x AQLoRA v2.
 
-    Currently supports ``krea2_raw`` (4-bit L10 / 3-bit L8). Supports
-    ``--plan-only`` and ``--verify-only``; run with ``-- --help`` for all flags.
+    Supports ``krea2_raw``, ``z_image``, ``qwen_image_2_1``, and ``moss_image``.
+    Supports ``--plan-only`` and ``--verify-only``; run with ``-- --help`` for all flags.
     """
     if extra and extra[0] == "--":
         extra = extra[1:]

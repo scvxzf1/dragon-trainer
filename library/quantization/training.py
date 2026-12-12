@@ -122,6 +122,17 @@ def qtip_training_errors(family, args):
     errors.extend(_non_plain_lora_errors(merged, label="QTIP 1MAD"))
     if str(merged.get("down_init", "kaiming") or "kaiming").strip().lower() == "weight_svd":
         errors.append("down_init!=weight_svd")
+    if family == "qwen_image_2_1":
+        if str(get("qwen_fused_projections", "off") or "off").lower() != "off":
+            errors.append("qwen_fused_projections=off")
+        for key in (
+            "qwen_saved_projection_blocks",
+            "qwen_projection_budget_mib",
+            "qwen_segmented_training",
+            "qwen_nf4_compile_experiment",
+        ):
+            if get(key, False):
+                errors.append(f"{key} disabled")
     return list(dict.fromkeys(errors))
 
 

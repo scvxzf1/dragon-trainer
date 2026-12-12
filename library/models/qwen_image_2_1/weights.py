@@ -227,6 +227,17 @@ def load_qwen_image_2_1_transformer(path: str, *, dtype: torch.dtype, device="cp
         # move those buffers as well before exposing the model to forward.
         return model.to(device=device)
 
+    from library.quantization.qtip_format import inspect_qtip_checkpoint
+
+    if inspect_qtip_checkpoint(file, family="qwen_image_2_1") is not None:
+        from library.quantization.qtip_checkpoint import load_qtip_into
+
+        if dtype != torch.bfloat16:
+            raise ValueError("QTIP 1MAD checkpoint requires BF16 compute")
+        load_qtip_into(model, file, family="qwen_image_2_1", dtype=dtype, device=device)
+        _materialize_qwen_derived_tensors(model)
+        return model.to(device=device, dtype=dtype)
+
     with safe_open(str(file), framework="pt", device="cpu") as handle:
         keys = set(handle.keys())
         model_state = model.state_dict()
