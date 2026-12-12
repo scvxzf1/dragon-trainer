@@ -610,7 +610,10 @@ class GPT2FeedForward(nn.Module):
         x = self.layer1(x)
         return self.activation(x)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, *, fuse=True) -> torch.Tensor:
+        if fuse and (getattr(self, "_jetfire_fused_enabled", False) or isinstance(x, tuple)):
+            from library.quantization.jetfire_fused_wiring import anima_mlp
+            return anima_mlp(self, x)
         if self.training and self.layer1_checkpointing:
             x = torch_checkpoint(
                 self._layer1_activation,
@@ -701,11 +704,15 @@ class Attention(nn.Module):
         context: torch.Tensor,
         rope_cos_sin: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
     ) -> tuple:
-        if self.is_selfattn:
-            qkv = self.qkv_proj(x)
-            q, k, v = qkv.unflatten(-1, (3, self.n_heads, self.head_dim)).unbind(dim=-3)
+        if isinstance(x, tuple):
+            from library.quantization.jetfire_fused_wiring import project
+            projected = project(self.qkv_proj if self.is_selfattn else self.q_proj, x)
         else:
-            q = self.q_proj(x).unflatten(-1, (self.n_heads, self.head_dim))
+            projected = self.qkv_proj(x) if self.is_selfattn else self.q_proj(x)
+        if self.is_selfattn:
+            q, k, v = projected.unflatten(-1, (3, self.n_heads, self.head_dim)).unbind(dim=-3)
+        else:
+            q = projected.unflatten(-1, (self.n_heads, self.head_dim))
             kv = self.kv_proj(context)
             k, v = kv.unflatten(-1, (2, self.n_heads, self.head_dim)).unbind(dim=-3)
 
@@ -1570,8 +1577,15 @@ class Block(nn.Module):
 
         B, T, H, W, D = x_B_T_H_W_D.shape
 
-        def _adaln_fn(_x, _norm_layer, _scale, _shift):
-            return _norm_layer(_x) * (1 + _scale) + _shift
+        bypass = use_fp32 or record_ops or self.fp32_residual
+        fuse = getattr(self, "_jetfire_fused_enabled", False) and not bypass
+
+        def _adaln_fn(_x, _norm_layer, _scale, _shift, group):
+            if fuse:
+                from library.quantization.jetfire_fused_wiring import anima_norm
+                return anima_norm(self, _x, _norm_layer, _scale, _shift, group)
+            result = _norm_layer(_x) * (1 + _scale) + _shift
+            return result if group == "mlp" else result.flatten(1, 3)
 
         # 1. Self-attention
         if record_ops:
@@ -1588,12 +1602,12 @@ class Block(nn.Module):
             self.layer_norm_self_attn,
             scale_self_attn_B_T_1_1_D,
             shift_self_attn_B_T_1_1_D,
+            "qkv",
         )
-        x_flat = normalized_x.flatten(1, 3)
         result = self.self_attn(
-            x_flat,
+            normalized_x,
             attn_params,
-            x_flat,
+            normalized_x,
             rope_cos_sin=rope_cos_sin,
         ).unflatten(1, (T, H, W))
         if record_ops:
@@ -1637,9 +1651,10 @@ class Block(nn.Module):
             self.layer_norm_cross_attn,
             scale_cross_attn_B_T_1_1_D,
             shift_cross_attn_B_T_1_1_D,
+            "cross",
         )
         result = self.cross_attn(
-            normalized_x.flatten(1, 3),
+            normalized_x,
             attn_params,
             crossattn_emb,
             rope_cos_sin=rope_cos_sin,
@@ -1681,16 +1696,18 @@ class Block(nn.Module):
                 block_phase="mlp",
             )
         normalized_x = _adaln_fn(
-            x_B_T_H_W_D, self.layer_norm_mlp, scale_mlp_B_T_1_1_D, shift_mlp_B_T_1_1_D
+            x_B_T_H_W_D, self.layer_norm_mlp, scale_mlp_B_T_1_1_D, shift_mlp_B_T_1_1_D, "mlp"
         )
+        mlp_options = {"fuse": False} if bypass and getattr(self.mlp, "_jetfire_fused_enabled", False) else {}
         if self.training and self.mlp_checkpointing:
             result = torch_checkpoint(
                 self.mlp,
                 normalized_x,
                 use_reentrant=False,
+                **mlp_options,
             )
         else:
-            result = self.mlp(normalized_x)
+            result = self.mlp(normalized_x, **mlp_options)
         if record_ops:
             record_peak_probe_event(
                 peak_probe,

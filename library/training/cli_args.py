@@ -986,6 +986,12 @@ def _add_jetfire_training_arguments(parser: argparse.ArgumentParser) -> None:
         default=False,
         help="[EXPERIMENTAL] Stochastic rounding for gradient quantization in bidirectional Jetfire INT8 only.",
     )
+    parser.add_argument(
+        "--jetfire_fused_nonlinear",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="[EXPERIMENTAL] Fuse normalization and MLP activations into Jetfire block INT8 on Anima, MOSS and Krea-2.",
+    )
 
 
 def add_dit_training_arguments(parser: argparse.ArgumentParser):

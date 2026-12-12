@@ -27,6 +27,7 @@ from .jetfire_triton import (
     _packed_for_input,
     _scale_dtype,
     jetfire_triton_linear,
+    jetfire_triton_prequantized_linear,
 )
 
 
@@ -113,19 +114,33 @@ def _make_base_forward(
         scales = scale_bits.view(torch.float32) if scale_format == "fp32" else scale_bits
         return PackedBlockInt8Matrix._from_trusted(shape, codes, scales, scale_format)
 
-    def forward(inputs: torch.Tensor) -> torch.Tensor:
+    def payload(inputs):
         device = inputs.device
         packed = _packed_for_input(layer, pack, device)
         bias_payload = layer._modules.get(_SWAP_BIAS)
         bias = bias_payload.weight if bias_payload is not None else layer.bias
         if bias is not None and bias.device != device:
             bias = bias.to(device=device)
+        return packed, bias
+
+    def forward(inputs: torch.Tensor) -> torch.Tensor:
+        packed, bias = payload(inputs)
         return jetfire_triton_linear(
             inputs, None, bias,
             scale_format=scale_format, prequantized_weight=packed, mode=mode,
             backward_scale_format=backward_scale_format, stochastic_rounding=stochastic_rounding,
         )
 
+    def prequantized(carrier, codes, scales, x_scale_format):
+        packed, bias = payload(carrier)
+        return jetfire_triton_prequantized_linear(
+            carrier, codes, scales, bias, x_scale_format=x_scale_format, prequantized_weight=packed,
+            mode=mode, backward_scale_format=backward_scale_format, stochastic_rounding=stochastic_rounding,
+        )
+
+    layer._jetfire_prequant_base_forward = prequantized
+    layer._jetfire_base_forward = forward
+    layer._jetfire_scale_format = scale_format
     return forward
 
 
@@ -167,6 +182,7 @@ def apply_jetfire_to_training_model(
     min_features: int = 32,
     pack_device: torch.device | str | None = None,
     stochastic_rounding: bool = False,
+    fused_nonlinear: bool = False,
 ) -> JetfireApplySummary:
     """Pack frozen DiT linears after ``network.apply_to`` and before compile.
 
@@ -182,6 +198,10 @@ def apply_jetfire_to_training_model(
     raise_if_compiled(network, context="Jetfire")
     block_swap = _uses_block_swap(unet)
     loras_by_linear = _loras_by_linear(network)
+    if fused_nonlinear:
+        from .jetfire_fused_wiring import apply_jetfire_fused_nonlinear, include_inner_adapters
+
+        include_inner_adapters(loras_by_linear)
 
     aliases = tuple(_linear_aliases(unet))
     replacement_names: set[str] = set()
@@ -211,6 +231,8 @@ def apply_jetfire_to_training_model(
         backward_scale_format=backward_scale_format, min_features=min_features, pack_device=pack_device,
         stochastic_rounding=stochastic_rounding,
     )
+    if fused_nonlinear:
+        apply_jetfire_fused_nonlinear(unet, scale_format=scale_format)
     return JetfireApplySummary(
         lora_patched=lora_patched,
         module_replaced=replaced.converted,
