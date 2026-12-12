@@ -11,6 +11,7 @@ def _patch_settings(tmp_path: Path, monkeypatch) -> Path:
     settings_file = tmp_path / "configs" / "web-ui-settings.toml"
     monkeypatch.setattr(settings_service, "ROOT", tmp_path)
     monkeypatch.setattr(settings_service, "SETTINGS_FILE", settings_file)
+    monkeypatch.setattr(settings_service, "_explicit_settings_file_override", lambda: None)
     return settings_file
 
 def test_config_chrome_defaults_contextual_and_roundtrips(tmp_path, monkeypatch):
