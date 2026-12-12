@@ -69,6 +69,12 @@ WebUI 预检查、CLI 启动和 `bootstrap` 共用同一份判定。2026-11 起�
 - 逐条依据见[审计](../findings/compat_unverified_audit_20261109.md)与
   [策略文档](../findings/compat_unverified_policy_20261109.md)（含 strict 差异账与已知后续）。
 
+### Jetfire 实验组合
+
+Jetfire 是五族普通训练的实验性基座计算选项，不改变模型任务或 adapter 能力标签。Jetfire 换块使用 `block_swap_transfer_dtype=bf16` 原样搬运打包载荷。`int8` 与 Jetfire 互斥，启用换块时也拒绝 `fp8_e4m3`；这些硬错误不能由 `--compat_unverified_policy` 放行。
+
+预检仍报 `jetfire_torch_compile` 通用警告，即使 Anima 已通过 GA102 常驻编译短训；其他族不因此获准或视作已验收。`--jetfire_stochastic_rounding` 默认关闭，CLI/TOML 可配，WebUI 暂无独立开关。逐族证据见[多模型支持现状](../multi_model_support.md)，参数与限制见 [Jetfire M2.3](../experimental/jetfire-triton-m23.md)。
+
 ## 实现入口
 
 - `library/models/family_registry.py`：`supported_tasks` 及旧任务键绑定。
