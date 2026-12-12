@@ -10,10 +10,11 @@ def _inverse_e8m0(encoded):
     return inv_bits.to(tl.float32, bitcast=True)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["SEED"])
 def _quantize_block_int8_2d_kernel(
     X, Q, S, M, K, STRIDE_M, STRIDE_K, K_TILES,
     ROW_TILES: tl.constexpr, COL_TILES: tl.constexpr, IS_E8M0: tl.constexpr, CHECK_FINITE: tl.constexpr = False,
+    SEED: tl.uint64 = 0, STOCHASTIC: tl.constexpr = False,
 ):
     start_m, start_k = tl.program_id(0) * ROW_TILES, tl.program_id(1) * COL_TILES
     rows = start_m * 32 + tl.arange(0, ROW_TILES * 32)
@@ -37,7 +38,14 @@ def _quantize_block_int8_2d_kernel(
         decoded = tl.maximum(bits, 1).to(tl.float32, bitcast=True)
         stored = tl.where(max_bits == 0, 0.0, decoded)
         scaled = tl.div_rn(tile, tl.where(max_bits == 0, 1.0, decoded)[:, None, :, None])
-    codes = tl.minimum(tl.maximum(libdevice.rint(scaled), -127.0), 127.0).to(tl.int8)
+    if STOCHASTIC:
+        counter_stride = tl.num_programs(1).to(tl.uint64) * (COL_TILES * 32)
+        offsets = rows[:, None].to(tl.uint64) * counter_stride + cols[None, :].to(tl.uint64)
+        noise = tl.rand(SEED, offsets).reshape((ROW_TILES, 32, COL_TILES, 32))
+        rounded = tl.floor(scaled + noise)
+    else:
+        rounded = libdevice.rint(scaled)
+    codes = tl.minimum(tl.maximum(rounded, -127.0), 127.0).to(tl.int8)
     m_tiles = tl.cdiv(M, 32)
     tl.store(
         Q + rows[:, None] * (K_TILES * 32) + cols[None, :],

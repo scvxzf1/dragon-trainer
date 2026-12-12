@@ -74,12 +74,12 @@ assert 'triton' not in sys.modules
     assert str(ops.linear_forward.default._schema) == (
         "dragon_jetfire::linear_forward(Tensor x, Tensor w_codes, Tensor w_scales, Tensor? bias, "
         "Tensor? weight_bf16_for_backward, SymInt out_features, SymInt in_features, str scale_format, "
-        "str weight_scale_format, str mode, str backward_scale_format) -> Tensor"
+        "str weight_scale_format, str mode, str backward_scale_format, bool stochastic_rounding=False) -> Tensor"
     )
     assert str(ops.linear_backward.default._schema) == (
         "dragon_jetfire::linear_backward(Tensor grad_output, Tensor? w_codes, Tensor? w_scales, "
         "Tensor? weight_bf16_for_backward, SymInt out_features, SymInt in_features, "
-        "str weight_scale_format, str mode, str backward_scale_format) -> Tensor"
+        "str weight_scale_format, str mode, str backward_scale_format, bool stochastic_rounding=False) -> Tensor"
     )
 
 

@@ -980,6 +980,12 @@ def _add_jetfire_training_arguments(parser: argparse.ArgumentParser) -> None:
         default="fp32",
         help="[EXPERIMENTAL] Gradient block scale format for bidirectional Jetfire INT8.",
     )
+    parser.add_argument(
+        "--jetfire_stochastic_rounding",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="[EXPERIMENTAL] Stochastic rounding for gradient quantization in bidirectional Jetfire INT8 only.",
+    )
 
 
 def add_dit_training_arguments(parser: argparse.ArgumentParser):

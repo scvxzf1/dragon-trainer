@@ -501,6 +501,7 @@ class TrainingBootstrap:
             mode=getattr(args, "jetfire_mode", "bidirectional_int8"),
             scope=getattr(args, "jetfire_scope", "main_blocks"),
             backward_scale_format=getattr(args, "jetfire_backward_scale", "fp32"),
+            stochastic_rounding=bool(getattr(args, "jetfire_stochastic_rounding", False)),
             pack_device=getattr(accelerator, "device", None),
         )
         logger.info(

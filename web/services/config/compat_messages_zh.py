@@ -22,6 +22,9 @@ STATIC_COMPAT_MESSAGES_ZH: dict[str, str] = {
     ),
     "invalid_jetfire_scope": "jetfire_scope 仅支持 main_blocks、mlp 或 all。",
     "invalid_jetfire_backward_scale": "jetfire_backward_scale 仅支持 fp32 或 e8m0。",
+    "invalid_jetfire_stochastic_rounding": (
+        "jetfire_stochastic_rounding 仅支持布尔值（true / false）。"
+    ),
     "jetfire_block_swap_int8_mutex": (
         "W8A8 Jetfire 与 block_swap_transfer_dtype=int8 互斥；请改用 block_swap_transfer_dtype=bf16。"
     ),

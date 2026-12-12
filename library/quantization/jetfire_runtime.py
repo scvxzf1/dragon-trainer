@@ -85,12 +85,13 @@ def _pack_frozen_weight(
 
 
 def _replace_layer(
-    layer: nn.Linear, scale_format: str, mode: str, backward_scale_format: str, pack_device, *, block_swap: bool,
+    layer: nn.Linear, scale_format: str, mode: str, backward_scale_format: str, pack_device,
+    *, block_swap: bool, stochastic_rounding: bool,
 ):
     payload = _pack_frozen_weight(layer.weight, scale_format, pack_device)
     replacement = JetfireTritonLinear(
         payload, layer.bias, scale_format=scale_format, mode=mode, backward_scale_format=backward_scale_format,
-        block_swap=block_swap,
+        block_swap=block_swap, stochastic_rounding=stochastic_rounding,
     )
     replacement.compute_dtype = layer.weight.dtype
     return replacement.train(layer.training)
@@ -107,6 +108,7 @@ def replace_linear_with_jetfire_triton(
     backward_scale_format: str = "fp32",
     min_features: int = 32,
     pack_device: torch.device | str | None = None,
+    stochastic_rounding: bool = False,
 ) -> JetfireReplaceSummary:
     """Replace plain frozen child linears in place; attach LoRA after converting.
 
@@ -132,6 +134,7 @@ def replace_linear_with_jetfire_triton(
             continue
         replacement = _replace_layer(
             layer, scale_format, mode, backward_scale_format, pack_device, block_swap=block_swap,
+            stochastic_rounding=stochastic_rounding,
         )
         for name in paths:
             root_module.set_submodule(name, replacement)

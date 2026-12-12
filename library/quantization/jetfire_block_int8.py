@@ -95,8 +95,9 @@ def _encode_scales(absmax: torch.Tensor, scale_dtype: torch.dtype) -> torch.Tens
 
 def quantize_block_int8_2d(
     tensor: torch.Tensor, *, scale_format: str = "fp32", block_size: int = 32,
+    stochastic_rounding: bool = False, generator: torch.Generator | None = None,
 ) -> BlockInt8Tensor:
-    """Flatten leading dimensions, pad both matrix axes, and encode using stored scales."""
+    """Flatten and pad both matrix axes, then round using the stored scales."""
     if tensor.layout != torch.strided or not tensor.is_floating_point():
         raise ValueError("Expected a dense floating-point tensor")
     shape = tuple(tensor.shape)
@@ -114,7 +115,13 @@ def quantize_block_int8_2d(
     tiles = matrix.reshape(row_tiles, block_size, column_tiles, block_size).transpose(1, 2)
     scales = _encode_scales(tiles.abs().amax(dim=(-2, -1)), scale_dtype)
     decoded = _decode_scales(scales)[..., None, None]
-    codes = (tiles / decoded.masked_fill(decoded == 0, 1)).round().clamp(-_INT8_MAX, _INT8_MAX)
+    scaled = tiles / decoded.masked_fill(decoded == 0, 1)
+    if stochastic_rounding:
+        noise = torch.rand(scaled.shape, dtype=torch.float32, device=scaled.device, generator=generator)
+        rounded = torch.floor(scaled + noise)
+    else:
+        rounded = scaled.round()
+    codes = rounded.clamp(-_INT8_MAX, _INT8_MAX)
     codes = codes.masked_fill(decoded == 0, 0).to(torch.int8).contiguous()
     return BlockInt8Tensor(shape, codes, scales)
 
