@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Mapping
 
 from library.config.normalize import normalize_base_compute
@@ -553,18 +554,29 @@ def _loads_mixed_nf4_weights(config: Mapping[str, Any] | object, family: str) ->
         return False
 
 
-def _inspect_qtip_weights_manifest(config: Mapping[str, Any] | object) -> dict | None:
+def _inspect_qtip_weights_manifest(config: Mapping[str, Any] | object) -> tuple[dict | None, str | None]:
     path = _get(config, "pretrained_model_name_or_path", None)
     if not path:
-        return None
+        return None, None
     from safetensors import SafetensorError
+
+    try:
+        target = Path(str(path)).expanduser()
+        if not target.is_file() or target.suffix.lower() != ".safetensors":
+            return None, None
+    except (OSError, ValueError):
+        return None, None
 
     try:
         from library.quantization.qtip_format import inspect_qtip_checkpoint
 
-        return inspect_qtip_checkpoint(str(path), family=None)
-    except (OSError, ValueError, SafetensorError):
-        return None
+        return inspect_qtip_checkpoint(str(target), family=None), None
+    except ValueError as exc:
+        if "QTIP" in str(exc):
+            return None, str(exc)
+        return None, None
+    except (OSError, SafetensorError):
+        return None, None
 
 
 def _check_qtip_checkpoint_compat(
@@ -572,7 +584,14 @@ def _check_qtip_checkpoint_compat(
     config: Mapping[str, Any] | object,
     spec: ModelFamilySpec,
 ) -> None:
-    manifest = _inspect_qtip_weights_manifest(config)
+    manifest, invalid_reason = _inspect_qtip_weights_manifest(config)
+    if invalid_reason is not None:
+        out.error(
+            "qtip_invalid_checkpoint",
+            "pretrained_model_name_or_path",
+            f"Invalid QTIP 1MAD checkpoint: {invalid_reason}.",
+        )
+        return
     if manifest is None:
         return
     if manifest["family"] != spec.name:

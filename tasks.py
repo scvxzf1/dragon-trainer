@@ -321,6 +321,11 @@ COMMANDS = {
         utilities.cmd_vendor_sync,
         "Refresh custom_nodes/*/_vendor/ from live library/*; pass --check for read-only drift detection",
     ),
+    "convert-qtip": (
+        utilities.cmd_convert_qtip,
+        "[experimental] Convert a local BF16 DiT safetensors to canonical QTIP 1MAD x AQLoRA v2 "
+        "(currently krea2_raw; pass -- --help for all flags)",
+    ),
     # ── Experimental ──────────────────────────────────────────────────
     # Unstable methods kept under exp-* so they don't pollute the main command
     # surface. May produce broken output, change without notice, or be removed.

@@ -363,3 +363,51 @@ def test_convert_qtip_1mad_cli_and_cache(tmp_path: Path):
     verified = verify_qtip(family="krea2_raw", output=out_path, source=src_path)
     assert verified["quantized_weights"] == res["quantized_weights"]
     assert verified["kept_bf16_weights"] == res["kept_bf16_weights"]
+
+
+def test_qtip_preflight_surfaces_invalid_and_ignores_stub_checkpoints(tmp_path: Path):
+    from web.services.config.preflight_compat import _check_checkpointing_config
+
+    _, out, _ = _export_tiny(tmp_path)
+    with safe_open(str(out), framework="pt", device="cpu") as h:
+        tensors = {k: h.get_tensor(k) for k in h.keys()}
+
+    unmarked = tmp_path / "unmarked_packed.safetensors"
+    save_file(tensors, str(unmarked))
+
+    # 1. Tampered/unmarked QTIP packed checkpoint must surface qtip_invalid_checkpoint
+    for policy in ("strict", "warn", "allow"):
+        res = check_training_compat(_base_config(unmarked), unverified_policy=policy)
+        assert not res.ok
+        assert any(
+            issue.code == "qtip_invalid_checkpoint"
+            and issue.key == "pretrained_model_name_or_path"
+            for issue in res.errors
+        )
+
+    # 2. Tiny empty/stub .safetensors must NOT falsely trigger qtip_invalid_checkpoint
+    stub = tmp_path / "empty_stub.safetensors"
+    stub.write_bytes(b"")
+    stub_res = check_training_compat(_base_config(stub))
+    assert all(issue.code != "qtip_invalid_checkpoint" for issue in stub_res.errors)
+
+    # 3. WebUI preflight_compat surfaces both invalid QTIP and runtime contract violations
+    web_invalid: list[tuple[str, str, str]] = []
+    _check_checkpointing_config(
+        _base_config(unmarked),
+        lambda level, key, msg, *_args, **_kwargs: web_invalid.append((level, key, msg)),
+    )
+    assert any(
+        level == "error" and key == "pretrained_model_name_or_path" and "QTIP 1MAD" in msg
+        for level, key, msg in web_invalid
+    )
+
+    web_contract: list[tuple[str, str, str]] = []
+    _check_checkpointing_config(
+        dict(_base_config(out), base_compute="nf4"),
+        lambda level, key, msg, *_args, **_kwargs: web_contract.append((level, key, msg)),
+    )
+    assert any(
+        level == "error" and key == "base_compute" and "base_compute=bf16" in msg
+        for level, key, msg in web_contract
+    )
