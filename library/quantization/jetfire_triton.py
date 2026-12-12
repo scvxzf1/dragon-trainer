@@ -533,13 +533,17 @@ def _resident_linear_setup_context(ctx, inputs, output):
     ctx.stochastic_rounding = stochastic_rounding
 
 
+def _resident_dx(ctx, grad_output, backward):
+    if not ctx.needs_input_grad[0]:
+        return None
+    return backward(
+        grad_output, *ctx.saved_tensors, *ctx.weight_shape,
+        ctx.weight_scale_format, ctx.mode, ctx.backward_scale_format, ctx.stochastic_rounding,
+    )
+
+
 def _resident_linear_autograd(ctx, grad_output):
-    dx = None
-    if ctx.needs_input_grad[0]:
-        dx = torch.ops.dragon_jetfire.linear_backward.default(
-            grad_output, *ctx.saved_tensors, *ctx.weight_shape,
-            ctx.weight_scale_format, ctx.mode, ctx.backward_scale_format, ctx.stochastic_rounding,
-        )
+    dx = _resident_dx(ctx, grad_output, torch.ops.dragon_jetfire.linear_backward.default)
     return (dx,) + (None,) * 11
 
 
@@ -549,6 +553,20 @@ def _prequantized_setup_context(ctx, inputs, output):
 
 def _prequantized_autograd(ctx, grad_output):
     return _resident_linear_autograd(ctx, grad_output) + (None, None)
+
+
+class _CudaPrequantizedLinear(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, *inputs):
+        result = _prequantized_linear_forward(*inputs)
+        _prequantized_setup_context(ctx, inputs, result)
+        return result
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_output):
+        dx = _resident_dx(ctx, grad_output, _resident_linear_backward)
+        return (dx,) + (None,) * 13
 
 
 if not hasattr(torch.ops.dragon_jetfire, "linear_backward"):
@@ -615,10 +633,13 @@ def jetfire_triton_prequantized_linear(
         )
     if not isinstance(packed, PackedBlockInt8Matrix) or len(packed.shape) != 2:
         raise ValueError("Prequantized linear requires a frozen packed matrix")
-    return torch.ops.dragon_jetfire.prequantized_linear_forward.default(
+    args = (
         x_carrier, x_codes, x_scales, packed.codes, packed.scales, bias, weight_bf16_for_backward,
         *packed.shape, x_scale_format, packed.scale_format, mode, backward_scale_format, stochastic_rounding,
     )
+    if x_carrier.is_cuda and type(x_carrier) is torch.Tensor and not torch.compiler.is_compiling():
+        return _CudaPrequantizedLinear.apply(*args)
+    return torch.ops.dragon_jetfire.prequantized_linear_forward.default(*args)
 
 
 def jetfire_triton_linear(

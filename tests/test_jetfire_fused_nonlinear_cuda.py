@@ -1,0 +1,196 @@
+"""CUDA regression cases for the Jetfire nonlinear producers and rank-16 projection."""
+import os
+
+import pytest
+import torch
+from torch.nn import functional as F
+
+from library.quantization import (
+    JetfireTritonLinear,
+    apply_jetfire_to_training_model,
+    fused_norm_mod_quantize_block_int8_2d as norm,
+    fused_situ_glu_quantize_block_int8_2d as situ,
+    triton_quantize_block_int8_2d as quantize,
+)
+from library.quantization.jetfire_fused_wiring import invoke_jetfire_prequantized
+from networks.lora_modules.lora import LoRAModule
+
+
+pytestmark = pytest.mark.skipif(
+    os.environ.get("CUDA_VISIBLE_DEVICES") == "" or not torch.cuda.is_available()
+    or torch.cuda.get_device_capability()[0] < 8,
+    reason="Jetfire BF16 kernels require an assigned Ampere or newer CUDA device",
+)
+
+
+def _relative_error(actual, expected):
+    return (actual.float() - expected.float()).norm() / expected.float().norm().clamp_min(1e-12)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("width", [67, 2048, 3072, 3840, 4096, 6144])
+def test_centered_norm_and_all_gradients(dtype, width):
+    torch.manual_seed(2026)
+    values = torch.randn(2, 65, width, device="cuda") + torch.linspace(0, 10, 65, device="cuda")[:, None]
+    values[0, 0] = 10
+    if width % 2 == 0:
+        values[0, 1, 0::2] = 10 + 2**-10
+        values[0, 1, 1::2] = 10 - 2**-10
+    values[1, -1, -1] *= 100
+    source = values.to(dtype).requires_grad_()
+    weight, bias, scale, shift = (
+        torch.randn(*shape, device="cuda", requires_grad=True) for shape in ((width,), (width,), (2, width), (2, width))
+    )
+    targets = (source, weight, bias, scale, shift)
+    actual, codes, scales = norm(*targets, is_layernorm=True)
+    reference = F.layer_norm(source.float(), (width,), weight, bias, eps=1e-6)
+    expected = (reference * (1 + scale[:, None]) + shift[:, None]).to(dtype)
+    tolerance = 0.003 if dtype == torch.bfloat16 else 0.0002
+    assert _relative_error(actual, expected) < tolerance
+    packed = quantize(actual)
+    assert torch.equal(codes, packed.codes) and torch.equal(scales, packed.scales)
+    dy = torch.randn_like(source)
+    gradients = torch.autograd.grad(actual, targets, dy)
+    for grad, ref in zip(gradients, torch.autograd.grad(expected, targets, dy), strict=True):
+        assert _relative_error(grad, ref) < tolerance
+
+
+def test_packed_bf16_product_rounds_before_shift():
+    torch.manual_seed(8)
+    options = dict(device="cuda", dtype=torch.bfloat16)
+    source = torch.randn(1, 74, 256, **options)
+    weight = torch.randn(256, **options)
+    scale, shift = (torch.randn(2, 256, **options) for _ in range(2))
+    ids = (torch.arange(74, device="cuda") >= 30).int()
+    values = source.float()
+    normalized = values * torch.rsqrt(values.square().mean(-1, keepdim=True) + 1e-6)
+    expected = normalized.bfloat16() * weight * (1 + scale[ids]) + shift[ids]
+    packed = quantize(expected)
+    for write in (False, True):
+        result, codes, scales = norm(source, weight, scale=scale, shift=shift, sample_ids=ids,
+                                     rounding="input", write_fp=write)
+        if write:
+            torch.testing.assert_close(result, expected, atol=0, rtol=0)
+        assert torch.equal(scales, packed.scales) and torch.equal(codes, packed.codes)
+
+
+@pytest.mark.parametrize("compiled", [False, True])
+def test_modulated_layer_norm_constant_row(compiled):
+    options = dict(device="cuda", dtype=torch.bfloat16)
+    source = torch.full((37, 2048), 10.0, requires_grad=True, **options)
+    scale = torch.tensor([0.0625, 0.0], **options).repeat(1, 1024)
+    shift = torch.zeros_like(scale)
+    dy = torch.tensor([1.0625, 1.125], **options).repeat(37, 1024)
+
+    def forward(value):
+        return norm(value, scale=scale, shift=shift, is_layernorm=True, rounding="affine")[0]
+
+    run = torch.compile(forward, fullgraph=True) if compiled else forward
+    (dx,) = torch.autograd.grad(run(source), source, dy)
+    assert dx.count_nonzero() == 0
+
+
+@pytest.mark.parametrize("rows", [0, 67])
+def test_shift_only_gradient(rows):
+    source = torch.randn(2, rows, 65, device="cuda", dtype=torch.bfloat16)
+    shift = torch.randn(2, 1, 65, device="cuda", requires_grad=True)
+    scale = torch.zeros_like(shift)
+    result, _, _ = norm(source, scale=scale, shift=shift, write_fp=False)
+    dy = torch.randn_like(source)
+    (dshift,) = torch.autograd.grad(result, shift, dy)
+    torch.testing.assert_close(dshift, dy.float().sum(1, keepdim=True))
+
+
+@pytest.mark.parametrize("mode,dense", [("bidirectional_int8", False), ("forward_int8_backward_bf16", False),
+                                         ("forward_int8_backward_bf16", True)])
+def test_resident_prequantized_carrier(mode, dense, monkeypatch):
+    from library.quantization import jetfire_triton
+
+    options = dict(device="cuda", dtype=torch.bfloat16)
+    weight = torch.randn(96, 128, **options)
+    layer = JetfireTritonLinear(weight, mode=mode, weight_bf16_for_backward=weight if dense else None)
+    source = torch.randn(2, 37, 128, requires_grad=True, **options)
+    packed = quantize(source)
+    expected = layer(source)
+    dy = torch.randn(2, 37, 192, **options)[..., ::2]
+    (expected_grad,) = torch.autograd.grad(expected, source, dy)
+    carrier = torch.full_like(source, float("nan"), requires_grad=True)
+    with monkeypatch.context() as patch:
+        def unexpected_quantization(*args, **kwargs):
+            pytest.fail("Prequantized input was quantized again")
+
+        patch.setattr(jetfire_triton, "triton_quantize_block_int8_2d", unexpected_quantization)
+        actual = layer.forward_prequantized(carrier, packed.codes, packed.scales, "e8m0")
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    (grad,) = torch.autograd.grad(actual, carrier, dy)
+    torch.testing.assert_close(grad, expected_grad, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("width", [17, 64, 1025])
+def test_situ_column_tail(width):
+    from library.models.moss_image.triton_ops import fused_situ_glu
+
+    source = torch.randn(37, width * 2, dtype=torch.bfloat16, device="cuda", requires_grad=True)
+    output, codes, scales = situ(source)
+    expected = fused_situ_glu(source)
+    dy = torch.randn_like(output)
+    assert torch.equal(output, expected)
+    assert torch.equal(torch.autograd.grad(output, source, dy)[0], torch.autograd.grad(expected, source, dy)[0])
+    packed = quantize(expected)
+    assert torch.equal(codes, packed.codes) and torch.equal(scales, packed.scales)
+
+
+@pytest.mark.parametrize("leading", [(2, 37), (1, 1, 65, 1)])
+def test_bf16_rank16_up_and_noncontiguous_gradient(leading):
+    torch.manual_seed(2026)
+    base = torch.randn(*leading, 67, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    hidden = torch.randn(*leading, 16, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    master = torch.randn(67, 16, device="cuda", requires_grad=True)
+    targets = (base, hidden, master)
+    dy = torch.randn(*leading, 134, device="cuda", dtype=torch.bfloat16)[..., ::2]
+    for _ in range(2):
+        actual = torch.ops.dragon_jetfire._lora_up_add.default(base, hidden, master.bfloat16())
+        expected = base + F.linear(hidden, master.bfloat16())
+        assert torch.equal(actual, expected)
+        gradients = torch.autograd.grad(actual, targets, dy)
+        for grad, ref in zip(gradients, torch.autograd.grad(expected, targets, dy), strict=True):
+            torch.testing.assert_close(grad, ref, atol=0, rtol=0)
+        with torch.no_grad():
+            master.add_(gradients[-1], alpha=-0.01)
+
+
+def test_autocast_stacked_lora_and_timestep_mask(monkeypatch):
+    torch.manual_seed(17)
+    layer = torch.nn.Linear(128, 96, device="cuda", dtype=torch.bfloat16).requires_grad_(False)
+    adapters = []
+    for index in range(2):
+        adapter = LoRAModule(f"adapter_{index}", layer, 0.75, lora_dim=16, alpha=8).cuda()
+        adapter.apply_to()
+        with torch.no_grad():
+            adapter.lora_up.weight.normal_(std=0.02)
+            adapter._timestep_mask[..., ::2] = 0
+        adapters.append(adapter)
+    network = torch.nn.Module()
+    network.unet_loras = torch.nn.ModuleList(adapters)
+    apply_jetfire_to_training_model(torch.nn.Sequential(layer), network, scope="all", pack_device="cuda")
+    source = torch.randn(2, 37, 128, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    packed = quantize(source)
+    calls = []
+    operation = torch.ops.dragon_jetfire._lora_up_add
+    original = operation.default
+
+    def record(*args):
+        calls.append(args[0].shape)
+        return original(*args)
+
+    monkeypatch.setattr(operation, "default", record)
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        expected = layer(source)
+        actual = invoke_jetfire_prequantized(layer, source, packed.codes, packed.scales, "e8m0")
+    assert len(calls) == 2
+    assert torch.equal(actual, expected)
+    dy = torch.randn_like(actual)
+    targets = (source, *network.parameters())
+    gradients = torch.autograd.grad(actual, targets, dy)
+    for grad, ref in zip(gradients, torch.autograd.grad(expected, targets, dy), strict=True):
+        torch.testing.assert_close(grad, ref, atol=0, rtol=0)

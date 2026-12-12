@@ -200,6 +200,7 @@ class _Block(nn.Module):
         q, k, v = self._qkv(y)
         x = x + self.proj['o'](_attention(q, k, v, rope, self.heads)) * gate_a[:, None]
         if fused:
+            del y, q, k, v
             return x + moss_ffn(self, x, scale_f, shift_f, dtype, None) * gate_f[:, None]
         if use_norm:
             y = fused_rms_norm_mod(x, self.norm2.weight, scale_f, shift_f, dtype)
@@ -241,6 +242,7 @@ class _Block(nn.Module):
             dim=1,
         )
         if fused:
+            del y, q, k, v, attn_out, proj_o
             ffn_out = moss_ffn(self, x, scale_f, shift_f, dtype, sample_ids)
         elif use_norm:
             y = fused_rms_norm_mod(x, self.norm2.weight, scale_f, shift_f, dtype, sample_ids=sample_ids)

@@ -101,7 +101,12 @@ def invoke_jetfire_prequantized(module, x_fp, x_codes, x_scales, x_scale_format)
     else:
         result = module._jetfire_prequant_base_forward(x_fp, x_codes, x_scales, x_scale_format)
     for adapter in chain:
-        result = adapter.forward_with_base(x_fp, result)
+        if (result.is_cuda and result.ndim >= 2 and result.dtype == torch.bfloat16 and adapter.lora_dim == 16
+                and type(adapter.lora_up) is nn.Linear and not adapter._uses_fp32_compute()
+                and (not torch.is_autocast_enabled("cuda") or torch.get_autocast_dtype("cuda") == torch.bfloat16)):
+            result = adapter._forward_with_base(x_fp, result, up_add=torch.ops.dragon_jetfire._lora_up_add.default)
+        else:
+            result = adapter.forward_with_base(x_fp, result)
     return result
 
 
@@ -211,6 +216,7 @@ def moss_ffn(block, x, scale, shift, dtype, sample_ids):
 
     value = moss_norm(block, x, block.norm2, scale, shift, dtype, sample_ids, "mlp")
     combined = project(block.proj["ffn_up_gate"], value)
+    del value
     if block._jetfire_down_ok:
         hidden = fused_situ_glu_quantize_block_int8_2d(
             combined, scale_format=block._jetfire_scale_format, write_fp=block._jetfire_down_fp,

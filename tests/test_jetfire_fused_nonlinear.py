@@ -33,7 +33,7 @@ from networks.lora_modules.lora import LoRAModule
 
 
 _BOOL = (False, True)
-_WIDTHS = (2048, 3072, 4096, 6144, 8192, 16384)
+_WIDTHS = (2048, 3072, 3840, 4096, 6144, 8192, 16384)
 _FORMATS = ("e8m0", "fp32")
 _MODES = ("bidirectional_int8", "forward_int8_backward_bf16")
 _PRODUCERS = ("gelu", "gelu_tanh", "swiglu", "situ_glu", "rms", "layer")
@@ -297,6 +297,23 @@ def test_fp16_master_lora(fp32):
     torch.testing.assert_close(output, expected, atol=0, rtol=0)
     _assert_grads(torch.autograd.grad(output.sum(), targets), torch.autograd.grad(expected.sum(), targets),
                   atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("leading", [(2, 37), (1, 1, 65, 1)])
+@pytest.mark.parametrize("train_hidden,train_weight", [(True, True), (True, False), (False, True)])
+def test_rank16_up_add(leading, train_hidden, train_weight):
+    base = torch.randn(*leading, 67, dtype=torch.bfloat16, requires_grad=True)
+    hidden = torch.randn(*leading, 16, dtype=torch.bfloat16, requires_grad=train_hidden)
+    weight = torch.randn(67, 16, dtype=torch.bfloat16, requires_grad=train_weight)
+    targets = tuple(value for value in (base, hidden, weight) if value.requires_grad)
+    actual = torch.ops.dragon_jetfire._lora_up_add.default(base, hidden, weight)
+    expected = base + F.linear(hidden, weight)
+    dy = torch.randn(*leading, 134, dtype=torch.bfloat16)[..., ::2]
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    _assert_grads(torch.autograd.grad(actual, targets, dy), torch.autograd.grad(expected, targets, dy),
+                  atol=0, rtol=0)
+    with pytest.raises(ValueError, match="rank-16"):
+        torch.ops.dragon_jetfire._lora_up_add.default(base, hidden[..., :8], weight)
 
 
 @pytest.mark.parametrize("packed", _BOOL)
@@ -672,11 +689,12 @@ def assemble():
 
     resources = {}
 
-    def compile_kernel(kernel, constants, *, absent=()):
+    def compile_kernel(kernel, constants, *, absent=(), warps=4, types=None, aligned=()):
         pointer_types = {
             "Q": "*i8", "S": "*u8" if constants.get("IS_E8M0") else "*fp32", "SAMPLE_IDS": "*i32",
             "RSTD": "*fp32", "MEAN": "*fp32", "DW": "*fp32", "DB": "*fp32", "DSCALE": "*fp32", "DSHIFT": "*fp32",
-            "M": "i32", "K": "i32", "D": "i32", "SEQ_LEN": "i32", "NUMEL": "i32", "EPS": "fp32",
+            "M": "i32", "N": "i32", "K": "i32", "D": "i32", "SEQ_LEN": "i32", "NUMEL": "i32", "EPS": "fp32",
+            **(types or {}),
         }
         constexprs = {**constants, **dict.fromkeys(absent)}
         if "ROUND_INPUT" in kernel.arg_names:
@@ -688,12 +706,14 @@ def assemble():
         }
         attrs = {
             (index,): [["tt.divisibility", 16]]
-            for index, dtype in enumerate(signature.values()) if dtype.startswith("*")
+            for index, (name, dtype) in enumerate(signature.items()) if dtype.startswith("*") or name in aligned
         }
         compiled = triton_compile(
             ASTSource(kernel, signature, constexprs=constexprs, attrs=attrs),
             target=GPUTarget("cuda", 86, 32),
-            options={"num_warps": 4, "ptx_options": "--warn-on-spills --warning-as-error",
+            options={"num_warps": warps, "ptx_options": "--warn-on-spills --warning-as-error",
+                     "enable_fp_fusion": not (constants.get("ROUND_INPUT") or constants.get("ROUND_AFFINE"))
+                     if "WRITE_FP" in constants else True,
                      "debug": constants.get("CHECK_FINITE", False)},
         )
         ptx = compiled.asm["ptx"]
@@ -719,9 +739,19 @@ def test_sm86_elementwise(assemble, kind):
     forward = getattr(kernels, f"_fused_{kind}_quantize_block_int8_2d_kernel")
     backward = getattr(kernels, f"_fused_{kind}_bwd_kernel")
     for options in ({"APPROX_TANH": True}, {"APPROX_TANH": False}) if kind == "gelu" else ({},):
-        assemble(backward, dict(options, BLOCK=256))
+        for shape in ({"K": 8192}, {"K": 67}) if kind == "situ_glu" else ({},):
+            assemble(backward, dict(options, **shape, BLOCK=1024))
         for e8m0, write in itertools.product(_BOOL, repeat=2):
-            assemble(forward, dict(options, ROW_TILES=1, COL_TILES=2, IS_E8M0=e8m0, WRITE_FP=write, CHECK_FINITE=False))
+            flags = dict(options, ROW_TILES=1, COL_TILES=4, IS_E8M0=e8m0, WRITE_FP=write, CHECK_FINITE=False)
+            assemble(forward, flags, warps=8)
+            assemble(forward, flags, warps=8, aligned=("K",))
+
+
+def test_sm86_rank16_up_add(assemble):
+    from library.quantization._jetfire_fused_nonlinear_kernels import _lora_up_add_kernel
+
+    for aligned in ((), ("N",), ("M", "N")):
+        assemble(_lora_up_add_kernel, dict(BLOCK_M=64, BLOCK_N=64), aligned=aligned)
 
 
 @pytest.mark.parametrize("width", _WIDTHS)
@@ -730,13 +760,15 @@ def test_sm86_norm_forward(assemble, width):
 
     configs = [
         dict(
-            D=width, BLOCK_K=64, IS_LAYERNORM=layernorm, HAS_WEIGHT=weight, HAS_BIAS=weight,
+            D=width, BLOCK_K=128, IS_LAYERNORM=layernorm, HAS_WEIGHT=weight, HAS_BIAS=weight,
             HAS_MOD=mod, HAS_SAMPLE_IDS=packed, WRITE_FP=write, IS_E8M0=True, CHECK_FINITE=False,
         )
         for layernorm, weight, mod, packed, write in itertools.product(_BOOL, repeat=5)
+        if mod or not packed
     ]
     with ThreadPoolExecutor(max_workers=4) as pool:
-        list(pool.map(lambda options: assemble(kernels._fused_norm_mod_quantize_block_int8_2d_kernel, options), configs))
+        kernel = kernels._fused_norm_mod_quantize_block_int8_2d_kernel
+        list(pool.map(lambda options: assemble(kernel, options, warps=8), configs))
 
 
 @pytest.mark.parametrize("block_k", [64, 128])
@@ -747,9 +779,19 @@ def test_sm86_norm_streaming(assemble, block_k):
         common = dict(BLOCK_K=block_k, IS_LAYERNORM=layernorm, HAS_WEIGHT=True, HAS_MOD=True, HAS_SAMPLE_IDS=packed)
         for e8m0 in _BOOL:
             constants = dict(common, HAS_BIAS=True, WRITE_FP=True, IS_E8M0=e8m0, CHECK_FINITE=False)
-            assemble(kernels._fused_norm_mod_quantize_block_int8_2d_kernel, constants)
+            assemble(kernels._fused_norm_mod_quantize_block_int8_2d_kernel, constants, warps=8)
         assemble(kernels._fused_norm_mod_bwd_dx_kernel, common)
-        assemble(kernels._fused_norm_mod_bwd_params_kernel, dict(common, HAS_BIAS=True))
+        assemble(kernels._fused_norm_mod_bwd_params_kernel, dict(common, HAS_BIAS=True, ROW_BLOCK=16))
+
+
+@pytest.mark.parametrize("width", [2048, 3072, 3840, 4096])
+def test_sm86_persistent_dx(assemble, width):
+    from library.quantization._jetfire_fused_nonlinear_kernels import _norm_mod_bwd_row_kernel
+
+    for layernorm, packed, warps in itertools.product(_BOOL, _BOOL, (4, 8)):
+        flags = dict(D=width, BLOCK_D=1 << (width - 1).bit_length(), IS_LAYERNORM=layernorm,
+                     HAS_WEIGHT=True, HAS_MOD=True, HAS_SAMPLE_IDS=packed, ROUND_INPUT=not layernorm)
+        assemble(_norm_mod_bwd_row_kernel, flags, warps=warps, types={"SAMPLE_IDS": "*i64"})
 
 
 @pytest.mark.parametrize("family", ["anima", "moss", "moss_packed", "krea2"])
@@ -758,14 +800,22 @@ def test_sm86_actual_norm_signatures(assemble, family):
 
     layernorm, packed = family == "anima", family == "moss_packed"
     flags = dict(
-        BLOCK_K=64, IS_LAYERNORM=layernorm, HAS_WEIGHT=not layernorm, HAS_MOD=True, HAS_SAMPLE_IDS=packed,
+        IS_LAYERNORM=layernorm, HAS_WEIGHT=not layernorm, HAS_MOD=True, HAS_SAMPLE_IDS=packed,
         ROUND_INPUT=family.startswith("moss"), ROUND_AFFINE=not family.startswith("moss"),
     )
     absent = ([] if packed else ["SAMPLE_IDS"]) + (["WEIGHT"] if layernorm else [])
+    types = {"WEIGHT": "*fp32"} if family == "krea2" else {}
     for write in _BOOL:
         assemble(kernels._fused_norm_mod_quantize_block_int8_2d_kernel,
-                 dict(flags, HAS_BIAS=False, IS_E8M0=True, WRITE_FP=write, CHECK_FINITE=False), absent=absent + ["BIAS"])
+                 dict(flags, BLOCK_K=128, HAS_BIAS=False, IS_E8M0=True, WRITE_FP=write, CHECK_FINITE=False),
+                 absent=absent + ["BIAS"], types=types, aligned=("D",), warps=8)
     absent += [] if layernorm else ["MEAN"]
-    assemble(kernels._fused_norm_mod_bwd_dx_kernel, flags, absent=absent)
-    assemble(kernels._fused_norm_mod_bwd_params_kernel, dict(flags, HAS_BIAS=False),
-             absent=absent + ["BIAS", "DW", "DB"])
+    if family == "krea2":
+        assemble(kernels._fused_norm_mod_bwd_dx_kernel, dict(flags, BLOCK_K=128), absent=absent, types=types)
+    else:
+        assemble(kernels._norm_mod_bwd_row_kernel, dict(flags, BLOCK_D=2048 if layernorm else 4096),
+                 absent=absent, aligned=("D",))
+    params = dict(flags, HAS_BIAS=False, BLOCK_K=64, ROW_BLOCK=16 if packed else 64)
+    assemble(kernels._fused_norm_mod_bwd_params_kernel, params, absent=absent + ["BIAS", "DW", "DB"], types=types)
+    assemble(kernels._fused_norm_mod_bwd_params_kernel, dict(params, HAS_WEIGHT=True, HAS_BIAS=True),
+             types=types, aligned=("D",))

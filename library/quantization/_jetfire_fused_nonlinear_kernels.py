@@ -98,13 +98,14 @@ def _fused_situ_glu_quantize_block_int8_2d_kernel(
 
 
 @triton.jit
-def _fused_situ_glu_bwd_kernel(X, DY, DX, NUMEL, K, BLOCK: tl.constexpr):
-    offsets = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
-    mask = offsets < NUMEL
-    base = offsets + offsets // K * K
+def _fused_situ_glu_bwd_kernel(X, DY, DX, K: tl.constexpr, BLOCK: tl.constexpr):
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    mask = cols < K
+    base = row * (2 * K) + cols
     hidden = tl.load(X + base, mask, other=0).to(tl.float32)
     gate = tl.load(X + base + K, mask, other=0).to(tl.float32)
-    grad = tl.load(DY + offsets, mask, other=0).to(tl.float32)
+    grad = tl.load(DY + row * K + cols, mask, other=0).to(tl.float32)
     tg = libdevice.tanh(gate / 4.0)
     th = libdevice.tanh(hidden / 25.0)
     sigmoid = tl.sigmoid(gate)
@@ -117,20 +118,19 @@ def _fused_situ_glu_bwd_kernel(X, DY, DX, NUMEL, K, BLOCK: tl.constexpr):
 @triton.jit
 def _row_stats(X, rows, M, D, EPS, IS_LAYERNORM: tl.constexpr, BLOCK_K: tl.constexpr):
     mean = tl.full((32,), 0.0, tl.float32)
-    if IS_LAYERNORM:
-        for start in tl.range(0, D, BLOCK_K, num_stages=1):
-            cols = start + tl.arange(0, BLOCK_K)
-            mask = (rows[:, None] < M) & (cols[None, :] < D)
-            values = tl.load(X + rows[:, None] * D + cols[None, :], mask, other=0).to(tl.float32)
-            mean += tl.sum(values, 1)
-        mean = mean / D
     squares = tl.full((32,), 0.0, tl.float32)
     for start in tl.range(0, D, BLOCK_K, num_stages=1):
         cols = start + tl.arange(0, BLOCK_K)
         mask = (rows[:, None] < M) & (cols[None, :] < D)
         values = tl.load(X + rows[:, None] * D + cols[None, :], mask, other=0).to(tl.float32)
         if IS_LAYERNORM:
-            values = tl.where(mask, values - mean[:, None], 0.0)
+            count = tl.minimum(BLOCK_K, D - start)
+            tile_mean = tl.sum(values, 1) / count
+            values = tl.where(mask, values - tile_mean[:, None], 0.0)
+            delta = tile_mean - mean
+            fraction = count.to(tl.float32) / (start + count)
+            mean += delta * fraction
+            squares += delta * delta * (start * fraction)
         squares += tl.sum(values * values, 1)
     return mean, tl.rsqrt(squares / D + EPS)
 
@@ -208,17 +208,63 @@ def _fused_norm_mod_quantize_block_int8_2d_kernel(
 
 
 @triton.jit
+def _mod_grad(grad, factor, DY, SCALE, ROUND: tl.constexpr):
+    result = grad * factor
+    if ROUND and DY.dtype.element_ty == SCALE.dtype.element_ty:
+        result = result.to(DY.dtype.element_ty).to(tl.float32)
+    return result
+
+
+@triton.jit
 def _norm_backward_tile(X, DY, WEIGHT, SCALE, rows, cols, mod_rows, mean, rstd, M, D,
-                        HAS_WEIGHT: tl.constexpr, HAS_MOD: tl.constexpr, ROUND: tl.constexpr):
+                        HAS_WEIGHT: tl.constexpr, HAS_MOD: tl.constexpr,
+                        ROUND_INPUT: tl.constexpr, ROUND_AFFINE: tl.constexpr):
     mask = (rows[:, None] < M) & (cols[None, :] < D)
     indices = rows[:, None] * D + cols[None, :]
     values = tl.load(X + indices, mask, other=0).to(tl.float32)
     grad = tl.load(DY + indices, mask, other=0).to(tl.float32)
     if HAS_MOD:
-        grad *= _mod_factor(SCALE, mod_rows[:, None] * D + cols[None, :], mask, ROUND)
+        factor = _mod_factor(SCALE, mod_rows[:, None] * D + cols[None, :], mask, ROUND_INPUT or ROUND_AFFINE)
+        grad = _mod_grad(grad, factor, DY, SCALE, ROUND_INPUT or ROUND_AFFINE)
     if HAS_WEIGHT:
         grad *= tl.load(WEIGHT + cols, cols < D, other=0).to(tl.float32)[None, :]
+    if ROUND_INPUT:
+        grad = grad.to(X.dtype.element_ty).to(tl.float32)
     return (values - mean[:, None]) * rstd[:, None], grad
+
+
+@triton.jit
+def _norm_dx(X, normalized, grad, dot, total, rstd, ROUND_RMS: tl.constexpr):
+    if ROUND_RMS:
+        direct = (grad * rstd[:, None]).to(X.dtype.element_ty)
+        correction = (normalized * dot[:, None] * rstd[:, None]).to(X.dtype.element_ty)
+        return direct - correction
+    else:
+        return (grad - total[:, None] - normalized * dot[:, None]) * rstd[:, None]
+
+
+@triton.jit
+def _norm_mod_bwd_row_kernel(
+    X, DY, WEIGHT, SCALE, SAMPLE_IDS, RSTD, MEAN, DX, M, D, SEQ_LEN,
+    BLOCK_D: tl.constexpr, IS_LAYERNORM: tl.constexpr, HAS_WEIGHT: tl.constexpr,
+    HAS_MOD: tl.constexpr, HAS_SAMPLE_IDS: tl.constexpr,
+    ROUND_INPUT: tl.constexpr = False, ROUND_AFFINE: tl.constexpr = False,
+):
+    rows = tl.program_id(0).to(tl.int64) + tl.arange(0, 1)
+    cols = tl.arange(0, BLOCK_D)
+    mean = tl.full((1,), 0.0, tl.float32)
+    if IS_LAYERNORM:
+        mean = tl.load(MEAN + rows)
+    rstd = tl.load(RSTD + rows)
+    mod_rows = _mod_rows(SAMPLE_IDS, rows, M, SEQ_LEN, HAS_SAMPLE_IDS)
+    normalized, grad = _norm_backward_tile(X, DY, WEIGHT, SCALE, rows, cols, mod_rows, mean, rstd, M, D,
+                                           HAS_WEIGHT, HAS_MOD, ROUND_INPUT, ROUND_AFFINE)
+    dot = tl.sum(normalized * grad, 1) / D
+    total = tl.full((1,), 0.0, tl.float32)
+    if IS_LAYERNORM:
+        total = tl.sum(grad, 1) / D
+    dx = _norm_dx(X, normalized, grad, dot, total, rstd, ROUND_INPUT and not IS_LAYERNORM)
+    tl.store(DX + rows[:, None] * D + cols[None, :], dx, cols[None, :] < D)
 
 
 @triton.jit
@@ -239,7 +285,7 @@ def _fused_norm_mod_bwd_dx_kernel(
     for start in tl.range(0, D, BLOCK_K, num_stages=1):
         cols = start + tl.arange(0, BLOCK_K)
         normalized, grad = _norm_backward_tile(X, DY, WEIGHT, SCALE, rows, cols, mod_rows, mean, rstd, M, D,
-                                               HAS_WEIGHT, HAS_MOD, ROUND_INPUT or ROUND_AFFINE)
+                                               HAS_WEIGHT, HAS_MOD, ROUND_INPUT, ROUND_AFFINE)
         dot += tl.sum(normalized * grad, 1)
         if IS_LAYERNORM:
             total += tl.sum(grad, 1)
@@ -248,13 +294,8 @@ def _fused_norm_mod_bwd_dx_kernel(
     for start in tl.range(0, D, BLOCK_K, num_stages=1):
         cols = start + tl.arange(0, BLOCK_K)
         normalized, grad = _norm_backward_tile(X, DY, WEIGHT, SCALE, rows, cols, mod_rows, mean, rstd, M, D,
-                                               HAS_WEIGHT, HAS_MOD, ROUND_INPUT or ROUND_AFFINE)
-        if ROUND_INPUT and not IS_LAYERNORM:
-            direct = (grad * rstd[:, None]).to(X.dtype.element_ty)
-            correction = (normalized * dot[:, None] * rstd[:, None]).to(X.dtype.element_ty)
-            dx = direct - correction
-        else:
-            dx = (grad - total[:, None] - normalized * dot[:, None]) * rstd[:, None]
+                                               HAS_WEIGHT, HAS_MOD, ROUND_INPUT, ROUND_AFFINE)
+        dx = _norm_dx(X, normalized, grad, dot, total, rstd, ROUND_INPUT and not IS_LAYERNORM)
         tl.store(DX + rows[:, None] * D + cols[None, :], dx, (rows[:, None] < M) & (cols[None, :] < D))
 
 
@@ -264,16 +305,17 @@ def _fused_norm_mod_bwd_params_kernel(
     BLOCK_K: tl.constexpr, IS_LAYERNORM: tl.constexpr, HAS_WEIGHT: tl.constexpr, HAS_BIAS: tl.constexpr,
     HAS_MOD: tl.constexpr, HAS_SAMPLE_IDS: tl.constexpr,
     ROUND_INPUT: tl.constexpr = False, ROUND_AFFINE: tl.constexpr = False,
+    ROW_BLOCK: tl.constexpr = 64,
 ):
     tile = tl.program_id(0)
     if HAS_MOD and not HAS_SAMPLE_IDS:
-        per_sample = tl.cdiv(SEQ_LEN, 16)
+        per_sample = tl.cdiv(SEQ_LEN, ROW_BLOCK)
         sample = (tile // per_sample).to(tl.int64)
-        positions = tile % per_sample * 16 + tl.arange(0, 16)
+        positions = tile % per_sample * ROW_BLOCK + tl.arange(0, ROW_BLOCK)
         rows = sample * SEQ_LEN + positions
         valid = positions < SEQ_LEN
     else:
-        rows = tile.to(tl.int64) * 16 + tl.arange(0, 16)
+        rows = tile.to(tl.int64) * ROW_BLOCK + tl.arange(0, ROW_BLOCK)
         valid = rows < M
     cols = tl.program_id(1) * BLOCK_K + tl.arange(0, BLOCK_K)
     mask = valid[:, None] & (cols[None, :] < D)
@@ -291,22 +333,38 @@ def _fused_norm_mod_bwd_params_kernel(
             mod_idx = sample * D + cols
         if DSCALE is not None:
             affine = _affine(norm, X, WEIGHT, BIAS, cols, D, HAS_WEIGHT, HAS_BIAS, ROUND_INPUT, ROUND_AFFINE)
+            product = _round_product(grad * affine, X, WEIGHT, DY, HAS_WEIGHT, ROUND_INPUT, ROUND_AFFINE)
             if HAS_SAMPLE_IDS:
-                tl.atomic_add(DSCALE + mod_idx, grad * affine, mask, sem="relaxed")
+                tl.atomic_add(DSCALE + mod_idx, product, mask, sem="relaxed")
             else:
-                tl.atomic_add(DSCALE + mod_idx, tl.sum(grad * affine, 0), cols < D, sem="relaxed")
+                tl.atomic_add(DSCALE + mod_idx, tl.sum(product, 0), cols < D, sem="relaxed")
         if DSHIFT is not None:
             if HAS_SAMPLE_IDS:
                 tl.atomic_add(DSHIFT + mod_idx, grad, mask, sem="relaxed")
             else:
                 tl.atomic_add(DSHIFT + mod_idx, tl.sum(grad, 0), cols < D, sem="relaxed")
         if HAS_SAMPLE_IDS:
-            grad *= _mod_factor(SCALE, mod_idx, mask, ROUND_INPUT or ROUND_AFFINE)
+            factor = _mod_factor(SCALE, mod_idx, mask, ROUND_INPUT or ROUND_AFFINE)
         else:
-            grad *= _mod_factor(SCALE, mod_idx, cols < D, ROUND_INPUT or ROUND_AFFINE)[None, :]
+            factor = _mod_factor(SCALE, mod_idx, cols < D, ROUND_INPUT or ROUND_AFFINE)[None, :]
+        grad = _mod_grad(grad, factor, DY, SCALE, ROUND_INPUT or ROUND_AFFINE)
     if DW is not None:
         if ROUND_INPUT:
             norm = norm.to(X.dtype.element_ty).to(tl.float32)
         tl.atomic_add(DW + cols, tl.sum(grad * norm, 0), cols < D, sem="relaxed")
     if DB is not None:
         tl.atomic_add(DB + cols, tl.sum(grad, 0), cols < D, sem="relaxed")
+
+
+@triton.jit
+def _lora_up_add_kernel(BASE, HIDDEN, WEIGHT, OUTPUT, M, N, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
+    rows = tl.program_id(1) * BLOCK_M + tl.arange(0, BLOCK_M)
+    cols = tl.program_id(0) * BLOCK_N + tl.arange(0, BLOCK_N)
+    rank = tl.arange(0, 16)
+    offsets = rows[:, None].to(tl.int64) * N + cols[None, :]
+    mask = (rows[:, None] < M) & (cols[None, :] < N)
+    base = tl.load(BASE + offsets, mask, other=0)
+    hidden = tl.load(HIDDEN + rows[:, None] * 16 + rank[None, :], rows[:, None] < M, other=0)
+    weight = tl.load(WEIGHT + cols[:, None] * 16 + rank[None, :], cols[:, None] < N, other=0)
+    delta = tl.dot(hidden, tl.trans(weight)).to(tl.bfloat16)
+    tl.store(OUTPUT + offsets, base + delta, mask)
