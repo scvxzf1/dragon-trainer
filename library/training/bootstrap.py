@@ -797,6 +797,19 @@ class TrainingBootstrap:
         # (apply_to/load/grad-ckpt/fp32 residual) and before compile_blocks.
         self.maybe_apply_convrot_base(args, network, unet=unet)
         self.maybe_apply_jetfire_base(args, network, unet=unet, accelerator=accelerator)
+        qtip_family = getattr(unet, "_qtip_family", None)
+        if qtip_family is not None:
+            qcfg = getattr(unet, "_qtip_config", None)
+            qaqlora = getattr(unet, "_qtip_aqlora", None) or {}
+            logger.info(
+                "[qtip] family=%s policy=%s bits=%s L=%s quantized=%s kept_bf16=%s",
+                qtip_family,
+                getattr(unet, "_qtip_policy", None),
+                getattr(qcfg, "bits", None),
+                getattr(qcfg, "L", None),
+                qaqlora.get("quantized_count"),
+                qaqlora.get("kept_bf16_count"),
+            )
 
         target_dev = getattr(accelerator, "device", None)
 

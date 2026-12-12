@@ -74,7 +74,9 @@ def collect_lora_target_candidates(
                 module = root_module
 
             for child_name, child_module in module.named_modules():
-                is_linear = isinstance(child_module, torch.nn.Linear)
+                is_linear = isinstance(child_module, torch.nn.Linear) or bool(
+                    getattr(child_module, "_is_lora_linear_target", False)
+                )
                 is_conv2d = isinstance(child_module, torch.nn.Conv2d)
                 is_conv2d_1x1 = is_conv2d and child_module.kernel_size == (1, 1)
 

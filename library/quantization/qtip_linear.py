@@ -18,6 +18,8 @@ from .qtip_trellis import (
 class QtipReferenceLinear(nn.Module):
     """Keep only packed transitions, FP32 scales and optional frozen bias as buffers."""
 
+    _is_lora_linear_target: bool = True
+
     def __init__(self, qweight: QtipTrellisTensor, bias: torch.Tensor | None = None) -> None:
         super().__init__()
         self.out_features, self.in_features = qweight.shape

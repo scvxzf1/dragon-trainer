@@ -68,6 +68,7 @@ def load_krea2_dit(
         raise FileNotFoundError(f"NF4 权重不存在: {resolved_nf4_path}")
 
     from library.quantization.format import inspect_mixed_nf4
+    from library.quantization.qtip_format import inspect_qtip_checkpoint
 
     if inspect_mixed_nf4(dit_path, family="krea2_raw") is not None:
         from library.quantization.mixed_nf4 import load_mixed_nf4_into
@@ -81,6 +82,21 @@ def load_krea2_dit(
             model = SingleStreamDiT(config)
         load_mixed_nf4_into(model, dit_path, family="krea2_raw",
                             dtype=mixed_dtype, device=device)
+        if eval:
+            model.eval()
+        return model
+
+    if inspect_qtip_checkpoint(dit_path, family="krea2_raw") is not None:
+        from library.quantization.qtip_checkpoint import load_qtip_into
+
+        if nf4 or resolved_nf4_path:
+            raise ValueError("QTIP 1MAD checkpoint cannot be combined with online NF4 or nf4_path")
+        qtip_dtype = torch.bfloat16 if dtype is None else dtype
+        if qtip_dtype != torch.bfloat16:
+            raise ValueError("QTIP 1MAD checkpoint requires BF16 compute")
+        with torch.device("meta"):
+            model = SingleStreamDiT(config)
+        load_qtip_into(model, dit_path, family="krea2_raw", dtype=qtip_dtype, device=device)
         if eval:
             model.eval()
         return model

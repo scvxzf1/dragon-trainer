@@ -553,6 +553,61 @@ def _loads_mixed_nf4_weights(config: Mapping[str, Any] | object, family: str) ->
         return False
 
 
+def _inspect_qtip_weights_manifest(config: Mapping[str, Any] | object) -> dict | None:
+    path = _get(config, "pretrained_model_name_or_path", None)
+    if not path:
+        return None
+    from safetensors import SafetensorError
+
+    try:
+        from library.quantization.qtip_format import inspect_qtip_checkpoint
+
+        return inspect_qtip_checkpoint(str(path), family=None)
+    except (OSError, ValueError, SafetensorError):
+        return None
+
+
+def _check_qtip_checkpoint_compat(
+    out: _CompatBuilder,
+    config: Mapping[str, Any] | object,
+    spec: ModelFamilySpec,
+) -> None:
+    manifest = _inspect_qtip_weights_manifest(config)
+    if manifest is None:
+        return
+    if manifest["family"] != spec.name:
+        out.error(
+            "qtip_family_mismatch",
+            "pretrained_model_name_or_path",
+            f"QTIP 1MAD checkpoint belongs to family={manifest['family']!r}, "
+            f"not {spec.name!r}.",
+        )
+        return
+    from library.quantization.qtip_format import QTIP_RUNTIME_FAMILIES
+    from library.quantization.training import qtip_training_errors
+
+    if spec.name not in QTIP_RUNTIME_FAMILIES:
+        out.error(
+            "qtip_unsupported_family",
+            "pretrained_model_name_or_path",
+            f"{spec.display_name} does not support pre-quantized QTIP 1MAD training weights yet.",
+        )
+        return
+    errors = qtip_training_errors(spec.name, config)
+    if errors:
+        field = (
+            "base_compute"
+            if str(_get(config, "base_compute", "bf16") or "bf16").strip().lower() != "bf16"
+            else "pretrained_model_name_or_path"
+        )
+        out.error(
+            "qtip_training_contract",
+            field,
+            f"{spec.display_name} pre-quantized QTIP 1MAD weights require: "
+            + "; ".join(errors) + ".",
+        )
+
+
 def _check_family_base_compute(
     out: _CompatBuilder,
     config: Mapping[str, Any] | object,
@@ -1689,6 +1744,7 @@ def check_training_compat(
         block_swap_enabled=block_swap_enabled, transfer_dtype=block_swap_transfer_dtype,
         torch_compile=torch_compile,
     )
+    _check_qtip_checkpoint_compat(out, config, family_spec)
     if family_spec.name == "anima" and nf4_active:
         out.error(
             "anima_base_compute_nf4",
