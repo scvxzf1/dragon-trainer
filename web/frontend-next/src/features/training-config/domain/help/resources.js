@@ -304,7 +304,8 @@ export const FIELD_HELP_RESOURCES_ZH = {
       },
     ],
     constraints: [
-      '运行期 nf4 仅限 Krea-2，ConvRot 仅限 Anima / Krea-2；预量化 mixed-NF4 权重必须使用 base_compute=bf16。',
+      '运行期 nf4 仅限 Krea-2，ConvRot 仅限 Anima / Krea-2；预量化 mixed-NF4 与 QTIP 1MAD 权重均须保持 base_compute=bf16（不要改选 nf4）。',
+      { text: '离线 QTIP 1MAD 预量化权重（python tasks.py convert-qtip 导出）当前仅开放 Krea-2，要求 base_compute=bf16、mixed_precision=bf16、blocks_to_swap=0、torch_compile=false 与 plain LoRA。', families: ['krea2_raw'] },
       'Jetfire 面向全部五个模型族（目标 sm80+），与 DoRA 和 PP v0 互斥。',
       '普通 blocks_to_swap 已通过 BlockSwapManagedTensor 搬运打包权重，须用 block_swap_transfer_dtype=bf16，不支持 int8 或 fp8。',
       { text: '常驻 Jetfire 层的 custom_op 已在 Anima 上实测 torch_compile 零图断，预热后较 eager 提速；交换层不走该路径。', families: ['anima'] },

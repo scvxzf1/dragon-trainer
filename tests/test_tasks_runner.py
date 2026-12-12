@@ -355,3 +355,32 @@ def test_tasks_main_forwards_non_uppercase_inline_env_tokens(monkeypatch) -> Non
     assert "Mixed_KEY" not in os.environ
     assert "1BAD" not in os.environ
     assert calls == [["method=lora", "Mixed_KEY=value", "1BAD=value"]]
+
+
+def test_tasks_main_lists_convert_qtip_and_forwards_flags(monkeypatch, capsys) -> None:
+    monkeypatch.setattr(sys, "argv", ["tasks.py", "--help"])
+    with pytest.raises(SystemExit) as exc:
+        tasks.main()
+    assert exc.value.code == 0
+    assert "convert-qtip" in capsys.readouterr().out
+
+    commands: list[list[str]] = []
+    monkeypatch.setattr(tasks.utilities, "run", lambda value: commands.append(value))
+    tasks.utilities.cmd_convert_qtip(["--", "--family", "krea2_raw", "--plan-only"])
+    tasks.utilities.cmd_convert_qtip(["--verify-only", "--output", "model.safetensors"])
+    assert commands == [
+        [
+            tasks.utilities.PY,
+            "scripts/quantization/convert_qtip_1mad.py",
+            "--family",
+            "krea2_raw",
+            "--plan-only",
+        ],
+        [
+            tasks.utilities.PY,
+            "scripts/quantization/convert_qtip_1mad.py",
+            "--verify-only",
+            "--output",
+            "model.safetensors",
+        ],
+    ]

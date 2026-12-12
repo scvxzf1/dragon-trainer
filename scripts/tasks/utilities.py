@@ -416,3 +416,14 @@ def cmd_moss_tier_hot(extra):
     if extra and extra[0] == "--":
         extra = extra[1:]
     run([PY, "-m", "bench.moss_tier_hot.run_matrix", *extra])
+
+
+def cmd_convert_qtip(extra):
+    """Convert a local BF16 DiT safetensors to canonical QTIP 1MAD x AQLoRA v2.
+
+    Currently supports ``krea2_raw`` (4-bit L10 / 3-bit L8). Supports
+    ``--plan-only`` and ``--verify-only``; run with ``-- --help`` for all flags.
+    """
+    if extra and extra[0] == "--":
+        extra = extra[1:]
+    run([PY, "scripts/quantization/convert_qtip_1mad.py", *extra])
