@@ -302,6 +302,30 @@ def test_bootstrap_applies_jetfire_on_cpu(caplog, family):
     assert not model.blocks[0].attn.weight.requires_grad
     assert all(parameter.requires_grad for parameter in network.parameters())
     assert "[jetfire]" in caplog.text and "lora_patched=2 module_replaced=2" in caplog.text
+    assert "stochastic_rounding=False fused_nonlinear=False fused_modules=0 fused_producers=0 fused_write_fp=0" in caplog.text
+
+
+def test_apply_jetfire_fused_nonlinear_summary_and_log(caplog):
+    from library.anima.models import GPT2FeedForward
+
+    def build_model():
+        return nn.ModuleDict({"blocks": nn.ModuleList([GPT2FeedForward(32, 64)])}).requires_grad_(False)
+
+    disabled_summary = apply_jetfire_to_training_model(build_model(), nn.Module(), pack_device="cpu")
+    assert (
+        disabled_summary.fused_nonlinear_modules,
+        disabled_summary.fused_nonlinear_producers,
+        disabled_summary.fused_nonlinear_write_fp,
+    ) == (0, 0, 0)
+
+    fused_model = build_model()
+    args = SimpleNamespace(
+        base_compute="w8a8_jetfire", model_family="anima",
+        jetfire_stochastic_rounding=True, jetfire_fused_nonlinear=True,
+    )
+    with caplog.at_level("INFO", logger="library.training.bootstrap"):
+        assert TrainingBootstrap.maybe_apply_jetfire_base(args, nn.Module(), unet=fused_model)
+    assert "stochastic_rounding=True fused_nonlinear=True fused_modules=1 fused_producers=1 fused_write_fp=0" in caplog.text
 
 
 def test_bootstrap_create_and_apply_warm_started_network_on_cpu(tmp_path):

@@ -22,7 +22,7 @@ python tasks.py lora --base_compute w8a8_jetfire \
 | `--jetfire_scope` | `main_blocks` | 在 `blocks` / `layers` / `transformer_blocks` / `single_blocks` / `double_blocks` 中选择冻结 Linear，跳过 norm、embed、time、final、head、adaln 与调制层；`mlp` 进一步只选 MLP 投影（含 MOSS-Image 的 `ffn_up_gate` / `ffn_down`）；`all` 扩展到主干之外的合格 Linear |
 | `--jetfire_backward_scale` | `fp32` | `e8m0` 可用于双向 INT8 的梯度 scale；前向 scale 按 E8M0 打包 |
 | `--jetfire_stochastic_rounding` | `false` | 仅对 `bidirectional_int8` 反向 `dY` 量化启用 Philox 随机舍入；前向 `X` 和静态 `W` 保持 RTN。TOML 用 `jetfire_stochastic_rounding = true` 启用。 |
-| `--jetfire_fused_nonlinear` | `false` | CLI/TOML 实验项（当前未接 WebUI），在 Anima、MOSS-Image 和 Krea-2 的受支持投影前融合非线性与 32×32 INT8 量化。可用 `--no-jetfire_fused_nonlinear` 显式关闭。 |
+| `--jetfire_fused_nonlinear` | `false` | 在 Anima、MOSS-Image 和 Krea-2 的受支持投影前融合非线性与 32×32 INT8 量化。可用 `--no-jetfire_fused_nonlinear` 显式关闭。 |
 
 ### 融合非线性
 
@@ -34,13 +34,13 @@ python tasks.py lora --base_compute w8a8_jetfire \
 
 ## WebUI
 
-五个模型族均可在「资源 → 精度与计算后端」选用「W8A8 Jetfire 量化（8-bit 推荐 / 实验）」；`base_compute=w8a8_jetfire` 会展开 `jetfire_mode`、`jetfire_scope`、`jetfire_backward_scale` 与 `jetfire_stochastic_rounding`（仅在 `bidirectional_int8` 时可用，默认 `false`）。导入的 `jetfire` 别名也会展开这些字段，保存时统一写为 `w8a8_jetfire`。
+五个模型族均可在「资源 → 精度与计算后端」选用「W8A8 Jetfire 量化（8-bit 推荐 / 实验）」；`base_compute=w8a8_jetfire` 会展开 `jetfire_mode`、`jetfire_scope`、`jetfire_backward_scale` 与 `jetfire_stochastic_rounding`（仅在 `bidirectional_int8` 时可用，默认 `false`），在 Anima / MOSS-Image / Krea-2 上还会展开 `jetfire_fused_nonlinear`（两种模式均可用，默认 `false`）。导入的 `jetfire` 别名也会展开这些字段，保存时统一写为 `w8a8_jetfire`。
 
 WebUI 与 CLI 共用[兼容预检](../configuration/model-training-capabilities.md)。Jetfire 编译仍会触发通用 `jetfire_torch_compile` 警告；初次排障可用 `blocks_to_swap=0`、`torch_compile=false` 建立 eager 对照。
 
 ## 运行边界
 
-- 在 `network.apply_to` 和 adapter 权重加载之后、投影打包与块编译之前挂载。符合维度门槛（输入、输出均至少 32）的冻结 Linear 每层只打包一次；有 LoRA 的层保留 adapter 链与 bias，释放原权重存储，无 LoRA 的层就地替换。`[jetfire]` 启动日志列出模式、覆盖计数及权重字节。
+- 在 `network.apply_to` 和 adapter 权重加载之后、投影打包与块编译之前挂载。符合维度门槛（输入、输出均至少 32）的冻结 Linear 每层只打包一次；有 LoRA 的层保留 adapter 链与 bias，释放原权重存储，无 LoRA 的层就地替换。`[jetfire]` 启动日志列出模式、覆盖计数、权重字节以及 `stochastic_rounding` / `fused_nonlinear` / `fused_modules` / `fused_producers` / `fused_write_fp`。
 - **块交换**：五族普通训练支持 `--blocks_to_swap` 配合 `--block_swap_transfer_dtype bf16`。打包在 offloader 捕获 CPU master 前完成，换块时原样搬运 INT8 codes、scale bits 和可选 bias，不转成 BF16；反向重取已恢复的载荷。`int8` 传输与 Jetfire 互斥，启用块交换时也拒绝 `fp8_e4m3`。
 - **编译**：常驻冻结的打包权重走可全图捕获的 custom op，块交换 provider 和可训练权重走原 `autograd.Function`。Anima 常驻编译已通过 GA102 短训；Krea-2 / Qwen Image 2.1 的 Jetfire 编译组合待逐族验证，Z-Image / MOSS-Image 仍禁止编译。未验收 Jetfire 换块与编译同时启用。已编译模型不可再挂载 Jetfire，Anima 40 层等子变体的既有门禁仍生效。
 - Jetfire 与 DoRA、PP v0 互斥。预量化 mixed-NF4 权重与 `qwen_fused_projections` 均要求 `base_compute=bf16`，不能与 Jetfire 同用。运行期 `nf4` 仍仅限 Krea-2，ConvRot 仍仅限 Anima / Krea-2。

@@ -25,6 +25,7 @@ export const FORM_UI_DEFAULTS = {
     jetfire_scope: 'main_blocks',
     jetfire_backward_scale: 'fp32',
     jetfire_stochastic_rounding: false,
+    jetfire_fused_nonlinear: false,
     moss_te_quantization: 'nf4',
     max_token_length: 4096,
     convrot_group_size: 256,

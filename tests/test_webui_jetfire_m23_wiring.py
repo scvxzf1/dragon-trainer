@@ -39,6 +39,7 @@ JETFIRE_VALUES = {
     "jetfire_scope": "mlp",
     "jetfire_backward_scale": "e8m0",
     "jetfire_stochastic_rounding": True,
+    "jetfire_fused_nonlinear": True,
 }
 
 
@@ -83,7 +84,7 @@ def test_jetfire_form_surfaces_match_cli_schema():
         assert re.search(rf"^\s*{key}: '[^']+'", labels, re.MULTILINE)
         help_entry = re.search(rf"^  {key}: \{{\n(.*?)^  \}},", help_resources, re.MULTILINE | re.DOTALL)
         assert help_entry, key
-        if key == "jetfire_stochastic_rounding":
+        if key in {"jetfire_stochastic_rounding", "jetfire_fused_nonlinear"}:
             assert schema[key].type == "bool"
             assert schema[key].default is False
             assert not schema[key].choices
@@ -228,6 +229,7 @@ def test_jetfire_web_preflight_accepts_eager_with_native_swap(tmp_path, monkeypa
         ({"jetfire_scope": "invalid"}, "error", "invalid_jetfire_scope"),
         ({"jetfire_backward_scale": "invalid"}, "error", "invalid_jetfire_backward_scale"),
         ({"jetfire_stochastic_rounding": "bad"}, "error", "invalid_jetfire_stochastic_rounding"),
+        ({"jetfire_fused_nonlinear": "bad"}, "error", "invalid_jetfire_fused_nonlinear"),
         ({"base_compute": "invalid"}, "error", "invalid_base_compute"),
     ],
     ids=lambda value: value if isinstance(value, str) else "",

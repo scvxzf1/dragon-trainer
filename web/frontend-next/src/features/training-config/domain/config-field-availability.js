@@ -28,7 +28,10 @@ const CONVROT_FIELD_KEYS = new Set([
 ]);
 
 const JETFIRE_BACKWARD_FIELD_KEYS = new Set(['jetfire_backward_scale', 'jetfire_stochastic_rounding']);
-export const JETFIRE_FIELD_KEYS = new Set(['jetfire_mode', 'jetfire_scope', ...JETFIRE_BACKWARD_FIELD_KEYS]);
+const JETFIRE_FUSED_NONLINEAR_FAMILIES = new Set(['anima', 'moss_image', 'krea2_raw']);
+export const JETFIRE_FIELD_KEYS = new Set([
+    'jetfire_mode', 'jetfire_scope', 'jetfire_fused_nonlinear', ...JETFIRE_BACKWARD_FIELD_KEYS,
+]);
 
 const PIPELINE_PARALLEL_FIELD_KEYS = new Set([
     'pipeline_parallel',
@@ -127,6 +130,11 @@ function choiceEnabled(value) {
 export function jetfireFieldModeSupported(key, values) {
     return !JETFIRE_BACKWARD_FIELD_KEYS.has(key)
         || (values?.jetfire_mode ?? FORM_UI_DEFAULTS.jetfire_mode) === 'bidirectional_int8';
+}
+
+export function jetfireFieldFamilySupported(key, modelFamily) {
+    return key !== 'jetfire_fused_nonlinear'
+        || JETFIRE_FUSED_NONLINEAR_FAMILIES.has(normalizeModelFamily(modelFamily));
 }
 
 function familyEnabled(family, adapter, method) {
@@ -402,6 +410,12 @@ export function configFieldAvailability(key, context = {}) {
         }
         if (!jetfireFieldModeSupported(key, context.values)) {
             return unavailable('仅在 Jetfire 双向 INT8（bidirectional_int8）模式下生效。', 'jetfire-backward-mode');
+        }
+        if (!jetfireFieldFamilySupported(key, modelFamily)) {
+            return unavailable(
+                '当前仅 Anima / MOSS-Image / Krea-2 支持 Jetfire 融合非线性；其他模型族保持线性层路径。',
+                'jetfire-fused-family',
+            );
         }
     }
 

@@ -25,6 +25,9 @@ STATIC_COMPAT_MESSAGES_ZH: dict[str, str] = {
     "invalid_jetfire_stochastic_rounding": (
         "jetfire_stochastic_rounding 仅支持布尔值（true / false）。"
     ),
+    "invalid_jetfire_fused_nonlinear": (
+        "jetfire_fused_nonlinear 仅支持布尔值（true / false）。"
+    ),
     "jetfire_block_swap_int8_mutex": (
         "W8A8 Jetfire 与 block_swap_transfer_dtype=int8 互斥；请改用 block_swap_transfer_dtype=bf16。"
     ),
