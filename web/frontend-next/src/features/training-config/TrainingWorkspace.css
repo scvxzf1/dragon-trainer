@@ -592,6 +592,7 @@
   top: 12px;
   min-width: 0;
   border: 1px solid var(--line);
+  border-radius: 8px;
   background: var(--surface);
 }
 .library-toggle {
@@ -842,6 +843,10 @@
 .training-edit-card {
   border: 0;
   background: transparent;
+  box-shadow: none;
+}
+.training-edit-card {
+  overflow: visible;
 }
 .training-command-bar {
   padding: 10px 0;
@@ -849,7 +854,8 @@
 }
 .training-edit-card > header {
   padding-inline: 12px;
-  border-top: 1px solid var(--line);
+  border: 1px solid var(--line);
+  border-radius: 8px;
 }
 .training-edit-fields small.field-availability-reason {
   grid-column: 1 / -1;

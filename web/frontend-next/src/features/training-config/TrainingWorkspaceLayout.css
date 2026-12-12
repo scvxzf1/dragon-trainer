@@ -93,7 +93,7 @@
 .training-workspace-layout > .training-editor-column {
   grid-column: 3;
   grid-row: 1;
-  margin-left: 10px;
+  margin-left: 0;
 }
 .training-library-resizer {
   position: relative;
@@ -231,7 +231,7 @@
   .training-workspace-layout[data-orientation="top"] > .training-editor-column {
     grid-column: 1;
     grid-row: 3;
-    margin: 10px 0 0;
+    margin: 0;
   }
   .training-workspace-layout[data-orientation="top"] > .training-library-resizer--side { display: none; }
   .training-workspace-layout[data-orientation="top"] > .training-library-resizer--top {
