@@ -351,6 +351,108 @@ class JetfireTritonLinearFunction(torch.autograd.Function):
         return (dx, dw, db, None, None, None, None, None)[:len(ctx.needs_input_grad)]
 
 
+def _resident_linear_forward(
+    x: torch.Tensor, w_codes: torch.Tensor, w_scales: torch.Tensor,
+    bias: torch.Tensor | None, weight_bf16_for_backward: torch.Tensor | None,
+    out_features: int, in_features: int, scale_format: str, weight_scale_format: str,
+    mode: str, backward_scale_format: str,
+) -> torch.Tensor:
+    _scale_dtype(scale_format)
+    _check_backward_options(mode, backward_scale_format)
+    _check_float(x, "x")
+    weight_shape = (out_features, in_features)
+    if x.ndim < 1 or x.shape[-1] != in_features:
+        raise ValueError("Expected x shaped (*, K) and weight shaped (N, K)")
+    if bias is not None:
+        _check_bias(bias, out_features, x.device)
+    if w_codes.device != x.device:
+        raise ValueError("Prequantized weight must match the weight shape and input device")
+    if weight_bf16_for_backward is not None:
+        _check_float(weight_bf16_for_backward, "Backward weight")
+        if weight_bf16_for_backward.shape != weight_shape or weight_bf16_for_backward.device != x.device:
+            raise ValueError("Backward weight must match the weight shape and input device")
+
+    packed_x = triton_quantize_block_int8_2d(x, scale_format=scale_format)
+    packed_weight = PackedBlockInt8Matrix._from_trusted(weight_shape, w_codes, w_scales, weight_scale_format)
+    return triton_block_int8_matmul(packed_x, packed_weight, transpose_right=True, bias=bias, dtype=x.dtype)
+
+
+def _resident_linear_forward_fake(
+    x, w_codes, w_scales, bias, weight_bf16_for_backward,
+    out_features, in_features, scale_format, weight_scale_format, mode, backward_scale_format,
+):
+    return x.new_empty((*x.shape[:-1], out_features))
+
+
+def _resident_linear_backward(
+    grad_output: torch.Tensor, w_codes: torch.Tensor | None, w_scales: torch.Tensor | None,
+    weight_bf16_for_backward: torch.Tensor | None, out_features: int, in_features: int,
+    weight_scale_format: str, mode: str, backward_scale_format: str,
+) -> torch.Tensor:
+    weight_shape = (out_features, in_features)
+    dy = grad_output if grad_output.ndim == 2 else grad_output.reshape(_matrix_shape(tuple(grad_output.shape)))
+    with torch.autocast(device_type=dy.device.type, enabled=False):
+        if mode == _INT8_BACKWARD:
+            packed_dy = triton_quantize_block_int8_2d(dy, scale_format=backward_scale_format)
+            packed_weight = PackedBlockInt8Matrix._from_trusted(weight_shape, w_codes, w_scales, weight_scale_format)
+            dx = triton_block_int8_matmul(packed_dy, packed_weight, dtype=dy.dtype)
+        else:
+            dense_weight = weight_bf16_for_backward
+            if dense_weight is None:
+                dense_weight = _dequantize_weight(w_codes, w_scales, weight_shape)
+            dx = dy.to(torch.bfloat16) @ dense_weight.to(torch.bfloat16)
+    return dx.reshape((*grad_output.shape[:-1], in_features)).to(grad_output.dtype)
+
+
+def _resident_linear_backward_fake(
+    grad_output, w_codes, w_scales, weight_bf16_for_backward, out_features, in_features,
+    weight_scale_format, mode, backward_scale_format,
+):
+    return grad_output.new_empty((*grad_output.shape[:-1], in_features))
+
+
+def _resident_linear_setup_context(ctx, inputs, output):
+    if not ctx.needs_input_grad[0]:
+        return
+    (
+        _, w_codes, w_scales, _, dense_weight, out_features, in_features,
+        _, weight_scale_format, mode, backward_scale_format,
+    ) = inputs
+    if mode == _INT8_BACKWARD:
+        dense_weight = None
+    if dense_weight is not None:
+        w_codes = w_scales = None
+    ctx.save_for_backward(w_codes, w_scales, dense_weight)
+    ctx.weight_shape = (out_features, in_features)
+    ctx.weight_scale_format = weight_scale_format
+    ctx.mode = mode
+    ctx.backward_scale_format = backward_scale_format
+
+
+def _resident_linear_autograd(ctx, grad_output):
+    dx = None
+    if ctx.needs_input_grad[0]:
+        dx = torch.ops.dragon_jetfire.linear_backward.default(
+            grad_output, *ctx.saved_tensors, *ctx.weight_shape,
+            ctx.weight_scale_format, ctx.mode, ctx.backward_scale_format,
+        )
+    return (dx,) + (None,) * 10
+
+
+if not hasattr(torch.ops.dragon_jetfire, "linear_backward"):
+    _backward_op = torch.library.custom_op(
+        "dragon_jetfire::linear_backward", _resident_linear_backward, mutates_args=(),
+    )
+    _backward_op.register_fake(_resident_linear_backward_fake)
+
+if not hasattr(torch.ops.dragon_jetfire, "linear_forward"):
+    _forward_op = torch.library.custom_op(
+        "dragon_jetfire::linear_forward", _resident_linear_forward, mutates_args=(),
+    )
+    _forward_op.register_fake(_resident_linear_forward_fake)
+    _forward_op.register_autograd(_resident_linear_autograd, setup_context=_resident_linear_setup_context)
+
+
 def jetfire_triton_linear(
     x: torch.Tensor,
     weight: torch.Tensor | None,
@@ -364,9 +466,17 @@ def jetfire_triton_linear(
 ) -> torch.Tensor:
     """Run Jetfire, optionally reading frozen weights from a block-swap provider.
 
+    Resident packed weights use graph-visible custom ops and only compute dx.
     The offloader can overwrite a forward's execution storage. A provider is
     called again after the backward wait instead of saving views of that slot.
     """
+    if weight is None and not callable(prequantized_weight) and isinstance(prequantized_weight, PackedBlockInt8Matrix):
+        if len(prequantized_weight.shape) != 2:
+            raise ValueError("Expected x shaped (*, K) and weight shaped (N, K)")
+        return torch.ops.dragon_jetfire.linear_forward.default(
+            x, prequantized_weight.codes, prequantized_weight.scales, bias, weight_bf16_for_backward,
+            *prequantized_weight.shape, scale_format, prequantized_weight.scale_format, mode, backward_scale_format,
+        )
     return JetfireTritonLinearFunction.apply(
         x, weight, bias, scale_format, prequantized_weight, weight_bf16_for_backward, mode, backward_scale_format,
     )
