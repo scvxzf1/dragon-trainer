@@ -165,6 +165,7 @@ export const FIELD_HELP_SUMMARY_ZH = Object.freeze({
     "jetfire_mode": "选择冻结线性层的 Jetfire 前向与反向计算路径。",
     "jetfire_scope": "选择参与 Jetfire 量化的冻结线性层范围。",
     "jetfire_backward_scale": "设置 Jetfire INT8 反向的梯度缩放格式。",
+    "jetfire_stochastic_rounding": "仅在 Jetfire 双向 INT8 反向量化 dY 时启用无状态 Philox 随机舍入（默认关闭）。",
     "convrot_group_size": "ConvRot 旋转量化的每组元素数量，需能整除输入维度（默认 256）。",
     "convrot_scope": "指定哪些线性层模块应用 ConvRot 量化计算。",
     "convrot_hadamard": "ConvRot 正交旋转矩阵的 Hadamard 构造方式（默认 sylvester）。",

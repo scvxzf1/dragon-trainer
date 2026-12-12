@@ -16,18 +16,32 @@ import { FORM_UI_PERSIST_DEFAULT_FIELDS, NETWORK_ARG_FIELD_SPECS } from "./defau
 
 afterEach(cleanup);
 
-const jetfireFields = [
+const jetfireSelectFields = [
   ["jetfire_mode", ["bidirectional_int8", "forward_int8_backward_bf16"]],
   ["jetfire_scope", ["main_blocks", "mlp", "all"]],
   ["jetfire_backward_scale", ["fp32", "e8m0"]],
 ] as const;
+const jetfireFieldKeys = [...jetfireSelectFields.map(([key]) => key), "jetfire_stochastic_rounding"];
+const jetfireBackwardFields = new Set(["jetfire_backward_scale", "jetfire_stochastic_rounding"]);
 
-it.each(jetfireFields)("registers %s as a Jetfire child select with CLI-aligned defaults", (key, options) => {
+it.each(jetfireSelectFields)("registers %s as a Jetfire child select with CLI-aligned defaults", (key, options) => {
   const field = fieldsForConfig({}).find((candidate) => candidate.key === key);
   expect(field).toMatchObject({ kind: "select", group: "resources", options });
   expect(Object.keys(field?.optionLabels ?? {})).toEqual(options);
   expect(displayConfigValue(key, {})).toBe(options[0]);
   expect(FIELD_HELP_SUMMARY_ZH[key]).toBeTruthy();
+});
+
+it("registers Jetfire stochastic rounding as a boolean switch that defaults off", () => {
+  const key = "jetfire_stochastic_rounding";
+  const field = fieldsForConfig({}).find((candidate) => candidate.key === key);
+  expect(field).toMatchObject({
+    kind: "boolean", group: "resources", label: "Jetfire 反向随机舍入 (Philox SR)",
+  });
+  expect(displayConfigValue(key, {})).toBe(false);
+  expect(prepareConfigPatch({ [key]: true }, {})).toEqual({ [key]: true });
+  expect(prepareConfigPatch({ [key]: false }, { [key]: true })).toEqual({ [key]: false });
+  expect(FIELD_HELP_SUMMARY_ZH[key]).toContain("无状态 Philox");
 });
 
 it.each([
@@ -40,10 +54,10 @@ it.each([
   const values = { model_family: "krea2_raw", base_compute: baseCompute };
   const context = { values, modelFamily: values.model_family, baseCompute, method: "lora" };
 
-  for (const [key] of jetfireFields) {
+  for (const key of jetfireFieldKeys) {
     expect(configFieldDisclosure(key, context)).toMatchObject({
       visible: active,
-      controlledBy: ["base_compute"],
+      controlledBy: jetfireBackwardFields.has(key) ? ["base_compute", "jetfire_mode"] : ["base_compute"],
       reason: active ? "" : expect.stringContaining("W8A8 Jetfire"),
     });
     expect(configFieldAvailability(key, context)).toMatchObject({
@@ -55,6 +69,23 @@ it.each([
   expect(fieldAvailability("base_compute", values, "lora")).toEqual({
     visible: true, enabled: true, reason: "", code: null,
   });
+});
+
+it.each(["w8a8_jetfire", "jetfire"])("hides INT8 backward controls in BF16 backward mode for %s", (baseCompute) => {
+  const values = {
+    model_family: "krea2_raw", base_compute: baseCompute, jetfire_mode: "forward_int8_backward_bf16",
+  };
+  const context = { values, modelFamily: values.model_family, method: "lora" };
+  const inactive = { code: "jetfire-backward-mode", reason: expect.stringContaining("bidirectional_int8") };
+
+  for (const key of jetfireBackwardFields) {
+    expect(configFieldDisclosure(key, context)).toMatchObject({ ...inactive, visible: false });
+    expect(configFieldAvailability(key, context)).toMatchObject({ ...inactive, enabled: false });
+    expect(fieldAvailability(key, values, "lora")).toMatchObject({ ...inactive, visible: false, enabled: false });
+  }
+  for (const key of ["jetfire_mode", "jetfire_scope"]) {
+    expect(fieldAvailability(key, values, "lora")).toMatchObject({ visible: true, enabled: true });
+  }
 });
 
 it("exposes caption tag dropout as a 0–1 probability control", () => {

@@ -3,6 +3,7 @@ import {
     VERA_SCOPED_FIELD_KEYS,
 } from './defaults.js';
 import { modelFamilyCapability, normalizeModelFamily } from './model-family.js';
+import { JETFIRE_FIELD_KEYS, jetfireFieldModeSupported } from './config-field-availability.js';
 import { configFieldCatalogEntry } from './config-field-catalog.js';
 import { normalizeBooleanConfigValue } from './config-field-types.js';
 
@@ -36,7 +37,6 @@ const CONVROT_FIELD_KEYS = new Set([
     'convrot_large_layer_mode',
     'convrot_large_min_in_features',
 ]);
-const JETFIRE_FIELD_KEYS = new Set(['jetfire_mode', 'jetfire_scope', 'jetfire_backward_scale']);
 const IP_PE_CHILD_KEYS = new Set(['pe_lora_rank', 'pe_lora_alpha', 'pe_lora_layer_from']);
 
 const METHOD_LABELS = Object.freeze({
@@ -216,8 +216,13 @@ export function configFieldDisclosure(key, context = {}) {
     if (CONVROT_FIELD_KEYS.has(key) && !['w8a16_convrot', 'w8a8_convrot'].includes(baseCompute)) {
         return hidden(catalog, 'ConvRot 参数仅在 W8A16/W8A8 ConvRot 计算模式下显示。', 'feature-disabled');
     }
-    if (JETFIRE_FIELD_KEYS.has(key) && !['w8a8_jetfire', 'jetfire'].includes(baseCompute)) {
-        return hidden(catalog, 'Jetfire 参数仅在 W8A8 Jetfire 底模计算模式下显示。', 'feature-disabled');
+    if (JETFIRE_FIELD_KEYS.has(key)) {
+        if (!['w8a8_jetfire', 'jetfire'].includes(baseCompute)) {
+            return hidden(catalog, 'Jetfire 参数仅在 W8A8 Jetfire 底模计算模式下显示。', 'feature-disabled');
+        }
+        if (!jetfireFieldModeSupported(key, context.values)) {
+            return hidden(catalog, '仅在 Jetfire 双向 INT8（bidirectional_int8）模式下显示。', 'jetfire-backward-mode');
+        }
     }
 
     return shown(catalog);

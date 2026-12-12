@@ -1,5 +1,6 @@
 import {
     CHIMERA_UI_DEFAULT_FIELDS,
+    FORM_UI_DEFAULTS,
     IP_ADAPTER_UI_DEFAULT_FIELDS,
     LOKR_SCOPED_FIELD_KEYS,
     METHOD_SCOPED_CONFIG_FORM_FIELDS,
@@ -26,7 +27,8 @@ const CONVROT_FIELD_KEYS = new Set([
     'convrot_large_min_in_features',
 ]);
 
-export const JETFIRE_FIELD_KEYS = new Set(['jetfire_mode', 'jetfire_scope', 'jetfire_backward_scale']);
+const JETFIRE_BACKWARD_FIELD_KEYS = new Set(['jetfire_backward_scale', 'jetfire_stochastic_rounding']);
+export const JETFIRE_FIELD_KEYS = new Set(['jetfire_mode', 'jetfire_scope', ...JETFIRE_BACKWARD_FIELD_KEYS]);
 
 const PIPELINE_PARALLEL_FIELD_KEYS = new Set([
     'pipeline_parallel',
@@ -122,6 +124,11 @@ function choiceEnabled(value) {
     return !['', '0', 'false', 'none', 'off', 'disabled'].includes(String(value ?? '').trim().toLowerCase());
 }
 
+export function jetfireFieldModeSupported(key, values) {
+    return !JETFIRE_BACKWARD_FIELD_KEYS.has(key)
+        || (values?.jetfire_mode ?? FORM_UI_DEFAULTS.jetfire_mode) === 'bidirectional_int8';
+}
+
 function familyEnabled(family, adapter, method) {
     return {
         lokr: adapter === 'lokr' || method === 'lokr',
@@ -145,7 +152,7 @@ export function resolveConfigAdapterKind(values = {}) {
 export function configFieldAvailability(key, context = {}) {
     const method = String(context.method || 'lora').trim().toLowerCase();
     const adapter = String(context.adapter || 'lora').trim().toLowerCase();
-    const baseCompute = String(context.baseCompute || 'bf16').trim().toLowerCase();
+    const baseCompute = String(context.baseCompute || contextValue(context, 'base_compute', 'bf16')).trim().toLowerCase();
     const modelFamily = normalizeModelFamily(context.modelFamily || 'anima');
     const familyCapability = modelFamilyCapability(modelFamily);
     const pipelineParallel = context.pipelineParallel === true
@@ -392,6 +399,9 @@ export function configFieldAvailability(key, context = {}) {
         }
         if (!modelFamilyOptionSupported('base_compute', modelFamily, 'w8a8_jetfire')) {
             return unavailable('当前模型族未声明 W8A8 Jetfire 支持。', 'jetfire-model-family');
+        }
+        if (!jetfireFieldModeSupported(key, context.values)) {
+            return unavailable('仅在 Jetfire 双向 INT8（bidirectional_int8）模式下生效。', 'jetfire-backward-mode');
         }
     }
 

@@ -35,6 +35,7 @@ export const FIELD_LABEL_ZH = {
     jetfire_mode: 'Jetfire 前反向模式',
     jetfire_scope: 'Jetfire 量化范围',
     jetfire_backward_scale: 'Jetfire 反向缩放格式',
+    jetfire_stochastic_rounding: 'Jetfire 反向随机舍入 (Philox SR)',
     max_token_length: '文本编码上限（token）',
     blocks_to_swap: 'CPU/GPU 交换块数',
     auto_block_swap: 'AUTO 块交换（实验）',

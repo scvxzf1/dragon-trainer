@@ -35,9 +35,10 @@ FRONTEND_DOMAIN = (
 )
 JETFIRE_VALUES = {
     "base_compute": "w8a8_jetfire",
-    "jetfire_mode": "forward_int8_backward_bf16",
+    "jetfire_mode": "bidirectional_int8",
     "jetfire_scope": "mlp",
     "jetfire_backward_scale": "e8m0",
+    "jetfire_stochastic_rounding": True,
 }
 
 
@@ -80,12 +81,17 @@ def test_jetfire_form_surfaces_match_cli_schema():
         assert metadata.FIELD_HELP[key]["ko"].strip()
         assert re.search(rf"^\s*'{key}',", catalog, re.MULTILINE)
         assert re.search(rf"^\s*{key}: '[^']+'", labels, re.MULTILINE)
-        choices = re.search(rf"^\s*{key}: (\[[^\n]+\]),", labels, re.MULTILINE)
-        assert choices, key
-        assert tuple(literal_eval(choices[1])) == tuple(schema[key].choices)
         help_entry = re.search(rf"^  {key}: \{{\n(.*?)^  \}},", help_resources, re.MULTILINE | re.DOTALL)
         assert help_entry, key
-        assert tuple(re.findall(r"\{\s*value: '([^']+)'", help_entry[1])) == tuple(schema[key].choices)
+        if key == "jetfire_stochastic_rounding":
+            assert schema[key].type == "bool"
+            assert schema[key].default is False
+            assert not schema[key].choices
+        else:
+            choices = re.search(rf"^\s*{key}: (\[[^\n]+\]),", labels, re.MULTILINE)
+            assert choices, key
+            assert tuple(literal_eval(choices[1])) == tuple(schema[key].choices)
+            assert tuple(re.findall(r"\{\s*value: '([^']+)'", help_entry[1])) == tuple(schema[key].choices)
         assert re.search(rf'^\s*"{key}": ".+"', summaries, re.MULTILINE)
         if key != "base_compute":
             assert metadata.FIELD_HELP[key]["en"].startswith("[Experimental]")
@@ -180,11 +186,17 @@ def _web_preflight(tmp_path, monkeypatch, *, world_size=1, mixed_nf4=False, **ov
 
 
 @pytest.mark.parametrize(
-    ("family", "base_compute"),
-    [("anima", "w8a8_jetfire"), ("krea2_raw", "w8a8_jetfire"), ("krea2_raw", "jetfire")],
+    ("family", "base_compute", "mode"),
+    [
+        ("anima", "w8a8_jetfire", "bidirectional_int8"),
+        ("krea2_raw", "w8a8_jetfire", "bidirectional_int8"),
+        ("krea2_raw", "jetfire", "forward_int8_backward_bf16"),
+    ],
 )
-def test_jetfire_web_preflight_accepts_eager_without_swap(tmp_path, monkeypatch, family, base_compute):
-    _, result = _web_preflight(tmp_path, monkeypatch, model_family=family, base_compute=base_compute)
+def test_jetfire_web_preflight_accepts_eager_without_swap(tmp_path, monkeypatch, family, base_compute, mode):
+    _, result = _web_preflight(
+        tmp_path, monkeypatch, model_family=family, base_compute=base_compute, jetfire_mode=mode,
+    )
     assert result["ok"], result["errors"]
     assert not {
         item["key"] for item in result["warnings"]
@@ -215,6 +227,7 @@ def test_jetfire_web_preflight_accepts_eager_with_native_swap(tmp_path, monkeypa
         ({"jetfire_mode": "invalid"}, "error", "invalid_jetfire_mode"),
         ({"jetfire_scope": "invalid"}, "error", "invalid_jetfire_scope"),
         ({"jetfire_backward_scale": "invalid"}, "error", "invalid_jetfire_backward_scale"),
+        ({"jetfire_stochastic_rounding": "bad"}, "error", "invalid_jetfire_stochastic_rounding"),
         ({"base_compute": "invalid"}, "error", "invalid_base_compute"),
     ],
     ids=lambda value: value if isinstance(value, str) else "",
