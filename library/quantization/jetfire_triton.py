@@ -4,6 +4,8 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import cache
+from itertools import count
+from os import urandom
 
 import torch
 from torch.autograd.function import once_differentiable
@@ -21,6 +23,8 @@ _DENSE_BACKWARD = "forward_int8_backward_bf16"
 _INT8_BACKWARD = "bidirectional_int8"
 _QUANT_TILES_PER_CTA = 4
 _QUANT_WARPS = 4
+_UINT64_MASK = (1 << 64) - 1
+_STOCHASTIC_SEEDS = count(int.from_bytes(urandom(8), "little"))
 _SWAP_CODES = "_jetfire_codes_payload"
 _SWAP_SCALE_BITS = "_jetfire_scale_bits_payload"
 _SWAP_BIAS = "_jetfire_bias_payload"
@@ -131,8 +135,9 @@ def _check_float(tensor: torch.Tensor, name: str):
 
 def triton_quantize_block_int8_2d(
     tensor: torch.Tensor, *, scale_format: str = "e8m0", check_finite: bool = False,
+    stochastic_rounding: bool = False, seed: int | None = None,
 ) -> PackedBlockInt8Matrix:
-    """Quantize finite CUDA values; opt into a device assertion for debugging."""
+    """Quantize finite CUDA values, using a fresh Philox seed per unseeded SR launch."""
     scale_dtype = _scale_dtype(scale_format)
     _check_float(tensor, "tensor")
     shape = tuple(tensor.shape)
@@ -153,11 +158,15 @@ def triton_quantize_block_int8_2d(
             cta_rows, cta_cols = 1, _QUANT_TILES_PER_CTA
         grid = (ceil_div(row_tiles, cta_rows), ceil_div(col_tiles, cta_cols))
         debug_options = {"debug": True} if check_finite else {}
+        launch_seed = 0
+        if stochastic_rounding:
+            launch_seed = (next(_STOCHASTIC_SEEDS) if seed is None else seed) & _UINT64_MASK
         with torch.cuda.device(device):
             quantize[grid](
                 matrix, codes, scales, rows, columns, stride_m, stride_k, col_tiles,
                 ROW_TILES=cta_rows, COL_TILES=cta_cols,
                 IS_E8M0=scale_format == "e8m0", CHECK_FINITE=check_finite, num_warps=_QUANT_WARPS,
+                SEED=launch_seed, STOCHASTIC=stochastic_rounding,
                 **debug_options,
             )
     return PackedBlockInt8Matrix._from_trusted(shape, codes, scales, scale_format)
@@ -234,7 +243,8 @@ def _packed_gradients(ctx, dy):
     x_codes, x_scales, w_codes, w_scales = ctx.saved_tensors
     dx = dw = None
     if needs_x or needs_weight:
-        packed_dy = triton_quantize_block_int8_2d(dy, scale_format=ctx.backward_scale_format)
+        rounding_options = {"stochastic_rounding": True} if ctx.stochastic_rounding else {}
+        packed_dy = triton_quantize_block_int8_2d(dy, scale_format=ctx.backward_scale_format, **rounding_options)
         if needs_x:
             weight = (
                 ctx.packed_weight_provider() if ctx.packed_weight_provider is not None
@@ -283,7 +293,7 @@ class JetfireTritonLinearFunction(torch.autograd.Function):
     @staticmethod
     def forward(
         ctx, x, weight, bias, scale_format, prequantized_weight, weight_bf16_for_backward,
-        mode=_DENSE_BACKWARD, backward_scale_format="fp32",
+        mode=_DENSE_BACKWARD, backward_scale_format="fp32", stochastic_rounding=False,
     ):
         _scale_dtype(scale_format)
         _check_backward_options(mode, backward_scale_format)
@@ -333,6 +343,7 @@ class JetfireTritonLinearFunction(torch.autograd.Function):
             )
         ctx.packed_weight_provider = provider if needs_x else None
         ctx.mode, ctx.backward_scale_format = mode, backward_scale_format
+        ctx.stochastic_rounding = stochastic_rounding
         ctx.x_scale_format, ctx.weight_scale_format = scale_format, packed_weight.scale_format
         ctx.x_shape, ctx.weight_shape = packed_x.shape, weight_shape
         ctx.x_dtype = x.dtype
@@ -348,7 +359,7 @@ class JetfireTritonLinearFunction(torch.autograd.Function):
             gradients = _packed_gradients if ctx.mode == _INT8_BACKWARD else _dense_gradients
             dx, dw = gradients(ctx, dy)
             db = dy.sum(dim=0, dtype=torch.float32).to(ctx.bias_dtype) if ctx.needs_input_grad[2] else None
-        return (dx, dw, db, None, None, None, None, None)[:len(ctx.needs_input_grad)]
+        return (dx, dw, db, None, None, None, None, None, None)[:len(ctx.needs_input_grad)]
 
 
 def jetfire_triton_linear(
@@ -361,14 +372,17 @@ def jetfire_triton_linear(
     weight_bf16_for_backward: torch.Tensor | None = None,
     mode: str = _DENSE_BACKWARD,
     backward_scale_format: str = "fp32",
+    stochastic_rounding: bool = False,
 ) -> torch.Tensor:
     """Run Jetfire, optionally reading frozen weights from a block-swap provider.
 
     The offloader can overwrite a forward's execution storage. A provider is
     called again after the backward wait instead of saving views of that slot.
+    Stochastic rounding only applies when quantizing the INT8 backward input.
     """
     return JetfireTritonLinearFunction.apply(
         x, weight, bias, scale_format, prequantized_weight, weight_bf16_for_backward, mode, backward_scale_format,
+        stochastic_rounding,
     )
 
 
@@ -386,12 +400,14 @@ class JetfireTritonLinear(torch.nn.Module):
         mode: str = _DENSE_BACKWARD,
         backward_scale_format: str = "fp32",
         block_swap: bool = False,
+        stochastic_rounding: bool = False,
     ):
         super().__init__()
         _check_backward_options(mode, backward_scale_format)
         if block_swap and (trainable or weight_bf16_for_backward is not None):
             raise ValueError("Jetfire block swap requires frozen weights without a dense backward copy")
         self.mode, self.backward_scale_format = mode, backward_scale_format
+        self.stochastic_rounding = stochastic_rounding
         packed = weight if isinstance(weight, PackedBlockInt8Matrix) else None
         if len(weight.shape) != 2:
             raise ValueError("Linear weight must have shape (N, K)")
@@ -454,4 +470,5 @@ class JetfireTritonLinear(torch.nn.Module):
             x, weight, bias, scale_format=self.scale_format,
             prequantized_weight=packed, weight_bf16_for_backward=backward_weight,
             mode=self.mode, backward_scale_format=self.backward_scale_format,
+            stochastic_rounding=self.stochastic_rounding,
         )

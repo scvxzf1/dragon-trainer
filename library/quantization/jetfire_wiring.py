@@ -99,7 +99,8 @@ def _loras_by_linear(network: nn.Module) -> dict[int, list[nn.Module]]:
 
 
 def _make_base_forward(
-    layer: nn.Linear, scale_format: str, mode: str, backward_scale_format: str, *, block_swap: bool = False,
+    layer: nn.Linear, scale_format: str, mode: str, backward_scale_format: str,
+    *, block_swap: bool = False, stochastic_rounding: bool = False,
 ):
     shape = (layer.out_features, layer.in_features)
 
@@ -122,13 +123,15 @@ def _make_base_forward(
         return jetfire_triton_linear(
             inputs, None, bias,
             scale_format=scale_format, prequantized_weight=packed, mode=mode,
-            backward_scale_format=backward_scale_format,
+            backward_scale_format=backward_scale_format, stochastic_rounding=stochastic_rounding,
         )
 
     return forward
 
 
-def _patch_lora_base(layer, loras, *, mode, scale_format, backward_scale_format, pack_device, block_swap):
+def _patch_lora_base(
+    layer, loras, *, mode, scale_format, backward_scale_format, pack_device, block_swap, stochastic_rounding,
+):
     packed = _pack_frozen_weight(layer.weight, scale_format, pack_device)
     scale_bits = packed.scales.view(torch.int32) if scale_format == "fp32" else packed.scales
     if block_swap:
@@ -140,7 +143,10 @@ def _patch_lora_base(layer, loras, *, mode, scale_format, backward_scale_format,
     else:
         layer.register_buffer("_jetfire_codes", packed.codes, persistent=False)
         layer.register_buffer("_jetfire_scale_bits", scale_bits, persistent=False)
-    base_forward = _make_base_forward(layer, scale_format, mode, backward_scale_format, block_swap=block_swap)
+    base_forward = _make_base_forward(
+        layer, scale_format, mode, backward_scale_format, block_swap=block_swap,
+        stochastic_rounding=stochastic_rounding,
+    )
     adapter_ids = {id(lora) for lora in loras}
     for lora in loras:
         if id(_org_forward_owner(lora)) not in adapter_ids:
@@ -160,6 +166,7 @@ def apply_jetfire_to_training_model(
     scope: str = "main_blocks",
     min_features: int = 32,
     pack_device: torch.device | str | None = None,
+    stochastic_rounding: bool = False,
 ) -> JetfireApplySummary:
     """Pack frozen DiT linears after ``network.apply_to`` and before compile.
 
@@ -192,6 +199,7 @@ def apply_jetfire_to_training_model(
         freed, packed = _patch_lora_base(
             layer, loras, mode=mode, scale_format=scale_format,
             backward_scale_format=backward_scale_format, pack_device=pack_device, block_swap=block_swap,
+            stochastic_rounding=stochastic_rounding,
         )
         lora_patched += len(loras)
         patched_bases += 1
@@ -201,6 +209,7 @@ def apply_jetfire_to_training_model(
     replaced = replace_linear_with_jetfire_triton(
         unet, include_names=replacement_names, mode=mode, scale_format=scale_format,
         backward_scale_format=backward_scale_format, min_features=min_features, pack_device=pack_device,
+        stochastic_rounding=stochastic_rounding,
     )
     return JetfireApplySummary(
         lora_patched=lora_patched,
