@@ -278,24 +278,28 @@ export const FIELD_HELP_RESOURCES_ZH = {
   },
   base_compute: {
     version: 2,
-    summary: '冻结 DiT 主模型的计算精度或底模量化模式；五个模型族均可优先试用 W8A8 Jetfire（不改变 LoRA 精度）。',
-    recommendation: '常规精度首选 bf16；RTX 30/40/50 系（sm80+）上五个模型族做 8-bit 省显存与提速时优先选 w8a8_jetfire（冻结权重约减半、前向保存激活约减半、eager 同 swap 速度优于 ConvRot）；Krea-2 16 GB 以下极限压显存切 nf4；ConvRot 仅限 Anima / Krea-2 作旧方案对照。',
+    summary: '选择冻结 DiT 主模型的计算精度或底模量化模式（不改变 LoRA 与优化器精度）。',
+    recommendation: '常规基线首选 bf16；sm80+ 设备 8-bit 省显存与提速主推 w8a8_jetfire（兼容五个模型族）；Krea-2 低显存极限场景可选 nf4。ConvRot 仅作 Anima / Krea-2 兼容对照保留。',
     options: [
-      { value: 'bf16', when: '标准非量化底模路径（大多数模型默认，出图基线最稳）。' },
-      { value: 'w8a16_convrot', when: 'Anima / Krea-2 旧版 8-bit 权重 + 16-bit 激活旋转量化（对照保留）。' },
-      { value: 'w8a8_convrot', when: 'Anima / Krea-2 旧版 8-bit 权重与激活旋转量化（对照保留）。' },
-      { value: 'nf4', when: 'Krea-2 加载 4-bit NF4 量化底模以大幅降显存。', detail: '外层 compute 需保持 BF16（不能改用 FP16）。' },
+      { value: 'bf16', when: '标准非量化底模路径（默认，出图基线最稳）。' },
+      { value: 'w8a16_convrot', when: 'Anima / Krea-2 兼容对照方案：8-bit 权重 + 16-bit 激活旋转量化。' },
+      {
+        value: 'w8a8_convrot',
+        when: 'Anima / Krea-2 兼容对照方案：8-bit 权重与激活旋转量化（FP32 反向）。',
+        detail: '收敛稳定但吞吐慢于 BF16 与 Jetfire，仅作兼容/对照保留。',
+      },
+      { value: 'nf4', when: 'Krea-2 加载 4-bit NF4 量化底模以大幅压低权重显存。', detail: '外层 compute 需保持 BF16（不能改用 FP16）。' },
       {
         value: 'w8a8_jetfire',
-        when: '五个模型族首选 8-bit 实验路径：32×32 分块 INT8 Triton 训练，兼顾降显存与大分辨率吞吐。',
-        detail: 'GA102 20 GB 上 Krea-2 13B（swap=0 峰值 ~15.7 GiB、8.60–8.88 s/step）、MOSS-Image 42 层（1024×1024 bs=1/2 均提速 1.16×，峰值显存分别降至 7.52 / 9.96 GB；512 档降 41.6%）、Anima 28 层（稳态显存降 39.4%，small-dim eager 步时 1.80–1.81s vs BF16 1.55s）均已通过真实 train.py 冒烟，Z-Image / Qwen 2.1 通过 4 层架构探针；两族完整权重冒烟与 400 步 Dr.Relax 出图质量待评测。',
+        when: '五个模型族主推 8-bit 路径：32×32 分块 INT8 训练，兼顾省显存与提速。',
+        detail: '默认双向 INT8；Anima / MOSS-Image / Krea-2 可叠加融合非线性与反向随机舍入。',
       },
     ],
     guidance: [
       {
         title: 'Jetfire 推荐起步组合',
         paragraphs: [
-          '初次启用建议用双向 INT8、主块量化、FP32 反向缩放和关闭随机舍入的默认组合，先跑 eager 基线。',
+          '默认组合（bidirectional_int8 + main_blocks + fp32）可直接开箱试用；长程微调建议开启反向随机舍入，Anima / MOSS-Image / Krea-2 可再开启融合非线性获取更高吞吐。',
         ],
       },
     ],
@@ -306,6 +310,16 @@ export const FIELD_HELP_RESOURCES_ZH = {
       { text: '常驻 Jetfire 层的 custom_op 已在 Anima 上实测 torch_compile 零图断，预热后较 eager 提速；交换层不走该路径。', families: ['anima'] },
       { text: 'qwen_fused_projections 仅支持 base_compute=bf16，不能与 Jetfire 同用。', families: ['qwen_image_2_1'] },
       { text: 'Z-Image 和 MOSS-Image 仍不支持 torch_compile。', families: ['z_image', 'moss_image'] },
+    ],
+    advanced: [
+      {
+        title: 'GA102 实测收益与方案对比',
+        paragraphs: [
+          'Anima 2B（400 步长训质量对照，torch_compile=true）：Jetfire 融合非线性 + 反向随机舍入稳态 0.963 s/step、峰值 3.92 GiB、留出 MSE 0.097567（五臂最低），相对 BF16（1.178s / 5.09 GiB）提速 18.3% 且峰值降 23.0%；相对同口径最新版 w8a8_convrot（1.418s / 4.17 GiB / MSE 0.097603）提速 47.3%（1.473×）且显存更低。',
+          'MOSS-Image 42 层（1024×1024）：叠加热路径融合后稳态 2.113 s/step（累计较纯 BF16 提速 1.61×），峰值显存由 11.90 GB 降至 6.95 GB（-41.6%）。',
+          'Krea-2 13B（eager）：swap=0 稳态 8.599 s/step（+3.88%）、峰值 15.52 GiB；swap=8 峰值 12.5 GiB 可稳定跑通（同档 BF16 OOM）。Z-Image / Qwen 2.1 已完成 4 层架构探针，完整权重冒烟与长训出图评测待补。',
+        ],
+      },
     ],
     relatedKeys: ['mixed_precision', 'convrot_scope', 'jetfire_mode', 'jetfire_scope', 'jetfire_backward_scale', 'jetfire_stochastic_rounding', 'jetfire_fused_nonlinear', 'block_swap_transfer_dtype', 'torch_compile'],
   },
@@ -352,20 +366,37 @@ export const FIELD_HELP_RESOURCES_ZH = {
   jetfire_stochastic_rounding: {
     version: 2,
     summary: '仅在 Jetfire 双向 INT8 反向量化 dY 时启用无状态 Philox 随机舍入（默认关闭）。',
-    recommendation: '长程训练建议开启：Anima 400 步 Dr.Relax 实测步时仅增加 +0.77%，即可消除 RTN 后段停滞与范数膨胀，将留出 MSE 从 0.09818 追平 BF16（0.09769）。',
+    recommendation: '长程微调建议开启：以极低步时开销消除 RTN 后段收敛停滞与权重范数膨胀，让长训质量对齐 BF16。',
     constraints: [
       '仅在 jetfire_mode=bidirectional_int8 时生效，BF16 反向模式忽略此项。',
       '前向激活与静态权重仍使用 RTN（舍入到最近值）。',
+    ],
+    advanced: [
+      {
+        title: 'GA102 400 步长训对比收益',
+        paragraphs: [
+          'Anima 2B 400 步长训质量对照实测：步时仅增加 +0.77%（1.124 → 1.132 s/step），48 用例留出速度 MSE 从 RTN 停滞水平（0.09818）单调收敛至 0.09769，追平 BF16（0.09769），权重范数相对 BF16 的膨胀由 +7.3% 收窄至 +1.8%。',
+        ],
+      },
     ],
     relatedKeys: ['base_compute', 'jetfire_mode', 'jetfire_backward_scale', 'jetfire_fused_nonlinear'],
   },
   jetfire_fused_nonlinear: {
     version: 2,
     summary: '在 Anima、MOSS-Image 与 Krea-2 中将归一化/调制与 MLP 激活直接融合产出 32×32 Block-INT8，省略中间 BF16 往返（默认关闭）。',
-    recommendation: '使用这三族跑 W8A8 Jetfire 时推荐开启（Anima 推荐搭配反向随机舍入）：Anima 2B 400 步 Dr.Relax 实测稳态 0.963 s/step（比 BF16 快 18.3%、比未融合 SR 再快 14.9%）、峰值显存 3.92 GiB（-23.0%）、留出 MSE 0.097567（四臂最低）；MOSS-1024 叠 Fusion 2.113 s/step、Krea-2 13B 8.599 s/step（+3.88%）。',
+    recommendation: '使用 Anima、MOSS-Image 或 Krea-2 启用 Jetfire 时推荐开启，进一步提升端到端吞吐并降低激活峰值显存（Anima 长训建议同时开启反向随机舍入）。',
     constraints: [
       '仅对 Anima、MOSS-Image 与 Krea-2 生效；Z-Image 与 Qwen-Image 2.1 保持线性层路径。',
       '两种 jetfire_mode（bidirectional_int8 与 forward_int8_backward_bf16）均可用；rank-16 BF16 LoRA 同步启用融合上投影累加。',
+    ],
+    advanced: [
+      {
+        title: 'GA102 端到端与 400 步实测收益',
+        paragraphs: [
+          'Anima 2B（400 步长训对比，torch_compile=true + 反向随机舍入）：稳态步时 0.963 s/step（比 BF16 快 18.3%、比未融合 SR 再快 14.9%）、峰值显存 3.92 GiB（比 BF16 省 23.0%）、留出 MSE 0.097567（五臂最低）。',
+          'MOSS-Image 1024（叠加 Triton 激活融合）：2.151 → 2.113 s/step（+1.77%）；Krea-2 13B（eager）：8.946 → 8.599 s/step（+3.88%），峰值显存 15.69 → 15.52 GiB。',
+        ],
+      },
     ],
     relatedKeys: ['base_compute', 'jetfire_mode', 'jetfire_stochastic_rounding', 'torch_compile'],
   },

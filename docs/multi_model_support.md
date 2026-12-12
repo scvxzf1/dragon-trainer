@@ -51,11 +51,11 @@
 - **NF4 路径区分**：
   - Krea-2 支持 `base_compute="nf4"`（外层 `compute_dtype` 恒为 BF16）；在 `sm<80` 上可通过显式实验开关 `--nf4_dir1` + `--krea2_attn_fp16`（`configs/methods/krea2_lora_nf4_fp16.toml`）启用外层 BF16 + 内层 FP16 逐层缩放路径（豁免全局 `bf16->fp16` 改写）。
   - Anima 拒绝通用 `base_compute="nf4"`。Anima、Krea-2、Z-Image、Qwen Image 2.1 另支持按权重文件自动识别的预量化主干 MLP 混合 BF16/NF4 实验格式（限 BF16 eager + full checkpoint，不等同于开放 `base_compute="nf4"`，详见 [多模型族混合 NF4](experimental/multi-family-mixed-nf4.md)）；MOSS-Image 不支持 DiT NF4（仅文本编码器缓存支持 NF4）。
-- **Jetfire INT8**：全部 5 个模型族的普通训练入口开放实验参数 `--base_compute w8a8_jetfire`。
+- **Jetfire INT8（五族主推 8-bit 方案）**：全部 5 个模型族的普通训练入口开放实验参数 `--base_compute w8a8_jetfire`；`w8a8_convrot` / `w8a16_convrot` 保留为 Anima / Krea-2 兼容对照方案。
   - **Eager**：Krea-2 13B、MOSS-Image 42 层（`512×512` 与 `1024×1024 bs=1/2`，早期 1024 档 Jetfire 单独提速 `1.16×`）与 Anima 28 层已在 GA102 通过无换块 `train.py` 冒烟；Z-Image 与 Qwen Image 2.1 已通过官方宽度 4 层 Diffusers 架构探针，完整权重冒烟仍待完成（见[多族实测](findings/jetfire_three_families_ga102_20261211.md)）。MOSS-Image 1024 两个 batch 档也已验证 Fusion 与 Jetfire 可叠加，数据见 [Wave 1–2 实测](findings/jetfire_wave12_ga102_20261212.md)。
   - **块交换**：五族接入 `block_swap_transfer_dtype=bf16` 的原样搬运路径，不支持 Jetfire 与 INT8/FP8 量化传输叠加。GA102 端到端证据是 Krea-2 13B `blocks_to_swap=8` 短训，不等同于其余族的换块真机验收。
   - **编译**：Anima 常驻 Jetfire 已在 GA102 通过 `torch_compile=True` 真机短训；预检仍发通用 Jetfire 编译警告。Krea-2 与 Qwen Image 2.1 的 Jetfire 编译组合需逐族实测；Z-Image 与 MOSS-Image 仍由族级门禁拒绝编译。
-  - **参数与限制**：`--jetfire_stochastic_rounding` 已接入 CLI 与 WebUI（默认关闭），仅作用于双向 INT8 反向 `dY` 量化；Anima 2B 400 步 Dr.Relax 实测 SR 留出 MSE `0.097687` 追平 BF16（`0.097693`，相对 RTN `0.098180` 显著收敛且仅增加 `+0.77%` 步时）。预量化 mixed-NF4 与 `qwen_fused_projections` 仍只接受 `base_compute=bf16`，PP v0 不接受 Jetfire。其余四族 400 步出图评测待完成。配置与运行边界见 [Jetfire Triton M2.3](experimental/jetfire-triton-m23.md)。
+  - **参数与限制**：`--jetfire_stochastic_rounding` 与 `--jetfire_fused_nonlinear`（作用于 Anima / MOSS-Image / Krea-2）均已接入 CLI 与 WebUI（默认关闭）。Anima 2B 400 步长训质量对照实测：启用 SR 后留出 MSE `0.097687` 追平 BF16（`0.097693`），再叠加 `--jetfire_fused_nonlinear` 后稳态步时降至 `0.963 s/step`（比 BF16 快 `18.3%`、比同口径最新版 `w8a8_convrot` `1.418 s/step` 快 `47.3%`）、峰值显存 `3.92 GiB`、留出 MSE `0.097567`。预量化 mixed-NF4 与 `qwen_fused_projections` 仍只接受 `base_compute=bf16`，PP v0 不接受 Jetfire。其余四族 400 步出图评测待完成。配置与运行边界见 [Jetfire Triton M2.3](experimental/jetfire-triton-m23.md)。
 
 ### 3. 跨族产物严格隔离
 不同模型族的权重、缓存与 adapter 无兼容面（回归测试见 `tests/test_adapter_family_isolation.py`）：

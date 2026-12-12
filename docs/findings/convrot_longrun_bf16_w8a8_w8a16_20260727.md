@@ -1,5 +1,7 @@
 # ConvRot BF16 / W8A8 / W8A16 长训审计
 
+> **治理标注（2026-12-12）**：本文 3080 实测仅反映早期历史实现（`af19e8dc–bf66104c`），ConvRot 后续已完成驻留、生命周期、`4200-token` padding 与 P2-1 热路径修复；最新版 `w8a8_convrot`（`dev @ 2936a193`）的 GA102 同口径 400 步五臂复测与定位见 [Jetfire Wave 1–2 与融合实测](jetfire_wave12_ga102_20261212.md) §8.3（`w8a8_convrot` 现定位为兼容/对照方案，主推 8-bit 方案已切至 `w8a8_jetfire`）。
+
 状态：已完成 / 单次长训证据 / 最终 epoch 保存回归已修复
 适用版本：Git `af19e8dc`–`bf66104c`
 设备：NVIDIA GeForce RTX 3080 10GB（SM86）

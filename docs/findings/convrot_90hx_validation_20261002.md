@@ -1,6 +1,8 @@
 # ConvRot INT8：CMP 90HX 重新验证结论
 
 > **治理标注（2026-12-05）** · 修复前的全程峰值结论限当时生命周期。后续 W8A16/swap0 从 6.2531 降至 4.7015 GiB；原吞吐排序只属于原轮。[生命周期修复复测](convrot_lifecycle_fix_90hx_20261003.md)。
+>
+> **定位更新（2026-12-12）** · 最新 `dev @ 2936a193` 上 `w8a8_convrot` 已在 GA102 补跑 400 步同口径五臂对照（见 [Jetfire Wave 1–2 与融合实测](jetfire_wave12_ga102_20261212.md) §8.3）；`w8a8_convrot` 现作为 Anima / Krea-2 兼容/对照方案保留，主推 8-bit 方案为 `w8a8_jetfire`。
 
 状态：验证记录 / 阶段快照
 
