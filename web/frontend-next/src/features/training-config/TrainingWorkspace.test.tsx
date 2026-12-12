@@ -14,6 +14,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { trainingContextKeys } from "../../api/trainingContext";
 import { trainingConfigKeys } from "./api";
 import { useTrainingContextStore } from "../../app/trainingContextStore";
+import { AppDialogProvider } from "../../components/app-dialog/AppDialogContext";
 import { TrainingWorkspace } from "./TrainingWorkspace";
 import { useHotstartIntent } from "./hotstartIntent";
 import { TRAINING_DETAILED_MANAGEMENT_KEY } from "./TrainingConfigLibrary";
@@ -34,7 +35,9 @@ function renderWorkspace() {
     client,
     ...render(
       <QueryClientProvider client={client}>
-        <RouterProvider router={router} />
+        <AppDialogProvider>
+          <RouterProvider router={router} />
+        </AppDialogProvider>
       </QueryClientProvider>,
     ),
   };
@@ -554,9 +557,10 @@ describe("TrainingWorkspace", () => {
     await act(async () => {
       await router.navigate("/other");
     });
-    expect(confirm).toHaveBeenCalledWith(
-      "当前训练配置有未保存修改，离开会丢失这些修改。是否继续？",
-    );
+    const leaveDialog = await screen.findByRole("dialog", { name: "放弃未保存修改？" });
+    expect(within(leaveDialog).getByText("当前训练配置有未保存修改，离开会丢失这些修改。是否继续？")).toBeInTheDocument();
+    await user.click(within(leaveDialog).getByRole("button", { name: "继续编辑" }));
+    expect(confirm).not.toHaveBeenCalled();
     expect(router.state.location.pathname).toBe("/training");
   });
 
@@ -1106,7 +1110,7 @@ describe("TrainingWorkspace", () => {
       configFile: "configs/imported/train.toml",
       preset: "default",
     });
-    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+    const nativeConfirm = vi.spyOn(window, "confirm");
     const user = userEvent.setup();
     renderWorkspace();
     await user.click(screen.getByRole("tab", { name: "训练计划" }));
@@ -1117,18 +1121,23 @@ describe("TrainingWorkspace", () => {
     await user.click(screen.getByRole("button", { name: "保存菜单" }));
     const restore = await screen.findByRole("menuitem", { name: /恢复默认值/ });
     await user.click(restore);
-    expect(confirm).toHaveBeenCalledWith(
+    const cancelDialog = await screen.findByRole("dialog", { name: "恢复页面默认值？" });
+    expect(within(cancelDialog).getByText(
       "恢复当前可编辑字段的页面默认值？这只会修改未保存草稿，恢复后仍需保存才生效。",
-    );
+    )).toBeInTheDocument();
+    await user.click(within(cancelDialog).getByRole("button", { name: "取消" }));
+    expect(nativeConfirm).not.toHaveBeenCalled();
     // Cancelled confirm leaves the loaded value (1600) untouched; only the
     // accepted call below applies the page default (0 = derive from epochs).
     expect(steps).toHaveValue(1600);
     expect(screen.getByRole("button", { name: "保存配置" })).toBeDisabled();
 
-    confirm.mockReturnValue(true);
     // The menu closes after the first click, so reopen it before reusing the item.
     await user.click(screen.getByRole("button", { name: "保存菜单" }));
     await user.click(await screen.findByRole("menuitem", { name: /恢复默认值/ }));
+    const acceptDialog = await screen.findByRole("dialog", { name: "恢复页面默认值？" });
+    await user.click(within(acceptDialog).getByRole("button", { name: "恢复默认值" }));
+    expect(nativeConfirm).not.toHaveBeenCalled();
     await waitFor(() => expect(steps).toHaveValue(0));
     expect(screen.getByRole("button", { name: "保存配置" })).toBeEnabled();
     expect(fetchMock.mock.calls.some(([, init]) => init?.method === "PATCH")).toBe(false);

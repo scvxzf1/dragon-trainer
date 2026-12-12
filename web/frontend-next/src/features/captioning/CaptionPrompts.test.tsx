@@ -1,4 +1,4 @@
-import { cleanup, screen } from "@testing-library/react";
+import { cleanup, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, it, vi } from "vitest";
 import { jsonResponse, renderInApp } from "../../test/renderInApp";
@@ -18,7 +18,7 @@ it("opens a builtin prompt as a copy without writing until explicit save", async
     return jsonResponse({ presets: [] });
   });
   vi.stubGlobal("fetch", fetchMock);
-  vi.spyOn(window, "confirm").mockReturnValue(true);
+  const nativeConfirm = vi.spyOn(window, "confirm");
   renderInApp(<CaptionPrompts />);
   const user = userEvent.setup();
 
@@ -29,6 +29,9 @@ it("opens a builtin prompt as a copy without writing until explicit save", async
   await user.type(screen.getByLabelText("用户提示词"), "追加内容");
   expect(fetchMock).toHaveBeenCalledTimes(1);
   await user.click(screen.getByRole("button", { name: "取消" }));
+  const discard = await screen.findByRole("dialog", { name: "放弃未保存修改？" });
+  await user.click(within(discard).getByRole("button", { name: "放弃修改" }));
+  expect(nativeConfirm).not.toHaveBeenCalled();
   expect(dialog).not.toBeInTheDocument();
   expect(fetchMock).toHaveBeenCalledTimes(1);
 });

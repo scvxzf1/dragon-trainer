@@ -5,6 +5,7 @@ import { apiRequest, ApiError } from "../../api/client";
 import { findModelCapability, useModelCapabilities } from "../../api/modelCapabilities";
 import type { TrainingConfigFile } from "../../api/trainingContext";
 import { CommandDialog } from "../../components/CommandDialog";
+import { useAppDialog } from "../../components/app-dialog/AppDialogContext";
 import { useServerDraftState } from "../../components/useServerDraft";
 import {
   fetchModelConfigs,
@@ -89,6 +90,7 @@ export function TrainingSamplePrompts({
   onClose: () => void;
   onSaved: () => Promise<void>;
 }) {
+  const { confirm } = useAppDialog();
   const qc = useQueryClient();
   const capabilities = useModelCapabilities();
   const capability = findModelCapability(capabilities.data?.items, modelFamily);
@@ -146,7 +148,12 @@ export function TrainingSamplePrompts({
   });
   const saveConflict = save.error instanceof ApiError && save.error.status === 409;
   async function reloadAfterConflict() {
-    if (!window.confirm("重新加载会放弃当前未保存的提示词修改。是否继续？")) return;
+    if (!(await confirm({
+      title: "重新加载提示词？",
+      message: "重新加载会放弃当前未保存的提示词修改。是否继续？",
+      confirmLabel: "放弃并重新加载",
+      danger: true,
+    }))) return;
     const refreshed = await query.refetch();
     await fetchRawTrainingConfig(file.path);
     if (refreshed.data) editor.replace(refreshed.data.content);

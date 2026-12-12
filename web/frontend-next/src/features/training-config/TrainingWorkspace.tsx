@@ -175,7 +175,9 @@ export function TrainingWorkspace() {
                 onSelect={guardedContext.selectConfigFile}
                 onCloneFile={clone.openClone}
                 onCreate={() => {
-                  if (confirmDiscard("新建配置")) setRawMode("new");
+                  void confirmDiscard("新建配置").then((ok) => {
+                    if (ok) setRawMode("new");
+                  });
                 }}
               />
               <TrainingEditor state={state} view={editorView.view} onViewChange={editorView.changeView} />

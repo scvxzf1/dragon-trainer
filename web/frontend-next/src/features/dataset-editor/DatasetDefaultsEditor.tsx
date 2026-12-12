@@ -33,7 +33,7 @@ export function DatasetDefaultsEditor({
   const [open, setOpen] = useState(true);
 
   return (
-    <fieldset className="dataset-default-fields" data-collapsed={!open || undefined}>
+    <fieldset className="dataset-default-fields" data-guide="dataset-defaults" data-collapsed={!open || undefined}>
       <legend className="sr-only">默认训练参数</legend>
       <div className="dataset-defaults-header">
         <button

@@ -231,9 +231,9 @@ test("skip-link history keeps the dirty training guard active", async ({
 
   const output = page.getByRole("textbox", { name: "输出名称", exact: true });
   await output.fill("unsaved-skip-link");
-  const prompts: string[] = [];
+  const nativeDialogs: string[] = [];
   page.on("dialog", async (dialog) => {
-    prompts.push(dialog.message());
+    nativeDialogs.push(dialog.message());
     await dialog.dismiss();
   });
 
@@ -246,12 +246,16 @@ test("skip-link history keeps the dirty training guard active", async ({
   await expect(page).toHaveURL(/\/next\/training$/);
   await page.evaluate(() => window.history.back());
 
-  await expect.poll(() => prompts.length).toBeGreaterThan(0);
-  await expect(page).toHaveURL(/\/next\/training$/);
-  await expect(output).toHaveValue("unsaved-skip-link");
-  expect(prompts).toContain(
+  const leaveDialog = page.getByRole("dialog", { name: "放弃未保存修改？" });
+  await expect(leaveDialog).toBeVisible();
+  await expect(leaveDialog).toContainText(
     "当前训练配置有未保存修改，离开会丢失这些修改。是否继续？",
   );
+  await leaveDialog.getByRole("button", { name: "继续编辑", exact: true }).click();
+  await expect(leaveDialog).toBeHidden();
+  await expect(page).toHaveURL(/\/next\/training$/);
+  await expect(output).toHaveValue("unsaved-skip-link");
+  expect(nativeDialogs).toEqual([]);
   expect(mocks.writes).toEqual([]);
   expect(mocks.unhandled).toEqual([]);
 });

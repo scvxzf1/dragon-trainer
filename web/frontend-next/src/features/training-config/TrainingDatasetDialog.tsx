@@ -6,6 +6,7 @@ import { Link } from "react-router-dom";
 import { datasetLibraryQuery, datasetPresetQuery } from "../dataset-editor/api";
 import { DatasetCover } from "../dataset-editor/DatasetCover";
 import { useDialogLifecycle } from "../dataset-editor/useDialogLifecycle";
+import { useAppDialog } from "../../components/app-dialog/AppDialogContext";
 import {
   TrainingDatasetEditor,
   type DatasetEditorStatus,
@@ -19,6 +20,7 @@ type Props = {
 };
 
 export function TrainingDatasetDialog({ value, onClose, onChoose }: Props) {
+  const { confirm } = useAppDialog();
   const library = useQuery(datasetLibraryQuery);
   const [selected, setSelected] = useState(value);
   const [search, setSearch] = useState("");
@@ -60,15 +62,23 @@ export function TrainingDatasetDialog({ value, onClose, onChoose }: Props) {
     }))
     .filter((group) => group.files.length);
 
-  function canLeave() {
+  async function canLeave() {
     return (
       !status.busy &&
       (!status.dirty ||
-        window.confirm("数据集参数有未保存修改，是否放弃这些修改？"))
+        confirm({
+          title: "放弃未保存修改？",
+          message: "数据集参数有未保存修改，是否放弃这些修改？",
+          confirmLabel: "放弃修改",
+          cancelLabel: "继续编辑",
+          danger: true,
+        }))
     );
   }
   function close() {
-    if (canLeave()) onClose();
+    void canLeave().then((ok) => {
+      if (ok) onClose();
+    });
   }
   useDialogLifecycle({
     dialogRef: ref,
@@ -155,10 +165,12 @@ export function TrainingDatasetDialog({ value, onClose, onChoose }: Props) {
                       aria-pressed={selected === file.path}
                       disabled={status.busy}
                       onClick={() => {
-                        if (file.path !== selected && canLeave()) {
+                        if (file.path === selected) return;
+                        void canLeave().then((ok) => {
+                          if (!ok) return;
                           setStatus({ dirty: false, busy: false });
                           setSelected(file.path);
-                        }
+                        });
                       }}
                     >
                       <DatasetCover file={file.path} />

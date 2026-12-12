@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { RefreshCw, RotateCcw, ShieldPlus, Trash2 } from "lucide-react";
 import { useState } from "react";
+import { useAppDialog } from "../../components/app-dialog/AppDialogContext";
 import {
   createCaptionSnapshot,
   deleteCaptionSnapshot,
@@ -74,6 +75,7 @@ export function CaptionSnapshots({
   source = "source",
   onRestored,
 }: Props) {
+  const { confirm } = useAppDialog();
   const qc = useQueryClient();
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
@@ -185,14 +187,28 @@ export function CaptionSnapshots({
                 snapshot={snapshot}
                 busy={busy}
                 onRestore={(id) => {
-                  if (!window.confirm("还原会覆盖当前 caption 并移除快照后新增的 caption 文件，确认继续吗？")) return;
-                  reset();
-                  restore.mutate(id);
+                  void confirm({
+                    title: "还原标注快照？",
+                    message: "还原会覆盖当前 caption 并移除快照后新增的 caption 文件，确认继续吗？",
+                    confirmLabel: "确认还原",
+                    danger: true,
+                  }).then((ok) => {
+                    if (!ok) return;
+                    reset();
+                    restore.mutate(id);
+                  });
                 }}
                 onDelete={(id) => {
-                  if (!window.confirm("删除这个还原点？")) return;
-                  reset();
-                  remove.mutate(id);
+                  void confirm({
+                    title: "删除还原点？",
+                    message: "删除这个还原点？",
+                    confirmLabel: "确认删除",
+                    danger: true,
+                  }).then((ok) => {
+                    if (!ok) return;
+                    reset();
+                    remove.mutate(id);
+                  });
                 }}
               />
             ))}

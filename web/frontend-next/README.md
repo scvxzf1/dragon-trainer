@@ -24,6 +24,57 @@ DRAGON_PREVIEW_PORT=20521 node web/frontend-next/scripts/preview-isolated.mjs
 该入口只绑定 `127.0.0.1`，复用 E2E fixture，所有 API 写请求返回 403，没有真实后端代理。
 监控是合成快照，WS 显示断开是预期；不能用它验收真实训练、保存或调度。
 
+## 使用引导
+
+首访时右下角会出现欢迎卡。按 `Esc` 或点「暂不需要」即可关闭。随时可在导航栏的指南针「使用引导」中重新开始，手机上先展开导航。
+
+- **全局快速引导**从训练配置开始。用「步骤目录」直达任一步，在各页面步骤中也可点「深入本页」无缝切入该页详细引导；支持按 `←`、`→` 逐步浏览，按 `Esc` 或点「跳过」退出。需要指定数据集、子集或任务的子页在对应步骤中介绍，从实际记录进入后可继续使用本页引导。
+- **本页详细引导**按当前视图定位，并按步骤高亮最相关的「关联界面」入口。点「关联界面」中的页面会从目标页第一步继续，勾选「仅前往该页」可结束引导并跳转。若有未保存修改，取消离页会保留草稿和当前步骤。字段说明仍从字段旁的 `?` 查看。
+- 引导只导航、滚动和高亮。隐藏、折叠或尚未加载的区域会使用居中卡片，不会代用户展开面板、保存配置、入队或启动任务。进度保存在浏览器的 `dragon-next:onboarding:v1`，并在「使用引导」菜单中展示「已完成 · 可重播 / 已看过 · 可重播」状态（不含真实任务 ID 或数据集路径），两种引导均可随时重复触发。浏览器禁止存储时只在内存中记录。
+
+### 路由与锚点
+
+表中路径相对 `/next`。全局步骤按导航顺序排列，局部步骤按 `data-guide` 的值依次定位。组件路径相对 `src/features/`，同一目录下的组件省略重复前缀和 `.tsx` 后缀。
+
+| 路由或视图 | 全局步骤与锚点 | 本页锚点 | 页面组件 |
+| --- | --- | --- | --- |
+| 工作台导航 | 1 `app-nav` | 由当前页面决定 | `src/app/Topbar.tsx` |
+| `/training` | 2 `training-setup-header` | `training-library`、`training-setup-header`、`training-commands`、`training-stages`、`training-fields`、`training-launch` | `training-config/TrainingConfigLibrary`、`TrainingSetupHeader`、`TrainingCommands`、`TrainingEditor`、`TrainingEditorScrollArea` |
+| `/datasets` | 3 `dataset-topbar` | `dataset-topbar`、`dataset-library`、`dataset-commands`、`dataset-defaults`、`dataset-images` | `dataset-editor/DatasetTopBar`、`DatasetWorkspace`、`DatasetPresetEditor`、`DatasetDefaultsEditor`、`SortableDatasetSubset` |
+| `/datasets/workspace/preview` | 3 | `images-topbar`、`images-panel` | `dataset-editor/DatasetImageWorkspacePage` |
+| `/datasets/workspace/masks`、`/datasets/masks` | 3 | 图片工作台先看 `images-topbar`，两者共用 `mask-toolbar`、`mask-workspace` | `mask-editor/MaskEditorPage` |
+| `/datasets/workspace/tagging/*` | 3 | `images-topbar`、`caption-tabs`、下方打标各视图的内容区 | `dataset-editor/DatasetImageWorkspacePage`、`captioning/CaptioningPage` |
+| `/data` | 4 `data-storage` | `data-roots`、`data-storage`、`data-retention` | `data-management/DataManagementPage` |
+| `/queue` | 5 `queue-header` | `queue-header`、`queue-stats`、`queue-list`、`queue-policy` | `training-queue/QueuePage`、`QueuePolicyForm` |
+| `/monitor`、`?preview=running` | 6 `monitor-header` | `monitor-header`、`monitor-connection`、`monitor-views` | `live-monitor/LiveMonitorPage`、`MonitorPreviewPage` |
+| 监控中的最近训练详情 | 6 | `history-detail`、`history-views` | `live-monitor/MonitorHistoryWorkspace`、`training-history/HistoryDetailPage` |
+| `/history` | 7 `history-header` | `history-header`、`history-filters`、`history-groups`、`history-list` | `training-history/HistoryPage` |
+| `/history/aggregate` | 7 | `timeline-header`、`history-timeline` | `training-history/HistoryTimeline` |
+| `/history/:taskId` | 7 | `history-views`、`history-detail` | `training-history/HistoryDetailPage` |
+| `/preview` | 8 `preview-controls` | `preview-controls`、`preview-images`、`preview-weights` | `preview-workspace/PreviewWorkspace`、`PreviewAssets` |
+| `/models` | 9 `models-header` | `models-library`、`models-paths`、`models-save` | `settings/ModelConfigPage` |
+| `/captioning`、`?job=…` | 10 `caption-tabs` | `caption-tabs`、`caption-main`、`caption-jobs`，审阅时先看任务列表再看内容 | `captioning/CaptioningPage` |
+| `/captioning/providers` | 10 | `caption-tabs`、`providers-header`、`caption-providers` | `captioning/CaptionProviders` |
+| `/captioning/prompts` | 10 | `caption-tabs`、`prompts-header`、`caption-prompts` | `captioning/CaptionPrompts` |
+| `/captioning/assets` | 10 | `caption-tabs`、`assets-header`、`caption-assets` | `captioning/CaptionAssets` |
+| `/settings` | 11 `settings-nav` | `settings-nav`、`settings-scale`、`settings-save` | `settings/SettingsPage` |
+| `/image-test` | 12 `image-status` | `image-parameters`、`image-status`、`image-output` | `image-test/ImageTestPage` |
+| `/weight-analysis` | 13 `weight-source` | `weight-source`、`weight-results` | `weight-analysis/WeightAnalysisPage` |
+| `/environment` | 14 `environment-header` | `environment-header`、`environment-summary` | `environment/EnvironmentPage` |
+
+### 实现与验证
+
+- `src/app/navigation.ts` 共用主导航与辅助工具列表。`src/app/router.tsx` 在工作台外层挂载 `OnboardingProvider`。`src/styles/base.css` 定义引导层级。
+- `src/features/onboarding/` 下的 `context.ts`、`OnboardingProvider.tsx`、`useTourNavigation.ts` 管理会话和路由确认，`storage.ts` 维护进度。`GuideEntry.tsx`、`WelcomeCard.tsx`、`TourDialog.tsx` 和 `onboarding.css` 负责交互。`useGuidePosition.ts`、`placement.ts` 使用视口坐标定位，避免重复计算工作台缩放。
+- 步骤定义在同目录的 `tours/types.ts`、`tours/global.ts`、`tours/local.ts`、`tours/workspaces.ts` 和 `tours/subpages.ts`。新增页面时同步补齐显式锚点和关联跳转。嵌入详情通过 `usePageGuide` 提供当前视图。
+- `src/app/useTrainingContext.ts`、`training-config/` 下的 `useTrainingWorkspace.ts`、`useTrainingDevices.ts`、`useDistributedCard.ts`、`useTrainingHotstart.ts` 及 `captioning/CaptionSource.tsx`、`image-test/ImageTestPage.tsx` 在引导期间暂停自动回写或诊断请求。队列策略草稿复用 `useUnsavedChangesGuard`。
+- `src/features/onboarding/onboarding.test.ts` 验证路由、存储和定位。`e2e/onboarding.spec.ts` 复用 `e2e/fixtures.ts`，在浏览器中检查跨页、取消离页、缩放、降级以及零写请求。
+
+```bash
+pnpm --dir web/frontend-next test src/features/onboarding
+DRAGON_E2E_PORT=5184 pnpm --dir web/frontend-next test:e2e e2e/onboarding.spec.ts e2e/workspace.spec.ts e2e/scale-keyboard.spec.ts
+```
+
 ## 验证与部署
 
 按 [验证策略](../../AGENTS.md#验证策略) 选择所需入口。日常开发以差异审阅和必要的类型检查

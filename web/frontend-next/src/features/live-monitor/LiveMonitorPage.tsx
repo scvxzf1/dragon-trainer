@@ -83,7 +83,7 @@ function LiveMonitorContent() {
   }, [stopTarget, confirmedTaskId, running, disconnected]);
 
   return <MonitorHistoryWorkspace>{(recentToggle) => <main className="monitor-page">
-    <header className="monitor-header">
+    <header className="monitor-header" data-guide="monitor-header">
       <div className="monitor-header-main">
         <div className="monitor-title-row">
           <h1>当前监控</h1>
@@ -101,7 +101,7 @@ function LiveMonitorContent() {
         {recentToggle}
       </div>
     </header>
-    <div className="monitor-connection-row">
+    <div className="monitor-connection-row" data-guide="monitor-connection">
       <p role="status" aria-label="实时连接状态" data-connection={connection.status}>{connection.status === "open" ? "实时连接已建立" : connection.status === "connecting"
         ? "正在连接；通过快照刷新" : "实时连接已断开；通过快照刷新"}</p>
       {statusQuery.dataUpdatedAt > 0 ? <span>任务状态最近成功读取 <time dateTime={new Date(statusQuery.dataUpdatedAt).toISOString()}>{new Date(statusQuery.dataUpdatedAt).toLocaleTimeString()}</time></span> : null}
@@ -186,7 +186,7 @@ function MonitorWorkspace({ taskId, status, statusConfirmed, running, phase, ter
       <button type="button" role="tab" aria-selected={view === "logs"} onClick={() => setView("logs")}>实时日志 <span>{logsQuery.data?.records.length ?? status?.log_count ?? 0}</span></button>
     </nav>
     {view === "overview" ? <>
-      <div className="monitor-workspace" data-has-charts={Boolean(isTrainingJob)}>
+      <div className="monitor-workspace" data-guide="monitor-views" data-has-charts={Boolean(isTrainingJob)}>
         {isTrainingJob ? <section className="monitor-chart-panel" aria-label="训练趋势">
           <header className="monitor-panel-header"><div className="monitor-panel-title"><Activity size={16} className="monitor-panel-icon" /><h2>训练趋势</h2></div></header>
           <QueryFeedback query={metricsQuery} label="指标" hasData={metricsQuery.data !== undefined} />
@@ -203,7 +203,7 @@ function MonitorWorkspace({ taskId, status, statusConfirmed, running, phase, ter
         <button type="button" onClick={() => setView("logs")}>展开实时日志</button>
         <Link className="monitor-log-history-link" to={`/history/${encodeURIComponent(taskId)}?view=logs`}>完整历史日志</Link>
       </section>
-    </> : <section className="monitor-log-panel monitor-log-full" aria-label="实时日志">
+    </> : <section className="monitor-log-panel monitor-log-full" data-guide="monitor-views" aria-label="实时日志">
       <header className="monitor-panel-header"><div className="monitor-panel-title"><Terminal size={16} className="monitor-panel-icon" /><h2>{finished ? "本次日志" : "实时日志"}</h2></div>
         <Link className="monitor-log-history-link" to={`/history/${encodeURIComponent(taskId)}?view=logs`}>完整历史日志</Link></header>
       <QueryFeedback query={logsQuery} label="日志" hasData={Boolean(logsQuery.data)} />
@@ -260,7 +260,7 @@ function IdlePanel({ phase, hasStatus, status, gpusQuery, confirmed }: {
     "no-task": "训练系统处于空闲就绪状态，硬件与工作流就绪。您可直接配置新作业或在队列中查看任务。",
   };
   const key = headings[phase] ? phase : "no-task";
-  return <div className="monitor-idle-device">
+  return <div className="monitor-idle-device" data-guide="monitor-views">
     <section className="monitor-idle" aria-label="空闲状态">
       <div className="monitor-idle-card">
         <div className="monitor-idle-hero">

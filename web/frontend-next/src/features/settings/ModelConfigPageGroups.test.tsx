@@ -1,4 +1,4 @@
-import { cleanup, screen } from "@testing-library/react";
+import { cleanup, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { jsonResponse, renderInApp } from "../../test/renderInApp";
@@ -45,13 +45,16 @@ afterEach(() => {
 describe("model config group deletion", () => {
   it("leaves the draft unchanged when deletion is cancelled and does not save", async () => {
     const fetchMock = installFetch(groupedConfig);
-    vi.stubGlobal("confirm", vi.fn(() => false));
+    const nativeConfirm = vi.spyOn(window, "confirm");
     const user = userEvent.setup();
     renderInApp(<ModelConfigPage />);
 
     await screen.findByRole("button", { name: /Model A/ });
     await user.click(screen.getByRole("button", { name: "删除分组 删除目标" }));
+    const dialog = screen.getByRole("dialog", { name: "删除模型分组？" });
+    await user.click(within(dialog).getByRole("button", { name: "取消" }));
 
+    expect(nativeConfirm).not.toHaveBeenCalled();
     expect(screen.getByRole("button", { name: "删除目标" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "保存模型配置" })).toBeDisabled();
     expect(fetchMock.mock.calls.some(([, init]) => init?.method === "PUT")).toBe(false);
@@ -59,12 +62,15 @@ describe("model config group deletion", () => {
 
   it("moves deleted members to the first remaining group in order and saves the full revisioned payload", async () => {
     const fetchMock = installFetch(groupedConfig);
-    vi.stubGlobal("confirm", vi.fn(() => true));
+    const nativeConfirm = vi.spyOn(window, "confirm");
     const user = userEvent.setup();
     renderInApp(<ModelConfigPage />);
 
     await screen.findByRole("button", { name: /Model A/ });
     await user.click(screen.getByRole("button", { name: "删除分组 删除目标" }));
+    const dialog = screen.getByRole("dialog", { name: "删除模型分组？" });
+    await user.click(within(dialog).getByRole("button", { name: "确认删除" }));
+    expect(nativeConfirm).not.toHaveBeenCalled();
     expect(screen.queryByRole("button", { name: "删除目标" })).not.toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "保存模型配置" }));
 

@@ -2,6 +2,7 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { SettingSwitch } from "../../components/SettingSwitch";
 import { ArrowDown, ArrowUp, Download, FolderPlus, ListPlus, Pencil, Trash2 } from "lucide-react";
 import { apiRequest } from "../../api/client";
+import { useAppDialog } from "../../components/app-dialog/AppDialogContext";
 import { useState } from "react";
 import { createPortal } from "react-dom";
 import {
@@ -50,6 +51,7 @@ export function TrainingLibraryActions({
   deviceSummary?: string;
   deviceIssue?: string;
 }) {
+  const { confirm } = useAppDialog();
   const qc = useQueryClient();
   const [nameAction, setNameAction] = useState<LibraryNameAction | null>(null);
   const [queueGroup, setQueueGroup] = useState<TrainingConfigGroup | null>(null);
@@ -204,14 +206,21 @@ export function TrainingLibraryActions({
               title="删除当前分组"
               aria-label="删除当前分组"
               onClick={() => {
-                if (window.confirm(`删除分组 ${group.label}？配置文件保留。`))
-                  mutation.mutate(() =>
-                    request(
-                      `/api/config/file-groups/${encodeURIComponent(group.id)}`,
-                      undefined,
-                      "DELETE",
-                    ),
-                  );
+                void confirm({
+                  title: "删除配置分组？",
+                  message: `删除分组 ${group.label}？配置文件保留。`,
+                  confirmLabel: "确认删除",
+                  danger: true,
+                }).then((ok) => {
+                  if (ok)
+                    mutation.mutate(() =>
+                      request(
+                        `/api/config/file-groups/${encodeURIComponent(group.id)}`,
+                        undefined,
+                        "DELETE",
+                      ),
+                    );
+                });
               }}
             >
               <Trash2 size={16} />

@@ -273,6 +273,7 @@ export function TrainingConfigLibrary({
   return (
     <aside
       id="training-config-library"
+      data-guide="training-library"
       hidden={!expanded}
       className="training-config-library"
       aria-label="训练配置库"

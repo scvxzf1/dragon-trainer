@@ -52,7 +52,7 @@ export function DatasetTopBar({
   const hasGroupedOptions = groups.length > 0 && (userFiles.length > 0 || templateFiles.length > 0);
 
   return (
-    <header className="dataset-unified-topbar">
+    <header className="dataset-unified-topbar" data-guide="dataset-topbar">
       <div className="dataset-topbar-brand">
         <button
           type="button"

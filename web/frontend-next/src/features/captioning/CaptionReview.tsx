@@ -23,6 +23,7 @@ import { QueryFeedback } from "../../components/QueryFeedback";
 import { snapshotKeys } from "./snapshotApi";
 import { ResilientImage } from "../../components/ResilientImage";
 import { useUnsavedChangesGuard } from "../dataset-editor/useUnsavedChangesGuard";
+import { useAppDialog } from "../../components/app-dialog/AppDialogContext";
 import {
   captioningKeys,
   captionActive,
@@ -42,6 +43,7 @@ export function CaptionReview({ jobId }: { jobId: string }) {
 }
 
 function CaptionReviewJob({ jobId }: { jobId: string }) {
+  const { confirm } = useAppDialog();
   const qc = useQueryClient();
   const query = useQuery({
     queryKey: captioningKeys.job(jobId),
@@ -183,14 +185,17 @@ function CaptionReviewJob({ jobId }: { jobId: string }) {
     if (commit.error instanceof ApiError && commit.error.status === 0) commit.reset();
     await qc.invalidateQueries({ queryKey: captioningKeys.jobs });
   }
-  function write(ids: string[]) {
+  async function write(ids: string[]) {
     if (
       !ids.length ||
       dirty ||
       query.isError ||
-      !window.confirm(
-        `将任务 ${jobId} 的 ${ids.length} 项已保存候选写入图片同名 TXT，包含其他页勾选项，已有文本可能被替换。确认写回吗？`,
-      )
+      !(await confirm({
+        title: "确认写回 TXT？",
+        message: `将任务 ${jobId} 的 ${ids.length} 项已保存候选写入图片同名 TXT，包含其他页勾选项，已有文本可能被替换。确认写回吗？`,
+        confirmLabel: "确认写回",
+        danger: true,
+      }))
     )
       return;
     commit.mutate(ids);
@@ -217,8 +222,14 @@ function CaptionReviewJob({ jobId }: { jobId: string }) {
             type="button"
             disabled={!running || busy || needsReconcile}
             onClick={() => {
-              if (window.confirm("取消此打标任务？已生成候选会保留。"))
-                control.mutate("cancel");
+              void confirm({
+                title: "取消打标任务？",
+                message: "取消此打标任务？已生成候选会保留。",
+                confirmLabel: "取消任务",
+                danger: true,
+              }).then((ok) => {
+                if (ok) control.mutate("cancel");
+              });
             }}
           >
             <Square size={15} />
@@ -228,12 +239,13 @@ function CaptionReviewJob({ jobId }: { jobId: string }) {
             type="button"
             disabled={running || busy || dirty || query.isError || needsReconcile || (checked.length > 0 && !selectedIds.length)}
             onClick={() => {
-              if (
-                window.confirm(
-                  "重新打标会重新使用此任务接入处理图片，并替换所选项的候选；外部接入可能产生费用。确认继续吗？",
-                )
-              )
-                control.mutate("rerun");
+              void confirm({
+                title: "确认重新打标？",
+                message: "重新打标会重新使用此任务接入处理图片，并替换所选项的候选；外部接入可能产生费用。确认继续吗？",
+                confirmLabel: "重新打标",
+              }).then((ok) => {
+                if (ok) control.mutate("rerun");
+              });
             }}
           >
             <RefreshCw size={15} />

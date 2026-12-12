@@ -3,6 +3,8 @@ import { Images, Play, Search, ChevronLeft, ChevronRight } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { useLocation } from "react-router-dom";
 import { datasetLibraryQuery, datasetPresetQuery } from "../dataset-editor/api";
+import { useGuideActive } from "../onboarding/context";
+import { useAppDialog } from "../../components/app-dialog/AppDialogContext";
 import {
   captioningKeys,
   fetchCaptionPrompts,
@@ -34,7 +36,9 @@ export function CaptionSource({
   onCreated: (id: string) => void;
   onSourceChange?: (file: string, index: number, source?: string) => void;
 }) {
+  const { confirm } = useAppDialog();
   const { search } = useLocation();
+  const guiding = useGuideActive();
   const params = new URLSearchParams(search);
   const [file, setFile] = useState(params.get("dataset") || "");
   const [index, setIndex] = useState(() => Math.max(0, Number(params.get("subset")) || 0));
@@ -89,10 +93,10 @@ export function CaptionSource({
     (p) => p.id === (profileId === null ? library.active_profile_id : profileId),
   );
   useEffect(() => {
-    if (!library || profileId === null || profileId === "") return;
+    if (guiding || !library || profileId === null || profileId === "") return;
     const restored = library.profiles.find((item) => item.id === profileId);
     if (!restored?.available) update({ profileId: "" });
-  }, [library, profileId, update]);
+  }, [guiding, library, profileId, update]);
   const create = useMutation({
     mutationFn: async (payload: Parameters<typeof createCaptionJob>[0]) => {
       const data = await createCaptionJob(payload);
@@ -107,7 +111,7 @@ export function CaptionSource({
       onCreated(data.job.id);
     },
   });
-  function submit() {
+  async function submit() {
     if (
       !profile?.available ||
       !selected.length ||
@@ -125,7 +129,11 @@ export function CaptionSource({
         : draft.onExisting === "append"
           ? "结果会追加到已有 caption。"
           : "已有 caption 会被覆盖。";
-    if (!window.confirm(`${target}${policyHint}确认开始打标吗？`)) return;
+    if (!(await confirm({
+      title: "确认开始打标？",
+      message: `${target}${policyHint}确认开始打标吗？`,
+      confirmLabel: "开始打标",
+    }))) return;
     create.mutate(
       buildCaptionJobPayload({
         datasetFile: file,

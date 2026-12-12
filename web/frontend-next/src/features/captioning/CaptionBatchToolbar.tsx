@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { CommandDialog } from "../../components/CommandDialog";
+import { useAppDialog } from "../../components/app-dialog/AppDialogContext";
 import type { CaptionItem } from "./api";
 import { batchPreview, deltasAreCurrent, tagCounts, type BatchOperation, type CaptionDelta, type Drafts } from "./captionBatch";
 import "./CaptionBatchToolbar.css";
@@ -8,6 +9,7 @@ export function CaptionBatchToolbar({ items, drafts, checked, filtered, filter, 
   onFilter: (tag: string) => void; allowed: boolean; disabled: boolean; onApply: (deltas: CaptionDelta[]) => void;
   onSave: () => void; undo: () => void; redo: () => void; canUndo: boolean; canRedo: boolean;
 }) {
+  const { confirm } = useAppDialog();
   const [enabled, setEnabled] = useState(allowed), [search, setSearch] = useState("");
   const [scope, setScope] = useState("checked"), [operation, setOperation] = useState<BatchOperation>("append");
   const [source, setSource] = useState(""), [target, setTarget] = useState("");
@@ -19,7 +21,7 @@ export function CaptionBatchToolbar({ items, drafts, checked, filtered, filter, 
   const counts = enabled ? tagCounts(items, drafts).filter(([tag]) => tag.toLowerCase().includes(search.toLowerCase())) : [];
   return <div className="caption-batch">
     <div className="toolbar"><strong>本任务标签管理 · {items.length} 个候选（含跨页）</strong>
-      {!enabled && <button type="button" disabled={disabled} onClick={() => { if (window.confirm("标签管理会按逗号或换行拆分候选；自然语言可能含逗号。确认将本任务按标签处理？")) setEnabled(true); }}>切换到标签管理</button>}
+      {!enabled && <button type="button" disabled={disabled} onClick={() => { void confirm({ title: "切换到标签管理？", message: "标签管理会按逗号或换行拆分候选；自然语言可能含逗号。确认将本任务按标签处理？", confirmLabel: "确认切换" }).then((ok) => { if (ok) setEnabled(true); }); }}>切换到标签管理</button>}
       <button type="button" disabled={disabled || !canUndo} onClick={undo}>撤销</button>
       <button type="button" disabled={disabled || !canRedo} onClick={redo}>重做</button>
       <button type="button" disabled={disabled || !Object.keys(drafts).length || Object.values(drafts).some((text) => !text.trim())} onClick={onSave}>保存全部草稿 ({Object.keys(drafts).length})</button>

@@ -219,6 +219,8 @@ export async function mockWorkspace(page: Page) {
           revision: "fixture-revision",
           default_id: model.id,
         });
+      if (path === "/api/settings/model-path-status")
+        return reply({ ok: true, kind: "file", size_bytes: 4096 });
       if (path === "/api/settings/global")
         return reply({
           output_root: "output/runs",
@@ -388,6 +390,8 @@ export async function mockWorkspace(page: Page) {
           ],
         });
       if (path === "/api/captioning/profiles") return reply(profiles);
+      if (path === "/api/captioning/caption-snapshots")
+        return reply({ ok: true, snapshots: [] });
       if (path === "/api/captioning/jobs") return reply({ jobs: [job] });
       if (path === "/api/captioning/jobs/caption-1")
         return reply({ ok: true, job });

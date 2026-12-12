@@ -10,8 +10,10 @@ import {
   type Profiles,
 } from "./api";
 import { CaptionProfileEditor } from "./CaptionProfileEditor";
+import { useAppDialog } from "../../components/app-dialog/AppDialogContext";
 
 export function CaptionProviders({ library }: { library?: Profiles }) {
+  const { confirm } = useAppDialog();
   const qc = useQueryClient();
   const [editing, setEditing] = useState<CaptionProfile | "new" | null>(null);
   const [notice, setNotice] = useState("");
@@ -35,8 +37,8 @@ export function CaptionProviders({ library }: { library?: Profiles }) {
     },
   });
   return (
-    <section className="settings-section">
-      <header className="review-heading">
+    <section className="settings-section" data-guide="caption-providers">
+      <header className="review-heading" data-guide="providers-header">
         <h2>接入预设</h2>
         <button
           type="button"
@@ -91,12 +93,13 @@ export function CaptionProviders({ library }: { library?: Profiles }) {
                 type="button"
                 disabled={action.isPending}
                 onClick={() => {
-                  if (
-                    window.confirm(
-                      `将测试 ${profile.name} 的连接，不提交图片。确认继续吗？`,
-                    )
-                  )
-                    action.mutate({ id: profile.id, mode: "test" });
+                  void confirm({
+                    title: "测试接入连接？",
+                    message: `将测试 ${profile.name} 的连接，不提交图片。确认继续吗？`,
+                    confirmLabel: "开始测试",
+                  }).then((ok) => {
+                    if (ok) action.mutate({ id: profile.id, mode: "test" });
+                  });
                 }}
               >
                 <Plug size={15} />
@@ -107,8 +110,14 @@ export function CaptionProviders({ library }: { library?: Profiles }) {
                 className="danger"
                 disabled={action.isPending}
                 onClick={() => {
-                  if (window.confirm(`删除接入预设“${profile.name}”及其凭据？`))
-                    action.mutate({ id: profile.id, mode: "delete" });
+                  void confirm({
+                    title: "删除接入预设？",
+                    message: `删除接入预设“${profile.name}”及其凭据？`,
+                    confirmLabel: "确认删除",
+                    danger: true,
+                  }).then((ok) => {
+                    if (ok) action.mutate({ id: profile.id, mode: "delete" });
+                  });
                 }}
               >
                 <Trash2 size={15} />

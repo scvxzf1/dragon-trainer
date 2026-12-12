@@ -374,7 +374,7 @@ export function HistoryPage() {
   return (
     <div className="history-shell">
       <main className="history-page">
-        <header className="history-header history-topbar">
+        <header className="history-header history-topbar" data-guide="history-header">
           <div className="history-topbar-title">
             <h1>历史任务</h1>
             <section className="history-stats" aria-label="历史任务统计">
@@ -390,7 +390,7 @@ export function HistoryPage() {
           </button>
         </header>
 
-        <div className="history-toolbar">
+        <div className="history-toolbar" data-guide="history-filters">
           <label className="history-search">
             <span className="sr-only">搜索历史记录</span>
             <input
@@ -573,7 +573,7 @@ export function HistoryPage() {
           onMoved={() => setSelected([])}
         >
           <div className="model-workspace history-workspace" ref={workspaceRef} style={sidebarWidth.workspaceStyle}>
-            <div className="history-sidebar">
+            <div className="history-sidebar" data-guide="history-groups">
               <HistoryCollections hasMore={Boolean(query.hasNextPage)} loadingMore={query.isFetching || restore.restoring} onLoadMore={() => { void query.fetchNextPage(); }}
                 tasks={tasks}
                 complete={
@@ -605,7 +605,7 @@ export function HistoryPage() {
               />
             </div>
             <SplitPaneResizer controls={sidebarWidth} paneSelector=".history-sidebar" className="history-sidebar-resizer" ariaLabel="调整历史侧栏宽度" />
-            <section className="history-list" aria-label="历史任务列表">
+            <section className="history-list" data-guide="history-list" aria-label="历史任务列表">
               {focusedGroup && <HistoryGroupFocusBar group={focusedGroup} groupKeys={activeKeys.length ? activeKeys : [configGroup]} onClearMulti={() => setMultiConfigGroups([])} tasks={scoped} view={groupView} setView={setGroupView} busy={!selectionReady || busy} run={runGroupAction} onMenu={openGroupMenu} />}
               {restore.restoring ? <div className="history-restore" role="status">
                 <p>正在恢复列表位置：已读取 {restore.loaded} / {restore.target} 批</p>

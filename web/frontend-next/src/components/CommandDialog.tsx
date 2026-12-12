@@ -9,6 +9,7 @@ export function CommandDialog({
   busy = false,
   initialFocusRef,
   size = "default",
+  backdropClassName,
 }: {
   title: string;
   children: ReactNode;
@@ -16,6 +17,7 @@ export function CommandDialog({
   busy?: boolean;
   initialFocusRef?: RefObject<HTMLElement | null>;
   size?: "default" | "wide";
+  backdropClassName?: string;
 }) {
   const ref = useRef<HTMLDivElement>(null);
   const returnFocusRef = useRef(
@@ -34,7 +36,7 @@ export function CommandDialog({
     },
   });
   return (
-    <div className="command-backdrop">
+    <div className={backdropClassName ? `command-backdrop ${backdropClassName}` : "command-backdrop"}>
       <div
         className={size === "wide" ? "command-dialog is-wide" : "command-dialog"}
         ref={ref}

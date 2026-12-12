@@ -1,6 +1,8 @@
 import { createBrowserRouter, Navigate, useLocation } from "react-router-dom";
 import { lazy, Suspense, type ReactNode } from "react";
 import { AppShell, RouteError } from "./AppShell";
+import { AppDialogProvider } from "../components/app-dialog/AppDialogContext";
+import { OnboardingProvider } from "../features/onboarding/OnboardingProvider";
 
 const TrainingWorkspace = lazy(async () => {
   const module = await import("../features/training-config/TrainingWorkspace");
@@ -90,7 +92,7 @@ function RootRedirect() {
 export const router = createBrowserRouter(
   [
     {
-      element: <AppShell />,
+      element: <AppDialogProvider><OnboardingProvider><AppShell /></OnboardingProvider></AppDialogProvider>,
       errorElement: <RouteError />,
       children: [
         {

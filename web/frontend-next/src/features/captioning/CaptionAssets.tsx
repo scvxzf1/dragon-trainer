@@ -11,6 +11,7 @@ import {
   type DownloadJob,
 } from "./assetApi";
 import { captioningKeys } from "./api";
+import { useAppDialog } from "../../components/app-dialog/AppDialogContext";
 
 function size(bytes: number) {
   return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
@@ -56,6 +57,7 @@ function DownloadProgress({
 }
 
 export function CaptionAssets() {
+  const { confirm } = useAppDialog();
   const qc = useQueryClient();
   const assets = useQuery({
     queryKey: assetKeys.assets,
@@ -80,20 +82,22 @@ export function CaptionAssets() {
       await qc.invalidateQueries({ queryKey: captioningKeys.profiles });
     },
   });
-  function start(id: string, label: string, bytes: number) {
+  async function start(id: string, label: string, bytes: number) {
     if (
       command.isPending ||
-      !window.confirm(
-        `下载 ${label}（约 ${size(bytes)}）到本地模型目录？将访问远程资源并占用磁盘空间。`,
-      )
+      !(await confirm({
+        title: "下载本地资源？",
+        message: `下载 ${label}（约 ${size(bytes)}）到本地模型目录？将访问远程资源并占用磁盘空间。`,
+        confirmLabel: "开始下载",
+      }))
     )
       return;
     command.mutate(() => (id ? downloadAsset(id) : downloadDictionary()));
   }
   const error = assets.error || dictionary.error || command.error;
   return (
-    <section className="caption-assets">
-      <header className="toolbar">
+    <section className="caption-assets" data-guide="caption-assets">
+      <header className="toolbar" data-guide="assets-header">
         <h2>本地资源</h2>
         <button
           type="button"

@@ -1,5 +1,6 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import { AppDialogProvider } from "../../components/app-dialog/AppDialogContext";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, expect, it, vi } from "vitest";
@@ -84,15 +85,17 @@ function setup({ readonly = false, fail = false, disabled = false } = {}) {
       }
     >
       <MemoryRouter>
-        <TrainingDatasetField
-          value={file}
-          disabled={disabled}
-          own
-          dirty={false}
-          onHelp={vi.fn()}
-          onUndo={vi.fn()}
-          onChange={onChange}
-        />
+        <AppDialogProvider>
+          <TrainingDatasetField
+            value={file}
+            disabled={disabled}
+            own
+            dirty={false}
+            onHelp={vi.fn()}
+            onUndo={vi.fn()}
+            onChange={onChange}
+          />
+        </AppDialogProvider>
       </MemoryRouter>
     </QueryClientProvider>,
   );
@@ -114,13 +117,16 @@ it("loads only after opening and applies a selection only on confirmation", asyn
 
 it("preserves all subsets and unknown settings when saving repeats", async () => {
   const { user, writes, onChange } = setup();
-  vi.spyOn(window, "confirm").mockReturnValue(true);
+  const nativeConfirm = vi.spyOn(window, "confirm");
   await user.click(screen.getByRole("button", { name: "选择与配置数据集" }));
   const repeat = await screen.findByLabelText("子集 2 重复次数");
   await user.clear(repeat);
   await user.type(repeat, "5");
   expect(screen.getByRole("button", { name: "使用此数据集" })).toBeDisabled();
   await user.click(screen.getByRole("button", { name: "保存蓝图参数" }));
+  const confirmDialog = await screen.findByRole("dialog", { name: "保存共享数据集蓝图？" });
+  await user.click(within(confirmDialog).getByRole("button", { name: "确认保存" }));
+  expect(nativeConfirm).not.toHaveBeenCalled();
   await screen.findByText("蓝图参数已保存");
   expect(writes[0]).toMatchObject({
     file,
@@ -139,23 +145,27 @@ it("preserves all subsets and unknown settings when saving repeats", async () =>
 
 it("retains drafts after save failure and guards closing", async () => {
   const { user, onChange } = setup({ fail: true });
-  const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+  const nativeConfirm = vi.spyOn(window, "confirm");
   await user.click(screen.getByRole("button", { name: "选择与配置数据集" }));
   const repeat = await screen.findByLabelText("子集 1 重复次数");
   await user.clear(repeat);
   await user.type(repeat, "7");
   await user.click(screen.getByRole("button", { name: "保存蓝图参数" }));
+  const saveDialog = await screen.findByRole("dialog", { name: "保存共享数据集蓝图？" });
+  await user.click(within(saveDialog).getByRole("button", { name: "确认保存" }));
   await screen.findByText("保存失败");
   expect(repeat).toHaveValue(7);
-  confirm.mockReturnValue(false);
   await user.keyboard("{Escape}");
-  expect(screen.getByRole("dialog")).toBeInTheDocument();
+  const discardDialog = await screen.findByRole("dialog", { name: "放弃未保存修改？" });
+  await user.click(within(discardDialog).getByRole("button", { name: "继续编辑" }));
+  expect(screen.getByRole("dialog", { name: "选择与配置数据集" })).toBeInTheDocument();
+  expect(nativeConfirm).not.toHaveBeenCalled();
   expect(onChange).not.toHaveBeenCalled();
 });
 
 it("supports adding and removing subsets without writing until save", async () => {
   const { user, writes } = setup();
-  vi.spyOn(window, "confirm").mockReturnValue(true);
+  const nativeConfirm = vi.spyOn(window, "confirm");
   await user.click(screen.getByRole("button", { name: "选择与配置数据集" }));
   await screen.findByLabelText("子集 2 重复次数");
   await user.click(screen.getByRole("button", { name: "添加子集" }));
@@ -163,6 +173,9 @@ it("supports adding and removing subsets without writing until save", async () =
   await user.type(screen.getByLabelText("子集 3 原始图片目录"), "images/c");
   expect(screen.getByRole("button", { name: "保存蓝图参数" })).toBeEnabled();
   await user.click(screen.getByRole("button", { name: "移除子集 3" }));
+  const removeDialog = await screen.findByRole("dialog", { name: "移除子集？" });
+  await user.click(within(removeDialog).getByRole("button", { name: "移除子集" }));
+  expect(nativeConfirm).not.toHaveBeenCalled();
   expect(screen.queryByLabelText("子集 3 重复次数")).not.toBeInTheDocument();
   expect(writes).toEqual([]);
 });

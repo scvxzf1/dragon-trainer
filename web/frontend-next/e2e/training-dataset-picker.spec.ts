@@ -73,12 +73,14 @@ for (const width of [1440, 390]) {
     await expect(
       dialog.getByRole("button", { name: "使用此数据集" }),
     ).toBeDisabled();
-    page.once("dialog", (prompt) => prompt.dismiss());
     await dialog.getByRole("button", { name: "取消", exact: true }).click();
+    const cancelDiscard = page.getByRole("dialog", { name: "放弃未保存修改？" });
+    await cancelDiscard.getByRole("button", { name: "继续编辑" }).click();
     await expect(dialog).toBeVisible();
     await expect(page.getByLabel("子集 2 重复次数")).toHaveValue("6");
-    page.once("dialog", (prompt) => prompt.accept());
     await dialog.getByRole("button", { name: "取消", exact: true }).click();
+    const acceptDiscard = page.getByRole("dialog", { name: "放弃未保存修改？" });
+    await acceptDiscard.getByRole("button", { name: "放弃修改" }).click();
     await expect(dialog).not.toBeVisible();
     await expect(trigger).toBeFocused();
     await expect(page.getByLabel("数据集配置", { exact: true })).toHaveValue(
@@ -107,8 +109,8 @@ test("saves blueprint parameters separately from applying the reference", async 
   await page.goto("/next/training");
   await page.getByRole("button", { name: "选择与配置数据集" }).click();
   await page.getByLabel("子集 1 重复次数").fill("5");
-  page.once("dialog", (prompt) => prompt.accept());
   await page.getByRole("button", { name: "保存蓝图参数" }).click();
+  await page.getByRole("dialog", { name: "保存共享数据集蓝图？" }).getByRole("button", { name: "确认保存" }).click();
   await expect(page.getByText("蓝图参数已保存")).toBeVisible();
   expect(writes).toHaveLength(1);
   expect(writes[0]).toMatchObject({

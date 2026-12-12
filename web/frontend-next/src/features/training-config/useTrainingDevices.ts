@@ -1,10 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { fetchGpus, liveMonitorKeys } from "../live-monitor/api";
+import { useGuideActive } from "../onboarding/context";
 import { DEVICE_STORAGE_KEY, deviceSummary, normalizeDevices, readDeviceSelection, selectionIssue,
   type DeviceSelection, type TrainingDevice } from "./trainingDevices";
 
 export function useTrainingDevices() {
+  const guiding = useGuideActive();
   const forceNext = useRef(false);
   const query = useQuery({ queryKey: liveMonitorKeys.gpus, queryFn: ({ signal }) => {
     const force = forceNext.current;
@@ -15,10 +17,10 @@ export function useTrainingDevices() {
   const [saved, setSaved] = useState(readDeviceSelection);
   const selection: DeviceSelection = saved || { mode: "single", devices: devices.slice(0, 1) };
   useEffect(() => {
-    if (saved === null && devices.length) setSaved({ mode: "single", devices: devices.slice(0, 1) });
-  }, [devices, saved]);
+    if (!guiding && saved === null && devices.length) setSaved({ mode: "single", devices: devices.slice(0, 1) });
+  }, [devices, saved, guiding]);
   useEffect(() => {
-    if (!saved) return;
+    if (guiding || !saved) return;
     try { localStorage.setItem(DEVICE_STORAGE_KEY, JSON.stringify(saved)); } catch { /* Storage may be unavailable. */ }
   }, [saved]);
   const issue = query.error ? `无法读取 GPU：${query.error.message}`

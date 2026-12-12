@@ -8,9 +8,11 @@ import {
   trainingContextKeys,
 } from "../api/trainingContext";
 import { useTrainingContextStore } from "./trainingContextStore";
+import { useGuideActive } from "../features/onboarding/context";
 
 export function useTrainingContext(options: { loadMergedConfig?: boolean; retryMergedConfig?: boolean; deferFallback?: boolean } = {}) {
   const loadMergedConfig = options.loadMergedConfig ?? true;
+  const guiding = useGuideActive();
   const selection = useTrainingContextStore();
   const groupsQuery = useQuery({
     queryKey: trainingContextKeys.files(),
@@ -36,13 +38,13 @@ export function useTrainingContext(options: { loadMergedConfig?: boolean; retryM
   const listedSelectedFile = files.find((file) => file.path === selection.configFile);
   const lastSelectedFile = useRef(listedSelectedFile);
   if (listedSelectedFile) lastSelectedFile.current = listedSelectedFile;
-  const selectedFileAvailable = Boolean(listedSelectedFile);
+  const previewDefault = guiding && !selection.configFile;
   const selectedFile =
     listedSelectedFile ||
     (options.deferFallback && lastSelectedFile.current?.path === selection.configFile
       ? lastSelectedFile.current
       : undefined) ||
-    (!options.deferFallback
+    (!options.deferFallback || previewDefault
       ? files.find(
           (file) => file.path === "configs/imported/lora.toml" && !file.locked,
         ) ||
@@ -50,6 +52,7 @@ export function useTrainingContext(options: { loadMergedConfig?: boolean; retryM
         files.find((file) => file.path === "configs/gui-methods/lora.toml") ||
         files[0]
       : undefined);
+  const selectedFileAvailable = Boolean(listedSelectedFile || (previewDefault && selectedFile));
   const selectedPreset = options.deferFallback && !presets.includes(selection.preset)
     ? selection.preset
     : presets.includes(selection.preset)
@@ -59,16 +62,16 @@ export function useTrainingContext(options: { loadMergedConfig?: boolean; retryM
       : presets[0] || "default";
 
   useEffect(() => {
-    if (!options.deferFallback && selectedFile && selectedFile.path !== selection.configFile) {
+    if (!guiding && !options.deferFallback && selectedFile && selectedFile.path !== selection.configFile) {
       selection.selectConfigFile(selectedFile.path);
     }
-  }, [options.deferFallback, selectedFile?.path, selection.configFile, selection.selectConfigFile]);
+  }, [guiding, options.deferFallback, selectedFile?.path, selection.configFile, selection.selectConfigFile]);
 
   useEffect(() => {
-    if (options.deferFallback) return;
+    if (guiding || options.deferFallback || !presetsQuery.isSuccess || !presets.length) return;
     if (selectedPreset !== selection.preset)
       selection.selectPreset(selectedPreset);
-  }, [options.deferFallback, selectedPreset, selection.preset, selection.selectPreset]);
+  }, [guiding, options.deferFallback, presetsQuery.isSuccess, presets.length, selectedPreset, selection.preset, selection.selectPreset]);
 
   const mergedQuery = useQuery({
     queryKey: trainingContextKeys.merged(

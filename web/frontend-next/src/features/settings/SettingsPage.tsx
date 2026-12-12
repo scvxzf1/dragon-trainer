@@ -4,6 +4,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { FolderOpen, Save, RotateCcw } from "lucide-react";
 import { useMemo, useState } from "react";
 import { useServerDraft } from "../../components/useServerDraft";
+import { useAppDialog } from "../../components/app-dialog/AppDialogContext";
 import { ApiError } from "../../api/client";
 import { QueryFeedback } from "../../components/QueryFeedback";
 import { useTrainingContextStore } from "../../app/trainingContextStore";
@@ -23,6 +24,7 @@ import { SettingsDirectoryDialog } from "./SettingsDirectoryDialog";
 const navigationGroups = [...SETTINGS_GROUPS, { title: "快捷键", description: "按页面配置键盘操作" }];
 
 export function SettingsPage() {
+  const { confirm } = useAppDialog();
   const qc = useQueryClient();
   const query = useQuery({
     queryKey: settingsKeys.global,
@@ -66,12 +68,17 @@ export function SettingsPage() {
   });
   const saveConflict = save.error instanceof ApiError && save.error.status === 409;
   async function reloadAfterConflict() {
-    if (!window.confirm("重新读取会放弃当前未保存的设置修改。是否继续？")) return;
+    if (!(await confirm({
+      title: "重新读取设置？",
+      message: "重新读取会放弃当前未保存的设置修改。是否继续？",
+      confirmLabel: "放弃并重新读取",
+      danger: true,
+    }))) return;
     const refreshed = await query.refetch();
     if (refreshed.data) editor.replace(settingsDraft(refreshed.data));
     save.reset();
   }
-  function submit() {
+  async function submit() {
     if (!editor.draft || !editor.baseline || save.isPending || saveConflict || shortcutConflict || query.error) return;
     const patch = settingsPatch(editor.draft, editor.baseline);
     const pathsChanged = [
@@ -82,9 +89,11 @@ export function SettingsPage() {
     ].some((key) => key in patch);
     if (
       pathsChanged &&
-      !window.confirm(
-        "更改目录会切换后续读写范围，不迁移现有配置、队列或产物。确认保存吗？",
-      )
+      !(await confirm({
+        title: "确认更改目录设置？",
+        message: "更改目录会切换后续读写范围，不迁移现有配置、队列或产物。确认保存吗？",
+        confirmLabel: "确认保存",
+      }))
     )
       return;
     save.mutate(editor.draft);
@@ -104,7 +113,7 @@ export function SettingsPage() {
         <QueryFeedback query={query} label="设置" hasData={Boolean(query.data)} />
         {editor.draft ? (
           <div className="settings-layout">
-            <nav className="settings-navigation" aria-label="设置分组">
+            <nav className="settings-navigation" data-guide="settings-nav" aria-label="设置分组">
               <div className="settings-navigation-intro">
                 <span>偏好设置</span>
                 <p>管理文件位置、界面行为与页面缩放。</p>
@@ -200,7 +209,7 @@ export function SettingsPage() {
                                   </button>
                                 </span>
                               ) : field.key === "ui_scale" ? (
-                                <div className="settings-scale-control">
+                                <div className="settings-scale-control" data-guide="settings-scale">
                                   <div className="settings-scale-presets" aria-label="缩放预设">
                                     {[80, 90, 100, 110, 125].map((preset) => (
                                       <button
@@ -277,7 +286,7 @@ export function SettingsPage() {
                       onChange={ui_shortcuts => editor.setDraft(current => ({ ...current!, ui_shortcuts }))} />
                   </fieldset>
                 </div>
-                <footer className="settings-actions">
+                <footer className="settings-actions" data-guide="settings-save">
                   <button
                     type="submit"
                     className="primary-command"
@@ -298,17 +307,19 @@ export function SettingsPage() {
                     type="button"
                     disabled={save.isPending || !query.data?.defaults}
                     onClick={() => {
-                      if (
-                        window.confirm(
-                          "将当前表单恢复为服务器提供的默认值？保存后才会生效。",
-                        )
-                      )
-                        editor.setDraft(
-                          applySettingsDefaults(
-                            editor.draft!,
-                            query.data?.defaults,
-                          ),
-                        );
+                      void confirm({
+                        title: "恢复默认设置？",
+                        message: "将当前表单恢复为服务器提供的默认值？保存后才会生效。",
+                        confirmLabel: "恢复默认",
+                      }).then((ok) => {
+                        if (ok)
+                          editor.setDraft(
+                            applySettingsDefaults(
+                              editor.draft!,
+                              query.data?.defaults,
+                            ),
+                          );
+                      });
                     }}
                   >
                     恢复默认

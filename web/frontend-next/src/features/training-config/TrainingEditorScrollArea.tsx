@@ -84,7 +84,7 @@ export function TrainingEditorScrollArea({ children }: { children: ReactNode }) 
   };
 
   return (
-    <div className="training-editor-scroll-area">
+    <div className="training-editor-scroll-area" data-guide="training-fields">
       <div className="training-edit-groups" id="training-edit-groups" ref={contentRef}>
         {children}
       </div>

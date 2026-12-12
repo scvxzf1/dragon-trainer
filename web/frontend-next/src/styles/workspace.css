@@ -482,6 +482,9 @@ fieldset {
   padding: 20px;
   z-index: 1100;
 }
+.command-backdrop.app-dialog-backdrop {
+  z-index: var(--z-app-dialog);
+}
 .command-dialog {
   width: min(760px, 100%);
   max-height: calc(100dvh - 40px);

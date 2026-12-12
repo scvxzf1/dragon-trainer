@@ -12,7 +12,7 @@ export function PreviewAssets({ images, weights, taskId, readOnlyGroup, onDelete
   const selectedFiles = selected.filter((file) => visibleFiles.has(file));
   const toggle = (file: string) => setSelected((current) => current.includes(file) ? current.filter((item) => item !== file) : [...current, file]);
   return <>
-    <section className="preview-section">
+    <section className="preview-section" data-guide="preview-images">
       <header><div><p className="eyebrow">SAMPLES</p><h2>图片预览</h2></div><button type="button" className="danger-button" disabled={readOnlyGroup || !selectedFiles.length} onClick={() => onDelete(selectedFiles)}>删除所选（{selectedFiles.length}）</button></header>
       {readOnlyGroup && <p className="preview-note">配置组聚合多个目录，只能浏览；切换到单个任务后可删除。</p>}
       {images.length ? <div className="preview-image-grid">{images.map((image) => <figure key={image.file}>
@@ -21,7 +21,7 @@ export function PreviewAssets({ images, weights, taskId, readOnlyGroup, onDelete
         {image.source_task?.label && <small>{image.source_task.label}</small>}
       </figure>)}</div> : <p className="preview-empty">当前筛选条件下没有样张。</p>}
     </section>
-    <section className="preview-section">
+    <section className="preview-section" data-guide="preview-weights">
       <header><div><p className="eyebrow">CHECKPOINTS</p><h2>保存的权重</h2></div><span>{weights.length} 个文件</span></header>
       {weights.length ? <div className="preview-weights">{weights.map((weight) => {
         const path = weight.abs_path || weight.file;

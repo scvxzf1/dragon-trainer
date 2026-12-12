@@ -255,7 +255,7 @@ export function DataManagementPage() {
     <header className="data-management-heading">
       <div><h1>数据管理</h1><p>查阅项目数据占用，仅清理明确的训练产物和缓存</p></div>
       <div className="data-management-heading-actions">
-        <button type="button" className="data-management-retention-open" onClick={() => {
+        <button type="button" className="data-management-retention-open" data-guide="data-retention" onClick={() => {
           previewGeneration.current += 1;
           setPlan(null);
           setCleanupSnapshot(null);
@@ -280,7 +280,7 @@ export function DataManagementPage() {
       </div>
     </header>
     {(rootsMetaQuery.isPending || rootsMetaQuery.isError) && <QueryFeedback query={rootsMetaQuery} label="数据目录" hasData={Boolean(rootsMetaQuery.data)} />}
-    <div className="data-management-toolbar">
+    <div className="data-management-toolbar" data-guide="data-roots">
       <label className="data-management-search">
         <Search size={16} aria-hidden="true" />
         <span className="sr-only">搜索目录或条目</span>
@@ -302,7 +302,7 @@ export function DataManagementPage() {
     </div>
     {resultError && !plan ? <p className="data-management-result" role="alert">{resultError}</p> : null}
     {notice ? <p className="data-management-notice" role="status">{notice}</p> : null}
-    <div className="data-management-summary" aria-label="数据管理摘要">
+    <div className="data-management-summary" data-guide="data-storage" aria-label="数据管理摘要">
       <div className="data-management-storage-overview">
         <div className="data-management-storage-bar" role="img" aria-label={`已扫描总容量 ${formatBytes(summary.totalSize)}`}>
           {summary.countedRoots.map((root, index) => <span key={root.id} className="data-management-storage-segment" style={{ width: `${summary.totalSize > 0 ? (knownSize(root.size_bytes) ?? 0) / summary.totalSize * 100 : 0}%`, backgroundColor: rootColor(index) }} title={`${root.label}：${formatBytes(root.size_bytes)}`} />)}

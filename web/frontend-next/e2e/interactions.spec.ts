@@ -138,19 +138,17 @@ test("caption provider ping failure is visible and only retries on command", asy
       body: JSON.stringify({ ok: true, message: "pong" }),
     });
   });
-  let dismissNextConfirmation = true;
-  page.on("dialog", (dialog) =>
-    dismissNextConfirmation ? dialog.dismiss() : dialog.accept(),
-  );
-
   await page.goto("/next/captioning/providers");
   const testButton = page.getByRole("button", { name: "测试", exact: true });
   await testButton.click();
+  const cancelDialog = page.getByRole("dialog", { name: "测试接入连接？" });
+  await expect(cancelDialog).toBeVisible();
+  await cancelDialog.getByRole("button", { name: "取消", exact: true }).click();
   expect(attempts).toHaveLength(0);
   await expect(page.getByRole("status")).toHaveCount(0);
 
-  dismissNextConfirmation = false;
   await testButton.click();
+  await page.getByRole("dialog", { name: "测试接入连接？" }).getByRole("button", { name: "开始测试", exact: true }).click();
   await expect(testButton).toBeDisabled();
   await expect(page.getByRole("alert")).toHaveText("外部 API 请求超时");
   await expect(testButton).toBeEnabled();
@@ -158,6 +156,7 @@ test("caption provider ping failure is visible and only retries on command", asy
   expect(attempts).toHaveLength(1);
 
   await testButton.click();
+  await page.getByRole("dialog", { name: "测试接入连接？" }).getByRole("button", { name: "开始测试", exact: true }).click();
   await expect(page.getByRole("status")).toHaveText("连接测试完成");
   expect(attempts).toEqual([
     { method: "POST", body: { mode: "ping", profile_id: "provider-a" } },
@@ -190,8 +189,8 @@ test("caption provider ping network loss releases controls without auto-retry", 
 
   await page.goto("/next/captioning/providers");
   const testButton = page.getByRole("button", { name: "测试", exact: true });
-  page.once("dialog", (dialog) => { void dialog.accept(); });
   await testButton.click();
+  await page.getByRole("dialog", { name: "测试接入连接？" }).getByRole("button", { name: "开始测试", exact: true }).click();
   await started;
   await expect(testButton).toBeDisabled();
   releaseFailure();
@@ -205,8 +204,8 @@ test("caption provider ping network loss releases controls without auto-retry", 
     { method: "POST", body: { mode: "ping", profile_id: "provider-a" } },
   ]);
 
-  page.once("dialog", (dialog) => { void dialog.accept(); });
   await testButton.click();
+  await page.getByRole("dialog", { name: "测试接入连接？" }).getByRole("button", { name: "开始测试", exact: true }).click();
   await expect(page.getByRole("status")).toHaveText("连接测试完成");
   expect(attempts).toEqual([
     { method: "POST", body: { mode: "ping", profile_id: "provider-a" } },

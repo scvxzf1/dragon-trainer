@@ -1,4 +1,4 @@
-import { cleanup, screen } from "@testing-library/react";
+import { cleanup, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, it, vi } from "vitest";
 import { jsonResponse, renderInApp } from "../../test/renderInApp";
@@ -40,18 +40,23 @@ it("requires explicit billing confirmation and reruns only selected items on the
     return jsonResponse({ ok: true, job });
   });
   vi.stubGlobal("fetch", fetchMock);
-  const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+  const nativeConfirm = vi.spyOn(window, "confirm");
   renderInApp(<CaptionReview jobId="job-1" />);
   const user = userEvent.setup();
   const rerun = await screen.findByRole("button", { name: "重新打标" });
   await user.click(screen.getByRole("checkbox", { name: "选择 one.png" }));
   expect(rerun).toBeEnabled();
   await user.click(rerun);
-  expect(confirm).toHaveBeenCalledWith("重新打标会重新使用此任务接入处理图片，并替换所选项的候选；外部接入可能产生费用。确认继续吗？");
+  const cancelDialog = await screen.findByRole("dialog", { name: "确认重新打标？" });
+  expect(within(cancelDialog).getByText("重新打标会重新使用此任务接入处理图片，并替换所选项的候选；外部接入可能产生费用。确认继续吗？")).toBeInTheDocument();
+  await user.click(within(cancelDialog).getByRole("button", { name: "取消" }));
+  expect(nativeConfirm).not.toHaveBeenCalled();
   expect(writes.filter((write) => write.path.endsWith("/rerun"))).toHaveLength(0);
 
-  confirm.mockReturnValue(true);
   await user.click(rerun);
+  const acceptDialog = await screen.findByRole("dialog", { name: "确认重新打标？" });
+  await user.click(within(acceptDialog).getByRole("button", { name: "重新打标" }));
+  expect(nativeConfirm).not.toHaveBeenCalled();
   await screen.findByText("待处理 · 0/2 · 失败 0");
   expect(writes.filter((write) => write.path.endsWith("/rerun"))).toEqual([{
     path: "/api/captioning/jobs/job-1/rerun",
@@ -84,7 +89,7 @@ it("blocks rerun while the job is running, edits are dirty, or a request failed"
     return jsonResponse({ ok: true, job });
   });
   vi.stubGlobal("fetch", fetchMock);
-  const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+  const nativeConfirm = vi.spyOn(window, "confirm");
   renderInApp(<CaptionReview jobId="job-1" />);
   const user = userEvent.setup();
   const rerun = await screen.findByRole("button", { name: "重新打标" });
@@ -99,13 +104,16 @@ it("blocks rerun while the job is running, edits are dirty, or a request failed"
   await user.type(candidate, "one");
   expect(rerun).toBeEnabled();
   await user.click(rerun);
+  const dialog = await screen.findByRole("dialog", { name: "确认重新打标？" });
+  await user.click(within(dialog).getByRole("button", { name: "重新打标" }));
+  expect(nativeConfirm).not.toHaveBeenCalled();
   await vi.waitFor(() => {
     expect(screen.getAllByRole("alert").some((node) =>
       node.textContent?.includes("接入暂不可用"),
     )).toBe(true);
   });
   expect(rerun).toBeEnabled();
-  expect(confirm).toHaveBeenCalledTimes(1);
+  expect(nativeConfirm).not.toHaveBeenCalled();
   expect(rerunCalls).toBe(1);
   expect(fetchMock.mock.calls.some((call) => call[1]?.method === "PATCH")).toBe(false);
 });

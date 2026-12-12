@@ -12,6 +12,7 @@ import {
 import { useRef, useState } from "react";
 import { ApiError } from "../../api/client";
 import { CommandDialog } from "../../components/CommandDialog";
+import { useAppDialog } from "../../components/app-dialog/AppDialogContext";
 import { capabilityLabels, findModelCapability, previewCapabilityLabels, useModelCapabilities } from "../../api/modelCapabilities";
 import { useServerDraft } from "../../components/useServerDraft";
 import { QueryFeedback } from "../../components/QueryFeedback";
@@ -118,6 +119,7 @@ function ModelPathField({
 }
 
 export function ModelConfigPage() {
+  const { confirm, prompt } = useAppDialog();
   const qc = useQueryClient();
   const query = useQuery({
     queryKey: settingsKeys.models,
@@ -169,8 +171,14 @@ export function ModelConfigPage() {
     );
     setNotice("");
   }
-  function addGroup() {
-    const label = window.prompt("分组名称")?.trim();
+  async function addGroup() {
+    const raw = await prompt({
+      title: "新建模型分组",
+      label: "分组名称",
+      placeholder: "请输入分组名称",
+      confirmLabel: "创建",
+    });
+    const label = raw?.trim();
     if (!label || !draft) return;
     if (
       groups.some((group) => group.label.toLowerCase() === label.toLowerCase())
@@ -190,13 +198,16 @@ export function ModelConfigPage() {
       ],
     });
   }
-  function deleteGroup(id: string) {
+  async function deleteGroup(id: string) {
     if (
       !draft ||
       groups.length < 2 ||
-      !window.confirm(
-        "删除分组后，其中的模型配置会移入其他分组。不会删除模型文件。",
-      )
+      !(await confirm({
+        title: "删除模型分组？",
+        message: "删除分组后，其中的模型配置会移入其他分组。不会删除模型文件。",
+        confirmLabel: "确认删除",
+        danger: true,
+      }))
     )
       return;
     const removed = groups.find((group) => group.id === id)!;
@@ -239,7 +250,7 @@ export function ModelConfigPage() {
   return (
     <div className="settings-shell">
       <main className="settings-page">
-        <header className="page-heading">
+        <header className="page-heading" data-guide="models-header">
           <div>
             <p className="eyebrow">MODEL LIBRARY</p>
             <h1>模型配置</h1>
@@ -267,7 +278,7 @@ export function ModelConfigPage() {
               disabled={save.isPending}
               className="unframed-fieldset model-workspace"
             >
-              <aside className="object-library model-config-library">
+              <aside className="object-library model-config-library" data-guide="models-library">
                 <header>
                   <h2>模型组合</h2>
                   <button
@@ -410,12 +421,14 @@ export function ModelConfigPage() {
                       className="danger"
                       disabled={item.id === draft.default_id}
                       onClick={() => {
-                        if (
-                          window.confirm(
-                            `删除模型配置“${item.name}”？不会删除模型文件。`,
-                          )
-                        )
-                          editor.setDraft(deleteModel(draft, item.id));
+                        void confirm({
+                          title: "删除模型配置？",
+                          message: `删除模型配置“${item.name}”？不会删除模型文件。`,
+                          confirmLabel: "确认删除",
+                          danger: true,
+                        }).then((ok) => {
+                          if (ok) editor.setDraft(deleteModel(draft, item.id));
+                        });
                       }}
                     >
                       <Trash2 size={16} />
@@ -482,7 +495,7 @@ export function ModelConfigPage() {
                   </label>
                   </div>
                 </section>
-                <section className="model-path-section" aria-label="模型路径">
+                <section className="model-path-section" data-guide="models-paths" aria-label="模型路径">
                   <h3>模型路径</h3>
                   <div className="model-path-grid">
                     {MODEL_PATHS.map(([key, label]) => (
@@ -497,7 +510,7 @@ export function ModelConfigPage() {
                     ))}
                   </div>
                 </section>
-                <footer className="settings-actions model-config-actions">
+                <footer className="settings-actions model-config-actions" data-guide="models-save">
                   <button
                     className="primary-command"
                     type="submit"
@@ -534,9 +547,12 @@ export function ModelConfigPage() {
                 disabled={query.isFetching}
                 onClick={async () => {
                   if (
-                    !window.confirm(
-                      "重新载入服务器模型库会丢弃当前未保存修改，确认继续吗？",
-                    )
+                    !(await confirm({
+                      title: "重新载入服务器模型库？",
+                      message: "重新载入服务器模型库会丢弃当前未保存修改，确认继续吗？",
+                      confirmLabel: "放弃并重新载入",
+                      danger: true,
+                    }))
                   )
                     return;
                   const result = await query.refetch();

@@ -58,7 +58,7 @@ export function DatasetImageWorkspacePage() {
 
   return (
     <main className="dataset-image-workspace">
-      <header className="dataset-image-workspace-topbar">
+      <header className="dataset-image-workspace-topbar" data-guide="images-topbar">
         <div className="dataset-image-workspace-brand">
           <button
             type="button"
@@ -140,6 +140,7 @@ export function DatasetImageWorkspacePage() {
 
       <section
         id="dataset-image-workspace-panel"
+        data-guide="images-panel"
         className="dataset-image-workspace-panel"
         data-view={view}
         role="tabpanel"

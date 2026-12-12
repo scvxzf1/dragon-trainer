@@ -1,4 +1,4 @@
-import { cleanup, screen } from "@testing-library/react";
+import { cleanup, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, it, vi } from "vitest";
 import { jsonResponse, renderInApp } from "../../test/renderInApp";
@@ -58,11 +58,14 @@ it("starts a model download and cancels an active download", async () => {
     }
     return jsonResponse({});
   }));
-  vi.spyOn(window, "confirm").mockReturnValue(true);
+  const nativeConfirm = vi.spyOn(window, "confirm");
   renderInApp(<CaptionAssets />);
   const user = userEvent.setup();
 
   await user.click(await screen.findByRole("button", { name: "下载模型" }));
+  const dialog = await screen.findByRole("dialog", { name: "下载本地资源？" });
+  await user.click(within(dialog).getByRole("button", { name: "开始下载" }));
+  expect(nativeConfirm).not.toHaveBeenCalled();
   expect(calls).toContainEqual({ path: "/api/captioning/model-assets/wd14/download", method: "POST" });
   await user.click(await screen.findByRole("button", { name: "取消下载" }));
   expect(calls).toContainEqual({ path: "/api/captioning/downloads/download-1/cancel", method: "POST" });
@@ -78,11 +81,14 @@ it("shows a download command error without retrying or hiding the action", async
     return jsonResponse({});
   });
   vi.stubGlobal("fetch", fetchMock);
-  vi.spyOn(window, "confirm").mockReturnValue(true);
+  const nativeConfirm = vi.spyOn(window, "confirm");
   renderInApp(<CaptionAssets />);
   const user = userEvent.setup();
 
   await user.click(await screen.findByRole("button", { name: "下载模型" }));
+  const dialog = await screen.findByRole("dialog", { name: "下载本地资源？" });
+  await user.click(within(dialog).getByRole("button", { name: "开始下载" }));
+  expect(nativeConfirm).not.toHaveBeenCalled();
   expect(await screen.findByRole("alert")).toHaveTextContent("模型下载失败");
   expect(fetchMock).toHaveBeenCalledTimes(3);
   expect(screen.getByRole("button", { name: "下载模型" })).toBeEnabled();

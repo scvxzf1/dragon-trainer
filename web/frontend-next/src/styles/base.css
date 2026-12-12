@@ -74,6 +74,8 @@
   --z-dialog-backdrop: 1000;
   --z-dialog: 1200;
   --z-overlay: 1300;
+  --z-onboarding: 1400;
+  --z-app-dialog: 1500;
 }
 
 :root[data-theme="dark"] {

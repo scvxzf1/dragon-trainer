@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useState } from "react";
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useBlocker, useNavigate } from "react-router-dom";
+import { useNavigate } from "react-router-dom";
+import { useAppDialog } from "../../components/app-dialog/AppDialogContext";
+import { useUnsavedChangesGuard } from "../dataset-editor/useUnsavedChangesGuard";
 import { useTrainingContext } from "../../app/useTrainingContext";
 import { ApiError, apiRequest } from "../../api/client";
 import { fetchRawTrainingConfig, saveTrainingConfigPatch, trainingConfigKeys } from "../training-config/api";
@@ -14,6 +16,7 @@ import {
 import "./PreviewWorkspace.css";
 
 export function PreviewWorkspace() {
+  const { confirm } = useAppDialog();
   const queryClient = useQueryClient();
   const navigate = useNavigate();
   const context = useTrainingContext();
@@ -40,24 +43,10 @@ export function PreviewWorkspace() {
   const draftSettings = draft || settings.data || {};
   const settingsDirty = Boolean(draft) && ["training_dir", "inference_dir", "custom_dir"].some((key) =>
     String(draftSettings[key as keyof Settings] || "").trim() !== String(settings.data?.[key as keyof Settings] || "").trim());
-  const blocker = useBlocker(settingsDirty);
+  useUnsavedChangesGuard(settingsDirty, "预览路径有未保存修改。离开页面会丢弃这些修改，是否继续？");
   useEffect(() => {
     if (settings.data && !draft) setDraft(settings.data);
   }, [settings.data, draft]);
-  useEffect(() => {
-    if (blocker.state !== "blocked") return;
-    if (window.confirm("预览路径有未保存修改。离开页面会丢弃这些修改，是否继续？")) blocker.proceed();
-    else blocker.reset();
-  }, [blocker]);
-  useEffect(() => {
-    const listener = (event: BeforeUnloadEvent) => {
-      if (!settingsDirty) return;
-      event.preventDefault();
-      event.returnValue = "";
-    };
-    window.addEventListener("beforeunload", listener);
-    return () => window.removeEventListener("beforeunload", listener);
-  }, [settingsDirty]);
   const selectedTaskId = scope === "task" ? taskId : "";
   const assetsKey = previewKeys.assets(source, `${scope}:${selectedTaskId}:${groupKey}`, days);
   const images = useInfiniteQuery({
@@ -110,7 +99,11 @@ export function PreviewWorkspace() {
       setNotice("当前没有可编辑的训练配置；请先在训练配置页选择可写配置。");
       return;
     }
-    if (!window.confirm(`检查兼容性并将此权重写入 ${file.path}？此操作会立即保存配置。`)) return;
+    if (!(await confirm({
+      title: "确认写入热启动权重？",
+      message: `检查兼容性并将此权重写入 ${file.path}？此操作会立即保存配置。`,
+      confirmLabel: "确认写入",
+    }))) return;
     try {
       const check = await apiRequest<{ ok?: boolean; compatible?: boolean; message?: string; error?: string; abs_path?: string }>("/api/training/continue-lora/inspect", {
         method: "POST", headers: { "Content-Type": "application/json" },
@@ -129,7 +122,7 @@ export function PreviewWorkspace() {
 
   return <main className="preview-workspace">
     <header className="preview-header"><div><p className="eyebrow">ASSET BROWSER</p><h1>预览工作区</h1></div><span className="preview-directory">{effectiveDirectory || "尚未设置目录"}</span></header>
-    <section className="preview-controls" aria-label="预览筛选">
+    <section className="preview-controls" data-guide="preview-controls" aria-label="预览筛选">
       <div className="preview-source-tabs" role="group" aria-label="预览来源">{([ ["training", "训练样张"], ["inference", "推理输出"], ["custom", "自定义目录"] ] as const).map(([value, label]) => <button key={value} type="button" aria-pressed={source === value} onClick={() => setSource(value)}>{label}</button>)}</div>
       <label>训练范围<select value={scope} disabled={source !== "training"} onChange={(event) => setScope(event.target.value)}><option value="latest">最新任务</option><option value="task">指定任务</option><option value="group">配置分组</option></select></label>
       {source === "training" && scope === "task" && <label>任务<select value={taskId} onChange={(event) => setTaskId(event.target.value)}><option value="">选择训练任务</option>{tasks.map((task) => <option key={task.id} value={task.id}>{task.name || task.variant || task.id}</option>)}</select></label>}
@@ -151,7 +144,14 @@ export function PreviewWorkspace() {
     {source === "training" && scope === "group" && weightSummary?.truncated && <p className="preview-note">配置组中部分任务的权重超过单任务显示上限；切换到单个任务后可继续浏览。</p>}
     <PreviewAssets key={`${source}:${scope}:${selectedTaskId}:${groupKey}:${days}`} images={imagesData} weights={source === "training" ? weightsData : []} taskId={selectedTaskId || undefined} readOnlyGroup={source === "training" && scope === "group"} onDelete={(files) => {
       if (source === "training" && scope === "group") return;
-      if (window.confirm(`永久删除所选 ${files.length} 张图片？此操作无法撤销。`)) remove.mutate(files);
+      void confirm({
+        title: "永久删除图片？",
+        message: `永久删除所选 ${files.length} 张图片？此操作无法撤销。`,
+        confirmLabel: "确认删除",
+        danger: true,
+      }).then((ok) => {
+        if (ok) remove.mutate(files);
+      });
     }} onHotstart={(path) => void hotstart(path)} />
     {images.hasNextPage && <button type="button" disabled={images.isFetchingNextPage} onClick={() => void images.fetchNextPage()}>{images.isFetchingNextPage ? "读取图片中…" : "载入更多图片"}</button>}
     {source === "training" && weights.hasNextPage && <button type="button" disabled={weights.isFetchingNextPage} onClick={() => void weights.fetchNextPage()}>{weights.isFetchingNextPage ? "读取权重中…" : "载入更多权重"}</button>}

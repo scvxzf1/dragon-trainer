@@ -64,9 +64,19 @@ export function useDialogLifecycle({
     // Shared ref-count handles nested dialogs closed in any order.
     const releaseBodyScrollLock = acquireBodyScrollLock();
 
+function isTopmostDialog(dialog: HTMLElement | null): boolean {
+  if (!dialog?.isConnected) return false;
+  const dialogs = Array.from(
+    document.querySelectorAll<HTMLElement>('[role="dialog"], [role="alertdialog"]'),
+  ).filter((node) => node.isConnected && !node.closest("[hidden]"));
+  return dialogs.length === 0 || dialogs[dialogs.length - 1] === dialog;
+}
+
     const onKeyDown = (event: KeyboardEvent) => {
+      if (!isTopmostDialog(dialogRef.current)) return;
       if (event.key === "Escape") {
         event.preventDefault();
+        event.stopPropagation();
         onCloseRef.current();
         return;
       }

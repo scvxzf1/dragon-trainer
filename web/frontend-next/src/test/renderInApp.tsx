@@ -2,6 +2,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { render } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { createMemoryRouter, RouterProvider } from "react-router-dom";
+import { AppDialogProvider } from "../components/app-dialog/AppDialogContext";
 
 export function renderInApp(element: ReactNode) {
   const client = new QueryClient({
@@ -16,7 +17,9 @@ export function renderInApp(element: ReactNode) {
     router,
     ...render(
       <QueryClientProvider client={client}>
-        <RouterProvider router={router} />
+        <AppDialogProvider>
+          <RouterProvider router={router} />
+        </AppDialogProvider>
       </QueryClientProvider>,
     ),
   };
