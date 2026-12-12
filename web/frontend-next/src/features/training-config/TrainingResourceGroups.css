@@ -1,7 +1,7 @@
 .training-resource-groups {
   display: grid;
   gap: 10px;
-  padding: 12px;
+  padding: 8px 0 12px;
   min-width: 0;
 }
 .training-config-page .training-resource-group {

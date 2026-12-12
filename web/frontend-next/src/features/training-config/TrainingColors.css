@@ -211,24 +211,9 @@
   box-shadow: 0 20px 60px rgba(0, 0, 0, 0.3);
 }
 
-/* Gradient borders for cards */
+/* Transparent stage cards use rounded header/group borders rather than a flat top bar. */
 .training-edit-card::before {
-  content: "";
-  position: absolute;
-  top: 0;
-  left: 0;
-  right: 0;
-  height: 2px;
-  background: linear-gradient(90deg,
-    var(--accent) 0%,
-    var(--success) 50%,
-    var(--info) 100%);
-  opacity: 0;
-  transition: opacity 200ms cubic-bezier(0.4, 0, 0.2, 1);
-}
-
-.training-edit-card:hover::before {
-  opacity: 0.8;
+  content: none;
 }
 
 /* Loading shimmer effect */
