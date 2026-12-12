@@ -134,6 +134,9 @@ _KREA2_UNSUPPORTED_ANIMA_ONLY = {
 
 def validate_krea2_inference_args(args, *, mode: str = "single") -> None:
     """Reject modes and arguments that the Krea runner does not consume."""
+    from library.quantization.qtip_inference import validate_qtip_inference_args
+
+    validate_qtip_inference_args(args, family="krea2_raw")
     if mode not in {"single", "batch", "interactive"}:
         raise ValueError(f"Unknown Krea-2 inference mode: {mode!r}")
     if mode != "single":
@@ -243,6 +246,9 @@ def load_krea2_dit_for_inference(
     )
     logger.info("Krea-2 inference attention mode: %s", attn_mode)
     dit = dit.to(device).eval()
+    from library.quantization.qtip_inference import log_qtip_inference_summary
+
+    log_qtip_inference_summary(dit, family="krea2_raw")
     for p in dit.parameters():
         p.requires_grad_(False)
 

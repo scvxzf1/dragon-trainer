@@ -17,12 +17,23 @@ from library.models.moss_image.weights import load_moss_transformer, load_moss_v
 from library.runtime.device import clean_memory_on_device
 
 
+def _load_moss_dit(args, dtype, device):
+    dit = load_moss_transformer(args.dit, dtype=dtype, device=device)
+    from library.quantization.qtip_inference import log_qtip_inference_summary
+
+    log_qtip_inference_summary(dit, family="moss_image")
+    return dit
+
+
 class MossImageInferenceRunner:
     family = "moss_image"
     supports_reference_conditioning = False
 
     @staticmethod
     def validate(args, *, mode: str = "single") -> None:
+        from library.quantization.qtip_inference import validate_qtip_inference_args
+
+        validate_qtip_inference_args(args, family="moss_image")
         validate_family_inference_options(args, "moss_image")
         if mode != "single":
             raise SystemExit("MOSS-Image standalone inference supports only single-prompt mode.")
@@ -139,11 +150,7 @@ class MossImageInferenceRunner:
         )
         return runtime.run_stage(
             "dit",
-            lambda: load_moss_transformer(
-                args.dit,
-                dtype=dtype,
-                device=device,
-            ),
+            lambda: _load_moss_dit(args, dtype, device),
             lambda dit: generate_moss_image(
                 dit,
                 cond,
