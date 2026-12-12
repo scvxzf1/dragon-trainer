@@ -92,6 +92,7 @@ const PARENT_BY_CHILD: Record<string, string> = {
   jetfire_mode: "base_compute",
   jetfire_scope: "base_compute",
   jetfire_backward_scale: "base_compute",
+  jetfire_stochastic_rounding: "base_compute",
   krea2_attn_fp16: "attn_mode",
   auto_block_swap_mode: "auto_block_swap",
   auto_block_swap_interval: "auto_block_swap",

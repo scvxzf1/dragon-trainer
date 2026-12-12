@@ -32,12 +32,9 @@ STATIC_COMPAT_MESSAGES_ZH: dict[str, str] = {
         "W8A8 Jetfire 与 FP8 block-swap 传输互斥（FP8 转换会破坏已打包的 INT8 编码与尺度位型）；"
         "请改用 block_swap_transfer_dtype=bf16。"
     ),
-    "jetfire_block_swap": (
-        "Jetfire 与 blocks_to_swap > 0 的组合尚未验收；打包权重可能常驻训练设备，"
-        "无法达到预期的显存节省。"
-    ),
     "jetfire_torch_compile": (
-        "Jetfire 与 torch_compile=True 的组合尚未验收；初次尝试请关闭编译，使用 eager 模式。"
+        "Jetfire 常驻层的 custom_op 编译路径已在 Anima 上实测零图断，预热后较 eager 提速。"
+        "其他模型族或换层组合不在此次验收范围内，建议先跑 eager 基线。"
     ),
     "loss_type_huber_schedule_unsupported": (
         "huber/smooth_l1 损失不支持 huber_schedule=snr：SNR 调度需要 "

@@ -37,6 +37,7 @@ const RESOURCE_FIELD_ORDER: Record<string, string[]> = {
     "jetfire_mode",
     "jetfire_scope",
     "jetfire_backward_scale",
+    "jetfire_stochastic_rounding",
     "attn_mode",
     "nf4_dir1",
     "krea2_attn_fp16",

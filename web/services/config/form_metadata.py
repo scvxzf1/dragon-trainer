@@ -198,6 +198,10 @@ FIELD_HELP: dict[str, dict[str, str]] = {
         "en": "[Experimental] Scale format for gradients in bidirectional INT8 Jetfire: fp32 (default) or power-of-two e8m0.",
         "ko": "[실험적] 양방향 INT8 Jetfire의 기울기 스케일 형식입니다. fp32(기본값) 또는 2의 거듭제곱인 e8m0를 선택합니다.",
     },
+    "jetfire_stochastic_rounding": {
+        "en": "[Experimental] Use stateless Philox stochastic rounding for dY quantization in bidirectional INT8 Jetfire only. Default off; forward activations and static weights still use round-to-nearest.",
+        "ko": "[실험적] 양방향 INT8 Jetfire의 dY 양자화에만 상태 없는 Philox 확률적 반올림을 사용합니다. 기본값은 꺼짐이며, 순전파 활성값과 정적 가중치는 최근접 반올림을 유지합니다.",
+    },
     "nf4_dir1": {
         "en": "[Experimental] Run the NF4 Linear inner GEMM in fp16 with per-layer frexp/ldexp rescaling. Only meaningful with base_compute=nf4, and only beneficial on GPUs without native bf16 tensor cores (sm70/sm75); enabling it on sm80+ raises. compute_dtype stays bfloat16.",
         "ko": "[실험적] NF4 Linear 내부 GEMM을 fp16으로 실행하고 레이어별 frexp/ldexp 스케일링을 적용합니다. base_compute=nf4에서만 의미가 있고, bf16 텐서 코어가 없는 GPU(sm70/sm75)에서만 이득이 있습니다. sm80+에서 켜면 오류가 발생합니다. compute_dtype은 bfloat16으로 유지됩니다.",
@@ -474,6 +478,7 @@ FORM_GROUPS = {
         "jetfire_mode",
         "jetfire_scope",
         "jetfire_backward_scale",
+        "jetfire_stochastic_rounding",
         "convrot_group_size",
         "convrot_scope",
         "convrot_hadamard",

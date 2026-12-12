@@ -271,6 +271,7 @@ export const FIELD_HELP_RESOURCES_ZH = {
       '只作用于交换出去的冻结底模权重，不影响 LoRA 与优化器精度。',
     ],
     constraints: [
+      'Jetfire 启用块交换时必须使用 bf16，以原样搬运打包权重；不支持 int8 或 fp8 压缩传输。',
       { text: 'MOSS-Image 目前仅支持 bf16 与 int8（int8 会对每步 loss 带来轻微量化偏移）。', families: ['moss_image'] },
     ],
     relatedKeys: ['base_compute', 'block_swap_restore_mode', 'mixed_precision'],
@@ -294,17 +295,19 @@ export const FIELD_HELP_RESOURCES_ZH = {
       {
         title: 'Jetfire 推荐起步组合',
         paragraphs: [
-          '初次启用建议保持默认组合：base_compute=w8a8_jetfire、jetfire_mode=bidirectional_int8、jetfire_scope=main_blocks、jetfire_backward_scale=fp32，并关闭 blocks_to_swap（0）与 torch_compile（false）跑通 eager 基线。',
+          '初次启用建议用双向 INT8、主块量化、FP32 反向缩放和关闭随机舍入的默认组合，先跑 eager 基线。',
         ],
       },
     ],
     constraints: [
       '运行期 nf4 仅限 Krea-2，ConvRot 仅限 Anima / Krea-2；预量化 mixed-NF4 权重必须使用 base_compute=bf16。',
-      'Jetfire 面向全部五个模型族（目标 sm80+），与 INT8 块交换传输、DoRA 和 PP v0 互斥；首次试用请用 eager 模式，关闭普通块交换。',
+      'Jetfire 面向全部五个模型族（目标 sm80+），与 DoRA 和 PP v0 互斥。',
+      '普通 blocks_to_swap 已通过 BlockSwapManagedTensor 搬运打包权重，须用 block_swap_transfer_dtype=bf16，不支持 int8 或 fp8。',
+      { text: '常驻 Jetfire 层的 custom_op 已在 Anima 上实测 torch_compile 零图断，预热后较 eager 提速；交换层不走该路径。', families: ['anima'] },
       { text: 'qwen_fused_projections 仅支持 base_compute=bf16，不能与 Jetfire 同用。', families: ['qwen_image_2_1'] },
       { text: 'Z-Image 和 MOSS-Image 仍不支持 torch_compile。', families: ['z_image', 'moss_image'] },
     ],
-    relatedKeys: ['mixed_precision', 'convrot_scope', 'jetfire_mode', 'jetfire_scope', 'jetfire_backward_scale', 'block_swap_transfer_dtype'],
+    relatedKeys: ['mixed_precision', 'convrot_scope', 'jetfire_mode', 'jetfire_scope', 'jetfire_backward_scale', 'jetfire_stochastic_rounding', 'block_swap_transfer_dtype', 'torch_compile'],
   },
   jetfire_mode: {
     version: 2,
@@ -318,7 +321,7 @@ export const FIELD_HELP_RESOURCES_ZH = {
       'BF16 反向仍使用量化载荷恢复的权重，不等同于原始 BF16 底模。',
     ],
     constraints: ['仅在 W8A8 Jetfire 底模计算路径下生效。'],
-    relatedKeys: ['base_compute', 'jetfire_backward_scale'],
+    relatedKeys: ['base_compute', 'jetfire_backward_scale', 'jetfire_stochastic_rounding'],
   },
   jetfire_scope: {
     version: 2,
@@ -344,7 +347,17 @@ export const FIELD_HELP_RESOURCES_ZH = {
       { value: 'e8m0', when: '用 2 的幂表示梯度量化缩放因子（微调/实验对照）。' },
     ],
     constraints: ['仅影响 Jetfire 的 bidirectional_int8 反向；不改变前向的 E8M0 缩放。'],
-    relatedKeys: ['base_compute', 'jetfire_mode'],
+    relatedKeys: ['base_compute', 'jetfire_mode', 'jetfire_stochastic_rounding'],
+  },
+  jetfire_stochastic_rounding: {
+    version: 2,
+    summary: '仅在 Jetfire 双向 INT8 反向量化 dY 时启用无状态 Philox 随机舍入（默认关闭）。',
+    recommendation: '额外量化开销很小；可在长程训练中开启，消除舍入偏置并减少误差累积。',
+    constraints: [
+      '仅在 jetfire_mode=bidirectional_int8 时生效，BF16 反向模式忽略此项。',
+      '前向激活与静态权重仍使用 RTN（舍入到最近值）。',
+    ],
+    relatedKeys: ['base_compute', 'jetfire_mode', 'jetfire_backward_scale'],
   },
   convrot_group_size: {
     version: 2,
