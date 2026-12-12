@@ -307,17 +307,17 @@ function SortableFile({
           <small className="training-library-readonly-tag">只读</small>
         ) : null}
       </button>
-      {onCloneFile && !detailedManagement && (
+      {onCloneFile && isReadonly && !detailedManagement && (
         <button
           type="button"
           className="training-library-clone-btn"
           disabled={actionsDisabled}
-          title={isReadonly ? `基于模板 ${label} 创建可编辑配置` : `复制 ${label}`}
+          title={`基于模板 ${label} 创建可编辑配置`}
           aria-label={`复制配置 ${label}`}
           onClick={() => onCloneFile(file)}
         >
           <Copy size={12} aria-hidden="true" />
-          {isReadonly && <span>派生</span>}
+          <span>派生</span>
         </button>
       )}
       {detailedManagement && !(file.locked || file.readonly) && (
