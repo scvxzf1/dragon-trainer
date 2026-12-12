@@ -323,8 +323,8 @@ COMMANDS = {
     ),
     "convert-qtip": (
         utilities.cmd_convert_qtip,
-        "[experimental] Convert a local BF16 DiT safetensors to canonical QTIP 1MAD x AQLoRA v2 "
-        "(currently krea2_raw; pass -- --help for all flags)",
+        "[experimental] Convert a local BF16 DiT safetensors or Diffusers directory to canonical "
+        "QTIP 1MAD x AQLoRA v2 (supports krea2_raw, z_image, qwen_image_2_1, moss_image; pass -- --help for all flags)",
     ),
     # ── Experimental ──────────────────────────────────────────────────
     # Unstable methods kept under exp-* so they don't pollute the main command

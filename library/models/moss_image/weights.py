@@ -1,4 +1,4 @@
-"""Strict local Diffusers component loading for MOSS; no DiT quantization."""
+"""Strict local Diffusers component loading or canonical QTIP 1MAD DiT loading for MOSS."""
 from pathlib import Path
 import torch
 
@@ -23,8 +23,20 @@ def _load_component(cls, path, component, *, dtype, device):
     return model.to(device=device, dtype=dtype).eval()
 
 
-def load_moss_transformer(path, *, dtype, device="cpu"):
+def load_moss_transformer(path, *, dtype, device="cpu", config=None):
     from .dit import MOSSImageTransformer
+    from library.quantization.qtip_format import inspect_qtip_checkpoint
+
+    candidate = Path(path).expanduser()
+    if candidate.is_file() and inspect_qtip_checkpoint(candidate, family="moss_image") is not None:
+        from library.quantization.qtip_checkpoint import load_qtip_into
+
+        if dtype != torch.bfloat16:
+            raise ValueError("QTIP 1MAD checkpoint requires BF16 compute")
+        with torch.device("meta"):
+            model = MOSSImageTransformer(**config) if config is not None else MOSSImageTransformer()
+        load_qtip_into(model, candidate, family="moss_image", dtype=dtype, device=device)
+        return model.eval()
     return _load_component(
         MOSSImageTransformer, path, "transformer", dtype=dtype, device=device
     )

@@ -250,6 +250,20 @@ def load_z_image_transformer(path: str, *, dtype: torch.dtype, device="cpu"):
         validate_z_image_component_config(model, "transformer")
         return model
 
+    from library.quantization.qtip_format import inspect_qtip_checkpoint
+
+    if inspect_qtip_checkpoint(path, family="z_image") is not None:
+        from library.quantization.qtip_checkpoint import load_qtip_into
+
+        if dtype != torch.bfloat16:
+            raise ValueError("QTIP 1MAD checkpoint requires BF16 compute")
+        config = ZImageTransformer2DModel.load_config(str(CONFIG_ROOT / "transformer"))
+        with torch.device("meta"):
+            model = ZImageTransformer2DModel.from_config(config)
+        load_qtip_into(model, path, family="z_image", dtype=dtype, device=device)
+        validate_z_image_component_config(model, "transformer")
+        return model
+
     checkpoint = _single_file(path)
     model = (
         _from_single_file(ZImageTransformer2DModel, checkpoint, "transformer", dtype)

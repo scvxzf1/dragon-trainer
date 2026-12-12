@@ -207,7 +207,7 @@ def load_qtip_into(
     manifest = inspect_qtip_checkpoint(ckpt_path, family=family)
     if manifest is None:
         raise ValueError("Not a canonical QTIP 1MAD checkpoint")
-    if any(v.device.type != "meta" for v in model.state_dict().values()):
+    if any(p.device.type != "meta" for p in model.parameters()):
         raise ValueError("QTIP 1MAD loading requires a meta model")
     _validate_loaded_model_inventory(model, manifest)
 
