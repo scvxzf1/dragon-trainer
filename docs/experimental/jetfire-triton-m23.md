@@ -25,7 +25,7 @@ python tasks.py lora --base_compute w8a8_jetfire \
 
 ## WebUI
 
-五个模型族均可在「资源 → 精度与计算后端」选用「W8A8 Jetfire 量化（8-bit 推荐 / 实验）」；`base_compute=w8a8_jetfire` 会展开 `jetfire_mode`、`jetfire_scope` 和 `jetfire_backward_scale`。导入的 `jetfire` 别名也会展开这些字段，保存时统一写为 `w8a8_jetfire`。随机舍入尚未提供 WebUI 表单开关。
+五个模型族均可在「资源 → 精度与计算后端」选用「W8A8 Jetfire 量化（8-bit 推荐 / 实验）」；`base_compute=w8a8_jetfire` 会展开 `jetfire_mode`、`jetfire_scope`、`jetfire_backward_scale` 与 `jetfire_stochastic_rounding`（仅在 `bidirectional_int8` 时可用，默认 `false`）。导入的 `jetfire` 别名也会展开这些字段，保存时统一写为 `w8a8_jetfire`。
 
 WebUI 与 CLI 共用[兼容预检](../configuration/model-training-capabilities.md)。Jetfire 编译仍会触发通用 `jetfire_torch_compile` 警告；初次排障可用 `blocks_to_swap=0`、`torch_compile=false` 建立 eager 对照。
 
@@ -50,4 +50,4 @@ CUDA_VISIBLE_DEVICES="" timeout 90 python -m pytest \
   tests/test_compat_unverified_policy.py -q
 ```
 
-GA102 验收见 [M2.3 接线实测](../findings/jetfire_m23_wiring_ga102_20261211.md)、[多族实测](../findings/jetfire_three_families_ga102_20261211.md)与 [Wave 1–2 实测](../findings/jetfire_wave12_ga102_20261212.md)。Z-Image / Qwen Image 2.1 完整权重冒烟、各族 400 步 Dr.Relax 出图质量评测仍待完成，补测按 [GPU 实验规范](../../.agents/skills/gpu-experiment/SKILL.md) 保留设备快照与生成对照。
+GA102 验收见 [M2.3 接线实测](../findings/jetfire_m23_wiring_ga102_20261211.md)、[多族实测](../findings/jetfire_three_families_ga102_20261211.md)与 [Wave 1–2 实测](../findings/jetfire_wave12_ga102_20261212.md)（其中 Anima 2B 已完成 400 步 Dr.Relax 对照：SR 臂 48 用例留出 MSE `0.097687` 追平 BF16 `0.097693`，相对 RTN `0.098180` 修复长训停滞且步时仅增 `+0.77%`）。Z-Image / Qwen Image 2.1 完整权重冒烟，以及 Krea-2 / MOSS / Z-Image / Qwen 的 400 步 Dr.Relax 出图质量评测仍待完成，补测按 [GPU 实验规范](../../.agents/skills/gpu-experiment/SKILL.md) 保留设备快照与生成对照。
