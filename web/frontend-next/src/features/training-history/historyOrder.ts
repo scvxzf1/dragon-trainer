@@ -93,6 +93,25 @@ export function historyDragSelection(source: string[], selected: string[]) {
   ];
 }
 
+export function historyTaskTimestampMs(task: HistoryTaskSummary): number {
+  const numeric = Number(task.started_at);
+  if (task.started_at != null && Number.isFinite(numeric) && numeric > 0) {
+    return numeric > 1e12 ? numeric : numeric * 1000;
+  }
+  if (task.started_at_text) {
+    const parsed = Date.parse(task.started_at_text.replace(/\//g, "-"));
+    if (Number.isFinite(parsed) && parsed > 0) return parsed;
+  }
+  return 0;
+}
+
+export function sortHistoryTasksByTime(tasks: HistoryTaskSummary[]) {
+  return tasks
+    .map((task, index) => ({ task, index, ts: historyTaskTimestampMs(task) }))
+    .sort((a, b) => b.ts - a.ts || a.index - b.index)
+    .map((entry) => entry.task);
+}
+
 export function orderedHistoryTasks(
   tasks: HistoryTaskSummary[],
   settings?: HistoryCollections,

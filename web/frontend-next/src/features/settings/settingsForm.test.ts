@@ -15,6 +15,16 @@ describe("global settings draft", () => {
     );
     expect(field).toMatchObject({ label: "打标任务保留数量", kind: "number", min: 1, max: 500 });
   });
+  it("exposes the hide-scrollbars boolean preference under display settings", () => {
+    const displayGroup = SETTINGS_GROUPS.find((group) => group.title === "界面显示");
+    const field = displayGroup?.fields.find(({ key }) => key === "dragon_hide_scrollbars");
+    expect(field).toMatchObject({ label: "隐藏滚动条", kind: "boolean" });
+    const baseline = settingsDraft({});
+    expect(baseline.dragon_hide_scrollbars).toBe(false);
+    expect(settingsPatch({ ...baseline, dragon_hide_scrollbars: true }, baseline)).toEqual({
+      dragon_hide_scrollbars: true,
+    });
+  });
   it("edits raw overrides, never effective paths, and sends only changed keys", () => {
     const baseline = settingsDraft({
       configs_root: "wrong",

@@ -79,6 +79,7 @@ GLOBAL_DRAGON_UI_KEYS = (
     "dragon_motion_enabled",
     "dragon_config_help_always_visible",
     "dragon_config_tags_always_visible",
+    "dragon_hide_scrollbars",
 )
 GLOBAL_IMAGE_TEST_KEYS = (
     "image_test_allow_home_search",
@@ -648,6 +649,7 @@ def _default_global_settings(*, settings_file: Path | None = None) -> dict[str, 
         "dragon_motion_enabled": True,
         "dragon_config_help_always_visible": False,
         "dragon_config_tags_always_visible": False,
+        "dragon_hide_scrollbars": False,
         "image_test_allow_home_search": False,
         "image_test_save_root": "",
         "tagging_max_retained_jobs": DEFAULT_TAGGING_MAX_RETAINED_JOBS,

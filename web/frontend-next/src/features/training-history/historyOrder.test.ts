@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   orderedHistoryTasks,
+  sortHistoryTasksByTime,
   historyStacks,
   historyConfigKey,
   historyConfigOrder,
@@ -103,5 +104,21 @@ describe("history collection order", () => {
       }).map((task) => task.id),
     ).toEqual(["b", "c", "a"]);
     expect(tasks.map((task) => task.id)).toEqual(["a", "b", "c"]);
+  });
+  it("sorts flat history tasks newest-first while preserving original order on ties", () => {
+    const tasks = [
+      { id: "old", started_at: 1_700_000_000 },
+      { id: "no-ts-1" },
+      { id: "newest", started_at: 1_735_000_000_000 },
+      { id: "mid", started_at: 1_720_000_000 },
+      { id: "no-ts-2" },
+    ];
+    expect(sortHistoryTasksByTime(tasks).map((task) => task.id)).toEqual([
+      "newest",
+      "mid",
+      "old",
+      "no-ts-1",
+      "no-ts-2",
+    ]);
   });
 });

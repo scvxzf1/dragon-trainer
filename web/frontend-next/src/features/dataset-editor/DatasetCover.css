@@ -1,26 +1,27 @@
 .dataset-preset:has(.dataset-cover) {
-  grid-template-columns: 44px minmax(0, 1fr);
-  column-gap: 9px;
+  grid-template-columns: 32px minmax(0, 1fr);
+  column-gap: 8px;
 }
 .dataset-cover {
   grid-column: 1;
-  grid-row: 1 / 3;
-  align-self: center;
-  width: 44px;
-  height: 44px;
+  grid-row: 1;
+  align-self: start;
+  margin-top: 2px;
+  width: 32px;
+  height: 32px;
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
   gap: 2px;
-  background: linear-gradient(135deg, var(--accent-soft), var(--surface-subtle));
+  background: color-mix(in srgb, var(--surface-elevated, var(--surface)) 75%, var(--accent-soft));
   color: var(--muted);
   border: 1px solid var(--line);
-  border-radius: 8px;
+  border-radius: 6px;
   position: relative;
 }
 .dataset-cover[data-drag-enabled="true"] { cursor: grab; touch-action: none; user-select: none; }
-.dataset-cover img { width: 100%; height: 100%; object-fit: cover; border-radius: 7px; }
+.dataset-cover img { width: 100%; height: 100%; object-fit: cover; border-radius: 5px; }
 .dataset-cover small { font-size: 10px; white-space: nowrap; }
 .dataset-cover .sr-only {
   position: absolute;

@@ -1,21 +1,31 @@
-import { formatHistoryConfigDisplay } from "./historyDisplay";
+import {
+  formatCompactHistoryTime,
+  formatHistoryConfigDisplay,
+  formatModelFamilyBadge,
+} from "./historyDisplay";
 import { useRef, useEffect } from "react";
 import type { CSSProperties } from "react";
 import { ChevronDown, ChevronRight } from "lucide-react";
 import { HistoryDragItem } from "./HistoryDrag";
-import { HistoryTaskCard, type HistoryTaskCardProps } from "./HistoryTaskCard";
+import {
+  formatHistoryTimestamp,
+  HistoryTaskCard,
+  type HistoryTaskCardProps,
+} from "./HistoryTaskCard";
 import type { historyStacks } from "./historyOrder";
 import { formatLoss, formatStep } from "../../components/trainingNumbers";
 import { historySummary } from "./historySummary";
 import { useHistoryStackState } from "./historyNavigation";
+import { formatCollectionBadge } from "./historyCollectionHierarchy";
 
 type Props = Omit<HistoryTaskCardProps, "task"> & {
   stack: ReturnType<typeof historyStacks>[number];
   onOpenMenu?: (event: React.MouseEvent) => void;
   defaultOpen?: boolean;
+  pageSize?: number;
   onToggleGroup: (ids: string[]) => void;
 };
-export function HistoryTaskStack({ stack, defaultOpen, onOpenMenu, onToggleGroup, ...props }: Props) {
+export function HistoryTaskStack({ stack, defaultOpen, pageSize = 10, onOpenMenu, onToggleGroup, ...props }: Props) {
   const { open, page, setPage, toggle } = useHistoryStackState(stack.id, defaultOpen);
   const display = formatHistoryConfigDisplay(stack.label);
   const checkbox = useRef<HTMLInputElement>(null);
@@ -26,11 +36,13 @@ export function HistoryTaskStack({ stack, defaultOpen, onOpenMenu, onToggleGroup
       checkbox.current.indeterminate =
         selectedCount > 0 && selectedCount < ids.length;
   }, [selectedCount, ids.length]);
+  const perPage = Math.max(1, pageSize);
   const currentPage = Math.min(
     page,
-    Math.max(0, Math.ceil(stack.tasks.length / 10) - 1),
+    Math.max(0, Math.ceil(stack.tasks.length / perPage) - 1),
   );
   const training = stack.tasks.filter((task) => task.job === "training").length;
+  const preprocess = stack.tasks.length - training;
   const errors = stack.tasks.filter((task) =>
     ["error", "interrupted", "failed", "stopped"].includes(task.state || ""),
   ).length;
@@ -46,6 +58,33 @@ export function HistoryTaskStack({ stack, defaultOpen, onOpenMenu, onToggleGroup
     (task) => historySummary(task).step != null || historySummary(task).loss != null,
   );
   const summary = historySummary(latest);
+  const modelFamily =
+    stack.tasks.find((task) => task.model_family)?.model_family || "";
+  const modelBadge = formatModelFamilyBadge(modelFamily);
+  const latestRawTime = stack.tasks.reduce<unknown>((best, task) => {
+    const candidate = task.started_at ?? task.started_at_text;
+    if (candidate == null || candidate === "") return best;
+    const bestNum = Number(best);
+    const candNum = Number(candidate);
+    if (Number.isFinite(candNum) && (!Number.isFinite(bestNum) || candNum > bestNum)) {
+      return candidate;
+    }
+    return best ?? candidate;
+  }, undefined);
+  const latestTime = formatCompactHistoryTime(latestRawTime);
+  const countLabel =
+    training > 0 && preprocess > 0
+      ? `${stack.tasks.length} 条 (${training}训/${preprocess}预)`
+      : training > 0
+        ? `${training} 训练`
+        : preprocess > 0
+          ? `${preprocess} 预处理`
+          : `${stack.tasks.length} 条`;
+  const countsTitle = `${stack.tasks.length} 条 · ${training} 训练 · ${preprocess} 预处理${errors ? ` · ${errors} 异常` : ""}`;
+  const nonDefaultDir =
+    display.dir && display.dir !== "configs/imported" ? display.dir : "";
+  const hasMetrics =
+    summary.step != null || summary.loss != null || Boolean(latest?.loss_preview?.length);
   return (
     <section className="history-task-stack" style={{ "--history-status-gradient": statusGradient } as CSSProperties}>
       <HistoryDragItem
@@ -68,64 +107,135 @@ export function HistoryTaskStack({ stack, defaultOpen, onOpenMenu, onToggleGroup
           checked={ids.length > 0 && selectedCount === ids.length}
           onChange={() => onToggleGroup(ids)}
         />
-        <button
-          className="history-stack-toggle" onContextMenu={onOpenMenu}
-          type="button"
-          aria-expanded={open}
-          onClick={toggle}
-        >
-          {open ? <ChevronDown size={16} /> : <ChevronRight size={16} />}
-          <span>
-            <strong title={display.full}>{display.name}</strong>
-            <small>
-              {display.dir && `${display.dir} · `}{stack.tasks.length} 条 · {training} 训练 ·{" "}
-              {stack.tasks.length - training} 预处理
-              {errors ? ` · ${errors} 异常` : ""}
-            </small>
-          </span>
-        </button>
-        <span className="history-stack-metrics">
-          {summary.step != null ? <b>STEP {formatStep(summary.step)}</b> : null}
-          {summary.loss != null ? (
-            <b>LOSS {formatLoss(summary.loss)}</b>
-          ) : null}
-          {latest?.loss_preview?.length ? (
-            <MiniSparkline values={latest.loss_preview} />
-          ) : null}
-        </span>
-        {onOpenMenu && <button type="button" className="history-stack-more" aria-label="配置组操作" aria-haspopup="menu" onClick={onOpenMenu}>⋯</button>}
-        <span className="history-stack-collection">
-          {stack.collection || "未分类"}
-        </span>
+        <div className="history-stack-content">
+          <div className="history-stack-row-top">
+            <button
+              className="history-stack-toggle"
+              onContextMenu={onOpenMenu}
+              type="button"
+              aria-expanded={open}
+              onClick={toggle}
+              title={display.full}
+            >
+              {open ? <ChevronDown size={15} /> : <ChevronRight size={15} />}
+              <strong>{display.name}</strong>
+              <span className="sr-only">（{countsTitle}）</span>
+            </button>
+            <div className="history-stack-tail">
+              <span
+                className="history-stack-collection"
+                title={stack.collection ? stack.collection.replace("/", " / ") : "未分类"}
+              >
+                {formatCollectionBadge(
+                  stack.collection,
+                  props.activeCollection,
+                  props.activeParentHasChildren,
+                )}
+              </span>
+              {onOpenMenu && (
+                <button
+                  type="button"
+                  className="history-stack-more"
+                  aria-label="配置组操作"
+                  aria-haspopup="menu"
+                  onClick={onOpenMenu}
+                >
+                  ⋯
+                </button>
+              )}
+            </div>
+          </div>
+          <div
+            className="history-stack-row-bottom"
+            onClick={toggle}
+            onContextMenu={onOpenMenu}
+          >
+            <div className="history-stack-meta">
+              {modelBadge && (
+                <span
+                  className="history-model-badge"
+                  data-family={modelFamily}
+                  title={`基座模型：${modelFamily}`}
+                >
+                  {modelBadge}
+                </span>
+              )}
+              <span className="history-stack-counts" title={countsTitle}>
+                {countLabel}
+              </span>
+              {errors > 0 && (
+                <span className="history-stack-error-pill">{errors} 异常</span>
+              )}
+              {nonDefaultDir && (
+                <span className="history-stack-dir" title={display.full}>
+                  {nonDefaultDir}
+                </span>
+              )}
+              {latestTime && (
+                <time
+                  className="history-stack-time"
+                  title={formatHistoryTimestamp(latestRawTime)}
+                >
+                  {latestTime}
+                </time>
+              )}
+            </div>
+            {hasMetrics && (
+              <span className="history-stack-metrics">
+                {summary.step != null ? <b>STEP {formatStep(summary.step)}</b> : null}
+                {summary.loss != null ? <b>LOSS {formatLoss(summary.loss)}</b> : null}
+                {latest?.loss_preview?.length ? (
+                  <MiniSparkline values={latest.loss_preview} />
+                ) : null}
+              </span>
+            )}
+          </div>
+        </div>
       </HistoryDragItem>
       {open && (
         <div className="history-stack-tasks">
           {stack.tasks
-            .slice(currentPage * 10, (currentPage + 1) * 10)
+            .slice(currentPage * perPage, (currentPage + 1) * perPage)
             .map((task) => (
-              <HistoryTaskCard inStack key={task.id} {...props} task={task} />
+              <HistoryTaskCard
+                inStack
+                stackSource={stack.label}
+                key={task.id}
+                {...props}
+                task={task}
+              />
             ))}
-          {stack.tasks.length > 10 && (
-            <div className="toolbar">
-              <button
-                type="button"
-                disabled={currentPage === 0}
-                onClick={() => setPage(currentPage - 1)}
-              >
-                上一页任务
-              </button>
-              <span>
-                第 {currentPage + 1} / {Math.ceil(stack.tasks.length / 10)} 页
-              </span>
-              <button
-                type="button"
-                disabled={(currentPage + 1) * 10 >= stack.tasks.length}
-                onClick={() => setPage(currentPage + 1)}
-              >
-                下一页任务
-              </button>
-            </div>
-          )}
+          {stack.tasks.length > perPage && (() => {
+            const totalPages = Math.ceil(stack.tasks.length / perPage);
+            const start = currentPage * perPage + 1;
+            const end = Math.min(stack.tasks.length, (currentPage + 1) * perPage);
+            return (
+              <div className="toolbar history-stack-pager">
+                <span className="history-stack-pager-info">
+                  显示 {start}–{end} / 共 {stack.tasks.length} 条
+                </span>
+                <div className="history-stack-pager-actions">
+                  <button
+                    type="button"
+                    disabled={currentPage === 0}
+                    onClick={() => setPage(currentPage - 1)}
+                  >
+                    上一页任务
+                  </button>
+                  <span className="history-stack-pager-page">
+                    {currentPage + 1} / {totalPages}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={(currentPage + 1) * perPage >= stack.tasks.length}
+                    onClick={() => setPage(currentPage + 1)}
+                  >
+                    下一页任务
+                  </button>
+                </div>
+              </div>
+            );
+          })()}
         </div>
       )}
     </section>

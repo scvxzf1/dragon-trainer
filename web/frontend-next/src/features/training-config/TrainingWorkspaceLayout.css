@@ -163,15 +163,8 @@
   align-content: start;
 }
 .training-config-library > .training-library-groups {
-  scrollbar-width: auto;
-  scrollbar-color: var(--line-strong) var(--surface-subtle);
-}
-.training-config-library > .training-library-groups::-webkit-scrollbar { width: 10px; }
-.training-config-library > .training-library-groups::-webkit-scrollbar-track { background: var(--surface-subtle); }
-.training-config-library > .training-library-groups::-webkit-scrollbar-thumb {
-  background: var(--line-strong);
-  border: 2px solid var(--surface-subtle);
-  border-radius: 5px;
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar-thumb) transparent;
 }
 .training-edit-card,
 [id^="training-field-"] {

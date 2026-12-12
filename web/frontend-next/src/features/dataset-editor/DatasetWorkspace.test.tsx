@@ -779,9 +779,11 @@ describe('DatasetWorkspace', () => {
     await user.click(screen.getByRole('button', { name: '删除分组' }));
 
     expect(await screen.findByRole('heading', { name: '未分组' })).toBeInTheDocument();
-    const libraryPath = screen.getAllByText('configs/datasets/alpha.toml')
-      .find((element) => element.classList.contains('dataset-preset-path'));
-    expect(libraryPath?.closest('button')).toHaveClass('dataset-preset');
+    const presetButton = document.querySelector(
+      '.dataset-preset-row[data-file="configs/datasets/alpha.toml"] button.dataset-preset',
+    );
+    expect(presetButton).toBeInTheDocument();
+    expect(presetButton).toHaveAttribute('title', expect.stringContaining('configs/datasets/alpha.toml'));
     expect(presets.has('configs/datasets/alpha.toml')).toBe(true);
   });
 

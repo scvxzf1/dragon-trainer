@@ -47,11 +47,16 @@ export function DatasetCover({ file, onPointerDown }: Props) {
       aria-label={failed ? `无图像：${reason}` : onPointerDown ? '数据集封面，长按拖动排序' : '数据集封面'}
       onPointerDown={onPointerDown}>
       {cover.data?.image && !failed ? (
-        <img src={cover.data.image} alt="" width={48} height={48} decoding="async"
+        <img src={cover.data.image} alt="" width={32} height={32} decoding="async"
           draggable={false}
           onDragStart={(event) => event.preventDefault()}
           onError={() => setBroken(true)} />
-      ) : <>{failed ? <><Images size={22} strokeWidth={1.5} aria-hidden="true" /><small>无图像</small></> : <Images size={22} strokeWidth={1.5} aria-hidden="true" />}</>}
+      ) : (
+        <>
+          <Images size={15} strokeWidth={1.6} aria-hidden="true" />
+          {failed ? <small className="sr-only">无图像</small> : null}
+        </>
+      )}
       {failed && <span className="dataset-cover-tooltip" role="tooltip">{reason}</span>}
     </span>
   );

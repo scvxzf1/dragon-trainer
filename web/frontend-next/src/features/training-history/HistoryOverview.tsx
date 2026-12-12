@@ -20,11 +20,18 @@ export function HistoryOverview({ detail, onViewChange, onMonitor }: {
   const training = task?.job === "training";
   const summary = historySummary(task, detail.metrics);
   const { stepTarget } = overviewProgress(detail);
+  const outcomeSummaryBits = [
+    task?.finished_at_text ? `结束于 ${task.finished_at_text}` : "",
+    task?.returncode != null ? `退出码 ${task.returncode}` : "",
+    task?.log_count != null ? `${task.log_count} 日志` : "",
+    task?.metric_count != null ? `${task.metric_count} 指标` : "",
+  ].filter(Boolean);
   return <>
     <section className="history-outcome" aria-label="执行结果" data-state={task?.state}>
       <p>{taskOutcome(task)}</p>
-      {task?.state === "running" && (onMonitor ? <button type="button" onClick={onMonitor}>查看当前监控</button>
-        : <Link to={`/monitor?from_task=${encodeURIComponent(task.id || "")}`}>查看当前监控</Link>)}
+      {task?.state === "running" ? (onMonitor ? <button type="button" onClick={onMonitor}>查看当前监控</button>
+        : <Link to={`/monitor?from_task=${encodeURIComponent(task.id || "")}`}>查看当前监控</Link>)
+        : outcomeSummaryBits.length > 0 ? <span className="history-outcome-meta">{outcomeSummaryBits.join(" · ")}</span> : null}
     </section>
     {training ? <dl className="history-detail-stats" aria-label="训练摘要">
       <div><dt>{task?.state === "running" ? "最新 Loss" : "末次有效 Loss"}</dt><dd>{formatLoss(summary.loss)}</dd></div>

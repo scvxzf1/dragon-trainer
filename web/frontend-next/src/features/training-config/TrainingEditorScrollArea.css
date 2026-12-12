@@ -1,7 +1,7 @@
 .training-editor-scroll-area {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 12px;
-  gap: 5px;
+  grid-template-columns: minmax(0, 1fr) 8px;
+  gap: 4px;
   flex: 1;
   min-height: 0;
 }
@@ -22,8 +22,8 @@
 .training-editor-scroll-track {
   position: relative;
   min-height: 0;
-  border-radius: 6px;
-  background: var(--surface-subtle);
+  border-radius: 999px;
+  background: transparent;
   touch-action: none;
   cursor: pointer;
 }
@@ -41,9 +41,14 @@
 .training-editor-scroll-thumb {
   position: absolute;
   inset: 0 1px auto;
-  border-radius: 5px;
-  background: var(--line-strong);
+  border-radius: 999px;
+  background: var(--scrollbar-thumb);
+  transition: background-color 140ms ease;
   cursor: grab;
+}
+
+.training-editor-scroll-track:hover .training-editor-scroll-thumb {
+  background: var(--scrollbar-thumb-hover);
 }
 
 .training-editor-scroll-track:active .training-editor-scroll-thumb {

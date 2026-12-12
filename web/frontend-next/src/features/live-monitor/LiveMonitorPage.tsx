@@ -181,14 +181,22 @@ function MonitorWorkspace({ taskId, status, statusConfirmed, running, phase, ter
   return <>
     {retentionShown ? <MonitorResultPanel retention={retentionShown} finalSyncError={finalSyncError} /> : null}
     {status ? <MonitorSummary status={status} /> : null}
-    <nav className="monitor-view-tabs" role="tablist" aria-label="监控视图">
-      <button type="button" role="tab" aria-selected={view === "overview"} onClick={() => setView("overview")}>总览</button>
-      <button type="button" role="tab" aria-selected={view === "logs"} onClick={() => setView("logs")}>实时日志 <span>{logsQuery.data?.records.length ?? status?.log_count ?? 0}</span></button>
-    </nav>
+    <div className="monitor-view-bar">
+      <nav className="monitor-view-tabs" role="tablist" aria-label="监控视图">
+        <button type="button" role="tab" aria-selected={view === "overview"} onClick={() => setView("overview")}>总览</button>
+        <button type="button" role="tab" aria-selected={view === "logs"} onClick={() => setView("logs")}>实时日志 <span>{logsQuery.data?.records.length ?? status?.log_count ?? 0}</span></button>
+      </nav>
+      {view === "overview" ? <section className="monitor-log-strip" aria-label="实时日志">
+        <Terminal size={14} aria-hidden="true" />
+        <span className="monitor-log-latest" data-anomaly={Boolean(status?.anomaly_message)} title={status?.anomaly_message || latestLog}>{status?.anomaly_message || latestLog}</span>
+        <button type="button" onClick={() => setView("logs")}>展开实时日志</button>
+        <Link className="monitor-log-history-link" to={`/history/${encodeURIComponent(taskId)}?view=logs`}>完整历史日志</Link>
+      </section> : null}
+    </div>
     {view === "overview" ? <>
       <div className="monitor-workspace" data-guide="monitor-views" data-has-charts={Boolean(isTrainingJob)}>
         {isTrainingJob ? <section className="monitor-chart-panel" aria-label="训练趋势">
-          <header className="monitor-panel-header"><div className="monitor-panel-title"><Activity size={16} className="monitor-panel-icon" /><h2>训练趋势</h2></div></header>
+          <header className="monitor-panel-header"><div className="monitor-panel-title"><Activity size={15} className="monitor-panel-icon" /><h2>训练趋势</h2></div></header>
           <QueryFeedback query={metricsQuery} label="指标" hasData={metricsQuery.data !== undefined} />
           {metricsQuery.data ? <TrainingMetricsCharts key={taskId} points={metricsQuery.data} total={status?.metric_count} /> : null}
         </section> : <div />}
@@ -197,12 +205,6 @@ function MonitorWorkspace({ taskId, status, statusConfirmed, running, phase, ter
           <MonitorSamplePreview taskId={taskId} active={running && statusConfirmed} />
         </div>
       </div>
-      <section className="monitor-log-strip" aria-label="实时日志">
-        <Terminal size={15} aria-hidden="true" />
-        <span className="monitor-log-latest" data-anomaly={Boolean(status?.anomaly_message)}>{status?.anomaly_message || latestLog}</span>
-        <button type="button" onClick={() => setView("logs")}>展开实时日志</button>
-        <Link className="monitor-log-history-link" to={`/history/${encodeURIComponent(taskId)}?view=logs`}>完整历史日志</Link>
-      </section>
     </> : <section className="monitor-log-panel monitor-log-full" data-guide="monitor-views" aria-label="实时日志">
       <header className="monitor-panel-header"><div className="monitor-panel-title"><Terminal size={16} className="monitor-panel-icon" /><h2>{finished ? "本次日志" : "实时日志"}</h2></div>
         <Link className="monitor-log-history-link" to={`/history/${encodeURIComponent(taskId)}?view=logs`}>完整历史日志</Link></header>

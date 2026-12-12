@@ -79,6 +79,12 @@ export const SETTINGS_GROUPS: {
         kind: "boolean",
       },
       {
+        key: "dragon_hide_scrollbars",
+        label: "隐藏滚动条",
+        description: "默认使用极简细滚动条；开启后隐藏全站滚动条（仍支持滚轮与触控板滚动）。",
+        kind: "boolean",
+      },
+      {
         key: "ui_scale",
         label: "全局缩放 (%)",
         description: "设置未单独覆盖页面的默认界面缩放。",
