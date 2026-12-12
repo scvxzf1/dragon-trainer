@@ -22,6 +22,15 @@ python tasks.py lora --base_compute w8a8_jetfire \
 | `--jetfire_scope` | `main_blocks` | 在 `blocks` / `layers` / `transformer_blocks` / `single_blocks` / `double_blocks` 中选择冻结 Linear，跳过 norm、embed、time、final、head、adaln 与调制层；`mlp` 进一步只选 MLP 投影（含 MOSS-Image 的 `ffn_up_gate` / `ffn_down`）；`all` 扩展到主干之外的合格 Linear |
 | `--jetfire_backward_scale` | `fp32` | `e8m0` 可用于双向 INT8 的梯度 scale；前向 scale 按 E8M0 打包 |
 | `--jetfire_stochastic_rounding` | `false` | 仅对 `bidirectional_int8` 反向 `dY` 量化启用 Philox 随机舍入；前向 `X` 和静态 `W` 保持 RTN。TOML 用 `jetfire_stochastic_rounding = true` 启用。 |
+| `--jetfire_fused_nonlinear` | `false` | CLI/TOML 实验项（当前未接 WebUI），在 Anima、MOSS-Image 和 Krea-2 的受支持投影前融合非线性与 32×32 INT8 量化。可用 `--no-jetfire_fused_nonlinear` 显式关闭。 |
+
+### 融合非线性
+
+使用 `--base_compute w8a8_jetfire --jetfire_fused_nonlinear` 启用。模型先挂载适配器、打包冻结投影，再绑定融合路径并按原门禁编译。Anima 融合 LayerNorm、AdaLN 与 GELU，MOSS-Image 融合 RMSNorm、调制与 SiTU-GLU，Krea-2 融合 RMSNorm、调制与 SwiGLU。Krea-2 在每个原始序列切片内重新划分量化块，MOSS 打包序列按样本 ID 选取调制参数。其他模型族沿用线性层路径。
+
+冻结投影共享编码和缩放张量。仅有冻结消费者时，浮点载体保留形状与梯度，内容未初始化，禁止读取。普通或串联 LoRA 读取真实浮点激活，并在 rank-16/BF16 等条件启用 `lora_up` 加和融合快路径。需要分段计算的 FP32 LoRA 和不支持预量化的投影按原路径执行。调整投影或适配器后需要在编译前重新绑定。融合激活内部以 FP32 计算，低精度路径可能与逐算子舍入产生差异。
+
+`tests/test_jetfire_fused_nonlinear.py`（183 用例）覆盖 CPU 参考一致性与离线 `sm_86` 零 spill 检查；真机 CUDA 回归见 `tests/test_jetfire_fused_nonlinear_cuda.py`，单块对照脚本见 `scripts/quantization/bench_jetfire_fused_nonlinear.py --device cuda --family all --benchmark all`。GA102 单块微基准、三族真实 `train.py` 端到端对照及 Anima 400 步 `fused + SR` 质量验收结果见 [Wave 1–2 与融合实测](../findings/jetfire_wave12_ga102_20261212.md) §8。
 
 ## WebUI
 
@@ -50,4 +59,4 @@ CUDA_VISIBLE_DEVICES="" timeout 90 python -m pytest \
   tests/test_compat_unverified_policy.py -q
 ```
 
-GA102 验收见 [M2.3 接线实测](../findings/jetfire_m23_wiring_ga102_20261211.md)、[多族实测](../findings/jetfire_three_families_ga102_20261211.md)与 [Wave 1–2 实测](../findings/jetfire_wave12_ga102_20261212.md)（其中 Anima 2B 已完成 400 步 Dr.Relax 对照：SR 臂 48 用例留出 MSE `0.097687` 追平 BF16 `0.097693`，相对 RTN `0.098180` 修复长训停滞且步时仅增 `+0.77%`）。Z-Image / Qwen Image 2.1 完整权重冒烟，以及 Krea-2 / MOSS / Z-Image / Qwen 的 400 步 Dr.Relax 出图质量评测仍待完成，补测按 [GPU 实验规范](../../.agents/skills/gpu-experiment/SKILL.md) 保留设备快照与生成对照。
+GA102 验收见 [M2.3 接线实测](../findings/jetfire_m23_wiring_ga102_20261211.md)、[多族实测](../findings/jetfire_three_families_ga102_20261211.md)与 [Wave 1–2 与融合实测](../findings/jetfire_wave12_ga102_20261212.md)（其中 Anima 2B 已完成 400 步 Dr.Relax 四臂对照：SR 臂 48 用例留出 MSE `0.097687` 追平 BF16 `0.097693`，叠加 `--jetfire_fused_nonlinear` 后稳态步时降至 **`0.963 s/step`**、峰值显存降至 **`3.92 GiB`**、留出 MSE 达 **`0.097567`**）。Z-Image / Qwen Image 2.1 完整权重冒烟，以及 Krea-2 / MOSS / Z-Image / Qwen 的 400 步 Dr.Relax 出图质量评测仍待完成，补测按 [GPU 实验规范](../../.agents/skills/gpu-experiment/SKILL.md) 保留设备快照与生成对照。

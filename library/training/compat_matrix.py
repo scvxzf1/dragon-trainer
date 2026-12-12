@@ -441,6 +441,7 @@ _NETWORK_ARGS_PROTECTED_KEYS = frozenset({
     "caption_dropout_rate", "weighted_captions", COMPAT_UNVERIFIED_POLICY_KEY,
     "nf4_prequantized_path", "nf4_dir1", "krea2_attn_fp16",
     "jetfire_mode", "jetfire_scope", "jetfire_backward_scale", "jetfire_stochastic_rounding",
+    "jetfire_fused_nonlinear",
     "qwen_image_2_1_task", "moss_te_quantization",
 })
 
@@ -1028,12 +1029,10 @@ def _check_jetfire_compat(
         value = _get(config, key, choices[0])
         if value not in choices:
             out.error(f"invalid_{key}", key, f"Expected {' | '.join(choices)}, got {value!r}.")
-    stochastic_rounding = _get(config, "jetfire_stochastic_rounding", False)
-    if not isinstance(stochastic_rounding, bool):
-        out.error(
-            "invalid_jetfire_stochastic_rounding", "jetfire_stochastic_rounding",
-            f"Expected a boolean, got {stochastic_rounding!r}.",
-        )
+    for key in ("jetfire_stochastic_rounding", "jetfire_fused_nonlinear"):
+        value = _get(config, key, False)
+        if not isinstance(value, bool):
+            out.error(f"invalid_{key}", key, f"Expected a boolean, got {value!r}.")
     if not active:
         return
     if transfer_dtype in {"int8", "int8_linear", "i8"}:

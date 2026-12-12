@@ -273,6 +273,9 @@ class BaseLoRAModule(torch.nn.Module):
 
     def forward_with_base(self, x: torch.Tensor, org_forwarded: torch.Tensor) -> torch.Tensor:
         """Apply this adapter to a base output computed by a shared projection."""
+        return self._forward_with_base(x, org_forwarded)
+
+    def _forward_with_base(self, x, org_forwarded, *, up_add=None):
         if not self.enabled or getattr(self, "_fused", False):
             return org_forwarded
 
@@ -298,6 +301,8 @@ class BaseLoRAModule(torch.nn.Module):
                 # [B, L, out_features]: avoids two full-output fp16 temporaries
                 # and extra MulBackward0 graph state (~237 MiB saved per MLP).
                 lx = lx * (self.multiplier * scale)
+                if up_add is not None and lx.shape[:-1] == org_forwarded.shape[:-1]:
+                    return up_add(org_forwarded, lx, up_module.weight.to(work))
             lx = _chunked_up(self, lx, work, org_forwarded.dtype)
         # Cast to the base output's dtype *immediately*.  ``work`` is fp32 for a
         # fp32-master adapter, so ``lx`` is [B, L, out_features] fp32; the caller

@@ -12,6 +12,7 @@ from torch.autograd.function import once_differentiable
 
 from library.runtime.block_swap_payload import BlockSwapManagedTensor
 
+from . import jetfire_block_int8 as reference
 from ._hybrid_spec import ceil_div
 from .jetfire_block_int8 import BlockInt8Tensor, _matrix_shape, _tile_grid
 
@@ -29,6 +30,10 @@ _SWAP_CODES = "_jetfire_codes_payload"
 _SWAP_SCALE_BITS = "_jetfire_scale_bits_payload"
 _SWAP_BIAS = "_jetfire_bias_payload"
 _SWAP_BUFFERS = {"codes": _SWAP_CODES, "scale_bits": _SWAP_SCALE_BITS, "bias": _SWAP_BIAS}
+
+
+class _RequiresCUDA(ValueError):
+    """The low-level Triton entry point has no implementation on this device."""
 
 
 def _scale_dtype(scale_format: str) -> torch.dtype:
@@ -62,6 +67,9 @@ class PackedBlockInt8Matrix:
     block_size: int = _BLOCK
 
     def __post_init__(self):
+        self._check_layout()
+
+    def _check_layout(self):
         row_tiles, col_tiles = _tile_grid(self.shape, self.block_size)
         if self.block_size != _BLOCK:
             raise ValueError("Packed block size must be 32")
@@ -133,6 +141,11 @@ def _check_float(tensor: torch.Tensor, name: str):
         raise ValueError(f"{name} must be a dense BF16, FP16 or FP32 tensor")
 
 
+def _check_gemm_offsets(left_codes, right_codes, rows, columns):
+    if max(left_codes.numel(), right_codes.numel(), rows * columns) > 2**31 - 1:
+        raise ValueError("Jetfire GEMM operands and output must fit signed 32-bit element offsets")
+
+
 def triton_quantize_block_int8_2d(
     tensor: torch.Tensor, *, scale_format: str = "e8m0", check_finite: bool = False,
     stochastic_rounding: bool = False, seed: int | None = None,
@@ -144,7 +157,7 @@ def triton_quantize_block_int8_2d(
     rows, columns = _matrix_shape(shape)
     device = tensor.device
     if device.type != "cuda":
-        raise ValueError("Triton quantization requires CUDA")
+        raise _RequiresCUDA("Triton quantization requires CUDA")
     row_tiles, col_tiles = ceil_div(rows, _BLOCK), ceil_div(columns, _BLOCK)
     codes = torch.empty((row_tiles * _BLOCK, col_tiles * _BLOCK), dtype=torch.int8, device=device)
     scales = torch.empty((row_tiles, col_tiles), dtype=scale_dtype, device=device)
@@ -201,7 +214,8 @@ def triton_block_int8_matmul(
     if bias is not None:
         _check_bias(bias, columns, device)
     if device.type != "cuda":
-        raise ValueError("Triton MATMUL requires CUDA")
+        raise _RequiresCUDA("Triton MATMUL requires CUDA")
+    _check_gemm_offsets(left.codes, right.codes, rows, columns)
     out_shape = (rows, columns) if transpose_left else (*left.shape[:-1], columns)
     if not (rows and columns and inner):
         if bias is not None and not inner:
@@ -229,6 +243,31 @@ def triton_block_int8_matmul(
     return result
 
 
+def _linear_quantize(tensor, *, scale_format, **options):
+    try:
+        return triton_quantize_block_int8_2d(tensor, scale_format=scale_format, **options)
+    except _RequiresCUDA:
+        if tensor.device.type != "cpu":
+            raise
+        return pack_reference_to_triton(reference.quantize_block_int8_2d(tensor, scale_format=scale_format, **options))
+
+
+def _linear_product(left, right, *, dtype, bias=None, **transpose):
+    try:
+        return triton_block_int8_matmul(left, right, dtype=dtype, bias=bias, **transpose)
+    except _RequiresCUDA:
+        if left.codes.device.type != "cpu":
+            raise
+        return _cpu_product(left, right, dtype=dtype, bias=bias, **transpose)
+
+
+def _cpu_product(left, right, *, dtype, bias=None, **transpose):
+    output = reference.block_int8_matmul(
+        unpack_triton_to_reference(left), unpack_triton_to_reference(right), **transpose,
+    )
+    return (output if bias is None else output + bias.float()).to(dtype)
+
+
 def _dequantize_weight(codes: torch.Tensor, scales: torch.Tensor, shape: tuple[int, int]) -> torch.Tensor:
     if scales.dtype == torch.uint8:
         scales = decode_e8m0_scales_u8(scales)
@@ -238,42 +277,48 @@ def _dequantize_weight(codes: torch.Tensor, scales: torch.Tensor, shape: tuple[i
     return dense[:shape[0], :shape[1]].to(torch.bfloat16)
 
 
+def _provider_input_gradient(ctx, dy, dense=None):
+    packed = ctx.packed_weight_provider()
+    if packed.shape != ctx.weight_shape:
+        raise ValueError("Block swap provider returned a different weight shape during backward")
+    return torch.ops.dragon_jetfire.linear_backward.default(
+        dy, packed.codes, packed.scales, dense, *packed.shape, packed.scale_format,
+        ctx.mode, ctx.backward_scale_format, ctx.stochastic_rounding,
+    ).reshape(ctx.x_shape)
+
+
 def _packed_gradients(ctx, dy):
     needs_x, needs_weight = ctx.needs_input_grad[:2]
+    if needs_x and ctx.packed_weight_provider is not None:
+        return _provider_input_gradient(ctx, dy), None
     x_codes, x_scales, w_codes, w_scales = ctx.saved_tensors
     dx = dw = None
     if needs_x or needs_weight:
         rounding_options = {"stochastic_rounding": True} if ctx.stochastic_rounding else {}
-        packed_dy = triton_quantize_block_int8_2d(dy, scale_format=ctx.backward_scale_format, **rounding_options)
+        packed_dy = _linear_quantize(dy, scale_format=ctx.backward_scale_format, **rounding_options)
         if needs_x:
-            weight = (
-                ctx.packed_weight_provider() if ctx.packed_weight_provider is not None
-                else PackedBlockInt8Matrix._from_trusted(
-                    ctx.weight_shape, w_codes, w_scales, ctx.weight_scale_format,
-                )
-            )
-            dx = triton_block_int8_matmul(packed_dy, weight, dtype=ctx.x_dtype)
+            weight = PackedBlockInt8Matrix._from_trusted(ctx.weight_shape, w_codes, w_scales, ctx.weight_scale_format)
+            dx = _linear_product(packed_dy, weight, dtype=ctx.x_dtype)
             if len(ctx.x_shape) != 2:
                 dx = dx.reshape(ctx.x_shape)
         if needs_weight:
             activation = PackedBlockInt8Matrix._from_trusted(
                 ctx.x_shape, x_codes, x_scales, ctx.x_scale_format,
             )
-            dw = triton_block_int8_matmul(packed_dy, activation, transpose_left=True, dtype=ctx.weight_dtype)
+            dw = _linear_product(packed_dy, activation, transpose_left=True, dtype=ctx.weight_dtype)
     return dx, dw
 
 
 def _dense_gradients(ctx, dy):
     needs_x, needs_weight = ctx.needs_input_grad[:2]
     x, dense_weight, codes, scales = ctx.saved_tensors
+    if needs_x and ctx.packed_weight_provider is not None:
+        return _provider_input_gradient(ctx, dy, dense_weight), None
     dx = dw = None
     if (needs_x or needs_weight) and dy.dtype != torch.bfloat16:
         dy = dy.to(torch.bfloat16)
     if needs_x:
         if dense_weight is None:
-            if ctx.packed_weight_provider is not None:
-                packed = ctx.packed_weight_provider()
-                codes, scales = packed.codes, packed.scales
             dense_weight = _dequantize_weight(codes, scales, ctx.weight_shape)
         elif dense_weight.dtype != torch.bfloat16:
             dense_weight = dense_weight.to(torch.bfloat16)
@@ -321,10 +366,11 @@ class JetfireTritonLinearFunction(torch.autograd.Function):
             if weight_bf16_for_backward.shape != weight_shape or weight_bf16_for_backward.device != x.device:
                 raise ValueError("Backward weight must match the weight shape and input device")
 
-        packed_x = triton_quantize_block_int8_2d(x, scale_format=scale_format)
+        quantize = triton_quantize_block_int8_2d if packed_weight is None else _linear_quantize
+        packed_x = quantize(x, scale_format=scale_format)
         if packed_weight is None:
-            packed_weight = triton_quantize_block_int8_2d(weight, scale_format=scale_format)
-        result = triton_block_int8_matmul(packed_x, packed_weight, transpose_right=True, bias=bias, dtype=x.dtype)
+            packed_weight = quantize(weight, scale_format=scale_format)
+        result = _linear_product(packed_x, packed_weight, transpose_right=True, bias=bias, dtype=x.dtype)
         needs_x, needs_weight = ctx.needs_input_grad[:2]
         save_packed = needs_x and provider is None
         if mode == _INT8_BACKWARD:
@@ -383,9 +429,42 @@ def _resident_linear_forward(
         if weight_bf16_for_backward.shape != weight_shape or weight_bf16_for_backward.device != x.device:
             raise ValueError("Backward weight must match the weight shape and input device")
 
-    packed_x = triton_quantize_block_int8_2d(x, scale_format=scale_format)
+    packed_x = _linear_quantize(x, scale_format=scale_format)
     packed_weight = PackedBlockInt8Matrix._from_trusted(weight_shape, w_codes, w_scales, weight_scale_format)
-    return triton_block_int8_matmul(packed_x, packed_weight, transpose_right=True, bias=bias, dtype=x.dtype)
+    return _linear_product(packed_x, packed_weight, transpose_right=True, bias=bias, dtype=x.dtype)
+
+
+def _prequantized_linear_forward(
+    x_carrier: torch.Tensor, x_codes: torch.Tensor, x_scales: torch.Tensor,
+    w_codes: torch.Tensor, w_scales: torch.Tensor, bias: torch.Tensor | None,
+    weight_bf16_for_backward: torch.Tensor | None, out_features: int, in_features: int,
+    x_scale_format: str, weight_scale_format: str, mode: str, backward_scale_format: str,
+    stochastic_rounding: bool = False,
+) -> torch.Tensor:
+    _check_backward_options(mode, backward_scale_format)
+    _check_float(x_carrier, "x_carrier")
+    if x_carrier.ndim < 1 or x_carrier.shape[-1] != in_features:
+        raise ValueError("Expected x shaped (*, K) and weight shaped (N, K)")
+    weight_shape = (out_features, in_features)
+    if weight_bf16_for_backward is not None:
+        _check_float(weight_bf16_for_backward, "Backward weight")
+        if weight_bf16_for_backward.shape != weight_shape or weight_bf16_for_backward.device != x_carrier.device:
+            raise ValueError("Backward weight must match the weight shape and input device")
+    packed_x = PackedBlockInt8Matrix._from_trusted(tuple(x_carrier.shape), x_codes, x_scales, x_scale_format)
+    packed_w = PackedBlockInt8Matrix._from_trusted(weight_shape, w_codes, w_scales, weight_scale_format)
+    for payload in (packed_x, packed_w):
+        payload._check_layout()
+        if payload.codes.device != x_carrier.device:
+            raise ValueError("Payload and carrier must be on the same device")
+    if x_carrier.device.type == "cpu":
+        if bias is not None:
+            _check_bias(bias, out_features, x_carrier.device)
+        return _cpu_product(packed_x, packed_w, transpose_right=True, bias=bias, dtype=x_carrier.dtype)
+    return triton_block_int8_matmul(packed_x, packed_w, transpose_right=True, bias=bias, dtype=x_carrier.dtype)
+
+
+def _prequantized_linear_forward_fake(x_carrier, x_codes, x_scales, *args):
+    return _resident_linear_forward_fake(x_carrier, *args)
 
 
 def _resident_linear_forward_fake(
@@ -403,13 +482,23 @@ def _resident_linear_backward(
     stochastic_rounding: bool = False,
 ) -> torch.Tensor:
     weight_shape = (out_features, in_features)
+    _check_backward_options(mode, backward_scale_format)
+    _check_float(grad_output, "grad_output")
+    if not grad_output.ndim or grad_output.shape[-1] != out_features:
+        raise ValueError("Expected grad_output shaped (*, out_features)")
+    if mode == _INT8_BACKWARD or weight_bf16_for_backward is None:
+        if w_codes is None or w_scales is None or w_codes.device != grad_output.device:
+            raise ValueError("Expected packed backward weight on the gradient device")
+        packed_weight = PackedBlockInt8Matrix._from_trusted(weight_shape, w_codes, w_scales, weight_scale_format)
+        packed_weight._check_layout()
+    elif weight_bf16_for_backward.shape != weight_shape or weight_bf16_for_backward.device != grad_output.device:
+        raise ValueError("Backward weight must match the weight shape and gradient device")
     dy = grad_output if grad_output.ndim == 2 else grad_output.reshape(_matrix_shape(tuple(grad_output.shape)))
     with torch.autocast(device_type=dy.device.type, enabled=False):
         if mode == _INT8_BACKWARD:
             rounding_options = {"stochastic_rounding": True} if stochastic_rounding else {}
-            packed_dy = triton_quantize_block_int8_2d(dy, scale_format=backward_scale_format, **rounding_options)
-            packed_weight = PackedBlockInt8Matrix._from_trusted(weight_shape, w_codes, w_scales, weight_scale_format)
-            dx = triton_block_int8_matmul(packed_dy, packed_weight, dtype=dy.dtype)
+            packed_dy = _linear_quantize(dy, scale_format=backward_scale_format, **rounding_options)
+            dx = _linear_product(packed_dy, packed_weight, dtype=dy.dtype)
         else:
             dense_weight = weight_bf16_for_backward
             if dense_weight is None:
@@ -444,14 +533,40 @@ def _resident_linear_setup_context(ctx, inputs, output):
     ctx.stochastic_rounding = stochastic_rounding
 
 
+def _resident_dx(ctx, grad_output, backward):
+    if not ctx.needs_input_grad[0]:
+        return None
+    return backward(
+        grad_output, *ctx.saved_tensors, *ctx.weight_shape,
+        ctx.weight_scale_format, ctx.mode, ctx.backward_scale_format, ctx.stochastic_rounding,
+    )
+
+
 def _resident_linear_autograd(ctx, grad_output):
-    dx = None
-    if ctx.needs_input_grad[0]:
-        dx = torch.ops.dragon_jetfire.linear_backward.default(
-            grad_output, *ctx.saved_tensors, *ctx.weight_shape,
-            ctx.weight_scale_format, ctx.mode, ctx.backward_scale_format, ctx.stochastic_rounding,
-        )
+    dx = _resident_dx(ctx, grad_output, torch.ops.dragon_jetfire.linear_backward.default)
     return (dx,) + (None,) * 11
+
+
+def _prequantized_setup_context(ctx, inputs, output):
+    _resident_linear_setup_context(ctx, (inputs[0], *inputs[3:]), output)
+
+
+def _prequantized_autograd(ctx, grad_output):
+    return _resident_linear_autograd(ctx, grad_output) + (None, None)
+
+
+class _CudaPrequantizedLinear(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, *inputs):
+        result = _prequantized_linear_forward(*inputs)
+        _prequantized_setup_context(ctx, inputs, result)
+        return result
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_output):
+        dx = _resident_dx(ctx, grad_output, _resident_linear_backward)
+        return (dx,) + (None,) * 13
 
 
 if not hasattr(torch.ops.dragon_jetfire, "linear_backward"):
@@ -466,6 +581,65 @@ if not hasattr(torch.ops.dragon_jetfire, "linear_forward"):
     )
     _forward_op.register_fake(_resident_linear_forward_fake)
     _forward_op.register_autograd(_resident_linear_autograd, setup_context=_resident_linear_setup_context)
+
+
+if not hasattr(torch.ops.dragon_jetfire, "prequantized_linear_forward"):
+    _prequantized_op = torch.library.custom_op(
+        "dragon_jetfire::prequantized_linear_forward", _prequantized_linear_forward, mutates_args=(),
+    )
+    _prequantized_op.register_fake(_prequantized_linear_forward_fake)
+    _prequantized_op.register_autograd(_prequantized_autograd, setup_context=_prequantized_setup_context)
+
+
+class _JetfirePreQuantizedBlockSwapFn(torch.autograd.Function):
+    """Reacquire the frozen slot after the backward wait, never retain its views."""
+
+    @staticmethod
+    def forward(ctx, carrier, codes, scales, bias, provider, dense, x_format, mode, backward_format, stochastic):
+        packed = provider()
+        ctx.packed_weight_provider = provider
+        ctx.mode, ctx.backward_scale_format = mode, backward_format
+        ctx.stochastic_rounding = stochastic
+        ctx.x_shape, ctx.weight_shape = tuple(carrier.shape), packed.shape
+        ctx.x_dtype = carrier.dtype
+        ctx.save_for_backward(None, dense if mode == _DENSE_BACKWARD else None, None, None)
+        return torch.ops.dragon_jetfire.prequantized_linear_forward.default(
+            carrier, codes, scales, packed.codes, packed.scales, bias, dense, *packed.shape,
+            x_format, packed.scale_format, mode, backward_format, stochastic,
+        )
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_output):
+        dy = grad_output.reshape(_matrix_shape(tuple(grad_output.shape)))
+        gradients = _packed_gradients if ctx.mode == _INT8_BACKWARD else _dense_gradients
+        dx, _ = gradients(ctx, dy)
+        return (dx,) + (None,) * 9
+
+
+def jetfire_triton_prequantized_linear(
+    x_carrier: torch.Tensor, x_codes: torch.Tensor, x_scales: torch.Tensor,
+    bias: torch.Tensor | None = None, *, x_scale_format: str = "e8m0",
+    prequantized_weight: PackedBlockInt8Matrix | Callable[[], PackedBlockInt8Matrix],
+    weight_bf16_for_backward: torch.Tensor | None = None, mode: str = _DENSE_BACKWARD,
+    backward_scale_format: str = "fp32", stochastic_rounding: bool = False,
+) -> torch.Tensor:
+    """Multiply existing 32×32 codes. Only the carrier receives a gradient."""
+    packed = prequantized_weight
+    if callable(packed):
+        return _JetfirePreQuantizedBlockSwapFn.apply(
+            x_carrier, x_codes, x_scales, bias, packed, weight_bf16_for_backward,
+            x_scale_format, mode, backward_scale_format, stochastic_rounding,
+        )
+    if not isinstance(packed, PackedBlockInt8Matrix) or len(packed.shape) != 2:
+        raise ValueError("Prequantized linear requires a frozen packed matrix")
+    args = (
+        x_carrier, x_codes, x_scales, packed.codes, packed.scales, bias, weight_bf16_for_backward,
+        *packed.shape, x_scale_format, packed.scale_format, mode, backward_scale_format, stochastic_rounding,
+    )
+    if x_carrier.is_cuda and type(x_carrier) is torch.Tensor and not torch.compiler.is_compiling():
+        return _CudaPrequantizedLinear.apply(*args)
+    return torch.ops.dragon_jetfire.prequantized_linear_forward.default(*args)
 
 
 def jetfire_triton_linear(
@@ -537,7 +711,7 @@ class JetfireTritonLinear(torch.nn.Module):
             self.compute_dtype = weight.dtype
         else:
             if packed is None:
-                packed = triton_quantize_block_int8_2d(weight, scale_format=scale_format)
+                packed = _linear_quantize(weight, scale_format=scale_format)
             self.register_parameter("weight", None)
             bias = bias.detach() if bias is not None else None
             scale_bits = packed.scales.view(torch.int32) if packed.scale_format == "fp32" else packed.scales
@@ -571,6 +745,19 @@ class JetfireTritonLinear(torch.nn.Module):
     @property
     def packed_weight(self) -> PackedBlockInt8Matrix | None:
         return self._pack() if self.weight is None else None
+
+    def forward_prequantized(self, x_carrier, x_codes, x_scales, x_scale_format):
+        if self.weight is not None:
+            raise ValueError("Prequantized linear requires a frozen packed weight")
+        device = x_carrier.device
+        bias, dense = self.bias, self.weight_bf16_for_backward
+        return jetfire_triton_prequantized_linear(
+            x_carrier, x_codes, x_scales, bias.to(device) if bias is not None and bias.device != device else bias,
+            x_scale_format=x_scale_format, prequantized_weight=_packed_for_input(self, self._pack, device),
+            weight_bf16_for_backward=dense.to(device) if dense is not None and dense.device != device else dense,
+            mode=self.mode, backward_scale_format=self.backward_scale_format,
+            stochastic_rounding=self.stochastic_rounding,
+        )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         weight, bias, backward_weight = self.weight, self.bias, self.weight_bf16_for_backward

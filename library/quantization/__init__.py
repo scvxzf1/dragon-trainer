@@ -26,6 +26,7 @@ __all__ = [
     'HybridQuantPlan',
     'HybridWeightSource',
     'JetfireApplySummary',
+    'JetfireFusedNonlinearSummary',
     'JetfireLinearFunction',
     'JetfireReplaceSummary',
     'JetfireTritonLinear',
@@ -37,6 +38,7 @@ __all__ = [
     'QtipTrellisTensor',
     'QtipTritonLinear',
     'apply_jetfire_to_training_model',
+    'apply_jetfire_fused_nonlinear',
     'apply_qtip_aqlora_to_model',
     'block_int8_matmul',
     'build_hybrid_manifest',
@@ -48,11 +50,16 @@ __all__ = [
     'estimate_block_int8_bytes',
     'estimate_qtip_bytes',
     'estimate_weight_bytes',
+    'fused_gelu_quantize_block_int8_2d',
+    'fused_norm_mod_quantize_block_int8_2d',
+    'fused_situ_glu_quantize_block_int8_2d',
+    'fused_swiglu_quantize_block_int8_2d',
     'inspect_hybrid_manifest',
     'inspect_mixed_nf4',
     'is_attention_projection',
     'jetfire_linear',
     'jetfire_triton_linear',
+    'jetfire_triton_prequantized_linear',
     'load_mixed_nf4_into',
     'pack_reference_to_triton',
     'plan_aqlora_mixed_nf4',
@@ -97,7 +104,13 @@ def __getattr__(name):
         return getattr(import_module('.jetfire_runtime', __name__), name)
     if name in {'JetfireApplySummary', 'apply_jetfire_to_training_model'}:
         return getattr(import_module('.jetfire_wiring', __name__), name)
+    if name in {'JetfireFusedNonlinearSummary', 'apply_jetfire_fused_nonlinear'}:
+        return getattr(import_module('.jetfire_fused_wiring', __name__), name)
+    if name in {'fused_gelu_quantize_block_int8_2d', 'fused_swiglu_quantize_block_int8_2d',
+                'fused_situ_glu_quantize_block_int8_2d', 'fused_norm_mod_quantize_block_int8_2d'}:
+        return getattr(import_module('.jetfire_fused_nonlinear', __name__), name)
     if name in {'JetfireTritonLinear', 'JetfireTritonLinearFunction', 'PackedBlockInt8Matrix',
+                'jetfire_triton_prequantized_linear',
                 'decode_e8m0_scales_u8', 'jetfire_triton_linear', 'pack_reference_to_triton',
                 'triton_block_int8_matmul', 'triton_quantize_block_int8_2d', 'unpack_triton_to_reference'}:
         return getattr(import_module('.jetfire_triton', __name__), name)

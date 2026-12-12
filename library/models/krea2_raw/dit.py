@@ -289,17 +289,20 @@ class SwiGLU(torch.nn.Module):
         # enable/disable toggles this too.
         self.gradient_checkpointing = False
 
-    def _mlp_chunk(self, hidden: Tensor) -> Tensor:
+    def _mlp_chunk(self, hidden: Tensor, jetfire_norm=None) -> Tensor:
         # Pin the dtype at the chunk entry.  With chunk(2) a fp16 gate/up output
         # is 2176*16384*2 = 68 MiB, while fp32 is 136 MiB -- the exact size the
         # backward OOM asked for, i.e. the chunk math was running in fp32.
         compute_dtype = getattr(self.gate, "compute_dtype", None)
         if compute_dtype is None:
             compute_dtype = self.gate.weight.dtype
+        if jetfire_norm is not None or getattr(self, "_jetfire_fused_enabled", False):
+            from library.quantization.jetfire_fused_wiring import krea_mlp_chunk
+            return krea_mlp_chunk(self, hidden, jetfire_norm, compute_dtype)
         hidden = hidden.to(compute_dtype)
         return self.down(F.silu(self.gate(hidden)) * self.up(hidden))
 
-    def forward(self, x: Tensor) -> Tensor:
+    def forward(self, x: Tensor, jetfire_norm=None) -> Tensor:
         # The MLP is token-independent along the sequence dim, so under gradient
         # checkpointing we split the sequence and run *complete* MLPs per chunk,
         # concatenating only the projected 6144-dim result.
@@ -329,13 +332,13 @@ class SwiGLU(torch.nn.Module):
         # applied on *both* branches so the req=False precompute pass never
         # materialises the whole 4352-long sequence either.
         if _PP_SIMPLIFY:
-            return self._mlp_chunk(x)
+            return self._mlp_chunk(x, jetfire_norm)
         chunks = x.chunk(_PP_MLP_CHUNKS, dim=-2)
         if not checkpointing:
-            return torch.cat([self._mlp_chunk(chunk) for chunk in chunks], dim=-2)
+            return torch.cat([self._mlp_chunk(chunk, jetfire_norm) for chunk in chunks], dim=-2)
         return torch.cat(
             [
-                torch_checkpoint(self._mlp_chunk, chunk, use_reentrant=False)
+                torch_checkpoint(self._mlp_chunk, chunk, jetfire_norm, use_reentrant=False)
                 for chunk in chunks
             ],
             dim=-2,
@@ -364,13 +367,17 @@ class Attention(torch.nn.Module):
         self.gradient_checkpointing = True
 
     def forward(
-        self, qkv: Tensor, freqs: Tensor | None = None, mask: Tensor | None = None
+        self, qkv: Tensor, freqs: Tensor | None = None, mask: Tensor | None = None, jetfire_norm=None
     ) -> Tensor:
         def _prepare(
             inp: Tensor, freqs_slice: Tensor | None
         ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
             """Q/K/V preparation for one sequence slice (per-token exact)."""
-            q, k, v, gate = self.wq(inp), self.wk(inp), self.wv(inp), self.gate(inp)
+            if jetfire_norm is not None:
+                from library.quantization.jetfire_fused_wiring import krea_norm_chunk
+                q, k, v, gate = krea_norm_chunk(inp, jetfire_norm, (self.wq, self.wk, self.wv, self.gate), inp.dtype)
+            else:
+                q, k, v, gate = self.wq(inp), self.wk(inp), self.wv(inp), self.gate(inp)
             q, k, v = (
                 rearrange(q, "B L (H D) -> B H L D", H=self.heads),
                 rearrange(k, "B L (H D) -> B H L D", H=self.kvheads),
@@ -394,7 +401,9 @@ class Attention(torch.nn.Module):
             not _PP_SIMPLIFY
             and self.training
             and torch.is_grad_enabled()
-            and qkv.requires_grad
+            and (qkv.requires_grad or (jetfire_norm is not None and any(
+                value.requires_grad for value in (jetfire_norm[0], jetfire_norm[2], jetfire_norm[3])
+            )))
             and seq % 4 == 0
             and seq >= 2048
             and getattr(self, "gradient_checkpointing", True)
@@ -575,8 +584,14 @@ class SingleStreamBlock(nn.Module):
         compute_dtype = x.dtype
         modulation = tuple(value.to(compute_dtype) for value in self.mod(vec))
         prescale, preshift, pregate, postscale, postshift, postgate = modulation
+        fused = getattr(self, "_jetfire_fused_enabled", False)
+        if fused:
+            from library.quantization.jetfire_fused_wiring import krea_norm_args
 
         def _attn_step(hidden: Tensor) -> Tensor:
+            if fused and self._jetfire_qkv_ok:
+                args = krea_norm_args(self, self.prenorm, prescale, preshift, "qkv")
+                return self.attn(hidden, freqs, mask, jetfire_norm=args).to(compute_dtype)
             attn_input = ((1 + prescale) * self.prenorm(hidden) + preshift).to(
                 compute_dtype
             )
@@ -609,6 +624,9 @@ class SingleStreamBlock(nn.Module):
         else:
             attn_output = _attn_step(x)
         x = x + pregate * attn_output
+        if fused and self._jetfire_mlp_ok:
+            args = krea_norm_args(self, self.postnorm, postscale, postshift, "mlp")
+            return x + postgate * self.mlp(x, jetfire_norm=args).to(compute_dtype)
         mlp_input = ((1 + postscale) * self.postnorm(x) + postshift).to(
             compute_dtype
         )
