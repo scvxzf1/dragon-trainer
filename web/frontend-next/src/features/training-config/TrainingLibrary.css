@@ -556,13 +556,14 @@
     padding: 0 6px 6px;
     gap: 4px 6px;
   }
-  .training-config-library > .training-library-actions button {
+  .training-config-library > .training-library-actions button:not([role="switch"]) {
     padding: 4px 7px;
     font-size: 11.5px;
   }
   .training-library-management-toggle {
-    gap: 4px;
+    gap: 5px;
     font-size: 11px;
+    white-space: nowrap;
   }
   .training-library-tabs {
     padding: 5px 6px 4px;
