@@ -507,10 +507,14 @@ class TrainingBootstrap:
         )
         logger.info(
             "[jetfire] mode=%s scope=%s scale_format=%s backward_scale_format=%s "
-            "lora_patched=%d module_replaced=%d skipped=%d freed_base_bytes=%d packed_bytes=%d",
+            "lora_patched=%d module_replaced=%d skipped=%d freed_base_bytes=%d packed_bytes=%d "
+            "stochastic_rounding=%s fused_nonlinear=%s fused_modules=%d fused_producers=%d fused_write_fp=%d",
             summary.mode, summary.scope, summary.scale_format, summary.backward_scale_format,
             summary.lora_patched, summary.module_replaced, summary.skipped,
             summary.freed_base_bytes, summary.packed_bytes,
+            bool(getattr(args, "jetfire_stochastic_rounding", False)),
+            bool(getattr(args, "jetfire_fused_nonlinear", False)),
+            summary.fused_nonlinear_modules, summary.fused_nonlinear_producers, summary.fused_nonlinear_write_fp,
         )
         return True
 

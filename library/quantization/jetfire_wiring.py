@@ -54,6 +54,9 @@ class JetfireApplySummary:
     scope: str
     scale_format: str
     backward_scale_format: str
+    fused_nonlinear_modules: int = 0
+    fused_nonlinear_producers: int = 0
+    fused_nonlinear_write_fp: int = 0
 
 
 def _in_scope(name: str, scope: str) -> bool:
@@ -231,8 +234,7 @@ def apply_jetfire_to_training_model(
         backward_scale_format=backward_scale_format, min_features=min_features, pack_device=pack_device,
         stochastic_rounding=stochastic_rounding,
     )
-    if fused_nonlinear:
-        apply_jetfire_fused_nonlinear(unet, scale_format=scale_format)
+    fused_summary = apply_jetfire_fused_nonlinear(unet, scale_format=scale_format) if fused_nonlinear else None
     return JetfireApplySummary(
         lora_patched=lora_patched,
         module_replaced=replaced.converted,
@@ -243,4 +245,7 @@ def apply_jetfire_to_training_model(
         scope=scope,
         scale_format=scale_format,
         backward_scale_format=backward_scale_format,
+        fused_nonlinear_modules=fused_summary.enabled_modules if fused_summary is not None else 0,
+        fused_nonlinear_producers=fused_summary.fused_producers if fused_summary is not None else 0,
+        fused_nonlinear_write_fp=fused_summary.write_fp_producers if fused_summary is not None else 0,
     )

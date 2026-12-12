@@ -307,7 +307,7 @@ export const FIELD_HELP_RESOURCES_ZH = {
       { text: 'qwen_fused_projections 仅支持 base_compute=bf16，不能与 Jetfire 同用。', families: ['qwen_image_2_1'] },
       { text: 'Z-Image 和 MOSS-Image 仍不支持 torch_compile。', families: ['z_image', 'moss_image'] },
     ],
-    relatedKeys: ['mixed_precision', 'convrot_scope', 'jetfire_mode', 'jetfire_scope', 'jetfire_backward_scale', 'jetfire_stochastic_rounding', 'block_swap_transfer_dtype', 'torch_compile'],
+    relatedKeys: ['mixed_precision', 'convrot_scope', 'jetfire_mode', 'jetfire_scope', 'jetfire_backward_scale', 'jetfire_stochastic_rounding', 'jetfire_fused_nonlinear', 'block_swap_transfer_dtype', 'torch_compile'],
   },
   jetfire_mode: {
     version: 2,
@@ -321,7 +321,7 @@ export const FIELD_HELP_RESOURCES_ZH = {
       'BF16 反向仍使用量化载荷恢复的权重，不等同于原始 BF16 底模。',
     ],
     constraints: ['仅在 W8A8 Jetfire 底模计算路径下生效。'],
-    relatedKeys: ['base_compute', 'jetfire_backward_scale', 'jetfire_stochastic_rounding'],
+    relatedKeys: ['base_compute', 'jetfire_backward_scale', 'jetfire_stochastic_rounding', 'jetfire_fused_nonlinear'],
   },
   jetfire_scope: {
     version: 2,
@@ -357,7 +357,17 @@ export const FIELD_HELP_RESOURCES_ZH = {
       '仅在 jetfire_mode=bidirectional_int8 时生效，BF16 反向模式忽略此项。',
       '前向激活与静态权重仍使用 RTN（舍入到最近值）。',
     ],
-    relatedKeys: ['base_compute', 'jetfire_mode', 'jetfire_backward_scale'],
+    relatedKeys: ['base_compute', 'jetfire_mode', 'jetfire_backward_scale', 'jetfire_fused_nonlinear'],
+  },
+  jetfire_fused_nonlinear: {
+    version: 2,
+    summary: '在 Anima、MOSS-Image 与 Krea-2 中将归一化/调制与 MLP 激活直接融合产出 32×32 Block-INT8，省略中间 BF16 往返（默认关闭）。',
+    recommendation: '使用这三族跑 W8A8 Jetfire 时推荐开启（Anima 推荐搭配反向随机舍入）：Anima 2B 400 步 Dr.Relax 实测稳态 0.963 s/step（比 BF16 快 18.3%、比未融合 SR 再快 14.9%）、峰值显存 3.92 GiB（-23.0%）、留出 MSE 0.097567（四臂最低）；MOSS-1024 叠 Fusion 2.113 s/step、Krea-2 13B 8.599 s/step（+3.88%）。',
+    constraints: [
+      '仅对 Anima、MOSS-Image 与 Krea-2 生效；Z-Image 与 Qwen-Image 2.1 保持线性层路径。',
+      '两种 jetfire_mode（bidirectional_int8 与 forward_int8_backward_bf16）均可用；rank-16 BF16 LoRA 同步启用融合上投影累加。',
+    ],
+    relatedKeys: ['base_compute', 'jetfire_mode', 'jetfire_stochastic_rounding', 'torch_compile'],
   },
   convrot_group_size: {
     version: 2,

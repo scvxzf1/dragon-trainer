@@ -202,6 +202,10 @@ FIELD_HELP: dict[str, dict[str, str]] = {
         "en": "[Experimental] Use stateless Philox stochastic rounding for dY quantization in bidirectional INT8 Jetfire only. Default off; forward activations and static weights still use round-to-nearest.",
         "ko": "[실험적] 양방향 INT8 Jetfire의 dY 양자화에만 상태 없는 Philox 확률적 반올림을 사용합니다. 기본값은 꺼짐이며, 순전파 활성값과 정적 가중치는 최근접 반올림을 유지합니다.",
     },
+    "jetfire_fused_nonlinear": {
+        "en": "[Experimental] Fuse supported normalization/modulation and MLP activations directly into 32x32 block-INT8 inputs on Anima, MOSS-Image, and Krea-2 (default off; unsupported families keep the linear path).",
+        "ko": "[실험적] Anima, MOSS-Image, Krea-2에서 지원되는 정규화/변조 및 MLP 활성 함수를 32x32 블록 INT8 입력으로 직접 융합합니다(기본값 꺼짐; 미지원 모델군은 선형 레이어 경로를 유지합니다).",
+    },
     "nf4_dir1": {
         "en": "[Experimental] Run the NF4 Linear inner GEMM in fp16 with per-layer frexp/ldexp rescaling. Only meaningful with base_compute=nf4, and only beneficial on GPUs without native bf16 tensor cores (sm70/sm75); enabling it on sm80+ raises. compute_dtype stays bfloat16.",
         "ko": "[실험적] NF4 Linear 내부 GEMM을 fp16으로 실행하고 레이어별 frexp/ldexp 스케일링을 적용합니다. base_compute=nf4에서만 의미가 있고, bf16 텐서 코어가 없는 GPU(sm70/sm75)에서만 이득이 있습니다. sm80+에서 켜면 오류가 발생합니다. compute_dtype은 bfloat16으로 유지됩니다.",
@@ -479,6 +483,7 @@ FORM_GROUPS = {
         "jetfire_scope",
         "jetfire_backward_scale",
         "jetfire_stochastic_rounding",
+        "jetfire_fused_nonlinear",
         "convrot_group_size",
         "convrot_scope",
         "convrot_hadamard",

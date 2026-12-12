@@ -21,8 +21,13 @@ const jetfireSelectFields = [
   ["jetfire_scope", ["main_blocks", "mlp", "all"]],
   ["jetfire_backward_scale", ["fp32", "e8m0"]],
 ] as const;
-const jetfireFieldKeys = [...jetfireSelectFields.map(([key]) => key), "jetfire_stochastic_rounding"];
+const jetfireFieldKeys = [
+  ...jetfireSelectFields.map(([key]) => key),
+  "jetfire_stochastic_rounding",
+  "jetfire_fused_nonlinear",
+];
 const jetfireBackwardFields = new Set(["jetfire_backward_scale", "jetfire_stochastic_rounding"]);
+const jetfireAlwaysModeFields = ["jetfire_mode", "jetfire_scope", "jetfire_fused_nonlinear"];
 
 it.each(jetfireSelectFields)("registers %s as a Jetfire child select with CLI-aligned defaults", (key, options) => {
   const field = fieldsForConfig({}).find((candidate) => candidate.key === key);
@@ -30,6 +35,33 @@ it.each(jetfireSelectFields)("registers %s as a Jetfire child select with CLI-al
   expect(Object.keys(field?.optionLabels ?? {})).toEqual(options);
   expect(displayConfigValue(key, {})).toBe(options[0]);
   expect(FIELD_HELP_SUMMARY_ZH[key]).toBeTruthy();
+});
+
+it("registers Jetfire fused nonlinear as a boolean switch gated by supported families", () => {
+  const key = "jetfire_fused_nonlinear";
+  const field = fieldsForConfig({}).find((candidate) => candidate.key === key);
+  expect(field).toMatchObject({
+    kind: "boolean", group: "resources", label: "Jetfire 融合非线性 (Norm/激活→INT8)",
+  });
+  expect(displayConfigValue(key, {})).toBe(false);
+  expect(prepareConfigPatch({ [key]: true }, {})).toEqual({ [key]: true });
+  expect(prepareConfigPatch({ [key]: false }, { [key]: true })).toEqual({ [key]: false });
+  expect(FIELD_HELP_SUMMARY_ZH[key]).toContain("32×32 Block-INT8");
+
+  for (const modelFamily of ["z_image", "qwen_image_2_1"]) {
+    const values = { model_family: modelFamily, base_compute: "w8a8_jetfire" };
+    const context = { values, modelFamily, baseCompute: "w8a8_jetfire", method: "lora" };
+    expect(configFieldDisclosure(key, context)).toMatchObject({
+      visible: false, code: "jetfire-fused-family",
+    });
+    expect(configFieldAvailability(key, context)).toMatchObject({
+      enabled: false, code: "jetfire-fused-family",
+    });
+  }
+  for (const modelFamily of ["anima", "moss_image", "krea2_raw"]) {
+    const values = { model_family: modelFamily, base_compute: "w8a8_jetfire" };
+    expect(fieldAvailability(key, values, "lora")).toMatchObject({ visible: true, enabled: true });
+  }
 });
 
 it("registers Jetfire stochastic rounding as a boolean switch that defaults off", () => {
@@ -83,7 +115,7 @@ it.each(["w8a8_jetfire", "jetfire"])("hides INT8 backward controls in BF16 backw
     expect(configFieldAvailability(key, context)).toMatchObject({ ...inactive, enabled: false });
     expect(fieldAvailability(key, values, "lora")).toMatchObject({ ...inactive, visible: false, enabled: false });
   }
-  for (const key of ["jetfire_mode", "jetfire_scope"]) {
+  for (const key of jetfireAlwaysModeFields) {
     expect(fieldAvailability(key, values, "lora")).toMatchObject({ visible: true, enabled: true });
   }
 });
