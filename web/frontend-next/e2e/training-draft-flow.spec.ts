@@ -281,8 +281,8 @@ test("training configuration 409 preserves the draft until an explicit reload ad
   expect(mocks.patchBodies).toHaveLength(1);
   expect(mocks.patchBodies[0]).toMatchObject({ revision: "server-v1", values: { output_name: "local-draft" } });
 
-  page.once("dialog", (dialog) => dialog.accept());
   await page.getByRole("button", { name: "重新加载配置", exact: true }).click();
+  await page.getByRole("dialog", { name: "重新加载配置？" }).getByRole("button", { name: "放弃并重新加载" }).click();
   await expect(output).toHaveValue("server-revision");
   await expect(page.getByText("已同步", { exact: true })).toBeVisible();
   expect(mocks.patchBodies).toHaveLength(1);

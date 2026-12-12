@@ -7,6 +7,7 @@ import type {
   DatasetRow,
 } from "../dataset-editor/types";
 import { TrainingDatasetSubset } from "./TrainingDatasetSubset";
+import { useAppDialog } from "../../components/app-dialog/AppDialogContext";
 
 export type DatasetEditorStatus = { dirty: boolean; busy: boolean };
 type RowDraft = { id: number; origin: number | null; row: DatasetRow };
@@ -23,6 +24,7 @@ const draftRows = (rows: DatasetRow[]): RowDraft[] =>
   }));
 
 export function TrainingDatasetEditor({ preset, onStatus, onChoose }: Props) {
+  const { confirm } = useAppDialog();
   const client = useQueryClient();
   const [baseline, setBaseline] = useState(preset);
   const [rows, setRows] = useState(() => draftRows(preset.datasets));
@@ -85,12 +87,14 @@ export function TrainingDatasetEditor({ preset, onStatus, onChoose }: Props) {
       ),
     );
   }
-  function saveChanges() {
+  async function saveChanges() {
     if (saving.current || !valid || baseline.readonly) return;
     if (
-      !window.confirm(
-        "保存将更新此共享数据集蓝图，引用它的其他训练配置也会使用新参数。确认保存？",
-      )
+      !(await confirm({
+        title: "保存共享数据集蓝图？",
+        message: "保存将更新此共享数据集蓝图，引用它的其他训练配置也会使用新参数。确认保存？",
+        confirmLabel: "确认保存",
+      }))
     )
       return;
     saving.current = true;
@@ -162,14 +166,17 @@ export function TrainingDatasetEditor({ preset, onStatus, onChoose }: Props) {
             }
             onChange={(patch) => update(item.id, patch)}
             onRemove={() => {
-              if (
-                window.confirm(
-                  `移除子集 ${index + 1}？图片和缓存文件不会删除。`,
-                )
-              )
-                setRows((current) =>
-                  current.filter((row) => row.id !== item.id),
-                );
+              void confirm({
+                title: "移除子集？",
+                message: `移除子集 ${index + 1}？图片和缓存文件不会删除。`,
+                confirmLabel: "移除子集",
+                danger: true,
+              }).then((ok) => {
+                if (ok)
+                  setRows((current) =>
+                    current.filter((row) => row.id !== item.id),
+                  );
+              });
             }}
           />
         ))}

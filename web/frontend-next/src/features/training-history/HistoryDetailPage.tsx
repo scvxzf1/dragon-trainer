@@ -38,7 +38,7 @@ export function HistoryDetailPage({ taskId: embeddedTaskId, onBack }: { taskId?:
   const task = query.data?.task;
   return <div className="history-detail-shell">
     <main className="history-detail-page" data-view={tab}>
-      <header className="history-detail-header">
+      <header className="history-detail-header" data-guide="history-detail">
         <div>
           {embedded ? <button type="button" className="history-back" onClick={onBack}>返回当前监控</button>
             : <Link to={`/history${listSearch ? `?${listSearch}` : ""}`} className="history-back">返回历史</Link>}
@@ -55,7 +55,7 @@ export function HistoryDetailPage({ taskId: embeddedTaskId, onBack }: { taskId?:
           {!embedded && task.job === "training" && <HistoryNewTraining key={taskId} detail={query.data!} disabled={Boolean(query.error)} />}
         </div>}
       </header>
-      <nav className="page-tabs" aria-label="历史详情视图">
+      <nav className="page-tabs" data-guide="history-views" aria-label="历史详情视图">
         {VIEWS.map(([key, label]) => {
           if (embedded) return <button key={key} type="button" aria-pressed={tab === key} onClick={() => setLocalTab(key)}>{label}</button>;
           const next = new URLSearchParams(params);

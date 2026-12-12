@@ -177,6 +177,7 @@ export function SortableDatasetSubset({
             <button
               type="button"
               className="dataset-workbench-button"
+              data-guide={index === 0 ? "dataset-images" : undefined}
               aria-label={`打开子集 ${index + 1} 图片工作台`}
               title={workbenchDisabled ? '请先保存当前预设，并确保没有未保存修改' : '进入图片预览、手动蒙版与打标工作台'}
               disabled={workbenchDisabled}

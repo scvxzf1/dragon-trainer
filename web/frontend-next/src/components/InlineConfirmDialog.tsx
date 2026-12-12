@@ -5,18 +5,22 @@ export function InlineConfirmDialog({
   title = "请确认操作",
   message,
   confirmLabel = "确定",
+  cancelLabel = "取消",
   danger = false,
   busy = false,
   confirmDisabled = false,
+  backdropClassName,
   onConfirm,
   onCancel,
 }: {
   title?: string;
   message: string;
   confirmLabel?: string;
+  cancelLabel?: string;
   danger?: boolean;
   busy?: boolean;
   confirmDisabled?: boolean;
+  backdropClassName?: string;
   onConfirm: () => void | Promise<unknown>;
   onCancel: () => void;
 }) {
@@ -63,6 +67,7 @@ export function InlineConfirmDialog({
       }}
       busy={isBusy}
       initialFocusRef={cancelFocusRef}
+      backdropClassName={backdropClassName}
     >
       <div className="inline-confirm-body">
         <p>{message}</p>
@@ -75,7 +80,7 @@ export function InlineConfirmDialog({
             }}
             aria-disabled={isBusy}
           >
-            取消
+            {cancelLabel}
           </button>
           <button
             type="button"

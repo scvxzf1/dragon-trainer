@@ -52,7 +52,7 @@ export function TrainingEditor({
 
   return (
     <div className="training-editor-column" data-editor-view={view}>
-      <div className="training-editor-topbar">
+      <div className="training-editor-topbar" data-guide="training-stages">
         <TrainingStageNav
           view={view}
           activeStage={activeStage}

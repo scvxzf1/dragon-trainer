@@ -234,7 +234,7 @@ export function QueuePage() {
         document.body,
       )}
       <main className="queue-page" inert={Boolean(pendingConfirm)}>
-        <header className="queue-header">
+        <header className="queue-header" data-guide="queue-header">
           <div>
             <p className="eyebrow">TRAINING QUEUE</p>
             <h1>训练队列</h1>
@@ -293,7 +293,7 @@ export function QueuePage() {
           </section>
         ) : null}
         {snapshot ? <>
-        <section className="queue-stats" aria-label="队列统计">
+        <section className="queue-stats" data-guide="queue-stats" aria-label="队列统计">
           <StatButton
             label="待处理"
             value={(summary.queued || 0) + (summary.running || 0) + (summary.error || 0)}
@@ -347,7 +347,7 @@ export function QueuePage() {
         </section>
 
         <div className="queue-layout">
-          <section className="queue-worklist">
+          <section className="queue-worklist" data-guide="queue-list">
             <header>
               <div>
                 <span className="eyebrow">任务列表</span>

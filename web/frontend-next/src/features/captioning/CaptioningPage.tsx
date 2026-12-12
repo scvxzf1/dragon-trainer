@@ -57,7 +57,7 @@ export function CaptioningPage({ embeddedBasePath = "/captioning" }: { embeddedB
   const isEmbedded = embeddedBasePath !== "/captioning";
   const jobCount = jobs.data?.jobs.length ?? 0;
   const tabsNav = (
-    <nav className="page-tabs" aria-label="打标视图">
+    <nav className="page-tabs" data-guide="caption-tabs" aria-label="打标视图">
       <NavLink to={captionViewPath()} end replace state={location.state}>
         图片与任务
       </NavLink>
@@ -94,6 +94,7 @@ export function CaptioningPage({ embeddedBasePath = "/captioning" }: { embeddedB
             <button
               type="button"
               className="caption-jobs-toggle"
+              data-guide={!showJobs ? "caption-jobs" : undefined}
               aria-expanded={showJobs}
               aria-controls="caption-job-library"
               onClick={() => setShowJobs(!showJobs)}
@@ -102,7 +103,7 @@ export function CaptioningPage({ embeddedBasePath = "/captioning" }: { embeddedB
               打标任务 ({jobs.data?.jobs.length ?? "..."})
             </button>
             <div className="caption-workspace" data-show-jobs={showJobs} data-empty-jobs={jobs.data && jobCount === 0 ? "true" : undefined}>
-              <aside className="object-library" id="caption-job-library">
+              <aside className="object-library" id="caption-job-library" data-guide="caption-jobs">
                 <header>
                   <h2>打标任务</h2>
                   <CaptionJobCleanup
@@ -148,7 +149,7 @@ export function CaptioningPage({ embeddedBasePath = "/captioning" }: { embeddedB
                   <div className="caption-jobs-empty"><strong>暂无打标任务</strong><p>发起打标后，可在此查看进度与审核结果。</p></div>
                 )}
               </aside>
-              <div className="caption-main">
+              <div className="caption-main" data-guide="caption-main">
                 {selectedJob ? (
                   <CaptionReview key={selectedJob} jobId={selectedJob} />
                 ) : (

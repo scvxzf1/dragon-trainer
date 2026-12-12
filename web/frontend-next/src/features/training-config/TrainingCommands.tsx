@@ -237,7 +237,7 @@ export function TrainingCommands({
   });
   return (
     <>
-      <div className="training-command-bar" role="group" aria-label="训练配置操作">
+      <div className="training-command-bar" data-guide="training-commands" role="group" aria-label="训练配置操作">
         <button
           type="button"
           className="icon-button"
@@ -249,12 +249,13 @@ export function TrainingCommands({
         >
           {libraryExpanded ? <PanelLeftClose size={16} /> : <PanelLeftOpen size={16} />}
         </button>
-        <div className="training-save-group">
+        <div className="training-save-group" data-dirty={dirty || undefined}>
           <button
             type="button"
             className="training-save-command compact-tool"
             title={`保存配置（${formatShortcutText(bindings['training_config.save'])}）`}
             aria-label="保存配置"
+            data-dirty={dirty || undefined}
             onClick={saveConfig}
             disabled={!canSave}
           >
@@ -326,7 +327,7 @@ export function TrainingCommands({
         </button>
         {children}
         {!editorView && <TrainingDisplayMenu />}
-        <div className="training-launch-actions" role="group" aria-label="训练启动">
+        <div className="training-launch-actions" data-guide="training-launch" role="group" aria-label="训练启动">
           <button
             type="button"
             className="training-preflight-command"

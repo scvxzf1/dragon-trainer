@@ -1,4 +1,4 @@
-import { cleanup, screen, waitFor } from "@testing-library/react";
+import { cleanup, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { jsonResponse, renderInApp } from "../../test/renderInApp";
@@ -51,7 +51,7 @@ describe("caption review write boundaries", () => {
       },
     );
     vi.stubGlobal("fetch", fetchMock);
-    vi.spyOn(window, "confirm").mockReturnValue(true);
+    const nativeConfirm = vi.spyOn(window, "confirm");
     renderInApp(<CaptionReview jobId="j1" />);
     const user = userEvent.setup();
     await screen.findByLabelText("候选标注");
@@ -80,6 +80,9 @@ describe("caption review write boundaries", () => {
         ?.body,
     ).toBe('{"proposed_caption":"solo, edited"}');
     await user.click(screen.getByRole("button", { name: "写回全部候选 (1)" }));
+    const commitDialog = await screen.findByRole("dialog", { name: "确认写回 TXT？" });
+    await user.click(within(commitDialog).getByRole("button", { name: "确认写回" }));
+    expect(nativeConfirm).not.toHaveBeenCalled();
     expect(
       await screen.findByText("sample.png: TXT 已被其他程序修改"),
     ).toBeInTheDocument();
@@ -130,10 +133,13 @@ describe("caption review write boundaries", () => {
         return jsonResponse({ ok: true, job });
       }),
     );
-    vi.spyOn(window, "confirm").mockReturnValue(true);
+    const nativeConfirm = vi.spyOn(window, "confirm");
     renderInApp(<CaptionReview jobId="j1" />);
     const user = userEvent.setup();
     await user.click(await screen.findByRole("button", { name: /写回全部候选/ }));
+    const commitDialog = await screen.findByRole("dialog", { name: "确认写回 TXT？" });
+    await user.click(within(commitDialog).getByRole("button", { name: "确认写回" }));
+    expect(nativeConfirm).not.toHaveBeenCalled();
 
     expect(await screen.findByText(/本次写回没有还原点/)).toBeInTheDocument();
     expect(await screen.findByText(/失败 2/)).toBeInTheDocument();
@@ -280,13 +286,16 @@ describe("caption review write boundaries", () => {
         return jsonResponse({ ok: true, job });
       }),
     );
-    vi.spyOn(window, "confirm").mockReturnValue(true);
+    const nativeConfirm = vi.spyOn(window, "confirm");
     renderInApp(<CaptionReview jobId="j1" />);
     const user = userEvent.setup();
     const commitButton = await screen.findByRole("button", {
       name: /写回全部候选/ ,
     });
     await user.click(commitButton);
+    const commitDialog = await screen.findByRole("dialog", { name: "确认写回 TXT？" });
+    await user.click(within(commitDialog).getByRole("button", { name: "确认写回" }));
+    expect(nativeConfirm).not.toHaveBeenCalled();
 
     expect(
       await screen.findByText("操作结果尚未确认。核对服务器任务状态后再继续。"),
@@ -338,12 +347,15 @@ describe("caption review write boundaries", () => {
         return jsonResponse({ ok: true, job });
       }),
     );
-    vi.spyOn(window, "confirm").mockReturnValue(true);
+    const nativeConfirm = vi.spyOn(window, "confirm");
     renderInApp(<CaptionReview jobId="j1" />);
     const user = userEvent.setup();
     await user.click(
       await screen.findByRole("button", { name: /写回全部候选/ }),
     );
+    const commitDialog = await screen.findByRole("dialog", { name: "确认写回 TXT？" });
+    await user.click(within(commitDialog).getByRole("button", { name: "确认写回" }));
+    expect(nativeConfirm).not.toHaveBeenCalled();
 
     expect(await screen.findByText("写回目录不可写")).toBeInTheDocument();
     expect(screen.queryByText(/操作结果尚未确认/)).toBeNull();

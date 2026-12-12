@@ -1,4 +1,6 @@
 import { useState } from 'react';
+import { useInRouterContext } from 'react-router-dom';
+import { useUnsavedChangesGuard } from '../dataset-editor/useUnsavedChangesGuard';
 import type { QueueSettingsPayload, QueueSnapshot } from './api';
 
 type Props = {
@@ -23,7 +25,13 @@ function fromSnapshot(snapshot: QueueSnapshot): PolicyDraft {
   };
 }
 
+function PolicyGuard() {
+  useUnsavedChangesGuard(true, "队列策略有未保存修改，离开会丢失这些修改。是否继续？");
+  return null;
+}
+
 export function QueuePolicyForm({ snapshot, onSave, disabled = false }: Props) {
+  const inRouter = useInRouterContext();
   const baseline = fromSnapshot(snapshot);
   const [failurePolicy, setFailurePolicy] = useState(baseline.failurePolicy);
   const [autoRetry, setAutoRetry] = useState(baseline.autoRetry);
@@ -42,6 +50,7 @@ export function QueuePolicyForm({ snapshot, onSave, disabled = false }: Props) {
   return (
     <form
       className="queue-policy"
+      data-guide="queue-policy"
       data-dirty={dirty}
       onSubmit={(event) => {
         event.preventDefault();
@@ -53,6 +62,7 @@ export function QueuePolicyForm({ snapshot, onSave, disabled = false }: Props) {
         });
       }}
     >
+      {inRouter && dirty && <PolicyGuard />}
       <header>
         <div><span className="eyebrow">调度策略</span><h2>失败与重试</h2><p className="queue-policy-scope">仅覆盖当前队列</p></div>
         <span className="queue-policy-status" data-dirty={dirty}>{dirty ? '未保存' : '已同步'}</span>

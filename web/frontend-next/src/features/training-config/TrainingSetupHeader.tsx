@@ -56,7 +56,7 @@ export function TrainingSetupHeader({
   const presetHint = PRESET_HINTS[guardedContext.selectedPreset] || `当前叠加硬件预设：${guardedContext.selectedPreset}`;
 
   return (
-    <header className="training-setup-header training-unified-topbar">
+    <header className="training-setup-header training-unified-topbar" data-guide="training-setup-header">
       <div className="training-header-brand">
         <h1>训练配置</h1>
       </div>

@@ -209,7 +209,7 @@ export function MaskEditorPage({ embedded = false }: { embedded?: boolean }) {
 
   return (
     <main className="mask-editor" data-embedded={embedded || undefined} data-images-open={showImages} data-tools-open={showTools}>
-      <header className="mask-toolbar">
+      <header className="mask-toolbar" data-guide="mask-toolbar">
         <div className="mask-toolbar-left">
           {!embedded && (
             <Link className="mask-back" to={`/datasets?${new URLSearchParams({ dataset: file })}`} title="返回数据集" aria-label="返回数据集">
@@ -345,7 +345,7 @@ export function MaskEditorPage({ embedded = false }: { embedded?: boolean }) {
       )}
       {page.data?.readonly && <p className="mask-error" role="status">此数据集已锁定或只读</p>}
 
-      <div className="mask-workspace">
+      <div className="mask-workspace" data-guide="mask-workspace">
         {page.data && showImages && (
           <MaskImageList
             page={page.data}

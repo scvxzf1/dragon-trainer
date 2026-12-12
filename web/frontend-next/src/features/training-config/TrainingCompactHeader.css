@@ -223,17 +223,37 @@
 }
 .training-save-group {
   align-items: stretch;
+  height: 36px;
+  border: 1px solid #b7e1c8;
+  border-radius: 999px;
+  background: #e3f4ea;
+  transition: border-color 160ms ease, background-color 160ms ease;
 }
 .training-save-group > .training-save-command {
-  border-top-right-radius: 0;
-  border-bottom-right-radius: 0;
+  position: relative;
+  z-index: 1;
+  height: 100%;
+  min-height: 34px;
+  padding: 0 13px;
+  border: 0;
+  border-radius: 999px;
+  font-size: 13.5px;
+  box-shadow: 1px 0 0 rgb(31 107 67 / 12%);
+}
+.training-save-group > .training-command-popover {
+  z-index: 0;
+  margin-left: -12px;
+  align-items: stretch;
 }
 .training-save-group > .training-command-popover > .training-command-menu-trigger {
-  min-width: 30px;
-  padding: 0 6px;
-  border-left-color: var(--line-strong);
-  border-top-left-radius: 0;
-  border-bottom-left-radius: 0;
+  height: 100%;
+  min-height: 34px;
+  min-width: 38px;
+  padding: 0 9px 0 17px;
+  border: 0;
+  border-radius: 0 999px 999px 0;
+  background: transparent;
+  box-shadow: none;
 }
 .training-save-group > .training-command-popover > .training-command-menu-trigger > span {
   display: none;
@@ -332,10 +352,100 @@
   background: transparent;
   opacity: 0.62;
 }
-.training-config-page .training-command-bar .training-save-command {
-  border-color: var(--line-strong);
-  color: var(--ink);
-  background: var(--surface-subtle);
+.training-config-page .training-command-bar .training-save-command,
+.training-config-page .training-command-bar .training-save-command:disabled {
+  border: 0;
+  color: #1f6b43;
+  background: #eefaf2;
+  font-weight: 600;
+  opacity: 1;
+}
+.training-config-page .training-command-bar .training-save-command:disabled {
+  cursor: default;
+}
+.training-config-page .training-command-bar .training-save-group > .training-command-popover > .training-command-menu-trigger {
+  border: 0;
+  color: #2b7a50;
+  background: transparent;
+}
+.training-config-page .training-command-bar .training-save-group > .training-command-popover > .training-command-menu-trigger:hover:not(:disabled) {
+  background: #d2edd9;
+  color: #165936;
+  box-shadow: none;
+}
+:root[data-theme="dark"] .training-config-page .training-command-bar .training-save-group {
+  border-color: rgb(110 231 183 / 18%);
+  background: #1a2923;
+}
+:root[data-theme="dark"] .training-config-page .training-command-bar .training-save-command,
+:root[data-theme="dark"] .training-config-page .training-command-bar .training-save-command:disabled {
+  border: 0;
+  color: #9ad8bc;
+  background: #21382f;
+  box-shadow: 1px 0 0 rgb(110 231 183 / 14%);
+}
+:root[data-theme="dark"] .training-config-page .training-command-bar .training-save-group > .training-command-popover > .training-command-menu-trigger {
+  border: 0;
+  color: #7eb89e;
+  background: transparent;
+}
+:root[data-theme="dark"] .training-config-page .training-command-bar .training-save-group > .training-command-popover > .training-command-menu-trigger:hover:not(:disabled) {
+  background: #254035;
+  color: #b7e6d0;
+  box-shadow: none;
+}
+.training-config-page .training-command-bar .training-save-group[data-dirty="true"] {
+  border-color: #b91c1c;
+  background: #b91c1c;
+}
+.training-config-page .training-command-bar .training-save-command[data-dirty="true"] {
+  border: 0;
+  color: #fff;
+  background: #d43030;
+  box-shadow: 1px 0 0 rgb(127 29 29 / 26%);
+}
+.training-config-page .training-command-bar .training-save-command[data-dirty="true"]:hover:not(:disabled) {
+  background: #bf2626;
+  color: #fff;
+  box-shadow: 1px 0 0 rgb(127 29 29 / 32%);
+}
+.training-config-page .training-command-bar .training-save-group[data-dirty="true"] > .training-command-popover > .training-command-menu-trigger {
+  border: 0;
+  color: rgb(255 255 255 / 90%);
+  background: transparent;
+}
+.training-config-page .training-command-bar .training-save-group[data-dirty="true"] > .training-command-popover > .training-command-menu-trigger:hover:not(:disabled) {
+  background: #9f1b1b;
+  color: #fff;
+}
+:root[data-theme="dark"] .training-config-page .training-command-bar .training-save-group[data-dirty="true"] {
+  border-color: rgb(248 113 113 / 34%);
+  background: #7f2326;
+}
+:root[data-theme="dark"] .training-config-page .training-command-bar .training-save-command[data-dirty="true"] {
+  border: 0;
+  color: #fff5f5;
+  background: #b83232;
+  box-shadow: 1px 0 0 rgb(0 0 0 / 24%);
+}
+:root[data-theme="dark"] .training-config-page .training-command-bar .training-save-command[data-dirty="true"]:hover:not(:disabled) {
+  background: #c93b3b;
+  color: #fff;
+  box-shadow: 1px 0 0 rgb(0 0 0 / 28%);
+}
+:root[data-theme="dark"] .training-config-page .training-command-bar .training-save-group[data-dirty="true"] > .training-command-popover > .training-command-menu-trigger {
+  border: 0;
+  color: rgb(255 245 245 / 86%);
+  background: transparent;
+}
+:root[data-theme="dark"] .training-config-page .training-command-bar .training-save-group[data-dirty="true"] > .training-command-popover > .training-command-menu-trigger:hover:not(:disabled) {
+  background: #99292c;
+  color: #fff;
+}
+.training-config-page .training-command-bar .training-save-command[data-dirty="true"]:disabled,
+:root[data-theme="dark"] .training-config-page .training-command-bar .training-save-command[data-dirty="true"]:disabled {
+  opacity: 0.72;
+  cursor: not-allowed;
 }
 .training-config-page .training-command-bar button:hover:not(:disabled) {
   transform: none;
@@ -712,22 +822,28 @@
   .training-editor-topbar .training-display-menu > .compact-tool > span {
     display: none;
   }
-  .training-config-page .training-command-bar .training-save-group,
-  .training-config-page .training-command-bar .training-command-popover {
+  .training-config-page .training-command-bar .training-save-group {
+    height: 44px;
     min-height: 44px;
   }
+  .training-config-page .training-command-bar .training-save-group > .training-command-popover {
+    height: 100%;
+    min-height: 42px;
+  }
   .training-config-page .training-command-bar .training-command-menu-trigger {
-    min-width: 44px;
-    height: 44px;
-    padding: 0;
+    min-width: 48px;
+    height: 100%;
+    min-height: 42px;
+    padding: 0 6px 0 14px;
   }
   .training-config-page .training-command-bar .training-command-menu-trigger > span {
     display: none;
   }
   .training-config-page .training-command-bar .training-save-group > .training-save-command {
-    width: 44px;
-    min-width: 44px;
-    height: 44px;
+    width: 42px;
+    min-width: 42px;
+    height: 100%;
+    min-height: 42px;
     padding: 0;
   }
   .training-config-page .training-command-bar .training-save-group > .training-save-command > span {

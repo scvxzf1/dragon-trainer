@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useMemo, useState } from "react";
 import { CommandDialog } from "../../components/CommandDialog";
+import { useAppDialog } from "../../components/app-dialog/AppDialogContext";
 import { useServerDraft } from "../../components/useServerDraft";
 import { fetchGpus } from "../live-monitor/api";
 import { LocalProfileFields } from "./LocalProfileFields";
@@ -40,6 +41,7 @@ export function CaptionProfileEditor({
   types: ProviderType[];
   onClose: () => void;
 }) {
+  const { confirm } = useAppDialog();
   const initial = useMemo(
     () => ({
       name: profile?.name || "",
@@ -154,11 +156,19 @@ export function CaptionProfileEditor({
     gpuQuery.data?.gpus?.some((gpu) => gpu.index === gpuIndex),
   );
   function close() {
-    if (
-      !(editor.dirty || apiKey || extra || clearKey) ||
-      window.confirm("放弃未保存的接入配置？")
-    )
+    if (!(editor.dirty || apiKey || extra || clearKey)) {
       onClose();
+      return;
+    }
+    void confirm({
+      title: "放弃未保存修改？",
+      message: "放弃未保存的接入配置？",
+      confirmLabel: "放弃修改",
+      cancelLabel: "继续编辑",
+      danger: true,
+    }).then((ok) => {
+      if (ok) onClose();
+    });
   }
   function update(key: string, value: unknown) {
     setExtra((current) => {

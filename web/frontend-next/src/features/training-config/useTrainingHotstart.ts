@@ -5,6 +5,7 @@ import { useTrainingContextStore } from "../../app/trainingContextStore";
 import { hotstartTarget, inspectHotstart } from "../training-history/historyHotstartApi";
 import { useHotstartIntent } from "./hotstartIntent";
 import type { TrainingDraft } from "./trainingForm";
+import { useGuideActive } from "../onboarding/context";
 
 type Args = {
   file?: TrainingConfigFile;
@@ -19,6 +20,7 @@ type Args = {
 };
 
 export function useTrainingHotstart(args: Args) {
+  const guiding = useGuideActive();
   const intent = useHotstartIntent((state) => state.intent);
   const clear = useHotstartIntent((state) => state.clear);
   const [status, setStatus] = useState<"idle" | "checking" | "ready" | "error">("idle");
@@ -32,6 +34,7 @@ export function useTrainingHotstart(args: Args) {
   latest.current = { args, matches, intent, target };
 
   useEffect(() => {
+    if (guiding) return;
     const controller = new AbortController();
     inspectedPath.current = "";
     if (!intent) { setStatus("idle"); return () => controller.abort(); }
@@ -73,7 +76,7 @@ export function useTrainingHotstart(args: Args) {
       setStatus("error");
     });
     return () => controller.abort();
-  }, [intent, matches, args.hydrated, args.unavailable, args.busy, target?.configFile, target?.preset, target?.variant, target?.subdir, clear, retryVersion]);
+  }, [guiding, intent, matches, args.hydrated, args.unavailable, args.busy, target?.configFile, target?.preset, target?.variant, target?.subdir, clear, retryVersion]);
 
   function retry() {
     if (!intent) return;

@@ -147,7 +147,7 @@ export function DatasetPresetEditor({
           </div>
         </header>
 
-        <div className="dataset-command-bar" aria-label="预设操作">
+        <div className="dataset-command-bar" data-guide="dataset-commands" aria-label="预设操作">
           <div className="dataset-primary-actions">
             <button type="submit" className="primary-command" disabled={!canEdit || busy || editor.saveConflict || !editor.hasUnsavedChanges}>保存</button>
             <button type="button" className="secondary-command" onClick={() => openNameDialog('new')} disabled={busy}>新建</button>

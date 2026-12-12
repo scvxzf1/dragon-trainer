@@ -322,7 +322,7 @@ export function DatasetWorkspace() {
           </section>
         ) : (
           <div ref={workspaceRef} style={width.workspaceStyle} inert={menuBusy} className="dataset-workspace" data-library-collapsed={!libraryExpanded || undefined} aria-busy={library.isPending}>
-            <aside ref={libraryScrollRef} hidden={!libraryExpanded} data-shift-selecting={selection.shiftPressed || undefined} className="dataset-library" aria-label="数据集预设库">
+            <aside ref={libraryScrollRef} hidden={!libraryExpanded} data-guide="dataset-library" data-shift-selecting={selection.shiftPressed || undefined} className="dataset-library" aria-label="数据集预设库">
               <div className="dataset-library-head">
                 <div className="dataset-library-title-bar">
                   <h2>预设库</h2>

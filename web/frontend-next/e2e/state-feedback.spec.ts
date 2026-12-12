@@ -240,19 +240,16 @@ test("model revision conflict keeps the draft until server reload is confirmed",
   expect((saveBody as { items: Array<{ name: string }> }).items[0].name).toBe("Local draft");
   const initialReads = reads;
 
-  let dismissedMessage = "";
-  page.once("dialog", async (dialog) => {
-    dismissedMessage = dialog.message();
-    await dialog.dismiss();
-  });
   await reload.click();
+  const cancelReload = page.getByRole("dialog", { name: "重新载入服务器模型库？" });
+  await expect(cancelReload).toContainText("会丢弃当前未保存修改");
+  await cancelReload.getByRole("button", { name: "取消", exact: true }).click();
   await expect(name).toHaveValue("Local draft");
   await expect(page.locator(".settings-page .state-label")).toHaveText("未保存");
-  expect(dismissedMessage).toContain("会丢弃当前未保存修改");
   expect(reads).toBe(initialReads);
 
-  page.once("dialog", (dialog) => dialog.accept());
   await reload.click();
+  await page.getByRole("dialog", { name: "重新载入服务器模型库？" }).getByRole("button", { name: "放弃并重新载入", exact: true }).click();
   await expect(name).toHaveValue("Server revision");
   await expect(page.locator(".settings-page .state-label")).toHaveText("已同步");
   await expect(save).toBeDisabled();
@@ -478,8 +475,8 @@ test("model save with a lost response requires server reconciliation before retr
   await page.waitForTimeout(1200);
   expect(writes).toBe(1);
 
-  page.once("dialog", (dialog) => dialog.accept());
   await reconcile.click();
+  await page.getByRole("dialog", { name: "重新载入服务器模型库？" }).getByRole("button", { name: "放弃并重新载入", exact: true }).click();
   await expect(name).toHaveValue("Committed despite lost response");
   await expect(page.locator(".settings-page .state-label")).toHaveText("已同步");
   await expect(save).toBeDisabled();

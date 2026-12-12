@@ -13,6 +13,7 @@ import {
   type DistributedMode,
 } from "./distributedDiagnosis";
 import type { useTrainingWorkspace } from "./useTrainingWorkspace";
+import { useGuideActive } from "../onboarding/context";
 
 type Props = {
   state: ReturnType<typeof useTrainingWorkspace>;
@@ -21,6 +22,7 @@ type Props = {
 };
 
 export function useDistributedCard({ state, open }: Props) {
+  const guiding = useGuideActive();
   const queryClient = useQueryClient();
   const device = state.deviceState;
   const file = state.selectedFile;
@@ -56,7 +58,7 @@ export function useDistributedCard({ state, open }: Props) {
       mode,
       config_overrides: configOverrides,
     }, signal),
-    enabled: open && Boolean(file),
+    enabled: !guiding && open && Boolean(file),
   });
 
   const settingsSave = useMutation({

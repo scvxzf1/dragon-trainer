@@ -54,8 +54,8 @@ test("caption job creation keeps the selection after failure and succeeds only o
   );
 
   await prepareSource(page);
-  page.on("dialog", (dialog) => void dialog.accept());
   await page.getByRole("button", { name: "开始打标 (1)", exact: true }).click();
+  await page.getByRole("dialog", { name: "确认开始打标？" }).getByRole("button", { name: "开始打标", exact: true }).click();
   await expect(page.getByRole("alert")).toContainText("创建打标任务暂不可用");
   await expect(page.getByRole("button", { name: "开始打标 (1)", exact: true })).toBeEnabled();
   await page.waitForTimeout(600);
@@ -70,6 +70,7 @@ test("caption job creation keeps the selection after failure and succeeds only o
 
   recovered = true;
   await page.getByRole("button", { name: "开始打标 (1)", exact: true }).click();
+  await page.getByRole("dialog", { name: "确认开始打标？" }).getByRole("button", { name: "开始打标", exact: true }).click();
   await expect(page).toHaveURL(/\/next\/captioning\?.*job=caption-created/);
   await expect(page.getByRole("heading", { name: "Studio captions", exact: true })).toBeVisible();
   expect(submissions).toHaveLength(2);
@@ -87,8 +88,8 @@ test("caption job creation rejects a successful response without a task id", asy
   );
 
   await prepareSource(page);
-  page.on("dialog", (dialog) => void dialog.accept());
   await page.getByRole("button", { name: "开始打标 (1)", exact: true }).click();
+  await page.getByRole("dialog", { name: "确认开始打标？" }).getByRole("button", { name: "开始打标", exact: true }).click();
   await expect(page.getByRole("alert")).toContainText("打标任务响应缺少任务 ID");
   await expect(page).toHaveURL(/\/next\/captioning\?dataset=.*&subset=0$/);
   await expect(page.getByRole("button", { name: "开始打标 (1)", exact: true })).toBeEnabled();

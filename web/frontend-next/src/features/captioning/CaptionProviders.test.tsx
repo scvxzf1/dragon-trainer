@@ -84,16 +84,21 @@ it("creates, edits and activates a profile through the rendered controls", async
 it("confirms deletion and does not send a request when declined", async () => {
   const fetchMock = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => jsonResponse(library([], "")));
   vi.stubGlobal("fetch", fetchMock);
-  vi.spyOn(window, "confirm").mockReturnValue(false);
+  const nativeConfirm = vi.spyOn(window, "confirm");
   renderInApp(<CaptionProviders library={library([profile()], "other")} />);
   const user = userEvent.setup();
 
   await user.click(screen.getByRole("button", { name: "删除" }));
-  expect(window.confirm).toHaveBeenCalledWith("删除接入预设“Studio”及其凭据？");
+  const cancelDialog = await screen.findByRole("dialog", { name: "删除接入预设？" });
+  expect(within(cancelDialog).getByText("删除接入预设“Studio”及其凭据？")).toBeInTheDocument();
+  await user.click(within(cancelDialog).getByRole("button", { name: "取消" }));
+  expect(nativeConfirm).not.toHaveBeenCalled();
   expect(fetchMock).not.toHaveBeenCalled();
 
-  vi.mocked(window.confirm).mockReturnValue(true);
   await user.click(screen.getByRole("button", { name: "删除" }));
+  const confirmDialog = await screen.findByRole("dialog", { name: "删除接入预设？" });
+  await user.click(within(confirmDialog).getByRole("button", { name: "确认删除" }));
+  expect(nativeConfirm).not.toHaveBeenCalled();
   await screen.findByRole("status");
   expect(fetchMock).toHaveBeenCalledTimes(1);
   expect(fetchMock.mock.calls[0][0]).toBe("/api/captioning/profiles/p1");

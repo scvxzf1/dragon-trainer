@@ -27,8 +27,8 @@ export function HistoryTimeline({ taskIds, onClose }: { taskIds: string[]; onClo
     const id = String(log.source_task_id || "");
     visibleLogsByTask.set(id, (visibleLogsByTask.get(id) || 0) + 1);
   }
-  return <section className="history-timeline" aria-label="训练合并时间线">
-    <header><div><p className="eyebrow">SEQUENTIAL HISTORY</p><h2>合并查看</h2><p>按已选顺序串接训练阶段；与并列任务对比独立。</p></div>
+  return <section className="history-timeline" data-guide="history-timeline" aria-label="训练合并时间线">
+    <header data-guide="timeline-header"><div><p className="eyebrow">SEQUENTIAL HISTORY</p><h2>合并查看</h2><p>按已选顺序串接训练阶段；与并列任务对比独立。</p></div>
       <button type="button" title="关闭合并查看" aria-label="关闭合并查看" onClick={onClose}><X size={16} /></button></header>
     {ids.length < 2 ? <p className="history-error" role="alert">至少选择两个训练任务。</p> : null}
     {query.isPending && ids.length >= 2 ? <p role="status">正在读取合并时间线…</p> : null}

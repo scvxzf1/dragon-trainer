@@ -2,6 +2,7 @@ import { useMutation } from "@tanstack/react-query";
 import { useState } from "react";
 import { parse } from "smol-toml";
 import { CommandDialog } from "../../components/CommandDialog";
+import { useAppDialog } from "../../components/app-dialog/AppDialogContext";
 import { apiRequest } from "../../api/client";
 import { ApiError } from "../../api/client";
 import { downloadTextFile } from "../dataset-editor/downloadTextFile";
@@ -27,6 +28,7 @@ export function TrainingRawEditor({
   onReload: () => Promise<void>;
   description?: string;
 }) {
+  const { confirm } = useAppDialog();
   const [text, setText] = useState(content);
   const [name, setName] = useState("");
   const [localError, setLocalError] = useState("");
@@ -49,7 +51,19 @@ export function TrainingRawEditor({
   const saveConflict = save.error instanceof ApiError && save.error.status === 409;
   const dirty = text !== content || Boolean(name);
   function close() {
-    if (!dirty || window.confirm("放弃未保存的 TOML 修改？")) onClose();
+    if (!dirty) {
+      onClose();
+      return;
+    }
+    void confirm({
+      title: "放弃未保存修改？",
+      message: "放弃未保存的 TOML 修改？",
+      confirmLabel: "放弃修改",
+      cancelLabel: "继续编辑",
+      danger: true,
+    }).then((ok) => {
+      if (ok) onClose();
+    });
   }
   return (
     <CommandDialog
@@ -137,7 +151,14 @@ export function TrainingRawEditor({
       )}
       {saveConflict && (
         <button type="button" onClick={() => {
-          if (window.confirm("重新加载会放弃当前 TOML 草稿。是否继续？")) void onReload();
+          void confirm({
+            title: "重新加载 TOML？",
+            message: "重新加载会放弃当前 TOML 草稿。是否继续？",
+            confirmLabel: "放弃并重新加载",
+            danger: true,
+          }).then((ok) => {
+            if (ok) void onReload();
+          });
         }}>重新加载 TOML</button>
       )}
     </CommandDialog>

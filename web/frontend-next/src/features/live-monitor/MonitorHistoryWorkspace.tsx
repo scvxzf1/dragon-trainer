@@ -1,6 +1,8 @@
 import { lazy, Suspense, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { History } from "lucide-react";
 import { RecentTrainingSidebar } from "./RecentTrainingSidebar";
+import { usePageGuide } from "../onboarding/context";
+import { monitorHistoryGuide } from "../onboarding/tours/subpages";
 import "./MonitorHistoryWorkspace.css";
 
 const HistoryDetailPage = lazy(() => import("../training-history/HistoryDetailPage").then((module) => ({ default: module.HistoryDetailPage })));
@@ -8,6 +10,7 @@ const HistoryDetailPage = lazy(() => import("../training-history/HistoryDetailPa
 export function MonitorHistoryWorkspace({ children }: { children: (toggle: ReactNode) => ReactNode }) {
   const [open, setOpen] = useState(false);
   const [taskId, setTaskId] = useState<string | null>(null);
+  usePageGuide(taskId ? monitorHistoryGuide : null);
   const monitorRef = useRef<HTMLDivElement>(null);
   const detailRef = useRef<HTMLDivElement>(null);
   const scrollTop = useRef(0);

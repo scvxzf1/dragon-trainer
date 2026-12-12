@@ -2,6 +2,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Plus, Pencil, Trash2 } from "lucide-react";
 import { useMemo, useState } from "react";
 import { CommandDialog } from "../../components/CommandDialog";
+import { useAppDialog } from "../../components/app-dialog/AppDialogContext";
 import { useServerDraft } from "../../components/useServerDraft";
 import {
   captioningKeys,
@@ -12,6 +13,7 @@ import {
 } from "./api";
 
 export function CaptionPrompts() {
+  const { confirm } = useAppDialog();
   const qc = useQueryClient();
   const query = useQuery({
     queryKey: captioningKeys.prompts,
@@ -24,8 +26,8 @@ export function CaptionPrompts() {
     onSuccess: (data) => qc.setQueryData(captioningKeys.prompts, data),
   });
   return (
-    <section className="settings-section">
-      <header className="review-heading">
+    <section className="settings-section" data-guide="caption-prompts">
+      <header className="review-heading" data-guide="prompts-header">
         <h2>提示词预设</h2>
         <button type="button" onClick={() => setEditing("new")}>
           <Plus size={16} />
@@ -48,8 +50,14 @@ export function CaptionPrompts() {
                 type="button"
                 disabled={preset.builtin || remove.isPending}
                 onClick={() => {
-                  if (window.confirm(`删除提示词预设“${preset.name}”？`))
-                    remove.mutate(preset.id);
+                  void confirm({
+                    title: "删除提示词预设？",
+                    message: `删除提示词预设“${preset.name}”？`,
+                    confirmLabel: "确认删除",
+                    danger: true,
+                  }).then((ok) => {
+                    if (ok) remove.mutate(preset.id);
+                  });
                 }}
               >
                 <Trash2 size={15} />
@@ -93,6 +101,7 @@ function PromptEditor({
   preset?: PromptPreset;
   onClose: () => void;
 }) {
+  const { confirm } = useAppDialog();
   const initial = useMemo(
     () => ({
       name: preset ? `${preset.name}${preset.builtin ? " 副本" : ""}` : "",
@@ -116,7 +125,19 @@ function PromptEditor({
     },
   });
   function close() {
-    if (!editor.dirty || window.confirm("放弃提示词修改？")) onClose();
+    if (!editor.dirty) {
+      onClose();
+      return;
+    }
+    void confirm({
+      title: "放弃未保存修改？",
+      message: "放弃提示词修改？",
+      confirmLabel: "放弃修改",
+      cancelLabel: "继续编辑",
+      danger: true,
+    }).then((ok) => {
+      if (ok) onClose();
+    });
   }
   return (
     <CommandDialog title="提示词预设" onClose={close} busy={save.isPending}>

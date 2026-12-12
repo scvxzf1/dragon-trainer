@@ -49,22 +49,23 @@ test("caption drafts retain object identity across pages and block silent naviga
   await expect(editor).toHaveValue("Draft zero");
   await expect(page.getByRole("button", { name: "上一页候选" })).toBeDisabled();
 
-  let prompt = "";
-  page.once("dialog", async (dialog) => { prompt = dialog.message(); await dialog.dismiss(); });
   await page.getByRole("link", { name: "接入预设", exact: true }).click();
+  const leaveDialog = page.getByRole("dialog", { name: "放弃未保存修改？" });
+  await expect(leaveDialog).toContainText("离开会丢失");
+  await leaveDialog.getByRole("button", { name: "继续编辑", exact: true }).click();
   await expect(editor).toHaveValue("Draft zero");
-  await expect.poll(() => prompt).toContain("离开会丢失");
   await page.getByRole("button", { name: "保存候选", exact: true }).click();
   await expect(page.locator(".caption-review-context")).toContainText("未保存草稿 1 项");
   await page.locator(".caption-draft-list").getByRole("button", { name: "studio-50.png · 第 2 页" }).click();
   await expect(editor).toHaveValue("Draft fifty");
   await page.getByRole("button", { name: "保存候选", exact: true }).click();
   await expect(page.locator(".caption-review-context")).toContainText("未保存草稿 0 项");
-  page.once("dialog", async (dialog) => { prompt = dialog.message(); await dialog.accept(); });
   await page.getByRole("button", { name: "写回选中 (2)", exact: true }).click();
+  const commitDialog = page.getByRole("dialog", { name: "确认写回 TXT？" });
+  await expect(commitDialog).toContainText("2 项已保存候选");
+  await expect(commitDialog).toContainText("其他页");
+  await commitDialog.getByRole("button", { name: "确认写回", exact: true }).click();
   await expect(page.getByRole("alert")).toContainText("TXT changed externally");
-  expect(prompt).toContain("2 项已保存候选");
-  expect(prompt).toContain("其他页");
   expect(mocks.commandWrites.map((write) => write.method)).toEqual(["PATCH", "PATCH", "POST"]);
   expect(mocks.commandWrites.at(-1)?.body).toEqual({ item_ids: ["image-0", "image-50"] });
   expect(mocks.writes).toEqual([]);
@@ -93,8 +94,8 @@ test("captioning success commits the selected candidate and keeps the task summa
   await expect(page.getByRole("heading", { name: "Studio captions", exact: true })).toBeVisible();
   await expect(page.locator(".review-heading")).toContainText("done · 55/55");
   await page.getByRole("checkbox", { name: "选择 studio-0.png", exact: true }).check();
-  page.once("dialog", dialog => dialog.accept());
   await page.getByRole("button", { name: "写回选中 (1)", exact: true }).click();
+  await page.getByRole("dialog", { name: "确认写回 TXT？" }).getByRole("button", { name: "确认写回", exact: true }).click();
   await expect(page.getByRole("status").filter({ hasText: "写入 1" })).toBeVisible();
   await expect(page.getByRole("status").filter({ hasText: "冲突 0" })).toBeVisible();
   expect(commits).toEqual([["image-0"]]);
@@ -143,8 +144,8 @@ test("caption rerun locks controls until the selected items enter the active job
   const selected = page.getByRole("checkbox", { name: "选择 studio-0.png", exact: true });
   await selected.check();
   const rerun = page.getByRole("button", { name: "重新打标", exact: true });
-  page.once("dialog", (dialog) => dialog.accept());
   await rerun.click();
+  await page.getByRole("dialog", { name: "确认重新打标？" }).getByRole("button", { name: "重新打标", exact: true }).click();
   await started;
   await expect(rerun).toBeDisabled();
   await expect(selected).toBeDisabled();
@@ -184,8 +185,8 @@ test("caption rerun conflict refreshes a stale terminal job before exposing cont
 
   await page.goto("/next/captioning?job=caption-1");
   await page.getByRole("checkbox", { name: "选择 studio-0.png", exact: true }).check();
-  page.once("dialog", (dialog) => dialog.accept());
   await page.getByRole("button", { name: "重新打标", exact: true }).click();
+  await page.getByRole("dialog", { name: "确认重新打标？" }).getByRole("button", { name: "重新打标", exact: true }).click();
 
   await expect(page.getByRole("alert")).toContainText("任务仍在运行，结束后才能重新打标");
   await expect(page.getByText("running · 0/55 · 失败 0", { exact: true })).toBeVisible();
@@ -213,8 +214,8 @@ test("caption rerun preserves the failed snapshot and unlocks after a server err
   await page.goto("/next/captioning?job=caption-1");
   const rerun = page.getByRole("button", { name: "重新打标", exact: true });
   await expect(rerun).toBeEnabled();
-  page.once("dialog", (dialog) => dialog.accept());
   await rerun.click();
+  await page.getByRole("dialog", { name: "确认重新打标？" }).getByRole("button", { name: "重新打标", exact: true }).click();
 
   await expect(page.getByRole("alert")).toContainText("打标任务重试失败");
   await expect(page.getByText("failed · 55/55 · 失败 1", { exact: true })).toBeVisible();
@@ -258,8 +259,8 @@ test("caption rerun locks after an unknown response until the job is reconciled"
   await page.getByRole("checkbox", { name: "选择 studio-0.png", exact: true }).check();
   const selected = page.getByRole("checkbox", { name: "选择 studio-0.png", exact: true });
   const rerun = page.getByRole("button", { name: "重新打标", exact: true });
-  page.once("dialog", (dialog) => dialog.accept());
   await rerun.click();
+  await page.getByRole("dialog", { name: "确认重新打标？" }).getByRole("button", { name: "重新打标", exact: true }).click();
 
   await expect(page.getByText("操作结果尚未确认。核对服务器任务状态后再继续。", { exact: true })).toBeVisible();
   await expect(rerun).toBeDisabled();
@@ -311,12 +312,10 @@ test("running caption cancellation confirms once, locks controls, and settles to
   const rerun = page.getByRole("button", { name: "重新打标", exact: true });
   const selected = page.getByRole("checkbox", { name: "选择 studio-0.png", exact: true });
   await expect(cancel).toBeEnabled();
-  let confirmation = "";
-  page.once("dialog", async (dialog) => {
-    confirmation = dialog.message();
-    await dialog.accept();
-  });
   await cancel.click();
+  const cancelDialog = page.getByRole("dialog", { name: "取消打标任务？" });
+  await expect(cancelDialog).toContainText("取消此打标任务？已生成候选会保留。");
+  await cancelDialog.getByRole("button", { name: "取消任务", exact: true }).click();
   await started;
   await expect(cancel).toBeDisabled();
   await expect(rerun).toBeDisabled();
@@ -332,7 +331,6 @@ test("running caption cancellation confirms once, locks controls, and settles to
   await expect(cancel).toBeDisabled();
   await expect(rerun).toBeEnabled();
   await expect(selected).toBeEnabled();
-  expect(confirmation).toBe("取消此打标任务？已生成候选会保留。");
   await page.waitForTimeout(1200);
   expect(attempts).toHaveLength(1);
   expect(mocks.commandWrites).toEqual([]);
@@ -367,8 +365,8 @@ test("caption cancel conflict refreshes a stale running job before exposing term
   const cancel = page.getByRole("button", { name: "取消任务", exact: true });
   const rerun = page.getByRole("button", { name: "重新打标", exact: true });
   await expect(cancel).toBeEnabled();
-  page.once("dialog", (dialog) => dialog.accept());
   await cancel.click();
+  await page.getByRole("dialog", { name: "取消打标任务？" }).getByRole("button", { name: "取消任务", exact: true }).click();
 
   await expect(page.getByRole("alert")).toContainText("当前任务已经结束");
   await expect(page.getByText("done · 55/55 · 失败 0", { exact: true })).toBeVisible();
@@ -408,8 +406,8 @@ test("caption cancel HTTP 500 preserves the running snapshot and requires explic
   await page.goto("/next/captioning?job=caption-1");
   const cancel = page.getByRole("button", { name: "取消任务", exact: true });
   const rerun = page.getByRole("button", { name: "重新打标", exact: true });
-  page.on("dialog", (dialog) => { void dialog.accept(); });
   await cancel.click();
+  await page.getByRole("dialog", { name: "取消打标任务？" }).getByRole("button", { name: "取消任务", exact: true }).click();
 
   await expect(page.getByRole("alert")).toContainText("取消任务失败");
   await expect(page.getByText("running · 4/55 · 失败 0", { exact: true })).toBeVisible();
@@ -422,6 +420,7 @@ test("caption cancel HTTP 500 preserves the running snapshot and requires explic
   }]);
 
   await cancel.click();
+  await page.getByRole("dialog", { name: "取消打标任务？" }).getByRole("button", { name: "取消任务", exact: true }).click();
   await expect(page.getByText("canceled · 4/55 · 失败 0", { exact: true })).toBeVisible();
   expect(cancelCalls).toHaveLength(2);
   expect(mocks.commandWrites).toEqual([]);
@@ -452,8 +451,8 @@ test("caption cancel locks after an unknown response until the job is reconciled
   const cancel = page.getByRole("button", { name: "取消任务", exact: true });
   const rerun = page.getByRole("button", { name: "重新打标", exact: true });
   const selected = page.getByRole("checkbox", { name: "选择 studio-0.png", exact: true });
-  page.once("dialog", (dialog) => dialog.accept());
   await cancel.click();
+  await page.getByRole("dialog", { name: "取消打标任务？" }).getByRole("button", { name: "取消任务", exact: true }).click();
 
   await expect(page.getByText("操作结果尚未确认。核对服务器任务状态后再继续。", { exact: true })).toBeVisible();
   await expect(cancel).toBeDisabled();
@@ -545,8 +544,8 @@ test("caption TXT commit stays pending without auto-retry and supports explicit 
   const selected = page.getByRole("checkbox", { name: "选择 studio-0.png", exact: true });
   const commit = page.getByRole("button", { name: "写回选中 (1)", exact: true });
   await selected.check();
-  page.once("dialog", (dialog) => dialog.accept());
   await commit.click();
+  await page.getByRole("dialog", { name: "确认写回 TXT？" }).getByRole("button", { name: "确认写回", exact: true }).click();
   await commitStarted;
   await expect(commit).toBeDisabled();
   await expect(selected).toBeDisabled();
@@ -559,8 +558,8 @@ test("caption TXT commit stays pending without auto-retry and supports explicit 
   await expect(selected).toBeChecked();
   expect(attempts).toHaveLength(1);
 
-  page.once("dialog", (dialog) => dialog.accept());
   await commit.click();
+  await page.getByRole("dialog", { name: "确认写回 TXT？" }).getByRole("button", { name: "确认写回", exact: true }).click();
   await expect(page.getByText("写入 1 · 冲突 0 · 跳过 0", { exact: true })).toBeVisible();
   expect(attempts).toEqual([
     {
@@ -628,16 +627,12 @@ test("switching caption jobs requires explicit draft discard and isolates item s
   await page.route((url) => url.pathname === "/api/captioning/jobs/caption-2", (route) => route.fulfill({ json: { job: next } }));
   await page.goto("/next/captioning?job=caption-1");
   await page.getByRole("textbox", { name: "候选标注", exact: true }).fill("Unsaved first job");
-  await Promise.all([
-    page.waitForEvent("dialog").then((dialog) => dialog.dismiss()),
-    page.getByRole("button", { name: /Second job/ }).click(),
-  ]);
+  await page.getByRole("button", { name: /Second job/ }).click();
+  await page.getByRole("dialog", { name: "放弃未保存修改？" }).getByRole("button", { name: "继续编辑", exact: true }).click();
   await expect(page).toHaveURL(/job=caption-1/);
   await expect(page.getByRole("textbox", { name: "候选标注", exact: true })).toHaveValue("Unsaved first job");
-  await Promise.all([
-    page.waitForEvent("dialog").then((dialog) => dialog.accept()),
-    page.getByRole("button", { name: /Second job/ }).click(),
-  ]);
+  await page.getByRole("button", { name: /Second job/ }).click();
+  await page.getByRole("dialog", { name: "放弃未保存修改？" }).getByRole("button", { name: "放弃并离开", exact: true }).click();
   await expect(page).toHaveURL(/job=caption-2/);
   await expect(page.getByRole("textbox", { name: "候选标注", exact: true })).toHaveValue("Second candidate");
   await expect(page.locator(".caption-review-context")).toContainText("未保存草稿 0 项");

@@ -5,6 +5,8 @@ import { useModelCapabilities } from "../../api/modelCapabilities";
 import { fetchMergedTrainingConfig, fetchTrainingConfigGroups, fetchTrainingPresets } from "../../api/trainingContext";
 import { QueryFeedback } from "../../components/QueryFeedback";
 import { SampleReferenceInput } from "../training-config/SampleReferenceInput";
+import { useAppDialog } from "../../components/app-dialog/AppDialogContext";
+import { useGuideActive } from "../onboarding/context";
 import { deleteImages, fetchImages, fetchImageStatus, fetchImageWeights, imageKeys, startImage, stopImage } from "./api";
 import {
   buildImageTestStartPayload, resolveImageTestConfigDefaults, resolveImageTestFamilyRules, resolveImageTestOptions, resolveImageTestQwenTask,
@@ -16,6 +18,8 @@ import {
 import "../tools.css";
 
 export function ImageTestPage() {
+  const { confirm } = useAppDialog();
+  const guiding = useGuideActive();
   const client = useQueryClient();
   const [stored] = useState(readImageTestState);
   const [filePath, setFilePath] = useState(stored.file_path);
@@ -32,9 +36,9 @@ export function ImageTestPage() {
   const presets = useQuery({ queryKey: ["image-test", "presets"], queryFn: ({ signal }) => fetchTrainingPresets(signal), retry: false });
   const files = groups.data?.flatMap((group) => group.files).filter((file) => file.trainable !== false) || [];
   useEffect(() => {
-    if (!presets.data) return;
+    if (guiding || !presets.data) return;
     if (!presets.data.includes(preset)) setPreset(presets.data.includes("default") ? "default" : "");
-  }, [presets.data, preset]);
+  }, [guiding, presets.data, preset]);
   function changeConfiguration(nextPath: string) {
     for (const key of IMAGE_TEST_CONFIG_FIELDS) protectedFields.current.delete(key);
     setFilePath(nextPath);
@@ -57,16 +61,19 @@ export function ImageTestPage() {
     : !draft.reference_images.length ? "参考图编辑至少需要一张参考图。"
     : draft.reference_images.length > rules.maxReferences ? `参考图最多 ${rules.maxReferences} 张。` : "";
   useEffect(() => {
-    if (!config.data) return;
+    if (guiding || !config.data) return;
     const values = resolveImageTestConfigDefaults(config.data, rules);
     setDraft((current) => {
       const next = { ...current };
+      let changed = false;
       for (const key of Object.keys(values) as (keyof typeof values)[]) {
-        if (!protectedFields.current.has(key)) next[key] = values[key];
+        if (protectedFields.current.has(key) || current[key] === values[key]) continue;
+        next[key] = values[key];
+        changed = true;
       }
-      return next;
+      return changed ? next : current;
     });
-  }, [config.data, rules]);
+  }, [guiding, config.data, rules]);
   const status = useQuery({ queryKey: imageKeys.status, queryFn: ({ signal }) => fetchImageStatus(signal), refetchInterval: (query) => query.state.data?.running ? 3000 : false, retry: false });
   useEffect(() => {
     if (!status.data) return;
@@ -80,6 +87,7 @@ export function ImageTestPage() {
   const gpuListVerified = gpus.isSuccess && gpus.data?.stale !== true;
   const gpuBlocked = !gpuListVerified || (Boolean(draft.gpu_index) && !selectedGpuExists);
   useEffect(() => {
+    if (guiding) return;
     writeImageTestState({ file_path: filePath, preset, draft, history_range: days, dirty_fields: [...protectedFields.current] });
   }, [filePath, preset, draft, days]);
   function update(key: ImageTestStringField, value: string) {
@@ -103,12 +111,12 @@ export function ImageTestPage() {
     <QueryFeedback query={status} label="生图状态" hasData={Boolean(status.data)} />
     {notice && <p role="status" className="tool-notice">{notice}</p>}
     {[start.error, stop.error, remove.error].filter(Boolean).map((error, index) => <p role="alert" className="tool-error" key={index}>{error!.message}</p>)}
-    <section className="tool-section"><div className="tool-section-head"><h2>任务状态</h2><strong>{status.data?.status || "读取中"}</strong></div>
+    <section className="tool-section" data-guide="image-status"><div className="tool-section-head"><h2>任务状态</h2><strong>{status.data?.status || "读取中"}</strong></div>
       {status.data?.error && <p role="alert" className="tool-error">{status.data.error}</p>}
       <div className="tool-grid"><div className="tool-metric"><strong>{status.data?.output_count ?? 0}</strong><span>输出图片</span></div><div className="tool-metric"><strong>{status.data?.started_at_text || "—"}</strong><span>开始时间</span></div><div className="tool-metric"><strong>{status.data?.output_dir || "—"}</strong><span>输出目录</span></div></div>
       {status.data?.logs?.length ? <details><summary>运行日志</summary><pre className="tool-log">{status.data.logs.join("\n")}</pre></details> : null}
     </section>
-    <section className="tool-section"><h2>生成参数</h2><form onSubmit={submit}>
+    <section className="tool-section" data-guide="image-parameters"><h2>生成参数</h2><form onSubmit={submit}>
       <div className="tool-grid">
         <label className="tool-field">训练配置<select value={filePath} onChange={(event) => changeConfiguration(event.target.value)} required><option value="">选择已保存配置</option>{filePath && !files.some((file) => file.path === filePath) && <option value={filePath}>{filePath}</option>}{files.map((file) => <option key={file.path} value={file.path}>{file.label || file.path}</option>)}</select></label>
         <label className="tool-field">预设<select value={preset} onChange={(event) => changePreset(event.target.value)}>{(presets.data?.length ? presets.data : ["default"]).map((value) => <option key={value}>{value}</option>)}</select></label>
@@ -137,9 +145,9 @@ export function ImageTestPage() {
       {(gpus.error || gpus.data?.stale) && <p role="alert" className="tool-error">GPU 列表读取失败：{gpus.error?.message || "采样未更新"} <button type="button" disabled={gpus.isFetching} onClick={() => void refreshGpus()}>重试</button></p>}{gpuBlocked && !gpus.error && <p role="alert" className="tool-error">GPU 状态未验证或所选 GPU 不可用；请刷新 GPU 列表后选择有效 GPU 或自动模式。</p>}
       {config.error && <p role="alert" className="tool-error">配置读取失败：{config.error.message}</p>}{groups.error && <p role="alert" className="tool-error">配置列表读取失败：{groups.error.message}</p>}
     </form></section>
-    <section className="tool-section"><div className="tool-section-head"><h2>输出图片</h2><label className="tool-field">时间范围<select value={days} onChange={(event) => setDays(event.target.value as ImageTestHistoryRange)}>{IMAGE_TEST_HISTORY_RANGES.map((value) => <option key={value} value={value}>{value === "all" ? "全部" : `近 ${value} 天`}</option>)}</select></label></div>
+    <section className="tool-section" data-guide="image-output"><div className="tool-section-head"><h2>输出图片</h2><label className="tool-field">时间范围<select value={days} onChange={(event) => setDays(event.target.value as ImageTestHistoryRange)}>{IMAGE_TEST_HISTORY_RANGES.map((value) => <option key={value} value={value}>{value === "all" ? "全部" : `近 ${value} 天`}</option>)}</select></label></div>
       <QueryFeedback query={images} label="输出图片" hasData={Boolean(images.data)} />{images.data && !images.data.images.length && <p className="tool-muted">{images.data.message || "暂无图片"}</p>}
-      <div className="tool-gallery">{images.data?.images?.map((image) => <figure key={image.file}><a href={image.url} target="_blank" rel="noreferrer"><img src={image.url} alt={image.name} loading="lazy" /></a><figcaption>{image.name}<small>{image.mtime_text}</small><button type="button" title="删除图片" aria-label={`删除 ${image.name}`} disabled={remove.isPending} onClick={() => { if (window.confirm(`永久删除 ${image.name}？`)) remove.mutate([image.file]); }}><Trash2 size={14} /></button></figcaption></figure>)}</div>
+      <div className="tool-gallery">{images.data?.images?.map((image) => <figure key={image.file}><a href={image.url} target="_blank" rel="noreferrer"><img src={image.url} alt={image.name} loading="lazy" /></a><figcaption>{image.name}<small>{image.mtime_text}</small><button type="button" title="删除图片" aria-label={`删除 ${image.name}`} disabled={remove.isPending} onClick={() => { void confirm({ title: "永久删除图片？", message: `永久删除 ${image.name}？`, confirmLabel: "确认删除", danger: true }).then((ok) => { if (ok) remove.mutate([image.file]); }); }}><Trash2 size={14} /></button></figcaption></figure>)}</div>
     </section>
   </main>;
 }

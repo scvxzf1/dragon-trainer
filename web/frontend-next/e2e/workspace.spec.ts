@@ -76,11 +76,13 @@ test("failed save blocks training and protects unsaved navigation", async ({
   await page.getByRole("button", { name: "保存并启动", exact: true }).click();
   await expect(page.getByText("Fixture: readonly disk")).toBeVisible();
   expect(mocks.writes.map((entry) => entry.path)).toEqual(["/api/config/raw"]);
-  page.once("dialog", (dialog) => dialog.dismiss());
   await page
     .getByRole("navigation", { name: "主导航" })
     .getByRole("link", { name: "训练队列" })
     .click();
+  const leaveDialog = page.getByRole("dialog", { name: "放弃未保存修改？" });
+  await expect(leaveDialog).toBeVisible();
+  await leaveDialog.getByRole("button", { name: "继续编辑" }).click();
   await expect(page).toHaveURL(/\/training$/);
   await expect(page.getByLabel("输出名称", { exact: true })).toHaveValue(
     "changed",

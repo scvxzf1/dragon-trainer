@@ -107,9 +107,12 @@ test("caption source selection persists across pages and submits at most 500 ima
     page.getByRole("button", { name: "开始打标 (500)", exact: true }),
   ).toBeEnabled();
 
-  page.on("dialog", (dialog) => void dialog.accept());
   await page
     .getByRole("button", { name: "开始打标 (500)", exact: true })
+    .click();
+  await page
+    .getByRole("dialog", { name: "确认开始打标？" })
+    .getByRole("button", { name: "开始打标", exact: true })
     .click();
   await expect(page).toHaveURL(/job=caption-source-pick/);
   expect(scanRequests).toEqual([

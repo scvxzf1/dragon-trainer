@@ -1,28 +1,10 @@
 import { NavLink } from "react-router-dom";
-import {
-  Box,
-  Captions,
-  Cpu,
-  Database,
-  History,
-  ListTodo,
-  Monitor,
-  Settings,
-  Layers3,
-  Sun,
-  Moon,
-  Menu,
-  PanelLeft,
-  PanelTop,
-  Wrench,
-  Image,
-  ScanSearch,
-  Activity,
-  Images,
-  FolderTree,
-} from "lucide-react";
+import { Layers3, Sun, Moon, Menu, PanelLeft, PanelTop, Wrench } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Button } from "../components/ui/Button";
+import { GuideEntry } from "../features/onboarding/GuideEntry";
+import { useGuideActive } from "../features/onboarding/context";
+import { workspaceLinks, toolLinks } from "./navigation";
 
 const SIDEBAR_WIDTH_KEY = "dragon-next-ui-v1-sidebar-width";
 // 侧边栏宽度按像素持久化，窗口变小或旧值过小时会把导航内容挤出列宽，
@@ -40,28 +22,7 @@ function savedSidebarWidth() {
   }
 }
 
-const LINKS = [
-  ["/training", "训练配置", Box],
-  ["/datasets", "数据集蓝图", Database],
-  ["/data", "数据管理", FolderTree],
-  ["/queue", "训练队列", ListTodo],
-  ["/monitor", "当前监控", Monitor],
-  ["/history", "历史任务", History],
-  ["/preview", "预览工作区", Images],
-  ["/models", "模型配置", Cpu],
-  ["/captioning", "打标工作台", Captions],
-  ["/settings", "全局设置", Settings],
-] as const;
-
-export function Topbar() {
-  const [expanded, setExpanded] = useState(false);
-  const [navigationLayout, setNavigationLayout] = useState<"sidebar" | "top">(() => {
-    try {
-      return localStorage.getItem(NAVIGATION_LAYOUT_KEY) === "top" ? "top" : "sidebar";
-    } catch {
-      return "sidebar";
-    }
-  });
+function useSidebarWidth() {
   const sidebarWidth = useRef<number | null>(savedSidebarWidth());
   const [widthPercent, setWidthPercent] = useState<number | null>(null);
   useLayoutEffect(() => {
@@ -121,6 +82,17 @@ export function Topbar() {
       /* Private browsing can deny storage. */
     }
   }
+  return { widthPercent, resizeSidebar, saveSidebarWidth, resetSidebarWidth };
+}
+
+function useAppearance() {
+  const [navigationLayout, setNavigationLayout] = useState<"sidebar" | "top">(() => {
+    try {
+      return localStorage.getItem(NAVIGATION_LAYOUT_KEY) === "top" ? "top" : "sidebar";
+    } catch {
+      return "sidebar";
+    }
+  });
   const [theme, setTheme] = useState(() => {
     try {
       return localStorage.getItem("dragon-next-ui-v1-theme") === "light"
@@ -146,8 +118,12 @@ export function Topbar() {
       /* Private browsing can deny storage. */
     }
   }, [navigationLayout]);
+  return { theme, setTheme, navigationLayout, setNavigationLayout };
+}
+
+function SidebarResizer() {
+  const { widthPercent, resizeSidebar, saveSidebarWidth, resetSidebarWidth } = useSidebarWidth();
   return (
-    <aside className="app-navigation" data-expanded={expanded}>
       <div
         className="app-navigation-resizer"
         role="separator"
@@ -186,6 +162,19 @@ export function Topbar() {
           saveSidebarWidth();
         }}
       />
+  );
+}
+
+export function Topbar() {
+  const [expanded, setExpanded] = useState(false);
+  const { theme, setTheme, navigationLayout, setNavigationLayout } = useAppearance();
+  const guiding = useGuideActive();
+  useLayoutEffect(() => {
+    if (guiding) setExpanded(false);
+  }, [guiding]);
+  return (
+    <aside className="app-navigation" data-guide="app-nav" data-expanded={expanded}>
+      <SidebarResizer />
       <div className="app-brand">
         <Layers3 size={23} />
         <strong>
@@ -204,7 +193,7 @@ export function Topbar() {
       </div>
       <p className="nav-section-label">工作空间</p>
       <nav aria-label="主导航" className="app-links">
-        {LINKS.map(([to, label, Icon]) => (
+        {workspaceLinks.map(([to, label, Icon]) => (
           <NavLink
             key={to}
             to={to}
@@ -219,12 +208,15 @@ export function Topbar() {
         ))}
       </nav>
       <div className="nav-footer">
+        <GuideEntry />
         <details>
           <summary aria-label="辅助工具" title="辅助工具"><Wrench size={16} aria-hidden="true" /><span>辅助工具</span></summary>
           <div className="nav-aux-links">
-            <NavLink to="/image-test" aria-label="生图测试" title="生图测试" onClick={() => setExpanded(false)}><Image size={16} aria-hidden="true" /><span>生图测试</span></NavLink>
-            <NavLink to="/weight-analysis" aria-label="权重分析" title="权重分析" onClick={() => setExpanded(false)}><ScanSearch size={16} aria-hidden="true" /><span>权重分析</span></NavLink>
-            <NavLink to="/environment" aria-label="环境检测" title="环境检测" onClick={() => setExpanded(false)}><Activity size={16} aria-hidden="true" /><span>环境检测</span></NavLink>
+            {toolLinks.map(([to, label, Icon]) => (
+              <NavLink key={to} to={to} aria-label={label} title={label} onClick={() => setExpanded(false)}>
+                <Icon size={16} aria-hidden="true" /><span>{label}</span>
+              </NavLink>
+            ))}
           </div>
         </details>
         <div className="nav-appearance-controls">

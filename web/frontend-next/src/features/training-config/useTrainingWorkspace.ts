@@ -4,10 +4,12 @@ import { trainingContextKeys } from "../../api/trainingContext";
 import type { TrainingConfigGroup } from "../../api/trainingContext";
 import { useTrainingContext } from "../../app/useTrainingContext";
 import { useTrainingContextStore } from "../../app/trainingContextStore";
+import { useGuideActive } from "../onboarding/context";
 import { datasetKeys } from "../dataset-editor/api";
 import { useTrainingDevices } from "./useTrainingDevices";
 import { ppWiredForFamily } from "./distributedDiagnosis";
 import { useUnsavedChangesGuard } from "../dataset-editor/useUnsavedChangesGuard";
+import { useAppDialog } from "../../components/app-dialog/AppDialogContext";
 import { ApiError } from "../../api/client";
 import {
   fetchRawTrainingConfig,
@@ -61,6 +63,8 @@ export const GROUPS = [
 ] as const;
 
 export function useTrainingWorkspace() {
+  const { confirm } = useAppDialog();
+  const guiding = useGuideActive();
   const queryClient = useQueryClient();
   const context = useTrainingContext({ deferFallback: true });
   const deviceState = useTrainingDevices();
@@ -188,7 +192,7 @@ export function useTrainingWorkspace() {
   }, [contextRefresh, contextRefreshPending, hydratedKey, hydrationKey]);
 
   useEffect(() => {
-    if (context.listsPending || context.listsRefetching || dirty || pendingContextSwitch) return;
+    if (guiding || context.listsPending || context.listsRefetching || dirty || pendingContextSwitch) return;
     if (!context.selectedFileAvailable && !context.files.length) return;
     if (
       !context.selectedFileAvailable &&
@@ -213,6 +217,7 @@ export function useTrainingWorkspace() {
       fallbackProtectionRef.current.preset = undefined;
     }
   }, [
+    guiding,
     context.files,
     context.isPending,
     context.listsRefetching,
@@ -271,7 +276,12 @@ export function useTrainingWorkspace() {
   });
   const saveConflict = save.error instanceof ApiError && save.error.status === 409;
   async function reloadConflictedConfig() {
-    if (!window.confirm("重新加载会放弃当前未保存的配置修改。是否继续？")) return;
+    if (!(await confirm({
+      title: "重新加载配置？",
+      message: "重新加载会放弃当前未保存的配置修改。是否继续？",
+      confirmLabel: "放弃并重新加载",
+      danger: true,
+    }))) return;
     await Promise.all([
       queryClient.refetchQueries({ queryKey: trainingConfigKeys.raw(selectedFile!.path) }),
       queryClient.refetchQueries({ queryKey: trainingContextKeys.merged(selectedFile!.path, context.selectedPreset) }),
@@ -314,18 +324,26 @@ export function useTrainingWorkspace() {
     preflight.reset();
   }, [hydrationKey]);
 
-  function confirmDiscard(label: string) {
+  async function confirmDiscard(label: string) {
     return (
       !dirty ||
-      window.confirm(
-        `当前训练配置有未保存修改。${label}会丢失这些修改，是否继续？`,
-      )
+      confirm({
+        title: "放弃未保存修改？",
+        message: `当前训练配置有未保存修改。${label}会丢失这些修改，是否继续？`,
+        confirmLabel: "放弃修改并继续",
+        cancelLabel: "继续编辑",
+        danger: true,
+      })
     );
   }
 
-  function restorePageDefaults() {
+  async function restorePageDefaults() {
     if (restoreDefaultsBlocked || !selectedFile) return;
-    if (!window.confirm("恢复当前可编辑字段的页面默认值？这只会修改未保存草稿，恢复后仍需保存才生效。")) return;
+    if (!(await confirm({
+      title: "恢复页面默认值？",
+      message: "恢复当前可编辑字段的页面默认值？这只会修改未保存草稿，恢复后仍需保存才生效。",
+      confirmLabel: "恢复默认值",
+    }))) return;
     const editableKeys = new Set(
       fields
         .filter((field) =>

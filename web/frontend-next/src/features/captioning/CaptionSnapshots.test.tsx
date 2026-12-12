@@ -1,4 +1,4 @@
-import { cleanup, screen } from "@testing-library/react";
+import { cleanup, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { jsonResponse, renderInApp } from "../../test/renderInApp";
@@ -54,12 +54,17 @@ describe("caption restore points", () => {
     expect(await screen.findByText(/写回前自动 · 2 个文件/)).toBeTruthy();
     expect(calls[0]).toContain("dataset_file=configs%2Fdatasets%2Fexample.toml");
 
-    vi.spyOn(window, "confirm").mockReturnValue(false);
+    const nativeConfirm = vi.spyOn(window, "confirm");
     await user.click(screen.getByRole("button", { name: "还原" }));
+    const cancelDialog = await screen.findByRole("dialog", { name: "还原标注快照？" });
+    await user.click(within(cancelDialog).getByRole("button", { name: "取消" }));
+    expect(nativeConfirm).not.toHaveBeenCalled();
     expect(calls.some((entry) => entry.includes("/restore"))).toBe(false);
 
-    vi.spyOn(window, "confirm").mockReturnValue(true);
     await user.click(screen.getByRole("button", { name: "还原" }));
+    const acceptDialog = await screen.findByRole("dialog", { name: "还原标注快照？" });
+    await user.click(within(acceptDialog).getByRole("button", { name: "确认还原" }));
+    expect(nativeConfirm).not.toHaveBeenCalled();
     expect(await screen.findByRole("status")).toHaveTextContent("已还原 2 个 caption");
     expect(calls.some((entry) => entry === `POST /api/captioning/caption-snapshots/${snapshot.id}/restore`)).toBe(true);
     expect(restored).toHaveBeenCalled();
@@ -76,8 +81,11 @@ describe("caption restore points", () => {
     await user.click(screen.getByRole("button", { name: "立即备份" }));
     expect(await screen.findByRole("status")).toHaveTextContent("已创建还原点");
 
-    vi.spyOn(window, "confirm").mockReturnValue(true);
+    const nativeConfirm = vi.spyOn(window, "confirm");
     await user.click(screen.getByRole("button", { name: "删除" }));
+    const deleteDialog = await screen.findByRole("dialog", { name: "删除还原点？" });
+    await user.click(within(deleteDialog).getByRole("button", { name: "确认删除" }));
+    expect(nativeConfirm).not.toHaveBeenCalled();
     expect(await screen.findByRole("status")).toHaveTextContent("已删除还原点");
     expect(calls.some((entry) => entry === `DELETE /api/captioning/caption-snapshots/${snapshot.id}`)).toBe(true);
   });
