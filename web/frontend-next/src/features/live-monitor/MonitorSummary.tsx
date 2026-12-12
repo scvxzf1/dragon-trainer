@@ -104,16 +104,19 @@ export function GpuDetails({ gpu, participation }: { gpu: GpuInfo; participation
 
   return <dl className="monitor-gpu-card" data-participation={isSelected ? "selected" : isUnselected ? "unselected" : "idle"}>
     <div className="monitor-gpu-title">
-      <dt><Cpu size={14} className="monitor-gpu-icon" /> GPU {finiteNumber(gpu.index) ?? "?"}</dt>
+      <dt>
+        <Cpu size={14} className="monitor-gpu-icon" />
+        <span>GPU {finiteNumber(gpu.index) ?? "?"}</span>
+        <span className="monitor-gpu-model" title={String(gpu.name || "未记录")}>{String(gpu.name || "未记录")}</span>
+      </dt>
       <dd><span className="monitor-gpu-badge" data-status={isSelected ? "selected" : isUnselected ? "unselected" : "idle"}>{participation}</span></dd>
     </div>
-    <div className="monitor-gpu-name"><dt>型号</dt><dd>{String(gpu.name || "未记录")}</dd></div>
     <div className="monitor-gpu-stats-grid">
       <div className="monitor-gpu-stat"><dt>显存</dt><dd><span>{quantity(gpu.memory_used_gb, " GB", 1)} / {quantity(gpu.memory_total_gb, " GB", 1)}</span>
         {memPct != null ? <div className="monitor-mini-meter" title={`显存已用 ${memPct.toFixed(1)}%`}><div style={{ width: `${memPct}%` }} /></div> : null}</dd></div>
       <div className="monitor-gpu-stat"><dt>利用率</dt><dd><span>{quantity(gpu.gpu_util, "%")}</span>
         {util != null ? <div className="monitor-mini-meter" title={`利用率 ${util}%`}><div style={{ width: `${Math.max(0, Math.min(100, util))}%` }} /></div> : null}</dd></div>
-      <div className="monitor-gpu-stat"><dt>温度</dt><dd>{quantity(gpu.gpu_temp, "°C")}</dd></div>
+      <div className="monitor-gpu-stat"><dt>温度</dt><dd><span>{quantity(gpu.gpu_temp, "°C")}</span></dd></div>
     </div>
   </dl>;
 }

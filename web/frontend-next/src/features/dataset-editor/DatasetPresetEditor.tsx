@@ -202,6 +202,7 @@ export function DatasetPresetEditor({
 
       <DatasetDefaultsEditor form={editor.form} disabled={editor.readonly || busy} />
       <DatasetSubsetList
+        presetKey={editor.currentFile}
         form={editor.form}
         disabled={editor.readonly || busy}
         workbenchDisabled={!canOpenWorkbench || busy}

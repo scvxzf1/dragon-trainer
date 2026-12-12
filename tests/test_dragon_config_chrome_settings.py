@@ -19,19 +19,23 @@ def test_config_chrome_defaults_contextual_and_roundtrips(tmp_path, monkeypatch)
 
     assert defaults["dragon_config_help_always_visible"] is False
     assert defaults["dragon_config_tags_always_visible"] is False
+    assert defaults["dragon_hide_scrollbars"] is False
 
     saved = settings_service.save_global_settings(
         {
             "dragon_config_help_always_visible": True,
             "dragon_config_tags_always_visible": True,
+            "dragon_hide_scrollbars": True,
         }
     )
 
     assert saved["dragon_config_help_always_visible"] is True
     assert saved["dragon_config_tags_always_visible"] is True
+    assert saved["dragon_hide_scrollbars"] is True
     raw = toml.loads(settings_file.read_text(encoding="utf-8"))["global"]
     assert raw["dragon_config_help_always_visible"] is True
     assert raw["dragon_config_tags_always_visible"] is True
+    assert raw["dragon_hide_scrollbars"] is True
 
 
 def test_partial_global_save_preserves_config_chrome_settings(tmp_path, monkeypatch):
@@ -42,3 +46,4 @@ def test_partial_global_save_preserves_config_chrome_settings(tmp_path, monkeypa
 
     assert saved["dragon_config_help_always_visible"] is True
     assert saved["dragon_config_tags_always_visible"] is False
+    assert saved["dragon_hide_scrollbars"] is False

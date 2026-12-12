@@ -58,13 +58,55 @@ export const settingsKeys = {
   models: ["settings", "models"] as const,
 };
 
-export const fetchGlobalSettings = (signal?: AbortSignal) =>
-  apiRequest<GlobalSettings>("/api/settings/global", { signal });
-export const saveGlobalSettings = (payload: Record<string, unknown>) =>
-  apiRequest<GlobalSettings>("/api/settings/global", {
+const HIDE_SCROLLBARS_STORAGE_KEY = "dragon-next-ui-v1-hide-scrollbars";
+
+export function readCachedHideScrollbars(): boolean | undefined {
+  try {
+    const raw = window.localStorage.getItem(HIDE_SCROLLBARS_STORAGE_KEY);
+    if (raw === "true") return true;
+    if (raw === "false") return false;
+  } catch {
+    // Ignore storage restriction errors in private browsing.
+  }
+  return undefined;
+}
+
+export function writeCachedHideScrollbars(value: boolean) {
+  try {
+    window.localStorage.setItem(HIDE_SCROLLBARS_STORAGE_KEY, String(value));
+  } catch {
+    // Ignore storage restriction errors in private browsing.
+  }
+}
+
+export const fetchGlobalSettings = async (signal?: AbortSignal) => {
+  const data = await apiRequest<GlobalSettings>("/api/settings/global", { signal });
+  if (typeof data.dragon_hide_scrollbars === "boolean") {
+    writeCachedHideScrollbars(data.dragon_hide_scrollbars);
+    return data;
+  }
+  const cached = readCachedHideScrollbars();
+  return cached === undefined ? data : { ...data, dragon_hide_scrollbars: cached };
+};
+export const saveGlobalSettings = async (payload: Record<string, unknown>) => {
+  const submittedHide =
+    typeof payload.dragon_hide_scrollbars === "boolean"
+      ? payload.dragon_hide_scrollbars
+      : undefined;
+  if (submittedHide !== undefined) {
+    writeCachedHideScrollbars(submittedHide);
+  }
+  const data = await apiRequest<GlobalSettings>("/api/settings/global", {
     method: "PUT",
     body: JSON.stringify(payload),
   });
+  if (typeof data.dragon_hide_scrollbars === "boolean") {
+    writeCachedHideScrollbars(data.dragon_hide_scrollbars);
+    return data;
+  }
+  const fallback = submittedHide ?? readCachedHideScrollbars();
+  return fallback === undefined ? data : { ...data, dragon_hide_scrollbars: fallback };
+};
 export const fetchModelConfigs = (signal?: AbortSignal) =>
   apiRequest<ModelConfigResponse>("/api/settings/model-configs", { signal });
 export const saveModelConfigs = (payload: ModelConfigResponse) =>

@@ -4,6 +4,7 @@ import { lazy, Suspense, useState } from "react";
 import { RotateCcw } from "lucide-react";
 import { fetchHistoryTaskDetail, historyKeys, type HistoryTaskDetail } from "./api";
 import { historyStateLabel, historyTaskName } from "./historySummary";
+import { formatModelFamilyBadge } from "./historyDisplay";
 import { finiteNumber } from "../../components/trainingNumbers";
 import { HistorySnapshot } from "./HistorySnapshot";
 import { HistoryNewTraining } from "./HistoryNewTraining";
@@ -36,24 +37,28 @@ export function HistoryDetailPage({ taskId: embeddedTaskId, onBack }: { taskId?:
     enabled: Boolean(taskId),
   });
   const task = query.data?.task;
+  const modelBadge = formatModelFamilyBadge(task?.model_family);
   return <div className="history-detail-shell">
     <main className="history-detail-page" data-view={tab}>
       <header className="history-detail-header" data-guide="history-detail">
-        <div>
+        <div className="history-detail-topbar">
           {embedded ? <button type="button" className="history-back" onClick={onBack}>返回当前监控</button>
             : <Link to={`/history${listSearch ? `?${listSearch}` : ""}`} className="history-back">返回历史</Link>}
-          <div className="history-detail-title">
-            <h1>{historyTaskName(task)}</h1>
-            {task && <span className="history-detail-state" data-state={task.state}><i aria-hidden="true" />{historyStateLabel(task.state)}</span>}
-          </div>
+          {task && <div className="history-detail-commands">
+            {!embedded && task.job === "training" && <button type="button" disabled={Boolean(query.error)} onClick={() => setResumeOpen(true)}>
+              <RotateCcw size={15} />检查点续训
+            </button>}
+            {!embedded && task.job === "training" && <HistoryNewTraining key={taskId} detail={query.data!} disabled={Boolean(query.error)} />}
+          </div>}
+        </div>
+        <div className="history-detail-title">
+          <h1 title={historyTaskName(task)}>{historyTaskName(task)}</h1>
+        </div>
+        <div className="history-detail-meta">
+          {task && <span className="history-detail-state" data-state={task.state}><i aria-hidden="true" />{historyStateLabel(task.state)}</span>}
+          {modelBadge && <span className="history-detail-model" data-family={task?.model_family} title={`基座模型：${task?.model_family}`}>{modelBadge}</span>}
           <p>{task?.job === "preprocess" ? "数据预处理" : task?.job === "training" ? "模型训练" : "历史任务"} · {task?.started_at_text || taskId}</p>
         </div>
-        {task && <div className="history-detail-commands">
-          {!embedded && task.job === "training" && <button type="button" disabled={Boolean(query.error)} onClick={() => setResumeOpen(true)}>
-            <RotateCcw size={16} />检查点续训
-          </button>}
-          {!embedded && task.job === "training" && <HistoryNewTraining key={taskId} detail={query.data!} disabled={Boolean(query.error)} />}
-        </div>}
       </header>
       <nav className="page-tabs" data-guide="history-views" aria-label="历史详情视图">
         {VIEWS.map(([key, label]) => {

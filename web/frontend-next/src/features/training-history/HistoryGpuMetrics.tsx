@@ -73,9 +73,14 @@ export function HistoryGpuMetrics({ points, total, whitelist = [], taskId }: {
     : devices.length ? whitelist.length ? `任务已选 GPU ${whitelist.join("、")}` : "参与设备未确认" : "仅有汇总记录";
 
   return <section className="history-gpu-metrics" aria-label="GPU 资源历史">
-    {taskId && <div className="history-gpu-loading" role="status">已读取 {history.read} / {history.total ?? "未知"} 个采样点{history.loading ? <> · 正在读取 <button type="button" onClick={history.cancel}>取消读取</button></> : null}{history.error ? <><span role="alert"> · {history.error}</span> <button type="button" onClick={history.retry}>重新读取</button></> : null}</div>}
     <div className="history-gpu-heading">
-      <div><h2>GPU 资源</h2><p>{device ? `GPU ${device.index} · ${device.name} · ${scope}` : scope}</p></div>
+      <div className="history-gpu-heading-main">
+        <div className="history-gpu-title-row">
+          <h2>GPU 资源</h2>
+          {taskId && <div className="history-gpu-loading" role="status">已读取 {history.read} / {history.total ?? "未知"} 点{history.loading ? <> · 正在读取 <button type="button" onClick={history.cancel}>取消读取</button></> : null}{history.error ? <><span role="alert"> · {history.error}</span> <button type="button" onClick={history.retry}>重新读取</button></> : null}</div>}
+        </div>
+        <p>{device ? `GPU ${device.index} · ${device.name} · ${scope}` : scope}</p>
+      </div>
       {devices.length ? <div className="history-gpu-choices" role="group" aria-label="GPU 资源范围">
         <button type="button" aria-pressed={!device} onClick={() => { setSelectedKey(""); setSelectedSample(""); setAnchor(null); }}>汇总</button>
         {devices.map((item) => <button type="button" key={item.key} aria-pressed={device?.key === item.key}

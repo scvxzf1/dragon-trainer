@@ -509,6 +509,8 @@ test("long dataset names and paths remain within narrow and desktop viewports", 
 
   await expect(page.locator(".dataset-detail-header h2")).toHaveText(`${longName}.toml`);
   await expect(page.locator(".dataset-detail-header p").filter({ hasText: longFile })).toHaveText(longFile);
+  await expect(page.locator(".dataset-preset-title strong")).toHaveText(`${longName}.toml`);
+  await page.getByRole("switch", { name: "详细管理" }).click();
   await expect(page.locator(".dataset-preset-path")).toHaveText(longFile);
 
   for (const width of [390, 1440]) {

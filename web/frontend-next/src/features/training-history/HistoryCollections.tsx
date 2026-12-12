@@ -6,9 +6,8 @@ import {
   useQuery,
   useQueryClient,
 } from "@tanstack/react-query";
-import { useRef, useState } from "react";
-import { CommandDialog } from "../../components/CommandDialog";
-import { FolderPlus, Pencil, Trash2 } from "lucide-react";
+import { useState } from "react";
+import { CornerDownRight, FolderPlus, Pencil, Trash2 } from "lucide-react";
 import {
   batchUpdateHistoryTasks,
   fetchHistoryCollections,
@@ -16,37 +15,69 @@ import {
   saveHistoryCollections,
   type HistoryTaskSummary,
 } from "./api";
+import {
+  HistoryCollectionDialog,
+  type CollectionDialogState,
+} from "./HistoryCollectionDialog";
+import {
+  buildCollectionTree,
+  DIRECT_COLLECTION_PREFIX,
+  parseCollectionFilter,
+  remapCollectionPath,
+  splitCollectionPath,
+  updateCollectionSettingsForMutation,
+} from "./historyCollectionHierarchy";
+
+type ConfirmationState = {
+  level: "parent" | "child";
+  target: string;
+  next: string | null;
+};
 
 export function HistoryCollections({
   tasks,
   current,
   onSelect,
-  complete, hasMore, loadingMore, onLoadMore,
+  complete,
+  hasMore,
+  loadingMore,
+  onLoadMore,
 }: {
   tasks: HistoryTaskSummary[];
   current: string;
   onSelect: (value: string) => void;
-  complete: boolean; hasMore?: boolean; loadingMore?: boolean; onLoadMore?: () => void;
+  complete: boolean;
+  hasMore?: boolean;
+  loadingMore?: boolean;
+  onLoadMore?: () => void;
 }) {
-  const [dialog, setDialog] = useState<"new" | { rename: string } | null>(null);
-  const [confirmation, setConfirmation] = useState<{ name: string; next: string | null } | null>(null);
-  const [draftName, setDraftName] = useState("");
-  const nameInputRef = useRef<HTMLInputElement>(null);
+  const [dialog, setDialog] = useState<CollectionDialogState | null>(null);
+  const [confirmation, setConfirmation] = useState<ConfirmationState | null>(null);
   const qc = useQueryClient();
   const query = useQuery({
     queryKey: historyKeys.collections,
     queryFn: ({ signal }) => fetchHistoryCollections(signal),
   });
-  const settings = query.data || {
-    collection_order: [],
-    config_group_order: {},
-  };
+  const settings = query.data || { collection_order: [], config_group_order: {} };
   const names = [
     ...new Set([
       ...settings.collection_order,
       ...tasks.map((task) => task.group || "").filter(Boolean),
     ]),
   ];
+  const tree = buildCollectionTree(names, tasks);
+  const parentNames = tree.map((node) => node.name);
+  const parsed = parseCollectionFilter(current);
+  const activeParentNode = parsed.parent
+    ? tree.find((node) => node.name === parsed.parent)
+    : undefined;
+  const activeParentValue =
+    parsed.mode === "all"
+      ? "all"
+      : parsed.mode === "uncategorized"
+        ? ""
+        : parsed.parent;
+
   const mutation = useMutation({
     mutationKey: historyKeys.collections,
     mutationFn: (operation: () => Promise<unknown>) => operation(),
@@ -58,65 +89,65 @@ export function HistoryCollections({
   });
   const pending = useIsMutating({ mutationKey: ["training-history"] }) > 0;
   const busy = query.isPending || Boolean(query.error) || pending;
-  function change(name: string, next: string | null) {
+
+  function applyMutation(level: "parent" | "child", target: string, next: string | null) {
     if (!complete || busy) return;
-    if (!names.includes(name) || (next && (next.length > 48 || names.includes(next)))) return;
-    const ids = tasks.flatMap(task => task.group === name && task.id ? [task.id] : []);
+    const groupedIds = new Map<string, string[]>();
+    for (const task of tasks) {
+      if (!task.id || !task.group) continue;
+      const remapped = remapCollectionPath(task.group, target, next, level);
+      if (remapped === null || remapped === task.group) continue;
+      const ids = groupedIds.get(remapped) ?? [];
+      ids.push(task.id);
+      groupedIds.set(remapped, ids);
+    }
+    const updated = updateCollectionSettingsForMutation(
+      settings.collection_order,
+      settings.config_group_order,
+      target,
+      next,
+      level,
+    );
     mutation.mutate(async () => {
-      if (ids.length)
-        await batchUpdateHistoryTasks({
-          action: "set_group",
-          group: next || "",
-          task_ids: ids,
-        });
-      const order = settings.collection_order.filter((entry) => entry !== name);
-      const configOrder = { ...settings.config_group_order };
-      const previous = configOrder[name];
-      delete configOrder[name];
-      if (next) {
-        order.push(next);
-        if (previous) configOrder[next] = previous;
+      for (const [group, task_ids] of groupedIds) {
+        if (task_ids.length) {
+          await batchUpdateHistoryTasks({ action: "set_group", group, task_ids });
+        }
       }
-      await saveHistoryCollections({
-        collection_order: [...new Set(order)],
-        config_group_order: configOrder,
-      });
-      onSelect(next || "all");
+      await saveHistoryCollections(updated);
+      if (next) onSelect(next);
+      else if (level === "child") onSelect(splitCollectionPath(target).parent || "all");
+      else onSelect("all");
     });
   }
-  function submitName() {
-    const next = draftName.trim();
-    if (!next || next.length > 48 || names.includes(next)) return;
-    if (dialog === "new")
-      mutation.mutate(() =>
-        saveHistoryCollections({
-          ...settings,
-          collection_order: [...new Set([...names, next])],
-        }),
-      );
-    else if (dialog?.rename) setConfirmation({ name: dialog.rename, next });
-    setDialog(null);
-    setDraftName("");
-  }
-  const customSelected = Boolean(current && current !== "all" && names.includes(current));
+
+  const customParentSelected = Boolean(activeParentNode);
+  const customChildSelected =
+    parsed.mode === "child" &&
+    Boolean(activeParentNode?.children.some((item) => item.fullPath === current));
   const uncategorizedCount = tasks.filter((task) => !task.group).length;
+  const showDirectOption =
+    Boolean(activeParentNode) &&
+    activeParentNode!.children.length > 0 &&
+    activeParentNode!.directCount > 0;
+
   return (
     <aside className="object-library history-collections-compact" aria-label="任务集合">
       <div className="history-collection-bar">
         <select
           aria-label="任务集合"
-          value={current}
+          value={activeParentValue}
           onChange={(event) => onSelect(event.target.value)}
         >
           <option value="all">全部集合 ({tasks.length})</option>
           <option value="">未分类 ({uncategorizedCount})</option>
-          {names.map((name) => (
-            <option key={name} value={name}>
-              {name} ({tasks.filter((task) => task.group === name).length})
+          {tree.map((node) => (
+            <option key={node.name} value={node.name}>
+              {node.name} ({node.totalCount})
             </option>
           ))}
-          {current && current !== "all" && !names.includes(current) && (
-            <option value={current}>{current} (0)</option>
+          {parsed.parent && !activeParentNode && (
+            <option value={parsed.parent}>{parsed.parent} (0)</option>
           )}
         </select>
         <div className="history-collection-actions">
@@ -125,24 +156,22 @@ export function HistoryCollections({
             disabled={busy}
             title="新建集合"
             aria-label="新建集合"
-            onClick={() => {
-              setDraftName("");
-              setDialog("new");
-            }}
+            onClick={() =>
+              setDialog({ kind: "new", level: "parent", parent: parsed.parent })
+            }
           >
             <FolderPlus size={15} />
           </button>
-          {customSelected && (
+          {customParentSelected && (
             <>
               <button
                 type="button"
                 disabled={busy || !complete}
                 title={complete ? "重命名集合" : "加载完整列表后可重命名集合"}
                 aria-label="重命名集合"
-                onClick={() => {
-                  setDraftName(current);
-                  setDialog({ rename: current });
-                }}
+                onClick={() =>
+                  setDialog({ kind: "rename", level: "parent", target: parsed.parent })
+                }
               >
                 <Pencil size={15} />
               </button>
@@ -151,9 +180,9 @@ export function HistoryCollections({
                 disabled={busy || !complete}
                 title={complete ? "移除集合" : "加载完整列表后可移除集合"}
                 aria-label="移除集合"
-                onClick={() => {
-                  setConfirmation({ name: current, next: null });
-                }}
+                onClick={() =>
+                  setConfirmation({ level: "parent", target: parsed.parent, next: null })
+                }
               >
                 <Trash2 size={15} />
               </button>
@@ -161,6 +190,80 @@ export function HistoryCollections({
           )}
         </div>
       </div>
+
+      {customParentSelected && activeParentNode && (
+        <div className="history-subcollection-bar">
+          <CornerDownRight
+            size={13}
+            className="history-subcollection-icon"
+            aria-hidden="true"
+          />
+          <select
+            aria-label="二级子集合"
+            value={current}
+            onChange={(event) => onSelect(event.target.value)}
+          >
+            <option value={activeParentNode.name}>
+              {activeParentNode.children.length
+                ? `全部二级 (${activeParentNode.totalCount})`
+                : `直属 (${activeParentNode.directCount})`}
+            </option>
+            {showDirectOption && (
+              <option value={`${DIRECT_COLLECTION_PREFIX}${activeParentNode.name}`}>
+                仅直属 ({activeParentNode.directCount})
+              </option>
+            )}
+            {activeParentNode.children.map((child) => (
+              <option key={child.fullPath} value={child.fullPath}>
+                {child.name} ({child.count})
+              </option>
+            ))}
+            {parsed.mode === "child" && !customChildSelected && (
+              <option value={current}>{parsed.child} (0)</option>
+            )}
+          </select>
+          <div className="history-collection-actions">
+            <button
+              type="button"
+              disabled={busy}
+              title="新建二级子集合"
+              aria-label="新建二级子集合"
+              onClick={() =>
+                setDialog({ kind: "new", level: "child", parent: activeParentNode.name })
+              }
+            >
+              <FolderPlus size={14} />
+            </button>
+            {customChildSelected && (
+              <>
+                <button
+                  type="button"
+                  disabled={busy || !complete}
+                  title={complete ? "重命名二级子集合" : "加载完整列表后可重命名子集合"}
+                  aria-label="重命名二级子集合"
+                  onClick={() =>
+                    setDialog({ kind: "rename", level: "child", target: current })
+                  }
+                >
+                  <Pencil size={14} />
+                </button>
+                <button
+                  type="button"
+                  disabled={busy || !complete}
+                  title={complete ? "移除二级子集合（记录退回所属一级）" : "加载完整列表后可移除子集合"}
+                  aria-label="移除二级子集合"
+                  onClick={() =>
+                    setConfirmation({ level: "child", target: current, next: null })
+                  }
+                >
+                  <Trash2 size={14} />
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+      )}
+
       {!complete && (
         <p className="muted history-collection-hint">
           <span>{hasMore ? "部分记录未加载，加载后可改名/移除" : "搜索模式下不可改名/移除"}</span>
@@ -181,61 +284,64 @@ export function HistoryCollections({
           {(query.error || mutation.error)?.message}
         </p>
       )}
-      {confirmation && createPortal(<InlineConfirmDialog title={confirmation.next ? "重命名集合" : "移除集合"}
-        message={`${confirmation.next ? `将“${confirmation.name}”重命名为“${confirmation.next}”` : `移除集合“${confirmation.name}”，其中的记录转入未分类`}？同配置关联的历史记录会一起调整，文件和产物保留。`}
-        danger={!confirmation.next} confirmDisabled={busy || !complete} onCancel={() => setConfirmation(null)}
-        onConfirm={() => { change(confirmation.name, confirmation.next); setConfirmation(null); }} />, document.body)}
-      {dialog && createPortal(
-        <CommandDialog
-          title={dialog === "new" ? "新建集合" : "重命名集合"}
-          onClose={() => !mutation.isPending && setDialog(null)}
-          busy={mutation.isPending}
-          initialFocusRef={nameInputRef}
-        >
-          <form
-            className="command-form"
-            onSubmit={(event) => {
-              event.preventDefault();
-              submitName();
+
+      {confirmation &&
+        createPortal(
+          <InlineConfirmDialog
+            title={
+              confirmation.next
+                ? confirmation.level === "child"
+                  ? "重命名二级子集合"
+                  : "重命名集合"
+                : confirmation.level === "child"
+                  ? "移除二级子集合"
+                  : "移除集合"
+            }
+            message={
+              confirmation.next
+                ? `将“${confirmation.target}”重命名为“${confirmation.next}”？${
+                    confirmation.level === "parent" ? "其下所有二级子集合及" : ""
+                  }同配置关联的历史记录会一起调整，文件和产物保留。`
+                : confirmation.level === "child"
+                  ? `移除二级子集合“${confirmation.target}”，其中的记录退回所属一级集合“${splitCollectionPath(confirmation.target).parent}”？同配置关联的历史记录会一起调整，文件和产物保留。`
+                  : `移除集合“${confirmation.target}”，其本身及下属子集合中的记录将转入未分类？同配置关联的历史记录会一起调整，文件和产物保留。`
+            }
+            danger={!confirmation.next}
+            confirmDisabled={busy || !complete}
+            onCancel={() => setConfirmation(null)}
+            onConfirm={() => {
+              applyMutation(confirmation.level, confirmation.target, confirmation.next);
+              setConfirmation(null);
             }}
-          >
-            <label>
-              集合名称
-              <input
-                ref={nameInputRef}
-                value={draftName}
-                maxLength={48}
-                onChange={(event) => setDraftName(event.target.value)}
-              />
-            </label>
-            {draftName.trim() && names.includes(draftName.trim()) && (
-              <p className="form-error" role="alert">
-                集合名称不能重复。
-              </p>
-            )}
-            <div className="toolbar">
-              <button
-                type="button"
-                onClick={() => setDialog(null)}
-                disabled={mutation.isPending}
-              >
-                取消
-              </button>
-              <button
-                type="submit"
-                className="primary"
-                disabled={
-                  !draftName.trim() ||
-                  names.includes(draftName.trim()) ||
-                  mutation.isPending
-                }
-              >
-                保存
-              </button>
-            </div>
-          </form>
-        </CommandDialog>, document.body
-      )}
+          />,
+          document.body,
+        )}
+
+      {dialog &&
+        createPortal(
+          <HistoryCollectionDialog
+            dialog={dialog}
+            parents={parentNames}
+            existingNames={names}
+            busy={mutation.isPending}
+            onClose={() => !mutation.isPending && setDialog(null)}
+            onCreate={(fullPath) => {
+              mutation.mutate(async () => {
+                await saveHistoryCollections({
+                  ...settings,
+                  collection_order: [...new Set([...names, fullPath])],
+                });
+                onSelect(fullPath);
+              });
+              setDialog(null);
+            }}
+            onRename={(level, target, nextTarget) => {
+              setConfirmation({ level, target, next: nextTarget });
+              setDialog(null);
+            }}
+          />,
+          document.body,
+        )}
     </aside>
   );
 }

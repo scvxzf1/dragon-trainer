@@ -7,7 +7,13 @@ import { createPortal } from "react-dom";
 import { InlineConfirmDialog } from "../../components/InlineConfirmDialog";
 import { HistoryMoveCollectionDialog } from "./HistoryMoveCollectionDialog";
 import { SplitPaneResizer, useSplitPaneWidth } from "../../components/SplitPaneResizer";
-import { formatConfigGroupFilterValue, formatHistoryConfigDisplay, historyArchivedFilterLabel, historyStateFilterLabel } from "./historyDisplay";
+import {
+  formatConfigGroupFilterValue,
+  formatHistoryConfigDisplay,
+  formatHistoryDayGroup,
+  historyArchivedFilterLabel,
+  historyStateFilterLabel,
+} from "./historyDisplay";
 import {
   useIsMutating,
   useInfiniteQuery,
@@ -17,7 +23,7 @@ import {
 } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
-import { Layers, List } from "lucide-react";
+import { Layers, List, PanelLeftClose, PanelLeftOpen } from "lucide-react";
 import {
   batchUpdateHistoryTasks,
   fetchHistoryTasks,
@@ -30,10 +36,19 @@ import { HistoryConfigGroups } from "./HistoryConfigGroups";
 import { HistoryComparison } from "./HistoryComparison";
 import { RuntimeDeleteDialog } from "./RuntimeDeleteDialog";
 import {
-  historyCollectionNames, orderedHistoryTasks,
+  historyCollectionNames,
   historyConfigKey,
   historyStacks,
+  historyTaskTimestampMs,
+  orderedHistoryTasks,
+  sortHistoryTasksByTime,
 } from "./historyOrder";
+import {
+  formatCollectionFilterLabel,
+  matchesCollectionFilter,
+  parseCollectionFilter,
+  splitCollectionPath,
+} from "./historyCollectionHierarchy";
 import { HistoryDrag } from "./HistoryDrag";
 import { HistoryTaskCard } from "./HistoryTaskCard";
 import { HistoryTaskStack } from "./HistoryTaskStack";
@@ -44,6 +59,7 @@ import "./HistoryPage.css";
 import "./HistoryWorkspaceLayout.css";
 
 const HISTORY_REFRESH_INTERVAL_MS = 15_000;
+const HISTORY_SIDEBAR_OPEN_KEY = "dragon-next.history-sidebar-open";
 const ACTIVE_HISTORY_STATES = new Set([
   "queued",
   "starting",
@@ -93,6 +109,24 @@ export function HistoryPage() {
   const [groupView, setGroupView] = useState<GroupView>("all");
   const [multiConfigGroups, setMultiConfigGroups] = useState<string[]>([]);
   const [groupMenu, setGroupMenu] = useState<{ keys: string[]; x: number; y: number } | null>(null);
+  const [sidebarOpen, setSidebarOpen] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem(HISTORY_SIDEBAR_OPEN_KEY) !== "false";
+    } catch {
+      return true;
+    }
+  });
+  function toggleSidebar() {
+    setSidebarOpen((current) => {
+      const next = !current;
+      try {
+        window.localStorage.setItem(HISTORY_SIDEBAR_OPEN_KEY, String(next));
+      } catch {
+        /* Keep toggle usable when storage is unavailable. */
+      }
+      return next;
+    });
+  }
   useEffect(() => { setMultiConfigGroups([]); }, [configGroup, collection]);
   const advanced = {
     base: params.get("base") || "",
@@ -213,8 +247,13 @@ export function HistoryPage() {
   const focusedGroup = useMemo(() => activeGroups.length ? mergeConfigGroupSummaries(activeGroups, tasks) : groups.find(group => group.key === configGroup), [activeGroups, tasks, groups, configGroup]);
   const activeSet = useMemo(() => new Set(activeKeys), [activeKeys]);
   const menuGroups = groups.filter(group => groupMenu?.keys.includes(group.key));
-  const scoped = useMemo(() => orderedHistoryTasks(filteredTasks.filter(task => (collection === "all" || (task.group || "") === collection) &&
-    (activeSet.size ? activeSet.has(historyConfigKey(task)) : !configGroup || historyConfigKey(task) === configGroup)), collections.data), [filteredTasks, collection, configGroup, activeSet, collections.data]);
+  const scoped = useMemo(() => {
+    const matched = filteredTasks.filter(task => matchesCollectionFilter(task.group, collection) &&
+      (activeSet.size ? activeSet.has(historyConfigKey(task)) : !configGroup || historyConfigKey(task) === configGroup));
+    return stacked
+      ? orderedHistoryTasks(matched, collections.data)
+      : sortHistoryTasksByTime(matched);
+  }, [filteredTasks, collection, configGroup, activeSet, collections.data, stacked]);
   const visible = useMemo(() => (configGroup || activeSet.size) ? scoped.filter(task => matchesGroupView(task, groupView)) : scoped, [scoped, configGroup, activeSet, groupView]);
   const openGroupMenu = (keys: string | string[], event: React.MouseEvent) => {
     event.preventDefault();
@@ -255,6 +294,18 @@ export function HistoryPage() {
     ["compute", "底模计算路径", (task: HistoryTaskSummary) => task.base_compute],
   ] as const;
 
+  const activeParentHasChildren = useMemo(() => {
+    const parsedCollection = parseCollectionFilter(collection);
+    if (!parsedCollection.parent) return false;
+    const allNames = historyCollectionNames(
+      tasks,
+      collections.data ?? { collection_order: [], config_group_order: {} },
+    );
+    return allNames.some((entry) => {
+      const parts = splitCollectionPath(entry);
+      return parts.parent === parsedCollection.parent && Boolean(parts.child);
+    });
+  }, [collection, tasks, collections.data]);
   const stacks = useMemo(() => historyStacks(visible), [visible]);
   const pageSize = stacked ? 10 : 100;
   const itemCount = stacked ? stacks.length : visible.length;
@@ -268,7 +319,7 @@ export function HistoryPage() {
   const activeFilters = [
     ["q", "搜索", search], ["state", "状态", state === "all" ? "" : historyStateFilterLabel(state)],
     ["archived", "归档", archived === "active" ? "" : historyArchivedFilterLabel(archived)],
-    ["collection", "集合", collection === "all" ? "" : collection || "未分类"],
+    ["collection", "集合", formatCollectionFilterLabel(collection)],
     [activeKeys.length ? "multiConfig" : "config", "配置组", activeKeys.length ? `已选 ${activeKeys.length} 组` : configGroup && formatConfigGroupFilterValue(configGroup, tasks)],
     ...advancedFields.map(([key, label]) => [key, label, key === "source" ? formatHistoryConfigDisplay(advanced[key]).name : advanced[key]]),
   ].filter(([, , value]) => value);
@@ -385,9 +436,28 @@ export function HistoryPage() {
               <span><strong>{counts.archived}</strong>归档</span>
             </section>
           </div>
-          <button type="button" disabled={query.isFetching || busy || verifyingSelection} onClick={() => { void refreshHistory(); }}>
-            {query.isFetching || verifyingSelection ? "刷新中" : "刷新"}
-          </button>
+          <div className="history-topbar-actions">
+            <button
+              type="button"
+              className="history-sidebar-toggle"
+              data-open={sidebarOpen}
+              aria-pressed={sidebarOpen}
+              aria-controls="history-sidebar-panel"
+              aria-label={sidebarOpen ? "收起分组栏" : "展开分组栏"}
+              title={sidebarOpen ? "收起集合与配置分组栏" : "展开集合与配置分组栏"}
+              onClick={toggleSidebar}
+            >
+              {sidebarOpen ? (
+                <PanelLeftClose size={15} aria-hidden="true" />
+              ) : (
+                <PanelLeftOpen size={15} aria-hidden="true" />
+              )}
+              <span>{sidebarOpen ? "收起分组" : "展开分组"}</span>
+            </button>
+            <button type="button" disabled={query.isFetching || busy || verifyingSelection} onClick={() => { void refreshHistory(); }}>
+              {query.isFetching || verifyingSelection ? "刷新中" : "刷新"}
+            </button>
+          </div>
         </header>
 
         <div className="history-toolbar" data-guide="history-filters">
@@ -460,7 +530,7 @@ export function HistoryPage() {
             <button
               type="button"
               aria-label="平铺任务"
-              title="平铺任务"
+              title="按时间平铺（最新运行在前）"
               aria-pressed={!stacked}
               onClick={() => filter("layout", "list")}
             >
@@ -572,8 +642,13 @@ export function HistoryPage() {
           disabled={!selectionReady}
           onMoved={() => setSelected([])}
         >
-          <div className="model-workspace history-workspace" ref={workspaceRef} style={sidebarWidth.workspaceStyle}>
-            <div className="history-sidebar" data-guide="history-groups">
+          <div
+            className="model-workspace history-workspace"
+            ref={workspaceRef}
+            data-sidebar-collapsed={!sidebarOpen || undefined}
+            style={sidebarOpen ? sidebarWidth.workspaceStyle : undefined}
+          >
+            <div id="history-sidebar-panel" className="history-sidebar" data-guide="history-groups" hidden={!sidebarOpen}>
               <HistoryCollections hasMore={Boolean(query.hasNextPage)} loadingMore={query.isFetching || restore.restoring} onLoadMore={() => { void query.fetchNextPage(); }}
                 tasks={tasks}
                 complete={
@@ -604,7 +679,7 @@ export function HistoryPage() {
                 }}
               />
             </div>
-            <SplitPaneResizer controls={sidebarWidth} paneSelector=".history-sidebar" className="history-sidebar-resizer" ariaLabel="调整历史侧栏宽度" />
+            {sidebarOpen && <SplitPaneResizer controls={sidebarWidth} paneSelector=".history-sidebar" className="history-sidebar-resizer" ariaLabel="调整历史侧栏宽度" />}
             <section className="history-list" data-guide="history-list" aria-label="历史任务列表">
               {focusedGroup && <HistoryGroupFocusBar group={focusedGroup} groupKeys={activeKeys.length ? activeKeys : [configGroup]} onClearMulti={() => setMultiConfigGroups([])} tasks={scoped} view={groupView} setView={setGroupView} busy={!selectionReady || busy} run={runGroupAction} onMenu={openGroupMenu} />}
               {restore.restoring ? <div className="history-restore" role="status">
@@ -618,10 +693,15 @@ export function HistoryPage() {
                     .map((stack) => (
                       <HistoryTaskStack
                         key={stack.id}
-                        stack={stack} onOpenMenu={event => openGroupMenu(stack.key, event)} defaultOpen={defaultOpen}
+                        stack={stack}
+                        onOpenMenu={event => openGroupMenu(stack.key, event)}
+                        defaultOpen={defaultOpen}
+                        pageSize={stacks.length === 1 ? 25 : 10}
                         selected={selected}
                         busy={busy || !selectionReady}
                         listSearch={listSearch}
+                        activeCollection={collection}
+                        activeParentHasChildren={activeParentHasChildren}
                         onToggle={toggleSelected}
                         onToggleGroup={(ids) =>
                           setSelected((current) =>
@@ -632,20 +712,33 @@ export function HistoryPage() {
                         }
                       />
                     ))
-                ) : (
-                  visible
-                    .slice(currentPage * pageSize, (currentPage + 1) * pageSize)
-                    .map((task) => (
-                      <HistoryTaskCard
-                        key={task.id}
-                        task={task}
-                        selected={selected}
-                        busy={busy || !selectionReady}
-                        listSearch={listSearch}
-                        onToggle={toggleSelected}
-                      />
-                    ))
-                )
+                ) : (() => {
+                  const pageTasks = visible.slice(currentPage * pageSize, (currentPage + 1) * pageSize);
+                  let lastDayKey = "";
+                  return pageTasks.map((task) => {
+                    const day = formatHistoryDayGroup(historyTaskTimestampMs(task));
+                    const showDivider = Boolean(day && day.key !== lastDayKey);
+                    if (day) lastDayKey = day.key;
+                    return (
+                      <div key={task.id} className="history-timeline-item">
+                        {showDivider && day && (
+                          <div className="history-date-divider" role="separator">
+                            <span>{day.label}</span>
+                          </div>
+                        )}
+                        <HistoryTaskCard
+                          task={task}
+                          selected={selected}
+                          busy={busy || !selectionReady}
+                          listSearch={listSearch}
+                          activeCollection={collection}
+                          activeParentHasChildren={activeParentHasChildren}
+                          onToggle={toggleSelected}
+                        />
+                      </div>
+                    );
+                  });
+                })()
               ) : (
                 <p className="history-empty">
                   {query.isFetching
@@ -655,49 +748,61 @@ export function HistoryPage() {
                         : "没有匹配的历史记录。"}
                 </p>
               )}
-              <div className="toolbar">
-                {/* Commit pagination before another click can reuse a transition's old search params. */}
-                <span>
-                  {visible.length} 条
-                  {stacked ? ` · ${stacks.length} 个配置组` : ""} · 第{" "}
-                  {currentPage + 1} 页
-                </span>
-                <button
-                  type="button"
-                  disabled={restore.restoring || currentPage === 0}
-                  onClick={() =>
-                    setParams((current) => {
-                      const next = new URLSearchParams(current);
-                      next.set("page", String(Math.max(0, (Number(current.get("page")) || 0) - 1)));
-                      next.delete("anchor");
-                      return next;
-                    }, { flushSync: true })
-                  }
-                >
-                  上一页
-                </button>
-                <button
-                  type="button"
-                  disabled={restore.restoring || (currentPage + 1) * pageSize >= itemCount}
-                  onClick={() =>
-                    setParams((current) => {
-                      const next = new URLSearchParams(current);
-                      next.set("page", String(Math.min(Math.ceil(itemCount / pageSize) - 1, (Number(current.get("page")) || 0) + 1)));
-                      next.delete("anchor");
-                      return next;
-                    }, { flushSync: true })
-                  }
-                >
-                  下一页
-                </button>
-                <button
-                  type="button"
-                  disabled={restore.restoring || query.isFetching || !query.hasNextPage}
-                  onClick={() => query.fetchNextPage()}
-                >
-                  载入更多记录
-                </button>
-              </div>
+              {(() => {
+                const totalPages = Math.max(1, Math.ceil(itemCount / pageSize));
+                const showOuterPager = totalPages > 1;
+                return (
+                  <div className="toolbar history-list-pager">
+                    {/* Commit pagination before another click can reuse a transition's old search params. */}
+                    <span className="history-list-pager-info">
+                      {visible.length} 条
+                      {stacked ? ` · ${stacks.length} 个配置组` : ""}
+                      {showOuterPager ? ` · 第 ${currentPage + 1} / ${totalPages} 页` : ""}
+                    </span>
+                    <div className="history-list-pager-actions">
+                      {showOuterPager && (
+                        <>
+                          <button
+                            type="button"
+                            disabled={restore.restoring || currentPage === 0}
+                            onClick={() =>
+                              setParams((current) => {
+                                const next = new URLSearchParams(current);
+                                next.set("page", String(Math.max(0, (Number(current.get("page")) || 0) - 1)));
+                                next.delete("anchor");
+                                return next;
+                              }, { flushSync: true })
+                            }
+                          >
+                            上一页
+                          </button>
+                          <button
+                            type="button"
+                            disabled={restore.restoring || (currentPage + 1) * pageSize >= itemCount}
+                            onClick={() =>
+                              setParams((current) => {
+                                const next = new URLSearchParams(current);
+                                next.set("page", String(Math.min(Math.ceil(itemCount / pageSize) - 1, (Number(current.get("page")) || 0) + 1)));
+                                next.delete("anchor");
+                                return next;
+                              }, { flushSync: true })
+                            }
+                          >
+                            下一页
+                          </button>
+                        </>
+                      )}
+                      <button
+                        type="button"
+                        disabled={restore.restoring || query.isFetching || !query.hasNextPage}
+                        onClick={() => query.fetchNextPage()}
+                      >
+                        载入更多记录
+                      </button>
+                    </div>
+                  </div>
+                );
+              })()}
             </section>
           </div>
         </HistoryDrag>

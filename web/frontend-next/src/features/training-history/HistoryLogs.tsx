@@ -80,20 +80,26 @@ export function HistoryLogs({ taskId, running = false }: { taskId: string; runni
   return <section className="history-log-workspace" aria-label="完整训练日志">
     <div className="history-log-toolbar">
       <form className="history-log-search" onSubmit={(event) => { event.preventDefault(); void find(); }}>
-        <Search size={16} />
-        <input aria-label="搜索全部日志" placeholder="搜索全部日志" maxLength={512} value={search} onChange={(event) => {
-          searchRequest.current?.abort(); setSearching(false); setSearch(event.target.value); setMatch(null); setSearchError("");
-        }} />
-        <button type="submit" title="搜索全部日志" aria-label="执行全局搜索" disabled={!search.trim() || searching}><CornerDownLeft size={16} /></button>
+        <div className="history-log-search-field">
+          <Search size={14} aria-hidden="true" />
+          <input aria-label="搜索全部日志" placeholder="搜索全部日志" maxLength={512} value={search} onChange={(event) => {
+            searchRequest.current?.abort(); setSearching(false); setSearch(event.target.value); setMatch(null); setSearchError("");
+          }} />
+        </div>
+        <button type="submit" title="搜索全部日志" aria-label="执行全局搜索" disabled={!search.trim() || searching}><CornerDownLeft size={14} /></button>
       </form>
-      <span className="history-log-match" role="status">{searching ? "搜索中…" : match ? `${match.match_ordinal} / ${match.matches_total} 匹配` : ""}</span>
-      <button title="上一匹配" aria-label="上一匹配" disabled={!search.trim() || searching} onClick={() => void find("backward")}><ChevronUp size={16} /></button>
-      <button title="下一匹配" aria-label="下一匹配" disabled={!search.trim() || searching} onClick={() => void find()}><ChevronDown size={16} /></button>
-      <label className="checkbox-row"><input type="checkbox" checked={follow} onChange={(event) => setFollow(event.target.checked)} />跟随末尾</label>
-      <button title="刷新日志" aria-label="刷新日志" onClick={() => setRevision((value) => value + 1)}><RefreshCw size={16} /></button>
-      <a className="history-log-download" href={`${logUrl(taskId)}/download`} title="下载完整日志" aria-label="下载完整日志"><Download size={17} /></a>
+      <div className="history-log-match-nav">
+        <span className="history-log-match" role="status">{searching ? "搜索中…" : match ? `${match.match_ordinal} / ${match.matches_total} 匹配` : ""}</span>
+        <button type="button" title="上一匹配" aria-label="上一匹配" disabled={!search.trim() || searching} onClick={() => void find("backward")}><ChevronUp size={15} /></button>
+        <button type="button" title="下一匹配" aria-label="下一匹配" disabled={!search.trim() || searching} onClick={() => void find()}><ChevronDown size={15} /></button>
+      </div>
+      <div className="history-log-actions">
+        <label className="checkbox-row"><input type="checkbox" checked={follow} onChange={(event) => setFollow(event.target.checked)} />跟随末尾</label>
+        <button type="button" title="刷新日志" aria-label="刷新日志" onClick={() => setRevision((value) => value + 1)}><RefreshCw size={14} /></button>
+        <a className="history-log-download" href={`${logUrl(taskId)}/download`} title="下载完整日志" aria-label="下载完整日志"><Download size={14} /></a>
+      </div>
     </div>
-    {error && <div role="alert">{error}<button onClick={() => setRevision((value) => value + 1)}>重试</button></div>}
+    {error && <div className="history-log-error" role="alert">{error}<button type="button" onClick={() => setRevision((value) => value + 1)}>重试</button></div>}
     <div className="history-log-viewport" ref={viewport} role="log" aria-live="off" tabIndex={0}
       onWheel={() => setFollow(false)} onPointerDown={() => setFollow(false)} onTouchStart={() => setFollow(false)} onKeyDown={(event) => { if (["ArrowUp", "PageUp", "Home"].includes(event.key)) setFollow(false); }}
       onScroll={(event) => {

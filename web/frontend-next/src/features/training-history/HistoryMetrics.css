@@ -1,19 +1,161 @@
-.history-metrics-stack { display: grid; gap: 20px; margin-top: 24px; }
+.history-metrics-stack {
+  display: grid;
+  gap: 12px;
+  margin-top: 10px;
+}
+
 .history-metrics-card {
+  container-type: inline-size;
+  container-name: history-metrics-card;
   min-width: 0;
-  padding: 22px 26px;
+  padding: 14px 18px;
   background: var(--surface);
   border: 1px solid var(--line);
-  border-radius: 16px;
-  box-shadow: 0 2px 8px rgb(0 0 0 / 0.04), 0 1px 2px rgb(0 0 0 / 0.06);
+  border-radius: 12px;
+  box-shadow: var(--shadow-sm);
 }
-.history-metrics-card > .history-gpu-metrics { margin-top: 0; border-top: 0; }
-.history-metrics-card .chart-section { padding-block: 0; border-bottom: 0; }
-.history-metrics-card .training-metric-controls { margin-top: 0; }
-.history-metrics-card .history-gpu-heading { padding-top: 8px; }
-.history-metrics-card .history-gpu-charts { gap: 18px; }
-.history-metrics-card .history-gpu-charts .chart-section { padding: 16px; background: var(--surface); border: 1px solid var(--line); border-radius: 12px; }
+
+.history-metrics-card > .history-gpu-metrics {
+  margin-top: 0;
+  border-top: 0;
+}
+
+.history-metrics-card .chart-section {
+  padding-block: 0;
+  border-bottom: 0;
+}
+
+.history-metrics-card .chart-section + .chart-section {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+
+.history-metrics-card .chart-heading {
+  gap: 6px 12px;
+}
+
+.history-metrics-card .chart-heading h2 {
+  margin: 0;
+  font-size: 14.5px;
+  font-weight: 650;
+}
+
+.history-metrics-card .chart-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+  font-size: 12px;
+}
+
+.history-metrics-card .chart-controls select {
+  min-height: 28px;
+  height: 28px;
+  padding: 0 28px 0 8px;
+  line-height: 26px;
+  font-size: 12px;
+}
+
+.history-metrics-card .training-metric-controls {
+  min-height: 0;
+  margin: 0 0 10px;
+  padding: 6px 10px;
+  gap: 6px 14px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  font-size: 12px;
+}
+
+.history-metrics-card .training-metric-visibility,
+.history-metrics-card .training-metric-values {
+  gap: 6px 12px;
+}
+
+.history-metrics-card .training-metric-values {
+  margin-inline-start: auto;
+}
+
+.history-metrics-card .training-metric-latest {
+  padding: 1px 7px;
+  border-radius: 4px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  font-size: 11.5px;
+  font-weight: 600;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+.history-metrics-card .training-chart-legend {
+  gap: 12px;
+  margin: 4px 0 2px;
+  font-size: 11.5px;
+  font-weight: 500;
+}
+
+.history-metrics-card .data-scope {
+  margin: 6px 0 8px;
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+
+.history-metrics-card > .chart-section .metric-chart {
+  height: 256px;
+}
+
+.history-metrics-card .chart-inspection {
+  font-size: 11.5px;
+  min-height: 1.3em;
+  margin: 4px 0 0;
+}
+
+.history-metrics-card .chart-inspection:empty {
+  min-height: 0;
+  margin: 0;
+}
+
+.history-metrics-card .history-gpu-heading {
+  padding-top: 0;
+}
+
+.history-metrics-card .history-gpu-charts {
+  gap: 10px;
+}
+
+.history-metrics-card .history-gpu-charts .chart-section {
+  margin-top: 0;
+  padding: 10px 12px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
+
+.history-metrics-card .history-gpu-charts .chart-section + .chart-section {
+  margin-top: 0;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+
+.history-metrics-card .history-gpu-charts .chart-heading {
+  margin-bottom: 4px;
+}
+
+.history-metrics-card .history-gpu-charts .chart-heading h2 {
+  font-size: 13px;
+}
+
+@container history-metrics-card (max-width: 720px) {
+  .history-metrics-card .training-metric-values {
+    margin-inline-start: 0;
+  }
+}
+
 @media (max-width: 600px) {
-  .history-metrics-card { padding: 16px; }
-  .history-metrics-card .history-gpu-charts .chart-section { padding: 12px; }
+  .history-metrics-card {
+    padding: 12px;
+  }
+  .history-metrics-card .history-gpu-charts .chart-section {
+    padding: 10px;
+  }
 }

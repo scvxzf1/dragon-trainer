@@ -9,18 +9,59 @@ import {
 } from '@dnd-kit/core';
 import { SortableContext, sortableKeyboardCoordinates, verticalListSortingStrategy } from '@dnd-kit/sortable';
 import { useEffect, useState } from 'react';
-import { useFieldArray, type UseFormReturn } from 'react-hook-form';
+import { useFieldArray, useWatch, type Control, type UseFormReturn } from 'react-hook-form';
 
+import { InlineConfirmDialog } from '../../components/InlineConfirmDialog';
+import {
+  applyGlobalAdvancedRulesToForm,
+  detectAdvancedRulesUniformity,
+  extractGlobalAdvancedRules,
+  pickSubsetSettings,
+  type AdvancedRulesMode,
+} from './datasetAdvancedRules';
+import { DatasetGlobalAdvancedPanel } from './DatasetGlobalAdvancedPanel';
 import { emptyDatasetRow, type DatasetFormValues } from './datasetForm';
 import { SortableDatasetSubset } from './SortableDatasetSubset';
 
+const ADVANCED_MODE_STORAGE_KEY = 'dragon-next.dataset-advanced-mode';
+
+function readPreferredAdvancedMode(): AdvancedRulesMode {
+  try {
+    return window.localStorage.getItem(ADVANCED_MODE_STORAGE_KEY) === 'global' ? 'global' : 'per_subset';
+  } catch {
+    return 'per_subset';
+  }
+}
+
+function savePreferredAdvancedMode(mode: AdvancedRulesMode) {
+  try {
+    window.localStorage.setItem(ADVANCED_MODE_STORAGE_KEY, mode);
+  } catch {
+    /* optional preference */
+  }
+}
+
+function SubsetModeDiffBadge({ control }: { control: Control<DatasetFormValues> }) {
+  const rows = useWatch({ control, name: 'datasets' }) || [];
+  const defaults = useWatch({ control, name: 'defaults' });
+  const check = detectAdvancedRulesUniformity(rows, defaults);
+  if (check.uniform) return null;
+  return (
+    <small className="dataset-mode-diff-pill" title={check.diffReasons.join(' · ')}>
+      含子集差异
+    </small>
+  );
+}
+
 export function DatasetSubsetList({
+  presetKey,
   form,
   disabled,
   workbenchDisabled,
   onOpenWorkbench,
   onImageCount,
 }: {
+  presetKey?: string;
   form: UseFormReturn<DatasetFormValues>;
   disabled: boolean;
   workbenchDisabled: boolean;
@@ -35,12 +76,84 @@ export function DatasetSubsetList({
     useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }),
   );
   const [selectedId, setSelectedId] = useState(rows.fields[0]?.id || '');
+  const [collapsedIds, setCollapsedIds] = useState<Set<string>>(() => new Set());
+  const [confirmUnifyReasons, setConfirmUnifyReasons] = useState<string[] | null>(null);
+  const [advancedMode, setAdvancedMode] = useState<AdvancedRulesMode>(() => {
+    const preferred = readPreferredAdvancedMode();
+    if (preferred === 'global') {
+      const check = detectAdvancedRulesUniformity(form.getValues('datasets'), form.getValues('defaults'));
+      return check.uniform ? 'global' : 'per_subset';
+    }
+    return 'per_subset';
+  });
+
+  useEffect(() => {
+    if (!presetKey) return;
+    setCollapsedIds(new Set());
+    setConfirmUnifyReasons(null);
+    const preferred = readPreferredAdvancedMode();
+    if (preferred === 'global') {
+      const check = detectAdvancedRulesUniformity(form.getValues('datasets'), form.getValues('defaults'));
+      setAdvancedMode(check.uniform ? 'global' : 'per_subset');
+    } else {
+      setAdvancedMode('per_subset');
+    }
+  }, [presetKey, form]);
 
   useEffect(() => {
     if (!rows.fields.some((field) => field.id === selectedId)) {
       setSelectedId(rows.fields[0]?.id || '');
     }
   }, [rows.fields, selectedId]);
+
+  function switchAdvancedMode(nextMode: AdvancedRulesMode) {
+    if (nextMode === advancedMode) return;
+    if (nextMode === 'per_subset') {
+      setAdvancedMode('per_subset');
+      savePreferredAdvancedMode('per_subset');
+      return;
+    }
+    const check = detectAdvancedRulesUniformity(form.getValues('datasets'), form.getValues('defaults'));
+    if (!check.uniform) {
+      setConfirmUnifyReasons(check.diffReasons);
+      return;
+    }
+    setAdvancedMode('global');
+    savePreferredAdvancedMode('global');
+  }
+
+  function confirmUnifyGlobal() {
+    const rules = extractGlobalAdvancedRules(form.getValues('datasets'));
+    applyGlobalAdvancedRulesToForm(form, rules, { syncDefaults: true });
+    setConfirmUnifyReasons(null);
+    setAdvancedMode('global');
+    savePreferredAdvancedMode('global');
+  }
+
+  function appendSubset() {
+    const base = emptyDatasetRow(form.getValues('defaults'));
+    if (advancedMode === 'global') {
+      const rules = extractGlobalAdvancedRules(form.getValues('datasets'));
+      rows.append({
+        ...base,
+        mask_mode: rules.mask_mode,
+        mask_dir: rules.mask_mode === 'external' ? rules.mask_dir : '',
+        nl_tag_mix: { ...rules.nl_tag_mix },
+        trigger_clone: { ...rules.trigger_clone },
+      });
+      return;
+    }
+    rows.append(base);
+  }
+
+  function resetSubsetSettings(index: number) {
+    const defaults = form.getValues('defaults');
+    const current = form.getValues(`datasets.${index}.settings`);
+    form.setValue(`datasets.${index}.settings`, { ...current, ...pickSubsetSettings(defaults) }, {
+      shouldDirty: true,
+      shouldValidate: true,
+    });
+  }
 
   function handleDragEnd(event: DragEndEvent) {
     if (!event.over || event.active.id === event.over.id) return;
@@ -108,17 +221,51 @@ export function DatasetSubsetList({
     revalidate();
   }
 
+  const allCollapsed = rows.fields.length > 1 && rows.fields.every((field) => collapsedIds.has(field.id));
+  function toggleCollapseAll() {
+    if (allCollapsed) {
+      setCollapsedIds(new Set());
+    } else {
+      setCollapsedIds(new Set(rows.fields.map((field) => field.id)));
+    }
+  }
+
   return (
     <section className="dataset-subsets">
       <header>
-        <div>
+        <div className="dataset-subsets-title">
           <h3>数据子集</h3>
           <span>{rows.fields.length} 项</span>
+          {advancedMode === 'per_subset' && <SubsetModeDiffBadge control={form.control} />}
         </div>
         <div className="dataset-subset-commands">
+          <div className="dataset-advanced-mode-switch" role="group" aria-label="高级规则编辑方式">
+            <span className="dataset-mode-label">高级规则</span>
+            <button
+              type="button"
+              aria-pressed={advancedMode === 'per_subset'}
+              disabled={disabled}
+              onClick={() => switchAdvancedMode('per_subset')}
+            >
+              逐子集
+            </button>
+            <button
+              type="button"
+              aria-pressed={advancedMode === 'global'}
+              disabled={disabled}
+              onClick={() => switchAdvancedMode('global')}
+            >
+              全局统一
+            </button>
+          </div>
+          {rows.fields.length > 1 && (
+            <button type="button" className="dataset-collapse-all-btn" onClick={toggleCollapseAll}>
+              {allCollapsed ? '全部展开' : '全部收起'}
+            </button>
+          )}
           <button
             type="button"
-            onClick={() => rows.append(emptyDatasetRow(form.getValues('defaults')))}
+            onClick={appendSubset}
             disabled={disabled || editEnabled}
           >
             添加子集
@@ -128,6 +275,9 @@ export function DatasetSubsetList({
           </button>
         </div>
       </header>
+
+      {advancedMode === 'global' && <DatasetGlobalAdvancedPanel form={form} disabled={disabled} />}
+
       {editEnabled && rows.fields.some((_field, index) => form.watch(`datasets.${index}.is_reg`)) ? (
         <p className="dataset-command-error" role="alert">编辑 LoRA 首版不支持正则数据，请先移除正则子集。</p>
       ) : null}
@@ -146,9 +296,19 @@ export function DatasetSubsetList({
                 index={index}
                 rowCount={rows.fields.length}
                 selected={field.id === selectedId}
+                collapsed={rows.fields.length > 1 && collapsedIds.has(field.id)}
+                advancedMode={advancedMode}
                 disabled={disabled}
                 workbenchDisabled={workbenchDisabled}
                 onSelect={() => setSelectedId(field.id)}
+                onToggleCollapse={() => setCollapsedIds((current) => {
+                  const next = new Set(current);
+                  if (next.has(field.id)) next.delete(field.id);
+                  else next.add(field.id);
+                  return next;
+                })}
+                onSwitchPerSubset={() => switchAdvancedMode('per_subset')}
+                onResetSettings={() => resetSubsetSettings(index)}
                 onImageCount={onImageCount}
                 onOpenWorkbench={onOpenWorkbench ? () => onOpenWorkbench(index) : undefined}
                 onMove={(nextIndex) => rows.move(index, nextIndex)}
@@ -159,6 +319,16 @@ export function DatasetSubsetList({
           </div>
         </SortableContext>
       </DndContext>
+
+      {confirmUnifyReasons && (
+        <InlineConfirmDialog
+          title="切换为全局统一高级规则"
+          message={`检测到当前子集存在差异（${confirmUnifyReasons.join('、')}）。切换为“全局统一”将以首个适用子集的蒙版与实验规则覆盖同步到全部子集，并将所有子集参数重置为继承上方默认训练参数（仍需手动保存）。确定继续吗？`}
+          confirmLabel="同步并切换为全局"
+          onCancel={() => setConfirmUnifyReasons(null)}
+          onConfirm={confirmUnifyGlobal}
+        />
+      )}
     </section>
   );
 }

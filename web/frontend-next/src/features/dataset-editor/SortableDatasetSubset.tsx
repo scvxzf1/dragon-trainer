@@ -1,11 +1,16 @@
 import { formatShortcutText, matchesShortcutEvent, useShortcutBinding } from "../../app/shortcuts";
 import { useSortable } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
-import { ArrowDown, ArrowUp, GripVertical, Images, Trash2 } from 'lucide-react';
+import { ArrowDown, ArrowUp, ChevronDown, ChevronRight, GripVertical, Images, RotateCcw, Trash2 } from 'lucide-react';
 import { type KeyboardEvent } from 'react';
 import { useWatch, type Control, type FieldPath, type UseFormReturn } from 'react-hook-form';
 
 import { SettingSwitch } from '../../components/SettingSwitch';
+import {
+  buildAdvancedRuleBadges,
+  hasSubsetSettingsOverride,
+  type AdvancedRulesMode,
+} from './datasetAdvancedRules';
 import type { DatasetFormValues } from './datasetForm';
 import { DatasetExperimentalSection } from './DatasetExperimentalSection';
 import { DatasetFieldLabel } from './DatasetFieldLabel';
@@ -20,9 +25,14 @@ type Props = {
   index: number;
   rowCount: number;
   selected: boolean;
+  collapsed?: boolean;
+  advancedMode?: AdvancedRulesMode;
   disabled: boolean;
   workbenchDisabled: boolean;
   onSelect: () => void;
+  onToggleCollapse?: () => void;
+  onSwitchPerSubset?: () => void;
+  onResetSettings?: () => void;
   onImageCount?: (source: string, count: number | null) => void;
   onOpenWorkbench?: () => void;
   onMove: (index: number) => void;
@@ -30,55 +40,71 @@ type Props = {
   onCopyExperimental: (sourceId: string, targetIds: string[]) => void;
 };
 
-const MASK_BADGE_LABELS: Record<string, string> = {
-  external: '外部蒙版',
-  embedded: 'Alpha 蒙版',
-  auto: '自动蒙版',
-};
-
-function buildAdvancedBadges(
-  row: DatasetFormValues['datasets'][number],
-  defaults: DatasetFormValues['defaults'],
-): string[] {
-  const badges: string[] = [];
-  if (row.mask_mode && row.mask_mode !== 'none') {
-    badges.push(MASK_BADGE_LABELS[row.mask_mode] || '蒙版已开启');
-  }
-  if (row.nl_tag_mix?.enabled) badges.push('NL/Tag 混合');
-  if (row.trigger_clone?.enabled) badges.push('触发词克隆');
-  const s = row.settings;
-  const hasOverride = s && (
-    s.resolution !== defaults.resolution
-    || s.batch_size !== defaults.batch_size
-    || s.prior_loss_weight !== defaults.prior_loss_weight
-    || s.enable_bucket !== defaults.enable_bucket
-    || s.min_bucket_reso !== defaults.min_bucket_reso
-    || s.max_bucket_reso !== defaults.max_bucket_reso
-    || s.caption_extension !== defaults.caption_extension
-    || s.caption_source_mode !== defaults.caption_source_mode
-    || s.keep_tokens !== defaults.keep_tokens
-    || s.keep_tokens_separator !== defaults.keep_tokens_separator
+function AdvancedSummaryBadges({
+  control,
+  index,
+  includeOverrides = true,
+  emptyLabel = '蒙版 · 子集覆写 · 实验规则',
+}: {
+  control: Control<DatasetFormValues>;
+  index: number;
+  includeOverrides?: boolean;
+  emptyLabel?: string;
+}) {
+  const row = useWatch({ control, name: `datasets.${index}` });
+  const defaults = useWatch({ control, name: 'defaults' });
+  const badges = buildAdvancedRuleBadges(row, defaults, { includeOverrides });
+  return (
+    <span className="dataset-advanced-badges">
+      {badges.length > 0
+        ? badges.map((badge) => <em key={badge}>{badge}</em>)
+        : <small>{emptyLabel}</small>}
+    </span>
   );
-  if (hasOverride) badges.push('子集参数覆写');
-  return badges;
 }
 
-function AdvancedSummaryBadges({
+function SubsetCollapsedSummary({
   control,
   index,
 }: {
   control: Control<DatasetFormValues>;
   index: number;
 }) {
-  const row = useWatch({ control, name: `datasets.${index}` });
-  const defaults = useWatch({ control, name: 'defaults' });
-  const badges = row && defaults ? buildAdvancedBadges(row, defaults) : [];
+  const sourceDir = useWatch({ control, name: `datasets.${index}.source_dir` }) || '';
+  const repeats = useWatch({ control, name: `datasets.${index}.num_repeats` });
+  const tail = sourceDir.replaceAll('\\', '/').split('/').filter(Boolean).pop() || sourceDir || '未设置目录';
   return (
-    <span className="dataset-advanced-badges">
-      {badges.length > 0
-        ? badges.map((badge) => <em key={badge}>{badge}</em>)
-        : <small>蒙版 · 子集覆写 · 实验规则</small>}
+    <span className="dataset-subset-collapsed-summary" title={sourceDir}>
+      <code>{tail}</code>
+      {typeof repeats === 'number' && Number.isFinite(repeats) && <em>×{repeats}</em>}
     </span>
+  );
+}
+
+function ResetOverridesButton({
+  control,
+  index,
+  disabled,
+  onReset,
+}: {
+  control: Control<DatasetFormValues>;
+  index: number;
+  disabled: boolean;
+  onReset: () => void;
+}) {
+  const settings = useWatch({ control, name: `datasets.${index}.settings` });
+  const defaults = useWatch({ control, name: 'defaults' });
+  const hasOverride = hasSubsetSettingsOverride(settings, defaults);
+  return (
+    <button
+      type="button"
+      className="dataset-reset-overrides-btn"
+      disabled={disabled || !hasOverride}
+      onClick={onReset}
+    >
+      <RotateCcw size={12} aria-hidden="true" />
+      重置为默认参数
+    </button>
   );
 }
 
@@ -89,9 +115,14 @@ export function SortableDatasetSubset({
   index,
   rowCount,
   selected,
+  collapsed = false,
+  advancedMode = 'per_subset',
   disabled,
   workbenchDisabled,
   onSelect,
+  onToggleCollapse,
+  onSwitchPerSubset,
+  onResetSettings,
   onImageCount,
   onOpenWorkbench,
   onMove,
@@ -135,6 +166,7 @@ export function SortableDatasetSubset({
       className="dataset-row-editor"
       aria-label={`子集 ${index + 1}`}
       data-selected={selected}
+      data-collapsed={collapsed || undefined}
       data-dragging={sortable.isDragging}
       onFocusCapture={onSelect}
     >
@@ -143,6 +175,17 @@ export function SortableDatasetSubset({
       <div className="dataset-row-heading">
         <div className="dataset-row-tools">
           <div className="dataset-row-order-controls">
+            {rowCount > 1 && onToggleCollapse && (
+              <button
+                type="button"
+                className="dataset-sort-button"
+                aria-label={collapsed ? `展开子集 ${index + 1}` : `收起子集 ${index + 1}`}
+                aria-expanded={!collapsed}
+                onClick={onToggleCollapse}
+              >
+                {collapsed ? <ChevronRight size={14} aria-hidden="true" /> : <ChevronDown size={14} aria-hidden="true" />}
+              </button>
+            )}
             <button
               ref={sortable.setActivatorNodeRef}
               type="button"
@@ -170,6 +213,7 @@ export function SortableDatasetSubset({
               {editRole === 'before' ? '编辑前' : editRole === 'after' ? '编辑后' : '正则'}
             </span>
           )}
+          {collapsed && <SubsetCollapsedSummary control={form.control} index={index} />}
         </div>
 
         <div className="dataset-row-header-actions">
@@ -194,7 +238,7 @@ export function SortableDatasetSubset({
         </div>
       </div>
 
-      <div className="dataset-row-body">
+      <div className="dataset-row-body" hidden={collapsed}>
         <DatasetSourcePathField
           form={form}
           path={path('source_dir')}
@@ -283,30 +327,64 @@ export function SortableDatasetSubset({
               </div>
             </div>
 
-            <details className="dataset-row-advanced dataset-wide-field">
-              <summary>
-                <span className="dataset-advanced-title">高级规则</span>
-                <AdvancedSummaryBadges control={form.control} index={index} />
-              </summary>
-              <div className="dataset-row-advanced-body">
-                <DatasetMaskFields form={form} index={index} disabled={disabled} />
-                <div className="dataset-subset-overrides">
-                  <header className="dataset-overrides-header">
-                    <h4>子集参数覆写</h4>
-                    <span>仅作用于当前子集，默认继承上方全局训练参数</span>
-                  </header>
-                  <DatasetSettingsFields form={form} prefix={`datasets.${index}.settings`} disabled={disabled} />
+            {advancedMode === 'global' ? (
+              <div className="dataset-row-global-follow dataset-wide-field">
+                <div className="dataset-row-global-follow-main">
+                  <strong>遵循全局高级规则</strong>
+                  <AdvancedSummaryBadges
+                    control={form.control}
+                    index={index}
+                    includeOverrides={false}
+                    emptyLabel="继承默认参数 · 无额外规则"
+                  />
                 </div>
-                <DatasetExperimentalSection
-                  form={form}
-                  index={index}
-                  fieldId={fieldId}
-                  fieldIds={fieldIds}
-                  disabled={disabled}
-                  onCopyExperimental={onCopyExperimental}
-                />
+                {onSwitchPerSubset && (
+                  <button
+                    type="button"
+                    className="dataset-switch-per-subset-btn"
+                    disabled={disabled}
+                    onClick={onSwitchPerSubset}
+                  >
+                    改为逐子集编辑
+                  </button>
+                )}
               </div>
-            </details>
+            ) : (
+              <details className="dataset-row-advanced dataset-wide-field">
+                <summary>
+                  <span className="dataset-advanced-title">高级规则</span>
+                  <AdvancedSummaryBadges control={form.control} index={index} />
+                </summary>
+                <div className="dataset-row-advanced-body">
+                  <DatasetMaskFields form={form} index={index} disabled={disabled} />
+                  <div className="dataset-subset-overrides">
+                    <header className="dataset-overrides-header">
+                      <div>
+                        <h4>子集参数覆写</h4>
+                        <span>仅作用于当前子集，默认继承上方全局训练参数</span>
+                      </div>
+                      {onResetSettings && (
+                        <ResetOverridesButton
+                          control={form.control}
+                          index={index}
+                          disabled={disabled}
+                          onReset={onResetSettings}
+                        />
+                      )}
+                    </header>
+                    <DatasetSettingsFields form={form} prefix={`datasets.${index}.settings`} disabled={disabled} />
+                  </div>
+                  <DatasetExperimentalSection
+                    form={form}
+                    index={index}
+                    fieldId={fieldId}
+                    fieldIds={fieldIds}
+                    disabled={disabled}
+                    onCopyExperimental={onCopyExperimental}
+                  />
+                </div>
+              </details>
+            )}
           </>
         )}
       </div>

@@ -44,7 +44,7 @@
   min-height: 0;
   grid-template-rows: minmax(0, 1fr);
   overflow: hidden;
-  margin-top: 6px;
+  margin-top: 2px;
 }
 
 .next-layout[data-history-workspace="true"] .history-sidebar {

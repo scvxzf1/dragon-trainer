@@ -1,7 +1,11 @@
 import { syncShortcutsFromSettings } from "./shortcuts";
 import { useQuery } from "@tanstack/react-query";
 import { useEffect } from "react";
-import { fetchGlobalSettings, settingsKeys } from "../features/settings/api";
+import {
+  fetchGlobalSettings,
+  readCachedHideScrollbars,
+  settingsKeys,
+} from "../features/settings/api";
 
 const routeScales: Record<string, string> = {
   training: "config",
@@ -60,12 +64,18 @@ export function useUIPreferences(path: string) {
     root.dataset.nextTags = data.dragon_config_tags_always_visible
       ? "always"
       : "contextual";
+    const hideScrollbars =
+      typeof data.dragon_hide_scrollbars === "boolean"
+        ? data.dragon_hide_scrollbars
+        : readCachedHideScrollbars() ?? false;
+    root.dataset.nextScrollbar = hideScrollbars ? "hidden" : "slim";
     media.addEventListener("change", update);
     return () => {
       media.removeEventListener("change", update);
       delete root.dataset.nextMotion;
       delete root.dataset.nextHelp;
       delete root.dataset.nextTags;
+      delete root.dataset.nextScrollbar;
     };
   }, [data]);
   useEffect(() => syncShortcutsFromSettings(data.ui_shortcuts), [data.ui_shortcuts]);

@@ -1,9 +1,23 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { ChevronDown, ChevronRight } from 'lucide-react';
 import { useWatch, type Control, type UseFormReturn } from 'react-hook-form';
 
-import type { DatasetFormValues } from './datasetForm';
+import {
+  pickSubsetSettings,
+  syncDefaultsToFollowingSubsets,
+} from './datasetAdvancedRules';
+import type { DatasetFormValues, DatasetSettingsValues } from './datasetForm';
 import { DatasetSettingsFields } from './DatasetSettingsFields';
+
+const DEFAULTS_OPEN_STORAGE_KEY = 'dragon-next.dataset-defaults-open';
+
+function readDefaultsOpenPreference(): boolean {
+  try {
+    return window.localStorage.getItem(DEFAULTS_OPEN_STORAGE_KEY) !== 'false';
+  } catch {
+    return true;
+  }
+}
 
 function DefaultsSummaryChips({ control }: { control: Control<DatasetFormValues> }) {
   const defaults = useWatch({ control, name: 'defaults' });
@@ -26,11 +40,42 @@ function DefaultsSummaryChips({ control }: { control: Control<DatasetFormValues>
 export function DatasetDefaultsEditor({
   form,
   disabled,
+  syncAllSubsets = false,
 }: {
   form: UseFormReturn<DatasetFormValues>;
   disabled: boolean;
+  syncAllSubsets?: boolean;
 }) {
-  const [open, setOpen] = useState(true);
+  const [open, setOpen] = useState<boolean>(readDefaultsOpenPreference);
+  const prevDefaultsRef = useRef<DatasetSettingsValues>(pickSubsetSettings(form.getValues('defaults')));
+  const syncAllRef = useRef(syncAllSubsets);
+  syncAllRef.current = syncAllSubsets;
+
+  useEffect(() => {
+    prevDefaultsRef.current = pickSubsetSettings(form.getValues('defaults'));
+    const subscription = form.watch((values, info) => {
+      if (!values.defaults) return;
+      const next = pickSubsetSettings(values.defaults as DatasetSettingsValues);
+      if (info.name && info.name.startsWith('defaults.') && info.type === 'change') {
+        prevDefaultsRef.current = syncDefaultsToFollowingSubsets(form, prevDefaultsRef.current, next, syncAllRef.current);
+      } else if (!info.type) {
+        prevDefaultsRef.current = next;
+      }
+    });
+    return () => subscription.unsubscribe();
+  }, [form]);
+
+  function toggleOpen() {
+    setOpen((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem(DEFAULTS_OPEN_STORAGE_KEY, String(next));
+      } catch {
+        /* optional preference */
+      }
+      return next;
+    });
+  }
 
   return (
     <fieldset className="dataset-default-fields" data-guide="dataset-defaults" data-collapsed={!open || undefined}>
@@ -40,7 +85,7 @@ export function DatasetDefaultsEditor({
           type="button"
           className="dataset-defaults-toggle"
           aria-expanded={open}
-          onClick={() => setOpen((prev) => !prev)}
+          onClick={toggleOpen}
         >
           {open ? <ChevronDown size={15} aria-hidden="true" /> : <ChevronRight size={15} aria-hidden="true" />}
           <strong>默认训练参数</strong>

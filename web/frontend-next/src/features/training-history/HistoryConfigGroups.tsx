@@ -1,9 +1,10 @@
 import { Check } from 'lucide-react';
 import { useLibraryMultiSelect } from '../../components/useLibraryMultiSelect';
 import { useMemo, useState, type MouseEvent } from "react";
-import { formatHistoryConfigDisplay, splitConfigPrefixByNeighbors } from "./historyDisplay";
+import { formatHistoryConfigDisplay, formatModelFamilyBadge, splitConfigPrefixByNeighbors } from "./historyDisplay";
 import { HistoryDragItem } from "./HistoryDrag";
 import { sortConfigGroupSummaries, type ConfigGroupSortMode, type ConfigGroupSummary } from "./historyConfigGroupStats";
+import { isAggregateCollectionFilter } from "./historyCollectionHierarchy";
 
 const sortNames = { custom: "自定义顺序", recent: "最近运行", count: "记录最多", errors: "异常优先", name: "文件名" };
 const tones = { running: "有运行中任务", idle: "完成", interrupted: "有中断记录", error: "有异常记录", neutral: "暂无状态" };
@@ -20,7 +21,14 @@ export function HistoryConfigGroups({ groups, collection, selected, onSelect, on
     return "custom";
   });
   const ordered = useMemo(() => sortConfigGroupSummaries(groups, sort), [groups, sort]);
-  const matching = ordered.filter(group => group.label.toLowerCase().includes(search.trim().toLowerCase()));
+  const query = search.trim().toLowerCase();
+  const matching = ordered.filter(group => {
+    if (!query) return true;
+    const familyLabel = formatModelFamilyBadge(group.modelFamily).toLowerCase();
+    return group.label.toLowerCase().includes(query)
+      || group.modelFamily.toLowerCase().includes(query)
+      || familyLabel.includes(query);
+  });
   const emptyCount = matching.filter(group => !group.visibleCount && group.key !== selected).length;
   const displayed = matching.filter(group => showEmpty || group.visibleCount || group.key === selected);
   const names = splitConfigPrefixByNeighbors(displayed.map(group => formatHistoryConfigDisplay(group.label).name));
@@ -47,6 +55,7 @@ export function HistoryConfigGroups({ groups, collection, selected, onSelect, on
       {displayed.map((group, i) => {
         const display = formatHistoryConfigDisplay(group.label);
         const { prefix, suffix } = names[i];
+        const familyLabel = formatModelFamilyBadge(group.modelFamily);
         const count = `当前筛选 ${group.visibleCount} 条 / 已加载共 ${group.loadedCount} 条`;
         const checked = selection.multiSelectedSet.has(group.key);
         const focused = !active && selected === group.key;
@@ -60,10 +69,13 @@ export function HistoryConfigGroups({ groups, collection, selected, onSelect, on
             <i className="history-config-status-dot" data-status={group.statusTone} aria-hidden="true" />
             <i className="history-config-check-box" aria-hidden="true">{checked && <Check size={12} strokeWidth={3} />}</i>
           </button>}
-          data={{ kind: "config", collection: group.collection, key: group.key, region: sort === "custom" && collection !== "all" ? "nav" : `move:${group.key}`, label: display.name, taskIds: group.loadedIds }}>
+          data={{ kind: "config", collection: group.collection, key: group.key, region: sort === "custom" && !isAggregateCollectionFilter(collection) ? "nav" : `move:${group.key}`, label: display.name, taskIds: group.loadedIds }}>
           <button type="button" className="object-row" data-empty={!group.visibleCount} data-selected={focused || checked} aria-label={display.name}
-            aria-description={`${tones[group.statusTone]}，${count}`} onMouseDown={selection.handleItemMouseDown} onClick={e => selection.handleItemClick(group.key, e)}>
-            <span className="history-config-name" title={display.full}>{prefix && <em>{prefix}</em>}<strong>{suffix}</strong></span>
+            aria-description={`${familyLabel ? `${familyLabel}，` : ""}${tones[group.statusTone]}，${count}`} onMouseDown={selection.handleItemMouseDown} onClick={e => selection.handleItemClick(group.key, e)}>
+            <span className="history-config-info" title={display.full}>
+              <span className="history-config-name">{prefix && <em>{prefix}</em>}<strong>{suffix}</strong></span>
+              {familyLabel && <span className="history-config-family" data-family={group.modelFamily} aria-hidden="true" title={`基座模型：${familyLabel}`}>{familyLabel}</span>}
+            </span>
             {group.errorCount > 0 && <i className="history-config-error-count" aria-hidden="true" title={`${group.errorCount} 条异常`}>{group.errorCount}</i>}
             <small aria-hidden="true" title={count}>{group.visibleCount}</small>
           </button>

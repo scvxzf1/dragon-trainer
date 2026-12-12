@@ -68,6 +68,37 @@ export function datasetPresetName(preset: DatasetPresetSummary) {
   return preset.label || preset.filename || preset.path.split('/').pop() || preset.path;
 }
 
+function presetRelativeDir(path: string) {
+  const normalized = path.replace(/\\/g, '/').replace(/^\.\//, '');
+  const trimmed = normalized.startsWith('configs/datasets/')
+    ? normalized.slice('configs/datasets/'.length)
+    : normalized;
+  const slash = trimmed.lastIndexOf('/');
+  return slash > 0 ? `${trimmed.slice(0, slash)}/` : '';
+}
+
+function presetMetaLabel(preset: DatasetPresetSummary) {
+  const parts = [
+    `${preset.summary?.dataset_count ?? 0}组`,
+    `×${preset.summary?.repeat_total ?? 0}`,
+  ];
+  if (preset.summary?.resolution) parts.push(`${preset.summary.resolution}px`);
+  return parts.join(' · ');
+}
+
+function presetTooltip(name: string, preset: DatasetPresetSummary) {
+  const lines = [name, preset.path];
+  const stats = [
+    `${preset.summary?.dataset_count ?? 0} 组子集`,
+    `总重复 ${preset.summary?.repeat_total ?? 0}`,
+    preset.summary?.resolution ? `${preset.summary.resolution}px` : '',
+  ].filter(Boolean);
+  lines.push(stats.join(' · '));
+  const dir = preset.summary?.source_dir || preset.summary?.image_dir;
+  if (dir) lines.push(`目录：${dir}`);
+  return lines.join('\n');
+}
+
 export function SortableDatasetGroup({
   group,
   groups,
@@ -261,6 +292,7 @@ function SortablePresetRow({
     disabled: !sortable || ordering || Boolean(interaction?.selected.size),
   });
   const name = datasetPresetName(preset);
+  const subDir = presetRelativeDir(preset.path);
   const paths = group.files.map((item) => item.path);
   const style = {
     transform: presetDragging ? undefined : CSS.Transform.toString(sort.transform),
@@ -281,6 +313,7 @@ function SortablePresetRow({
       <button
         type="button"
         className="dataset-preset"
+        title={presetTooltip(name, preset)}
         data-selected={selected}
         data-multi-selected={interaction?.selected.has(preset.path) || undefined}
         data-context-target={interaction?.targetPaths?.has(preset.path) || undefined}
@@ -289,15 +322,18 @@ function SortablePresetRow({
         onClick={event => interaction ? interaction.click(preset.path, event) : onSelect(preset.path)}
       >
         <DatasetCover file={preset.path} onPointerDown={coverPointerDown} />
-        <span className="dataset-preset-title">
-          <strong>{name}</strong>
-          {interaction?.selected.has(preset.path) && <Check className="dataset-preset-multi-badge" size={14} aria-hidden="true" />}
-          {preset.readonly ? <span className="badge">只读</span> : null}
-          <span className="dataset-preset-summary">
-            {preset.summary?.dataset_count ?? 0} 组 · 重复 {preset.summary?.repeat_total ?? 0}
+        <span className="dataset-preset-body">
+          <span className="dataset-preset-title">
+            <strong>{name}</strong>
+            {interaction?.selected.has(preset.path) && <Check className="dataset-preset-multi-badge" size={14} aria-hidden="true" />}
           </span>
+          <span className="dataset-preset-meta">
+            <span className="dataset-preset-summary">{presetMetaLabel(preset)}</span>
+            {preset.readonly ? <span className="badge">只读</span> : null}
+            {subDir ? <span className="dataset-preset-dir">{subDir}</span> : null}
+          </span>
+          {detailedManagement ? <span className="dataset-preset-path">{preset.path}</span> : null}
         </span>
-        <span className="dataset-preset-path">{preset.path}</span>
       </button>
       {detailedManagement && movable ? (
         <div className="dataset-preset-order-controls" aria-label={`${name} 排序与分组`}>

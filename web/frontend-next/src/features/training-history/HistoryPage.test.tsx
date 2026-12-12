@@ -888,3 +888,32 @@ it('selects arbitrary config groups and visible ranges, and scopes the list and 
   expect(check).not.toBeChecked();
   expect(screen.getAllByRole('link', { name: /Run / })).toHaveLength(6);
 });
+
+it("collapses and expands the history sidebar and persists the state", async () => {
+  window.localStorage.removeItem("dragon-next.history-sidebar-open");
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) =>
+    String(input).includes("collections/settings")
+      ? jsonResponse({ collection_order: [], config_group_order: {} })
+      : jsonResponse({ tasks: [{ id: "1", name: "Run 1", job: "training", state: "idle" }], total: 1 }),
+  ));
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const router = createMemoryRouter([{ path: "/history", element: <HistoryPage /> }], { initialEntries: ["/history"] });
+  const { unmount } = render(<QueryClientProvider client={client}><RouterProvider router={router} /></QueryClientProvider>);
+  const user = userEvent.setup();
+
+  const toggle = await screen.findByRole("button", { name: "收起分组栏" });
+  expect(toggle).toHaveAttribute("aria-pressed", "true");
+  expect(document.getElementById("history-sidebar-panel")).not.toHaveAttribute("hidden");
+
+  await user.click(toggle);
+  expect(screen.getByRole("button", { name: "展开分组栏" })).toHaveAttribute("aria-pressed", "false");
+  expect(document.getElementById("history-sidebar-panel")).toHaveAttribute("hidden");
+  expect(window.localStorage.getItem("dragon-next.history-sidebar-open")).toBe("false");
+  unmount();
+
+  const router2 = createMemoryRouter([{ path: "/history", element: <HistoryPage /> }], { initialEntries: ["/history"] });
+  render(<QueryClientProvider client={client}><RouterProvider router={router2} /></QueryClientProvider>);
+  expect(await screen.findByRole("button", { name: "展开分组栏" })).toHaveAttribute("aria-pressed", "false");
+  expect(document.getElementById("history-sidebar-panel")).toHaveAttribute("hidden");
+  window.localStorage.removeItem("dragon-next.history-sidebar-open");
+});
