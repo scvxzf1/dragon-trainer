@@ -13,11 +13,13 @@ from library.models.moss_image.sampling import generate_moss_image
 from library.models.moss_image.strategy import MossImageTextEncodingStrategy, MossImageTokenizeStrategy
 from library.models.moss_image.text_encoder_runtime import load_moss_text_encoder
 from library.models.moss_image.training_preview import decode_moss_latent
+from library.models.moss_image.triton_ops import configure_moss_triton_fusion
 from library.models.moss_image.weights import load_moss_transformer, load_moss_vae
 from library.runtime.device import clean_memory_on_device
 
 
 def _load_moss_dit(args, dtype, device):
+    configure_moss_triton_fusion(getattr(args, "moss_triton_fusion", "off"))
     dit = load_moss_transformer(args.dit, dtype=dtype, device=device)
     from library.quantization.qtip_inference import log_qtip_inference_summary
 

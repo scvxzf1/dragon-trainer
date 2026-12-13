@@ -443,7 +443,7 @@ _NETWORK_ARGS_PROTECTED_KEYS = frozenset({
     "nf4_prequantized_path", "nf4_dir1", "krea2_attn_fp16",
     "jetfire_mode", "jetfire_scope", "jetfire_backward_scale", "jetfire_stochastic_rounding",
     "jetfire_fused_nonlinear",
-    "qwen_image_2_1_task", "moss_te_quantization",
+    "qwen_image_2_1_task", "moss_te_quantization", "moss_triton_fusion",
 })
 
 _NETWORK_ARGS_EXTRA_KEYS = frozenset({
@@ -1279,6 +1279,24 @@ def check_training_compat(
         ):
             if active:
                 out.error("qwen_fused_projections_" + key, key, "Experimental projection packing requires " + detail)
+    raw_moss_fusion = _get(config, "moss_triton_fusion", "off")
+    if raw_moss_fusion is None:
+        moss_fusion = "off"
+    elif isinstance(raw_moss_fusion, str) and raw_moss_fusion.strip().lower() in {"off", "all", "situ", "norm"}:
+        moss_fusion = raw_moss_fusion.strip().lower()
+    else:
+        out.error(
+            "invalid_moss_triton_fusion",
+            "moss_triton_fusion",
+            f"Expected off | all | situ | norm, got {raw_moss_fusion!r}.",
+        )
+        moss_fusion = "off"
+    if moss_fusion != "off" and family_spec.name != "moss_image":
+        out.error(
+            "moss_triton_fusion_family",
+            "moss_triton_fusion",
+            "moss_triton_fusion is only supported when model_family=moss_image.",
+        )
     pipeline_parallel_error: ValueError | None = None
     try:
         pipeline_parallel = PipelineParallelConfig.from_config(config).enabled

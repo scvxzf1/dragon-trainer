@@ -205,6 +205,12 @@ export function configFieldAvailability(key, context = {}) {
             visible: false,
         };
     }
+    if (key === 'moss_triton_fusion' && modelFamily !== 'moss_image') {
+        return {
+            ...unavailable('MOSS Triton 融合算子仅用于 MOSS-Image。', 'moss-triton-fusion-family'),
+            visible: false,
+        };
+    }
     // This token-cap field controls MOSS real-length states and cache identity;
     // other families use their own tokenizer length settings.
     if (key === 'max_token_length' && modelFamily !== 'moss_image') {

@@ -197,6 +197,7 @@ it("keeps disabled conflicts visible in the default field view", () => {
 it.each([
   { key: "max_token_length", label: "文本编码上限（token）", value: 1024, initial: 4096, code: "moss-token-cap-family" },
   { key: "moss_te_quantization", label: "MOSS 文本编码器精度", value: "nf4", initial: "bf16", code: "moss-te-family" },
+  { key: "moss_triton_fusion", label: "MOSS Triton 融合算子", value: "all", initial: "off", code: "moss-triton-fusion-family" },
 ])("only renders the MOSS-specific $key for MOSS in every field view", ({ key, label, value, initial, code }) => {
   const source = { model_family: "moss_image", [key]: value, network_dim: 16 };
   const baseline = { ...source, [key]: initial };
