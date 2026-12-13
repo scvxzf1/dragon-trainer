@@ -615,9 +615,14 @@ def _check_qtip_checkpoint_compat(
     errors = qtip_training_errors(spec.name, config)
     if errors:
         field = (
-            "base_compute"
-            if str(_get(config, "base_compute", "bf16") or "bf16").strip().lower() != "bf16"
-            else "pretrained_model_name_or_path"
+            "block_swap_transfer_dtype"
+            if str(_get(config, "base_compute", "bf16") or "bf16").strip().lower() == "bf16"
+            and str(_get(config, "block_swap_transfer_dtype", "bf16") or "bf16").strip().lower() != "bf16"
+            else (
+                "base_compute"
+                if str(_get(config, "base_compute", "bf16") or "bf16").strip().lower() != "bf16"
+                else "pretrained_model_name_or_path"
+            )
         )
         out.error(
             "qtip_training_contract",

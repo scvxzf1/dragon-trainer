@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from functools import lru_cache
+from collections.abc import Callable
 
 import torch
 from torch import nn
@@ -9,12 +10,30 @@ from torch.autograd.function import once_differentiable
 from torch.nn.functional import pad
 
 from ._hybrid_spec import ceil_div
-from .qtip_linear import QtipReferenceLinear
+from library.runtime.block_swap_payload import BlockSwapManagedTensor
+from .qtip_linear import QtipReferenceLinear, _SWAP_CODES
 from .qtip_trellis import QtipConfig, QtipTrellisTensor, _hadamard_signs, estimate_qtip_bytes, quantize_qtip_trellis
 
 
 _BLOCK = 64
 _FLOAT_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
+
+
+def _qweight_to_device(qweight: QtipTrellisTensor, device: torch.device) -> QtipTrellisTensor:
+    if qweight.scales.device == device:
+        return qweight
+    return QtipTrellisTensor(qweight.shape, qweight.packed_codes.to(device), qweight.scales.to(device), qweight.config)
+
+
+def _packed_for_input(
+    module: nn.Module, pack: Callable[[], QtipTrellisTensor], device: torch.device,
+) -> QtipTrellisTensor | Callable[[], QtipTrellisTensor]:
+    payload = module._modules.get(_SWAP_CODES)
+    if isinstance(payload, BlockSwapManagedTensor):
+        if payload._block_swap_placement_active:
+            return lambda: _qweight_to_device(pack(), device)
+        return _qweight_to_device(pack(), device)
+    return pack()
 
 
 def _check_config(config: QtipConfig) -> None:
@@ -126,7 +145,9 @@ class QtipTritonLinearFunction(torch.autograd.Function):
     """Frozen base: save the compact payload only if the activation needs a VJP."""
 
     @staticmethod
-    def forward(ctx, x, qweight, bias):
+    def forward(ctx, x, qweight_or_provider, bias):
+        provider = qweight_or_provider if callable(qweight_or_provider) else None
+        qweight = provider() if provider is not None else qweight_or_provider
         _check_qweight(qweight)
         _check_bias(bias, qweight)
         outputs, inputs = qweight.shape
@@ -140,12 +161,14 @@ class QtipTritonLinearFunction(torch.autograd.Function):
         ctx.x_shape, ctx.x_dtype = x.shape, x.dtype
         ctx.bias_dtype = bias.dtype if bias is not None else None
         ctx.config = qweight.config
+        ctx.qweight_provider = provider if ctx.needs_input_grad[0] else None
         padded_cols = ceil_div(inputs, _BLOCK) * _BLOCK
         out_shape = (*x.shape[:-1], outputs)
         if not x.numel():
             return x.new_empty(out_shape)
         if ctx.needs_input_grad[0]:
-            ctx.save_for_backward(qweight.packed_codes, qweight.scales)
+            if provider is None:
+                ctx.save_for_backward(qweight.packed_codes, qweight.scales)
         rotated = _apply_hadamard64(x.reshape(-1, inputs), qweight.config, padded_cols, x.dtype)
         return _gemm_forward(rotated, qweight, bias).reshape(out_shape)
 
@@ -157,7 +180,13 @@ class QtipTritonLinearFunction(torch.autograd.Function):
         dx = None
         if ctx.needs_input_grad[0]:
             if dy.numel():
-                qweight = QtipTrellisTensor((outputs, inputs), *ctx.saved_tensors, ctx.config)
+                if ctx.qweight_provider is not None:
+                    qweight = ctx.qweight_provider()
+                    _check_qweight(qweight)
+                    if qweight.scales.device != dy.device:
+                        raise ValueError("QTIP payload and gradient must share a device")
+                else:
+                    qweight = QtipTrellisTensor((outputs, inputs), *ctx.saved_tensors, ctx.config)
                 padded_cols = ceil_div(inputs, _BLOCK) * _BLOCK
                 rotated = _gemm_backward(dy, qweight, padded_cols)
                 dx = _apply_hadamard64(rotated, ctx.config, inputs, ctx.x_dtype, inverse=True).reshape(ctx.x_shape)
@@ -168,7 +197,7 @@ class QtipTritonLinearFunction(torch.autograd.Function):
 
 
 def qtip_triton_linear(
-    x: torch.Tensor, qweight: QtipTrellisTensor, bias: torch.Tensor | None = None,
+    x: torch.Tensor, qweight: QtipTrellisTensor | Callable[[], QtipTrellisTensor], bias: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Apply the packed CUDA Linear with the input dtype (or CUDA autocast dtype)."""
     if x.device.type == "cuda" and x.dtype in _FLOAT_DTYPES and torch.is_autocast_enabled("cuda"):
@@ -181,17 +210,19 @@ class QtipTritonLinear(QtipReferenceLinear):
 
     def __init__(
         self, qweight: QtipTrellisTensor, bias: torch.Tensor | None = None, *, compute_dtype=torch.bfloat16,
+        block_swap: bool = False,
     ) -> None:
         _check_qweight(qweight)
         _check_bias(bias, qweight)
-        super().__init__(qweight, bias)
+        super().__init__(qweight, bias, block_swap=block_swap)
         self.compute_dtype = compute_dtype
 
     @classmethod
     def from_qtip_tensor(
         cls, qweight: QtipTrellisTensor, bias: torch.Tensor | None = None, *, compute_dtype=torch.bfloat16,
+        block_swap: bool = False,
     ) -> QtipTritonLinear:
-        return cls(qweight, bias, compute_dtype=compute_dtype)
+        return cls(qweight, bias, compute_dtype=compute_dtype, block_swap=block_swap)
 
     @classmethod
     def from_linear(cls, linear: nn.Linear, config: QtipConfig | None = None) -> QtipTritonLinear:
@@ -204,4 +235,11 @@ class QtipTritonLinear(QtipReferenceLinear):
         return super()._apply(fn, recurse=recurse)
 
     def forward(self, inputs: torch.Tensor) -> torch.Tensor:
-        return qtip_triton_linear(inputs, self.qweight, self.bias)
+        packed = _packed_for_input(self, self._pack, inputs.device)
+        bias = self.bias
+        if self.is_block_swap_enabled and bias is not None and bias.device != inputs.device:
+            bias = bias.to(inputs.device)
+        return qtip_triton_linear(inputs, packed, bias)
+
+    def _pack(self) -> QtipTrellisTensor:
+        return self.qweight

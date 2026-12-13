@@ -113,8 +113,8 @@ def qtip_training_errors(family, args):
     errors.extend(_common_prequant_bf16_errors(values))
     if get("torch_compile", False):
         errors.append("torch_compile disabled")
-    if int(get("blocks_to_swap", 0) or 0) != 0:
-        errors.append("blocks_to_swap=0")
+    if int(get("blocks_to_swap", 0) or 0) < 0:
+        errors.append("blocks_to_swap>=0")
     if get("pipeline_parallel", False):
         errors.append("pipeline_parallel disabled")
     merged = dict(values)
