@@ -38,10 +38,12 @@ def _swiglu_bwd(dy_ptr, x_ptr, u_ptr, dx_ptr, du_ptr, N: tl.constexpr, BLOCK: tl
     mask = i < N
     dy = tl.load(dy_ptr + i, mask, 0).to(tl.float32)
     x = tl.load(x_ptr + i, mask, 0).to(tl.float32)
-    u = tl.load(u_ptr + i, mask, 0).to(tl.float32)
     s = tl.sigmoid(x)
-    tl.store(dx_ptr + i, (dy * u * s * (1.0 + x * (1.0 - s))).to(dx_ptr.dtype.element_ty), mask)
-    tl.store(du_ptr + i, (dy * x * s).to(du_ptr.dtype.element_ty), mask)
+    if dx_ptr is not None:
+        up = tl.load(u_ptr + i, mask, 0).to(tl.float32)
+        tl.store(dx_ptr + i, dy * up * s * (1.0 + x * (1.0 - s)), mask)
+    if du_ptr is not None:
+        tl.store(du_ptr + i, dy * x * s, mask)
 
 
 class _FusedSwiGLU(torch.autograd.Function):
@@ -49,23 +51,26 @@ class _FusedSwiGLU(torch.autograd.Function):
     def forward(ctx, gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
         _check_pair(gate, up)
         gate_c, up_c = gate.contiguous(), up.contiguous()
+        ctx.save_for_backward(gate_c, up_c if ctx.needs_input_grad[0] else None)
         if not gate.is_cuda or gate.numel() == 0:
-            ctx.save_for_backward(gate_c, up_c)
             return (F.silu(gate_c.float()) * up_c.float()).to(gate.dtype)
         out = torch.empty_like(gate_c)
         _swiglu_fwd[(triton.cdiv(gate.numel(), 1024),)](gate_c, up_c, out, gate.numel(), 1024)
-        ctx.save_for_backward(gate_c, up_c)
         return out
 
     @staticmethod
     def backward(ctx, grad_out: torch.Tensor):
         gate, up = ctx.saved_tensors
+        need_gate, need_up = ctx.needs_input_grad
         grad_out = grad_out.contiguous()
         if not gate.is_cuda or gate.numel() == 0:
-            gate32, up32, grad32 = gate.float(), up.float(), grad_out.float()
+            gate32, grad32 = gate.float(), grad_out.float()
             sigmoid = gate32.sigmoid()
-            return (grad32 * up32 * sigmoid * (1 + gate32 * (1 - sigmoid))).to(gate.dtype), (grad32 * gate32 * sigmoid).to(up.dtype)
-        grad_gate, grad_up = torch.empty_like(gate), torch.empty_like(up)
+            grad_gate = (grad32 * up.float() * sigmoid * (1 + gate32 * (1 - sigmoid))).to(gate.dtype) if need_gate else None
+            grad_up = (grad32 * gate32 * sigmoid).to(gate.dtype) if need_up else None
+            return grad_gate, grad_up
+        grad_gate = torch.empty_like(gate) if need_gate else None
+        grad_up = torch.empty_like(gate) if need_up else None
         _swiglu_bwd[(triton.cdiv(gate.numel(), 1024),)](grad_out, gate, up, grad_gate, grad_up, gate.numel(), 1024)
         return grad_gate, grad_up
 
@@ -237,11 +242,13 @@ def _sigmoid_gate_bwd(dy_ptr, x_ptr, g_ptr, dx_ptr, dg_ptr, N: tl.constexpr, BLO
     i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     mask = i < N
     dy = tl.load(dy_ptr + i, mask, 0).to(tl.float32)
-    x = tl.load(x_ptr + i, mask, 0).to(tl.float32)
     gate = tl.load(g_ptr + i, mask, 0).to(tl.float32)
     sigmoid = tl.sigmoid(gate)
-    tl.store(dx_ptr + i, (dy * sigmoid).to(dx_ptr.dtype.element_ty), mask)
-    tl.store(dg_ptr + i, (dy * x * sigmoid * (1 - sigmoid)).to(dg_ptr.dtype.element_ty), mask)
+    if dx_ptr is not None:
+        tl.store(dx_ptr + i, dy * sigmoid, mask)
+    if dg_ptr is not None:
+        values = tl.load(x_ptr + i, mask, 0).to(tl.float32)
+        tl.store(dg_ptr + i, dy * values * sigmoid * (1 - sigmoid), mask)
 
 
 class _FusedSigmoidGateMul(torch.autograd.Function):
@@ -254,18 +261,22 @@ class _FusedSigmoidGateMul(torch.autograd.Function):
         else:
             out = torch.empty_like(x_c)
             _sigmoid_gate_fwd[(triton.cdiv(x.numel(), 1024),)](x_c, gate_c, out, x.numel(), 1024)
-        ctx.save_for_backward(x_c, gate_c)
+        ctx.save_for_backward(x_c if ctx.needs_input_grad[1] else None, gate_c)
         return out
 
     @staticmethod
     def backward(ctx, grad_out: torch.Tensor):
         x, gate = ctx.saved_tensors
+        need_input, need_gate = ctx.needs_input_grad
         dy = grad_out.contiguous()
-        if not x.is_cuda or x.numel() == 0:
+        if not gate.is_cuda or gate.numel() == 0:
             sigmoid = gate.float().sigmoid()
-            return (dy.float() * sigmoid).to(x.dtype), (dy.float() * x.float() * sigmoid * (1 - sigmoid)).to(gate.dtype)
-        dx, dg = torch.empty_like(x), torch.empty_like(gate)
-        _sigmoid_gate_bwd[(triton.cdiv(x.numel(), 1024),)](dy, x, gate, dx, dg, x.numel(), 1024)
+            dx = (dy.float() * sigmoid).to(gate.dtype) if need_input else None
+            dg = (dy.float() * x.float() * sigmoid * (1 - sigmoid)).to(gate.dtype) if need_gate else None
+            return dx, dg
+        dx = torch.empty_like(gate) if need_input else None
+        dg = torch.empty_like(gate) if need_gate else None
+        _sigmoid_gate_bwd[(triton.cdiv(gate.numel(), 1024),)](dy, x, gate, dx, dg, gate.numel(), 1024)
         return dx, dg
 
 

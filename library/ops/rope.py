@@ -19,19 +19,18 @@ if triton is not None:
         return tl.load(table + index, valid, 0).to(tl.float32)
 
     @triton.jit
-    def _row_base(row, heads, length, strides):
-        return (row // (heads * length) * strides[0] + row // length % heads * strides[1]
-                + row % length * strides[2])
+    def _row_base(batch, head, seq, strides):
+        return batch * strides[0] + head * strides[1] + seq * strides[2]
 
     @triton.jit
     def _rope_kernel(
         inputs, weight, coeffs, upstream, output, partials,
         xs, cs, gs, ys, rows, heads, length, eps, offset,
         DIM: tl.constexpr, ROT: tl.constexpr, ADJACENT: tl.constexpr, MATRIX: tl.constexpr,
-        BACKWARD: tl.constexpr, BLOCK_ROWS: tl.constexpr, BLOCK_PAIRS: tl.constexpr,
+        BACKWARD: tl.constexpr, HEAD_FAST: tl.constexpr, BLOCK_ROWS: tl.constexpr, BLOCK_PAIRS: tl.constexpr,
     ):
         group = tl.program_id(0)
-        row = (group * BLOCK_ROWS + tl.arange(0, BLOCK_ROWS)[:, None]).to(tl.int64)
+        row = group * BLOCK_ROWS + tl.arange(0, BLOCK_ROWS)[:, None]
         pair = tl.arange(0, BLOCK_PAIRS)[None, :].to(tl.int64)
         valid = (row < rows) & (pair < DIM // 2)
         rotate = (row < rows) & (pair < ROT // 2)
@@ -41,7 +40,12 @@ if triton is not None:
             left = tl.where(pair < ROT // 2, pair, pair * 2)
             right = tl.where(pair < ROT // 2, pair + ROT // 2, pair * 2 + 1)
 
-        batch, seq = row // (heads * length), row % length
+        batch = (row // (heads * length)).to(tl.int64)
+        if HEAD_FAST:
+            head, seq = row % heads, row // heads % length
+        else:
+            head, seq = row // length % heads, row % length
+        head, seq = head.to(tl.int64), seq.to(tl.int64)
         mat00 = _load_coeff(coeffs[0], cs[0], batch, seq, pair, rotate)
         mat01 = _load_coeff(coeffs[1], cs[1], batch, seq, pair, rotate)
         mat10 = _load_coeff(coeffs[2], cs[2], batch, seq, pair, rotate)
@@ -49,7 +53,7 @@ if triton is not None:
         if not MATRIX:
             mat01 = -mat01
         if not BACKWARD or weight is not None:
-            base = inputs + _row_base(row, heads, length, xs)
+            base = inputs + _row_base(batch, head, seq, xs)
             first = tl.load(base + left * xs[3], valid, 0).to(tl.float32)
             second = tl.load(base + right * xs[3], valid, 0).to(tl.float32)
         if weight is not None:
@@ -62,7 +66,7 @@ if triton is not None:
                 first, second = first * scale0, second * scale1
 
         if BACKWARD:
-            grad = upstream + _row_base(row, heads, length, gs)
+            grad = upstream + _row_base(batch, head, seq, gs)
             grad0 = tl.load(grad + left * gs[3], valid, 0).to(tl.float32)
             grad1 = tl.load(grad + right * gs[3], valid, 0).to(tl.float32)
             result0 = tl.where(rotate, mat00 * grad0 + mat10 * grad1, grad0)
@@ -81,27 +85,37 @@ if triton is not None:
             result1 = tl.where(rotate, mat10 * first + mat11 * second, second)
 
         if output is not None:
-            dest_out = output + _row_base(row, heads, length, ys)
+            dest_out = output + _row_base(batch, head, seq, ys)
             tl.store(dest_out + left * ys[3], result0, valid)
             tl.store(dest_out + right * ys[3], result1, valid)
 
 
+_BHSD = (0, 1, 2, 3)
+_AXES = {"bhsd": _BHSD, "bshd": (0, 2, 1, 3), "sbhd": (1, 2, 0, 3)}
+
+
 def _launch(inputs, weight, coeffs, options, upstream=None, need_input=True, need_weight=False):
-    eps, offset, adjacent, matrix = options
-    batch, heads, length, dim = inputs.shape
+    eps, offset, adjacent, matrix, axes = options
+    batch, heads, length, dim = (inputs.size(axis) for axis in axes)
     rows = batch * heads * length
     block_pairs = triton.next_power_of_2(dim // 2)
     block_rows = max(1, min(32 if need_weight else 8, 2048 // block_pairs))
     groups = triton.cdiv(rows, block_rows)
-    output = torch.empty_like(inputs) if need_input else None
+    output = None
+    if need_input:
+        output = torch.empty_like(inputs, memory_format=torch.preserve_format if matrix else torch.contiguous_format)
     partials = torch.empty((groups, dim), device=inputs.device, dtype=torch.float32) if need_weight else None
+
+    def strides(tensor):
+        return tuple(tensor.stride(axis) for axis in axes) if tensor is not None else None
+
+    xs = strides(inputs)
     with torch.cuda.device(inputs.device):
         _rope_kernel[(groups,)](
             inputs, weight, coeffs, upstream, output, partials,
-            inputs.stride(), tuple(table.stride() for table in coeffs),
-            upstream.stride() if upstream is not None else None, output.stride() if need_input else None,
+            xs, tuple(table.stride() for table in coeffs), strides(upstream), strides(output),
             rows, heads, length, eps, offset, dim, coeffs[0].size(-1) * 2, adjacent, matrix,
-            upstream is not None, block_rows, block_pairs,
+            upstream is not None, xs[1] < xs[2], block_rows, block_pairs,
         )
     return output, partials.sum(0).to(weight.dtype) if need_weight else None
 
@@ -129,7 +143,7 @@ def _split(values, adjacent):
     return values.chunk(2, dim=-1)
 
 
-def _apply(inputs, weight, coeffs, eps, offset, adjacent, matrix):
+def _apply(inputs, weight, coeffs, eps, offset, adjacent, matrix, axes=_BHSD):
     if weight is not None:
         if weight.shape != (inputs.size(-1),) or weight.device != inputs.device or not weight.is_floating_point():
             raise ValueError("norm weights must be floating-point [D] on the input device")
@@ -137,9 +151,9 @@ def _apply(inputs, weight, coeffs, eps, offset, adjacent, matrix):
     if inputs.is_cuda and inputs.numel():
         if triton is None:
             raise RuntimeError("CUDA QK RoPE requires Triton")
-        return _Rotary.apply(inputs, weight, (eps, offset, adjacent, matrix), *coeffs)
+        return _Rotary.apply(inputs, weight, (eps, offset, adjacent, matrix, axes), *coeffs)
 
-    values = inputs.float()
+    values = inputs.permute(axes).float()
     if weight is not None:
         values = values * torch.rsqrt(values.square().mean(-1, keepdim=True) + eps)
         values = values * (weight.float() + offset)
@@ -154,11 +168,12 @@ def _apply(inputs, weight, coeffs, eps, offset, adjacent, matrix):
         result = torch.cat((result0, result1), -1)
     if rot_dim < values.size(-1):
         result = torch.cat((result, values[..., rot_dim:]), -1)
-    return result.to(inputs.dtype)
+    restore = tuple(axes.index(axis) for axis in range(4))
+    return result.to(inputs.dtype).permute(restore)
 
 
-def _check_pair(query, key):
-    if query.ndim != 4 or key.ndim != 4 or query.size(0) != key.size(0) or query.shape[2:] != key.shape[2:]:
+def _check_pair(query, key, axes=_BHSD):
+    if query.ndim != 4 or key.ndim != 4 or any(query.size(axis) != key.size(axis) for axis in (axes[0], axes[2], 3)):
         raise ValueError("q and k must be rank four with matching batch, sequence and head dimension")
     if not query.size(-1) or query.size(-1) % 2:
         raise ValueError("head dimension must be positive and even")
@@ -230,14 +245,13 @@ def fused_qknorm_rope_cos_sin(
     over the whole head. Other widths give per-channel coefficients.
     Each optional weight enables FP32 RMSNorm over all D channels on its side.
     """
-    axes = {"bhsd": (0, 1, 2, 3), "bshd": (0, 2, 1, 3), "sbhd": (1, 2, 0, 3)}
-    if layout not in axes or q.ndim != 4 or k.ndim != 4:
+    if layout not in _AXES:
         raise ValueError("expected rank-four q and k in bhsd, bshd or sbhd layout")
-    query, key = q.permute(axes[layout]), k.permute(axes[layout])
-    _check_pair(query, key)
+    axes = _AXES[layout]
+    _check_pair(q, k, axes)
     if any(table.device != q.device or not table.is_floating_point() for table in (cos, sin)):
         raise ValueError("cos and sin must be floating-point tensors on the input device")
-    cos, sin = (_table(table, query.size(0), query.size(2)) for table in (cos, sin))
+    cos, sin = (_table(table, q.size(axes[0]), q.size(axes[2])) for table in (cos, sin))
     width = cos.size(-1)
     compact = interleaved and width * 2 == q.size(-1)
     if width != sin.size(-1) or not 0 < width <= q.size(-1) or (not compact and width % 2):
@@ -248,8 +262,7 @@ def fused_qknorm_rope_cos_sin(
         cos0, cos1 = _split(cos, interleaved)
         sin0, sin1 = _split(sin, interleaved)
         coeffs = cos0, sin0, sin1, cos1
-    restore = tuple(axes[layout].index(axis) for axis in range(4))
     return (
-        _apply(query, q_weight, coeffs, eps, 0.0, interleaved, False).permute(restore),
-        _apply(key, k_weight, coeffs, eps, 0.0, interleaved, False).permute(restore),
+        _apply(q, q_weight, coeffs, eps, 0.0, interleaved, False, axes),
+        _apply(k, k_weight, coeffs, eps, 0.0, interleaved, False, axes),
     )
