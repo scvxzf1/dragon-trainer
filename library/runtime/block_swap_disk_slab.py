@@ -20,6 +20,7 @@ from library.runtime.block_swap_config import (
     resolve_block_swap_disk_ring_size,
     resolve_block_swap_disk_slab_dir,
 )
+from library.runtime.block_swap_disk_source import SafetensorsSlabSource, SourceReadRun
 
 logger = logging.getLogger(__name__)
 
@@ -72,29 +73,48 @@ class _DiskBlockEntry:
     nbytes: int
     numel: int
     dtype: torch.dtype
+    source_runs: Optional[tuple[SourceReadRun, ...]] = None
 
 
 class DiskSlabStore:
-    """Sequential read-only block slab file paired with a bounded pinned ring."""
+    """Zero-write direct source pread (and lazy temp slab fallback) + pinned ring."""
 
     def __init__(
         self,
-        cache_dir: str | Path,
+        cache_dir: Optional[str | Path],
         *,
         ring_size: int = 2,
         evict_page_cache: bool = False,
         pin_memory: bool = True,
+        source_path: Optional[str | Path] = None,
+        container_attr: str = "blocks",
     ) -> None:
         if int(ring_size) < 2:
             raise ValueError(f"disk slab ring_size must be >= 2, got {ring_size}")
-        self.cache_dir = Path(cache_dir)
-        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        dir_text = str(cache_dir).strip() if cache_dir is not None else ""
+        self.source_only = not dir_text or dir_text.lower() == "source"
+        self.cache_dir: Optional[Path] = None if self.source_only else Path(dir_text)
+        self.container_attr = str(container_attr or "blocks")
         self.ring_size = int(ring_size)
         self.evict_page_cache = bool(evict_page_cache)
         self.pin_memory = bool(pin_memory)
-        self.file_path = self.cache_dir / f"block_swap_slabs_{os.getpid()}_{id(self)}.bin"
-        self._file = open(self.file_path, "w+b", buffering=0)
-        self._fd = self._file.fileno()
+        self._source: Optional[SafetensorsSlabSource] = None
+        if self.source_only:
+            if not source_path:
+                raise ValueError(
+                    "block_swap_disk_slab_dir='source' requires a readable .safetensors source_path"
+                )
+            self._source = SafetensorsSlabSource(source_path)
+        elif source_path:
+            try:
+                self._source = SafetensorsSlabSource(source_path)
+            except (FileNotFoundError, ValueError, EOFError) as exc:
+                logger.debug("DiskSlabStore source indexing skipped for %s: %s", source_path, exc)
+                self._source = None
+
+        self.file_path: Optional[Path] = None
+        self._file = None
+        self._fd: Optional[int] = None
         self._write_cursor = 0
         self._max_bytes = 0
         self._entries: dict[int, _DiskBlockEntry] = {}
@@ -118,35 +138,86 @@ class DiskSlabStore:
         self._atexit_cb = _cleanup_on_exit
         atexit.register(_cleanup_on_exit)
         logger.info(
-            "Block-swap DiskSlabStore opened at %s (ring_size=%s, evict_page_cache=%s)",
-            self.file_path,
+            "Block-swap DiskSlabStore opened (mode=%s, ring_size=%s, evict_page_cache=%s, source=%s)",
+            "source" if self.source_only else f"dir:{self.cache_dir}",
             self.ring_size,
             self.evict_page_cache,
+            self._source.source_path if self._source is not None else "none",
         )
 
+        self.zero_write_blocks = 0
+        self.temp_file_blocks = 0
         self.prefetch_hits = 0
         self.prefetch_inflight_hits = 0
         self.prefetch_misses = 0
         self.total_disk_read_bytes = 0
         self.total_disk_read_ms = 0.0
 
+    def _ensure_temp_file_locked(self) -> None:
+        if self._file is not None:
+            return
+        if self.cache_dir is None:
+            raise RuntimeError("Temp slab file requested in source-only DiskSlabStore")
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        self.file_path = self.cache_dir / f"block_swap_slabs_{os.getpid()}_{id(self)}.bin"
+        self._file = open(self.file_path, "w+b", buffering=0)
+        self._fd = self._file.fileno()
+
     def has_block(self, block_idx: int) -> bool:
         return block_idx in self._entries
 
-    def register_block(self, block_idx: int, slab: torch.Tensor) -> None:
+    def try_register_source_block(
+        self,
+        block_idx: int,
+        block_masters: dict[str, Any],
+    ) -> Optional[tuple[dict[str, DiskSlabMasterRef], dict[str, tuple[int, int, tuple[int, ...], torch.dtype]]]]:
         if self._closed:
             raise RuntimeError("DiskSlabStore is closed")
+        if self._source is None:
+            return None
+        if block_idx in self._entries:
+            raise ValueError(f"Block {block_idx} already registered in DiskSlabStore")
+        if not all(isinstance(t, torch.Tensor) for t in block_masters.values()):
+            return None
+        resolved = self._source.resolve_block_plan(
+            block_idx, block_masters, container_attr=self.container_attr
+        )
+        if resolved is None:
+            return None
+        slab_plan, runs, total_nbytes, total_numel, slab_dtype = resolved
+        self._entries[block_idx] = _DiskBlockEntry(
+            offset=0,
+            nbytes=total_nbytes,
+            numel=total_numel,
+            dtype=slab_dtype,
+            source_runs=runs,
+        )
+        self._max_bytes = max(self._max_bytes, total_nbytes)
+        self.zero_write_blocks += 1
+        refs = {
+            name: DiskSlabMasterRef(block_idx, off, numel, shape, dt)
+            for name, (off, numel, shape, dt) in slab_plan.items()
+        }
+        return refs, slab_plan
+
+    def register_block(self, block_idx: int, slab: torch.Tensor) -> bool:
+        if self._closed:
+            raise RuntimeError("DiskSlabStore is closed")
+        if self.source_only:
+            return False
         if block_idx in self._entries:
             raise ValueError(f"Block {block_idx} already registered in DiskSlabStore")
         if slab.device.type != "cpu" or not slab.is_contiguous():
             raise ValueError("DiskSlabStore requires a contiguous CPU slab tensor")
         raw = slab.view(-1).view(torch.uint8)
         nbytes = int(raw.numel())
-        offset = self._write_cursor
-        if nbytes > 0:
-            view = memoryview(raw.numpy())
-            written = 0
-            with self._io_lock:
+        with self._io_lock:
+            self._ensure_temp_file_locked()
+            assert self._file is not None and self._fd is not None
+            offset = self._write_cursor
+            if nbytes > 0:
+                view = memoryview(raw.numpy())
+                written = 0
                 self._file.seek(offset)
                 while written < nbytes:
                     end = min(nbytes, written + _READ_CHUNK_BYTES)
@@ -154,16 +225,18 @@ class DiskSlabStore:
                     if chunk_bytes is None or chunk_bytes <= 0:
                         raise OSError("Short write while writing block swap disk slab")
                     written += chunk_bytes
-        if self.evict_page_cache and nbytes > 0:
-            _fadvise_dontneed(self._fd, offset, nbytes)
-        self._write_cursor += nbytes
+            if self.evict_page_cache and nbytes > 0:
+                _fadvise_dontneed(self._fd, offset, nbytes)
+            self._write_cursor += nbytes
         self._max_bytes = max(self._max_bytes, nbytes)
+        self.temp_file_blocks += 1
         self._entries[block_idx] = _DiskBlockEntry(
             offset=offset,
             nbytes=nbytes,
             numel=int(slab.numel()),
             dtype=slab.dtype,
         )
+        return True
 
     def _ensure_ring_buffers_locked(self) -> None:
         needed = max(1, self._max_bytes)
@@ -198,18 +271,28 @@ class DiskSlabStore:
             event.synchronize()
         mv = memoryview(self._ring_buffers[slot_id].numpy())[: entry.nbytes]
         t0 = time.perf_counter()
-        with self._io_lock:
-            self._file.seek(entry.offset)
-            read_bytes = 0
-            while read_bytes < entry.nbytes:
-                end = min(entry.nbytes, read_bytes + _READ_CHUNK_BYTES)
-                nread = self._file.readinto(mv[read_bytes:end])
-                if nread is None or nread <= 0:
-                    raise EOFError(f"Unexpected EOF reading block {block_idx} from disk slab")
-                read_bytes += nread
+        if entry.source_runs is not None:
+            assert self._source is not None
+            self._source.read_runs_into(
+                entry.source_runs,
+                mv,
+                evict_page_cache=self.evict_page_cache,
+                chunk_bytes=_READ_CHUNK_BYTES,
+            )
+        else:
+            with self._io_lock:
+                assert self._file is not None and self._fd is not None
+                self._file.seek(entry.offset)
+                read_bytes = 0
+                while read_bytes < entry.nbytes:
+                    end = min(entry.nbytes, read_bytes + _READ_CHUNK_BYTES)
+                    nread = self._file.readinto(mv[read_bytes:end])
+                    if nread is None or nread <= 0:
+                        raise EOFError(f"Unexpected EOF reading block {block_idx} from disk slab")
+                    read_bytes += nread
+            if self.evict_page_cache and entry.nbytes > 0:
+                _fadvise_dontneed(self._fd, entry.offset, entry.nbytes)
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        if self.evict_page_cache and entry.nbytes > 0:
-            _fadvise_dontneed(self._fd, entry.offset, entry.nbytes)
         with self._lock:
             self.total_disk_read_bytes += entry.nbytes
             self.total_disk_read_ms += elapsed_ms
@@ -292,9 +375,12 @@ class DiskSlabStore:
                 else 0.0
             )
             return {
+                "source_only": self.source_only,
                 "ring_size": self.ring_size,
                 "evict_page_cache": self.evict_page_cache,
                 "blocks_registered": len(self._entries),
+                "zero_write_blocks": self.zero_write_blocks,
+                "temp_file_blocks": self.temp_file_blocks,
                 "disk_file_bytes": self._write_cursor,
                 "pinned_pool_bytes": pinned_bytes,
                 "prefetch_hits": self.prefetch_hits,
@@ -325,15 +411,22 @@ class DiskSlabStore:
             except Exception:
                 pass
         self._executor.shutdown(wait=True)
-        try:
-            self._file.close()
-        except Exception:
-            pass
-        try:
-            if self.file_path.exists():
-                self.file_path.unlink()
-        except Exception:
-            pass
+        if self._source is not None:
+            try:
+                self._source.close()
+            except Exception:
+                pass
+        if self._file is not None:
+            try:
+                self._file.close()
+            except Exception:
+                pass
+        if self.file_path is not None:
+            try:
+                if self.file_path.exists():
+                    self.file_path.unlink()
+            except Exception:
+                pass
         self._ring_buffers.clear()
         self._slot_for_block.clear()
 
@@ -352,6 +445,8 @@ def maybe_create_disk_slab_store(
     restore_mode: str,
     transfer_dtype: str,
     pin_memory: bool,
+    disk_source_path: Optional[str] = None,
+    disk_container_attr: str = "blocks",
 ) -> Optional[DiskSlabStore]:
     """Create a DiskSlabStore when disk_slab_dir or env override is set."""
     resolved = resolve_block_swap_disk_slab_dir(disk_slab_dir)
@@ -361,7 +456,14 @@ def maybe_create_disk_slab_store(
         raise ValueError("disk_slab_dir requires restore_mode=slab and transfer_dtype=bf16")
     ring_size = resolve_block_swap_disk_ring_size(disk_ring_size)
     evict = resolve_block_swap_disk_evict_page_cache(disk_evict_page_cache)
-    return DiskSlabStore(resolved, ring_size=ring_size, evict_page_cache=evict, pin_memory=pin_memory)
+    return DiskSlabStore(
+        resolved,
+        ring_size=ring_size,
+        evict_page_cache=evict,
+        pin_memory=pin_memory,
+        source_path=disk_source_path,
+        container_attr=disk_container_attr,
+    )
 
 
 def prefetch_next_disk_block(

@@ -15,6 +15,7 @@ Provides two residency integration modes around ``ModelOffloader``:
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from types import MethodType
 from typing import Any, Callable
@@ -22,6 +23,7 @@ from typing import Any, Callable
 import torch
 from torch import nn
 
+from library.runtime.block_swap_config import resolve_block_swap_disk_slab_dir
 from library.runtime.offloading import ModelOffloader
 
 _UNSET = object()
@@ -42,6 +44,7 @@ class BlockSwapConfig:
     disk_slab_dir: str | None = None
     disk_ring_size: int | None = None
     disk_evict_page_cache: bool | None = None
+    disk_source_path: str | None = None
 
     @classmethod
     def from_args(
@@ -56,6 +59,13 @@ class BlockSwapConfig:
             resolved_profile = resolve_block_swap_profile_jsonl(args)
         else:
             resolved_profile = profile_jsonl  # type: ignore[assignment]
+        disk_slab_dir = getattr(args, "block_swap_disk_slab_dir", None)
+        disk_enabled = bool(resolve_block_swap_disk_slab_dir(disk_slab_dir))
+        disk_source_path = (
+            getattr(args, "pretrained_model_name_or_path", None)
+            if disk_enabled
+            else None
+        )
         return cls(
             profile_jsonl=resolved_profile,
             transfer_dtype=getattr(args, "block_swap_transfer_dtype", None),
@@ -67,11 +77,12 @@ class BlockSwapConfig:
             int8_restore_chunk_rows=getattr(
                 args, "block_swap_int8_restore_chunk_rows", None
             ),
-            disk_slab_dir=getattr(args, "block_swap_disk_slab_dir", None),
+            disk_slab_dir=disk_slab_dir,
             disk_ring_size=getattr(args, "block_swap_disk_ring_size", None),
             disk_evict_page_cache=getattr(
                 args, "block_swap_disk_evict_page_cache", None
             ),
+            disk_source_path=disk_source_path,
         )
 
     def to_offloader_kwargs(self) -> dict[str, Any]:
@@ -91,6 +102,8 @@ class BlockSwapConfig:
             kwargs["disk_ring_size"] = self.disk_ring_size
         if self.disk_evict_page_cache is not None:
             kwargs["disk_evict_page_cache"] = self.disk_evict_page_cache
+        if self.disk_source_path is not None:
+            kwargs["disk_source_path"] = self.disk_source_path
         return kwargs
 
     def probe_fields(self, blocks_to_swap: int) -> dict[str, Any]:
@@ -121,12 +134,19 @@ class ExplicitBlockSwapMixin:
         assert num_blocks <= max_blocks, (
             f"Cannot swap more than {max_blocks} blocks. Requested: {num_blocks} blocks."
         )
+        resolved_kwargs = dict(offloader_kwargs)
+        if (
+            "disk_slab_dir" in resolved_kwargs
+            or "disk_source_path" in resolved_kwargs
+            or os.getenv("ANIMA_BLOCK_SWAP_DISK_SLAB_DIR")
+        ) and "disk_container_attr" not in resolved_kwargs:
+            resolved_kwargs["disk_container_attr"] = self._block_swap_container_attr
         self.blocks_to_swap = num_blocks
         self.offloader = offloader_cls(
             container,
             self.blocks_to_swap,
             torch.device(device),
-            **offloader_kwargs,
+            **resolved_kwargs,
         )
         return self.offloader
 
@@ -231,6 +251,8 @@ class BlockSwapController:
         disk_slab_dir: str | None = None,
         disk_ring_size: int | None = None,
         disk_evict_page_cache: bool | None = None,
+        disk_source_path: str | None = None,
+        disk_container_attr: str | None = None,
     ) -> None:
         resolved_container = container_attr or self._default_container_attr
         resolved_min = (
@@ -274,6 +296,12 @@ class BlockSwapController:
             disk_kwargs["disk_ring_size"] = disk_ring_size
         if disk_evict_page_cache is not None:
             disk_kwargs["disk_evict_page_cache"] = disk_evict_page_cache
+        if disk_source_path is not None:
+            disk_kwargs["disk_source_path"] = disk_source_path
+        if disk_container_attr is not None:
+            disk_kwargs["disk_container_attr"] = disk_container_attr
+        elif disk_slab_dir is not None or disk_source_path is not None or os.getenv("ANIMA_BLOCK_SWAP_DISK_SLAB_DIR"):
+            disk_kwargs["disk_container_attr"] = resolved_container
         self.offloader = offloader_cls(
             blocks,
             blocks_to_swap,

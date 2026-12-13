@@ -358,3 +358,259 @@ def test_compat_matrix_disk_slab_rules() -> None:
         "invalid_block_swap_disk_ring_size",
         "invalid_block_swap_disk_evict_page_cache",
     } <= _codes(bad_inputs.errors)
+
+
+def test_block_swap_disk_source_keyword_and_validation(monkeypatch, tmp_path: Path) -> None:
+    from library.runtime import block_swap_config as cfg
+
+    monkeypatch.setenv("ANIMA_BLOCK_SWAP_DISK_SLAB_DIR", str(tmp_path))
+    assert cfg.normalize_block_swap_disk_slab_dir("SOURCE") == "source"
+    assert cfg.resolve_block_swap_disk_slab_dir("Source") == "source"
+    with pytest.raises(ValueError, match="source_path"):
+        DiskSlabStore("source", ring_size=2, pin_memory=False)
+
+
+def test_disk_slab_source_direct_pread_coalescing_sharded_and_spot_check(tmp_path: Path) -> None:
+    from safetensors.torch import save_file
+
+    blocks = _build_toy_blocks(num_blocks=4, dim=64, seed=77)
+
+    # Single .safetensors with contiguous block tensors -> coalesced into 1 run per block.
+    single_sd = {}
+    for i, block in enumerate(blocks):
+        single_sd[f"blocks.{i}.fc2.base.weight"] = block.fc2.base.weight.clone()
+        single_sd[f"blocks.{i}.fc1.base.weight"] = block.fc1.base.weight.clone()
+    single_file = tmp_path / "single.safetensors"
+    save_file(single_sd, str(single_file))
+
+    from library.runtime.block_swap_disk_source import SafetensorsSlabSource
+
+    src = SafetensorsSlabSource(single_file)
+    try:
+        plan = src.resolve_block_plan(
+            0,
+            {"fc1.base": blocks[0].fc1.base.weight, "fc2.base": blocks[0].fc2.base.weight},
+            container_attr="blocks",
+        )
+        assert plan is not None
+        _slab_plan, runs, total_nbytes, _total_numel, slab_dtype = plan
+        assert slab_dtype == torch.bfloat16
+        assert len(runs) == 1
+        assert total_nbytes == blocks[0].fc1.base.weight.numel() * 2 + blocks[0].fc2.base.weight.numel() * 2
+    finally:
+        src.close()
+
+    # Sharded directory with net. prefix + spot-check mismatch on block 2.
+    shard_dir = tmp_path / "sharded" / "transformer"
+    shard_dir.mkdir(parents=True)
+    shard0 = {
+        f"net.blocks.{i}.{k}.base.weight": getattr(blocks[i], k).base.weight.clone()
+        for i in range(2)
+        for k in ("fc1", "fc2")
+    }
+    shard1 = {
+        f"net.blocks.{i}.{k}.base.weight": getattr(blocks[i], k).base.weight.clone()
+        for i in range(2, 4)
+        for k in ("fc1", "fc2")
+    }
+    save_file(shard0, str(shard_dir / "part-0001.safetensors"))
+    save_file(shard1, str(shard_dir / "part-0002.safetensors"))
+    import json
+
+    weight_map = {k: "part-0001.safetensors" for k in shard0} | {k: "part-0002.safetensors" for k in shard1}
+    (shard_dir / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": weight_map}), encoding="utf-8"
+    )
+
+    blocks_mutated = _build_toy_blocks(num_blocks=4, dim=64, seed=77)
+    blocks_mutated[2].fc1.base.weight.data[0, 0] += 1.0
+
+    # Source-only mode: blocks 0,1,3 zero-write direct-pread; mutated block 2 stays in RAM (no temp file).
+    off_src = ModelOffloader(
+        blocks_mutated,
+        blocks_to_swap=2,
+        device=torch.device("cpu"),
+        disk_slab_dir="source",
+        disk_source_path=str(tmp_path / "sharded"),
+    )
+    off_src._ensure_cpu_weight_masters(blocks_mutated)
+    stats_src = off_src._disk_slab_store.stats()
+    assert stats_src["source_only"] is True
+    assert stats_src["zero_write_blocks"] == 3
+    assert stats_src["temp_file_blocks"] == 0
+    assert stats_src["disk_file_bytes"] == 0
+    assert off_src._disk_slab_store.file_path is None
+    off_src._disk_slab_store.close()
+
+    # Directory fallback mode: blocks 0,1,3 zero-write direct-pread; mutated block 2 writes lazy temp file.
+    fallback_dir = tmp_path / "fallback_slabs"
+    blocks_mutated2 = _build_toy_blocks(num_blocks=4, dim=64, seed=77)
+    blocks_mutated2[2].fc1.base.weight.data[0, 0] += 1.0
+    off_dir = ModelOffloader(
+        blocks_mutated2,
+        blocks_to_swap=2,
+        device=torch.device("cpu"),
+        disk_slab_dir=str(fallback_dir),
+        disk_source_path=str(tmp_path / "sharded"),
+    )
+    off_dir._ensure_cpu_weight_masters(blocks_mutated2)
+    stats_dir = off_dir._disk_slab_store.stats()
+    assert stats_dir["source_only"] is False
+    assert stats_dir["zero_write_blocks"] == 3
+    assert stats_dir["temp_file_blocks"] == 1
+    assert stats_dir["disk_file_bytes"] > 0
+    temp_bin = off_dir._disk_slab_store.file_path
+    assert temp_bin is not None and temp_bin.exists()
+    off_dir._disk_slab_store.close()
+    assert not temp_bin.exists()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for source direct-pread parity")
+def test_disk_slab_source_direct_pread_cuda_bitwise_parity(tmp_path: Path) -> None:
+    from safetensors.torch import save_file
+
+    device = torch.device("cuda:0")
+    dim = 128
+    num_blocks = 6
+    blocks_to_swap = 4
+
+    seed_blocks = _build_toy_blocks(num_blocks=num_blocks, dim=dim, seed=42)
+    # Intentionally save fc2.base before fc1.base (safetensors sorts keys or preserves dict order -> disk order differs from named_modules order).
+    sd = {}
+    for i in range(num_blocks):
+        sd[f"blocks.{i}.fc2.base.weight"] = seed_blocks[i].fc2.base.weight.clone()
+        sd[f"blocks.{i}.fc1.base.weight"] = seed_blocks[i].fc1.base.weight.clone()
+        sd[f"blocks.{i}.z_extra"] = torch.tensor([0.0], dtype=torch.bfloat16)
+    src_file = tmp_path / "model.safetensors"
+    save_file(sd, str(src_file))
+
+    def run_two_steps(use_source: bool):
+        blocks = _build_toy_blocks(num_blocks=num_blocks, dim=dim, seed=42)
+        offloader = ModelOffloader(
+            blocks,
+            blocks_to_swap=blocks_to_swap,
+            device=device,
+            supports_backward=True,
+            disk_slab_dir="source" if use_source else None,
+            disk_ring_size=2 if use_source else None,
+            disk_evict_page_cache=True if use_source else None,
+            disk_source_path=str(src_file) if use_source else None,
+        )
+        trainable = [p for p in blocks.parameters() if p.requires_grad]
+        opt = torch.optim.SGD(trainable, lr=1e-2)
+        outs: list[torch.Tensor] = []
+        last_grads: dict[str, torch.Tensor] = {}
+
+        for step in range(2):
+            offloader.prepare_block_devices_before_forward(blocks)
+            gen = torch.Generator(device="cpu").manual_seed(100 + step)
+            x = torch.randn((2, 8, dim), generator=gen, dtype=torch.bfloat16).to(device)
+            h = x
+            for idx, block in enumerate(blocks):
+                offloader.wait_for_block(idx)
+                h = checkpoint(block, h, use_reentrant=False)
+                offloader.submit_move_blocks(blocks, idx)
+            loss = h.float().square().mean()
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            last_grads = {
+                name: p.grad.detach().cpu().clone()
+                for name, p in blocks.named_parameters()
+                if p.requires_grad and p.grad is not None
+            }
+            opt.step()
+            outs.append(h.detach().cpu().clone())
+
+        stats = offloader._disk_slab_store.stats() if offloader._disk_slab_store is not None else None
+        offloader.restore_blocks_to_device(blocks, device)
+        if offloader._disk_slab_store is not None:
+            offloader._disk_slab_store.close()
+        return outs, last_grads, stats
+
+    ram_outs, ram_grads, _ = run_two_steps(False)
+    src_outs, src_grads, src_stats = run_two_steps(True)
+    assert src_stats is not None
+    assert src_stats["source_only"] is True
+    assert src_stats["zero_write_blocks"] == num_blocks
+    assert src_stats["temp_file_blocks"] == 0
+    assert src_stats["disk_file_bytes"] == 0
+    assert src_stats["total_disk_read_bytes"] > 0
+    assert src_stats["prefetch_hits"] + src_stats["prefetch_inflight_hits"] > 0
+
+    for o_ram, o_src in zip(ram_outs, src_outs):
+        assert torch.equal(o_ram, o_src)
+    for name in ram_grads:
+        assert torch.equal(ram_grads[name], src_grads[name])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for reversed disk order parity")
+def test_disk_slab_source_reversed_disk_offset_order_cuda_parity(tmp_path: Path) -> None:
+    from safetensors.torch import save_file
+
+    class _ReversedOrderBlock(nn.Module):
+        def __init__(self, dim: int) -> None:
+            super().__init__()
+            # named_modules() visits z_first before a_second; safetensors sorts keys alphabetically (a_second < z_first).
+            self.z_first = _ToyAdapterLinear(dim)
+            self.a_second = _ToyAdapterLinear(dim)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x + 0.1 * self.a_second(torch.relu(self.z_first(x)))
+
+    def _build_rev(num_blocks: int = 4, dim: int = 64, seed: int = 99) -> nn.ModuleList:
+        gen = torch.Generator(device="cpu").manual_seed(seed)
+        blocks = nn.ModuleList([_ReversedOrderBlock(dim) for _ in range(num_blocks)])
+        for block in blocks:
+            for param in block.parameters():
+                param.data.copy_(torch.randn(param.shape, generator=gen, dtype=torch.bfloat16) * 0.05)
+        return blocks
+
+    device = torch.device("cuda:0")
+    dim = 64
+    num_blocks = 4
+    seed_blocks = _build_rev(num_blocks=num_blocks, dim=dim, seed=99)
+    sd = {}
+    for i in range(num_blocks):
+        sd[f"blocks.{i}.a_second.base.weight"] = seed_blocks[i].a_second.base.weight.clone()
+        sd[f"blocks.{i}.z_first.base.weight"] = seed_blocks[i].z_first.base.weight.clone()
+    src_file = tmp_path / "reversed.safetensors"
+    save_file(sd, str(src_file))
+
+    def run_one_step(use_source: bool):
+        blocks = _build_rev(num_blocks=num_blocks, dim=dim, seed=99)
+        offloader = ModelOffloader(
+            blocks,
+            blocks_to_swap=2,
+            device=device,
+            supports_backward=True,
+            disk_slab_dir="source" if use_source else None,
+            disk_ring_size=2 if use_source else None,
+            disk_source_path=str(src_file) if use_source else None,
+        )
+        offloader.prepare_block_devices_before_forward(blocks)
+        x = torch.randn((2, 4, dim), generator=torch.Generator(device="cpu").manual_seed(7), dtype=torch.bfloat16).to(device)
+        h = x
+        for idx, block in enumerate(blocks):
+            offloader.wait_for_block(idx)
+            h = checkpoint(block, h, use_reentrant=False)
+            offloader.submit_move_blocks(blocks, idx)
+        h.float().square().mean().backward()
+        grads = {
+            name: p.grad.detach().cpu().clone()
+            for name, p in blocks.named_parameters()
+            if p.requires_grad and p.grad is not None
+        }
+        stats = offloader._disk_slab_store.stats() if offloader._disk_slab_store is not None else None
+        offloader.restore_blocks_to_device(blocks, device)
+        if offloader._disk_slab_store is not None:
+            offloader._disk_slab_store.close()
+        return h.detach().cpu(), grads, stats
+
+    ram_out, ram_grads, _ = run_one_step(False)
+    src_out, src_grads, src_stats = run_one_step(True)
+    assert src_stats is not None
+    assert src_stats["zero_write_blocks"] == num_blocks
+    assert src_stats["prefetch_hits"] + src_stats["prefetch_inflight_hits"] > 0
+    assert torch.equal(ram_out, src_out)
+    for name in ram_grads:
+        assert torch.equal(ram_grads[name], src_grads[name])

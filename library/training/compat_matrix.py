@@ -1213,11 +1213,31 @@ def _check_block_swap_disk_slab_compat(
             "packed non-BF16 / int8 blocks automatically fall back to CPU RAM while uniform BF16 slabs offload to disk.",
         )
 
+    if disk_slab_dir == "source":
+        src_path = str(_get(config, "pretrained_model_name_or_path", "") or "").strip()
+        if not src_path:
+            out.warning(
+                "block_swap_disk_slab_experimental",
+                "block_swap_disk_slab_dir",
+                "block_swap_disk_slab_dir='source' uses zero-write direct pread from "
+                "pretrained_model_name_or_path (.safetensors), but no source path is currently set; "
+                "requires fast NVMe storage.",
+            )
+            return
+        out.warning(
+            "block_swap_disk_slab_experimental",
+            "block_swap_disk_slab_dir",
+            "Experimental zero-write disk slab mode ('source') streams immutable blocks directly "
+            "from source .safetensors via preadv into the pinned ring with zero temp disk writes; "
+            "requires fast NVMe storage — SATA SSDs severely bottleneck step throughput.",
+        )
+        return
+
     out.warning(
         "block_swap_disk_slab_experimental",
         "block_swap_disk_slab_dir",
-        "Experimental disk slab offloading writes a temporary slab file sized up to the frozen DiT weights "
-        "under block_swap_disk_slab_dir (cleaned on exit) and streams blocks sequentially; "
+        "Experimental disk slab offloading direct-preads matching blocks from source .safetensors first "
+        "and lazily writes a temp slab file under block_swap_disk_slab_dir only for fallback blocks; "
         "requires fast NVMe storage — SATA SSDs severely bottleneck step throughput.",
     )
 

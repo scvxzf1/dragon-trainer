@@ -84,8 +84,8 @@ STATIC_COMPAT_MESSAGES_ZH: dict[str, str] = {
         "仅均匀 BF16 块会落盘到硬盘 Slab。"
     ),
     "block_swap_disk_slab_experimental": (
-        "实验功能提示：硬盘 Slab 卸载启动时会在目标目录写入等同冻结 DiT 体积的临时 slab 文件（退出时自动删除），"
-        "并按步顺序流式回读；强烈要求高带宽 NVMe（SATA SSD 会严重拖慢单步耗时，实测仅约 260 MB/s）。"
+        "实验功能提示：填写 'source' 可零写入直接 pread 读取原 .safetensors；填写目录路径也会优先直读原文件、"
+        "仅对不匹配块惰性落盘临时 slab（退出时自动删除）。强烈要求高带宽 NVMe（SATA SSD 实测仅约 260 MB/s 会严重拖慢步时）。"
     ),
     # Audited C1 codes (docs/findings/compat_unverified_audit_20261109.md).
     "qwen_image_2_1_mixed_precision": (

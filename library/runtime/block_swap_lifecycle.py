@@ -48,6 +48,7 @@ def _drain(offloader):
 def _release_execution_storage(offloader):
     offloader._mixed_representation_slots.clear()
     offloader._swap_gpu_slab_cache.clear()
+    getattr(offloader, "_swap_gpu_slab_plan_cache", {}).clear()
     offloader._swap_gpu_scale_slab_cache.clear()
     offloader._slot_assignments.clear()
     offloader._slab_slot_by_block.clear()

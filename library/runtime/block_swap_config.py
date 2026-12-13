@@ -227,6 +227,8 @@ def normalize_block_swap_disk_slab_dir(value: Optional[str]) -> Optional[str]:
     text = str(value).strip()
     if not text or text.lower() in _DISK_SLAB_DISABLED:
         return None
+    if text.lower() == "source":
+        return "source"
     expanded = os.path.expanduser(os.path.expandvars(text))
     if ".." in Path(expanded).parts:
         raise ValueError("block_swap_disk_slab_dir must not contain '..' path segments")

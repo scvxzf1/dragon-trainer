@@ -562,15 +562,17 @@ export const FIELD_HELP_RESOURCES_ZH = {
   },
   block_swap_disk_slab_dir: {
     version: 2,
-    summary: '[实验] 把 CPU 侧静态 block-swap 块卸载到硬盘临时 slab 文件，并用固定大小的锁页内存环形缓冲按步顺向预取。',
-    recommendation: '仅在主机内存不够常驻整套 DiT 权重、且机器有高带宽 NVMe（剩余空间 ≥ 冻结 DiT 体积）时填写目标目录；日常内存充足时留空关闭。',
+    summary: '[实验] 把 CPU 侧静态 block-swap 块卸载到磁盘，并用固定大小的锁页内存环形缓冲按步顺向 pread 预取（推荐填 source 零写入直读原 .safetensors）。',
+    recommendation: '仅在主机内存不够常驻整套 DiT 权重且底模位于高带宽 NVMe 时使用：优先填 source（零写入直读原文件，省掉 20+ GB 启动写盘与 SSD 磨损）；或填目录路径作为不匹配块的惰性兜底；内存充足时留空关闭。',
     examples: [
       { value: '（留空 / off）', label: '关闭硬盘卸载，保留常规主机内存/锁页内存 slab（默认）' },
-      { value: '/mnt/nvme/slab_tmp', label: '开启硬盘卸载，把临时 slab 落到高速 NVMe 目录' },
+      { value: 'source', label: '零写入直读原 .safetensors（推荐，免 20+ GB 启动写盘与 SSD 磨损）' },
+      { value: '/mnt/nvme/slab_tmp', label: '优先零写入直读原文件，不匹配块惰性落盘到指定 NVMe 目录' },
     ],
     cautions: [
       '仅兼容 block_swap_restore_mode=slab 与 block_swap_transfer_dtype=bf16。',
-      'Krea-2 13B BF16（blocks_to_swap=16）实测可将常驻内存 VmRSS 从 30.89 GiB 压至 3.67 GiB（锁页池 1.62 GiB），但需高带宽 NVMe；在 SATA SSD 上仅约 262.94 MB/s，会被写放大量和盘读速度严重拖慢。',
+      'Krea-2 13B BF16（blocks_to_swap=16）source 零写入实测：28/28 块零临时写盘，启动 17.65s（比常规内存池 37.75s 更快），峰值 VmHWM 从 54.66 GiB 降至 12.62 GiB（-77%），常驻 VmRSS 从 30.89 GiB 降至 3.68 GiB（锁页池 1.62 GiB，预取 96/96 零 miss）。',
+      '带页缓存步时 20.30s（1073 MB/s）；开启 evict_page_cache 后在 SATA SSD 上受真实盘读 251.55 MB/s 限制为 157.48s，强烈建议将底模放在高速 NVMe 上。',
       '环境变量兜底：ANIMA_BLOCK_SWAP_DISK_SLAB_DIR（显式填 off/空优先覆盖）。',
     ],
     relatedKeys: ['blocks_to_swap', 'block_swap_restore_mode', 'block_swap_disk_ring_size', 'block_swap_disk_evict_page_cache'],

@@ -263,8 +263,8 @@ FIELD_HELP: dict[str, dict[str, str]] = {
         "ko": "reuse_storage 복원 청크당 행 수입니다. 0은 전체 텐서를 복원하며, 작은 값은 피크를 낮추지만 커널을 추가합니다.",
     },
     "block_swap_disk_slab_dir": {
-        "en": "[Experimental] Directory for temporary disk-backed block-swap slab files on low-RAM hosts. Empty or 'off' disables. Requires block_swap_restore_mode=slab, block_swap_transfer_dtype=bf16, and fast NVMe storage.",
-        "ko": "[실험적] 저용량 RAM 호스트에서 디스크 기반 블록 스왑 슬랩 임시 파일을 저장할 디렉터리입니다. 비어 있거나 'off'면 비활성화됩니다. block_swap_restore_mode=slab, block_swap_transfer_dtype=bf16 및 빠른 NVMe 스토리지가 필요합니다.",
+        "en": "[Experimental] Disk-backed block-swap offloading on low-RAM hosts: set 'source' for zero-write direct pread from source .safetensors, or a directory path (direct-preads matching blocks first with lazy temp fallback). Empty or 'off' disables. Requires block_swap_restore_mode=slab, block_swap_transfer_dtype=bf16, and fast NVMe storage.",
+        "ko": "[실험적] 저용량 RAM 호스트용 디스크 기반 블록 스왑 오프로딩입니다. 원본 .safetensors 직접 pread(쓰기 없음)는 'source', 비일치 블록용 임시 폴백까지 쓰려면 디렉터리 경로를 입력하세요. 비어 있거나 'off'면 비활성화됩니다. block_swap_restore_mode=slab, block_swap_transfer_dtype=bf16 및 빠른 NVMe가 필요합니다.",
     },
     "block_swap_disk_ring_size": {
         "en": "[Experimental] Number of pinned-RAM ring buffer slots (>= 2, default 2) used to prefetch block slabs from disk.",

@@ -1393,11 +1393,13 @@ def add_dit_training_arguments(parser: argparse.ArgumentParser):
         type=str,
         default="",
         help=(
-            "[EXPERIMENTAL] Directory for the temporary disk-backed block-swap slab "
-            "file on low-RAM hosts. Empty or 'off' disables. Requires "
-            "block_swap_restore_mode=slab and block_swap_transfer_dtype=bf16; "
-            "requires fast NVMe storage with free space >= frozen DiT weights "
-            "(SATA SSD bottlenecks training throughput). "
+            "[EXPERIMENTAL] Enable disk-backed block-swap offloading on low-RAM hosts. "
+            "Set to 'source' for zero-write direct pread/preadv straight from the "
+            "source .safetensors weights (no temp file written), or set a directory "
+            "path (direct-preads matching blocks first and only writes a lazy temp "
+            "slab file for non-matching blocks). Empty or 'off' disables. Requires "
+            "block_swap_restore_mode=slab, block_swap_transfer_dtype=bf16, and fast "
+            "NVMe storage (SATA SSD bottlenecks step throughput). "
             "Env fallback: ANIMA_BLOCK_SWAP_DISK_SLAB_DIR."
         ),
     )

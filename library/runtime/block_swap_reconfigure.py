@@ -59,6 +59,7 @@ def reconfigure_block_swap(offloader, blocks, count: int) -> bool:
     offloader.flush_profile_events(blocking=True)
     offloader._ensure_cpu_weight_masters(blocks)
     offloader._swap_gpu_slab_cache.clear()
+    getattr(offloader, "_swap_gpu_slab_plan_cache", {}).clear()
     offloader._slot_assignments.clear()
     slots = offloader._mixed_representation_slots
     slots.release_bindings(offloader, blocks)

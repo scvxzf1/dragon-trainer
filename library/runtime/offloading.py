@@ -343,6 +343,8 @@ class Offloader:
         disk_slab_dir: Optional[str] = None,
         disk_ring_size: Optional[int] = None,
         disk_evict_page_cache: Optional[bool] = None,
+        disk_source_path: Optional[str] = None,
+        disk_container_attr: str = "blocks",
     ):
         self.num_blocks = num_blocks
         self.blocks_to_swap = blocks_to_swap
@@ -400,6 +402,7 @@ class Offloader:
         self._swap_gpu_slab_cache: dict[
             int, tuple[torch.Tensor, tuple[tuple[str, torch.Tensor], ...]]
         ] = {}
+        self._swap_gpu_slab_plan_cache: dict[int, tuple[tuple[str, _SwapSlabView], ...]] = {}
         self._swap_gpu_scale_slab_cache: dict[int, torch.Tensor] = {}
         self._int8_resident_materialized: set[int] = set()
         # A slab slot follows its physical GPU storage as blocks rotate through
@@ -468,8 +471,14 @@ class Offloader:
         self._reported_weight_masters = False
         from library.runtime.block_swap_disk_slab import maybe_create_disk_slab_store
         self._disk_slab_store = maybe_create_disk_slab_store(
-            disk_slab_dir=disk_slab_dir, disk_ring_size=disk_ring_size, disk_evict_page_cache=disk_evict_page_cache,
-            restore_mode=self.restore_mode, transfer_dtype=self.transfer_dtype, pin_memory=self.cuda_available,
+            disk_slab_dir=disk_slab_dir,
+            disk_ring_size=disk_ring_size,
+            disk_evict_page_cache=disk_evict_page_cache,
+            restore_mode=self.restore_mode,
+            transfer_dtype=self.transfer_dtype,
+            pin_memory=self.cuda_available,
+            disk_source_path=disk_source_path,
+            disk_container_attr=disk_container_attr,
         )
 
     def _ensure_cpu_weight_masters(
@@ -641,6 +650,15 @@ class Offloader:
                 f"(transfer_dtype={self.transfer_dtype})"
             )
             logger.info(self.describe_block_swap_config())
+            if self._disk_slab_store is not None:
+                ds = self._disk_slab_store.stats()
+                logger.info(
+                    "Block-swap DiskSlabStore ready: blocks=%s (zero_write=%s, temp_file=%s, temp_bytes=%.2f GiB)",
+                    ds["blocks_registered"],
+                    ds["zero_write_blocks"],
+                    ds["temp_file_blocks"],
+                    ds["disk_file_bytes"] / (1024 ** 3),
+                )
             self._reported_weight_masters = True
         if self.profiler is not None:
             self.profiler.write(
@@ -749,6 +767,12 @@ class Offloader:
         dtypes = {tensor.dtype for tensor in block_masters.values()}
         if len(dtypes) != 1:
             return block_masters, None, None
+        if self._disk_slab_store is not None and block_index is not None:
+            source_res = self._disk_slab_store.try_register_source_block(
+                block_index, block_masters
+            )
+            if source_res is not None:
+                return source_res[0], None, source_res[1]
         slab_dtype = next(iter(dtypes))
         ordered = tuple(block_masters.items())
         slab_numel = sum(int(tensor.numel()) for _, tensor in ordered)
@@ -767,9 +791,12 @@ class Offloader:
             )
             slab_views[name] = slab.narrow(0, offset, flat_numel).view(tensor.shape)
             offset += flat_numel
-        if self._disk_slab_store is not None and block_index is not None:
+        if (
+            self._disk_slab_store is not None
+            and block_index is not None
+            and self._disk_slab_store.register_block(block_index, slab)
+        ):
             from library.runtime.block_swap_disk_slab import DiskSlabMasterRef
-            self._disk_slab_store.register_block(block_index, slab)
             refs = {
                 name: DiskSlabMasterRef(block_index, off, numel, shape, dt)
                 for name, (off, numel, shape, dt) in slab_plan.items()
@@ -1001,30 +1028,66 @@ class Offloader:
                 ):
                     return None
         else:
-            if len(slab_entries) != len(cpu_slab_plan):
+            job_names = {entry[0] for entry in weight_swap_jobs}
+            if job_names != set(cpu_slab_plan):
                 return None
-            for module_name, (offset, numel, shape, _) in slab_entries:
+            for module_name, _source_master, target_master, _source_dtype, target_dtype in weight_swap_jobs:
                 cpu_view = cpu_slab_plan.get(module_name)
                 if cpu_view is None:
                     return None
-                cpu_offset, cpu_numel, cpu_shape, _cpu_dtype = cpu_view
-                if cpu_offset != offset or cpu_numel != numel or cpu_shape != shape:
+                _cpu_offset, cpu_numel, cpu_shape, cpu_dtype = cpu_view
+                expected_numel = (
+                    target_master.numel
+                    if isinstance(target_master, Int8BlockSwapCpuMaster)
+                    else int(target_master.numel())
+                )
+                if (
+                    cpu_numel != expected_numel
+                    or cpu_shape != tuple(int(dim) for dim in target_master.shape)
+                    or cpu_dtype != target_dtype
+                ):
                     return None
         cached = self._swap_gpu_slab_cache.get(slot_id)
         slab_dtype = next(iter(target_dtypes))
+        plan_items = (
+            tuple((name, (off, n, sh, dt)) for name, (off, n, sh, dt) in cpu_slab_plan.items())
+            if not packed_int8
+            else slab_entries
+        )
+        total_numel = (
+            sum(entry[1][1] for entry in plan_items)
+            if not packed_int8
+            else slab_numel
+        )
         if cached is not None:
             gpu_slab, gpu_views = cached
-            if gpu_slab.dtype == slab_dtype and int(gpu_slab.numel()) == slab_numel:
+            if gpu_slab.dtype == slab_dtype and int(gpu_slab.numel()) == total_numel:
+                if packed_int8:
+                    return cpu_slab, gpu_slab, gpu_views
+                cached_plan = self._swap_gpu_slab_plan_cache.get(slot_id)
+                if cached_plan == plan_items:
+                    return cpu_slab, gpu_slab, gpu_views
+                gpu_views = tuple(
+                    (
+                        module_name,
+                        gpu_slab.narrow(0, offset, numel).view(shape),
+                    )
+                    for module_name, (offset, numel, shape, _dtype) in plan_items
+                )
+                self._swap_gpu_slab_cache[slot_id] = (gpu_slab, gpu_views)
+                self._swap_gpu_slab_plan_cache[slot_id] = plan_items
                 return cpu_slab, gpu_slab, gpu_views
-        gpu_slab = torch.empty(slab_numel, dtype=slab_dtype, device=self.device)
+        gpu_slab = torch.empty(total_numel, dtype=slab_dtype, device=self.device)
         gpu_views = tuple(
             (
                 module_name,
                 gpu_slab.narrow(0, offset, numel).view(shape),
             )
-            for module_name, (offset, numel, shape, _dtype) in slab_entries
+            for module_name, (offset, numel, shape, _dtype) in plan_items
         )
         self._swap_gpu_slab_cache[slot_id] = (gpu_slab, gpu_views)
+        if not packed_int8:
+            self._swap_gpu_slab_plan_cache[slot_id] = plan_items
         return cpu_slab, gpu_slab, gpu_views
 
     def _get_copy_stream(self) -> Any:
@@ -1740,6 +1803,11 @@ class Offloader:
                         cuda_bindings.append((module_to_cuda, restored))
                     else:
                         cuda_bindings.append((module_to_cuda, cuda_data_view))
+                    if not has_int8_master and not isinstance(target_master, torch.Tensor):
+                        raise RuntimeError(
+                            f"Non-slab fallback reached for non-tensor master {module_name} "
+                            f"({type(target_master).__name__}) on block {block_idx_to_cuda}"
+                        )
                     if not has_int8_master and isinstance(target_master, torch.Tensor):
                         cpu_srcs.append(target_master)
                 if has_int8_master and self.int8_restore_mode == "direct_bind":
