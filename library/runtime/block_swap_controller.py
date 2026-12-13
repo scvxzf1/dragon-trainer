@@ -39,6 +39,9 @@ class BlockSwapConfig:
     int8_staging_ring: int | None = None
     int8_dual_stream: bool | None = None
     int8_restore_chunk_rows: int | None = None
+    disk_slab_dir: str | None = None
+    disk_ring_size: int | None = None
+    disk_evict_page_cache: bool | None = None
 
     @classmethod
     def from_args(
@@ -64,10 +67,15 @@ class BlockSwapConfig:
             int8_restore_chunk_rows=getattr(
                 args, "block_swap_int8_restore_chunk_rows", None
             ),
+            disk_slab_dir=getattr(args, "block_swap_disk_slab_dir", None),
+            disk_ring_size=getattr(args, "block_swap_disk_ring_size", None),
+            disk_evict_page_cache=getattr(
+                args, "block_swap_disk_evict_page_cache", None
+            ),
         )
 
     def to_offloader_kwargs(self) -> dict[str, Any]:
-        return {
+        kwargs: dict[str, Any] = {
             "profile_jsonl": self.profile_jsonl,
             "transfer_dtype": self.transfer_dtype,
             "restore_mode": self.restore_mode,
@@ -77,6 +85,13 @@ class BlockSwapConfig:
             "int8_dual_stream": self.int8_dual_stream,
             "int8_restore_chunk_rows": self.int8_restore_chunk_rows,
         }
+        if self.disk_slab_dir is not None:
+            kwargs["disk_slab_dir"] = self.disk_slab_dir
+        if self.disk_ring_size is not None:
+            kwargs["disk_ring_size"] = self.disk_ring_size
+        if self.disk_evict_page_cache is not None:
+            kwargs["disk_evict_page_cache"] = self.disk_evict_page_cache
+        return kwargs
 
     def probe_fields(self, blocks_to_swap: int) -> dict[str, Any]:
         return {
@@ -213,6 +228,9 @@ class BlockSwapController:
         int8_dual_stream: bool | None = None,
         int8_restore_chunk_rows: int | None = None,
         int8_scope: str | None = None,
+        disk_slab_dir: str | None = None,
+        disk_ring_size: int | None = None,
+        disk_evict_page_cache: bool | None = None,
     ) -> None:
         resolved_container = container_attr or self._default_container_attr
         resolved_min = (
@@ -249,6 +267,13 @@ class BlockSwapController:
             setattr(self, resolved_container, blocks)
         self.block_indices = {id(block): index for index, block in enumerate(blocks)}
         self.layer_indices = self.block_indices
+        disk_kwargs: dict[str, Any] = {}
+        if disk_slab_dir is not None:
+            disk_kwargs["disk_slab_dir"] = disk_slab_dir
+        if disk_ring_size is not None:
+            disk_kwargs["disk_ring_size"] = disk_ring_size
+        if disk_evict_page_cache is not None:
+            disk_kwargs["disk_evict_page_cache"] = disk_evict_page_cache
         self.offloader = offloader_cls(
             blocks,
             blocks_to_swap,
@@ -261,6 +286,7 @@ class BlockSwapController:
             int8_dual_stream=int8_dual_stream,
             int8_restore_chunk_rows=int8_restore_chunk_rows,
             int8_scope=int8_scope,
+            **disk_kwargs,
         )
         self._original_checkpoint_func = getattr(
             model, "_gradient_checkpointing_func", None

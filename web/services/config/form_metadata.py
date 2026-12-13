@@ -262,6 +262,18 @@ FIELD_HELP: dict[str, dict[str, str]] = {
         "en": "Rows per reuse_storage restore chunk. 0 restores whole tensors; smaller values lower temporary peaks but add kernels.",
         "ko": "reuse_storage 복원 청크당 행 수입니다. 0은 전체 텐서를 복원하며, 작은 값은 피크를 낮추지만 커널을 추가합니다.",
     },
+    "block_swap_disk_slab_dir": {
+        "en": "[Experimental] Directory for temporary disk-backed block-swap slab files on low-RAM hosts. Empty or 'off' disables. Requires block_swap_restore_mode=slab, block_swap_transfer_dtype=bf16, and fast NVMe storage.",
+        "ko": "[실험적] 저용량 RAM 호스트에서 디스크 기반 블록 스왑 슬랩 임시 파일을 저장할 디렉터리입니다. 비어 있거나 'off'면 비활성화됩니다. block_swap_restore_mode=slab, block_swap_transfer_dtype=bf16 및 빠른 NVMe 스토리지가 필요합니다.",
+    },
+    "block_swap_disk_ring_size": {
+        "en": "[Experimental] Number of pinned-RAM ring buffer slots (>= 2, default 2) used to prefetch block slabs from disk.",
+        "ko": "[실험적] 디스크에서 블록 슬랩을 프리페치하는 데 사용하는 고정(pinned) RAM 링 버퍼 슬롯 수(>= 2, 기본 2)입니다.",
+    },
+    "block_swap_disk_evict_page_cache": {
+        "en": "[Experimental] Advise the OS via posix_fadvise(POSIX_FADV_DONTNEED) to drop disk-slab pages after writes and reads, keeping Linux page cache bounded on low-RAM hosts.",
+        "ko": "[실험적] 쓰기 및 읽기 후 posix_fadvise(POSIX_FADV_DONTNEED)로 디스크 슬랩 페이지를 해제하여 저용량 RAM 호스트에서 Linux 페이지 캐시 증가를 억제합니다.",
+    },
     "pipeline_parallel": {
         "en": "Enable the experimental two-GPU pipeline for the selected model family. Anima, MOSS-Image and Krea-2 are wired to the dedicated PP trainer session (2 stages / 1F1B / fp16 / plain LoRA / full caches); other families keep a named launch refusal. Krea-2 additionally needs pipeline_parallel_blocks_to_swap above 0 to fit 896x1200 on two 16 GB cards.",
         "ko": "선택한 모델 패밀리의 실험적 2-GPU 파이프라인을 활성화합니다. Anima, MOSS-Image, Krea-2는 전용 PP 트레이너 세션(2 스테이지 / 1F1B / fp16 / plain LoRA / 전체 캐시)으로 연결되어 있으며, 다른 패밀리는 시작이 명시적으로 거부됩니다. Krea-2는 16GB 카드 2장에서 896x1200을 돌리려면 pipeline_parallel_blocks_to_swap을 0보다 크게 설정해야 합니다.",
@@ -472,6 +484,9 @@ FORM_GROUPS = {
         "block_swap_int8_staging_ring",
         "block_swap_int8_dual_stream",
         "block_swap_int8_restore_chunk_rows",
+        "block_swap_disk_slab_dir",
+        "block_swap_disk_ring_size",
+        "block_swap_disk_evict_page_cache",
         "pipeline_parallel",
         "pipeline_parallel_stages",
         "pipeline_parallel_microbatches",

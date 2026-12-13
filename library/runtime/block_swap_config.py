@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
 from typing import Optional
 
 import torch
@@ -120,6 +121,8 @@ def normalize_block_swap_int8_restore_mode(value: Optional[str]) -> str:
 
 _DEFAULT_BLOCK_SWAP_INT8_STAGING_RING = 2
 _DEFAULT_BLOCK_SWAP_INT8_RESTORE_CHUNK_ROWS = 0
+_DEFAULT_BLOCK_SWAP_DISK_RING_SIZE = 2
+_DISK_SLAB_DISABLED = {"off", "none", "false", "0"}
 
 
 def normalize_block_swap_int8_staging_ring(value: Optional[int]) -> int:
@@ -216,3 +219,72 @@ def normalize_block_swap_int8_scope(value: Optional[str]) -> str:
     if "all" in parts:
         return "all"
     return ",".join(dict.fromkeys(parts))
+
+
+def normalize_block_swap_disk_slab_dir(value: Optional[str]) -> Optional[str]:
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text or text.lower() in _DISK_SLAB_DISABLED:
+        return None
+    expanded = os.path.expanduser(os.path.expandvars(text))
+    if ".." in Path(expanded).parts:
+        raise ValueError("block_swap_disk_slab_dir must not contain '..' path segments")
+    return expanded
+
+
+def resolve_block_swap_disk_slab_dir(value: Optional[str] = None) -> Optional[str]:
+    """CLI/TOML value wins; ANIMA_BLOCK_SWAP_DISK_SLAB_DIR is the fallback."""
+    if value is not None:
+        text = str(value).strip()
+        if text:
+            if text.lower() in _DISK_SLAB_DISABLED:
+                return None
+            return normalize_block_swap_disk_slab_dir(text)
+    return normalize_block_swap_disk_slab_dir(os.getenv("ANIMA_BLOCK_SWAP_DISK_SLAB_DIR"))
+
+
+def normalize_block_swap_disk_ring_size(value: Optional[object]) -> int:
+    if value is None or (isinstance(value, str) and not str(value).strip()):
+        return _DEFAULT_BLOCK_SWAP_DISK_RING_SIZE
+    if isinstance(value, bool):
+        raise ValueError("block_swap_disk_ring_size must be an integer >= 2")
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        raise ValueError("block_swap_disk_ring_size must be an integer >= 2")
+    if parsed < 2:
+        raise ValueError("block_swap_disk_ring_size must be an integer >= 2")
+    return parsed
+
+
+def resolve_block_swap_disk_ring_size(value: Optional[object] = None) -> int:
+    """CLI/TOML value wins; ANIMA_BLOCK_SWAP_DISK_RING_SIZE is the fallback."""
+    if value is not None and not (isinstance(value, str) and not str(value).strip()):
+        return normalize_block_swap_disk_ring_size(value)
+    raw = os.getenv("ANIMA_BLOCK_SWAP_DISK_RING_SIZE")
+    if raw is not None and str(raw).strip():
+        return normalize_block_swap_disk_ring_size(raw)
+    return _DEFAULT_BLOCK_SWAP_DISK_RING_SIZE
+
+
+def normalize_block_swap_disk_evict_page_cache(value: Optional[object]) -> bool:
+    if value is None:
+        return False
+    if isinstance(value, bool):
+        return value
+    text = str(value).strip().lower()
+    if not text:
+        return False
+    if text in _TRUTHY:
+        return True
+    if text in _FALSY:
+        return False
+    raise ValueError("block_swap_disk_evict_page_cache must be a boolean")
+
+
+def resolve_block_swap_disk_evict_page_cache(value: Optional[object] = None) -> bool:
+    """CLI/TOML value wins; ANIMA_BLOCK_SWAP_DISK_EVICT_CACHE is the fallback."""
+    if value is not None and not (isinstance(value, str) and not str(value).strip()):
+        return normalize_block_swap_disk_evict_page_cache(value)
+    return _env_flag("ANIMA_BLOCK_SWAP_DISK_EVICT_CACHE", default=False)

@@ -173,3 +173,188 @@ def test_disk_slab_cuda_training_bitwise_parity_and_bounded_pinned_pool(tmp_path
     assert disk_stats["pinned_pool_bytes"] < disk_stats["disk_file_bytes"]
     assert disk_stats["prefetch_hits"] + disk_stats["prefetch_inflight_hits"] > 0
     assert list(tmp_path.glob("block_swap_slabs_*.bin")) == []
+
+
+def test_block_swap_disk_config_normalization_and_env_precedence(monkeypatch, tmp_path) -> None:
+    from library.runtime import block_swap_config as cfg
+
+    env_dir = str(tmp_path / "env_slabs")
+    cli_dir = str(tmp_path / "cli_slabs")
+    monkeypatch.setenv("ANIMA_BLOCK_SWAP_DISK_SLAB_DIR", env_dir)
+    monkeypatch.setenv("ANIMA_BLOCK_SWAP_DISK_RING_SIZE", "4")
+    monkeypatch.setenv("ANIMA_BLOCK_SWAP_DISK_EVICT_CACHE", "1")
+
+    assert cfg.resolve_block_swap_disk_slab_dir(None) == env_dir
+    assert cfg.resolve_block_swap_disk_slab_dir("") == env_dir
+    assert cfg.resolve_block_swap_disk_slab_dir("off") is None
+    assert cfg.resolve_block_swap_disk_slab_dir("FALSE") is None
+    assert cfg.resolve_block_swap_disk_slab_dir(cli_dir) == cli_dir
+
+    with pytest.raises(ValueError, match=r"\.\."):
+        cfg.normalize_block_swap_disk_slab_dir("/tmp/../evil")
+
+    assert cfg.resolve_block_swap_disk_ring_size(None) == 4
+    assert cfg.resolve_block_swap_disk_ring_size("") == 4
+    assert cfg.resolve_block_swap_disk_ring_size(3) == 3
+    for bad_ring in (1, 0, -2, True, False, "two"):
+        with pytest.raises(ValueError, match="integer >= 2"):
+            cfg.normalize_block_swap_disk_ring_size(bad_ring)
+
+    assert cfg.resolve_block_swap_disk_evict_page_cache(None) is True
+    assert cfg.resolve_block_swap_disk_evict_page_cache("") is True
+    assert cfg.resolve_block_swap_disk_evict_page_cache(False) is False
+    assert cfg.resolve_block_swap_disk_evict_page_cache("off") is False
+    with pytest.raises(ValueError, match="boolean"):
+        cfg.normalize_block_swap_disk_evict_page_cache("maybe")
+
+
+def test_block_swap_controller_forwards_disk_slab_kwargs() -> None:
+    from types import SimpleNamespace
+
+    from library.runtime.block_swap_controller import BlockSwapConfig, BlockSwapController
+
+    args = SimpleNamespace(
+        block_swap_profile_jsonl="off",
+        block_swap_transfer_dtype="bf16",
+        block_swap_restore_mode="slab",
+        block_swap_int8_restore_mode=None,
+        block_swap_int8_scope=None,
+        block_swap_int8_staging_ring=None,
+        block_swap_int8_dual_stream=None,
+        block_swap_int8_restore_chunk_rows=None,
+        block_swap_disk_slab_dir="/mnt/nvme/slabs",
+        block_swap_disk_ring_size=3,
+        block_swap_disk_evict_page_cache=True,
+    )
+    swap_cfg = BlockSwapConfig.from_args(args, profile_jsonl=None)
+    kwargs = swap_cfg.to_offloader_kwargs()
+    assert kwargs["disk_slab_dir"] == "/mnt/nvme/slabs"
+    assert kwargs["disk_ring_size"] == 3
+    assert kwargs["disk_evict_page_cache"] is True
+
+    captured: dict[str, object] = {}
+
+    class _FakeOffloader:
+        def __init__(self, blocks, blocks_to_swap, device, **kw):
+            captured["len_blocks"] = len(blocks)
+            captured["blocks_to_swap"] = blocks_to_swap
+            captured["kw"] = kw
+            self.futures = {}
+            self.device = device
+            self.cuda_available = False
+
+    class _FakeModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.blocks = torch.nn.ModuleList([torch.nn.Linear(4, 4) for _ in range(4)])
+
+        def enable_gradient_checkpointing(self):
+            pass
+
+    BlockSwapController(_FakeModel(), 2, torch.device("cpu"), offloader_cls=_FakeOffloader, **kwargs)
+    assert captured["blocks_to_swap"] == 2
+    assert captured["kw"]["disk_slab_dir"] == "/mnt/nvme/slabs"
+    assert captured["kw"]["disk_ring_size"] == 3
+    assert captured["kw"]["disk_evict_page_cache"] is True
+
+
+def test_compat_matrix_disk_slab_rules() -> None:
+    from library.training.compat_matrix import check_training_compat
+
+    def _codes(items):
+        return {item.code for item in items}
+
+    ok_res = check_training_compat(
+        {
+            "model_family": "anima",
+            "blocks_to_swap": 8,
+            "block_swap_restore_mode": "slab",
+            "block_swap_transfer_dtype": "bf16",
+            "block_swap_disk_slab_dir": "/mnt/nvme/slabs",
+            "block_swap_disk_ring_size": 2,
+            "block_swap_disk_evict_page_cache": True,
+        },
+        world_size=1,
+        cuda_available=False,
+    )
+    assert not ok_res.errors
+    assert "block_swap_disk_slab_experimental" in _codes(ok_res.warnings)
+
+    ignored_res = check_training_compat(
+        {"model_family": "anima", "blocks_to_swap": 0, "block_swap_disk_slab_dir": "/mnt/nvme/slabs"},
+        world_size=1,
+        cuda_available=False,
+    )
+    assert not ignored_res.errors
+    assert "block_swap_disk_slab_ignored" in _codes(ignored_res.warnings)
+
+    foreach_res = check_training_compat(
+        {
+            "model_family": "anima",
+            "blocks_to_swap": 8,
+            "block_swap_restore_mode": "foreach",
+            "block_swap_disk_slab_dir": "/mnt/nvme/slabs",
+        },
+        world_size=1,
+        cuda_available=False,
+    )
+    assert "block_swap_disk_slab_restore_mode" in _codes(foreach_res.errors)
+
+    island_res = check_training_compat(
+        {
+            "model_family": "anima",
+            "blocks_to_swap": 8,
+            "adaptive_precision": "fp16_fp32",
+            "block_swap_restore_mode": "foreach",
+            "block_swap_disk_slab_dir": "/mnt/nvme/slabs",
+        },
+        world_size=1,
+        cuda_available=False,
+    )
+    assert "block_swap_disk_slab_restore_mode" in _codes(island_res.errors)
+
+    int8_res = check_training_compat(
+        {
+            "model_family": "anima",
+            "blocks_to_swap": 8,
+            "block_swap_restore_mode": "slab",
+            "block_swap_transfer_dtype": "int8",
+            "block_swap_disk_slab_dir": "/mnt/nvme/slabs",
+        },
+        world_size=1,
+        cuda_available=False,
+    )
+    assert "block_swap_disk_slab_transfer_dtype" in _codes(int8_res.errors)
+
+    jetfire_res = check_training_compat(
+        {
+            "model_family": "anima",
+            "base_compute": "w8a8_jetfire",
+            "torch_compile": False,
+            "blocks_to_swap": 8,
+            "block_swap_restore_mode": "slab",
+            "block_swap_transfer_dtype": "bf16",
+            "block_swap_disk_slab_dir": "/mnt/nvme/slabs",
+        },
+        world_size=1,
+        cuda_available=False,
+    )
+    assert not jetfire_res.errors
+    assert "block_swap_disk_slab_non_bf16_base" in _codes(jetfire_res.warnings)
+
+    bad_inputs = check_training_compat(
+        {
+            "model_family": "anima",
+            "blocks_to_swap": 8,
+            "block_swap_disk_slab_dir": "/mnt/nvme/../bad",
+            "block_swap_disk_ring_size": 1,
+            "block_swap_disk_evict_page_cache": "maybe",
+        },
+        world_size=1,
+        cuda_available=False,
+    )
+    assert {
+        "invalid_block_swap_disk_slab_dir",
+        "invalid_block_swap_disk_ring_size",
+        "invalid_block_swap_disk_evict_page_cache",
+    } <= _codes(bad_inputs.errors)

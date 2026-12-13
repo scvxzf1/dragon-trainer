@@ -2,16 +2,24 @@
 
 from __future__ import annotations
 
+import atexit
 import logging
 import os
 import threading
 import time
+import weakref
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
 
 import torch
+
+from library.runtime.block_swap_config import (
+    resolve_block_swap_disk_evict_page_cache,
+    resolve_block_swap_disk_ring_size,
+    resolve_block_swap_disk_slab_dir,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -100,6 +108,21 @@ class DiskSlabStore:
         self._io_lock = threading.Lock()
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="disk-slab")
         self._closed = False
+        store_ref = weakref.ref(self)
+
+        def _cleanup_on_exit() -> None:
+            store = store_ref()
+            if store is not None:
+                store.close()
+
+        self._atexit_cb = _cleanup_on_exit
+        atexit.register(_cleanup_on_exit)
+        logger.info(
+            "Block-swap DiskSlabStore opened at %s (ring_size=%s, evict_page_cache=%s)",
+            self.file_path,
+            self.ring_size,
+            self.evict_page_cache,
+        )
 
         self.prefetch_hits = 0
         self.prefetch_inflight_hits = 0
@@ -287,8 +310,15 @@ class DiskSlabStore:
             if self._closed:
                 return
             self._closed = True
+            cb = getattr(self, "_atexit_cb", None)
+            self._atexit_cb = None
             futures = list(self._inflight.values())
             self._inflight.clear()
+        if cb is not None:
+            try:
+                atexit.unregister(cb)
+            except Exception:
+                pass
         for fut in futures:
             try:
                 fut.result()
@@ -324,17 +354,14 @@ def maybe_create_disk_slab_store(
     pin_memory: bool,
 ) -> Optional[DiskSlabStore]:
     """Create a DiskSlabStore when disk_slab_dir or env override is set."""
-    resolved = disk_slab_dir if disk_slab_dir is not None else os.getenv("ANIMA_BLOCK_SWAP_DISK_SLAB_DIR")
+    resolved = resolve_block_swap_disk_slab_dir(disk_slab_dir)
     if not resolved:
         return None
     if restore_mode != "slab" or transfer_dtype != "bf16":
         raise ValueError("disk_slab_dir requires restore_mode=slab and transfer_dtype=bf16")
-    ring_raw = disk_ring_size if disk_ring_size is not None else (os.getenv("ANIMA_BLOCK_SWAP_DISK_RING_SIZE") or 2)
-    if disk_evict_page_cache is not None:
-        evict = bool(disk_evict_page_cache)
-    else:
-        evict = os.getenv("ANIMA_BLOCK_SWAP_DISK_EVICT_CACHE", "").strip().lower() in ("1", "true", "yes", "on")
-    return DiskSlabStore(resolved, ring_size=int(ring_raw), evict_page_cache=evict, pin_memory=pin_memory)
+    ring_size = resolve_block_swap_disk_ring_size(disk_ring_size)
+    evict = resolve_block_swap_disk_evict_page_cache(disk_evict_page_cache)
+    return DiskSlabStore(resolved, ring_size=ring_size, evict_page_cache=evict, pin_memory=pin_memory)
 
 
 def prefetch_next_disk_block(

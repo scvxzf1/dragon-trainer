@@ -1133,6 +1133,95 @@ def _check_jetfire_compat(
         )
 
 
+def _check_block_swap_disk_slab_compat(
+    out: _CompatBuilder,
+    config: Mapping[str, Any] | object,
+    *,
+    block_swap_enabled: bool,
+    restore_mode: str,
+    transfer_dtype: str,
+    base_compute: str | None,
+    adaptive_precision: str,
+) -> None:
+    from library.runtime.block_swap_config import (
+        normalize_block_swap_disk_evict_page_cache,
+        normalize_block_swap_disk_ring_size,
+        normalize_block_swap_disk_slab_dir,
+    )
+
+    ring_raw = _get(config, "block_swap_disk_ring_size", None)
+    if ring_raw is not None and not (isinstance(ring_raw, str) and not str(ring_raw).strip()):
+        try:
+            normalize_block_swap_disk_ring_size(ring_raw)
+        except ValueError as exc:
+            out.error(
+                "invalid_block_swap_disk_ring_size",
+                "block_swap_disk_ring_size",
+                str(exc),
+            )
+
+    evict_raw = _get(config, "block_swap_disk_evict_page_cache", None)
+    if evict_raw is not None and not (isinstance(evict_raw, str) and not str(evict_raw).strip()):
+        try:
+            normalize_block_swap_disk_evict_page_cache(evict_raw)
+        except ValueError as exc:
+            out.error(
+                "invalid_block_swap_disk_evict_page_cache",
+                "block_swap_disk_evict_page_cache",
+                str(exc),
+            )
+
+    try:
+        disk_slab_dir = normalize_block_swap_disk_slab_dir(
+            _get(config, "block_swap_disk_slab_dir", None)
+        )
+    except ValueError as exc:
+        out.error("invalid_block_swap_disk_slab_dir", "block_swap_disk_slab_dir", str(exc))
+        return
+
+    if not disk_slab_dir:
+        return
+
+    if not block_swap_enabled:
+        out.warning(
+            "block_swap_disk_slab_ignored",
+            "block_swap_disk_slab_dir",
+            "block_swap_disk_slab_dir is set, but blocks_to_swap=0 so disk slab offloading will not activate.",
+        )
+        return
+
+    if restore_mode != "slab" or adaptive_precision == "fp16_fp32":
+        out.error(
+            "block_swap_disk_slab_restore_mode",
+            "block_swap_restore_mode",
+            "block_swap_disk_slab_dir requires block_swap_restore_mode='slab' "
+            "(and cannot be used with adaptive_precision='fp16_fp32').",
+        )
+
+    if transfer_dtype != "bf16":
+        out.error(
+            "block_swap_disk_slab_transfer_dtype",
+            "block_swap_transfer_dtype",
+            "block_swap_disk_slab_dir currently requires block_swap_transfer_dtype='bf16'.",
+        )
+
+    if base_compute is not None and base_compute not in {"bf16", "none", "off"}:
+        out.warning(
+            "block_swap_disk_slab_non_bf16_base",
+            "block_swap_disk_slab_dir",
+            f"block_swap_disk_slab_dir is running with base_compute={base_compute!r}; "
+            "packed non-BF16 / int8 blocks automatically fall back to CPU RAM while uniform BF16 slabs offload to disk.",
+        )
+
+    out.warning(
+        "block_swap_disk_slab_experimental",
+        "block_swap_disk_slab_dir",
+        "Experimental disk slab offloading writes a temporary slab file sized up to the frozen DiT weights "
+        "under block_swap_disk_slab_dir (cleaned on exit) and streams blocks sequentially; "
+        "requires fast NVMe storage — SATA SSDs severely bottleneck step throughput.",
+    )
+
+
 def check_training_compat(
     config: Mapping[str, Any] | object,
     *,
@@ -1761,12 +1850,26 @@ def check_training_compat(
     block_swap_transfer_dtype = (
         str(_get(config, "block_swap_transfer_dtype", "bf16") or "bf16").strip().lower()
     )
+    if block_swap_transfer_dtype == "bfloat16":
+        block_swap_transfer_dtype = "bf16"
+    raw_restore_mode = str(_get(config, "block_swap_restore_mode", "slab") or "slab").strip().lower()
+    block_swap_restore_mode = "foreach" if raw_restore_mode in {"default", "loop"} else raw_restore_mode
+    adaptive_precision = str(_get(config, "adaptive_precision", "off") or "off").strip().lower()
     convrot_active = base_compute in {"w8a16_convrot", "w8a8_convrot"}
     nf4_active = base_compute == "nf4"
     _check_jetfire_compat(
         out, config, active=base_compute == "w8a8_jetfire",
         block_swap_enabled=block_swap_enabled, transfer_dtype=block_swap_transfer_dtype,
         torch_compile=torch_compile,
+    )
+    _check_block_swap_disk_slab_compat(
+        out,
+        config,
+        block_swap_enabled=block_swap_enabled,
+        restore_mode=block_swap_restore_mode,
+        transfer_dtype=block_swap_transfer_dtype,
+        base_compute=base_compute,
+        adaptive_precision=adaptive_precision,
     )
     _check_qtip_checkpoint_compat(out, config, family_spec)
     if family_spec.name == "anima" and nf4_active:

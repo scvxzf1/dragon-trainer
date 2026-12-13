@@ -637,4 +637,63 @@ describe("training config form domain", () => {
     const tsItem = partition.items.find((item) => item.field.key === "timestep_sampling")!;
     expect(tsItem.children.map((child) => child.key)).toEqual(["sigmoid_scale", "sigmoid_bias"]);
   });
+
+  it("gates block_swap_disk_slab controls on swap count, slab restore mode, bf16 transfer, and slab dir", () => {
+    expect(
+      fieldAvailability("block_swap_disk_slab_dir", {
+        model_family: "krea2_raw",
+        blocks_to_swap: 0,
+        block_swap_restore_mode: "slab",
+        block_swap_transfer_dtype: "bf16",
+      }, "lora"),
+    ).toMatchObject({ visible: true, enabled: false, code: "block-swap-disabled" });
+
+    expect(
+      fieldAvailability("block_swap_disk_slab_dir", {
+        model_family: "krea2_raw",
+        blocks_to_swap: 12,
+        block_swap_restore_mode: "foreach",
+        block_swap_transfer_dtype: "bf16",
+      }, "lora"),
+    ).toMatchObject({ visible: true, enabled: false, code: "block-swap-disk-restore-mode" });
+
+    expect(
+      fieldAvailability("block_swap_disk_slab_dir", {
+        model_family: "krea2_raw",
+        blocks_to_swap: 12,
+        block_swap_restore_mode: "slab",
+        block_swap_transfer_dtype: "int8",
+      }, "lora"),
+    ).toMatchObject({ visible: true, enabled: false, code: "block-swap-disk-transfer-dtype" });
+
+    expect(
+      fieldAvailability("block_swap_disk_slab_dir", {
+        model_family: "krea2_raw",
+        blocks_to_swap: 12,
+        block_swap_restore_mode: "slab",
+        block_swap_transfer_dtype: "bf16",
+        block_swap_disk_slab_dir: "",
+      }, "lora"),
+    ).toMatchObject({ visible: true, enabled: true });
+
+    expect(
+      fieldAvailability("block_swap_disk_ring_size", {
+        model_family: "krea2_raw",
+        blocks_to_swap: 12,
+        block_swap_restore_mode: "slab",
+        block_swap_transfer_dtype: "bf16",
+        block_swap_disk_slab_dir: "",
+      }, "lora"),
+    ).toMatchObject({ visible: true, enabled: false, code: "block-swap-disk-disabled" });
+
+    expect(
+      fieldAvailability("block_swap_disk_evict_page_cache", {
+        model_family: "krea2_raw",
+        blocks_to_swap: 12,
+        block_swap_restore_mode: "slab",
+        block_swap_transfer_dtype: "bf16",
+        block_swap_disk_slab_dir: "/mnt/nvme/slabs",
+      }, "lora"),
+    ).toMatchObject({ visible: true, enabled: true });
+  });
 });

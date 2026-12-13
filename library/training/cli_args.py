@@ -1389,6 +1389,40 @@ def add_dit_training_arguments(parser: argparse.ArgumentParser):
         ),
     )
     parser.add_argument(
+        "--block_swap_disk_slab_dir",
+        type=str,
+        default="",
+        help=(
+            "[EXPERIMENTAL] Directory for the temporary disk-backed block-swap slab "
+            "file on low-RAM hosts. Empty or 'off' disables. Requires "
+            "block_swap_restore_mode=slab and block_swap_transfer_dtype=bf16; "
+            "requires fast NVMe storage with free space >= frozen DiT weights "
+            "(SATA SSD bottlenecks training throughput). "
+            "Env fallback: ANIMA_BLOCK_SWAP_DISK_SLAB_DIR."
+        ),
+    )
+    parser.add_argument(
+        "--block_swap_disk_ring_size",
+        type=int,
+        default=None,
+        help=(
+            "[EXPERIMENTAL] Number of pinned-RAM ring slots (>= 2, default 2) used "
+            "to prefetch block slabs from disk when block_swap_disk_slab_dir is "
+            "active. Env fallback: ANIMA_BLOCK_SWAP_DISK_RING_SIZE."
+        ),
+    )
+    parser.add_argument(
+        "--block_swap_disk_evict_page_cache",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "[EXPERIMENTAL] Advise the OS via posix_fadvise(POSIX_FADV_DONTNEED) "
+            "to drop disk-slab file pages after writes/reads so Linux page cache "
+            "stays bounded on small-RAM hosts. Default off. "
+            "Env fallback: ANIMA_BLOCK_SWAP_DISK_EVICT_CACHE."
+        ),
+    )
+    parser.add_argument(
         "--selective_checkpoint",
         type=str,
         default="off",

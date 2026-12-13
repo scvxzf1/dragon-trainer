@@ -109,6 +109,9 @@ const PARENT_BY_CHILD: Record<string, string> = {
   block_swap_int8_staging_ring: "block_swap_transfer_dtype",
   block_swap_int8_dual_stream: "block_swap_transfer_dtype",
   block_swap_int8_restore_chunk_rows: "block_swap_transfer_dtype",
+  block_swap_disk_slab_dir: "blocks_to_swap",
+  block_swap_disk_ring_size: "block_swap_disk_slab_dir",
+  block_swap_disk_evict_page_cache: "block_swap_disk_slab_dir",
   selective_checkpoint_blocks: "selective_checkpoint",
   compile_block_scope: "torch_compile",
   compile_inductor_mode: "torch_compile",
@@ -253,6 +256,7 @@ export function partitionClusterFields(
       if (isChildConditionActive(key, draft, availability) || dirty) {
         const targetParent = parentKey === "compile_dynamic_seq" && byKey.has("torch_compile") ? "torch_compile"
           : parentKey === "block_swap_transfer_dtype" && byKey.has("blocks_to_swap") ? "blocks_to_swap"
+          : parentKey === "block_swap_disk_slab_dir" && byKey.has("blocks_to_swap") ? "blocks_to_swap"
           : parentKey;
         const list = childBuckets.get(targetParent) || [];
         list.push(field);
