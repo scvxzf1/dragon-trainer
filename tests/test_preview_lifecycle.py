@@ -115,3 +115,11 @@ def test_rng_cleanup_failure_does_not_prevent_cuda_rng_or_mode_recovery(monkeypa
     assert cuda_restored == ["cuda snapshot"]
     assert len(caught.value.__notes__) == 2
     assert "CPU RNG restore failed" in caught.value.__notes__[1]
+
+
+def test_train_session_imports_gc_and_startup_log_for_preview_te_teardown():
+    import library.training.train_session as train_session
+
+    assert hasattr(train_session, "gc")
+    assert hasattr(train_session, "startup_log")
+    assert callable(train_session.startup_log)
