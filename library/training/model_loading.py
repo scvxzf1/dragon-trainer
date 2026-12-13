@@ -234,6 +234,11 @@ def load_unet_lazily(trainer, args, weight_dtype, accelerator, text_encoders) ->
     )
     model, loaded_text_encoders = loader(trainer, args, weight_dtype, accelerator, text_encoders)
     validate_qtip_training(model, args)
+    if getattr(model, "_qtip_family", None) is not None and (
+        (getattr(args, "blocks_to_swap", 0) or 0) > 0 or bool(getattr(args, "auto_block_swap", False))
+    ):
+        from library.quantization.qtip_linear import enable_qtip_block_swap
+        enable_qtip_block_swap(model)
     return model, loaded_text_encoders
 
 

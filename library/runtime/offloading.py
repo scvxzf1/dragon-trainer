@@ -272,7 +272,7 @@ def swap_weight_devices_no_cuda(
 _SwapPlanEntry = Tuple[str, _CpuMaster, _CpuMaster, torch.dtype, torch.dtype]
 # 第三元组 nf4_jobs: Params4bit master (NF4 量化权重), 不能进 slab/foreach 路径
 # (.data 赋值会丢 quant_state), 走独立整体搬运循环. 见 docs/proposal/krea2_nf4_blockswap.md.
-_SwapPlan = tuple[tuple[_SwapPlanEntry, ...], tuple[str, ...], tuple[_SwapPlanEntry, ...]]
+_SwapPlan = tuple[tuple[_SwapPlanEntry, ...], tuple[str, ...], tuple[_SwapPlanEntry, ...], tuple[tuple[str, _CpuMaster, torch.dtype], ...], tuple[tuple[str, _CpuMaster], ...]]
 _SwapSlabView = Tuple[int, int, Tuple[int, ...], torch.dtype]
 _SwapSlabPlan = tuple[tuple[tuple[str, _SwapSlabView], ...], int]
 
@@ -796,6 +796,7 @@ class Offloader:
         swap_jobs: list[_SwapPlanEntry] = []
         fallback_names: list[str] = []
         nf4_jobs: list[_SwapPlanEntry] = []
+        restore_only_jobs: list[tuple[str, _CpuMaster, torch.dtype]] = []
         for module_name, module_to_cuda in modules_to_cuda.items():
             weight = getattr(module_to_cuda, "weight", None)
             if weight is None:
@@ -832,9 +833,13 @@ class Offloader:
                     nf4_jobs.append(entry)
                 else:
                     swap_jobs.append(entry)
-            else:
+            elif target_master is not None and target_dtype is not None:
+                restore_only_jobs.append((module_name, target_master, target_dtype))
+            elif weight is not None:
                 fallback_names.append(module_name)
-        return tuple(swap_jobs), tuple(fallback_names), tuple(nf4_jobs)
+        matched = {entry[0] for entry in (*swap_jobs, *nf4_jobs)}
+        retire_only_jobs = tuple((n, m) for n, m in source_masters.items() if n not in matched)
+        return tuple(swap_jobs), tuple(fallback_names), tuple(nf4_jobs), tuple(restore_only_jobs), retire_only_jobs
 
     def _get_swap_plan(
         self,
@@ -864,7 +869,8 @@ class Offloader:
         return plan
 
     def _build_swap_slab_plan(self, swap_plan: _SwapPlan) -> _SwapSlabPlan:
-        weight_swap_jobs, _, _nf4_jobs = swap_plan
+        swap_plan = (*swap_plan, (), ()) if len(swap_plan) == 3 else swap_plan
+        weight_swap_jobs, _, _nf4_jobs, _restore, _retire = swap_plan
         slab_entries: list[tuple[str, _SwapSlabView]] = []
         slab_numel = 0
         for module_name, _, target_master, _, target_dtype in weight_swap_jobs:
@@ -919,7 +925,8 @@ class Offloader:
     ]:
         if self.restore_mode != "slab":
             return None
-        weight_swap_jobs, _fallback, _nf4_jobs = swap_plan
+        swap_plan = (*swap_plan, (), ()) if len(swap_plan) == 3 else swap_plan
+        weight_swap_jobs, _fallback, _nf4_jobs, _restore, _retire = swap_plan
         if any(
             isinstance(source_master, Params4bitBlockSwapCpuMaster)
             or isinstance(target_master, Params4bitBlockSwapCpuMaster)
@@ -973,6 +980,8 @@ class Offloader:
                 ):
                     return None
         else:
+            if len(slab_entries) != len(cpu_slab_plan):
+                return None
             for module_name, (offset, numel, shape, _) in slab_entries:
                 cpu_view = cpu_slab_plan.get(module_name)
                 if cpu_view is None:
@@ -1216,12 +1225,13 @@ class Offloader:
         plan = self._swap_plan_cache.get((block_idx_to_cpu, block_idx_to_cuda))
         if plan is None:
             return 0
-        weight_jobs, _fallback, nf4_jobs = plan
+        weight_jobs, _fallback, nf4_jobs, restore_only_jobs, _retire = plan
         total = 0
         for _name, _source, target, _source_dtype, _target_dtype in weight_jobs:
             total += _master_stored_nbytes(target)
         for _name, _source, target, _source_dtype, _target_dtype in nf4_jobs:
             total += _master_stored_nbytes(target)
+        total += sum(_master_stored_nbytes(target) for _, target, _dtype in restore_only_jobs)
         return int(total)
 
     def _prefetch_lead_blocks(
@@ -1536,7 +1546,7 @@ class Offloader:
         assert layer_to_cpu.__class__ == layer_to_cuda.__class__
         modules_to_cpu = self._get_block_module_map(block_idx_to_cpu, layer_to_cpu)
         modules_to_cuda = self._get_block_module_map(block_idx_to_cuda, layer_to_cuda)
-        weight_swap_jobs, fallback_names, nf4_jobs = swap_plan
+        weight_swap_jobs, fallback_names, nf4_jobs, restore_only_jobs, retire_only_jobs = swap_plan
         for module_name in fallback_names:
             module_to_cuda = modules_to_cuda.get(module_name)
             module_to_cpu = modules_to_cpu.get(module_name)
@@ -1588,13 +1598,14 @@ class Offloader:
         }
         if ready_event is not None:
             timings["_ready_event"] = ready_event
-        if not weight_swap_jobs:
+        if not weight_swap_jobs and not restore_only_jobs and not retire_only_jobs:
             return timings
 
         stream = self._get_copy_stream_for_slot(slot_id)
         with torch.cuda.stream(stream):
             if ready_event is not None:
                 stream.wait_event(ready_event)
+            self._apply_unmatched_swaps(modules_to_cpu, modules_to_cuda, retire_only_jobs, (), stream=stream)
             # Allocate on the first-use stream: the caching allocator may reuse
             # storage whose default-stream work postdates the ready event.
             slab_bundle = self._get_cached_restore_slab(
@@ -1613,6 +1624,7 @@ class Offloader:
             h2d_start = self._acquire_cuda_event(enable_timing=profile_timings)
             h2d_end = self._acquire_cuda_event(enable_timing=profile_timings)
             h2d_start.record(stream)
+            self._apply_unmatched_swaps(modules_to_cpu, modules_to_cuda, (), restore_only_jobs)
             cuda_bindings: list[tuple[nn.Module, torch.Tensor]] = []
             if slab_bundle is not None:
                 cpu_slab, gpu_slab, gpu_view_items = slab_bundle
@@ -1820,6 +1832,26 @@ class Offloader:
         timings["_h2d_end_event"] = h2d_end
         return timings
 
+    def _apply_unmatched_swaps(self, modules_to_cpu, modules_to_cuda, retire_jobs, restore_jobs, *, stream=None):
+        for name, master in retire_jobs:
+            mod = modules_to_cpu.get(name)
+            if mod is None or not hasattr(mod, "weight"):
+                continue
+            if stream is not None and mod.weight.data.device.type == "cuda":
+                mod.weight.data.record_stream(stream)
+            if isinstance(master, Params4bitBlockSwapCpuMaster):
+                _bind_params4bit_master(mod, master, torch.device("cpu"), parked=True)
+            else:
+                mod.weight.data = _parked_cpu_master_tensor(master)
+        for name, master, dtype in restore_jobs:
+            mod = modules_to_cuda.get(name)
+            if mod is None:
+                continue
+            if isinstance(master, Params4bitBlockSwapCpuMaster):
+                _bind_params4bit_master(mod, master, self.device)
+            else:
+                mod.weight.data = _restore_cpu_master_tensor(master, device=self.device, dtype=dtype, non_blocking=True)
+
     def _swap_weight_devices_cached_no_cuda(
         self,
         block_idx_to_cpu: int,
@@ -1833,7 +1865,7 @@ class Offloader:
         t0 = time.perf_counter()
         modules_to_cpu = self._get_block_module_map(block_idx_to_cpu, layer_to_cpu)
         modules_to_cuda = self._get_block_module_map(block_idx_to_cuda, layer_to_cuda)
-        weight_swap_jobs, fallback_names, nf4_jobs = swap_plan
+        weight_swap_jobs, fallback_names, nf4_jobs, restore_only_jobs, retire_only_jobs = swap_plan
         for module_name in fallback_names:
             module_to_cuda = modules_to_cuda.get(module_name)
             module_to_cpu = modules_to_cpu.get(module_name)
@@ -1845,6 +1877,7 @@ class Offloader:
             self, block_idx_to_cpu, block_idx_to_cuda,
             modules_to_cpu, modules_to_cuda, nf4_jobs,
         )
+        self._apply_unmatched_swaps(modules_to_cpu, modules_to_cuda, retire_only_jobs, restore_only_jobs)
         for (
             module_name,
             source_master,

@@ -160,6 +160,16 @@ class TrainingBootstrap:
     """
 
     @staticmethod
+    def maybe_enable_qtip_block_swap(args, *, unet=None) -> int:
+        if (
+            unet is None or getattr(unet, "_qtip_family", None) is None
+            or not ((getattr(args, "blocks_to_swap", 0) or 0) > 0 or bool(getattr(args, "auto_block_swap", False)))
+        ):
+            return 0
+        from library.quantization.qtip_linear import enable_qtip_block_swap
+        return enable_qtip_block_swap(unet)
+
+    @staticmethod
     def apply_train_batch_size_to_user_config(user_config: dict, args) -> None:
         train_batch_size = getattr(args, "train_batch_size", None)
         try:
@@ -758,6 +768,7 @@ class TrainingBootstrap:
         from library.training.adaptive_runtime.training_precision import validate_training_network
         validate_training_network(args, network)
         network.apply_to(text_encoder, unet, train_text_encoder, train_unet)
+        self.maybe_enable_qtip_block_swap(args, unet=unet)
 
         if args.network_weights is not None:
             info = network.load_weights(args.network_weights)

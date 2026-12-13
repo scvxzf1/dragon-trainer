@@ -199,6 +199,7 @@ def load_qtip_into(
     family: str,
     dtype: torch.dtype,
     device: str | torch.device,
+    block_swap: bool = False,
 ) -> torch.nn.Module:
     """Restore a canonical QTIP 1MAD checkpoint into a meta model cleanly and fast."""
     if dtype != torch.bfloat16:
@@ -248,7 +249,9 @@ def load_qtip_into(
             codes_dst = codes.contiguous() if dest.type == "cpu" else codes.to(dest).contiguous()
             scales_dst = scales.contiguous() if dest.type == "cpu" else scales.to(dest).contiguous()
             qweight = QtipTrellisTensor(shape, codes_dst, scales_dst, cfg)
-            restored[p] = QtipTritonLinear.from_qtip_tensor(qweight, bias, compute_dtype=torch.bfloat16)
+            restored[p] = QtipTritonLinear.from_qtip_tensor(
+                qweight, bias, compute_dtype=torch.bfloat16, block_swap=block_swap,
+            )
 
         for key in manifest["source_tensors"]:
             if key not in (targets | biases):

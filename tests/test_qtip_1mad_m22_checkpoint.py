@@ -295,12 +295,14 @@ def test_qtip_compat_matrix_and_runtime_guards(tmp_path: Path):
     base = _base_config(out)
     ok_res = check_training_compat(base)
     assert ok_res.ok
+    assert check_training_compat(dict(base, blocks_to_swap=4, block_swap_transfer_dtype="bf16")).ok
 
     # Incompatible combinations must fail closed as hard errors regardless of policy
     bad_cases = [
         {"base_compute": "w8a8_jetfire"},
         {"torch_compile": True},
-        {"blocks_to_swap": 4},
+        {"blocks_to_swap": 4, "block_swap_transfer_dtype": "int8"},
+        {"blocks_to_swap": 4, "block_swap_transfer_dtype": "fp8_e4m3"},
         {"mixed_precision": "fp16"},
         {"pipeline_parallel": True},
         {"network_args": ["down_init=weight_svd"]},
