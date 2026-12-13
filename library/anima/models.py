@@ -716,10 +716,16 @@ class Attention(nn.Module):
             kv = self.kv_proj(context)
             k, v = kv.unflatten(-1, (2, self.n_heads, self.head_dim)).unbind(dim=-3)
 
-        q = self.q_norm(q)
-        k = self.k_norm(k)
+        from library.anima.eager_fusion import qknorm_rope
+
+        fused_qk = qknorm_rope(self, q, k, rope_cos_sin)
+        if fused_qk is None:
+            q = self.q_norm(q)
+            k = self.k_norm(k)
+        else:
+            q, k = fused_qk
         v = self.v_norm(v)
-        if self.is_selfattn and rope_cos_sin is not None:
+        if self.is_selfattn and rope_cos_sin is not None and fused_qk is None:
             q, k = apply_rotary_pos_emb_qk(
                 q, k, rope_cos_sin, tensor_format=self.qkv_format
             )
@@ -1499,6 +1505,11 @@ class Block(nn.Module):
         gate: torch.Tensor,
         branch: torch.Tensor,
     ) -> torch.Tensor:
+        from library.anima.eager_fusion import residual_gate
+
+        result = residual_gate(self, residual, gate, branch)
+        if result is not None:
+            return result
         if not self.fp32_residual:
             return residual + gate * branch
         return residual.float() + gate.float() * branch.float()
@@ -1584,6 +1595,11 @@ class Block(nn.Module):
             if fuse:
                 from library.quantization.jetfire_fused_wiring import anima_norm
                 return anima_norm(self, _x, _norm_layer, _scale, _shift, group)
+            from library.anima.eager_fusion import layernorm_mod
+
+            result = layernorm_mod(self, _x, _norm_layer, _scale, _shift, flatten=group != "mlp")
+            if result is not None:
+                return result
             result = _norm_layer(_x) * (1 + _scale) + _shift
             return result if group == "mlp" else result.flatten(1, 3)
 

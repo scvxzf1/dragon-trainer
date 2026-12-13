@@ -1,0 +1,150 @@
+from __future__ import annotations
+
+import copy
+import os
+import time
+
+import pytest
+import torch
+from torch.utils.checkpoint import checkpoint
+
+from library.anima.models import Block, VideoRopePosition3DEmb
+from library.ops import set_dit_triton_fusion_mode
+from networks import attention_dispatch
+from networks.lora_modules.lora import LoRAModule
+
+
+DIM = 2048
+
+
+def _inputs(device, dtype, tokens=3):
+    generator = torch.Generator(device="cpu").manual_seed(71)
+    def randn(shape):
+        return torch.randn(shape, generator=generator, dtype=torch.float32).to(device, dtype)
+
+    x = randn((1, 1, 1, tokens, DIM)).requires_grad_()
+    emb = randn((1, 1, DIM))
+    context = randn((1, 4, DIM))
+    adaln_lora = randn((1, 1, 3 * DIM))
+    rope = VideoRopePosition3DEmb(
+        head_dim=128, len_h=1, len_w=tokens, len_t=1
+    ).to(device).generate_embeddings(x.shape)
+    return x, emb, context, adaln_lora, rope
+
+
+def _block(device, dtype):
+    block = Block(DIM, DIM, 16, use_adaln_lora=True, adaln_lora_dim=8)
+    block.to(device=device, dtype=dtype).train()
+    return block
+
+
+def _run(block, inputs, mode, *, checkpointed=False):
+    set_dit_triton_fusion_mode(mode)
+    x, emb, context, adaln_lora, rope = inputs
+    params = attention_dispatch.AttentionParams.create_attention_params("torch")
+    if checkpointed:
+        output = checkpoint(
+            lambda value: block(
+                value, emb, context, params, rope, adaln_lora
+            ),
+            x,
+            use_reentrant=False,
+        )
+    else:
+        output = block(x, emb, context, params, rope, adaln_lora)
+    output.float().square().mean().backward()
+    adapter = block._test_lora
+    return output.detach(), x.grad.detach(), adapter.lora_up.weight.grad.detach()
+
+
+@pytest.mark.parametrize(
+    ("device", "dtype"),
+    [("cpu", torch.float32), ("cuda", torch.bfloat16)],
+)
+@pytest.mark.parametrize("mode", ["auto", "norm,rope"])
+def test_block_fused_forward_backward_matches_off(device, dtype, mode):
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA is unavailable")
+    reference = _block(device, dtype)
+    candidate = copy.deepcopy(reference)
+    reference_lora = LoRAModule("reference", reference.mlp.layer1, lora_dim=4, alpha=4).to(device=device, dtype=dtype)
+    candidate_lora = LoRAModule("candidate", candidate.mlp.layer1, lora_dim=4, alpha=4).to(device=device, dtype=dtype)
+    candidate_lora.load_state_dict(reference_lora.state_dict())
+    reference_lora.apply_to()
+    candidate_lora.apply_to()
+    reference._test_lora = reference_lora
+    candidate._test_lora = candidate_lora
+    inputs = _inputs(device, dtype)
+    candidate_inputs = tuple(value.detach().clone().requires_grad_(value.requires_grad) if isinstance(value, torch.Tensor) else value for value in inputs)
+
+    expected = _run(reference, inputs, "off")
+    actual = _run(candidate, candidate_inputs, mode)
+    atol, rtol = (2e-5, 2e-5) if device == "cpu" else (8e-2, 8e-2)
+    for name, got, want in zip(("output", "input gradient", "LoRA up gradient"), actual, expected):
+        torch.testing.assert_close(got.float(), want.float(), atol=atol, rtol=rtol, msg=name)
+    torch.testing.assert_close(
+        candidate_lora.lora_down.weight.grad.float(),
+        reference_lora.lora_down.weight.grad.float(),
+        atol=atol,
+        rtol=rtol,
+    )
+    set_dit_triton_fusion_mode(None)
+
+
+@pytest.mark.parametrize("mode", ["off", "auto"])
+def test_checkpoint_recompute_matches_direct(mode):
+    block = _block("cpu", torch.float32)
+    direct = copy.deepcopy(block)
+    block_lora = LoRAModule("checkpoint", block.mlp.layer1, lora_dim=4, alpha=4)
+    direct_lora = LoRAModule("direct", direct.mlp.layer1, lora_dim=4, alpha=4)
+    direct_lora.load_state_dict(block_lora.state_dict())
+    block_lora.apply_to()
+    direct_lora.apply_to()
+    block._test_lora = block_lora
+    direct._test_lora = direct_lora
+    inputs = _inputs("cpu", torch.float32)
+    checkpoint_inputs = tuple(value.detach().clone().requires_grad_(value.requires_grad) if isinstance(value, torch.Tensor) else value for value in inputs)
+    expected = _run(direct, inputs, mode)
+    actual = _run(block, checkpoint_inputs, mode, checkpointed=True)
+    for got, want in zip(actual, expected):
+        torch.testing.assert_close(got, want, atol=2e-5, rtol=2e-5)
+    set_dit_triton_fusion_mode(None)
+
+
+def test_cuda_block_step_time_and_peak_memory_ab():
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is unavailable")
+    device = torch.device("cuda")
+    if not torch.cuda.is_bf16_supported():
+        pytest.skip("CUDA device does not support BF16")
+    for tokens in (800, 4032):
+        block = _block(device, torch.bfloat16)
+        inputs = _inputs(device, torch.bfloat16, tokens)
+        measurements = {}
+        for mode in ("off", "auto"):
+            for value in block.parameters():
+                value.grad = None
+            inputs[0].grad = None
+            set_dit_triton_fusion_mode(mode)
+            params = attention_dispatch.AttentionParams.create_attention_params("torch")
+            block(inputs[0], inputs[1], inputs[2], params, inputs[4], inputs[3]).float().square().mean().backward()
+            inputs[0].grad = None
+            for value in block.parameters():
+                value.grad = None
+            torch.cuda.synchronize()
+            torch.cuda.reset_peak_memory_stats()
+            started = time.perf_counter()
+            for _ in range(2):
+                block(inputs[0], inputs[1], inputs[2], params, inputs[4], inputs[3]).float().square().mean().backward()
+                inputs[0].grad = None
+                for value in block.parameters():
+                    value.grad = None
+            torch.cuda.synchronize()
+            measurements[mode] = (
+                (time.perf_counter() - started) * 500,
+                torch.cuda.max_memory_allocated() / (1024**2),
+            )
+        print(f"tokens={tokens} eager_ms,peak_mib={measurements}")
+        del block, inputs
+        torch.cuda.empty_cache()
+    set_dit_triton_fusion_mode(None)
