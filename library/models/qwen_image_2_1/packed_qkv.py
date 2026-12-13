@@ -65,11 +65,19 @@ def prepare_projected_qkv(
     query = query.unflatten(-1, (attn.heads, -1))
     key = key.unflatten(-1, (attn.heads, -1))
     value = value.unflatten(-1, (attn.heads, -1))
-    query = attn.norm_q(query).to(value.dtype)
-    key = attn.norm_k(key).to(value.dtype)
-    if rotary_emb is not None:
-        query = apply_rotary_emb_qwen(query, rotary_emb, use_real=False)
-        key = apply_rotary_emb_qwen(key, rotary_emb, use_real=False)
+    fused = None
+    if rotary_emb is not None and not torch.compiler.is_compiling() and not getattr(attn, "_disable_eager_fusion", False):
+        from .eager_fusion import try_fused_qk_rope
+
+        fused = try_fused_qk_rope(attn, query, key, value, rotary_emb)
+    if fused is not None:
+        query, key = fused
+    else:
+        query = attn.norm_q(query).to(value.dtype)
+        key = attn.norm_k(key).to(value.dtype)
+        if rotary_emb is not None:
+            query = apply_rotary_emb_qwen(query, rotary_emb, use_real=False)
+            key = apply_rotary_emb_qwen(key, rotary_emb, use_real=False)
     if layer_cache is not None:
         if kv_cache_mode == "extract" and cache_write_slice is not None:
             layer_cache.store(key[:, cache_write_slice].clone(), value[:, cache_write_slice].clone())
@@ -84,13 +92,15 @@ class PackedQwenImage21AttnProcessor:
     """Native Diffusers attention dispatch with a packed projection source."""
 
     _parallel_config = None
+    _attention_backend = None
+    _prepare_qkv = staticmethod(prepare_packed_qkv)
 
     def __call__(
         self, attn, hidden_states, attention_mask=None, rotary_emb=None,
         layer_cache=None, kv_cache_mode=None, cache_write_slice=None,
         segments=None, key_valid=None,
     ):
-        query, key, value, seq_len_q = prepare_packed_qkv(
+        query, key, value, seq_len_q = self._prepare_qkv(
             attn, hidden_states, rotary_emb, layer_cache, kv_cache_mode, cache_write_slice
         )
         return self.attend_prepared(
@@ -105,7 +115,7 @@ class PackedQwenImage21AttnProcessor:
         if segments is None:
             hidden_states = dispatch_attention_fn(
                 query, key, value, attn_mask=attention_mask, dropout_p=0.0,
-                backend=None, parallel_config=self._parallel_config,
+                backend=self._attention_backend, parallel_config=self._parallel_config,
             )
         else:
             prefix_len = segments[-1][1] if segments else 0
