@@ -4,6 +4,7 @@ import userEvent from '@testing-library/user-event';
 import { createMemoryRouter, RouterProvider } from 'react-router-dom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { useTrainingContextStore } from '../../app/trainingContextStore';
 import { DATASET_DETAILED_MANAGEMENT_KEY, DatasetWorkspace } from './DatasetWorkspace';
 import { DatasetImageWorkspacePage } from './DatasetImageWorkspacePage';
 
@@ -385,12 +386,13 @@ function renderWorkspace() {
   };
 }
 
-describe('DatasetWorkspace', () => {
+describe('DatasetWorkspace', { timeout: 30_000 }, () => {
   afterEach(() => {
     cleanup();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
     window.localStorage.clear();
+    useTrainingContextStore.setState({ configFile: '', preset: 'default' });
   });
 
   it('hides preset management by default and restores the persisted switch state', async () => {

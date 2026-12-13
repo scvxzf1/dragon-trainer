@@ -37,7 +37,10 @@ describe("history summary contract", () => {
     expect(taskOutcome({ message: "CUDA failure" })).toBe("CUDA failure");
   });
   it("validates navigation state", () => {
-    expect(readStackPages('{"group":2,"invalid":-1,"text":"0"}')).toEqual({ group: 2 });
+    expect(readStackPages('{"group":2,"collapsed":-1,"invalid":-2,"text":"0"}')).toEqual({
+      group: 2,
+      collapsed: -1,
+    });
     expect(readStackPages("[]")).toEqual({});
     expect(readStackPages("bad")).toEqual({});
   });

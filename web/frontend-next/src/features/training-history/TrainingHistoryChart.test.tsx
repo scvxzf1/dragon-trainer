@@ -28,26 +28,26 @@ it("excludes validation samples from loss, applies EMA smoothing, and exposes ke
   ];
   render(<TrainingMetricsCharts points={points} />);
 
-  const lossChart = await screen.findByRole("group", { name: "Loss 趋势，2 个点" });
+  const combinedChart = await screen.findByRole("group", { name: "Loss 与学习率趋势，2 个点" });
   expect(screen.getByRole("group", { name: "验证 CMMD，1 个点" })).toBeInTheDocument();
   await waitFor(() => expect(setOption).toHaveBeenCalled());
-  const tooltip = setOption.mock.calls.find(([option]) => option.series[0].data.length === 2)![0].tooltip;
-  expect(tooltip.formatter([{ value: [3, 0.5] }]).textContent).toContain("STEP: 3");
+  const lossOption = setOption.mock.calls.find(([option]) => option.series[0]?.name === "Loss" && option.series[0].data.length === 2)![0];
+  expect(lossOption.tooltip.formatter([{ dataIndex: 1 }]).textContent).toContain("STEP: 3");
 
-  fireEvent.change(within(lossChart.closest("section")!).getByRole("slider"), { target: { value: "0.5" } });
+  fireEvent.change(within(combinedChart.closest("section")!).getByRole("slider"), { target: { value: "0.5" } });
   await waitFor(() => {
     const option = setOption.mock.calls.at(-1)![0];
-    expect(option.series[0].data).toEqual([[1, 1], [3, 0.75]]);
+    expect(option.series[0].data.map(([step, loss]: [number, number]) => [step, loss])).toEqual([[1, 1], [3, 0.75]]);
   });
-  fireEvent.keyDown(lossChart, { key: "ArrowRight" });
+  fireEvent.keyDown(combinedChart, { key: "ArrowRight" });
   expect(screen.getByText("检查点 1/2 · STEP: 1 · Loss: 1.000")).toBeInTheDocument();
-  fireEvent.keyDown(lossChart, { key: "ArrowRight" });
+  fireEvent.keyDown(combinedChart, { key: "ArrowRight" });
   expect(screen.getByText("检查点 2/2 · STEP: 3 · Loss: 0.7500")).toBeInTheDocument();
 });
 
 it("reports an accessible empty state for missing training metrics", () => {
   render(<TrainingMetricsCharts points={[{ step: 1, loss: Number.NaN }]} />);
-  expect(screen.getByRole("region", { name: "Loss 趋势" })).toBeInTheDocument();
+  expect(screen.getByRole("region", { name: "Loss 与学习率趋势" })).toBeInTheDocument();
   expect(screen.getByText("暂无指标记录")).toBeInTheDocument();
 });
 
@@ -60,12 +60,12 @@ it("shows an aligned, keyboard-readable learning-rate chart and filters validati
   ];
   render(<TrainingMetricsCharts points={points} />);
 
-  const learningRateChart = await screen.findByRole("group", { name: "学习率趋势，2 个点" });
-  fireEvent.keyDown(learningRateChart, { key: "ArrowRight" });
-  expect(screen.getByText("检查点 1/2 · STEP: 1 · 学习率: 1.000e-3")).toBeInTheDocument();
+  const combinedChart = await screen.findByRole("group", { name: "Loss 与学习率趋势，2 个点" });
+  fireEvent.keyDown(combinedChart, { key: "ArrowRight" });
+  expect(screen.getByText("检查点 1/2 · STEP: 1 · Loss: 0.5000 · 学习率: 1.000e-3")).toBeInTheDocument();
 });
 
-it("omits the learning-rate chart when no training LR is available", () => {
+it("omits the learning-rate toggle when no training LR is available", () => {
   render(<TrainingMetricsCharts points={[{ step: 1, loss: 0.5 }, { step: 2, lr: 0.9, ev: "val" }]} />);
-  expect(screen.queryByRole("region", { name: "学习率趋势" })).not.toBeInTheDocument();
+  expect(screen.queryByRole("checkbox", { name: "学习率趋势" })).not.toBeInTheDocument();
 });

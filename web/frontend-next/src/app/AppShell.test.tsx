@@ -8,6 +8,7 @@ const { fetchSettings } = vi.hoisted(() => ({ fetchSettings: vi.fn() }));
 
 vi.mock("../features/settings/api", () => ({
   fetchGlobalSettings: fetchSettings,
+  readCachedHideScrollbars: () => false,
   settingsKeys: { global: ["settings", "global"] },
 }));
 
