@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import logging
 import math
 import os
@@ -40,6 +41,7 @@ from library.training.precision_policy import (
     resolve_mixed_precision,
     resolve_vae_dtype,
 )
+from library.training.adaptive_runtime.resume_runtime import startup_log
 from library.training.adaptive_runtime.training_runtime import notify as adaptive_notify, validate_entry
 from library.training.progress import ProgressSink, run_scope
 from library.training.precision_report import reported_session, observe as precision_observe, notify as precision_notify
