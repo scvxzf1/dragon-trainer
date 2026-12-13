@@ -78,12 +78,17 @@ def _traceback(path: torch.Tensor, cost: torch.Tensor, K: int, L: int) -> torch.
 
 
 def _encode_batch(
-    targets: torch.Tensor, codewords: torch.Tensor, K: int, L: int,
+    targets: torch.Tensor,
+    codewords: torch.Tensor,
+    K: int,
+    L: int,
+    weights: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Min-reduce predecessor costs once per shared overlap, then add the emission cost."""
     batch, steps, _ = targets.shape
     branches, overlaps = 1 << K, 1 << (L - K)
     targets = targets.transpose(0, 1).contiguous()
+    step_weights = weights.transpose(0, 1).contiguous() if weights is not None else None
     cost = targets.new_full((batch, 1 << L), torch.inf)
     cost[:, 0] = 0
     path = torch.empty((steps, batch, overlaps), device=targets.device, dtype=torch.uint8)
@@ -91,20 +96,48 @@ def _encode_batch(
     for step, sample in enumerate(targets):
         best, predecessor = cost.reshape(batch, branches, overlaps).min(dim=1)
         error = (sample[:, :1] - first_lane).square()
+        if step_weights is not None:
+            error = error * step_weights[step, :, :1]
         if codewords.shape[1] == 2:
-            error += (sample[:, 1:] - codewords[:, 1]).square()
+            second = (sample[:, 1:] - codewords[:, 1]).square()
+            if step_weights is not None:
+                second = second * step_weights[step, :, 1:]
+            error = error + second
         cost = (error.reshape(batch, overlaps, branches) + best[:, :, None]).flatten(1)
         path[step] = predecessor
     return _traceback(path, cost, K, L)
 
 
+def _normalize_viterbi_weights(weights: torch.Tensor, rotated: torch.Tensor) -> torch.Tensor:
+    if not isinstance(weights, torch.Tensor) or not weights.is_floating_point():
+        raise ValueError("weights must be a floating-point tensor")
+    if weights.device != rotated.device:
+        raise ValueError("weights and rotated targets must share a device")
+    if weights.ndim == 1 and weights.shape[0] == rotated.shape[1]:
+        view = weights.reshape(1, rotated.shape[1], 1)
+    elif weights.ndim == 2 and weights.shape == rotated.shape[:2]:
+        view = weights.unsqueeze(-1)
+    elif weights.ndim == 2 and weights.shape == rotated.shape[1:]:
+        view = weights.unsqueeze(0)
+    elif weights.ndim == 3 and weights.shape[:2] == rotated.shape[:2] and weights.shape[2] in (1, rotated.shape[2]):
+        view = weights
+    else:
+        raise ValueError(f"Incompatible weights shape {tuple(weights.shape)} for rotated shape {tuple(rotated.shape)}")
+    expanded = view.to(torch.float32).expand_as(rotated)
+    if not torch.isfinite(expanded).all() or (expanded < 0).any():
+        raise ValueError("weights must be finite and nonnegative")
+    return expanded
+
+
 @torch.no_grad()
-def viterbi_encode_trellis(rotated: torch.Tensor, config: QtipConfig) -> torch.Tensor:
-    """Return K-bit transitions for the minimum squared-error path of each sequence.
+def viterbi_encode_trellis(
+    rotated: torch.Tensor, config: QtipConfig, *, weights: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Return K-bit transitions for the minimum weighted squared-error path of each sequence.
 
     Input is [batch, steps, V]. For V=1, [batch, steps] and [steps] are shorthands.
-    For V=2, [steps, V] is one sequence. The returned shape is [batch, steps].
-    Each sequence starts at zero and has a free end.
+    For V=2, [steps, V] is one sequence. Optional nonnegative weights share [batch, steps]
+    or [batch, steps, V]. The returned shape is [batch, steps].
     """
     if rotated.ndim == 1 and config.V == 1:
         rotated = rotated.reshape(1, -1, 1)
@@ -122,7 +155,13 @@ def viterbi_encode_trellis(rotated: torch.Tensor, config: QtipConfig) -> torch.T
         path_budget = 8_388_608 // (rotated.shape[1] << (config.L - config.K))
     batch_size = max(1, min(cost_budget >> config.L, path_budget))
     chunks = rotated.to(torch.float32).split(batch_size)
-    return torch.cat([_encode_batch(chunk, codewords, config.K, config.L) for chunk in chunks])
+    if weights is None:
+        return torch.cat([_encode_batch(chunk, codewords, config.K, config.L) for chunk in chunks])
+    weight_chunks = _normalize_viterbi_weights(weights, rotated).split(batch_size)
+    return torch.cat([
+        _encode_batch(chunk, codewords, config.K, config.L, w_chunk)
+        for chunk, w_chunk in zip(chunks, weight_chunks, strict=True)
+    ])
 
 
 def _hadamard_signs(config: QtipConfig, device: torch.device, *, row_axis: bool = False) -> torch.Tensor:
@@ -159,17 +198,32 @@ def _normalized_blocks(blocks: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor
     return scaled / rms.masked_fill(rms == 0, 1), (absmax * rms).flatten()
 
 
-def _encode_stream(rotated: torch.Tensor, config: QtipConfig) -> torch.Tensor:
+def encode_rotated_stream(
+    rotated: torch.Tensor,
+    config: QtipConfig,
+    *,
+    weights: torch.Tensor | None = None,
+    pack: bool = True,
+) -> torch.Tensor:
+    """Encode rotated targets along fixed-start sequences of length ``config.seq_len``."""
     vectors = rotated.reshape(-1, config.V)
+    weight_vecs = weights.reshape(-1, config.V) if weights is not None else None
     tail = vectors.shape[0] % config.seq_len
     full_steps = vectors.shape[0] - tail
     chunks = []
     if full_steps:
         sequences = vectors[:full_steps].reshape(-1, config.seq_len, config.V)
-        chunks.append(viterbi_encode_trellis(sequences, config).flatten())
+        seq_weights = weight_vecs[:full_steps].reshape(-1, config.seq_len, config.V) if weight_vecs is not None else None
+        chunks.append(viterbi_encode_trellis(sequences, config, weights=seq_weights).flatten())
     if tail:
-        chunks.append(viterbi_encode_trellis(vectors[full_steps:].unsqueeze(0), config).flatten())
-    return pack_kbit_codes(torch.cat(chunks), config.K)
+        tail_weights = weight_vecs[full_steps:].unsqueeze(0) if weight_vecs is not None else None
+        chunks.append(viterbi_encode_trellis(vectors[full_steps:].unsqueeze(0), config, weights=tail_weights).flatten())
+    symbols = torch.cat(chunks)
+    return pack_kbit_codes(symbols, config.K) if pack else symbols
+
+
+def _encode_stream(rotated: torch.Tensor, config: QtipConfig) -> torch.Tensor:
+    return encode_rotated_stream(rotated, config, pack=True)
 
 
 @torch.no_grad()
