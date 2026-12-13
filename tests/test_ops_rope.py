@@ -142,6 +142,27 @@ def test_cos_sin_weight_only_gradient_with_tail_rows(device):
     _compare((actual,), (expected,), (weight,))
 
 
+@pytest.mark.parametrize("layout", ["bhsd", "bshd", "sbhd"])
+def test_cos_sin_strided_gqa(device, layout):
+    axes = {"bhsd": (0, 2, 1, 3), "bshd": (0, 1, 2, 3), "sbhd": (1, 0, 2, 3)}[layout]
+    query = torch.randn(2, 9, 5, 24, device=device)[..., ::2].requires_grad_()
+    key = torch.randn(2, 9, 2, 12, device=device, requires_grad=True)
+    weight = torch.randn(12, device=device)
+    cos, sin = torch.randn(2, 2, 9, 12, device=device).unbind(0)
+    expected = []
+    for values in (query, key):
+        normalized = torch.nn.functional.rms_norm(values, (12,), weight, 1e-6)
+        first, second = normalized.chunk(2, -1)
+        rotated = normalized * cos[:, :, None] + torch.cat((-second, first), -1) * sin[:, :, None]
+        expected.append(rotated.permute(axes))
+    actual = fused_qknorm_rope_cos_sin(
+        query.permute(axes), key.permute(axes), cos, sin, weight, weight, layout=layout
+    )
+    if query.is_cuda:
+        assert all(value.is_contiguous() for value in actual)
+    _compare(actual, expected, (query, key))
+
+
 def _peak_bytes(operation):
     torch.cuda.synchronize()
     baseline = torch.cuda.memory_allocated()
@@ -150,6 +171,31 @@ def _peak_bytes(operation):
     torch.cuda.synchronize()
     assert all(value.dtype == torch.bfloat16 for value in outputs)
     return torch.cuda.max_memory_allocated() - baseline
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA memory counters")
+@pytest.mark.parametrize("layout", ["bshd", "sbhd"])
+def test_cuda_packed_qkv_frozen_norm_memory(layout):
+    outer = (2, 1024) if layout == "bshd" else (1024, 2)
+    packed = torch.randn(*outer, 3, 16, 128, device="cuda", dtype=torch.bfloat16)
+    query, key, upstream = packed.unbind(2)
+    query.requires_grad_()
+    key.requires_grad_()
+    weight = torch.ones(128, device="cuda")
+    cos, sin = torch.randn(2, 1024, 128, device="cuda").unbind(0)
+
+    def forward():
+        return fused_qknorm_rope_cos_sin(query, key, cos, sin, weight, weight, layout=layout)
+
+    def backward():
+        return torch.autograd.grad(outputs, (query, key), (upstream, upstream))
+
+    outputs = forward()
+    backward()
+    assert all(value.is_contiguous() for value in outputs)
+    assert _peak_bytes(forward) <= query.nbytes + key.nbytes + 65536
+    outputs = forward()
+    assert _peak_bytes(backward) <= query.nbytes + key.nbytes + 65536
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA memory counters")
