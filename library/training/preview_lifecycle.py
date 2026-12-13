@@ -1,6 +1,7 @@
 """Exception-safe state transitions for a batch of training previews."""
 
 from contextlib import ExitStack, contextmanager
+import logging
 
 import torch
 
@@ -115,6 +116,11 @@ def preview_lifecycle(dit, network, *, disable_block_swap=False, swap_context=No
         error = exc
         raise
     finally:
+        if getattr(dit, "_qtip_family", None) is not None:
+            from library.quantization.qtip_triton import get_qtip_fused_inference_stats
+            stats = get_qtip_fused_inference_stats()
+            if stats["fused_calls"] or stats["fallback_calls"]:
+                logging.getLogger(__name__).info("[qtip][fused-infer] fused_calls=%s fallback_calls=%s", stats["fused_calls"], stats["fallback_calls"])
         failures = []
 
         def attempt(action):

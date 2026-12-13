@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from functools import lru_cache
 from collections.abc import Callable
+import os
+import threading
 
 import torch
 from torch import nn
@@ -17,6 +19,43 @@ from .qtip_trellis import QtipConfig, QtipTrellisTensor, _hadamard_signs, estima
 
 _BLOCK = 64
 _FLOAT_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
+_FUSED_STATS = {"fused_calls": 0, "fallback_calls": 0}
+_FUSED_STATS_LOCK = threading.Lock()
+
+
+def qtip_fused_inference_mode() -> str:
+    value = os.environ.get("DRAGON_QTIP_FUSED_INFERENCE", "auto").strip().lower()
+    aliases = {"1": "on", "true": "on", "0": "off", "false": "off"}
+    value = aliases.get(value, value)
+    if value not in ("auto", "on", "off"):
+        raise ValueError("DRAGON_QTIP_FUSED_INFERENCE must be auto, on/1/true, or off/0/false")
+    return value
+
+
+def reset_qtip_fused_inference_stats() -> None:
+    with _FUSED_STATS_LOCK:
+        _FUSED_STATS.update(fused_calls=0, fallback_calls=0)
+
+
+def get_qtip_fused_inference_stats() -> dict[str, int]:
+    with _FUSED_STATS_LOCK:
+        return dict(_FUSED_STATS)
+
+
+def _count_fused_stat(key: str) -> None:
+    with _FUSED_STATS_LOCK:
+        _FUSED_STATS[key] += 1
+
+
+_AUTO_FUSED_MAX_M = 128
+
+
+def _should_use_fused_qtip_inference(x_2d: torch.Tensor, qweight: QtipTrellisTensor, mode: str) -> bool:
+    if mode == "off":
+        return False
+    if mode == "on":
+        return True
+    return qweight.config.bits == 4 and x_2d.shape[0] <= _AUTO_FUSED_MAX_M
 
 
 def _qweight_to_device(qweight: QtipTrellisTensor, device: torch.device) -> QtipTrellisTensor:
@@ -205,6 +244,24 @@ def qtip_triton_linear(
     return QtipTritonLinearFunction.apply(x, qweight, bias)
 
 
+def triton_qtip_fused_linear(
+    x: torch.Tensor, qweight: QtipTrellisTensor, bias: torch.Tensor | None = None,
+) -> torch.Tensor:
+    if x.ndim < 1 or x.shape[-1] != qweight.shape[1]:
+        raise ValueError("x must have shape (*, in_features)")
+    _check_qweight(qweight)
+    _check_bias(bias, qweight)
+    inputs, outputs = qweight.shape[1], qweight.shape[0]
+    padded_cols = ceil_div(inputs, _BLOCK) * _BLOCK
+    flat = x.reshape(-1, inputs)
+    if not flat.shape[0]:
+        return x.new_empty((*x.shape[:-1], outputs))
+    rotated = _apply_hadamard64(flat, qweight.config, padded_cols, x.dtype)
+    from ._qtip_fused_gemm_kernels import fused_qtip_dequant_gemm
+
+    return fused_qtip_dequant_gemm(rotated, qweight, bias).reshape(*x.shape[:-1], outputs)
+
+
 class QtipTritonLinear(QtipReferenceLinear):
     """Reuse the reference storage and state dict, not the dense reference forward."""
 
@@ -235,10 +292,24 @@ class QtipTritonLinear(QtipReferenceLinear):
         return super()._apply(fn, recurse=recurse)
 
     def forward(self, inputs: torch.Tensor) -> torch.Tensor:
+        if inputs.device.type == "cuda" and inputs.dtype in _FLOAT_DTYPES and torch.is_autocast_enabled("cuda"):
+            inputs = inputs.to(torch.get_autocast_dtype("cuda"))
         packed = _packed_for_input(self, self._pack, inputs.device)
         bias = self.bias
         if self.is_block_swap_enabled and bias is not None and bias.device != inputs.device:
             bias = bias.to(inputs.device)
+        eligible_context = (
+            not self.training and not torch.is_grad_enabled() and inputs.device.type == "cuda"
+            and inputs.dtype in (torch.bfloat16, torch.float16)
+        )
+        if eligible_context:
+            mode = qtip_fused_inference_mode()
+            qweight = packed() if callable(packed) else packed
+            _check_qweight(qweight)
+            if _should_use_fused_qtip_inference(inputs.reshape(-1, inputs.shape[-1]), qweight, mode):
+                _count_fused_stat("fused_calls")
+                return triton_qtip_fused_linear(inputs, qweight, bias)
+            _count_fused_stat("fallback_calls")
         return qtip_triton_linear(inputs, packed, bias)
 
     def _pack(self) -> QtipTrellisTensor:
