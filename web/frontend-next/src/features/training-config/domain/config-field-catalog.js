@@ -327,6 +327,7 @@ const FIELD_GROUPS = Object.freeze([
         'jetfire_backward_scale',
         'jetfire_stochastic_rounding',
         'jetfire_fused_nonlinear',
+        'moss_triton_fusion',
         'attn_mode',
         'v100_flash_stability',
         'convrot_group_size',

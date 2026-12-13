@@ -74,6 +74,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "stage; use bf16 together with --text_encoder_cpu/--device cpu for CPU "
         "inference.",
     )
+    parser.add_argument(
+        "--moss_triton_fusion",
+        type=str,
+        default="off",
+        choices=("off", "all", "situ", "norm"),
+        help="MOSS-Image Triton elementwise kernel fusion (off, all, situ, norm). "
+        "When off, legacy MOSS_TRITON_FUSION env var remains respected.",
+    )
     references = parser.add_mutually_exclusive_group()
     references.add_argument("--reference_image", type=str, default=None)
     references.add_argument("--reference_images", nargs="+", default=None)

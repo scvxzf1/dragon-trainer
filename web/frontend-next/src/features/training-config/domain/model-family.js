@@ -316,6 +316,7 @@ export function modelFamilyOptionSupported(fieldKey, family, option, context) {
             lora_adapter_kind: ['lora'], network_module: ['networks.lora_anima'],
             mixed_precision: ['bf16', 'fp16', 'no'], precision_preference: ['bf16', 'fp16', 'fp32'],
             moss_te_quantization: ['nf4', 'bf16'],
+            moss_triton_fusion: ['off', 'all', 'situ', 'norm'],
             loss_type: ['l2'],
             timestep_sampling: ['uniform'], weighting_scheme: ['none'], sample_sampler: ['euler'],
             router_source: ['none'],

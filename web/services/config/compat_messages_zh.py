@@ -251,6 +251,12 @@ STATIC_COMPAT_MESSAGES_ZH: dict[str, str] = {
         "MOSS-Image 的 int8 分块交换传输属于实验特性：单步 loss 相对未量化路径约有 "
         "0.3%–2.0% 偏移，正式训练前请先核对生成质量。"
     ),
+    "invalid_moss_triton_fusion": (
+        "moss_triton_fusion 仅支持 off、all、situ 或 norm。"
+    ),
+    "moss_triton_fusion_family": (
+        "moss_triton_fusion 仅支持 model_family=moss_image（MOSS-Image 模型族）。"
+    ),
     # Pipeline Parallel & Checkpointing / Block Swap codes
     "pipeline_parallel_runtime_unavailable": (
         "当前模型族的流水线分层规划已接入，但主训练 loop 的 1F1B 调度尚未接入；"

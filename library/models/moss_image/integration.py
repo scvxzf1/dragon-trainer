@@ -1,8 +1,13 @@
 """Small adapters between the shared trainer and MOSS component APIs."""
 
+import logging
+
 import torch
 
 from library.config.normalize import normalize_base_compute
+from .triton_ops import configure_moss_triton_fusion
+
+logger = logging.getLogger(__name__)
 
 
 def load_text_encoder(args, weight_dtype):
@@ -29,6 +34,10 @@ def load_dit(trainer, args, weight_dtype, accelerator, text_encoders):
 
     swap = int(getattr(args, "blocks_to_swap", 0) or 0)
     trainer.is_swapping_blocks = bool(swap)
+    configured_fusion = getattr(args, "moss_triton_fusion", "off")
+    effective_fusion = configure_moss_triton_fusion(configured_fusion)
+    if effective_fusion != "off":
+        logger.info("[moss] triton_fusion=%s (config=%s)", effective_fusion, configured_fusion)
     jetfire = normalize_base_compute(getattr(args, "base_compute", "bf16")) == "w8a8_jetfire"
     loading_device = (
         "cpu"

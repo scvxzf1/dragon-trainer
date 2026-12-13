@@ -401,6 +401,22 @@ export const FIELD_HELP_RESOURCES_ZH = {
     ],
     relatedKeys: ['base_compute', 'jetfire_mode', 'jetfire_stochastic_rounding', 'torch_compile'],
   },
+  moss_triton_fusion: {
+    version: 2,
+    summary: '开启 MOSS-Image 专用 Triton 逐元素融合算子（SiTU-GLU 与 RMSNorm/AdaLN），降低激活读写与峰值显存（默认关闭）。',
+    recommendation: '训练 MOSS-Image 时建议选 all：在 GA102 20GB（1024×1024、bs=2）下实测步时降低约 22%、峰值显存降 1.53 GiB，并可与 w8a8_jetfire 或 QTIP 1MAD 叠加生效。',
+    options: [
+      { value: 'off', when: '关闭配置级开关（默认；若进程环境设置了 MOSS_TRITON_FUSION 则仍按环境变量生效）。' },
+      { value: 'all', when: '同时融合 SiTU-GLU 与 RMSNorm / AdaLN 调制（推荐）。' },
+      { value: 'situ', when: '仅融合 MLP 的 SiTU-GLU 门控激活，归一化与调制保持 PyTorch 路径。' },
+      { value: 'norm', when: '仅融合 RMSNorm 与 AdaLN 调制，MLP 保持 PyTorch 路径。' },
+    ],
+    constraints: [
+      { text: '仅用于 MOSS-Image（model_family=moss_image）；其他模型族报错拦截。', families: ['moss_image'] },
+      '与 BF16、w8a8_jetfire 及 QTIP 1MAD 兼容；若已开启 jetfire_fused_nonlinear，由 Jetfire 融合路径接管对应调制/FFN 计算。',
+    ],
+    relatedKeys: ['base_compute', 'jetfire_fused_nonlinear', 'moss_te_quantization', 'blocks_to_swap'],
+  },
   convrot_group_size: {
     version: 2,
     summary: 'ConvRot 旋转量化的每组元素数量，需能整除输入维度（默认 256）。',

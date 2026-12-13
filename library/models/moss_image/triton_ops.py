@@ -11,25 +11,66 @@ import triton
 import triton.language as tl
 from triton.language.extra.cuda import libdevice
 
-_VALID_MODES = {"0", "off", "false", "", "1", "on", "all", "situ", "norm"}
+MOSS_TRITON_FUSION_CHOICES = ("off", "all", "situ", "norm")
+_OFF_ALIASES = frozenset({"0", "off", "false", ""})
+_ALL_ALIASES = frozenset({"1", "on", "true", "all"})
+_RUNTIME_FUSION_MODE: str | None = None
+
+
+def normalize_moss_triton_fusion(value: str | bool | None) -> str:
+    """Normalize config/env values into canonical ``off|all|situ|norm``."""
+    if value is None or value is False:
+        return "off"
+    if value is True:
+        return "all"
+    raw = str(value).strip().lower()
+    if raw in _OFF_ALIASES:
+        return "off"
+    if raw in _ALL_ALIASES:
+        return "all"
+    if raw in {"situ", "norm"}:
+        return raw
+    raise ValueError(f"Unsupported moss_triton_fusion={value!r}; expected off/all/situ/norm")
+
+
+def set_moss_triton_fusion_mode(mode: str | bool | None) -> str | None:
+    """Pin or clear the process-wide runtime override for MOSS Triton fusion."""
+    global _RUNTIME_FUSION_MODE
+    _RUNTIME_FUSION_MODE = None if mode is None else normalize_moss_triton_fusion(mode)
+    return _RUNTIME_FUSION_MODE
+
+
+def configure_moss_triton_fusion(config_mode: str | bool | None) -> str:
+    """Apply configured ``moss_triton_fusion`` while keeping env fallback when ``off``."""
+    normalized = normalize_moss_triton_fusion(config_mode)
+    if normalized != "off":
+        set_moss_triton_fusion_mode(normalized)
+        return normalized
+    set_moss_triton_fusion_mode(None)
+    return moss_triton_fusion_mode()
 
 
 def moss_triton_fusion_mode() -> str:
-    """Return active MOSS Triton fusion mode from ``MOSS_TRITON_FUSION``."""
-    raw = os.environ.get("MOSS_TRITON_FUSION", "0").strip().lower()
-    if raw not in _VALID_MODES:
-        raise ValueError(f"Unsupported MOSS_TRITON_FUSION={raw!r}; expected 0/1/all/situ/norm")
-    return raw
+    """Return active MOSS Triton fusion mode from runtime config or ``MOSS_TRITON_FUSION``."""
+    if _RUNTIME_FUSION_MODE is not None:
+        return _RUNTIME_FUSION_MODE
+    raw = os.environ.get("MOSS_TRITON_FUSION", "0")
+    try:
+        return normalize_moss_triton_fusion(raw)
+    except ValueError as exc:
+        raise ValueError(
+            f"Unsupported MOSS_TRITON_FUSION={raw!r}; expected 0/1/off/all/situ/norm"
+        ) from exc
 
 
 def situ_fusion_enabled() -> bool:
     """Whether fused SiTU-GLU is enabled."""
-    return moss_triton_fusion_mode() in {"1", "on", "all", "situ"}
+    return moss_triton_fusion_mode() in {"all", "situ"}
 
 
 def norm_fusion_enabled() -> bool:
     """Whether fused RMSNorm / RMSNorm+AdaLN modulation is enabled."""
-    return moss_triton_fusion_mode() in {"1", "on", "all", "norm"}
+    return moss_triton_fusion_mode() in {"all", "norm"}
 
 
 def build_span_sample_ids(spans: Sequence[Tuple[int, int]], device: torch.device) -> torch.Tensor:

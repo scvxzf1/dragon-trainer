@@ -2,16 +2,32 @@
 
 from __future__ import annotations
 
+from ast import literal_eval
+from pathlib import Path
+import re
+
 import pytest
 import torch
 
+import inference
 from library.models.moss_image.math import _Block, _RMSNorm, _situ
 from library.models.moss_image.triton_ops import (
+    MOSS_TRITON_FUSION_CHOICES,
     build_span_sample_ids,
+    configure_moss_triton_fusion,
     fast_rms_norm,
     fused_rms_norm_mod,
     fused_situ_glu,
+    moss_triton_fusion_mode,
+    norm_fusion_enabled,
+    normalize_moss_triton_fusion,
+    set_moss_triton_fusion_mode,
+    situ_fusion_enabled,
 )
+from library.training.cli_args import setup_parser
+from library.training.compat_matrix import check_training_compat
+from web.services.config import metadata, schema_gate
+from web.services.config.compat_messages_zh import STATIC_COMPAT_MESSAGES_ZH
 
 
 def _rel_l2(a: torch.Tensor, b: torch.Tensor) -> float:
@@ -186,3 +202,119 @@ def test_moss_block_eager_vs_fused_parity(monkeypatch, packed: bool):
     print(f"[_Block packed={packed} bf16 fused vs eager] y_rel_l2={rel_y:.6e}, dx_rel_l2={rel_dx:.6e}")
     assert rel_y < 1e-2
     assert rel_dx < 1e-2
+
+
+def test_moss_triton_fusion_mode_resolution(monkeypatch):
+    try:
+        set_moss_triton_fusion_mode(None)
+        monkeypatch.delenv("MOSS_TRITON_FUSION", raising=False)
+        assert moss_triton_fusion_mode() == "off"
+        assert not situ_fusion_enabled()
+        assert not norm_fusion_enabled()
+
+        assert normalize_moss_triton_fusion(True) == "all"
+        assert normalize_moss_triton_fusion("1") == "all"
+        assert normalize_moss_triton_fusion("on") == "all"
+        assert normalize_moss_triton_fusion(False) == "off"
+        assert normalize_moss_triton_fusion("0") == "off"
+        assert normalize_moss_triton_fusion(None) == "off"
+
+        monkeypatch.setenv("MOSS_TRITON_FUSION", "1")
+        assert configure_moss_triton_fusion("off") == "all"
+        assert moss_triton_fusion_mode() == "all"
+        assert situ_fusion_enabled() and norm_fusion_enabled()
+
+        monkeypatch.setenv("MOSS_TRITON_FUSION", "0")
+        assert configure_moss_triton_fusion("situ") == "situ"
+        assert moss_triton_fusion_mode() == "situ"
+        assert situ_fusion_enabled() and not norm_fusion_enabled()
+
+        assert configure_moss_triton_fusion("norm") == "norm"
+        assert not situ_fusion_enabled() and norm_fusion_enabled()
+
+        monkeypatch.setenv("MOSS_TRITON_FUSION", "bogus")
+        set_moss_triton_fusion_mode(None)
+        with pytest.raises(ValueError, match="MOSS_TRITON_FUSION"):
+            moss_triton_fusion_mode()
+
+        with pytest.raises(ValueError, match="moss_triton_fusion"):
+            normalize_moss_triton_fusion("bogus")
+    finally:
+        set_moss_triton_fusion_mode(None)
+
+
+def test_moss_triton_fusion_cli_and_compat_matrix():
+    train_parser = setup_parser()
+    assert train_parser.parse_args([]).moss_triton_fusion == "off"
+    assert train_parser.parse_args(["--moss_triton_fusion", "all"]).moss_triton_fusion == "all"
+    infer_base = ["--text_encoder", "te.safetensors", "--save_path", "out.png", "--prompt", "a cat"]
+    assert inference.parse_args(infer_base).moss_triton_fusion == "off"
+    assert inference.parse_args([*infer_base, "--moss_triton_fusion", "situ"]).moss_triton_fusion == "situ"
+
+    base_moss = {
+        "model_family": "moss_image",
+        "mixed_precision": "bf16",
+        "base_compute": "bf16",
+        "network_module": "networks.lora_anima",
+        "network_train_unet_only": True,
+        "use_vae_cache": True,
+        "use_text_cache": True,
+        "gradient_checkpointing": True,
+    }
+    for mode in MOSS_TRITON_FUSION_CHOICES:
+        res = check_training_compat({**base_moss, "moss_triton_fusion": mode})
+        assert all(i.code not in {"invalid_moss_triton_fusion", "moss_triton_fusion_family"} for i in res.errors)
+
+    res_jetfire = check_training_compat({**base_moss, "base_compute": "w8a8_jetfire", "moss_triton_fusion": "all"})
+    assert all(i.code not in {"invalid_moss_triton_fusion", "moss_triton_fusion_family"} for i in res_jetfire.errors)
+
+    for policy in ("strict", "warn", "allow"):
+        bad_family = check_training_compat(
+            {"model_family": "anima", "moss_triton_fusion": "all"},
+            unverified_policy=policy,
+        )
+        assert "moss_triton_fusion_family" in {i.code for i in bad_family.errors}
+        bad_value = check_training_compat(
+            {**base_moss, "moss_triton_fusion": "bogus"},
+            unverified_policy=policy,
+        )
+        assert "invalid_moss_triton_fusion" in {i.code for i in bad_value.errors}
+
+    assert "invalid_moss_triton_fusion" in STATIC_COMPAT_MESSAGES_ZH
+    assert "moss_triton_fusion_family" in STATIC_COMPAT_MESSAGES_ZH
+
+
+def test_moss_triton_fusion_schema_and_webui_parity():
+    schema = schema_gate.ensure_schema_populated()
+    assert schema["moss_triton_fusion"].default == "off"
+    assert tuple(schema["moss_triton_fusion"].choices) == MOSS_TRITON_FUSION_CHOICES
+
+    for raw, expected in (("1", "all"), ("on", "all"), (True, "all"), ("0", "off"), ("false", "off"), (False, "off"), ("situ", "situ"), ("norm", "norm")):
+        normalized, errors, _warnings = schema_gate.normalize_patch_values({"moss_triton_fusion": raw})
+        assert not errors
+        assert normalized["moss_triton_fusion"] == expected
+
+    _normalized, bad_errors, _ = schema_gate.normalize_patch_values({"moss_triton_fusion": "invalid_mode"})
+    assert bad_errors
+
+    key = "moss_triton_fusion"
+    assert key in metadata.FORM_GROUPS["Performance"]
+    assert key in metadata.get_groups()["groups"]["Performance"]
+    assert metadata.FIELD_HELP[key]["en"].strip()
+    assert metadata.FIELD_HELP[key]["ko"].strip()
+
+    domain = Path(__file__).resolve().parents[1] / "web/frontend-next/src/features/training-config/domain"
+    catalog = (domain / "config-field-catalog.js").read_text(encoding="utf-8")
+    labels = (domain / "labels-options.js").read_text(encoding="utf-8")
+    summaries = (domain / "field-help-summary.js").read_text(encoding="utf-8")
+    help_resources = (domain / "help/resources.js").read_text(encoding="utf-8")
+
+    assert re.search(rf"^\s*'{key}',", catalog, re.MULTILINE)
+    assert re.search(rf"^\s*{key}: '[^']+'", labels, re.MULTILINE)
+    assert re.search(rf'^\s*"{key}": ".+"', summaries, re.MULTILINE)
+    choices_match = re.search(rf"^\s*{key}: (\[[^\n]+\]),", labels, re.MULTILINE)
+    assert choices_match is not None
+    assert tuple(literal_eval(choices_match[1])) == MOSS_TRITON_FUSION_CHOICES
+    help_entry = re.search(rf"^  {key}: \{{\n(.*?)^  \}},", help_resources, re.MULTILINE | re.DOTALL)
+    assert help_entry is not None
+    assert tuple(re.findall(r"\{\s*value: '([^']+)'", help_entry[1])) == MOSS_TRITON_FUSION_CHOICES

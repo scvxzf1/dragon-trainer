@@ -55,6 +55,11 @@ def add_sd_models_arguments(parser: argparse.ArgumentParser):
         help="MOSS-Image frozen text encoder: NF4 with BF16 compute (default), or BF16 reference; no fallback.",
     )
     parser.add_argument(
+        "--moss_triton_fusion", type=str, choices=("off", "all", "situ", "norm"), default="off",
+        help="MOSS-Image Triton elementwise kernel fusion: off (default; still respects MOSS_TRITON_FUSION env var), "
+        "all (SiTU-GLU + RMSNorm/AdaLN), situ, or norm.",
+    )
+    parser.add_argument(
         "--qwen_image_2_1_task",
         type=str,
         choices=("t2i", "edit"),
