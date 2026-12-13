@@ -251,6 +251,9 @@ STATIC_COMPAT_MESSAGES_ZH: dict[str, str] = {
         "MOSS-Image 的 int8 分块交换传输属于实验特性：单步 loss 相对未量化路径约有 "
         "0.3%–2.0% 偏移，正式训练前请先核对生成质量。"
     ),
+    "invalid_dit_triton_fusion": (
+        "dit_triton_fusion 仅支持 off、auto、all，或用逗号组合 norm、act、rope、pack。"
+    ),
     "invalid_moss_triton_fusion": (
         "moss_triton_fusion 仅支持 off、all、situ 或 norm。"
     ),

@@ -401,12 +401,31 @@ export const FIELD_HELP_RESOURCES_ZH = {
     ],
     relatedKeys: ['base_compute', 'jetfire_mode', 'jetfire_stochastic_rounding', 'torch_compile'],
   },
+  dit_triton_fusion: {
+    version: 2,
+    summary: '在五个模型族的 Eager 训练和推理中融合支持的 DiT 算子，主要用于未开启 torch_compile 的路径（默认关闭）。',
+    recommendation: '先选 auto。需要合并冻结的线性投影时，再在未启用块交换和编译的环境中尝试 all。',
+    options: [
+      { value: 'off', when: '关闭配置级开关，仍读取环境变量 DRAGON_DIT_TRITON_FUSION。' },
+      { value: 'auto', when: '自动融合支持的归一化、激活和 RoPE，保留拆分投影。' },
+      { value: 'all', when: '在 auto 基础上尝试打包冻结投影。' },
+      { value: 'norm', when: '融合归一化、调制及相关残差计算。' },
+      { value: 'act', when: '融合激活函数与门控计算。' },
+      { value: 'rope', when: '融合旋转位置编码及支持的 Q/K 归一化。' },
+      { value: 'pack', when: '仅打包受支持的冻结投影，减少线性层调用。' },
+    ],
+    constraints: [
+      '实际生效的算子取决于模型族、精度和适配器。CLI 或 TOML 可用英文逗号组合子项，例如 norm,rope。',
+      'MOSS-Image 优先使用专属开关，只有 moss_triton_fusion 为 off 时才继承全局设置。',
+    ],
+    relatedKeys: ['torch_compile', 'blocks_to_swap', 'moss_triton_fusion'],
+  },
   moss_triton_fusion: {
     version: 2,
     summary: '开启 MOSS-Image 专用 Triton 逐元素融合算子（SiTU-GLU 与 RMSNorm/AdaLN），降低激活读写与峰值显存（默认关闭）。',
     recommendation: '训练 MOSS-Image 时建议选 all：在 GA102 20GB（1024×1024、bs=2）下实测步时降低约 22%、峰值显存降 1.53 GiB，并可与 w8a8_jetfire 或 QTIP 1MAD 叠加生效。',
     options: [
-      { value: 'off', when: '关闭配置级开关（默认；若进程环境设置了 MOSS_TRITON_FUSION 则仍按环境变量生效）。' },
+      { value: 'off', when: '默认读取环境变量 MOSS_TRITON_FUSION，专属模式仍为 off 时继承 dit_triton_fusion。' },
       { value: 'all', when: '同时融合 SiTU-GLU 与 RMSNorm / AdaLN 调制（推荐）。' },
       { value: 'situ', when: '仅融合 MLP 的 SiTU-GLU 门控激活，归一化与调制保持 PyTorch 路径。' },
       { value: 'norm', when: '仅融合 RMSNorm 与 AdaLN 调制，MLP 保持 PyTorch 路径。' },

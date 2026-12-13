@@ -37,6 +37,7 @@ export const FIELD_LABEL_ZH = {
     jetfire_backward_scale: 'Jetfire 反向缩放格式',
     jetfire_stochastic_rounding: 'Jetfire 反向随机舍入 (Philox SR)',
     jetfire_fused_nonlinear: 'Jetfire 融合非线性 (Norm/激活→INT8)',
+    dit_triton_fusion: 'DiT Triton 融合算子',
     moss_triton_fusion: 'MOSS Triton 融合算子',
     max_token_length: '文本编码上限（token）',
     blocks_to_swap: 'CPU/GPU 交换块数',
@@ -322,6 +323,7 @@ export const FIELD_OPTIONS = {
     jetfire_mode: ['bidirectional_int8', 'forward_int8_backward_bf16'],
     jetfire_scope: ['main_blocks', 'mlp', 'all'],
     jetfire_backward_scale: ['fp32', 'e8m0'],
+    dit_triton_fusion: ['off', 'auto', 'all', 'norm', 'act', 'rope', 'pack'],
     moss_triton_fusion: ['off', 'all', 'situ', 'norm'],
     convrot_group_size: [64, 256, 1024],
     // Product profiles: mlp (speed default), all (VRAM), attention_out (mid).
@@ -487,6 +489,15 @@ export const FIELD_OPTION_LABELS = {
     jetfire_backward_scale: {
         fp32: 'FP32 缩放',
         e8m0: 'E8M0（2 的幂缩放）',
+    },
+    dit_triton_fusion: {
+        off: '关闭（默认）',
+        auto: '自动融合（不打包投影）',
+        all: '全部融合（含投影打包）',
+        norm: '仅归一化与调制',
+        act: '仅激活与门控',
+        rope: '仅旋转位置编码（RoPE）',
+        pack: '仅打包冻结投影',
     },
     moss_triton_fusion: {
         off: '关闭（默认）',

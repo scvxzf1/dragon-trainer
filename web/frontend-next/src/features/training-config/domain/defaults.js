@@ -27,6 +27,7 @@ export const FORM_UI_DEFAULTS = {
     jetfire_stochastic_rounding: false,
     jetfire_fused_nonlinear: false,
     moss_te_quantization: 'nf4',
+    dit_triton_fusion: 'off',
     moss_triton_fusion: 'off',
     max_token_length: 4096,
     convrot_group_size: 256,

@@ -194,6 +194,26 @@ it("keeps disabled conflicts visible in the default field view", () => {
   expect(availability.enabled).toBe(false);
 });
 
+it.each(["anima", "krea2_raw", "z_image", "qwen_image_2_1", "moss_image"])(
+  "offers eager DiT fusion for %s without a family-specific gate", (model_family) => {
+    const key = "dit_triton_fusion";
+    const source = { model_family };
+    const fields = fieldsForConfig(source).filter((field) => field.key === key);
+    const draft = draftFromMerged(source, fields);
+    expect(draft[key]).toBe("off");
+    expect(filterTrainingFields(fields, source, source, key, "applicable", "lora")).toHaveLength(1);
+    expect(groupResourceFields(fields)[0].id).toBe("compute");
+    render(<TrainingFieldEditor fields={fields} draft={{ ...draft, model_family }} ownKeys={new Set()}
+      disabled={false} onChange={vi.fn()} method="lora" />);
+    const select = screen.getByLabelText("DiT Triton 融合算子");
+    expect(select).toBeEnabled();
+    expect(select).toHaveValue("off");
+    expect(within(select).getAllByRole("option").map((option) => option.getAttribute("value")))
+      .toEqual(["off", "auto", "all", "norm", "act", "rope", "pack"]);
+    expect(within(select).getByText("自动融合（不打包投影）")).toBeInTheDocument();
+  },
+);
+
 it.each([
   { key: "max_token_length", label: "文本编码上限（token）", value: 1024, initial: 4096, code: "moss-token-cap-family" },
   { key: "moss_te_quantization", label: "MOSS 文本编码器精度", value: "nf4", initial: "bf16", code: "moss-te-family" },

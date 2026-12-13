@@ -219,8 +219,26 @@ def load_target_model(trainer, args, weight_dtype, accelerator, load_qwen3=True,
     return family, [qwen3_text_encoder], vae, None  # unet loaded lazily
 
 
+def resolve_moss_fusion_args(args):
+    """Keep global RoPE/packing out of a MOSS-specific mode, including env overrides."""
+    from copy import copy
+    from library.models.moss_image.triton_ops import configure_moss_triton_fusion
+
+    mode = configure_moss_triton_fusion(getattr(args, "moss_triton_fusion", "off"))
+    if mode == "off":
+        return args
+    resolved = copy(args)
+    resolved.dit_triton_fusion = {"situ": "act", "norm": "norm", "all": "norm,act"}[mode]
+    return resolved
+
+
 def load_unet_lazily(trainer, args, weight_dtype, accelerator, text_encoders) -> tuple[nn.Module, list[nn.Module]]:
+    from library.ops.fusion_config import configure_dit_triton_fusion
+
     family = resolve_model_family(args)
+    if family == "moss_image":
+        args = resolve_moss_fusion_args(args)
+    configure_dit_triton_fusion(getattr(args, "dit_triton_fusion", "off"))
     loader = dispatch_model_family(
         family,
         operation="training DiT loading",

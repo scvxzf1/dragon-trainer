@@ -22,6 +22,24 @@ setup_logging()
 logger = logging.getLogger(__name__)
 
 
+class _DitTritonFusionAction(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        from library.ops.fusion_config import normalize_dit_triton_fusion
+
+        try:
+            setattr(namespace, self.dest, normalize_dit_triton_fusion(values))
+        except ValueError as exc:
+            raise argparse.ArgumentError(self, str(exc)) from exc
+
+
+def add_dit_triton_fusion_argument(parser: argparse.ArgumentParser):
+    parser.add_argument(
+        "--dit_triton_fusion", type=str, action=_DitTritonFusionAction, default="off",
+        help="Eager DiT Triton fusion: off (default; respects DRAGON_DIT_TRITON_FUSION), "
+        "auto (without packing), all, or a comma-separated subset of norm,act,rope,pack.",
+    )
+
+
 def add_sd_models_arguments(parser: argparse.ArgumentParser):
     from library.models.qwen_image_2_1.preview_memory import add_arguments
 
@@ -54,6 +72,7 @@ def add_sd_models_arguments(parser: argparse.ArgumentParser):
         "--moss_te_quantization", type=str, choices=("nf4", "bf16"), default="nf4",
         help="MOSS-Image frozen text encoder: NF4 with BF16 compute (default), or BF16 reference; no fallback.",
     )
+    add_dit_triton_fusion_argument(parser)
     parser.add_argument(
         "--moss_triton_fusion", type=str, choices=("off", "all", "situ", "norm"), default="off",
         help="MOSS-Image Triton elementwise kernel fusion: off (default; still respects MOSS_TRITON_FUSION env var), "
