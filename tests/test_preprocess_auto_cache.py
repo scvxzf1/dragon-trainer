@@ -128,7 +128,7 @@ def test_anima_auto_variants_and_prior_keep_padding_and_values(
         text, "build_diff_output_prior_caption", lambda caption, **_: caption
     )
     monkeypatch.setattr(
-        text, "_caption_variants_for_cache", lambda caption, *_: [caption.render()] * 9
+        text, "_caption_variants_for_cache", lambda caption, *_, **__: [caption.render()] * 9
     )
     kwargs = dict(
         device="cpu",

@@ -195,6 +195,9 @@ def test_lora_eval_delta_preserves_bf16_base_output() -> None:
         org_forward=lambda x: torch.zeros_like(x, dtype=torch.bfloat16),
         _eval_delta=lambda _x, org: torch.ones_like(org, dtype=torch.float32),
     )
+    fake_lora._forward_with_base = lambda x, org: BaseLoRAModule._forward_with_base(
+        fake_lora, x, org
+    )
 
     output = BaseLoRAModule.forward(fake_lora, torch.zeros(1, 4, dtype=torch.bfloat16))
 

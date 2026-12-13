@@ -9,7 +9,8 @@ import pytest
 import toml
 
 from web.routes import training as training_routes
-from web.services import config_service, training_service
+from web.services import config_service, settings_service, training_service
+from web.services.training import gpu as training_gpu
 from web.services.training_service import TrainingService
 
 
@@ -79,6 +80,8 @@ def _patch_runtime_config_paths(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(config_service, "GUI_METHODS_DIR", configs / "gui-methods")
     monkeypatch.setattr(config_service, "IMPORTED_CONFIGS_DIR", configs / "imported")
     monkeypatch.setattr(config_service, "PRESETS_FILE", configs / "presets.toml")
+    monkeypatch.setattr(settings_service, "ROOT", tmp_path)
+    monkeypatch.setattr(settings_service, "SETTINGS_FILE", configs / "web-ui-settings.toml")
     monkeypatch.setattr(training_service, "ROOT", tmp_path)
     monkeypatch.setattr(training_service, "resolve_output_root", lambda: output_root.resolve())
     monkeypatch.setattr(
@@ -325,6 +328,7 @@ def test_prepare_web_runtime_config_preserves_validation_split_controls(tmp_path
 
 def test_prepare_web_runtime_config_fills_blank_model_paths_from_global_settings(tmp_path, monkeypatch):
     configs, _output_root = _patch_runtime_config_paths(tmp_path, monkeypatch)
+    monkeypatch.setenv("ANIMA_WEBUI_SETTINGS_FILE", str(configs / "web-ui-settings.toml"))
     for rel in ("gui-methods", "imported"):
         (configs / rel).mkdir(parents=True)
     (configs / "web-ui-settings.toml").write_text(
@@ -379,6 +383,7 @@ def test_prepare_web_runtime_config_fills_blank_model_paths_from_global_settings
 
 def test_enqueue_training_freezes_runtime_config_while_running(tmp_path, monkeypatch):
     _patch_queue_paths(tmp_path, monkeypatch)
+    monkeypatch.setattr(training_gpu, "query_gpu_identities", lambda *args, **kwargs: {1: {"uuid": "GPU-1", "name": "Fake"}})
     runtime = _runtime_payload(tmp_path)
     monkeypatch.setattr(training_service, "_prepare_web_runtime_config", lambda *args, **kwargs: runtime)
     svc = TrainingService(web.Application())
@@ -463,7 +468,7 @@ def test_enqueue_training_batch_stops_on_first_failed_runtime_freeze(tmp_path, m
     first_runtime = _runtime_payload(tmp_path, "first")
     calls = []
 
-    def fake_prepare(variant, preset, methods_subdir, *, source_config_file):
+    def fake_prepare(variant, preset, methods_subdir, *, source_config_file, **_kwargs):
         calls.append((variant, preset, methods_subdir, source_config_file))
         if source_config_file == "configs/imported/broken.toml":
             raise FileNotFoundError("训练配置不存在: configs/imported/broken.toml")
@@ -758,6 +763,11 @@ def test_queue_history_metadata_is_written_on_launch(tmp_path, monkeypatch):
 def test_start_queue_item_applies_multi_gpu_launch_to_child_env(tmp_path, monkeypatch):
     monkeypatch.delenv("ANIMA_ACCELERATE_LAUNCH", raising=False)
     monkeypatch.delenv("ANIMA_ACCELERATE_NUM_PROCESSES", raising=False)
+    monkeypatch.setattr(
+        training_gpu,
+        "query_gpu_identities",
+        lambda *args, **kwargs: {1: {"uuid": "GPU-1", "name": "Fake1"}, 2: {"uuid": "GPU-2", "name": "Fake2"}},
+    )
     runtime = _runtime_payload(tmp_path)
     svc = TrainingService(web.Application())
     captured = {}
