@@ -310,7 +310,7 @@ export const FIELD_HELP_RUNTIME_ZH = {
   pretrained_model_name_or_path: {
     version: 2,
     summary: 'DiT 底模权重路径或文件夹，须与当前所选 model_family 匹配。',
-    recommendation: '在全局模型设置维护常用模型路径直接选取；离线预量化 mixed-NF4 与 QTIP 1MAD（`.safetensors`，支持 Krea-2 / Z-Image / Qwen Image 2.1 / MOSS-Image；其中 Krea-2 已通过 400 步质量验收，其余三族通过官方架构与 CUDA 探针验证、完整权重真机冒烟待补）直接填在此处即可由文件头自动识别，并保持 `base_compute=bf16`；Krea-2 选用 `base_compute=nf4` 时则使用自包含 NF4 v2 权重或在线量化。',
+    recommendation: '在全局模型设置维护常用模型路径直接选取；离线预量化 mixed-NF4 与 QTIP 1MAD（`.safetensors`，支持 Krea-2 / Z-Image / Qwen Image 2.1 / MOSS-Image；四族均已通过 GA102 完整权重真机冒烟及 inference.py 独立推理接入，其中 Krea-2 完成 400 步质量对照与 `blocks_to_swap=12` 验证）直接填在此处即可由文件头自动识别，并保持 `base_compute=bf16`；Krea-2 选用 `base_compute=nf4` 时则使用自包含 NF4 v2 权重或在线量化。',
     relatedKeys: ['model_family', 'base_compute', 'qwen3', 'vae'],
   },
   qwen3: {
