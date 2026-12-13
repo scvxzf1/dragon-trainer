@@ -11,6 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from library.quantization.aqlora import AQLORA_BUDGET_MODES, AQLORA_METRICS, AQLORA_SCOPES
 from library.quantization.qtip_format import QTIP_RUNTIME_FAMILIES
+from library.quantization.qtip_hessian import QTIP_ENCODER_MODES
 
 SUPPORTED_FAMILIES = tuple(sorted(QTIP_RUNTIME_FAMILIES))
 _DIR_ALLOWED_FAMILIES = frozenset({"z_image", "moss_image"})
@@ -180,6 +181,10 @@ def convert(
     plan_only: bool = False,
     model=None,
     progress_every: int = 10,
+    encoder_mode: str = "base",
+    scale_refit_iters: int = 2,
+    hessian_damp: float = 0.01,
+    hessian_dir: str | Path | None = None,
 ) -> dict:
     import torch
 
@@ -187,6 +192,15 @@ def convert(
     from library.quantization.policy import qtip_candidate_paths
     from library.quantization.qtip_checkpoint import save_qtip_checkpoint
     from library.quantization.qtip_trellis import QtipConfig
+
+    if encoder_mode not in QTIP_ENCODER_MODES:
+        raise ValueError(f"Unsupported QTIP encoder_mode: {encoder_mode!r}")
+    if int(scale_refit_iters) < 1:
+        raise ValueError("scale_refit_iters must be >= 1")
+    if float(hessian_damp) <= 0.0:
+        raise ValueError("hessian_damp must be > 0")
+    if not plan_only and encoder_mode in ("diag_h", "block_ldlq") and hessian_dir is None:
+        raise ValueError(f"--hessian-dir is required for encoder_mode={encoder_mode!r}")
 
     resolved_L = _default_L(bits) if L is None else int(L)
     source_path = Path(source).expanduser()
@@ -249,6 +263,10 @@ def convert(
         quantize_device=quantize_device,
         cache_dir=cache_dir,
         progress_every=progress_every,
+        encoder_mode=encoder_mode,
+        scale_refit_iters=scale_refit_iters,
+        hessian_damp=hessian_damp,
+        hessian_dir=hessian_dir,
     )
 
 
@@ -298,6 +316,10 @@ def main(argv=None) -> None:
     parser.add_argument("--score-device", default="cpu")
     parser.add_argument("--quantize-device", default="cpu")
     parser.add_argument("--cache-dir", default=None)
+    parser.add_argument("--encoder-mode", choices=QTIP_ENCODER_MODES, default="base")
+    parser.add_argument("--scale-refit-iters", type=int, default=2)
+    parser.add_argument("--hessian-damp", type=float, default=0.01)
+    parser.add_argument("--hessian-dir", default=None)
     parser.add_argument("--report-json", default=None)
     parser.add_argument("--plan-only", action="store_true")
     parser.add_argument("--verify-only", action="store_true")
@@ -331,6 +353,10 @@ def main(argv=None) -> None:
             cache_dir=args.cache_dir,
             report_json=args.report_json,
             plan_only=args.plan_only,
+            encoder_mode=args.encoder_mode,
+            scale_refit_iters=args.scale_refit_iters,
+            hessian_damp=args.hessian_damp,
+            hessian_dir=args.hessian_dir,
         )
     print(json.dumps(result, ensure_ascii=False, sort_keys=True), flush=True)
 

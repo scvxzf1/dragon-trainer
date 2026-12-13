@@ -1,7 +1,7 @@
 """Offline QTIP 1MAD checkpoint serialization and meta-model fast restoration."""
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict
 import json
 import os
@@ -21,6 +21,12 @@ from .qtip_format import (
     QTIP_MANIFEST_KEY,
     inspect_qtip_checkpoint,
     validate_qtip_payload,
+)
+from .qtip_hessian import (
+    QTIP_ENCODER_MODES,
+    load_qtip_hessian,
+    quantize_qtip_with_mode,
+    resolve_hessian_file,
 )
 from .qtip_trellis import QtipConfig, QtipTrellisTensor, estimate_qtip_bytes
 from .qtip_triton import QtipTritonLinear, _check_config
@@ -85,11 +91,22 @@ def save_qtip_checkpoint(
     quantize_device: str | torch.device = "cpu",
     cache_dir: str | Path | None = None,
     progress_every: int = 0,
+    encoder_mode: str = "base",
+    scale_refit_iters: int = 2,
+    hessian_damp: float = 0.01,
+    hessian_dir: str | Path | None = None,
+    hessians: Mapping[str, tuple[torch.Tensor | None, torch.Tensor | None]] | None = None,
 ) -> dict:
     """Serialize a canonical self-contained QTIP 1MAD safetensors checkpoint atomically."""
     if family not in MODEL_FAMILY_REGISTRY:
         raise ValueError(f"Unsupported model family: {family!r}")
     _check_config(qtip_config)
+    if encoder_mode not in QTIP_ENCODER_MODES:
+        raise ValueError(f"Unsupported QTIP encoder_mode: {encoder_mode!r}")
+    if int(scale_refit_iters) < 1:
+        raise ValueError("scale_refit_iters must be >= 1")
+    if float(hessian_damp) <= 0.0:
+        raise ValueError("hessian_damp must be > 0")
     output = Path(path).expanduser()
     if output.exists():
         raise FileExistsError(f"Refusing to overwrite: {output}")
@@ -104,6 +121,23 @@ def save_qtip_checkpoint(
         raise ValueError("QTIP quantized_modules and kept_bf16_modules must be unique (quantized non-empty)")
     if set(kept) & set(quantized):
         raise ValueError("QTIP quantized_modules and kept_bf16_modules must be disjoint")
+
+    if encoder_mode in ("diag_h", "block_ldlq"):
+        if hessians is None and hessian_dir is None:
+            raise ValueError(f"hessians or hessian_dir is required for encoder_mode={encoder_mode!r}")
+        for mod in quantized:
+            if hessians is not None and mod in hessians:
+                diag_h, h_rot = hessians[mod]
+                if encoder_mode == "diag_h" and diag_h is None:
+                    raise ValueError(f"Missing diag_h Hessian for module: {mod}")
+                if encoder_mode == "block_ldlq" and h_rot is None:
+                    raise ValueError(f"Missing h_rot Hessian for module: {mod}")
+            elif hessian_dir is not None:
+                h_file = resolve_hessian_file(hessian_dir, mod)
+                if not h_file.is_file():
+                    raise FileNotFoundError(f"Missing Hessian file for {mod}: {h_file}")
+            else:
+                raise ValueError(f"Missing Hessian entry for module: {mod}")
 
     inventory = _model_inventory(model, conversion=True, prefix=prefix)
     state = model.state_dict()
@@ -136,14 +170,33 @@ def save_qtip_checkpoint(
     for idx, mod in enumerate(quantized, 1):
         w_key = prefix + mod + ".weight"
         weight = payload.pop(w_key)
-        qweight = _cached_qweight(
-            weight,
-            qtip_config,
-            name=mod,
-            cache_dir=cache_path,
-            quant_device=quantize_device,
-            target_device=torch.device("cpu"),
-        )
+        if encoder_mode == "base":
+            qweight = _cached_qweight(
+                weight,
+                qtip_config,
+                name=mod,
+                cache_dir=cache_path,
+                quant_device=quantize_device,
+                target_device=torch.device("cpu"),
+            )
+        else:
+            diag_h: torch.Tensor | None = None
+            h_rot: torch.Tensor | None = None
+            if encoder_mode in ("diag_h", "block_ldlq"):
+                if hessians is not None and mod in hessians:
+                    diag_h, h_rot = hessians[mod]
+                else:
+                    assert hessian_dir is not None
+                    diag_h, h_rot = load_qtip_hessian(resolve_hessian_file(hessian_dir, mod))
+            qweight = quantize_qtip_with_mode(
+                weight.to(quantize_device),
+                qtip_config,
+                encoder_mode=encoder_mode,
+                diag_h=diag_h,
+                h_rot=h_rot,
+                scale_refit_iters=scale_refit_iters,
+                hessian_damp=hessian_damp,
+            )
         codes = qweight.packed_codes.cpu().contiguous()
         scales = qweight.scales.cpu().contiguous()
         if not torch.isfinite(scales).all():
@@ -167,6 +220,15 @@ def save_qtip_checkpoint(
         if QTIP_MANIFEST_KEY in out_metadata:
             raise ValueError(f"Existing metadata already contains {QTIP_MANIFEST_KEY}")
         out_metadata[QTIP_MANIFEST_KEY] = json.dumps(manifest, sort_keys=True)
+        if encoder_mode != "base":
+            out_metadata["diffusion.qtip_1mad.encoder"] = json.dumps(
+                {
+                    "mode": encoder_mode,
+                    "scale_refit_iters": int(scale_refit_iters),
+                    "hessian_damp": float(hessian_damp),
+                },
+                sort_keys=True,
+            )
         save_file(payload, temporary, metadata=out_metadata)
         validated = inspect_qtip_checkpoint(temporary, family=family)
         if validated is None:
@@ -186,6 +248,7 @@ def save_qtip_checkpoint(
             "effective_bpw": effective_bpw,
             "qtip_config": asdict(qtip_config),
             "aqlora": dict(aqlora_metadata),
+            **({"encoder_mode": encoder_mode} if encoder_mode != "base" else {}),
         }
     finally:
         Path(temporary).unlink(missing_ok=True)
