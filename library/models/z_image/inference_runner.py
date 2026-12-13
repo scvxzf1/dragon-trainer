@@ -21,12 +21,23 @@ from library.inference.family_runtime import validate_family_inference_options
 from library.runtime.device import clean_memory_on_device
 
 
+def _load_z_image_dit(args, dtype, device):
+    dit = load_z_image_transformer(args.dit, dtype=dtype, device=device).eval().requires_grad_(False)
+    from library.quantization.qtip_inference import log_qtip_inference_summary
+
+    log_qtip_inference_summary(dit, family="z_image")
+    return dit
+
+
 class ZImageInferenceRunner:
     family = "z_image"
     supports_reference_conditioning = False
 
     @staticmethod
     def validate(args, *, mode: str = "single") -> None:
+        from library.quantization.qtip_inference import validate_qtip_inference_args
+
+        validate_qtip_inference_args(args, family="z_image")
         validate_family_inference_options(args, "z_image")
         if mode != "single":
             raise SystemExit("Z-Image standalone inference supports only single-prompt mode.")
@@ -101,11 +112,7 @@ class ZImageInferenceRunner:
         )
         return runtime.run_stage(
             "dit",
-            lambda: load_z_image_transformer(
-                args.dit,
-                dtype=dtype,
-                device=device,
-            ).eval().requires_grad_(False),
+            lambda: _load_z_image_dit(args, dtype, device),
             lambda dit: (
                 prepare_z_image_attention(
                     dit,

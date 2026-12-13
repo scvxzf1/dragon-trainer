@@ -121,6 +121,9 @@ _UNSUPPORTED_ANIMA_OPTIONS = {
 
 def validate_qwen_image_2_1_inference_args(args, *, mode: str = "single") -> None:
     """Validate the deliberately small standalone Qwen inference contract."""
+    from library.quantization.qtip_inference import validate_qtip_inference_args
+
+    validate_qtip_inference_args(args, family="qwen_image_2_1")
     if mode != "single":
         raise SystemExit(
             "Qwen Image 2.1 standalone inference currently supports only "
@@ -323,6 +326,9 @@ def load_qwen_image_2_1_dit_for_inference(
     dtype = dit_weight_dtype or torch.bfloat16
     mode = normalize_qwen_image_2_1_attention_mode(getattr(args, "attn_mode", None))
     dit = load_qwen_image_2_1_transformer(args.dit, dtype=dtype, device=device)
+    from library.quantization.qtip_inference import log_qtip_inference_summary
+
+    log_qtip_inference_summary(dit, family="qwen_image_2_1")
     try:
         prepare_qwen_image_2_1_attention(dit, mode, dtype=dtype)
         dit.eval().requires_grad_(False)

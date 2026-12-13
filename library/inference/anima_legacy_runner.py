@@ -13,6 +13,9 @@ class AnimaLegacyInferenceRunner:
 
     @staticmethod
     def validate(args, *, mode: str = "single") -> None:
+        from library.quantization.qtip_inference import validate_qtip_inference_args
+
+        validate_qtip_inference_args(args, family="anima")
         from library.inference.family_runtime import validate_family_inference_options
 
         validate_family_inference_options(args, "anima")
