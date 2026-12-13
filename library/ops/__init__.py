@@ -21,6 +21,7 @@ from .fusion_config import (
 from .norm_mod import (
     fused_layernorm_mod,
     fused_residual_gate,
+    fused_residual_gate_norm_mod,
     fused_residual_gate_rmsnorm,
     fused_rmsnorm,
     fused_rmsnorm_mod,
@@ -44,6 +45,7 @@ __all__ = [
     "fused_qknorm_rope_2x2",
     "fused_qknorm_rope_cos_sin",
     "fused_residual_gate",
+    "fused_residual_gate_norm_mod",
     "fused_residual_gate_rmsnorm",
     "fused_rmsnorm",
     "fused_rmsnorm_mod",

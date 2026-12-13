@@ -8,6 +8,7 @@ from torch.utils.checkpoint import checkpoint
 from library.ops.norm_mod import (
     fused_layernorm_mod,
     fused_residual_gate,
+    fused_residual_gate_norm_mod,
     fused_residual_gate_rmsnorm,
     fused_rmsnorm,
     fused_rmsnorm_mod,
@@ -207,3 +208,69 @@ def test_cuda_packed_ids_and_checkpoint_recompute():
     ref_grads = torch.autograd.grad(packed_ref.sum(), (x, branch, gate))
     for got, want in zip(grads, ref_grads):
         _assert_close(got, want, 1e-6)
+
+
+@pytest.mark.parametrize("dim", [3072, 3840, 6144])
+@pytest.mark.parametrize("dtype,tolerance", [(torch.float32, 2e-4), (torch.bfloat16, 1e-2)])
+@pytest.mark.parametrize("is_rms", [False, True])
+def test_cuda_non_power_of_two_norm_forward_backward(dim, dtype, tolerance, is_rms):
+    _cuda_required()
+    torch.manual_seed(dim)
+    x0 = torch.randn(2, 3, dim, device="cuda", dtype=dtype)
+    weight0, bias0 = torch.randn(dim, device="cuda", dtype=dtype), torch.randn(dim, device="cuda", dtype=dtype)
+    scale0, shift0 = (torch.randn(2, dim, device="cuda", dtype=dtype) for _ in range(2))
+    dy = torch.randn_like(x0)
+    inputs = [value.detach().clone().requires_grad_() for value in (x0, weight0, bias0, scale0, shift0)]
+    if is_rms:
+        actual = fused_rmsnorm_mod(inputs[0], inputs[1], inputs[3], inputs[4], weight_offset=1.0)
+    else:
+        actual = fused_layernorm_mod(inputs[0], inputs[3], inputs[4], inputs[1], inputs[2])
+    actual.backward(dy)
+    refs = [value.detach().clone().requires_grad_() for value in (x0, weight0, bias0, scale0, shift0)]
+    if is_rms:
+        normalized = _torch_rms(refs[0], refs[1], weight_offset=1.0)
+    else:
+        normalized = F.layer_norm(refs[0], (dim,), refs[1], refs[2])
+    expected = normalized * (1 + _mods(refs[0], refs[3])) + _mods(refs[0], refs[4])
+    expected.backward(dy)
+    _assert_close(actual, expected, tolerance)
+    for got, want in zip(inputs, refs):
+        if want.grad is not None:
+            _assert_close(got.grad, want.grad, tolerance)
+        else:
+            assert got.grad is None
+
+
+@pytest.mark.parametrize("dtype,tolerance", [(torch.float32, 2e-4), (torch.bfloat16, 1e-2)])
+def test_cuda_residual_gate_norm_mod_checkpoint(dtype, tolerance):
+    _cuda_required()
+    torch.manual_seed(27)
+    dim = 96
+    x0, out0 = (torch.randn(2, 3, dim, device="cuda", dtype=dtype) for _ in range(2))
+    gate0, scale0, shift0 = (torch.randn(2, dim, device="cuda", dtype=dtype) for _ in range(3))
+    weight0 = torch.randn(dim, device="cuda", dtype=dtype)
+    values = (x0, out0, gate0, weight0, scale0, shift0)
+
+    def fused(*args):
+        return fused_residual_gate_norm_mod(*args[:5], args[5], eps=1e-5, is_rms=False,
+            norm_bias=None, tanh_gate=True)
+
+    direct_inputs = [value.detach().clone().requires_grad_() for value in values]
+    direct = fused(*direct_inputs)
+    checked_inputs = [value.detach().clone().requires_grad_() for value in values]
+    checked = checkpoint(fused, *checked_inputs, use_reentrant=False)
+    torch.testing.assert_close(direct[0], checked[0], rtol=0, atol=0)
+    torch.testing.assert_close(direct[1], checked[1], rtol=0, atol=0)
+    grads = torch.autograd.grad((direct[0].float().square().sum() + direct[1].float().square().sum()), direct_inputs)
+    checked_grads = torch.autograd.grad((checked[0].float().square().sum() + checked[1].float().square().sum()), checked_inputs)
+    for got, want in zip(grads, checked_grads):
+        _assert_close(got, want, tolerance)
+    refs = [value.detach().clone().requires_grad_() for value in values]
+    x_next = refs[0] + _mods(refs[0], refs[2].tanh()) * refs[1]
+    y_next = F.layer_norm(x_next, (dim,), refs[3], None, 1e-5) * (1 + _mods(refs[0], refs[4])) + _mods(refs[0], refs[5])
+    loss = x_next.float().square().sum() + y_next.float().square().sum()
+    ref_grads = torch.autograd.grad(loss, refs)
+    for got, want in zip(direct, (x_next, y_next)):
+        _assert_close(got, want, tolerance)
+    for got, want in zip(grads, ref_grads):
+        _assert_close(got, want, tolerance)
