@@ -145,6 +145,14 @@ def normalize_patch_values(
         spec = schema[resolved]
         if resolved == "base_compute" and isinstance(value, str) and value.strip().lower() == "jetfire":
             value = "w8a8_jetfire"
+        elif resolved == "dit_triton_fusion":
+            from library.ops.fusion_config import normalize_dit_triton_fusion
+
+            try:
+                value = normalize_dit_triton_fusion(value)
+            except ValueError as exc:
+                errors.append(str(exc))
+                continue
         elif resolved == "moss_triton_fusion":
             from library.models.moss_image.triton_ops import normalize_moss_triton_fusion
 

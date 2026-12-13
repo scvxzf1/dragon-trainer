@@ -39,6 +39,7 @@ const RESOURCE_FIELD_ORDER: Record<string, string[]> = {
     "jetfire_backward_scale",
     "jetfire_stochastic_rounding",
     "jetfire_fused_nonlinear",
+    "dit_triton_fusion",
     "moss_triton_fusion",
     "attn_mode",
     "nf4_dir1",
