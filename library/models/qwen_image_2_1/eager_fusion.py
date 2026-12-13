@@ -1,0 +1,160 @@
+"""Opt-in eager kernels for Qwen 2.1's joint text/image sequence."""
+
+from __future__ import annotations
+
+from types import MethodType
+
+import torch
+from torch import nn
+
+from library import ops
+
+from .attention_backend import QwenImage21FlashAttnProcessor
+from .fused_mlp import fuse_qwen_image_2_1_mlp
+from .packed_qkv import PackedQwenImage21AttnProcessor, _check_install_timing, prepare_projected_qkv
+
+
+def _plain(module, expected):
+    return type(module) is expected and not (
+        "forward" in vars(module) or module._forward_hooks or module._forward_pre_hooks
+        or module._backward_hooks or module._backward_pre_hooks
+    )
+
+
+def try_fused_qk_rope(attn, query, key, value, rotary_emb):
+    from diffusers.models.normalization import RMSNorm
+
+    if not (
+        ops.rope_fusion_enabled() and isinstance(rotary_emb, torch.Tensor)
+        and rotary_emb.is_complex() and not rotary_emb.requires_grad
+        and rotary_emb.shape == (query.size(1), query.size(-1) // 2)
+        and query.dtype == key.dtype == value.dtype
+        and all(_plain(norm, RMSNorm) and norm.weight is not None and norm.bias is None
+                for norm in (attn.norm_q, attn.norm_k))
+        and attn.norm_q.eps == attn.norm_k.eps
+    ):
+        return None
+    return ops.fused_qknorm_rope_cos_sin(
+        query, key, rotary_emb.real, rotary_emb.imag, attn.norm_q.weight, attn.norm_k.weight,
+        eps=attn.norm_q.eps, interleaved=True, layout="bshd",
+    )
+
+
+def _prepare_split_qkv(attn, hidden_states, rotary_emb, layer_cache, kv_cache_mode, cache_write_slice):
+    projected = attn.to_q(hidden_states), attn.to_k(hidden_states), attn.to_v(hidden_states)
+    return prepare_projected_qkv(attn, projected, rotary_emb, layer_cache, kv_cache_mode, cache_write_slice)
+
+
+def _install_rope(attn):
+    from diffusers.models.transformers.transformer_qwenimage21 import QwenImage21AttnProcessor
+
+    processor = attn.processor
+    if type(processor) is QwenImage21AttnProcessor:
+        replacement = PackedQwenImage21AttnProcessor()
+        replacement._prepare_qkv = _prepare_split_qkv
+        replacement._attention_backend = processor._attention_backend
+        replacement._parallel_config = processor._parallel_config
+        attn.set_processor(replacement)
+    elif type(processor) is QwenImage21FlashAttnProcessor and processor._prepare_qkv is processor._api.prepare_qkv:
+        processor._prepare_qkv = _prepare_split_qkv
+
+
+def _swiglu_forward(self, hidden_states):
+    if not torch.compiler.is_compiling() and ops.act_fusion_enabled() and _plain(self.activation_fn, nn.SiLU):
+        return self.out(ops.fused_swiglu(self.gate_layer(hidden_states), self.proj(hidden_states)))
+    return type(self).forward(self, hidden_states)
+
+
+def _install_mlp(block, pack_linears):
+    from diffusers.models.transformers.transformer_qwenimage21 import QwenImage21SwiGLUFeedForward
+
+    mlp = block.img_mlp
+    if not _plain(mlp, QwenImage21SwiGLUFeedForward) or not _plain(mlp.activation_fn, nn.SiLU):
+        return
+    projections = mlp.gate_layer, mlp.proj, mlp.out
+    if pack_linears is None:
+        pack_linears = ops.pack_fusion_enabled() and not any(layer.weight.requires_grad for layer in projections)
+    if pack_linears and all(_plain(layer, nn.Linear) for layer in projections):
+        block.img_mlp = fuse_qwen_image_2_1_mlp(mlp, freeze=True)
+    elif ops.act_fusion_enabled():
+        mlp.forward = MethodType(_swiglu_forward, mlp)
+
+
+def _modulate(norm, states, scale, mask):
+    """Treat each masked token as a sample for the per-sample LayerNorm kernel."""
+    from diffusers.models.transformers.transformer_qwenimage21 import _select_modulation_rows
+
+    scale = _select_modulation_rows(scale, mask)
+    width = states.size(-1)
+    if not _plain(norm, nn.LayerNorm) or (states.is_cuda and width & (width - 1)):
+        return norm(states) * (1 + scale)
+    inputs = states if mask is None else states.flatten(0, 1)
+    if mask is not None:
+        scale = scale.flatten(0, 1)
+    dtype = torch.float32 if states.is_cuda and torch.is_autocast_enabled() else states.dtype
+    shift = None if states.is_cuda else scale.new_zeros(1, width).expand_as(scale)
+    result = ops.fused_layernorm_mod(
+        inputs, scale, shift, norm.weight, norm.bias,
+        eps=norm.eps, out_dtype=torch.promote_types(dtype, scale.dtype),
+    )
+    return result.view_as(states)
+
+
+def _block_forward(
+    self, hidden_states, modulation, rotary_emb=None, attention_mask=None, target_token_mask=None,
+    layer_cache=None, kv_cache_mode=None, cache_write_slice=None, segments=None, key_valid=None,
+):
+    batch, length, width = hidden_states.shape
+    if (
+        torch.compiler.is_compiling() or not ops.norm_fusion_enabled()
+        or hidden_states.dtype != modulation.dtype or "_modulate" in vars(self)
+        or modulation.shape != (batch + int(target_token_mask is not None), 4 * width)
+        or (target_token_mask is not None and target_token_mask.shape != (length,))
+    ):
+        return type(self).forward(
+            self, hidden_states, modulation, rotary_emb, attention_mask, target_token_mask,
+            layer_cache, kv_cache_mode, cache_write_slice, segments, key_valid,
+        )
+    scale1, gate1, scale2, gate2 = modulation.chunk(4, dim=-1)
+    sample_ids = None
+    if target_token_mask is not None:
+        rows = torch.arange(batch, device=hidden_states.device)[:, None]
+        sample_ids = torch.where(target_token_mask[None, :], rows, batch).flatten()
+    inputs = _modulate(self.img_norm1, hidden_states, scale1, target_token_mask)
+    output = self.attn(
+        hidden_states=inputs, attention_mask=attention_mask, rotary_emb=rotary_emb,
+        layer_cache=layer_cache, kv_cache_mode=kv_cache_mode, cache_write_slice=cache_write_slice,
+        segments=segments, key_valid=key_valid,
+    )
+    hidden_states = ops.fused_residual_gate(hidden_states, output, gate1, sample_ids, tanh_gate=True)
+    inputs = _modulate(self.img_norm2, hidden_states, scale2, target_token_mask)
+    hidden_states = ops.fused_residual_gate(hidden_states, self.img_mlp(inputs), gate2, sample_ids, tanh_gate=True)
+    return hidden_states.clip(-65504, 65504) if hidden_states.dtype == torch.float16 else hidden_states
+
+
+def install_qwen_image_2_1_eager_fusion(model, *, pack_linears=None) -> int:
+    """Install before swap captures weights. Explicit pack_linears=True opts into base freezing."""
+    if (ops.dit_triton_fusion_mode() == "off" or getattr(model, "_qwen_image_2_1_blocks_compiled", False)
+            or getattr(model, "_mixed_nf4_family", None) or getattr(model, "_qtip_family", None)):
+        return 0
+    from diffusers.models.transformers.transformer_qwenimage21 import QwenImage21TransformerBlock
+
+    blocks = _check_install_timing(model)
+    if any(hasattr(block, "_qwen_segmented_forward") for block in blocks):
+        return 0
+    adapter = getattr(model, "_qwen_image_2_1_block_swap_adapter", None)
+    installed = 0
+    for index, block in enumerate(blocks):
+        if type(block) is not QwenImage21TransformerBlock:
+            continue
+        if ops.rope_fusion_enabled():
+            _install_rope(block.attn)
+        _install_mlp(block, pack_linears)
+        forward = block.forward if adapter is None else adapter.inner_forwards[index]
+        if ops.norm_fusion_enabled() and getattr(forward, "__func__", None) is QwenImage21TransformerBlock.forward:
+            if adapter is None:
+                block.forward = MethodType(_block_forward, block)
+            else:
+                adapter.inner_forwards[index] = MethodType(_block_forward, block)
+        installed += 1
+    return installed
