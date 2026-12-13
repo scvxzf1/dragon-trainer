@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import os
+import sys
 from collections.abc import Callable
 from contextlib import AbstractContextManager
 from enum import Enum
 
 import torch
-
 
 Z_IMAGE_ATTENTION_MODES = frozenset({"torch", "flash"})
 
@@ -97,6 +98,13 @@ def prepare_z_image_attention(
             "Z-Image transformer has no ZSingleStreamAttnProcessor instances; "
             "cannot configure its attention backend"
         )
+    if "library.ops" in sys.modules or os.environ.get("DRAGON_DIT_TRITON_FUSION"):
+        from library.ops import dit_triton_fusion_mode
+
+        if dit_triton_fusion_mode() != "off":
+            from .eager_fusion import install_z_image_eager_fusion
+
+            install_z_image_eager_fusion(model)
     return normalized
 
 
