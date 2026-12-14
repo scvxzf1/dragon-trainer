@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+
 from aiohttp import web
 
 from web.services.weight_analysis_service import (
@@ -10,6 +12,8 @@ from web.services.weight_analysis_service import (
     inspect_weight_bytes,
     list_analysis_weights,
 )
+
+_ANALYSIS_LIMIT = asyncio.Semaphore(2)
 
 
 def setup_analysis_routes(app: web.Application) -> None:
@@ -20,8 +24,9 @@ def setup_analysis_routes(app: web.Application) -> None:
 
 async def handle_analysis_weights(request: web.Request) -> web.Response:
     try:
-        task = _selected_history_task(request)
-        return web.json_response(list_analysis_weights(
+        task = await asyncio.to_thread(_selected_history_task, request)
+        return web.json_response(await asyncio.to_thread(
+            list_analysis_weights,
             task=task,
             allow_latest_fallback=not _has_task_selection(request),
             training_service=request.app.get("training_service"),
@@ -34,11 +39,17 @@ async def handle_analysis_weights(request: web.Request) -> web.Response:
 
 
 async def handle_analysis_inspect(request: web.Request) -> web.Response:
-    data = await request.json()
-    path = str(data.get("path") or "").strip()
     try:
-        task = _selected_history_task(request)
-        return web.json_response(inspect_weight(path, task=task))
+        data = await request.json()
+        if not isinstance(data, dict):
+            raise ValueError("请求体必须为 JSON 对象")
+        path = str(data.get("path") or "").strip()
+        async with _ANALYSIS_LIMIT:
+            task = await asyncio.to_thread(_selected_history_task, request, str(data.get("task_id") or "").strip())
+            payload = await asyncio.to_thread(
+                inspect_weight, path, task=task, training_service=request.app.get("training_service")
+            )
+        return web.json_response(payload)
     except FileNotFoundError as exc:
         return web.json_response({"ok": False, "error": str(exc)}, status=404)
     except (ValueError, OSError) as exc:
@@ -64,28 +75,38 @@ async def handle_analysis_inspect_upload(request: web.Request) -> web.Response:
                 raise ValueError(f"拖入文件过大，最大支持 {MAX_UPLOAD_WEIGHT_BYTES // (1024 * 1024)} MiB")
         if not data:
             raise ValueError("拖入文件为空")
-        return web.json_response(inspect_weight_bytes(bytes(data), filename=filename))
+        async with _ANALYSIS_LIMIT:
+            return await asyncio.to_thread(_inspect_upload, data, filename)
     except FileNotFoundError as exc:
         return web.json_response({"ok": False, "error": str(exc)}, status=404)
     except (ValueError, OSError) as exc:
         return web.json_response({"ok": False, "error": str(exc)}, status=400)
 
 
+def _inspect_upload(data: bytearray, filename: str) -> web.Response:
+    return web.json_response(inspect_weight_bytes(bytes(data), filename=filename))
+
+
 def _has_task_selection(request: web.Request) -> bool:
     return bool((request.query.get("task_id") or "").strip())
 
 
-def _selected_history_task(request: web.Request) -> dict:
-    task_id = (request.query.get("task_id") or "").strip()
+def _selected_history_task(request: web.Request, task_id: str = "") -> dict:
+    task_id = task_id or (request.query.get("task_id") or "").strip()
     if not task_id:
         return {}
     svc = request.app.get("training_service")
     if not svc:
         raise ValueError("训练服务未初始化")
-    payload = svc.get_history_task(task_id)
+    if (task_id == (getattr(svc, "current_task_id", "") or "current")
+            and getattr(svc, "current_output_dir", "")
+            and getattr(svc, "current_job", "training") == "training"):
+        return {"id": task_id, "job": "training", "output_dir": svc.current_output_dir}
+    getter = getattr(svc, "get_history_task_summary", None) or svc.get_history_task
+    payload = getter(task_id)
     task = payload.get("task") if isinstance(payload, dict) else {}
     if not isinstance(task, dict):
-        return {}
+        raise ValueError("训练任务不存在")
     if task.get("job") != "training":
         raise ValueError("只能选择训练任务读取权重")
     return task

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from pathlib import Path
 
 import torch
@@ -13,17 +15,43 @@ def _read_safetensors_header(path: Path) -> tuple[dict[str, str], list[str]]:
     return path_safety.read_safetensors_header(path)
 
 
-def _load_safetensors_tensors(path: Path) -> dict[str, torch.Tensor]:
-    try:
-        from safetensors import safe_open
+class _TensorView(Mapping[str, torch.Tensor]):
+    def __init__(self, handle):
+        self.handle = handle
+        self.keys_set = frozenset(handle.keys())
 
-        tensors: dict[str, torch.Tensor] = {}
-        with safe_open(path, framework="pt", device="cpu") as f:
-            for key in f.keys():
-                tensors[str(key)] = f.get_tensor(key).detach().cpu()
-        return tensors
-    except Exception as exc:
+    def __getitem__(self, key: str) -> torch.Tensor:
+        if key not in self.keys_set:
+            raise KeyError(key)
+        try:
+            return self.handle.get_tensor(key)
+        except Exception as exc:
+            raise ValueError(f"读取 safetensors 张量失败: {exc}") from exc
+
+    def __contains__(self, key: object) -> bool:
+        return key in self.keys_set
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self.keys_set)
+
+    def __len__(self) -> int:
+        return len(self.keys_set)
+
+
+@contextmanager
+def open_tensors(path: Path) -> Iterator[_TensorView]:
+    from safetensors import SafetensorError, safe_open
+
+    try:
+        with safe_open(path, framework="pt", device="cpu") as handle:
+            yield _TensorView(handle)
+    except SafetensorError as exc:
         raise ValueError(f"读取 safetensors 张量失败: {exc}") from exc
+
+
+def _load_safetensors_tensors(path: Path) -> dict[str, torch.Tensor]:
+    with open_tensors(path) as tensors:
+        return dict(tensors)
 
 
 def _read_safetensors_header_bytes(data: bytes) -> tuple[dict[str, str], list[str]]:

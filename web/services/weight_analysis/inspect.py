@@ -2,17 +2,26 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Mapping
 
+from web.services.weight_analysis.cache import SCHEMA_VERSION, inspect_cached
 from web.services.weight_analysis.constants import MAX_UPLOAD_WEIGHT_BYTES, WEIGHT_EXTS
 from web.services.weight_analysis.context import call
+from web.services.weight_analysis.diagnostics import diagnostics, export_safe_metadata
+from web.services.weight_analysis.io import open_tensors
+from web.services.weight_analysis.topology import resolve_topology
 
 
-def inspect_weight(path: str, *, task: dict[str, Any] | None = None) -> dict[str, Any]:
+def inspect_weight(path: str, *, task: dict[str, Any] | None = None, training_service: Any = None) -> dict[str, Any]:
     """Inspect one safetensors file and summarize static ΔW energy."""
 
-    weight_path = call("resolve_analysis_weight", path, task=task)
+    weight_path = call("resolve_analysis_weight", path, task=task, training_service=training_service)
+    return inspect_cached(weight_path)
+
+
+def _inspect_file(weight_path: Path) -> dict[str, Any]:
     metadata, keys = call("_read_safetensors_header", weight_path)
     adapter_type, unsupported = call("_detect_adapter_type", keys, metadata)
     base_payload = call("_base_payload", weight_path, metadata, adapter_type, unsupported)
@@ -23,7 +32,7 @@ def inspect_weight(path: str, *, task: dict[str, Any] | None = None) -> dict[str
         adapter_type=adapter_type,
         unsupported=unsupported,
         base_payload=base_payload,
-        load_state=lambda: call("_load_safetensors_tensors", weight_path),
+        load_state=lambda: open_tensors(weight_path),
     )
 
 
@@ -58,47 +67,34 @@ def _inspect_loaded_weight(
     base_payload: dict[str, Any],
     load_state: Any,
 ) -> dict[str, Any]:
-    if unsupported.get("unsupported"):
-        return {
-            **base_payload,
-            "summary": call("_empty_summary"),
-            "layers": [],
-            "component_summary": [],
-            "block_summary": [],
-            "style_top20": [],
-            "character_top20": [],
-            "heatmap": call("_empty_heatmap"),
-        }
-
-    state = load_state()
-    try:
-        layer_rows = call("_compute_layers", state, adapter_type, metadata)
-    finally:
-        state.clear()
-    if not layer_rows:
-        return {
-            **base_payload,
-            "unsupported": {
+    layer_rows = []
+    if not unsupported.get("unsupported"):
+        source = load_state()
+        with (nullcontext(source) if isinstance(source, Mapping) else source) as state:
+            layer_rows = call("_compute_layers", state, adapter_type, metadata)
+        if not layer_rows:
+            base_payload["unsupported"] = {
                 "unsupported": True,
                 "reason": "没有找到可重建 ΔW 的 LoRA / LoHa / LoKr 层。",
-            },
-            "summary": call("_empty_summary"),
-            "layers": [],
-            "component_summary": [],
-            "block_summary": [],
-            "style_top20": [],
-            "character_top20": [],
-            "heatmap": call("_empty_heatmap"),
-        }
+            }
 
     layers = call("_finalize_layer_contributions", layer_rows)
+    topology = resolve_topology(metadata, (layer["name"] for layer in layers))
+    valid = [layer for layer in layers if layer["status"] in {"valid", "zero"}]
+    branches = {layer["branch"] for layer in valid} & {"llm_adapter", "refiner"}
     return {
         **base_payload,
+        "schema_version": SCHEMA_VERSION,
+        "model_family": topology.family,
+        "architecture": topology.architecture,
+        "export_safe_metadata": export_safe_metadata(metadata),
+        "diagnostics": diagnostics(layers),
         "summary": call("_summary", file_name, adapter_type, metadata, layers),
         "layers": layers,
-        "component_summary": call("_component_summary", layers),
-        "block_summary": call("_block_summary", layers),
-        "style_top20": call("_top_candidates", layers, kind="style"),
-        "character_top20": call("_top_candidates", layers, kind="character"),
-        "heatmap": call("_heatmap", layers),
+        "component_summary": call("_component_summary", valid),
+        "block_summary": call("_block_summary", valid),
+        "style_top20": call("_top_candidates", valid, kind="style"),
+        "character_top20": call("_top_candidates", valid, kind="character"),
+        "heatmap": call("_heatmap", valid) if layers else call("_empty_heatmap"),
+        "branch_heatmaps": {branch: call("_heatmap", valid, branch=branch) for branch in sorted(branches)},
     }

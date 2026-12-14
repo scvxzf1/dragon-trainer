@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from web.services.weight_analysis.constants import (
+    FACTOR_SUFFIXES,
     MAX_METADATA_ITEMS,
     UNSUPPORTED_KEY_FRAGMENTS,
     UNSUPPORTED_SPEC_TOKENS,
@@ -20,12 +21,9 @@ def _detect_adapter_type(keys: list[str], metadata: Mapping[str, str]) -> tuple[
     unsupported_reason = _unsupported_reason(lowered_keys, metadata, meta_spec)
     if unsupported_reason:
         return _label_from_meta_or_keys(lowered_keys, meta_spec), {"unsupported": True, "reason": unsupported_reason}
-    if any(key.endswith(".hada_w1_a") or key.endswith(".hada_w2_a") for key in lowered_keys) or meta_spec == "loha":
-        return "LoHa", {"unsupported": False, "reason": ""}
-    if any(key.endswith(".lokr_w1") or key.endswith(".lokr_w2") for key in lowered_keys) or meta_spec == "lokr":
-        return "LoKr", {"unsupported": False, "reason": ""}
-    if any(key.endswith(".lora_down.weight") or key.endswith(".lora_up.weight") for key in lowered_keys):
-        return "LoRA", {"unsupported": False, "reason": ""}
+    for adapter, suffixes in FACTOR_SUFFIXES.items():
+        if any(key.endswith(suffixes) for key in lowered_keys):
+            return adapter, {"unsupported": False, "reason": ""}
     return "Unknown", {"unsupported": True, "reason": "未识别为第一版支持的 LoRA / LoHa / LoKr 权重结构。"}
 
 

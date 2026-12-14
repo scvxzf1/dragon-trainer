@@ -11,6 +11,8 @@ from web.services import path_safety, preview_service, settings_service
 from web.services.weight_analysis.constants import MAX_ANALYSIS_WEIGHT_LIMIT, WEIGHT_EXTS
 from web.services.weight_analysis.context import get
 
+TASK_SCAN_LIMIT = 160
+
 
 def _root() -> Path:
     """Prefer facade.ROOT so tests can monkeypatch weight_analysis_service.ROOT."""
@@ -35,12 +37,14 @@ def list_analysis_weights(
 
     limit = max(1, min(int(limit or MAX_ANALYSIS_WEIGHT_LIMIT), MAX_ANALYSIS_WEIGHT_LIMIT))
     if task:
+        if task.get("output_dir") and not _task_output_dir(task):
+            raise ValueError("训练输出目录不合法")
         payload = preview_service.list_training_weights(
             task,
             allow_latest_fallback=allow_latest_fallback,
         )
         weights = [
-            _analysis_weight_meta(item)
+            _analysis_weight_meta(item, task)
             for item in payload.get("weights", [])[:limit]
             if isinstance(item, dict)
         ]
@@ -51,6 +55,9 @@ def list_analysis_weights(
             "count": len(weights),
             "total": payload.get("total", len(weights)),
             "task_count": payload.get("task_count", 0),
+            "scanned_task_count": 1,
+            "total_tasks_available": 1,
+            "truncated": payload.get("total", len(weights)) > len(weights) or bool(payload.get("next_offset")),
             "weights": weights,
             "message": payload.get("message", ""),
             "analysis_note": "只读取 .safetensors 静态权重，不加载模型、不跑图、不占用 GPU。",
@@ -59,24 +66,27 @@ def list_analysis_weights(
     weights_by_path: dict[str, dict[str, Any]] = {}
     directories: list[str] = []
     errors: list[str] = []
+    tasks = _analysis_source_tasks(training_service, include_archived=include_archived)
+    scanned = tasks[:TASK_SCAN_LIMIT]
+    truncated = len(tasks) >= TASK_SCAN_LIMIT
 
     def add_listing(payload: Mapping[str, Any], *, source_task: dict[str, Any] | None = None) -> None:
+        nonlocal truncated
         directory = str(payload.get("directory") or "")
         if directory and directory not in directories:
             directories.append(directory)
-        source_meta = _source_task_meta(source_task) if source_task else {}
-        for item in payload.get("weights") or []:
+        items = payload.get("weights") or []
+        truncated |= bool(payload.get("next_offset")) or payload.get("total", len(items)) > len(items)
+        for item in items:
             if not isinstance(item, dict):
                 continue
-            meta = _analysis_weight_meta(item)
-            if source_meta:
-                meta["source_task"] = source_meta
-                meta["scope_label"] = meta.get("scope_label") or source_meta.get("label", "")
+            meta = _analysis_weight_meta(item, source_task)
             key = str(meta.get("abs_path") or meta.get("file") or meta.get("name") or "")
             if not key:
                 continue
             prev = weights_by_path.get(key)
-            if prev is None or float(meta.get("mtime") or 0) > float(prev.get("mtime") or 0):
+            if (prev is None or (meta["task_id"] and not prev["task_id"])
+                    or float(meta["mtime"] or 0) > float(prev["mtime"] or 0)):
                 weights_by_path[key] = meta
 
     try:
@@ -84,7 +94,7 @@ def list_analysis_weights(
     except Exception as exc:  # 仅影响下拉候选，不影响手填路径分析。
         errors.append(str(exc))
 
-    for source_task in _analysis_source_tasks(training_service, include_archived=include_archived):
+    for source_task in scanned:
         try:
             add_listing(
                 preview_service.list_training_weights(source_task, allow_latest_fallback=False),
@@ -107,6 +117,9 @@ def list_analysis_weights(
         "count": len(weights),
         "total": len(weights_by_path),
         "task_count": sum(1 for item in weights if item.get("source_task")),
+        "scanned_task_count": len(scanned),
+        "total_tasks_available": len(tasks),
+        "truncated": truncated or len(weights_by_path) > limit,
         "weights": weights,
         "message": "" if weights else "未找到可分析权重文件",
         "errors": errors[:8],
@@ -114,9 +127,12 @@ def list_analysis_weights(
     }
 
 
-def resolve_analysis_weight(value: str, *, task: dict[str, Any] | None = None) -> Path:
+def resolve_analysis_weight(value: str, *, task: dict[str, Any] | None = None, training_service: Any = None) -> Path:
     """Resolve analysis weight path via shared path_safety allowlist policy."""
-    allowed = _allowed_weight_dirs(task=task)
+    if task or training_service is None:
+        allowed = _allowed_weight_dirs(task=task)
+    else:
+        allowed = _allowed_weight_dirs(training_service=training_service)
     try:
         resolved = path_safety.resolve_allowed_file(
             value,
@@ -149,7 +165,7 @@ def _analysis_source_tasks(training_service: Any | None, *, include_archived: bo
         return []
     tasks: list[dict[str, Any]] = []
     current_output_dir = str(getattr(training_service, "current_output_dir", "") or "").strip()
-    if current_output_dir:
+    if current_output_dir and getattr(training_service, "current_job", "training") == "training":
         tasks.append(
             {
                 "id": str(getattr(training_service, "current_task_id", "") or "current"),
@@ -161,7 +177,7 @@ def _analysis_source_tasks(training_service: Any | None, *, include_archived: bo
             }
         )
     try:
-        history = training_service.list_history_tasks(include_archived=include_archived, limit=160)
+        history = training_service.list_history_tasks(include_archived=include_archived, limit=0)
     except Exception:
         history = []
     for item in history or []:
@@ -173,6 +189,8 @@ def _analysis_source_tasks(training_service: Any | None, *, include_archived: bo
     deduped: list[dict[str, Any]] = []
     seen: set[str] = set()
     for item in tasks:
+        if not _task_output_dir(item):
+            continue
         key = str(item.get("id") or item.get("output_dir") or "")
         if key in seen:
             continue
@@ -193,14 +211,17 @@ def _source_task_meta(task: dict[str, Any] | None) -> dict[str, Any]:
     }
 
 
-def _analysis_weight_meta(item: Mapping[str, Any]) -> dict[str, Any]:
+def _analysis_weight_meta(item: Mapping[str, Any], task: dict[str, Any] | None = None) -> dict[str, Any]:
+    source = _source_task_meta(task) if task else item.get("source_task") or {}
     return {
+        "task_id": str(source.get("id") or ""),
+        **({"source_task": source} if source else {}),
         "file": item.get("file", ""),
         "abs_path": item.get("abs_path", ""),
         "name": item.get("name", ""),
         "kind": item.get("kind", ""),
         "scope": item.get("scope", ""),
-        "scope_label": item.get("scope_label", ""),
+        "scope_label": item.get("scope_label") or source.get("label", ""),
         "epoch": item.get("epoch"),
         "steps": item.get("steps"),
         "mtime": item.get("mtime"),
@@ -210,17 +231,31 @@ def _analysis_weight_meta(item: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
-def _allowed_weight_dirs(task: dict[str, Any] | None = None) -> list[Path]:
+def _task_output_dir(task: Mapping[str, Any]) -> Path | None:
+    value = str(task.get("output_dir") or "").strip()
+    if task.get("job", "training") != "training" or not value or path_safety.contains_parent_ref(value):
+        return None
+    try:
+        directory = path_safety.resolve_display_path(value, root=_root())
+        if directory and directory != directory.parent and directory != _root().resolve():
+            return directory
+    except (ValueError, OSError):
+        return None
+    return None
+
+
+def _allowed_weight_dirs(task: dict[str, Any] | None = None, *, training_service: Any = None) -> list[Path]:
     try:
         settings = preview_service.get_preview_settings()
     except Exception:
         settings = {}
-    return path_safety.allowed_weight_dirs(
+    allowed = path_safety.allowed_weight_dirs(
         root=_root(),
         output_root=settings_service.resolve_output_root(),
-        task=task,
         training_dirs=path_safety.training_dirs_from_preview_settings(settings),
     )
+    tasks = [task] if task else _analysis_source_tasks(training_service, include_archived=True)
+    return path_safety.unique_resolved_dirs([*allowed, *(_task_output_dir(item) for item in tasks)])
 
 
 def _is_under_allowed_weight_dir(path: Path, *, task: dict[str, Any] | None = None) -> bool:
