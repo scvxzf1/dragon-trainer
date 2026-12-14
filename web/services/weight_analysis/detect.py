@@ -15,12 +15,28 @@ from web.services.weight_analysis.constants import (
 from web.services.weight_analysis.context import call
 
 
-def _detect_adapter_type(keys: list[str], metadata: Mapping[str, str]) -> tuple[str, dict[str, Any]]:
+def _moe_metadata(metadata: Mapping[str, str]) -> bool:
+    return (
+        any(str(metadata.get(key) or "").strip().lower() not in {"", "false", "none", "0"}
+            for key in ("ss_use_moe_style", "ss_router_source"))
+        or _truthy(metadata.get("ss_use_chimera_hydra"))
+        or any(key in metadata for key in ("ss_num_experts_content", "ss_num_experts_freq"))
+    )
+
+
+def _detect_adapter_type(keys: list[str], metadata: Mapping[str, str], filename: str = "") -> tuple[str, dict[str, Any]]:
     lowered_keys = [str(key).lower() for key in keys]
     meta_spec = str(metadata.get("ss_network_spec") or metadata.get("network_spec") or "").strip().lower()
     unsupported_reason = _unsupported_reason(lowered_keys, metadata, meta_spec)
+    if filename.lower().endswith("_moe.safetensors") and not unsupported_reason:
+        return "Hydra/Chimera", {"unsupported": True, "reason": "MoE 权重需要动态路由，无法还原完整 ΔW。"}
     if unsupported_reason:
-        return _label_from_meta_or_keys(lowered_keys, meta_spec), {"unsupported": True, "reason": unsupported_reason}
+        label = _label_from_meta_or_keys(lowered_keys, meta_spec)
+        if metadata.get("ss_adapter_variant", "").strip().lower() == "dora":
+            label = "DoRA"
+        elif label not in {"DoRA", "VeRA", "ReFT"} and _moe_metadata(metadata):
+            label = "Hydra/Chimera"
+        return label, {"unsupported": True, "reason": unsupported_reason}
     for adapter, suffixes in FACTOR_SUFFIXES.items():
         if any(key.endswith(suffixes) for key in lowered_keys):
             return adapter, {"unsupported": False, "reason": ""}
@@ -33,41 +49,37 @@ def _unsupported_reason(lowered_keys: list[str], metadata: Mapping[str, str], me
         meta_spec == "dora"
         or adapter_variant == "dora"
         or any(
-            key.endswith((".dora_scale", ".dora_magnitude"))
+            key.endswith((".dora_scale", ".dora_magnitude", ".dora_scale.weight"))
             for key in lowered_keys
         )
     ):
         return (
             "DoRA 需要底模权重才能还原幅度归一后的真实 ΔW，"
-            "静态分析页暂不做近似重建。"
+            "仅统计方向因子与 dora_scale 幅度。"
         )
     if any(token in meta_spec for token in UNSUPPORTED_SPEC_TOKENS):
         return "该权重疑似 Hydra / Chimera / FeRA / ReFT / VeRA 等结构，第一版暂不重建完整 ΔW。"
-    use_moe_style = str(metadata.get("ss_use_moe_style") or "").strip().lower()
-    if use_moe_style not in {"", "false", "none", "0"}:
-        return "该权重包含 MoE/Hydra 风格路由结构，第一版暂不支持完整 ΔW 解释。"
-    router_source = str(metadata.get("ss_router_source") or "").strip().lower()
-    if router_source not in {"", "false", "none", "0"}:
-        return "该权重包含 router 路由参数，第一版暂不支持完整 ΔW 解释。"
-    if _truthy(metadata.get("ss_use_chimera_hydra")):
-        return "该权重为 Chimera/Hydra 结构，第一版暂不支持完整 ΔW 解释。"
-    if any(key in metadata for key in ("ss_num_experts_content", "ss_num_experts_freq")):
-        return "该权重包含 Chimera 专家元数据，第一版暂不支持完整 ΔW 解释。"
-    if any(fragment in key for key in lowered_keys for fragment in UNSUPPORTED_KEY_FRAGMENTS):
+    if _moe_metadata(metadata):
+        return "该权重包含 MoE/Hydra 路由结构，无法静态重建完整 ΔW。"
+    if any(key.startswith("reft_") or ".reft." in key or "router" in key or "_moe" in key
+           or any(fragment in key for fragment in UNSUPPORTED_KEY_FRAGMENTS) for key in lowered_keys):
         return "该权重包含第一版暂不支持的专家、路由、ReFT 或 VeRA 参数。"
     return ""
 
 
 def _label_from_meta_or_keys(lowered_keys: list[str], meta_spec: str) -> str:
     if "dora" in meta_spec or any(
-        key.endswith((".dora_scale", ".dora_magnitude")) for key in lowered_keys
+        key.endswith((".dora_scale", ".dora_magnitude", ".dora_scale.weight")) for key in lowered_keys
     ):
         return "DoRA"
     if "vera" in meta_spec or any("vera_lambda_" in key for key in lowered_keys):
         return "VeRA"
-    if any(token in meta_spec for token in ("chimera", "hydra", "fera", "moe")):
+    if any(token in meta_spec for token in ("chimera", "hydra", "fera", "moe")) or any(
+        token in key for key in lowered_keys
+        for token in (".lora_ups.", ".lora_downs.", ".lora_up_weight", ".lora_down_weight", "router", "_moe")
+    ):
         return "Hydra/Chimera"
-    if "reft" in meta_spec or any(key.startswith("reft_") for key in lowered_keys):
+    if "reft" in meta_spec or any(key.startswith("reft_") or ".reft." in key for key in lowered_keys):
         return "ReFT"
     return meta_spec.upper() if meta_spec else "Unsupported"
 

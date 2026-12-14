@@ -10,6 +10,7 @@ from web.services.weight_analysis_service import (
     MAX_UPLOAD_WEIGHT_BYTES,
     compare_weight_sources,
     compare_weights,
+    generate_analysis_draft,
     inspect_weight,
     inspect_weight_bytes,
     list_analysis_weights,
@@ -24,6 +25,17 @@ def setup_analysis_routes(app: web.Application) -> None:
     app.router.add_post("/api/analysis/inspect-upload", handle_analysis_inspect_upload)
     app.router.add_post("/api/analysis/compare", handle_analysis_compare)
     app.router.add_post("/api/analysis/compare-upload", handle_analysis_compare_upload)
+    app.router.add_post("/api/analysis/draft", handle_analysis_draft)
+
+
+async def handle_analysis_draft(request: web.Request) -> web.Response:
+    try:
+        data = await request.json()
+        if not isinstance(data, dict):
+            raise ValueError("请求体必须为 JSON 对象")
+        return web.json_response(await asyncio.to_thread(generate_analysis_draft, data))
+    except ValueError as exc:
+        return web.json_response({"ok": False, "error": str(exc)}, status=400)
 
 
 async def handle_analysis_weights(request: web.Request) -> web.Response:
@@ -51,7 +63,8 @@ async def handle_analysis_inspect(request: web.Request) -> web.Response:
         async with _ANALYSIS_LIMIT:
             task = await asyncio.to_thread(_selected_history_task, request, str(data.get("task_id") or "").strip())
             payload = await asyncio.to_thread(
-                inspect_weight, path, task=task, training_service=request.app.get("training_service")
+                inspect_weight, path, task=task, training_service=request.app.get("training_service"),
+                mode=data.get("mode", "basic"),
             )
         return web.json_response(payload)
     except FileNotFoundError as exc:
@@ -63,23 +76,28 @@ async def handle_analysis_inspect(request: web.Request) -> web.Response:
 async def handle_analysis_inspect_upload(request: web.Request) -> web.Response:
     try:
         reader = await request.multipart()
-        part = await reader.next()
-        while part is not None and part.name != "file":
-            part = await reader.next()
-        if part is None:
+        data = None
+        mode = getattr(request, "query", {}).get("mode", "basic")
+        while (part := await reader.next()) is not None:
+            if part.name == "mode":
+                mode = await _form_text(part)
+            elif part.name == "file":
+                if data is not None:
+                    raise ValueError("只支持上传一个权重文件")
+                filename = str(part.filename or "uploaded.safetensors")
+                data = await _read_upload(part, MAX_UPLOAD_WEIGHT_BYTES)
+        if data is None:
             raise ValueError("没有收到权重文件")
-        filename = str(part.filename or "uploaded.safetensors")
-        data = await _read_upload(part, MAX_UPLOAD_WEIGHT_BYTES)
         async with _ANALYSIS_LIMIT:
-            return await asyncio.to_thread(_inspect_upload, data, filename)
+            return await asyncio.to_thread(_inspect_upload, data, filename, mode)
     except FileNotFoundError as exc:
         return web.json_response({"ok": False, "error": str(exc)}, status=404)
     except (ValueError, OSError) as exc:
         return web.json_response({"ok": False, "error": str(exc)}, status=400)
 
 
-def _inspect_upload(data: bytearray, filename: str) -> web.Response:
-    return web.json_response(inspect_weight_bytes(bytes(data), filename=filename))
+def _inspect_upload(data: bytearray, filename: str, mode: str) -> web.Response:
+    return web.json_response(inspect_weight_bytes(bytes(data), filename=filename, mode=mode))
 
 
 async def _read_upload(part, remaining: int) -> bytearray:
@@ -175,7 +193,7 @@ async def handle_analysis_compare_upload(request: web.Request) -> web.Response:
             right = await _form_source(request, fields, "b")
             payload = await asyncio.to_thread(
                 compare_weight_sources, left, right, training_service=request.app.get("training_service"),
-                mode=fields.get("mode", "basic"),
+                mode=fields.get("mode", getattr(request, "query", {}).get("mode", "basic")),
             )
         return web.json_response(payload)
     except FileNotFoundError as exc:

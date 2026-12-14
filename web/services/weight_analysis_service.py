@@ -20,6 +20,7 @@ from web.services.weight_analysis import paths as _wa_paths
 from web.services.weight_analysis import summary as _wa_summary
 from web.services.weight_analysis.compare import compare_weight_sources as compare_weight_sources
 from web.services.weight_analysis.compare import compare_weights as compare_weights
+from web.services.weight_analysis.drafts import generate_analysis_draft as generate_analysis_draft
 
 ROOT = _wa_constants.ROOT
 WEIGHT_EXTS = _wa_constants.WEIGHT_EXTS
