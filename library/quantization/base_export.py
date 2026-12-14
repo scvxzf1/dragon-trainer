@@ -242,3 +242,109 @@ def build_converter_argv(*, fmt: str, action: str, family: str, source: str | No
         flag = flags.get(name, "--" + name.replace("_", "-"))
         argv += [flag, str(value)]
     return argv
+
+
+def _source_stem(source: str | Path) -> str:
+    path = Path(source)
+    return path.name or "model" if path.is_dir() or path.suffix != ".safetensors" else path.stem
+
+
+def suggest_hessian_dirname(source: str | Path, *, family: str, mode: str) -> str:
+    if mode not in ("diag_h", "block_ldlq"):
+        raise ValueError(f"Unsupported Hessian mode: {mode!r}")
+    return f"{_source_stem(source)}_{family}_hessian_{mode}"
+
+
+def estimate_hessian_bytes(source_bytes: int, *, mode: str, filtered: bool = False) -> int:
+    if mode == "diag_h":
+        return max(16 * 1024 * 1024, int(source_bytes * 0.002))
+    if mode == "block_ldlq":
+        factor = 0.25 if filtered else 2.2
+        return max(512 * 1024 * 1024, int(source_bytes * factor))
+    raise ValueError(f"Unsupported Hessian mode: {mode!r}")
+
+
+def _validate_hessian_timesteps(raw: Any) -> str:
+    text = str(raw or "0.2,0.5,0.8").strip()
+    parts = [item.strip() for item in text.split(",") if item.strip()]
+    try:
+        values = [float(item) for item in parts]
+    except ValueError as exc:
+        raise ValueError("timesteps must be comma-separated floats") from exc
+    if not values or any(not 0.0 < val < 1.0 for val in values):
+        raise ValueError("all timesteps must be strictly between 0 and 1")
+    return ",".join(parts)
+
+
+def build_hessian_collector_argv(
+    *,
+    family: str,
+    source: str,
+    output_dir: str,
+    params: Mapping[str, Any] | None = None,
+) -> list[str]:
+    if family not in QTIP_RUNTIME_FAMILIES:
+        raise ValueError(f"Unsupported QTIP runtime family: {family!r}")
+    if not source or not output_dir:
+        raise ValueError("source and output_dir are required")
+    values = dict(params or {})
+    mode = str(values.get("mode") or "diag_h")
+    if mode not in ("diag_h", "block_ldlq"):
+        raise ValueError("mode must be 'diag_h' or 'block_ldlq'")
+    synthetic = bool(values.get("synthetic", False))
+    cache_dir = str(values.get("cache_dir") or "").strip() or None
+    if not synthetic and not cache_dir:
+        raise ValueError("cache_dir is required unless synthetic is enabled")
+    num_samples = values.get("num_samples", 12)
+    if type(num_samples) is not int or num_samples < 1:
+        raise ValueError("num_samples must be a positive integer")
+    timesteps = _validate_hessian_timesteps(values.get("timesteps", "0.2,0.5,0.8"))
+    scope = str(values.get("aqlora_scope") or "main-blocks")
+    if scope not in AQLORA_SCOPES:
+        raise ValueError(f"Unsupported aqlora_scope: {scope!r}")
+    bits = values.get("bits", 4)
+    if type(bits) is not int or bits not in (2, 3, 4):
+        raise ValueError("bits must be one of 2, 3, 4")
+    level = values.get("L")
+    if level is not None and (type(level) is not int or not bits <= level <= 12):
+        raise ValueError("L must satisfy bits <= L <= 12")
+    seq_len = values.get("seq_len", 256)
+    seed = values.get("seed", 0)
+    max_per_pass = values.get("max_modules_per_pass", 0)
+    if type(seq_len) is not int or seq_len < 1 or type(seed) is not int or type(max_per_pass) is not int or max_per_pass < 0:
+        raise ValueError("invalid seq_len, seed, or max_modules_per_pass")
+    device = str(values.get("device") or "cpu")
+    acc_device = str(values.get("acc_device") or device)
+    if not _device_valid(device) or not _device_valid(acc_device):
+        raise ValueError("invalid device or acc_device")
+    for key in ("threads", "interop_threads"):
+        t_val = values.get(key)
+        if t_val is not None and (type(t_val) is not int or t_val <= 0):
+            raise ValueError(f"{key} must be positive")
+    argv = [
+        "scripts/quantization/collect_qtip_hessian.py",
+        "--family", family, "--source", source, "--output-dir", output_dir,
+        "--mode", mode, "--num-samples", str(num_samples), "--timesteps", timesteps,
+        "--aqlora-scope", scope, "--bits", str(bits), "--seq-len", str(seq_len),
+        "--seed", str(seed), "--device", device, "--acc-device", acc_device, "--dtype", "bf16",
+    ]
+    if level is not None:
+        argv += ["--L", str(level)]
+    if max_per_pass > 0:
+        argv += ["--max-modules-per-pass", str(max_per_pass)]
+    if synthetic:
+        argv.append("--synthetic")
+    if cache_dir:
+        argv += ["--cache-dir", cache_dir]
+    module_filter = str(values.get("module_filter") or "").strip()
+    if module_filter:
+        argv += ["--module-filter", module_filter]
+    if values.get("threads") is not None:
+        argv += ["--threads", str(values["threads"])]
+    if values.get("interop_threads") is not None:
+        argv += ["--interop-threads", str(values["interop_threads"])]
+    if values.get("stream_blocks"):
+        argv.append("--stream-blocks")
+    if values.get("resume", True):
+        argv.append("--resume")
+    return argv

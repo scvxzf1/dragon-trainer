@@ -17,8 +17,11 @@ from aiohttp import web
 
 from library.quantization.base_export import (
     build_converter_argv,
+    build_hessian_collector_argv,
+    estimate_hessian_bytes,
     estimate_output_bytes,
     get_base_quant_catalog,
+    suggest_hessian_dirname,
     suggest_output_filename,
     validate_base_quant_request,
 )
@@ -80,6 +83,35 @@ class BaseQuantizeService:
                 "estimated_bytes": estimated, "free_bytes": free,
                 "enough_space": free >= max(256 * 1024 * 1024, int(estimated * 1.2)), "exists": output.exists()}
 
+    def suggest_hessian_dir(self, payload: dict[str, Any]) -> dict[str, Any]:
+        family = str(payload.get("family") or "")
+        mode = str(payload.get("mode") or "diag_h")
+        if mode not in ("diag_h", "block_ldlq"):
+            raise ValueError("Hessian mode 仅支持 diag_h 或 block_ldlq")
+        source = self._resolve_input(payload.get("source"), "source", optional=False)
+        assert source is not None
+        self._validate_source(source, "qtip_1mad", family)
+        filtered = bool(str(payload.get("module_filter") or "").strip())
+        output_dir = settings_service.resolve_output_root() / "qtip-hessian" / suggest_hessian_dirname(
+            source, family=family, mode=mode,
+        )
+        source_bytes = self._source_size(source)
+        estimated = estimate_hessian_bytes(source_bytes, mode=mode, filtered=filtered)
+        free = self._free_bytes(output_dir)
+        existing_files = len(list(output_dir.glob("*.safetensors"))) if output_dir.is_dir() else 0
+        floor = 512 * 1024 * 1024 if mode == "block_ldlq" else 64 * 1024 * 1024
+        return {
+            "ok": True,
+            "output_dir": str(output_dir),
+            "dirname": output_dir.name,
+            "source_bytes": source_bytes,
+            "estimated_bytes": estimated,
+            "free_bytes": free,
+            "enough_space": free >= max(floor, int(estimated * 1.1)),
+            "exists": output_dir.exists(),
+            "existing_files": existing_files,
+        }
+
     async def plan(self, payload: dict[str, Any]) -> dict[str, Any]:
         return await self._launch(payload, "plan")
 
@@ -88,6 +120,52 @@ class BaseQuantizeService:
 
     async def verify(self, payload: dict[str, Any]) -> dict[str, Any]:
         return await self._launch(payload, "verify")
+
+    async def collect_hessian(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if self.running:
+            raise RuntimeError("已有基座量化任务正在运行")
+        family = str(payload.get("family") or "")
+        source = self._resolve_input(payload.get("source"), "source", optional=False)
+        output_dir = self._resolve_input(payload.get("output_dir"), "output_dir", optional=False)
+        assert source is not None and output_dir is not None
+        self._validate_source(source, "qtip_1mad", family)
+        if output_dir == source:
+            raise ValueError("Hessian 输出目录不能与源路径相同")
+        if output_dir.exists() and not output_dir.is_dir():
+            raise ValueError("Hessian 输出路径已存在且不是目录")
+        raw_params = payload.get("params") if isinstance(payload.get("params"), dict) else {}
+        synthetic = bool(raw_params.get("synthetic", False))
+        cache_dir = None if synthetic else self._resolve_input(raw_params.get("cache_dir"), "cache_dir", optional=True)
+        if not synthetic and (cache_dir is None or not cache_dir.is_dir()):
+            raise ValueError("使用真实缓存采集时必须填写已存在的 cache_dir 目录")
+        params = {**raw_params, "cache_dir": str(cache_dir) if cache_dir else None}
+        argv = build_hessian_collector_argv(
+            family=family, source=str(source), output_dir=str(output_dir), params=params,
+        )
+        mode = str(params.get("mode") or "diag_h")
+        filtered = bool(str(params.get("module_filter") or "").strip())
+        estimated = estimate_hessian_bytes(self._source_size(source), mode=mode, filtered=filtered)
+        floor = 512 * 1024 * 1024 if mode == "block_ldlq" else 64 * 1024 * 1024
+        required = max(floor, estimated)
+        if self._free_bytes(output_dir) < required:
+            raise ValueError(f"Hessian 目录可用磁盘空间不足，至少建议预留 {required} 字节")
+        gpu_index = _parse_gpu_index(payload.get("gpu_index"))
+        cpu_priority = _parse_cpu_priority(payload.get("cpu_priority"))
+        using_gpu = any(str(params.get(k, "")).startswith("cuda") for k in ("device", "acc_device"))
+        if using_gpu:
+            busy, reason = self._gpu_busy_status()
+            if busy:
+                raise RuntimeError(reason or "GPU 正忙，请等待当前任务完成")
+        job_dir = settings_service.resolve_output_root() / ".base-quantize" / "reports" / uuid.uuid4().hex
+        job_dir.mkdir(parents=True, exist_ok=True)
+        return await self._spawn_tracked_process(
+            action="collect_hessian", fmt="qtip_1mad", family=family, argv=argv,
+            proc_env=self._subprocess_env(gpu_index=gpu_index, using_gpu=using_gpu, threads=params.get("threads")),
+            cpu_priority=cpu_priority, job_dir=job_dir, report_path=None,
+            last_request={"format": "qtip_1mad", "family": family, "source": str(source),
+                          "output": str(output_dir), "params": params, "gpu_index": gpu_index,
+                          "cpu_priority": cpu_priority, "auto_verify": False},
+        )
 
     async def _launch(self, payload: dict[str, Any], action: str) -> dict[str, Any]:
         if self.running:
@@ -121,6 +199,31 @@ class BaseQuantizeService:
         proc_env = self._subprocess_env(
             gpu_index=gpu_index, using_gpu=using_gpu, threads=params.get("threads"),
         )
+        return await self._spawn_tracked_process(
+            action=action, fmt=fmt, family=family, argv=argv, proc_env=proc_env,
+            cpu_priority=cpu_priority, job_dir=job_dir,
+            report_path=report_path if action == "plan" else None,
+            last_request={"format": fmt, "family": family, "source": str(source) if source else None,
+                          "output": str(output) if output else None, "params": params,
+                          "gpu_index": gpu_index, "cpu_priority": cpu_priority,
+                          "auto_verify": bool(payload.get("auto_verify"))},
+            auto_verify=bool(payload.get("auto_verify")),
+        )
+
+    async def _spawn_tracked_process(
+        self,
+        *,
+        action: str,
+        fmt: str,
+        family: str,
+        argv: list[str],
+        proc_env: dict[str, str],
+        cpu_priority: str,
+        job_dir: Path,
+        report_path: Path | None,
+        last_request: dict[str, Any],
+        auto_verify: bool = False,
+    ) -> dict[str, Any]:
         exec_kwargs: dict[str, Any] = {
             "cwd": str(self.root), "env": proc_env,
             "stdout": asyncio.subprocess.PIPE, "stderr": asyncio.subprocess.STDOUT,
@@ -141,13 +244,12 @@ class BaseQuantizeService:
         self.started_at, self.finished_at = time.time(), None
         self.logs.clear()
         self.plan_report = self.result = self.verify_result = None
-        self.last_request = {"format": fmt, "family": family, "source": str(source) if source else None,
-                             "output": str(output) if output else None, "params": params,
-                             "gpu_index": gpu_index, "cpu_priority": cpu_priority,
-                             "auto_verify": bool(payload.get("auto_verify"))}
+        self.last_request = last_request
         self._stop_requested = False
-        self._job_dir, self._report_path = job_dir, report_path if action == "plan" else None
-        self._monitor_task = asyncio.create_task(self._monitor(action, argv, params, bool(payload.get("auto_verify"))))
+        self._job_dir, self._report_path = job_dir, report_path
+        self._monitor_task = asyncio.create_task(
+            self._monitor(action, argv, last_request.get("params") or {}, auto_verify)
+        )
         return self.get_status_snapshot()
 
     def _normalize_payload(self, payload: dict[str, Any], *, action: str, need_source: bool) -> tuple[str, str, Path | None, dict[str, Any], Path | None]:

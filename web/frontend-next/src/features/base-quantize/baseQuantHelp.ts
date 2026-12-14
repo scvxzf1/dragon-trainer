@@ -8,6 +8,7 @@ export type BaseQuantHelpKey =
   | "L"
   | "encoder_mode"
   | "hessian_dir"
+  | "hessian_collect"
   | "keep_bf16_ratio"
   | "policy"
   | "aqlora_scope"
@@ -88,7 +89,12 @@ export const BASE_QUANT_HELP: Record<BaseQuantHelpKey, BaseQuantHelpContent> = {
   },
   hessian_dir: {
     summary: "存放离线采集好的激活旋转域 Hessian 侧车文件（*.safetensors）的目录。",
-    recommendation: "先通过 `python tasks.py collect-qtip-hessian` 采集，再在此处填入相同输出目录。",
+    recommendation: "可填入已有 Hessian 目录，或直接点击右侧「自动建议目录」+「在线采集 Hessian」在网页内生成。",
+  },
+  hessian_collect: {
+    summary: "直接调用后端 collect_qtip_hessian 采集激活二阶矩；自动沿用页面所选 GPU 与 CPU 资源配置，并在右侧任务状态实时输出逐样本日志。",
+    recommendation: "有预处理数据集缓存优先选「真实缓存目录」；快速测试可先用「合成探针 (--synthetic)」。20 GiB 显卡采大模型时建议保持勾选「分块流式 (--stream-blocks)」。",
+    note: "开启「断点续传 (--resume)」可在中断后接着采未完成层；block_ldlq 会为每层写入 FP64 方阵（体积较大，可设每轮模块上限并留意磁盘剩余空间）。",
   },
   keep_bf16_ratio: {
     summary: "按 AQLoRA 敏感度评分保留为原始 BF16 精度的模块预算比例，防止关键注意力/输出层崩坏。",

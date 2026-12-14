@@ -43,7 +43,7 @@ export type BaseQuantCatalogResponse = {
 
 export type BaseQuantHistoryEntry = {
   id: string;
-  action: "plan" | "convert" | "verify";
+  action: "plan" | "convert" | "verify" | "collect_hessian";
   format: QuantizeFormat;
   family: string;
   source: string;
@@ -58,7 +58,7 @@ export type BaseQuantStatusResponse = {
   ok: boolean;
   status: "idle" | "running" | "completed" | "failed" | "stopped";
   running: boolean;
-  action: "plan" | "convert" | "verify" | null;
+  action: "plan" | "convert" | "verify" | "collect_hessian" | null;
   format: QuantizeFormat | null;
   family: string | null;
   error: string | null;
@@ -82,6 +82,53 @@ export type QuantizeRequest = {
   params: Record<string, unknown>;
   gpu_index?: number | null;
   cpu_priority?: CpuPriority;
+};
+
+export type SuggestHessianRequest = {
+  family: string;
+  source: string;
+  mode: "diag_h" | "block_ldlq";
+  module_filter?: string;
+};
+
+export type SuggestHessianResponse = {
+  ok: boolean;
+  output_dir: string;
+  dirname: string;
+  source_bytes: number;
+  estimated_bytes: number;
+  free_bytes: number;
+  enough_space: boolean;
+  exists: boolean;
+  existing_files: number;
+};
+
+export type CollectHessianRequest = {
+  family: string;
+  source: string;
+  output_dir: string;
+  gpu_index?: number | null;
+  cpu_priority?: CpuPriority;
+  params: {
+    mode: "diag_h" | "block_ldlq";
+    synthetic: boolean;
+    cache_dir?: string;
+    num_samples: number;
+    timesteps: string;
+    aqlora_scope: string;
+    bits: number;
+    L?: number | null;
+    seq_len: number;
+    seed: number;
+    max_modules_per_pass: number;
+    module_filter?: string;
+    device: string;
+    acc_device: string;
+    stream_blocks: boolean;
+    resume: boolean;
+    threads?: number | null;
+    interop_threads?: number | null;
+  };
 };
 
 export type SuggestOutputResponse = {
@@ -113,6 +160,18 @@ export const fetchQuantizeModelConfigs = (signal?: AbortSignal) =>
 
 export const suggestQuantizeOutput = (payload: QuantizeRequest) =>
   apiRequest<SuggestOutputResponse>("/api/base-quantize/suggest-output", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+
+export const suggestHessianDir = (payload: SuggestHessianRequest) =>
+  apiRequest<SuggestHessianResponse>("/api/base-quantize/suggest-hessian", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+
+export const collectHessian = (payload: CollectHessianRequest) =>
+  apiRequest<BaseQuantStatusResponse>("/api/base-quantize/collect-hessian", {
     method: "POST",
     body: JSON.stringify(payload),
   });

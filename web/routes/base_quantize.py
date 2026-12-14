@@ -9,8 +9,10 @@ def setup_base_quantize_routes(app: web.Application) -> None:
     app.router.add_get("/api/base-quantize/catalog", handle_catalog)
     app.router.add_get("/api/base-quantize/status", handle_status)
     app.router.add_post("/api/base-quantize/suggest-output", handle_suggest_output)
+    app.router.add_post("/api/base-quantize/suggest-hessian", handle_suggest_hessian)
     app.router.add_post("/api/base-quantize/plan", handle_plan)
     app.router.add_post("/api/base-quantize/start", handle_start)
+    app.router.add_post("/api/base-quantize/collect-hessian", handle_collect_hessian)
     app.router.add_post("/api/base-quantize/verify", handle_verify)
     app.router.add_post("/api/base-quantize/stop", handle_stop)
 
@@ -37,12 +39,20 @@ async def handle_suggest_output(request: web.Request) -> web.Response:
     return await _invoke(request, "suggest_output")
 
 
+async def handle_suggest_hessian(request: web.Request) -> web.Response:
+    return await _invoke(request, "suggest_hessian_dir")
+
+
 async def handle_plan(request: web.Request) -> web.Response:
     return await _invoke(request, "plan")
 
 
 async def handle_start(request: web.Request) -> web.Response:
     return await _invoke(request, "start")
+
+
+async def handle_collect_hessian(request: web.Request) -> web.Response:
+    return await _invoke(request, "collect_hessian")
 
 
 async def handle_verify(request: web.Request) -> web.Response:

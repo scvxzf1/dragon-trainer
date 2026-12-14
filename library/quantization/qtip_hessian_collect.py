@@ -5,6 +5,7 @@ from contextlib import contextmanager
 import fnmatch
 from pathlib import Path
 import re
+import sys
 from typing import Any, Iterable
 
 import numpy as np
@@ -197,6 +198,10 @@ def _move_text(text: Any, family: str, device: str | torch.device, dtype: torch.
     return hiddens.to(device=device, dtype=dtype), mask.to(device=device, dtype=torch.bool)
 
 
+def _log_progress(message: str) -> None:
+    print(f"[qtip-hessian] {message}", file=sys.stderr, flush=True)
+
+
 def _collect_chunk(
     model: torch.nn.Module,
     family: str,
@@ -211,6 +216,8 @@ def _collect_chunk(
     dtype: torch.dtype,
     seed: int,
     files: dict[str, Path],
+    pass_index: int = 1,
+    total_passes: int = 1,
 ) -> None:
     accumulators = {}
     handles = []
@@ -242,6 +249,9 @@ def _collect_chunk(
                     _family_forward(
                         family, model, (1.0 - timestep) * x0 + timestep * noise, text, sigma
                     )
+                _log_progress(
+                    f"pass {pass_index}/{total_passes} sample {sample_index + 1}/{len(samples)} done"
+                )
         for name, accumulator in accumulators.items():
             diag, full = accumulator.finalize()
             save_qtip_hessian(
@@ -380,12 +390,22 @@ def collect_qtip_hessian(
         samples = _prepare_samples(model, family, latent_files, num_samples, dtype, seed)
         sample_count = len(samples)
         chunk_size = max_modules_per_pass or len(pending)
+        total_passes = (len(pending) + chunk_size - 1) // chunk_size
+        _log_progress(
+            f"family={family} mode={mode} pending={len(pending)} skipped={len(skipped)} "
+            f"samples={sample_count} passes={total_passes} device={device} stream_blocks={bool(stream_blocks)}"
+        )
+        done = 0
         with _prepare_model_device(model, family, device, dtype, stream_blocks):
-            for start in range(0, len(pending), chunk_size):
+            for pass_index, start in enumerate(range(0, len(pending), chunk_size), start=1):
+                chunk = pending[start : start + chunk_size]
                 _collect_chunk(
-                    model, family, pending[start : start + chunk_size], samples, steps, qcfg, mode,
+                    model, family, chunk, samples, steps, qcfg, mode,
                     device=device, acc_device=acc_device, dtype=dtype, seed=seed, files=files,
+                    pass_index=pass_index, total_passes=total_passes,
                 )
+                done += len(chunk)
+                _log_progress(f"pass {pass_index}/{total_passes} saved {len(chunk)} modules ({done}/{len(pending)})")
     return {
         "family": family,
         "output_dir": str(output_path),

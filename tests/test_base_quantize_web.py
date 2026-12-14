@@ -340,3 +340,87 @@ async def test_gpu_isolation_and_cpu_resource_controls(tmp_path, monkeypatch):
         await _wait_idle(app)
         assert "CUDA_VISIBLE_DEVICES" not in captured[1]["env"] or captured[1]["env"]["CUDA_VISIBLE_DEVICES"] == service_module.os.environ.get("CUDA_VISIBLE_DEVICES")
         assert captured[1]["preexec_fn"] is None
+
+
+@_async_test
+async def test_suggest_and_collect_hessian_routes(tmp_path, monkeypatch):
+    monkeypatch.setattr(service_module.settings_service, "resolve_output_root", lambda: tmp_path)
+    monkeypatch.setattr(service_module, "resolve_web_python_executable", lambda root=None: "python")
+    captured = []
+
+    async def fake_exec(*args, **kwargs):
+        captured.append({"args": args, "env": kwargs.get("env", {}), "preexec_fn": kwargs.get("preexec_fn")})
+        return _Process(["[qtip-hessian] pass 1/1 sample 1/2 done", '{"collected":4,"skipped":0,"total_modules":4,"num_samples":2,"mode":"diag_h","stream_blocks":true}'])
+
+    monkeypatch.setattr(service_module.asyncio, "create_subprocess_exec", fake_exec)
+    app = _app(tmp_path)
+    async with TestClient(TestServer(app)) as client:
+        source = _source(tmp_path)
+        suggest = await client.post(
+            "/api/base-quantize/suggest-hessian",
+            json={"family": "krea2_raw", "source": str(source), "mode": "diag_h"},
+        )
+        assert suggest.status == 200
+        suggest_body = await suggest.json()
+        assert suggest_body["dirname"] == "model_krea2_raw_hessian_diag_h"
+        assert suggest_body["enough_space"] is True
+
+        app["training_service"] = SimpleNamespace(status="running")
+        busy = await client.post(
+            "/api/base-quantize/collect-hessian",
+            json={
+                "family": "krea2_raw",
+                "source": str(source),
+                "output_dir": suggest_body["output_dir"],
+                "params": {"mode": "diag_h", "synthetic": True, "device": "cuda", "acc_device": "cuda"},
+            },
+        )
+        assert busy.status == 409
+        app["training_service"] = None
+
+        monkeypatch.setattr(service_module.shutil, "disk_usage", lambda _p: SimpleNamespace(free=1))
+        low_disk = await client.post(
+            "/api/base-quantize/collect-hessian",
+            json={
+                "family": "krea2_raw",
+                "source": str(source),
+                "output_dir": suggest_body["output_dir"],
+                "params": {"mode": "diag_h", "synthetic": True, "device": "cpu", "acc_device": "cpu"},
+            },
+        )
+        assert low_disk.status == 400
+        monkeypatch.setattr(service_module.shutil, "disk_usage", lambda _p: SimpleNamespace(free=10**12))
+
+        started = await client.post(
+            "/api/base-quantize/collect-hessian",
+            json={
+                "family": "krea2_raw",
+                "source": str(source),
+                "output_dir": suggest_body["output_dir"],
+                "gpu_index": 1,
+                "cpu_priority": "low",
+                "params": {
+                    "mode": "diag_h",
+                    "synthetic": True,
+                    "num_samples": 2,
+                    "timesteps": "0.5",
+                    "device": "cuda",
+                    "acc_device": "cuda",
+                    "stream_blocks": True,
+                    "resume": True,
+                    "threads": 4,
+                    "interop_threads": 1,
+                },
+            },
+        )
+        assert started.status == 200
+        await _wait_idle(app)
+        status = await (await client.get("/api/base-quantize/status")).json()
+        assert status["status"] == "completed"
+        assert status["action"] == "collect_hessian"
+        assert status["result"]["collected"] == 4
+        assert status["history"][0]["action"] == "collect_hessian"
+        assert captured[0]["env"]["CUDA_VISIBLE_DEVICES"] == "1"
+        assert captured[0]["env"]["OMP_NUM_THREADS"] == "4"
+        assert callable(captured[0]["preexec_fn"])
+        assert "--stream-blocks" in captured[0]["args"] and "--synthetic" in captured[0]["args"]

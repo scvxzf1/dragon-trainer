@@ -330,12 +330,28 @@ def test_collect_cli_validation_and_dry_run(tmp_path, monkeypatch, capsys):
     cli.main([
         "--family", "krea2_raw", "--source", str(src_file), "--output-dir", str(tmp_path / "out"),
         "--synthetic", "--dry-run", "--module-filter", "blocks.0.a,blocks.0.b",
+        "--threads", "2", "--interop-threads", "1",
         "--stream-blocks", "--report-json", str(report_path),
     ])
-    stdout_payload = json.loads(capsys.readouterr().out)
+    captured_io = capsys.readouterr()
+    stdout_payload = json.loads(captured_io.out)
     assert stdout_payload["module_names"] == ["blocks.0.a", "blocks.0.b"]
     assert stdout_payload["stream_blocks"] is True
     assert json.loads(report_path.read_text(encoding="utf-8")) == stdout_payload
+
+    out_live = tmp_path / "live_progress"
+    real_krea = _real_tiny_model("krea2_raw")
+    real_src = tmp_path / "krea_real_tiny.safetensors"
+    save_file(real_krea.state_dict(), str(real_src))
+    monkeypatch.setattr(cli, "_load_source_model", lambda *_args: real_krea)
+    cli.main([
+        "--family", "krea2_raw", "--source", str(real_src), "--output-dir", str(out_live),
+        "--synthetic", "--num-samples", "1", "--timesteps", "0.5", "--seq-len", "64",
+        "--module-filter", "blocks.0.attn.wq",
+    ])
+    live_io = capsys.readouterr()
+    assert json.loads(live_io.out)["collected"] == 1
+    assert "[qtip-hessian] pass 1/1 saved 1 modules (1/1)" in live_io.err
 
 
 def test_stream_blocks_hook_lifecycle_and_error_cleanup(monkeypatch):

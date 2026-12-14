@@ -197,6 +197,36 @@ function setup(options: { initialRunning?: boolean; asyncLifecycle?: boolean } =
           exists: false,
         });
       }
+      if (url.endsWith("/suggest-hessian")) {
+        return jsonResponse({
+          ok: true,
+          output_dir: "/output/qtip-hessian/krea_hessian_diag_h",
+          dirname: "krea_hessian_diag_h",
+          source_bytes: 1000,
+          estimated_bytes: 16 * 1024 * 1024,
+          free_bytes: 20 * 1024 * 1024 * 1024,
+          enough_space: true,
+          exists: false,
+          existing_files: 0,
+        });
+      }
+      if (url.endsWith("/collect-hessian")) {
+        currentStatus = {
+          ...idle,
+          status: "completed",
+          action: "collect_hessian",
+          result: {
+            collected: 8,
+            skipped: 2,
+            total_modules: 10,
+            num_samples: 12,
+            mode: "diag_h",
+            stream_blocks: true,
+          },
+          logs: ["[qtip-hessian] pass 1/1 saved 8 modules (8/8)"],
+        };
+        return jsonResponse(currentStatus);
+      }
       if (url.endsWith("/plan")) {
         if (asyncLifecycle) {
           statusPollCount = 0;
@@ -386,4 +416,41 @@ it("selects GPU, configures CPU quantization resources, and toggles field help p
 
   await user.click(screen.getByRole("button", { name: "刷新 GPU 列表" }));
   await waitFor(() => expect(calls.some(({ url }) => url === "/api/training/gpus?refresh=1")).toBe(true));
+});
+
+it("suggests Hessian directory and runs inline Hessian collection", async () => {
+  localStorage.removeItem("dragon-next.base-quantize-gpu.v1");
+  const calls = setup({ asyncLifecycle: false });
+  await screen.findByLabelText("量化格式");
+  const user = userEvent.setup();
+
+  await screen.findByRole("radio", { name: "GPU 1 · RTX 3090" });
+  await user.type(screen.getByLabelText("DiT 源路径"), "/models/krea.safetensors");
+  await user.click(screen.getByRole("button", { name: "2-bit Diag-H 探索" }));
+
+  await user.click(screen.getByRole("button", { name: "自动建议目录" }));
+  await waitFor(() =>
+    expect(screen.getByLabelText("Hessian 目录（必填）")).toHaveValue("/output/qtip-hessian/krea_hessian_diag_h"),
+  );
+
+  await user.click(screen.getByRole("button", { name: "在线采集 Hessian" }));
+  await user.selectOptions(screen.getByLabelText("校准来源"), "synthetic");
+  await user.click(screen.getByRole("button", { name: "开始采集 Hessian" }));
+
+  expect(await screen.findByRole("heading", { name: "Hessian 采集结果" })).toBeInTheDocument();
+  const statusPanel = document.querySelector('[data-tour="base-quantize-status"]') as HTMLElement;
+  expect(within(statusPanel).getByText("已采集模块").closest(".tool-metric")).toHaveTextContent("8");
+  expect(within(statusPanel).getByText("跳过续传").closest(".tool-metric")).toHaveTextContent("2");
+  expect(within(statusPanel).getByText("diag_h · 流式")).toBeInTheDocument();
+
+  const collectBody = calls.find(({ url }) => url.endsWith("/collect-hessian"))?.body as Record<string, unknown>;
+  expect(collectBody.output_dir).toBe("/output/qtip-hessian/krea_hessian_diag_h");
+  expect(collectBody.gpu_index).toBe(1);
+  expect(collectBody.params).toMatchObject({
+    mode: "diag_h",
+    synthetic: true,
+    device: "cuda",
+    stream_blocks: true,
+    resume: true,
+  });
 });

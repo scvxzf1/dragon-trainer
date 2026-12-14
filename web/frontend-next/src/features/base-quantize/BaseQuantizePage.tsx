@@ -4,6 +4,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { QueryFeedback } from "../../components/QueryFeedback";
 import {
   baseQuantizeKeys,
+  collectHessian,
   fetchBaseQuantCatalog,
   fetchBaseQuantStatus,
   fetchGpus,
@@ -11,9 +12,11 @@ import {
   planQuantization,
   startQuantization,
   stopQuantization,
+  suggestHessianDir,
   suggestQuantizeOutput,
   verifyQuantization,
   type BaseQuantStatusResponse,
+  type SuggestHessianResponse,
   type SuggestOutputResponse,
 } from "./api";
 import { QuantizeForm, type QuantizeDraft } from "./QuantizeForm";
@@ -37,6 +40,7 @@ function readSavedGpuIndex(): number | null {
 export function BaseQuantizePage() {
   const queryClient = useQueryClient();
   const [suggestion, setSuggestion] = useState<SuggestOutputResponse | null>(null);
+  const [hessianSuggestion, setHessianSuggestion] = useState<SuggestHessianResponse | null>(null);
   const [selectedGpuIndex, setSelectedGpuIndex] = useState<number | null>(readSavedGpuIndex);
   const forceGpuRefresh = useRef(false);
 
@@ -138,6 +142,18 @@ export function BaseQuantizePage() {
     },
   });
 
+  const suggestHessian = useMutation({
+    mutationFn: suggestHessianDir,
+    onSuccess: (data) => {
+      setHessianSuggestion(data);
+    },
+  });
+
+  const collectHessianJob = useMutation({
+    mutationFn: collectHessian,
+    onSuccess: applyStatusSnapshot,
+  });
+
   const refreshGpus = () => {
     forceGpuRefresh.current = true;
     void gpusQuery.refetch();
@@ -145,11 +161,18 @@ export function BaseQuantizePage() {
 
   const running = Boolean(status.data?.running);
   const busy =
-    running || plan.isPending || start.isPending || verify.isPending || stop.isPending;
+    running ||
+    plan.isPending ||
+    start.isPending ||
+    verify.isPending ||
+    stop.isPending ||
+    collectHessianJob.isPending;
 
   const errors = [
     configs.error,
     suggest.error,
+    suggestHessian.error,
+    collectHessianJob.error,
     plan.error,
     start.error,
     verify.error,
@@ -209,7 +232,12 @@ export function BaseQuantizePage() {
             stopPending={stop.isPending}
             suggestPending={suggest.isPending}
             suggestion={suggestion}
-            onClearSuggestion={() => setSuggestion(null)}
+            hessianSuggestPending={suggestHessian.isPending}
+            hessianSuggestion={hessianSuggestion}
+            onClearSuggestion={() => {
+              setSuggestion(null);
+              setHessianSuggestion(null);
+            }}
             onSuggest={(draft) =>
               suggest.mutate({
                 format: draft.format,
@@ -218,6 +246,8 @@ export function BaseQuantizePage() {
                 params: draft.params,
               })
             }
+            onSuggestHessian={(payload) => suggestHessian.mutate(payload)}
+            onCollectHessian={(payload) => collectHessianJob.mutate(payload)}
             onPlan={(draft) =>
               plan.mutate({
                 format: draft.format,
@@ -245,6 +275,12 @@ export function BaseQuantizePage() {
       {suggestion && !suggestion.enough_space && (
         <p role="alert" className="tool-error">
           估算空间不足，请确认目标磁盘容量。
+        </p>
+      )}
+
+      {hessianSuggestion && !hessianSuggestion.enough_space && (
+        <p role="alert" className="tool-error">
+          Hessian 采集目录磁盘可用空间不足，请切换磁盘或过滤模块。
         </p>
       )}
     </main>

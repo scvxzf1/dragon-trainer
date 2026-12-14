@@ -1,8 +1,16 @@
 import { useEffect, useMemo, useState } from "react";
-import type { BaseQuantFormatCatalog, CpuPriority, QuantizeFormat, SuggestOutputResponse } from "./api";
+import type {
+  BaseQuantFormatCatalog,
+  CollectHessianRequest,
+  CpuPriority,
+  QuantizeFormat,
+  SuggestHessianResponse,
+  SuggestOutputResponse,
+} from "./api";
 import { BaseQuantFieldHelp, QuantizeField } from "./BaseQuantFieldHelp";
 import type { BaseQuantHelpKey } from "./baseQuantHelp";
 import { QuantizeDeviceSection } from "./QuantizeDeviceSection";
+import { QuantizeHessianPanel } from "./QuantizeHessianPanel";
 import {
   ADVANCED_PARAM_LABELS,
   ALLOWED_PARAM_KEYS,
@@ -49,8 +57,12 @@ type Props = {
   stopPending: boolean;
   suggestPending: boolean;
   suggestion: SuggestOutputResponse | null;
+  hessianSuggestPending: boolean;
+  hessianSuggestion: SuggestHessianResponse | null;
   onClearSuggestion: () => void;
   onSuggest: (draft: QuantizeDraft) => void;
+  onSuggestHessian: (payload: { family: string; source: string; mode: "diag_h" | "block_ldlq"; module_filter?: string }) => void;
+  onCollectHessian: (payload: CollectHessianRequest) => void;
   onPlan: (draft: QuantizeDraft) => void;
   onStart: (draft: QuantizeDraft) => void;
   onVerify: (draft: QuantizeDraft) => void;
@@ -83,7 +95,8 @@ export function QuantizeForm(props: Props) {
     formats, families, configs, gpus, gpuLoading, gpuError, gpuStale,
     selectedGpuIndex, onSelectGpu, onRefreshGpus, logicalCores, gpuBusy, busyReason,
     running, busy, stopPending, suggestPending, suggestion,
-    onClearSuggestion, onSuggest, onPlan, onStart, onVerify, onStop,
+    hessianSuggestPending, hessianSuggestion,
+    onClearSuggestion, onSuggest, onSuggestHessian, onCollectHessian, onPlan, onStart, onVerify, onStop,
   } = props;
 
   const [format, setFormat] = useState<QuantizeFormat>(formats[0]?.id || "qtip_1mad");
@@ -313,14 +326,21 @@ export function QuantizeForm(props: Props) {
                   spec?.options.encoder_modes || ["base", "scale_refit", "diag_h", "block_ldlq"],
                 )}
                 {needsHessian && (
-                  <QuantizeField id="bq-hessian_dir" label="Hessian 目录（必填）" helpKey="hessian_dir" className="tool-field bq-required">
-                    <input
-                      id="bq-hessian_dir"
-                      value={String(params.hessian_dir || "")}
-                      onChange={(event) => updateParam("hessian_dir", event.target.value)}
-                      required
-                    />
-                  </QuantizeField>
+                  <QuantizeHessianPanel
+                    family={family}
+                    source={source}
+                    encoderMode={encoderMode as "diag_h" | "block_ldlq"}
+                    params={params}
+                    updateParam={updateParam}
+                    hasGpu={gpus.length > 0}
+                    selectedGpuIndex={selectedGpuIndex}
+                    cpuPriority={cpuPriority}
+                    busy={busy}
+                    suggestPending={hessianSuggestPending}
+                    suggestion={hessianSuggestion}
+                    onSuggestDir={onSuggestHessian}
+                    onCollect={onCollectHessian}
+                  />
                 )}
                 {renderField("keep_bf16_ratio", "保留 BF16 比例")}
               </>

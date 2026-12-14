@@ -19,6 +19,8 @@ export function QuantizeStatusPanel({ status }: { status?: BaseQuantStatusRespon
       ? { ...status.result, ...status.verify_result }
       : status?.verify_result || status?.result || status?.plan_report;
   const metrics = extractSummaryMetrics(summary);
+  const isHessianSummary =
+    Boolean(summary && typeof summary.collected === "number" && typeof summary.total_modules === "number");
 
   useEffect(() => {
     if (!copiedId) return undefined;
@@ -32,7 +34,13 @@ export function QuantizeStatusPanel({ status }: { status?: BaseQuantStatusRespon
   };
 
   const summaryTitle =
-    status?.action === "plan" ? "分层计划" : status?.action === "verify" ? "校验结果" : "转换结果";
+    status?.action === "plan"
+      ? "分层计划"
+      : status?.action === "verify"
+        ? "校验结果"
+        : status?.action === "collect_hessian"
+          ? "Hessian 采集结果"
+          : "转换结果";
   const currentStatus = status?.status || "idle";
 
   return (
@@ -52,7 +60,21 @@ export function QuantizeStatusPanel({ status }: { status?: BaseQuantStatusRespon
           </p>
         )}
 
-        {metrics && (
+        {isHessianSummary && summary ? (
+          <div className="bq-summary">
+            <h3>{summaryTitle}</h3>
+            <div className="tool-grid">
+              <Metric label="已采集模块" value={String(summary.collected)} />
+              <Metric label="跳过续传" value={String(summary.skipped ?? 0)} />
+              <Metric label="总模块数" value={String(summary.total_modules)} />
+              <Metric label="校准样本" value={String(summary.num_samples ?? "—")} />
+              <Metric
+                label="模式"
+                value={`${String(summary.mode || "diag_h")}${summary.stream_blocks ? " · 流式" : ""}`}
+              />
+            </div>
+          </div>
+        ) : metrics ? (
           <div className="bq-summary">
             <h3>{summaryTitle}</h3>
             <div className="tool-grid">
@@ -88,7 +110,7 @@ export function QuantizeStatusPanel({ status }: { status?: BaseQuantStatusRespon
               </details>
             )}
           </div>
-        )}
+        ) : null}
 
         <div className="bq-panel-block">
           <h3>运行日志</h3>

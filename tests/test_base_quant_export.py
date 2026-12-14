@@ -12,8 +12,11 @@ from safetensors.torch import save_file
 from library.models.family_registry import MODEL_FAMILY_REGISTRY
 from library.quantization.base_export import (
     build_converter_argv,
+    build_hessian_collector_argv,
+    estimate_hessian_bytes,
     estimate_output_bytes,
     get_base_quant_catalog,
+    suggest_hessian_dirname,
     suggest_output_filename,
     validate_base_quant_request,
 )
@@ -141,3 +144,35 @@ def test_task_cli_catalog_and_mixed_help():
     assert json.loads(catalog_json)["formats"]
     help_result = subprocess.run([sys.executable, "tasks.py", "convert-mixed-nf4", "--", "--help"], cwd=root, check=True, capture_output=True, text=True)
     assert "--plan-only" in help_result.stdout
+
+
+def test_hessian_suggestion_estimate_and_collector_argv():
+    assert suggest_hessian_dirname("models/krea2_raw_bf16.safetensors", family="krea2_raw", mode="diag_h") == "krea2_raw_bf16_krea2_raw_hessian_diag_h"
+    assert estimate_hessian_bytes(10**9, mode="diag_h") == 16 * 1024 * 1024
+    assert estimate_hessian_bytes(10**10, mode="block_ldlq", filtered=False) > estimate_hessian_bytes(10**10, mode="block_ldlq", filtered=True)
+    argv = build_hessian_collector_argv(
+        family="krea2_raw",
+        source="models/krea.safetensors",
+        output_dir="output/hess",
+        params={
+            "mode": "block_ldlq",
+            "synthetic": True,
+            "num_samples": 4,
+            "timesteps": "0.2, 0.5",
+            "max_modules_per_pass": 8,
+            "module_filter": "blocks.0.*",
+            "device": "cuda",
+            "acc_device": "cuda",
+            "stream_blocks": True,
+            "resume": True,
+            "threads": 6,
+            "interop_threads": 2,
+        },
+    )
+    assert argv[:3] == ["scripts/quantization/collect_qtip_hessian.py", "--family", "krea2_raw"]
+    assert "--stream-blocks" in argv and "--resume" in argv and "--synthetic" in argv
+    assert "--threads" in argv and "--interop-threads" in argv and "--max-modules-per-pass" in argv
+    with pytest.raises(ValueError):
+        build_hessian_collector_argv(family="krea2_raw", source="m.safetensors", output_dir="out", params={"synthetic": False})
+    with pytest.raises(ValueError):
+        build_hessian_collector_argv(family="krea2_raw", source="m.safetensors", output_dir="out", params={"synthetic": True, "timesteps": "0,1"})

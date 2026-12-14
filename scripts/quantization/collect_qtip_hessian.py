@@ -10,6 +10,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
+from library.quantization.base_export import apply_cpu_thread_config
 from library.quantization.qtip_format import QTIP_RUNTIME_FAMILIES
 from library.quantization.qtip_hessian_collect import collect_qtip_hessian
 from scripts.quantization.convert_qtip_1mad import (
@@ -37,6 +38,8 @@ def main(argv=None) -> None:
     parser.add_argument("--L", type=int, default=None)
     parser.add_argument("--seq-len", type=int, default=256)
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--threads", type=int, default=None)
+    parser.add_argument("--interop-threads", type=int, default=None)
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--acc-device", default="cpu")
     parser.add_argument("--dtype", choices=("bf16",), default="bf16")
@@ -54,6 +57,7 @@ def main(argv=None) -> None:
     source = Path(args.source).expanduser()
     files = _validate_source_path(args.family, source)
     _validate_ordinary_safetensors(files)
+    apply_cpu_thread_config(args.threads, args.interop_threads)
     dtype = torch.bfloat16
     model = _load_source_model(args.family, source, dtype)
     result = collect_qtip_hessian(
