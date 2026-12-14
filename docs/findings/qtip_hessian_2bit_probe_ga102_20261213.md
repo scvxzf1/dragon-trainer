@@ -79,3 +79,27 @@ python tasks.py convert-qtip -- \
 
 需要完整旋转 Hessian 时，将两条命令中的 `diag_h` / `--mode` 替换为
 `block_ldlq`，并保持相同的 `--hessian-dir`。针对 13B / 42 层大模型在 20 GiB 显卡上做 CUDA 采集，可追加 `--device cuda --stream-blocks` 逐块流式搬运主干层以控峰值显存。
+
+---
+
+## 5. GA102 真机流式采集与四族硬件回归（2026-12-14）
+
+### 2026-12-14 / qtip_hessian_stream_ga102_20261214 / 四族真实底模 `--stream-blocks` 采集与 CUDA 单测验收
+- 状态：通过（四族完整权重 `--device cuda --stream-blocks` 采集、CUDA/Triton 单测与单层 `collect -> quantize -> QtipTritonLinear` 闭环均通过；全模型 28 块导出与多图出图质量待单独窗口评测）
+- 测试类型与证据层级：L2/L3 功能与显存真机热测（对应 [`record-format.md`](../../.agents/skills/gpu-experiment/references/record-format.md) 简要记录）
+- 版本与差异：`dev @ 8457be89`（仅含既有的 3 处 `configs/datasets/` 删除与 1 处前端单测未暂存改动，本轮无未提交代码补丁）
+- GPU 身份、占用及相关环境：`NVIDIA Graphics Device`（20480 MiB GA102，UUID `GPU-9bbe681a-4cef-322d-bac9-bc67f2dc0b8e`，bus `00000000:04:00.0`，隔离 env `CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1`，负载中 `pcie.link` 升至 `Gen 3 x16`、`power_limit=350 W`，桌面常驻 `kwin_wayland` `9 MiB`），Driver `580.196.07`、Python `3.13.18`、PyTorch `2.12.0+cu130`、CUDA `13.0`
+- 入口和实际配置：[`scripts/quantization/collect_qtip_hessian.py`](../../scripts/quantization/collect_qtip_hessian.py) 启用 `--dtype bf16 --device cuda --acc-device cuda --stream-blocks --timesteps 0.5`，并在 `test_qtip_*` 上启用 GA102 CUDA/Triton 用例
+- 有意改变的变量：四族（`krea2_raw` 26.3 GB 单文件配本地 2 样本真实缓存、`moss_image` 42 层 Diffusers、`z_image` Diffusers、`qwen_image_2_1` 14.2 GB 单文件）逐个在独立子进程执行流式采集，并对 `krea2_raw` `blocks.14.attn.wq` 执行 `--resume --mode block_ldlq` 断点升级及 `2-bit L=8` 量化前向校对
+- 窗口、步数、退出码：
+  1. CUDA 门禁 `pytest`（`test_qtip_hessian_collector.py`、`test_qtip_hessian.py`、`test_qtip_1mad_m22_checkpoint.py`、`test_qtip_1mad_multi_family.py`）：`44 passed, 0 skipped, 0 failed`（含全部 7 个 CPU 下跳过的 CUDA/Triton 用例，耗时 `67.38 s`，`rc=0`）。
+  2. `krea2_raw` (`diag_h`, 真实缓存 `num_samples=2`, `blocks.0.*,blocks.14.*` 16 层)：`rc=0`，`collected=16`，壁钟 `60.102 s`，峰值 `alloc=3161.5 MiB` / `reserved=4464.0 MiB`。
+  3. `krea2_raw` (`block_ldlq --resume`, `blocks.14.attn.wq` 1 层 `6144x6144` FP64 `h_rot`)：`rc=0`，`collected=1`，壁钟 `82.911 s`，峰值 `alloc=3249.14 MiB` / `reserved=5332.0 MiB`。
+  4. `krea2_raw` `blocks.14.attn.wq` 2-bit `L=8`（`collect -> quantize -> QtipTritonLinear`）：`rc=0`，峰值 `alloc=2811.9 MiB` / `reserved=3488.0 MiB`；Triton 与反量化参考前向余弦相似度三档均为 `0.999994`（全部有限），2 样本校准域 Hessian 相对误差 `cal_hessian_rel_l2` 分别为 `base=0.13793` (`17.207 dB`)、`diag_h=0.12685` (`17.934 dB`)、`block_ldlq=0.04123` (`27.695 dB`)（注：此处为训练集校准目标误差，非 §2 留出集对比）。
+  5. `moss_image`（42 层真实目录，`--synthetic --num-samples 2`，`layers.0.*,layers.21.*` 12 层）：`rc=0`，`collected=12`，壁钟 `22.517 s`，峰值 `alloc=865.52 MiB` / `reserved=890.0 MiB`。
+  6. `z_image`（真实 Diffusers 目录，`--synthetic --num-samples 1`，`layers.0.*` 8 层）：`rc=0`，`collected=8`，壁钟 `17.414 s`，峰值 `alloc=1774.75 MiB` / `reserved=1834.0 MiB`。
+  7. `qwen_image_2_1`（14.2 GB 真实单文件，`--synthetic --num-samples 1`，`transformer_blocks.0.*` 7 层）：`rc=0`，`collected=7`，壁钟 `16.493 s`，峰值 `alloc=712.62 MiB` / `reserved=722.0 MiB`。
+- 预期行为与实际产物：全部导出 `.safetensors`（共 43 个模块，`bad_files=[]`）`diag_h`/`h_rot` 均有限且非零；事后清理了 288.05 MiB 的大体积临时 `h_rot` 文件，保留快照与汇总 JSON
+- 异常、跳步或未测项：无 OOM 或 NaN；未跑整模型全层（如 Krea-2 全 28 块）长程全量采集、整模型 `convert-qtip` 导出、四族端到端 LoRA 短训及视觉出图对比
+- 证据：`output/tests/qtip_hessian_stream_ga102_20261214/env_snapshot.json`、`output/tests/qtip_hessian_stream_ga102_20261214/pytest_cuda.log`、`output/tests/qtip_hessian_stream_ga102_20261214/summary.json`、`output/tests/qtip_hessian_stream_ga102_20261214/run_stream_regression.py`
+- 可复用的结论及范围：`collect_qtip_hessian.py --device cuda --acc-device cuda --stream-blocks` 可在 20 GiB GA102 上以 `0.71–3.25 GiB` allocated（`0.72–5.33 GiB` reserved）峰值显存稳定覆盖四族完整 BF16 底模（含 26.3 GB Krea-2 13B）。
