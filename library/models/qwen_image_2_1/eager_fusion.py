@@ -80,22 +80,25 @@ def _install_mlp(block, pack_linears):
         mlp.forward = MethodType(_swiglu_forward, mlp)
 
 
+def _modulation_dtype(states, scale):
+    dtype = torch.float32 if states.is_cuda and torch.is_autocast_enabled() else states.dtype
+    return torch.promote_types(dtype, scale.dtype)
+
+
 def _modulate(norm, states, scale, mask):
     """Treat each masked token as a sample for the per-sample LayerNorm kernel."""
     from diffusers.models.transformers.transformer_qwenimage21 import _select_modulation_rows
 
     scale = _select_modulation_rows(scale, mask)
-    width = states.size(-1)
-    if not _plain(norm, nn.LayerNorm) or (states.is_cuda and width & (width - 1)):
+    if not _plain(norm, nn.LayerNorm):
         return norm(states) * (1 + scale)
     inputs = states if mask is None else states.flatten(0, 1)
     if mask is not None:
         scale = scale.flatten(0, 1)
-    dtype = torch.float32 if states.is_cuda and torch.is_autocast_enabled() else states.dtype
-    shift = None if states.is_cuda else scale.new_zeros(1, width).expand_as(scale)
+    shift = None if states.is_cuda else scale.new_zeros(1, states.size(-1)).expand_as(scale)
     result = ops.fused_layernorm_mod(
         inputs, scale, shift, norm.weight, norm.bias,
-        eps=norm.eps, out_dtype=torch.promote_types(dtype, scale.dtype),
+        eps=norm.eps, out_dtype=_modulation_dtype(states, scale),
     )
     return result.view_as(states)
 
@@ -126,8 +129,16 @@ def _block_forward(
         layer_cache=layer_cache, kv_cache_mode=kv_cache_mode, cache_write_slice=cache_write_slice,
         segments=segments, key_valid=key_valid,
     )
-    hidden_states = ops.fused_residual_gate(hidden_states, output, gate1, sample_ids, tanh_gate=True)
-    inputs = _modulate(self.img_norm2, hidden_states, scale2, target_token_mask)
+    norm = self.img_norm2
+    if _plain(norm, nn.LayerNorm) and output.dtype == hidden_states.dtype:
+        hidden_states, inputs = ops.fused_residual_gate_norm_mod(
+            hidden_states.contiguous(), output.contiguous(), gate1.contiguous(), norm.weight, scale2,
+            eps=norm.eps, is_rms=False, norm_bias=norm.bias, out_dtype=_modulation_dtype(hidden_states, scale2),
+            sample_ids=sample_ids, tanh_gate=True,
+        )
+    else:
+        hidden_states = ops.fused_residual_gate(hidden_states, output, gate1, sample_ids, tanh_gate=True)
+        inputs = _modulate(norm, hidden_states, scale2, target_token_mask)
     hidden_states = ops.fused_residual_gate(hidden_states, self.img_mlp(inputs), gate2, sample_ids, tanh_gate=True)
     return hidden_states.clip(-65504, 65504) if hidden_states.dtype == torch.float16 else hidden_states
 

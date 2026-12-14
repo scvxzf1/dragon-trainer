@@ -1,13 +1,13 @@
 from __future__ import annotations
 
 import copy
-import os
 import time
 
 import pytest
 import torch
 from torch.utils.checkpoint import checkpoint
 
+from library.anima import eager_fusion
 from library.anima.models import Block, VideoRopePosition3DEmb
 from library.ops import set_dit_triton_fusion_mode
 from networks import attention_dispatch
@@ -65,6 +65,7 @@ def _run(block, inputs, mode, *, checkpointed=False):
 def test_block_fused_forward_backward_matches_off(device, dtype, mode):
     if device == "cuda" and not torch.cuda.is_available():
         pytest.skip("CUDA is unavailable")
+    torch.manual_seed(71)
     reference = _block(device, dtype)
     candidate = copy.deepcopy(reference)
     reference_lora = LoRAModule("reference", reference.mlp.layer1, lora_dim=4, alpha=4).to(device=device, dtype=dtype)
@@ -81,7 +82,7 @@ def test_block_fused_forward_backward_matches_off(device, dtype, mode):
     actual = _run(candidate, candidate_inputs, mode)
     atol, rtol = (2e-5, 2e-5) if device == "cpu" else (8e-2, 8e-2)
     for name, got, want in zip(("output", "input gradient", "LoRA up gradient"), actual, expected):
-        torch.testing.assert_close(got.float(), want.float(), atol=atol, rtol=rtol, msg=name)
+        torch.testing.assert_close(got.float(), want.float(), atol=atol, rtol=rtol, msg=lambda detail: f"{name}: {detail}")
     torch.testing.assert_close(
         candidate_lora.lora_down.weight.grad.float(),
         reference_lora.lora_down.weight.grad.float(),
@@ -109,6 +110,46 @@ def test_checkpoint_recompute_matches_direct(mode):
     for got, want in zip(actual, expected):
         torch.testing.assert_close(got, want, atol=2e-5, rtol=2e-5)
     set_dit_triton_fusion_mode(None)
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_batched_adaln_boundaries_and_norm_hooks(device, monkeypatch):
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA is unavailable")
+    torch.manual_seed(31)
+    block = Block(128, 128, 2, use_adaln_lora=True, adaln_lora_dim=8).to(device)
+    params = attention_dispatch.AttentionParams.create_attention_params("torch")
+    states = torch.randn(2, 1, 6, 1, 128, device=device, requires_grad=True)
+    emb = torch.randn(2, 1, 128, device=device)
+    context = torch.randn(2, 4, 128, device=device)
+    adaln = torch.randn(2, 1, 384, device=device, requires_grad=True)
+    calls = []
+    kernel = eager_fusion.fused_residual_gate_norm_mod
+
+    def record(*args, **kwargs):
+        residual, normalized = kernel(*args, **kwargs)
+        assert residual.shape == normalized.shape == states.shape
+        assert residual.dtype == normalized.dtype == states.dtype
+        calls.append(kwargs["is_rms"])
+        return residual, normalized
+
+    def run(mode):
+        set_dit_triton_fusion_mode(mode)
+        output = block(states, emb, context, params, None, adaln)
+        return output, *torch.autograd.grad(output.square().mean(), (states, adaln))
+
+    monkeypatch.setattr(eager_fusion, "fused_residual_gate_norm_mod", record)
+    try:
+        expected = run("off")
+        torch.testing.assert_close(run("norm"), expected, atol=2e-5, rtol=2e-5)
+        assert calls == [False, False]
+        calls.clear()
+        with block.layer_norm_cross_attn.register_forward_hook(lambda module, args, output: -output):
+            hooked = run("off")
+            torch.testing.assert_close(run("norm"), hooked, atol=2e-5, rtol=2e-5)
+        assert calls == [False]
+    finally:
+        set_dit_triton_fusion_mode(None)
 
 
 def test_cuda_block_step_time_and_peak_memory_ab():

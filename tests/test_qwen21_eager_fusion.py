@@ -74,14 +74,14 @@ def _install(model, network, mode, *, packed=False, **kwargs):
     assert counts == ((1, 1) if packed else (0, 0))
 
 
-def _inputs(device):
+def _inputs(device, width=64, axes=(4, 6, 6)):
     image = torch.tensor([False] * 3 + [True] * 4 + [False] * 2 + [True] * 8, device=device)
-    rotary = QwenImage21Rope(10000, [4, 6, 6])([(1, 2, 2), (1, 2, 4)], image, device)
+    rotary = QwenImage21Rope(10000, list(axes))([(1, 2, 2), (1, 2, 4)], image, device)
     valid = torch.ones(2, 17, device=device, dtype=torch.bool)
     valid[1, 2] = False
     return (
-        torch.randn(2, 17, 64, dtype=torch.bfloat16, device=device),
-        torch.randn(3, 256, dtype=torch.bfloat16, device=device), rotary, valid,
+        torch.randn(2, 17, width, dtype=torch.bfloat16, device=device),
+        torch.randn(3, 4 * width, dtype=torch.bfloat16, device=device), rotary, valid,
     )
 
 
@@ -144,6 +144,38 @@ def test_joint_block_and_lora_gradients(device, mode, variant):
     replay, replay_grads = _run(block, network, inputs, recompute=True)
     torch.testing.assert_close(replay, direct, rtol=0, atol=0)
     torch.testing.assert_close(replay_grads, direct_grads, rtol=0, atol=0)
+
+
+def test_edit_non_power_of_two_norm_and_lora_gradients(device, monkeypatch):
+    width = 3072
+    model, network = _model(device, mlp_lora=True, width=width, head_dim=128)
+    block = model.transformer_blocks[0]
+    inputs = _inputs(device, width, (16, 56, 56))
+    expected, grads = _run(block, network, inputs)
+    _install(model, network, "norm")
+    calls = []
+    kernel = ops.fused_residual_gate_norm_mod
+    first_norm = ops.fused_layernorm_mod
+
+    def record_first(*args, **kwargs):
+        calls.append("img_norm1")
+        return first_norm(*args, **kwargs)
+
+    def record(states, output, gate, weight, scale, **kwargs):
+        assert gate.shape == scale.shape == (3, width)
+        assert not kwargs["is_rms"] and kwargs["tanh_gate"]
+        calls.append(kwargs["sample_ids"].reshape(2, 17))
+        return kernel(states, output, gate, weight, scale, **kwargs)
+
+    monkeypatch.setattr(ops, "fused_layernorm_mod", record_first)
+    monkeypatch.setattr(ops, "fused_residual_gate_norm_mod", record)
+    actual, actual_grads = _run(block, network, inputs)
+    assert len(calls) == 2 and calls[0] == "img_norm1"
+    assert calls[1][:, :9].eq(2).all()
+    assert calls[1][:, 9:].eq(torch.arange(2, device=device)[:, None]).all()
+    fwd_error, bwd_error = _relative(actual, expected), _relative(actual_grads, grads)
+    print(f"{device} Edit D={width} BF16 max rel_l2 fwd={fwd_error:.6f} bwd={bwd_error:.6f}")
+    assert fwd_error < 0.02 and bwd_error < 0.05
 
 
 def test_edit_autocast_image_text_and_reference_gradients(device):
