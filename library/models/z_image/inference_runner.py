@@ -62,8 +62,8 @@ class ZImageInferenceRunner:
 
         validate_qtip_inference_args(args, family="z_image")
         validate_family_inference_options(args, "z_image")
-        if mode != "single":
-            raise SystemExit("Z-Image standalone inference supports only single-prompt mode.")
+        if mode not in {"single", "batch"}:
+            raise SystemExit("Z-Image standalone inference supports only single and batch modes.")
         if str(getattr(args, "sampler", "euler") or "euler").lower() != "euler":
             raise SystemExit("Z-Image standalone inference supports only the Euler sampler.")
         height, width = (int(value) for value in args.image_size)
@@ -115,6 +115,61 @@ class ZImageInferenceRunner:
                 getattr(args, "negative_prompt", "") or "",
             )
         return cond, uncond
+
+    def batch_condition_key(self, args):
+        use_cfg = float(args.guidance_scale) > 0
+        return (
+            args.prompt or "",
+            (getattr(args, "negative_prompt", "") or "") if use_cfg else None,
+            use_cfg,
+            str(resolve_text_encoder_dtype(args)),
+        )
+
+    def load_batch_text(self, args, gen_settings):
+        return self._load_text_encoder(args)
+
+    def encode_batch_condition(self, encoder, args, gen_settings):
+        return self._encode_conditions(
+            encoder,
+            args,
+            gen_settings.device,
+            gen_settings.runtime_dtype,
+        )
+
+    def load_batch_dit(self, args, gen_settings):
+        return _load_z_image_dit_with_lora(args, gen_settings.runtime_dtype, gen_settings.device)
+
+    def sample_batch_latent(self, loaded, args, condition, gen_settings):
+        cond, uncond = condition
+        return generate_z_image(
+            loaded[0],
+            cond,
+            uncond,
+            height=int(args.image_size[0]),
+            width=int(args.image_size[1]),
+            sample_steps=int(args.infer_steps),
+            guidance_scale=float(args.guidance_scale),
+            flow_shift=float(getattr(args, "flow_shift", 6.0) or 6.0),
+            seed=int(args.seed),
+            device=gen_settings.device,
+            dtype=gen_settings.runtime_dtype,
+        )
+
+    def load_batch_vae(self, args, gen_settings):
+        return load_z_image_vae(
+            args.vae,
+            dtype=gen_settings.runtime_dtype,
+            device=gen_settings.device,
+        )
+
+    def decode_batch_item(self, vae, args, latent, gen_settings):
+        save_pil_image(
+            args,
+            decode_z_image_latent(vae, latent.to(device=gen_settings.device)),
+            seed=int(args.seed),
+            png_info_factory=_build_png_info,
+            prefix="z_image",
+        )
 
     def generate_latent(self, args, gen_settings):
         self.validate(args)

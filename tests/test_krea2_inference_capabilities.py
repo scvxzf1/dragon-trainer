@@ -29,10 +29,14 @@ def test_krea2_accepts_single_prompt_official_euler_defaults(flow_shift) -> None
     validate_krea2_inference_args(_args(flow_shift=flow_shift), mode="single")
 
 
-@pytest.mark.parametrize("mode", ["batch", "interactive"])
-def test_krea2_rejects_unsupported_inference_modes(mode: str) -> None:
-    with pytest.raises(SystemExit, match="single-prompt"):
-        validate_krea2_inference_args(_args(), mode=mode)
+@pytest.mark.parametrize("mode", ["single", "batch"])
+def test_krea2_accepts_single_and_batch_inference_modes(mode: str) -> None:
+    validate_krea2_inference_args(_args(), mode=mode)
+
+
+def test_krea2_rejects_unsupported_interactive_mode() -> None:
+    with pytest.raises(SystemExit, match="single and batch modes"):
+        validate_krea2_inference_args(_args(), mode="interactive")
 
 
 @pytest.mark.parametrize("sampler", ["er_sde", "lcm"])
@@ -75,22 +79,17 @@ def test_krea2_accepts_checkpoint_with_matching_family() -> None:
     require_krea2_checkpoint_family(network)
 
 
-@pytest.mark.parametrize(
-    ("from_file", "interactive"),
-    [("prompts.txt", False), (None, True)],
-)
-def test_inference_main_rejects_krea_modes_before_anima_strategy(
-    monkeypatch, from_file, interactive
+def test_inference_main_rejects_krea_interactive_and_dispatches_batch_before_anima_strategy(
+    monkeypatch, tmp_path
 ) -> None:
     import inference
-    from library.inference import family_runtime
 
     args = _args(
         model_family="krea2_raw",
         latent_path=None,
         device="cpu",
-        from_file=from_file,
-        interactive=interactive,
+        from_file=None,
+        interactive=True,
     )
     monkeypatch.setattr(inference, "parse_args", lambda: args)
     monkeypatch.setattr(
@@ -98,5 +97,33 @@ def test_inference_main_rejects_krea_modes_before_anima_strategy(
         lambda *args, **kwargs: pytest.fail("Anima strategy must not be installed"),
     )
 
-    with pytest.raises(SystemExit, match="single-prompt"):
+    with pytest.raises(SystemExit, match="does not support 'interactive' mode"):
         inference.main()
+
+    prompt_file = tmp_path / "prompts.txt"
+    prompt_file.write_text("first prompt --s 12 --d 1\n", encoding="utf-8")
+    dispatched = []
+    batch_args = _args(
+        model_family="krea2_raw",
+        latent_path=None,
+        device="cpu",
+        from_file=str(prompt_file),
+        interactive=False,
+        mode="batch",
+        prompt="",
+        negative_prompt="",
+        image_size=[512, 512],
+        infer_steps=12,
+        guidance_scale=1.0,
+        seed=None,
+        output_type="images",
+        save_path=str(tmp_path),
+    )
+    monkeypatch.setattr(inference, "parse_args", lambda: batch_args)
+    monkeypatch.setattr(
+        inference,
+        "process_batch_prompts",
+        lambda prompts_data, parsed_args, runner=None: dispatched.append((len(prompts_data), runner.family)),
+    )
+    inference.main()
+    assert dispatched == [(1, "krea2_raw")]

@@ -64,8 +64,8 @@ class MossImageInferenceRunner:
 
         validate_qtip_inference_args(args, family="moss_image")
         validate_family_inference_options(args, "moss_image")
-        if mode != "single":
-            raise SystemExit("MOSS-Image standalone inference supports only single-prompt mode.")
+        if mode not in {"single", "batch"}:
+            raise SystemExit("MOSS-Image standalone inference supports only single and batch modes.")
         if str(getattr(args, "sampler", "euler") or "euler").lower() != "euler":
             raise SystemExit("MOSS-Image standalone inference supports only the Euler sampler.")
         raw_loras = getattr(args, "lora_weight", None)
@@ -157,6 +157,65 @@ class MossImageInferenceRunner:
                 getattr(args, "negative_prompt", "") or "",
             )
         return cond, uncond
+
+    def batch_condition_key(self, args):
+        use_cfg = float(args.guidance_scale) != 1.0
+        return (
+            args.prompt or "",
+            (getattr(args, "negative_prompt", "") or "") if use_cfg else None,
+            use_cfg,
+            int(getattr(args, "max_token_length", None) or 4096),
+            str(resolve_text_encoder_dtype(args)),
+        )
+
+    def load_batch_text(self, args, gen_settings):
+        text_encoder_device = self._resolve_text_encoder_device(args, gen_settings.device)
+        self._validate_text_encoder_config(args, text_encoder_device)
+        return self._load_text_encoder(args, text_encoder_device)
+
+    def encode_batch_condition(self, encoder, args, gen_settings):
+        return self._encode_conditions(
+            encoder,
+            args,
+            gen_settings.device,
+            gen_settings.runtime_dtype,
+        )
+
+    def load_batch_dit(self, args, gen_settings):
+        return _load_moss_dit_with_lora(args, gen_settings.runtime_dtype, gen_settings.device)
+
+    def sample_batch_latent(self, loaded, args, condition, gen_settings):
+        cond, uncond = condition
+        return generate_moss_image(
+            loaded[0],
+            cond,
+            uncond,
+            height=int(args.image_size[0]),
+            width=int(args.image_size[1]),
+            sample_steps=int(args.infer_steps),
+            guidance_scale=float(args.guidance_scale),
+            flow_shift=float(getattr(args, "flow_shift", 5.0) or 5.0),
+            seed=int(args.seed),
+            device=gen_settings.device,
+            dtype=gen_settings.runtime_dtype,
+            uncond_skip_layers=tuple(getattr(args, "uncond_skip_layers", (22,))),
+        )
+
+    def load_batch_vae(self, args, gen_settings):
+        return load_moss_vae(
+            args.vae,
+            dtype=gen_settings.runtime_dtype,
+            device=gen_settings.device,
+        )
+
+    def decode_batch_item(self, vae, args, latent, gen_settings):
+        save_pil_image(
+            args,
+            decode_moss_latent(vae, latent.to(device=gen_settings.device)),
+            seed=int(args.seed),
+            png_info_factory=_build_png_info,
+            prefix="moss_image",
+        )
 
     def generate_latent(self, args, gen_settings):
         self.validate(args)
