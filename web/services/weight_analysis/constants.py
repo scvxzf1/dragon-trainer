@@ -64,3 +64,8 @@ BLOCK_RE = re.compile(r"(?:^|_)(?:blocks|layers)_(?P<block>\d+)_(?P<component>.+
 LORA_SUFFIX = ".lora_down.weight"
 LOHA_SUFFIX = ".hada_w1_a"
 LOKR_SUFFIX = ".lokr_w1"
+FACTOR_SUFFIXES = {
+    "LoRA": (LORA_SUFFIX, ".lora_up.weight"),
+    "LoHa": (LOHA_SUFFIX, ".hada_w1_b", ".hada_w2_a", ".hada_w2_b"),
+    "LoKr": (LOKR_SUFFIX, ".lokr_w1_a", ".lokr_w1_b", ".lokr_w2", ".lokr_w2_a", ".lokr_w2_b"),
+}

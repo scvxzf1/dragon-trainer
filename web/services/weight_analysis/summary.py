@@ -2,9 +2,32 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any, Iterable, Mapping
 
 from web.services.weight_analysis.constants import TOP_LAYER_LIMIT
+from web.services.weight_analysis.topology import resolve_topology
+
+
+def _distribution(layers: list[Mapping[str, Any]], key: str) -> dict[str, Any]:
+    values = sorted({layer[key] for layer in layers})
+    return {"min": values[0] if values else None, "max": values[-1] if values else None, "unique": values}
+
+
+def _depth_profile(layers: list[Mapping[str, Any]], depth: int | None) -> dict[str, Any]:
+    profile = {"depth_known": depth is not None, "total_blocks": depth}
+    for index, name in enumerate(("early", "mid", "late")):
+        start = math.ceil(index * (depth or 0) / 3)
+        stop = math.ceil((index + 1) * (depth or 0) / 3)
+        blocks = range(start, stop)
+        observed = {layer["block"] for layer in layers if layer["block"] in blocks}
+        profile[name] = {
+            "avg_fro_norm": _average_fro_for_blocks(layers, blocks) if depth else None,
+            "covered_blocks": len(observed),
+            "total_blocks": len(blocks) if depth else None,
+            "coverage_ratio": len(observed) / len(blocks) if blocks else None,
+        }
+    return profile
 
 
 def _summary(
@@ -13,20 +36,41 @@ def _summary(
     metadata: Mapping[str, str],
     layers: list[Mapping[str, Any]],
 ) -> dict[str, Any]:
+    topology = resolve_topology(metadata, (layer["name"] for layer in layers))
+    recognized = len(layers)
+    layers = [layer for layer in layers if layer["status"] in {"valid", "zero"}]
+    main = [layer for layer in layers if layer["branch"] == "main"]
+    profile = _depth_profile(main, topology.depth)
     total_fro = sum(float(layer.get("fro_norm") or 0.0) for layer in layers)
     total_energy = sum(float(layer.get("fro_norm") or 0.0) ** 2 for layer in layers)
     total_params = sum(int(layer.get("param_count") or 0) for layer in layers)
-    blocks = sorted({int(layer["block"]) for layer in layers if isinstance(layer.get("block"), int)})
+    blocks = sorted({layer["block"] for layer in main})
     components = sorted({str(layer.get("component") or "") for layer in layers if layer.get("component")})
-    early = _average_fro_for_blocks(layers, range(0, 9))
-    mid_late = _average_fro_for_blocks(layers, range(13, 27))
+    depth = topology.depth or 0
+    if topology.heuristic_supported:
+        early = _average_fro_for_blocks(main, range(0, 9))
+        mid_late = _average_fro_for_blocks(main, range(13, 27))
+    else:
+        early = profile["early"]["avg_fro_norm"] or 0.0
+        mid_late = _average_fro_for_blocks(main, range(math.ceil(depth / 3), depth))
     ratio = (mid_late / early) if early > 0 else None
     top_layer = layers[0] if layers else {}
     return {
         "file_name": file_name,
         "adapter_type": adapter_type,
         "output_name": str(metadata.get("ss_output_name") or ""),
-        "layer_count": len(layers),
+        "layer_count": recognized,
+        "recognized_layer_count": recognized,
+        "valid_layer_count": len(layers),
+        "zero_layer_count": sum(layer["status"] == "zero" for layer in layers),
+        "failed_layer_count": recognized - len(layers),
+        "coverage_ratio": len(layers) / recognized if recognized else 0.0,
+        "global_fro_norm": math.sqrt(total_energy),
+        "mean_rms": sum(layer["rms"] for layer in layers) / len(layers) if layers else 0.0,
+        "rank_summary": _distribution(layers, "rank"),
+        "alpha_summary": _distribution(layers, "alpha"),
+        "heuristic_supported": topology.heuristic_supported,
+        "depth_profile": profile,
         "component_count": len(components),
         "block_count": len(blocks),
         "blocks": blocks,
@@ -36,13 +80,14 @@ def _summary(
         "total_param_count": total_params,
         "top_layer": top_layer.get("name", ""),
         "top_component": top_layer.get("component", ""),
-        "top_block": top_layer.get("block"),
+        "top_block": top_layer.get("block") if top_layer.get("branch") == "main" else None,
         "early_avg_fro_norm": early,
         "mid_late_avg_fro_norm": mid_late,
         "mid_late_vs_early_ratio": ratio,
         "conclusion": [
-            "这是基于权重能量的静态推断，不是实际 prompt 激活。",
-            "中后段 block 与高能层更可能承载风格信息，但仍需 prompt probe / heatmap / ablation 验证。",
+            f"静态 ΔW 统计覆盖 {len(layers)}/{recognized} 层，无法直接反映 prompt 激活。",
+            "仅限 Anima 28 层的启发式判断：中后段高能层可能与风格相关，需通过实际生成验证。"
+            if topology.heuristic_supported else "当前拓扑仅展示静态指标，不提供风格或角色推断。",
         ],
     }
 
@@ -63,6 +108,8 @@ def _component_summary(layers: list[Mapping[str, Any]]) -> list[dict[str, Any]]:
 def _block_summary(layers: list[Mapping[str, Any]]) -> list[dict[str, Any]]:
     groups: dict[str, list[Mapping[str, Any]]] = {}
     for layer in layers:
+        if layer.get("branch") != "main":
+            continue
         block = layer.get("block")
         label = str(block) if isinstance(block, int) else "其他"
         groups.setdefault(label, []).append(layer)
@@ -94,7 +141,8 @@ def _aggregate_group(label: str, items: list[Mapping[str, Any]], *, key: str) ->
 
 def _top_candidates(layers: list[Mapping[str, Any]], *, kind: str) -> list[dict[str, Any]]:
     score_key = "style_score" if kind == "style" else "character_score"
-    sorted_layers = sorted(layers, key=lambda item: float(item.get(score_key) or 0.0), reverse=True)
+    candidates = [item for item in layers if item.get("heuristic_supported") and item.get("status") == "valid"]
+    sorted_layers = sorted(candidates, key=lambda item: float(item.get(score_key) or 0.0), reverse=True)
     return [
         {
             "rank": index + 1,
@@ -139,7 +187,10 @@ def _candidate_reason(layer: Mapping[str, Any], *, kind: str) -> str:
     return "；".join(parts)
 
 
-def _heatmap(layers: list[Mapping[str, Any]]) -> dict[str, Any]:
+def _heatmap(layers: list[Mapping[str, Any]], *, branch: str = "main") -> dict[str, Any]:
+    layers = [layer for layer in layers if layer.get("branch") == branch and layer["status"] in {"valid", "zero"}]
+    if branch == "refiner":
+        layers = [{**layer, "block": layer["refiner_block"]} for layer in layers]
     block_values = sorted({int(layer["block"]) for layer in layers if isinstance(layer.get("block"), int)})
     component_values = _ordered_components(
         str(layer.get("component") or "unknown")
@@ -163,12 +214,13 @@ def _heatmap(layers: list[Mapping[str, Any]]) -> dict[str, Any]:
             value = sum(float(item.get("fro_norm") or 0.0) for item in items)
             row.append(value)
             max_value = max(max_value, value)
-            if value > 0:
+            if items:
                 cells.append(
                     {
                         "block": block,
                         "component": component,
                         "fro_norm": value,
+                        "zero": value == 0,
                         "layer_count": len(items),
                         "top_layer": max(items, key=lambda item: float(item.get("fro_norm") or 0.0)).get("name", ""),
                     }
@@ -182,6 +234,8 @@ def _heatmap(layers: list[Mapping[str, Any]]) -> dict[str, Any]:
         "matrix": matrix,
         "max_value": max_value,
         "cells": cells,
+        "has_blocks": bool(block_values),
+        "zero_cells_count": sum(cell["zero"] for cell in cells),
     }
 
 
@@ -203,26 +257,7 @@ def _ordered_components(components: Iterable[str]) -> list[str]:
 
 
 def _empty_summary() -> dict[str, Any]:
-    return {
-        "file_name": "",
-        "adapter_type": "",
-        "output_name": "",
-        "layer_count": 0,
-        "component_count": 0,
-        "block_count": 0,
-        "blocks": [],
-        "components": [],
-        "total_fro_norm": 0.0,
-        "total_energy": 0.0,
-        "total_param_count": 0,
-        "top_layer": "",
-        "top_component": "",
-        "top_block": None,
-        "early_avg_fro_norm": 0.0,
-        "mid_late_avg_fro_norm": 0.0,
-        "mid_late_vs_early_ratio": None,
-        "conclusion": [],
-    }
+    return _summary("", "", {}, [])
 
 
 def _empty_heatmap() -> dict[str, Any]:
