@@ -1135,7 +1135,7 @@ def _check_jetfire_compat(
         )
 
 
-def check_training_compat(
+def check_training_compat(  # guard-ok: preserve established validation ordering; this task adds focused checks only.
     config: Mapping[str, Any] | object,
     *,
     world_size: int | None = None,
@@ -1282,11 +1282,15 @@ def check_training_compat(
             if active:
                 out.error("qwen_fused_projections_" + key, key, "Experimental projection packing requires " + detail)
     raw_dit_fusion = _get(config, "dit_triton_fusion", "off")
+    dit_fusion = "off"
     if raw_dit_fusion != "off":
-        from library.ops.fusion_config import normalize_dit_triton_fusion
+        from library.ops.fusion_config import (
+            dit_triton_fusion_includes_pack,
+            normalize_dit_triton_fusion,
+        )
 
         try:
-            normalize_dit_triton_fusion(raw_dit_fusion)
+            dit_fusion = normalize_dit_triton_fusion(raw_dit_fusion)
         except ValueError as exc:
             out.error("invalid_dit_triton_fusion", "dit_triton_fusion", str(exc))
     raw_moss_fusion = _get(config, "moss_triton_fusion", "off")
@@ -1315,6 +1319,37 @@ def check_training_compat(
         pipeline_parallel_error = exc
     compile_dynamic_seq = _bool_value(_get(config, "compile_dynamic_seq"), False)
     compile_seq_bands = _bool_value(_get(config, "compile_seq_bands"), False)
+    if dit_fusion != "off":
+        if torch_compile:
+            out.warning(
+                "dit_triton_fusion_compile_bypass", "dit_triton_fusion",
+                "torch_compile takes precedence and bypasses eager Triton fusion on compiled blocks.",
+            )
+        if dit_triton_fusion_includes_pack(dit_fusion) and (
+            blocks_to_swap > 0 or _bool_value(_get(config, "auto_block_swap"), False)
+        ):
+            out.warning(
+                "dit_triton_fusion_pack_block_swap", "dit_triton_fusion",
+                "Projection packing (pack) is skipped or incompatible with block swap; use dit_triton_fusion=auto.",
+            )
+        if base_compute == "w8a8_jetfire" and _bool_value(
+            _get(config, "jetfire_fused_nonlinear"), False
+        ):
+            out.warning(
+                "dit_triton_fusion_jetfire_fused_overlap", "dit_triton_fusion",
+                "jetfire_fused_nonlinear takes precedence on Jetfire-patched layers; "
+                "dit_triton_fusion applies to remaining non-Jetfire ops.",
+            )
+        if family_spec.name == "moss_image" and moss_fusion != "off":
+            out.warning(
+                "dit_triton_fusion_moss_overlap", "moss_triton_fusion",
+                "moss_triton_fusion overrides dit_triton_fusion on MOSS; set moss_triton_fusion=off to use the shared setting.",
+            )
+        if pipeline_parallel:
+            out.warning(
+                "dit_triton_fusion_pipeline_parallel", "dit_triton_fusion",
+                "Eager Triton fusion is disabled under distributed/pipeline-parallel runtime.",
+            )
     v100_flash_stability = (
         str(_get(config, "v100_flash_stability", "off") or "off").strip().lower()
     )

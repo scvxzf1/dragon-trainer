@@ -71,6 +71,125 @@ def test_compat_across_families(family):
     assert "invalid_dit_triton_fusion" in STATIC_COMPAT_MESSAGES_ZH
 
 
+def test_compat_fusion_warnings_and_chinese_messages():
+    cases = [
+        ({"torch_compile": True}, "dit_triton_fusion_compile_bypass"),
+        ({"blocks_to_swap": 2}, "dit_triton_fusion_pack_block_swap"),
+        ({"base_compute": "w8a8_jetfire", "jetfire_fused_nonlinear": True},
+         "dit_triton_fusion_jetfire_fused_overlap"),
+        ({"model_family": "moss_image", "moss_triton_fusion": "all"},
+         "dit_triton_fusion_moss_overlap"),
+        ({"pipeline_parallel": True}, "dit_triton_fusion_pipeline_parallel"),
+    ]
+    for values, code in cases:
+        config = {"model_family": values.pop("model_family", "anima"), KEY: "pack"}
+        config.update(values)
+        result = check_training_compat(config)
+        assert code in {issue.code for issue in result.warnings}
+        assert code in STATIC_COMPAT_MESSAGES_ZH
+        assert STATIC_COMPAT_MESSAGES_ZH[code]
+
+
+def test_fusion_summary_logging_for_each_family(caplog):
+    from library.ops.fusion_config import log_dit_triton_fusion_summary
+
+    caplog.set_level("INFO")
+    ops.configure_dit_triton_fusion("norm,pack")
+    for family in FAMILIES:
+        summary = log_dit_triton_fusion_summary(family, installed=2, packed=3)
+        assert summary == {
+            "family": family, "mode": "norm,pack", "norm": True, "act": False,
+            "rope": False, "pack": True, "installed": 2, "packed": 3,
+        }
+    assert sum(
+        "[dit_triton_fusion][inference] family=" in record.message
+        for record in caplog.records
+    ) == len(FAMILIES)
+
+
+@pytest.mark.parametrize("with_lora", [False, True])
+def test_krea2_inference_installs_pack_and_logs_after_lora(monkeypatch, caplog, with_lora):
+    from library.inference import models
+    from library.models.krea2_raw import eager_fusion
+    from library.models.krea2_raw import inference_runner as runner
+    from library.ops import fusion_config
+    from networks import lora_anima
+
+    dit = torch.nn.Linear(2, 2)
+    events = []
+    network = SimpleNamespace(
+        cfg=SimpleNamespace(model_family="krea2_raw"),
+        apply_to=lambda *args, **kwargs: events.append("apply"),
+        load_state_dict=lambda *args, **kwargs: SimpleNamespace(unexpected_keys=[]),
+        to=lambda *args, **kwargs: network,
+        eval=lambda: network,
+    )
+    monkeypatch.setattr(runner, "load_krea2_dit", lambda *args, **kwargs: dit)
+    monkeypatch.setattr(runner, "prepare_krea2_attention", lambda *args, **kwargs: "torch")
+    monkeypatch.setattr(
+        "library.quantization.qtip_inference.log_qtip_inference_summary",
+        lambda *args, **kwargs: None,
+    )
+    monkeypatch.setattr(eager_fusion, "install_krea2_packed_projections", lambda model: events.append("pack") or 1)
+    original_summary = fusion_config.log_dit_triton_fusion_summary
+
+    def log_summary(*args, **kwargs):
+        events.append("summary")
+        return original_summary(*args, **kwargs)
+
+    monkeypatch.setattr(fusion_config, "log_dit_triton_fusion_summary", log_summary)
+    caplog.set_level("INFO")
+    if with_lora:
+        monkeypatch.setattr(
+            models, "_load_lora_state_dict_for_inference",
+            lambda *args: {"lora_unet_x": torch.ones(1)},
+        )
+        monkeypatch.setattr(models, "_read_lora_metadata", lambda *args: {})
+        monkeypatch.setattr(models, "_resolve_lora_multiplier_for_index", lambda *args: 1.0)
+        monkeypatch.setattr(lora_anima, "create_network_from_weights", lambda **kwargs: (network, {}))
+    args = SimpleNamespace(
+        dit="dit", lora_weight=["adapter"] if with_lora else None,
+        compile=False, compile_blocks=False, attn_mode="torch",
+        lora_multiplier=[1.0],
+    )
+    ops.configure_dit_triton_fusion("pack")
+    loaded, attached = runner.load_krea2_dit_for_inference(args, torch.device("cpu"), torch.float32)
+    assert loaded is dit
+    assert attached is (network if with_lora else None)
+    assert events[-2:] == ["pack", "summary"]
+    assert any("family=krea2_raw" in record.message for record in caplog.records)
+
+
+@pytest.mark.parametrize("swap_marker", ["blocks_to_swap", "_z_image_block_swap_adapter"])
+def test_z_image_skips_pack_when_block_swap_is_active(monkeypatch, swap_marker):
+    from library.models.z_image import eager_fusion
+
+    class FakeFeedForward:
+        def forward(self, value):
+            return value
+
+    class FakeAttention:
+        processor = object()
+
+    class FakeBlock:
+        modulation = False
+
+        def __init__(self):
+            self.feed_forward = FakeFeedForward()
+            self.attention = FakeAttention()
+
+    block = FakeBlock()
+    model = SimpleNamespace(modules=lambda: [block])
+    setattr(model, swap_marker, 1 if swap_marker == "blocks_to_swap" else object())
+    monkeypatch.setattr(eager_fusion, "ZImageTransformerBlock", FakeBlock)
+    monkeypatch.setattr(eager_fusion, "FeedForward", FakeFeedForward)
+    ops.configure_dit_triton_fusion("act,pack")
+
+    assert eager_fusion.install_z_image_eager_fusion(model) == 1
+    assert block.feed_forward._z_act is True
+    assert block.feed_forward._z_pack is False
+
+
 def test_webui_options_match_ops():
     assert KEY in metadata.get_groups()["groups"]["Performance"]
     assert all(metadata.FIELD_HELP[KEY][lang] for lang in ("en", "ko"))

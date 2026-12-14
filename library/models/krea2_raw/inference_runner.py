@@ -252,8 +252,18 @@ def load_krea2_dit_for_inference(
     for p in dit.parameters():
         p.requires_grad_(False)
 
+    def log_fusion_summary():
+        from library.ops.fusion_config import dit_triton_fusion_mode, log_dit_triton_fusion_summary
+
+        if dit_triton_fusion_mode() != "off":
+            from library.models.krea2_raw.eager_fusion import install_krea2_packed_projections
+
+            packed = install_krea2_packed_projections(dit)
+            log_dit_triton_fusion_summary("krea2_raw", packed=packed, logger_instance=logger)
+
     lora_weight = getattr(args, "lora_weight", None)
     if not lora_weight:
+        log_fusion_summary()
         return dit, None
 
     network = None
@@ -292,6 +302,7 @@ def load_krea2_dit_for_inference(
         logger.info(
             "Krea-2 LoRA attached: %s (multiplier=%s)", lora_path, multiplier
         )
+    log_fusion_summary()
     return dit, network
 
 
