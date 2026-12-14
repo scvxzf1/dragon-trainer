@@ -75,10 +75,13 @@ def normalize_metric_record(item: dict[str, Any]) -> dict[str, Any] | None:
     step = int_or_none(item.get("step"))
     if step is not None:
         out["step"] = step
-    for key in ("loss", "cmmd"):
+    for key in ("loss", "cmmd", "val_loss", "val_divergence"):
         value = finite_metric_float(item.get(key))
         if value is not None:
             out[key] = value
+    val_mode = item.get("val_mode")
+    if val_mode is not None and str(val_mode).strip() != "":
+        out["val_mode"] = str(val_mode)
     lr = finite_metric_float(item.get("lr"))
     if lr is None:
         for key in ("learningRate", "learning_rate"):
@@ -94,7 +97,7 @@ def normalize_metric_record(item: dict[str, Any]) -> dict[str, Any] | None:
     ts = float_or_none(item.get("ts"))
     if ts is not None:
         out["ts"] = ts
-    if not any(key in out for key in ("loss", "lr", "cmmd")):
+    if not any(key in out for key in ("loss", "lr", "cmmd", "val_loss")):
         return None
     return out
 
@@ -116,16 +119,19 @@ def metric_from_progress_line(line: str) -> dict[str, Any] | None:
     return out if any(key in out for key in ("loss", "lr")) else None
 
 
-def metric_seen_key(item: dict[str, Any]) -> tuple[int | None, float | None, float | None, float | None, str]:
+def metric_seen_key(item: dict[str, Any]) -> tuple[int | None, float | None, float | None, float | None, float | None, str, str]:
     step = int_or_none(item.get("step"))
     loss = float_or_none(item.get("loss"))
     lr = float_or_none(item.get("lr"))
     cmmd = float_or_none(item.get("cmmd"))
+    val_loss = float_or_none(item.get("val_loss"))
     return (
         step,
         round(loss, 8) if loss is not None else None,
         round(lr, 12) if lr is not None else None,
         round(cmmd, 8) if cmmd is not None else None,
+        round(val_loss, 8) if val_loss is not None else None,
+        str(item.get("val_mode") or ""),
         str(item.get("kind") or ""),
     )
 
@@ -153,6 +159,8 @@ def live_metric_key(item: dict[str, Any]) -> tuple[Any, ...]:
         round(float_or_none(item.get("loss")) or 0.0, 8) if float_or_none(item.get("loss")) is not None else None,
         round(float_or_none(item.get("lr")) or 0.0, 12) if float_or_none(item.get("lr")) is not None else None,
         round(float_or_none(item.get("cmmd")) or 0.0, 8) if float_or_none(item.get("cmmd")) is not None else None,
+        round(float_or_none(item.get("val_loss")) or 0.0, 8) if float_or_none(item.get("val_loss")) is not None else None,
+        str(item.get("val_mode") or ""),
         str(item.get("kind") or ""),
     )
 
@@ -201,6 +209,26 @@ def metric_from_progress_jsonl_event(event: dict[str, Any], ts: float, *, rate: 
         if cmmd is not None:
             metric["cmmd"] = cmmd
             metric["loss"] = cmmd
+        val_loss = first_float_field(
+            event,
+            (
+                "val_loss",
+                "unbiased_val_loss",
+                "loss/validation/unbiased_fm_mse",
+                "loss/validation/step_average",
+                "loss/validation/epoch_average",
+            ),
+        )
+        if val_loss is not None:
+            metric["val_loss"] = val_loss
+            if "loss" not in metric:
+                metric["loss"] = val_loss
+        val_divergence = finite_metric_float(event.get("val_divergence"))
+        if val_divergence is not None:
+            metric["val_divergence"] = val_divergence
+        val_mode = event.get("val_mode")
+        if val_mode is not None and str(val_mode).strip() != "":
+            metric["val_mode"] = str(val_mode)
         val_step = int_or_none(event.get("val_step"))
         if val_step is not None:
             metric["val_step"] = val_step
@@ -219,7 +247,14 @@ def metric_from_progress_jsonl_event(event: dict[str, Any], ts: float, *, rate: 
     if stage_name is not None and str(stage_name).strip() != "":
         metric["stage_name"] = str(stage_name)
 
-    return metric if any(key in metric for key in ("loss", "lr", "cmmd", "stage_index", "stage_name")) else None
+    return (
+        metric
+        if any(
+            key in metric
+            for key in ("loss", "lr", "cmmd", "val_loss", "stage_index", "stage_name")
+        )
+        else None
+    )
 
 
 def progress_event_loss(event: dict[str, Any]) -> float | None:

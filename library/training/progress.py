@@ -124,10 +124,63 @@ def _find_cmmd(logs: dict) -> Optional[float]:
         if key.endswith("_cmmd"):
             item = getattr(val, "item", None)
             try:
-                return item() if callable(item) else float(val)
+                val = item() if callable(item) else val
             except Exception:
                 return None
+            return _number_or_none(val)
     return None
+
+
+def _scalar_number(val: Any) -> Optional[float]:
+    item = getattr(val, "item", None)
+    if callable(item):
+        try:
+            val = item()
+        except Exception:
+            return None
+    if isinstance(val, bool):
+        return None
+    return _number_or_none(val)
+
+
+def _find_val_loss(logs: dict) -> Optional[float]:
+    for key in (
+        "loss/validation/unbiased_fm_mse",
+        "val_loss",
+        "loss/validation/step_average",
+        "loss/validation/epoch_average",
+        "loss/val_average",
+    ):
+        if key in logs:
+            num = _scalar_number(logs.get(key))
+            if num is not None:
+                return num
+    return None
+
+
+def _find_val_divergence(logs: dict) -> Optional[float]:
+    for key in (
+        "loss/validation/unbiased_fm_gap",
+        "val_divergence",
+        "loss/validation/step_divergence",
+        "loss/validation/epoch_divergence",
+    ):
+        if key in logs:
+            num = _scalar_number(logs.get(key))
+            if num is not None:
+                return num
+    return None
+
+
+def _find_sigma_losses(logs: dict) -> dict[str, float]:
+    out: dict[str, float] = {}
+    prefix = "loss/validation/sigma_"
+    for key, val in logs.items():
+        if isinstance(key, str) and key.startswith(prefix):
+            num = _scalar_number(val)
+            if num is not None:
+                out[key.removeprefix(prefix)] = num
+    return out
 
 
 class ProgressSink:
@@ -232,16 +285,30 @@ class ProgressSink:
     ) -> None:
         """Emit a ``step`` or ``val`` event from a training ``logs`` dict.
 
-        A dict carrying a ``..._cmmd`` key (or an explicit ``val_step``) is a
-        validation pass → ``val``; everything else → ``step``.
+        A dict carrying a ``..._cmmd`` key, a validation loss key, or an
+        explicit ``val_step`` is a validation pass → ``val``; everything
+        else → ``step``.
         """
         if self._fh is None:
             return
         cmmd = _find_cmmd(logs)
-        if val_step is not None or cmmd is not None:
-            fields = {"global_step": global_step, "epoch": epoch}
+        val_loss = _find_val_loss(logs)
+        if val_step is not None or cmmd is not None or val_loss is not None:
+            fields: dict[str, Any] = {
+                "global_step": global_step,
+                "epoch": epoch,
+                "val_mode": "cmmd" if cmmd is not None else "fm_mse",
+            }
             if cmmd is not None:
                 fields["cmmd"] = cmmd
+            if val_loss is not None and cmmd is None:
+                fields["val_loss"] = val_loss
+            val_div = _find_val_divergence(logs)
+            if val_div is not None:
+                fields["val_divergence"] = val_div
+            sigma_losses = _find_sigma_losses(logs)
+            if sigma_losses:
+                fields["sigma_losses"] = sigma_losses
             if val_step is not None:
                 fields["val_step"] = val_step
             self._emit("val", **fields)
