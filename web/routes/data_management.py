@@ -6,6 +6,7 @@ import asyncio
 
 from aiohttp import web
 
+from web.services.data_management_cache import DataManagementCacheService
 from web.services.data_management_retention import DataManagementRetentionService
 from web.services.data_management_service import DataManagementError, DataManagementService
 
@@ -17,6 +18,9 @@ def setup_data_management_routes(app: web.Application) -> None:
     app.router.add_post("/api/data-management/cleanup", handle_cleanup)
     app.router.add_post("/api/data-management/retention/preview", handle_retention_preview)
     app.router.add_post("/api/data-management/retention/cleanup", handle_retention_cleanup)
+    app.router.add_post("/api/data-management/cache-audit", handle_cache_audit)
+    app.router.add_post("/api/data-management/cache-cleanup/preview", handle_cache_cleanup_preview)
+    app.router.add_post("/api/data-management/cache-cleanup", handle_cache_cleanup)
 
 
 def _error_response(exc: DataManagementError) -> web.Response:
@@ -126,6 +130,71 @@ async def handle_retention_cleanup(request: web.Request) -> web.Response:
         return _error_response(exc)
     except (OSError, RuntimeError, ValueError):
         return web.json_response({"ok": False, "error": "检查点策略清理暂时不可用"}, status=503)
+
+
+async def handle_cache_audit(request: web.Request) -> web.Response:
+    try:
+        payload = await _json_object(request)
+        result = await asyncio.to_thread(
+            DataManagementCacheService(request.app).audit,
+            payload.get("root_id"),
+            payload.get("path", ""),
+            model_family=str(payload.get("model_family") or "anima"),
+            image_root_id=payload.get("image_root_id"),
+            image_relative_path=payload.get("image_path", ""),
+            moss_te_quantization=str(payload.get("moss_te_quantization") or "nf4"),
+            moss_max_token_length=payload.get("moss_max_token_length"),
+        )
+        return web.json_response(result)
+    except DataManagementError as exc:
+        return _error_response(exc)
+    except (OSError, RuntimeError, ValueError):
+        return web.json_response({"ok": False, "error": "缓存巡检暂时不可用"}, status=503)
+
+
+async def handle_cache_cleanup_preview(request: web.Request) -> web.Response:
+    try:
+        payload = await _json_object(request)
+        result = await asyncio.to_thread(
+            DataManagementCacheService(request.app).preview_cleanup,
+            payload.get("root_id"),
+            payload.get("path", ""),
+            model_family=str(payload.get("model_family") or "anima"),
+            categories=payload.get("categories"),
+            image_root_id=payload.get("image_root_id"),
+            image_relative_path=payload.get("image_path", ""),
+            moss_te_quantization=str(payload.get("moss_te_quantization") or "nf4"),
+            moss_max_token_length=payload.get("moss_max_token_length"),
+        )
+        return web.json_response(result)
+    except DataManagementError as exc:
+        return _error_response(exc)
+    except (OSError, RuntimeError, ValueError):
+        return web.json_response({"ok": False, "error": "缓存清理预览暂时不可用"}, status=503)
+
+
+async def handle_cache_cleanup(request: web.Request) -> web.Response:
+    try:
+        payload = await _json_object(request)
+        result = await asyncio.to_thread(
+            DataManagementCacheService(request.app).cleanup,
+            payload.get("root_id"),
+            payload.get("path", ""),
+            model_family=str(payload.get("model_family") or "anima"),
+            categories=payload.get("categories"),
+            expected_items=payload.get("expected_items"),
+            plan_revision=payload.get("plan_revision"),
+            confirmed=payload.get("confirmed"),
+            image_root_id=payload.get("image_root_id"),
+            image_relative_path=payload.get("image_path", ""),
+            moss_te_quantization=str(payload.get("moss_te_quantization") or "nf4"),
+            moss_max_token_length=payload.get("moss_max_token_length"),
+        )
+        return web.json_response(result)
+    except DataManagementError as exc:
+        return _error_response(exc)
+    except (OSError, RuntimeError, ValueError):
+        return web.json_response({"ok": False, "error": "缓存清理暂时不可用"}, status=503)
 
 
 __all__ = ["setup_data_management_routes"]
