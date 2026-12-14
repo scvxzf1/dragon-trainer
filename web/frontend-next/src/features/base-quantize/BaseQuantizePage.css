@@ -1,6 +1,20 @@
 .bq-page {
-  max-width: 1560px;
-  padding: 24px clamp(16px, 2.5vw, 36px) 56px;
+  max-width: 1480px;
+  margin: 0 auto;
+  padding: 24px clamp(16px, 2.5vw, 32px) 56px;
+}
+
+.bq-page input[type="checkbox"],
+.bq-page input[type="radio"] {
+  width: auto;
+  height: auto;
+  flex: 0 0 auto;
+  margin: 0;
+}
+
+.bq-check input[type="checkbox"] {
+  width: 15px;
+  height: 15px;
 }
 
 .bq-refresh-btn {
@@ -11,7 +25,7 @@
 
 .bq-columns {
   display: grid;
-  grid-template-columns: minmax(0, 1.32fr) minmax(360px, 0.88fr);
+  grid-template-columns: minmax(0, 1.38fr) minmax(340px, 0.82fr);
   gap: 22px;
   align-items: start;
 }
@@ -168,6 +182,18 @@
 .bq-hessian-box {
   display: grid;
   gap: 10px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--surface-subtle);
+}
+
+.bq-hessian-box[data-missing="true"] {
+  border-color: color-mix(in srgb, var(--danger) 42%, var(--line));
+}
+
+.bq-hessian-box[data-missing="true"] #bq-hessian_dir {
+  border-color: var(--danger);
 }
 
 .bq-hessian-toggle {
@@ -185,9 +211,9 @@
 
 .bq-hessian-drawer {
   display: grid;
-  gap: 12px;
+  gap: 13px;
   margin-top: 2px;
-  padding: 12px 14px;
+  padding: 14px;
   border: 1px solid var(--line);
   border-left: 3px solid var(--accent);
   border-radius: var(--radius-sm);
@@ -205,7 +231,28 @@
 .bq-hessian-checks {
   display: flex;
   flex-wrap: wrap;
-  gap: 10px 18px;
+  gap: 10px;
+}
+
+.bq-hessian-checks .bq-check {
+  padding: 7px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--surface-subtle);
+  font-size: 12px;
+  color: var(--ink);
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.bq-hessian-checks .bq-check:has(input:checked) {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--line));
+  background: var(--accent-soft);
+}
+
+.bq-hessian-actions {
+  justify-content: flex-start;
+  gap: 10px 14px;
 }
 
 .bq-hessian-warn {
@@ -327,6 +374,11 @@
   flex: 1;
 }
 
+.bq-output button {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
 .bq-disk-hint {
   margin: -4px 0 0;
   font-size: 12px;
@@ -416,14 +468,36 @@
   gap: 10px;
 }
 
+.bq-summary .tool-grid {
+  grid-template-columns: repeat(auto-fit, minmax(min(126px, 100%), 1fr));
+  gap: 8px;
+}
+
+.bq-summary .tool-metric {
+  padding: 9px 11px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-subtle);
+}
+
+.bq-summary .tool-metric strong {
+  font-size: 16px;
+  line-height: 1.25;
+}
+
+.bq-summary .tool-metric span {
+  font-size: 11px;
+}
+
 .bq-kept-details {
   margin-top: 4px;
   font-size: 12px;
 }
 
 .bq-log {
-  min-height: 220px;
-  max-height: 360px;
+  min-height: 200px;
+  max-height: 340px;
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  line-height: 1.5;
   border-radius: var(--radius-sm);
 }
 
@@ -443,7 +517,7 @@
   margin-top: 5px;
 }
 
-@container workspace (max-width: 960px) {
+@container workspace (max-width: 980px) {
   .bq-columns {
     grid-template-columns: minmax(0, 1fr);
   }
@@ -453,7 +527,7 @@
   }
 }
 
-@container workspace (max-width: 600px) {
+@container workspace (max-width: 640px) {
   .bq-form-grid,
   .bq-cpu-grid {
     grid-template-columns: minmax(0, 1fr);

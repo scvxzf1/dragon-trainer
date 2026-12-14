@@ -325,6 +325,7 @@ export function QuantizeForm(props: Props) {
                   "编码模式",
                   spec?.options.encoder_modes || ["base", "scale_refit", "diag_h", "block_ldlq"],
                 )}
+                {renderField("keep_bf16_ratio", "保留 BF16 比例")}
                 {needsHessian && (
                   <QuantizeHessianPanel
                     family={family}
@@ -342,7 +343,6 @@ export function QuantizeForm(props: Props) {
                     onCollect={onCollectHessian}
                   />
                 )}
-                {renderField("keep_bf16_ratio", "保留 BF16 比例")}
               </>
             ) : (
               <>

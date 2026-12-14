@@ -107,7 +107,7 @@ export function QuantizeHessianPanel({
   };
 
   return (
-    <div className="tool-field tool-field-wide bq-required bq-hessian-box">
+    <div className="tool-field tool-field-wide bq-hessian-box" data-missing={!hessianDir.trim() ? "true" : undefined}>
       <div className="bq-field-label">
         <label htmlFor="bq-hessian_dir">Hessian 目录（必填）</label>
         <BaseQuantFieldHelp field="hessian_dir" label="Hessian 目录（必填）" />
@@ -266,7 +266,7 @@ export function QuantizeHessianPanel({
             </p>
           )}
 
-          <div className="tool-row">
+          <div className="tool-row bq-hessian-actions">
             <button
               type="button"
               className="bq-btn-primary"
