@@ -95,14 +95,14 @@ def _load_cache_sample(path: Path, family: str) -> tuple[torch.Tensor, Any]:
         "moss_image": "_moss_image.npz",
     }[family]
     stem = path.name[: -len(latent_suffix)]
-    stem = re.sub(r"_\d{4}x\d{4}$", "", stem)
+    stem = re.sub(r"_\d+x\d+$", "", stem)
     text_path = next(
         (path.with_name(stem + suffix) for suffix in suffixes
          if path.with_name(stem + suffix).is_file()),
         None,
     )
     if text_path is None:
-        candidates = [path.parent / f"{path.stem}{suffix}" for suffix in suffixes]
+        candidates = [path.parent / f"{stem}{suffix}" for suffix in suffixes]
         raise FileNotFoundError(f"text sidecar missing for {path}; looked in {candidates}")
     text = load_file(str(text_path), device="cpu")
     hiddens, mask = text.get("hiddens"), text.get("mask")
@@ -110,15 +110,15 @@ def _load_cache_sample(path: Path, family: str) -> tuple[torch.Tensor, Any]:
         raise ValueError(f"text sidecar requires hiddens and mask: {text_path}")
     hiddens = hiddens.float()
     mask = mask.bool()
+    unbatched_rank = 3 if family == "krea2_raw" else 2
+    if hiddens.ndim == unbatched_rank:
+        hiddens = hiddens.unsqueeze(0)
+    if mask.ndim == 1:
+        mask = mask.unsqueeze(0)
     if family in ("krea2_raw", "qwen_image_2_1", "moss_image"):
-        if hiddens.ndim == 2:
-            hiddens = hiddens.unsqueeze(0)
-        if mask.ndim == 1:
-            mask = mask.unsqueeze(0)
         text_value: Any = (hiddens, mask)
     else:
-        prompts = [hiddens[i][mask[i]] for i in range(hiddens.shape[0])] if hiddens.ndim == 3 else [hiddens]
-        text_value = prompts
+        text_value = [hiddens[i][mask[i]] for i in range(hiddens.shape[0])]
     return latent, text_value
 
 
@@ -210,7 +210,7 @@ def _collect_chunk(
                     generator = torch.Generator(device="cpu").manual_seed(
                         seed + sample_index * 1009 + timestep_index
                     )
-                    noise = torch.randn(x0.shape, generator=generator, dtype=dtype)
+                    noise = torch.randn(x0.shape, generator=generator, dtype=dtype).to(device=device)
                     sigma = torch.tensor([timestep], device=device, dtype=torch.float32)
                     _family_forward(
                         family, model, (1.0 - timestep) * x0 + timestep * noise, text, sigma
