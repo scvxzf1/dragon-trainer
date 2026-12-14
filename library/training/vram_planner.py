@@ -257,6 +257,194 @@ def _fusion_patch(family: str, *, enable: bool, quant_mode: str) -> dict[str, An
     return {"dit_triton_fusion": "auto"}
 
 
+def _make_candidate_template(
+    *,
+    family: str,
+    supports_bf16: bool,
+    attn_mode: str,
+    base_mixed: str,
+    usable_vram_gib: float,
+    num_blocks: int,
+    resolution: int,
+    batch_size: int,
+    lora_rank: int,
+    task: str | None,
+    profile_id: str,
+    label: str,
+    quant_mode: str,
+    gradient_checkpointing: bool,
+    eager_fusion: bool,
+    prequantized_format: str | None,
+    extra_patch: dict[str, Any],
+    notes: list[str],
+) -> dict[str, Any]:
+    swap = _minimum_fitting_swap(
+        usable_vram_gib=usable_vram_gib,
+        family=family,
+        quant_mode=quant_mode,
+        num_blocks=num_blocks,
+        gradient_checkpointing=gradient_checkpointing,
+        eager_fusion=eager_fusion,
+        resolution=resolution,
+        batch_size=batch_size,
+        lora_rank=lora_rank,
+        task=task,
+    )
+    peak_gib, speed, breakdown = _estimate_candidate_metrics(
+        family=family,
+        quant_mode=quant_mode,
+        num_blocks=num_blocks,
+        blocks_to_swap=swap,
+        gradient_checkpointing=gradient_checkpointing,
+        eager_fusion=eager_fusion,
+        resolution=resolution,
+        batch_size=batch_size,
+        lora_rank=lora_rank,
+        task=task,
+    )
+    patch: dict[str, Any] = {
+        "model_family": family,
+        "mixed_precision": base_mixed,
+        "base_compute": "w8a8_jetfire" if quant_mode == "w8a8_jetfire" else (
+            "nf4" if quant_mode == "nf4" else "bf16"
+        ),
+        "attn_mode": attn_mode,
+        "torch_compile": False,
+        "gradient_checkpointing": gradient_checkpointing,
+        "selective_checkpoint": "off",
+        "blocks_to_swap": swap,
+        "block_swap_transfer_dtype": "bf16",
+        "adaptive_precision": "fp16_fp32" if (family == "z_image" and not supports_bf16) else "off",
+    }
+    if family == "z_image" and not supports_bf16:
+        patch["max_data_loader_n_workers"] = 0
+        patch["block_swap_restore_mode"] = "foreach"
+    if family == "qwen_image_2_1" and task is not None:
+        patch["qwen_image_2_1_task"] = task
+    patch.update(_fusion_patch(family, enable=eager_fusion, quant_mode=quant_mode))
+    patch.update(extra_patch)
+    return {
+        "id": profile_id,
+        "label": label,
+        "quant_mode": quant_mode,
+        "prequantized_format": prequantized_format,
+        "fits_vram": peak_gib <= usable_vram_gib,
+        "estimated_peak_vram_gib": peak_gib,
+        "headroom_gib": round(usable_vram_gib - peak_gib, 2),
+        "estimated_relative_speed": speed,
+        "breakdown": breakdown,
+        "config_patch": patch,
+        "notes": notes,
+    }
+
+
+def _build_prequantized_templates(
+    *,
+    family: str,
+    spec: Any,
+    include_experimental: bool,
+    common: dict[str, Any],
+) -> list[dict[str, Any]]:
+    specs: list[tuple[str, str, str, str, str]] = []
+    if spec.topology.mixed_nf4_mlp_spec is not None:
+        specs.append((
+            "prequant_mixed_nf4",
+            "预量化 Mixed-NF4（main-mlp-nf4-v1）",
+            "mixed_nf4",
+            "main-mlp-nf4-v1",
+            "需先通过 convert-mixed-nf4 生成 MLP NF4 权重文件。",
+        ))
+    if family in QTIP_RUNTIME_FAMILIES:
+        specs.extend([
+            (
+                "prequant_qtip_4bit",
+                "预量化 QTIP 1MAD 4-bit",
+                "qtip_4bit",
+                "qtip_1mad_v1_4bit",
+                "需先通过 convert-qtip 生成 4-bit QTIP 权重；支持异步 pin 块搬运。",
+            ),
+            (
+                "prequant_qtip_3bit",
+                "预量化 QTIP 1MAD 3-bit",
+                "qtip_3bit",
+                "qtip_1mad_v1_3bit",
+                "3-bit 极限压显存档位，需先通过 convert-qtip 转换底模。",
+            ),
+        ])
+        if include_experimental:
+            specs.append((
+                "prequant_qtip_2bit",
+                "预量化 QTIP 1MAD 2-bit（实验）",
+                "qtip_2bit",
+                "qtip_1mad_v1_2bit",
+                "2-bit 实验探针，建议配合 Hessian 敏感度加权使用。",
+            ))
+    return [
+        _make_candidate_template(
+            **common,
+            profile_id=pid,
+            label=label,
+            quant_mode=qmode,
+            gradient_checkpointing=True,
+            eager_fusion=False,
+            prequantized_format=fmt,
+            extra_patch={},
+            notes=[note],
+        )
+        for pid, label, qmode, fmt, note in specs
+    ]
+
+
+def _build_runtime_quant_templates(
+    *,
+    family: str,
+    spec: Any,
+    supports_bf16: bool,
+    include_experimental: bool,
+    prefer_eager: bool,
+    common: dict[str, Any],
+) -> list[dict[str, Any]]:
+    templates: list[dict[str, Any]] = []
+    if supports_bf16 and "w8a8_jetfire" in spec.quantization.runtime_base_compute:
+        templates.append(_make_candidate_template(
+            **common,
+            profile_id="w8a8_jetfire_eager",
+            label="W8A8 Jetfire + Eager Triton 融合",
+            quant_mode="w8a8_jetfire",
+            gradient_checkpointing=True,
+            eager_fusion=prefer_eager,
+            prequantized_format=None,
+            extra_patch={"jetfire_fused_nonlinear": True},
+            notes=["8-bit 分块 INT8 动态量化，大幅降权重量并保持 BF16 精度域。"],
+        ))
+    if family == "krea2_raw":
+        if supports_bf16:
+            templates.append(_make_candidate_template(
+                **common,
+                profile_id="krea2_runtime_nf4",
+                label="Krea-2 运行时 NF4",
+                quant_mode="nf4",
+                gradient_checkpointing=True,
+                eager_fusion=False,
+                prequantized_format=None,
+                extra_patch={"mixed_precision": "bf16"},
+                notes=["无需预量化产物，显著压缩 Krea-2 13B 驻留显存。"],
+            ))
+        elif include_experimental:
+            templates.append(_make_candidate_template(
+                **common,
+                profile_id="krea2_sm7x_nf4_dir1",
+                label="Krea-2 pre-Ampere NF4 (nf4_dir1 + attn_fp16)",
+                quant_mode="nf4",
+                gradient_checkpointing=True,
+                eager_fusion=False,
+                prequantized_format=None,
+                extra_patch={"mixed_precision": "bf16", "attn_mode": "torch", "nf4_dir1": True, "krea2_attn_fp16": True},
+                notes=["V100/Turing 实验开关：保持外层 BF16，内层启用 FP16 Tensor Core。"],
+            ))
+    return templates
+
+
 def _build_candidate_templates(
     *,
     family: str,
@@ -276,82 +464,20 @@ def _build_candidate_templates(
     mem = _FAMILY_MEMORY_MODELS[family]
     attn_mode = mem.default_attn_mode if supports_bf16 else "torch"
     base_mixed = "bf16" if supports_bf16 else "fp16"
-
+    common = {
+        "family": family,
+        "supports_bf16": supports_bf16,
+        "attn_mode": attn_mode,
+        "base_mixed": base_mixed,
+        "usable_vram_gib": usable_vram_gib,
+        "num_blocks": num_blocks,
+        "resolution": resolution,
+        "batch_size": batch_size,
+        "lora_rank": lora_rank,
+        "task": task,
+    }
     templates: list[dict[str, Any]] = []
 
-    def add_template(
-        *,
-        profile_id: str,
-        label: str,
-        quant_mode: str,
-        gradient_checkpointing: bool,
-        eager_fusion: bool,
-        prequantized_format: str | None,
-        extra_patch: dict[str, Any],
-        notes: list[str],
-    ) -> None:
-        swap = _minimum_fitting_swap(
-            usable_vram_gib=usable_vram_gib,
-            family=family,
-            quant_mode=quant_mode,
-            num_blocks=num_blocks,
-            gradient_checkpointing=gradient_checkpointing,
-            eager_fusion=eager_fusion,
-            resolution=resolution,
-            batch_size=batch_size,
-            lora_rank=lora_rank,
-            task=task,
-        )
-        peak_gib, speed, breakdown = _estimate_candidate_metrics(
-            family=family,
-            quant_mode=quant_mode,
-            num_blocks=num_blocks,
-            blocks_to_swap=swap,
-            gradient_checkpointing=gradient_checkpointing,
-            eager_fusion=eager_fusion,
-            resolution=resolution,
-            batch_size=batch_size,
-            lora_rank=lora_rank,
-            task=task,
-        )
-        patch: dict[str, Any] = {
-            "model_family": family,
-            "mixed_precision": base_mixed,
-            "base_compute": "w8a8_jetfire" if quant_mode == "w8a8_jetfire" else (
-                "nf4" if quant_mode == "nf4" else "bf16"
-            ),
-            "attn_mode": attn_mode,
-            "torch_compile": False,
-            "gradient_checkpointing": gradient_checkpointing,
-            "selective_checkpoint": "off",
-            "blocks_to_swap": swap,
-            "block_swap_transfer_dtype": "bf16",
-            "adaptive_precision": "fp16_fp32" if (family == "z_image" and not supports_bf16) else "off",
-        }
-        if family == "z_image" and not supports_bf16:
-            patch["max_data_loader_n_workers"] = 0
-            patch["block_swap_restore_mode"] = "foreach"
-        if family == "qwen_image_2_1" and task is not None:
-            patch["qwen_image_2_1_task"] = task
-        patch.update(_fusion_patch(family, enable=eager_fusion, quant_mode=quant_mode))
-        patch.update(extra_patch)
-        templates.append(
-            {
-                "id": profile_id,
-                "label": label,
-                "quant_mode": quant_mode,
-                "prequantized_format": prequantized_format,
-                "fits_vram": peak_gib <= usable_vram_gib,
-                "estimated_peak_vram_gib": peak_gib,
-                "headroom_gib": round(usable_vram_gib - peak_gib, 2),
-                "estimated_relative_speed": speed,
-                "breakdown": breakdown,
-                "config_patch": patch,
-                "notes": notes,
-            }
-        )
-
-    # 1. BF16/FP16 no-ckpt fast candidate (only meaningful when swap=0 fits)
     no_ckpt_peak, _, _ = _estimate_candidate_metrics(
         family=family,
         quant_mode="bf16",
@@ -365,7 +491,8 @@ def _build_candidate_templates(
         task=task,
     )
     if no_ckpt_peak <= usable_vram_gib:
-        add_template(
+        templates.append(_make_candidate_template(
+            **common,
             profile_id=f"{base_mixed}_eager_no_ckpt",
             label=f"{base_mixed.upper()} Eager（无重计算）",
             quant_mode="bf16",
@@ -374,9 +501,9 @@ def _build_candidate_templates(
             prequantized_format=None,
             extra_patch={},
             notes=["无激活重计算，适合显存宽裕时追求最快吞吐。"],
-        )
-    # 2. Standard BF16/FP16 balanced candidate
-    add_template(
+        ))
+    templates.append(_make_candidate_template(
+        **common,
         profile_id=f"{base_mixed}_eager_balanced",
         label=f"{base_mixed.upper()} Eager（标准）",
         quant_mode="bf16",
@@ -385,94 +512,19 @@ def _build_candidate_templates(
         prequantized_format=None,
         extra_patch={},
         notes=["原生全权重量精度，兼容全部适配器与常规微调。"],
-    )
-    # 3. Runtime W8A8 Jetfire (Ampere+ / BF16 only)
-    if supports_bf16 and "w8a8_jetfire" in spec.quantization.runtime_base_compute:
-        add_template(
-            profile_id="w8a8_jetfire_eager",
-            label="W8A8 Jetfire + Eager Triton 融合",
-            quant_mode="w8a8_jetfire",
-            gradient_checkpointing=True,
-            eager_fusion=prefer_eager,
-            prequantized_format=None,
-            extra_patch={"jetfire_fused_nonlinear": True},
-            notes=["8-bit 分块 INT8 动态量化，大幅降权重量并保持 BF16 精度域。"],
-        )
-    # 4. Krea-2 runtime NF4 (Ampere+, or pre-Ampere experimental dir1 + attn_fp16)
-    if family == "krea2_raw":
-        if supports_bf16:
-            add_template(
-                profile_id="krea2_runtime_nf4",
-                label="Krea-2 运行时 NF4",
-                quant_mode="nf4",
-                gradient_checkpointing=True,
-                eager_fusion=False,
-                prequantized_format=None,
-                extra_patch={"mixed_precision": "bf16"},
-                notes=["无需预量化产物，显著压缩 Krea-2 13B 驻留显存。"],
-            )
-        elif include_experimental:
-            add_template(
-                profile_id="krea2_sm7x_nf4_dir1",
-                label="Krea-2 pre-Ampere NF4 (nf4_dir1 + attn_fp16)",
-                quant_mode="nf4",
-                gradient_checkpointing=True,
-                eager_fusion=False,
-                prequantized_format=None,
-                extra_patch={
-                    "mixed_precision": "bf16",
-                    "attn_mode": "torch",
-                    "nf4_dir1": True,
-                    "krea2_attn_fp16": True,
-                },
-                notes=["V100/Turing 实验开关：保持外层 BF16，内层启用 FP16 Tensor Core。"],
-            )
-
-    # 5. Prequantized assets (BF16 Ampere+ only)
+    ))
+    templates.extend(_build_runtime_quant_templates(
+        family=family,
+        spec=spec,
+        supports_bf16=supports_bf16,
+        include_experimental=include_experimental,
+        prefer_eager=prefer_eager,
+        common=common,
+    ))
     if include_prequantized and supports_bf16:
-        if spec.topology.mixed_nf4_mlp_spec is not None:
-            add_template(
-                profile_id="prequant_mixed_nf4",
-                label="预量化 Mixed-NF4（main-mlp-nf4-v1）",
-                quant_mode="mixed_nf4",
-                gradient_checkpointing=True,
-                eager_fusion=False,
-                prequantized_format="main-mlp-nf4-v1",
-                extra_patch={},
-                notes=["需先通过 convert-mixed-nf4 生成 MLP NF4 权重文件。"],
-            )
-        if family in QTIP_RUNTIME_FAMILIES:
-            add_template(
-                profile_id="prequant_qtip_4bit",
-                label="预量化 QTIP 1MAD 4-bit",
-                quant_mode="qtip_4bit",
-                gradient_checkpointing=True,
-                eager_fusion=False,
-                prequantized_format="qtip_1mad_v1_4bit",
-                extra_patch={},
-                notes=["需先通过 convert-qtip 生成 4-bit QTIP 权重；支持异步 pin 块搬运。"],
-            )
-            add_template(
-                profile_id="prequant_qtip_3bit",
-                label="预量化 QTIP 1MAD 3-bit",
-                quant_mode="qtip_3bit",
-                gradient_checkpointing=True,
-                eager_fusion=False,
-                prequantized_format="qtip_1mad_v1_3bit",
-                extra_patch={},
-                notes=["3-bit 极限压显存档位，需先通过 convert-qtip 转换底模。"],
-            )
-            if include_experimental:
-                add_template(
-                    profile_id="prequant_qtip_2bit",
-                    label="预量化 QTIP 1MAD 2-bit（实验）",
-                    quant_mode="qtip_2bit",
-                    gradient_checkpointing=True,
-                    eager_fusion=False,
-                    prequantized_format="qtip_1mad_v1_2bit",
-                    extra_patch={},
-                    notes=["2-bit 实验探针，建议配合 Hessian 敏感度加权使用。"],
-                )
+        templates.extend(_build_prequantized_templates(
+            family=family, spec=spec, include_experimental=include_experimental, common=common,
+        ))
     return templates
 
 
@@ -576,6 +628,49 @@ def _select_diverse_top_k(legal: list[dict[str, Any]], top_k: int) -> list[dict[
     return selected[:top_k]
 
 
+def _validate_planner_request(
+    *,
+    model_family: str,
+    vram_gib: float,
+    sm: tuple[int, int] | list[int] | str | None,
+    resolution: int,
+    batch_size: int,
+    lora_rank: int,
+    task: str | None,
+    num_blocks: int | None,
+    top_k: int,
+) -> tuple[str, Any, float, tuple[int, int], int, str | None]:
+    canonical_family = normalize_registered_family(
+        model_family, source="vram_planner model_family", allow_aliases=True
+    )
+    if canonical_family not in _FAMILY_MEMORY_MODELS:
+        raise ValueError(f"no VRAM budget model registered for {canonical_family!r}")
+    if isinstance(vram_gib, bool) or not math.isfinite(float(vram_gib)) or float(vram_gib) <= 0:
+        raise ValueError(f"vram_gib must be a positive finite number; got {vram_gib!r}")
+    if isinstance(resolution, bool) or int(resolution) < 256:
+        raise ValueError(f"resolution must be >= 256; got {resolution!r}")
+    if isinstance(batch_size, bool) or int(batch_size) < 1:
+        raise ValueError(f"batch_size must be >= 1; got {batch_size!r}")
+    if isinstance(lora_rank, bool) or int(lora_rank) < 1:
+        raise ValueError(f"lora_rank must be >= 1; got {lora_rank!r}")
+    if isinstance(top_k, bool) or int(top_k) < 1:
+        raise ValueError(f"top_k must be >= 1; got {top_k!r}")
+
+    sm_tuple = parse_sm_capability(sm)
+    block_count = resolve_family_block_count(canonical_family, num_blocks)
+    spec = get_model_family_spec(canonical_family)
+    normalized_task = str(task).strip().lower() if task is not None else None
+    if canonical_family == "qwen_image_2_1":
+        normalized_task = normalized_task or "t2i"
+        if normalized_task not in spec.supported_tasks:
+            raise ValueError(
+                f"invalid task {normalized_task!r} for qwen_image_2_1; expected {sorted(spec.supported_tasks)}"
+            )
+    elif normalized_task is not None and normalized_task not in spec.supported_tasks:
+        raise ValueError(f"task={normalized_task!r} is not supported for {canonical_family}")
+    return canonical_family, spec, float(vram_gib), sm_tuple, block_count, normalized_task
+
+
 def plan_vram_profiles(
     *,
     model_family: str,
@@ -596,38 +691,18 @@ def plan_vram_profiles(
     base_config: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Recommend legality-checked Top-K VRAM profiles across all five model families."""
-    canonical_family = normalize_registered_family(
-        model_family, source="vram_planner model_family", allow_aliases=True
+    canonical_family, spec, vram_val, sm_tuple, block_count, normalized_task = _validate_planner_request(
+        model_family=model_family,
+        vram_gib=vram_gib,
+        sm=sm,
+        resolution=resolution,
+        batch_size=batch_size,
+        lora_rank=lora_rank,
+        task=task,
+        num_blocks=num_blocks,
+        top_k=top_k,
     )
-    if canonical_family not in _FAMILY_MEMORY_MODELS:
-        raise ValueError(f"no VRAM budget model registered for {canonical_family!r}")
-    if isinstance(vram_gib, bool) or not math.isfinite(float(vram_gib)) or float(vram_gib) <= 0:
-        raise ValueError(f"vram_gib must be a positive finite number; got {vram_gib!r}")
-    vram_val = float(vram_gib)
-    if isinstance(resolution, bool) or int(resolution) < 256:
-        raise ValueError(f"resolution must be >= 256; got {resolution!r}")
-    if isinstance(batch_size, bool) or int(batch_size) < 1:
-        raise ValueError(f"batch_size must be >= 1; got {batch_size!r}")
-    if isinstance(lora_rank, bool) or int(lora_rank) < 1:
-        raise ValueError(f"lora_rank must be >= 1; got {lora_rank!r}")
-    if isinstance(top_k, bool) or int(top_k) < 1:
-        raise ValueError(f"top_k must be >= 1; got {top_k!r}")
-
-    sm_tuple = parse_sm_capability(sm)
     supports_bf16 = sm_tuple >= (NATIVE_BF16_TENSOR_CORE_MIN_MAJOR, 0)
-    block_count = resolve_family_block_count(canonical_family, num_blocks)
-    spec = get_model_family_spec(canonical_family)
-
-    normalized_task = str(task).strip().lower() if task is not None else None
-    if canonical_family == "qwen_image_2_1":
-        normalized_task = normalized_task or "t2i"
-        if normalized_task not in spec.supported_tasks:
-            raise ValueError(
-                f"invalid task {normalized_task!r} for qwen_image_2_1; expected {sorted(spec.supported_tasks)}"
-            )
-    elif normalized_task is not None and normalized_task not in spec.supported_tasks:
-        raise ValueError(f"task={normalized_task!r} is not supported for {canonical_family}")
-
     reserve_gib = max(vram_val * float(safety_margin_ratio), float(min_reserve_gib))
     usable_vram_gib = max(0.5, round(vram_val - reserve_gib, 2))
 
