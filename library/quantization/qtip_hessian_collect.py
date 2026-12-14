@@ -263,6 +263,131 @@ def _collect_chunk(
         accumulators.clear()
 
 
+def _pin_cpu_tensor(tensor: torch.Tensor) -> torch.Tensor:
+    if tensor.numel() > 0 and tensor.device.type == "cpu" and not tensor.is_pinned():
+        try:
+            return tensor.pin_memory()
+        except RuntimeError:
+            return tensor
+    return tensor
+
+
+def _collect_block_stream_slots(
+    block: torch.nn.Module,
+) -> tuple[
+    list[tuple[torch.nn.Parameter, torch.Tensor, torch.Tensor]],
+    list[tuple[torch.nn.Module, str, torch.Tensor, torch.Tensor]],
+]:
+    """Collect original CPU tensors and pinned staging copies for one block."""
+    param_slots: list[tuple[torch.nn.Parameter, torch.Tensor, torch.Tensor]] = []
+    buffer_slots: list[tuple[torch.nn.Module, str, torch.Tensor, torch.Tensor]] = []
+    seen_modules: set[int] = set()
+    seen_params: set[int] = set()
+    for submod in block.modules():
+        if id(submod) in seen_modules:
+            continue
+        seen_modules.add(id(submod))
+        for param in submod._parameters.values():
+            if param is None or id(param) in seen_params:
+                continue
+            seen_params.add(id(param))
+            orig = param.data
+            param_slots.append((param, orig, _pin_cpu_tensor(orig)))
+        for buf_name, buf in submod._buffers.items():
+            if buf is None:
+                continue
+            buffer_slots.append((submod, buf_name, buf, _pin_cpu_tensor(buf)))
+    return param_slots, buffer_slots
+
+
+@contextmanager
+def _cuda_async_block_stream(blocks: Any, target_device: torch.device):
+    """Stream transformer blocks onto CUDA using pinned H2D double buffering."""
+    block_list = list(blocks)
+    block_slots = [_collect_block_stream_slots(block) for block in block_list]
+    copy_stream = torch.cuda.Stream(device=target_device)
+    inflight: dict[int, tuple[torch.cuda.Event, list[torch.Tensor], list[torch.Tensor]]] = {}
+    active_depth: dict[int, int] = {}
+    handles = []
+
+    def _start_prefetch(idx: int) -> None:
+        if idx < 0 or idx >= len(block_slots) or idx in inflight or active_depth.get(idx, 0) > 0:
+            return
+        param_slots, buf_slots = block_slots[idx]
+        with torch.cuda.stream(copy_stream):
+            gpu_params = [src.to(device=target_device, non_blocking=True) for _p, _o, src in param_slots]
+            gpu_bufs = [src.to(device=target_device, non_blocking=True) for _m, _k, _o, src in buf_slots]
+            ready = torch.cuda.Event()
+            ready.record(copy_stream)
+        inflight[idx] = (ready, gpu_params, gpu_bufs)
+
+    def _restore_block(idx: int) -> None:
+        param_slots, buf_slots = block_slots[idx]
+        for param, orig, _src in param_slots:
+            param.data = orig
+        for submod, buf_name, orig, _src in buf_slots:
+            submod._buffers[buf_name] = orig
+
+    def _make_pre_hook(idx: int):
+        def _pre_hook(_mod: torch.nn.Module, _args: Any) -> None:
+            depth = active_depth.get(idx, 0)
+            if depth == 0:
+                if idx not in inflight:
+                    _start_prefetch(idx)
+                ready, gpu_params, gpu_bufs = inflight.pop(idx)
+                # Drop stale unconsumed prefetches on non-linear jumps to cap VRAM usage.
+                inflight.clear()
+                compute_stream = torch.cuda.current_stream(target_device)
+                compute_stream.wait_event(ready)
+                for gpu_t in gpu_params:
+                    gpu_t.record_stream(compute_stream)
+                for gpu_t in gpu_bufs:
+                    gpu_t.record_stream(compute_stream)
+                param_slots, buf_slots = block_slots[idx]
+                for (param, _orig, _src), gpu_t in zip(param_slots, gpu_params):
+                    param.data = gpu_t
+                for (submod, buf_name, _orig, _src), gpu_t in zip(buf_slots, gpu_bufs):
+                    submod._buffers[buf_name] = gpu_t
+            active_depth[idx] = depth + 1
+            _start_prefetch(idx + 1)
+
+        return _pre_hook
+
+    def _make_post_hook(idx: int):
+        def _post_hook(_mod: torch.nn.Module, _args: Any, _out: Any) -> None:
+            depth = active_depth.get(idx, 0)
+            if depth <= 1:
+                active_depth.pop(idx, None)
+                _restore_block(idx)
+            else:
+                active_depth[idx] = depth - 1
+
+        return _post_hook
+
+    body_ok = False
+    try:
+        for idx, block in enumerate(block_list):
+            handles.append(block.register_forward_pre_hook(_make_pre_hook(idx)))
+            handles.append(block.register_forward_hook(_make_post_hook(idx)))
+        yield
+        body_ok = True
+    finally:
+        for handle in handles:
+            handle.remove()
+        try:
+            copy_stream.synchronize()
+            torch.cuda.current_stream(target_device).synchronize()
+        except Exception:
+            if body_ok:
+                raise
+        finally:
+            for idx in range(len(block_slots)):
+                _restore_block(idx)
+            inflight.clear()
+            active_depth.clear()
+            block_slots.clear()
+
+
 @contextmanager
 def _prepare_model_device(
     model: torch.nn.Module,
@@ -289,6 +414,10 @@ def _prepare_model_device(
         param.data = param.data.to(device=target_device)
     for buf in model.buffers(recurse=False):
         buf.data = buf.data.to(device=target_device)
+    if target_device.type == "cuda":
+        with _cuda_async_block_stream(blocks, target_device):
+            yield
+        return
     handles = []
     def _move_to_target(mod: torch.nn.Module, _args: Any) -> None:
         mod.to(device=target_device)
