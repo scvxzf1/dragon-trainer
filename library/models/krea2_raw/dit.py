@@ -41,6 +41,7 @@ _PP_SIMPLIFY = os.environ.get("KREA2_PP_SIMPLIFY", "0") == "1"
 _PP_MLP_CKPT = os.environ.get("KREA2_PP_MLP_CKPT", "1") != "0"
 _PP_MLP_CHUNKS = int(os.environ.get("KREA2_PP_MLP_CHUNKS", "8"))
 
+from library.models.krea2_raw import eager_fusion
 from library.models.krea2_raw.attention_backend import (
     normalize_krea2_attention_mode,
     run_krea2_attention,
@@ -273,7 +274,7 @@ class RMSNorm(torch.nn.Module):
         return out
 
 
-class SwiGLU(torch.nn.Module):
+class SwiGLU(eager_fusion.ProjectionGroup):
     def __init__(
         self, features: int, multiplier: int, bias: bool = False, multiple: int = 128
     ):
@@ -289,7 +290,7 @@ class SwiGLU(torch.nn.Module):
         # enable/disable toggles this too.
         self.gradient_checkpointing = False
 
-    def _mlp_chunk(self, hidden: Tensor, jetfire_norm=None) -> Tensor:
+    def _mlp_chunk(self, hidden: Tensor, jetfire_norm=None, fusion=None) -> Tensor:
         # Pin the dtype at the chunk entry.  With chunk(2) a fp16 gate/up output
         # is 2176*16384*2 = 68 MiB, while fp32 is 136 MiB -- the exact size the
         # backward OOM asked for, i.e. the chunk math was running in fp32.
@@ -300,9 +301,11 @@ class SwiGLU(torch.nn.Module):
             from library.quantization.jetfire_fused_wiring import krea_mlp_chunk
             return krea_mlp_chunk(self, hidden, jetfire_norm, compute_dtype)
         hidden = hidden.to(compute_dtype)
+        if fusion is not None:
+            return fusion.mlp_chunk(self, hidden)
         return self.down(F.silu(self.gate(hidden)) * self.up(hidden))
 
-    def forward(self, x: Tensor, jetfire_norm=None) -> Tensor:
+    def forward(self, x: Tensor, jetfire_norm=None, fusion=None) -> Tensor:
         # The MLP is token-independent along the sequence dim, so under gradient
         # checkpointing we split the sequence and run *complete* MLPs per chunk,
         # concatenating only the projected 6144-dim result.
@@ -332,20 +335,20 @@ class SwiGLU(torch.nn.Module):
         # applied on *both* branches so the req=False precompute pass never
         # materialises the whole 4352-long sequence either.
         if _PP_SIMPLIFY:
-            return self._mlp_chunk(x, jetfire_norm)
+            return self._mlp_chunk(x, jetfire_norm, fusion)
         chunks = x.chunk(_PP_MLP_CHUNKS, dim=-2)
         if not checkpointing:
-            return torch.cat([self._mlp_chunk(chunk, jetfire_norm) for chunk in chunks], dim=-2)
+            return torch.cat([self._mlp_chunk(chunk, jetfire_norm, fusion) for chunk in chunks], dim=-2)
         return torch.cat(
             [
-                torch_checkpoint(self._mlp_chunk, chunk, jetfire_norm, use_reentrant=False)
+                torch_checkpoint(self._mlp_chunk, chunk, jetfire_norm, fusion, use_reentrant=False)
                 for chunk in chunks
             ],
             dim=-2,
         )
 
 
-class Attention(torch.nn.Module):
+class Attention(eager_fusion.ProjectionGroup):
     def __init__(self, dim: int, heads: int, kvheads: int = None, bias: bool = False):
         super().__init__()
         self.heads = heads
@@ -367,8 +370,9 @@ class Attention(torch.nn.Module):
         self.gradient_checkpointing = True
 
     def forward(
-        self, qkv: Tensor, freqs: Tensor | None = None, mask: Tensor | None = None, jetfire_norm=None
+        self, qkv: Tensor, freqs: Tensor | None = None, mask: Tensor | None = None, jetfire_norm=None, fusion=None
     ) -> Tensor:
+        rotate = fusion is not None and fusion.can_rotate(self.qknorm, qkv, freqs)
         def _prepare(
             inp: Tensor, freqs_slice: Tensor | None
         ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
@@ -376,6 +380,8 @@ class Attention(torch.nn.Module):
             if jetfire_norm is not None:
                 from library.quantization.jetfire_fused_wiring import krea_norm_chunk
                 q, k, v, gate = krea_norm_chunk(inp, jetfire_norm, (self.wq, self.wk, self.wv, self.gate), inp.dtype)
+            elif fusion is not None and fusion.qkvg is not None:
+                q, k, v, gate = fusion.qkvg(inp)
             else:
                 q, k, v, gate = self.wq(inp), self.wk(inp), self.wv(inp), self.gate(inp)
             q, k, v = (
@@ -383,6 +389,9 @@ class Attention(torch.nn.Module):
                 rearrange(k, "B L (H D) -> B H L D", H=self.kvheads),
                 rearrange(v, "B L (H D) -> B H L D", H=self.kvheads),
             )
+            if rotate:
+                q, k = fusion.rotate(self.qknorm, q, k, freqs_slice)
+                return q, k, v, gate
             q, k, v = self.qknorm(q, k, v)
             if freqs_slice is not None:
                 q, k = ropeapply(q, k, freqs_slice)
@@ -399,6 +408,7 @@ class Attention(torch.nn.Module):
         seq = int(qkv.shape[-2])
         checkpointed = (
             not _PP_SIMPLIFY
+            and not rotate
             and self.training
             and torch.is_grad_enabled()
             and (qkv.requires_grad or (jetfire_norm is not None and any(
@@ -428,10 +438,9 @@ class Attention(torch.nn.Module):
             del parts
 
         out = self.wo(
-            run_krea2_attention(
-                q, k, v, mask=mask, gqa=self.gqa, mode=self.attn_mode
+            eager_fusion.attention_gate(
+                fusion, run_krea2_attention(q, k, v, mask=mask, gqa=self.gqa, mode=self.attn_mode), gate
             )
-            * F.sigmoid(gate)
         )
 
         return out
@@ -585,6 +594,7 @@ class SingleStreamBlock(nn.Module):
         modulation = tuple(value.to(compute_dtype) for value in self.mod(vec))
         prescale, preshift, pregate, postscale, postshift, postgate = modulation
         fused = getattr(self, "_jetfire_fused_enabled", False)
+        fusion = eager_fusion.for_block(self)
         if fused:
             from library.quantization.jetfire_fused_wiring import krea_norm_args
 
@@ -592,9 +602,9 @@ class SingleStreamBlock(nn.Module):
             if fused and self._jetfire_qkv_ok:
                 args = krea_norm_args(self, self.prenorm, prescale, preshift, "qkv")
                 return self.attn(hidden, freqs, mask, jetfire_norm=args).to(compute_dtype)
-            attn_input = ((1 + prescale) * self.prenorm(hidden) + preshift).to(
-                compute_dtype
-            )
+            attn_input = eager_fusion.modulate(fusion, self.prenorm, hidden, prescale, preshift)
+            if fusion is not None:
+                return self.attn(attn_input, freqs, mask, fusion=fusion).to(compute_dtype)
             return self.attn(attn_input, freqs, mask).to(compute_dtype)
 
         # Nested checkpoint on the *first* half (attention), use_reentrant=False.
@@ -623,15 +633,15 @@ class SingleStreamBlock(nn.Module):
             )
         else:
             attn_output = _attn_step(x)
-        x = x + pregate * attn_output
         if fused and self._jetfire_mlp_ok:
+            x = eager_fusion.residual(fusion, x, pregate, attn_output)
             args = krea_norm_args(self, self.postnorm, postscale, postshift, "mlp")
             return x + postgate * self.mlp(x, jetfire_norm=args).to(compute_dtype)
-        mlp_input = ((1 + postscale) * self.postnorm(x) + postshift).to(
-            compute_dtype
+        x, mlp_input = eager_fusion.residual_modulate(
+            fusion, x, attn_output, pregate, self.postnorm, postscale, postshift
         )
-        mlp_output = self.mlp(mlp_input).to(compute_dtype)
-        x = x + postgate * mlp_output
+        mlp_output = self.mlp(mlp_input, fusion=fusion) if fusion is not None else self.mlp(mlp_input)
+        x = eager_fusion.residual(fusion, x, postgate, mlp_output.to(compute_dtype))
         return x
 
     def forward(
@@ -885,6 +895,7 @@ class SingleStreamDiT(ExplicitBlockSwapMixin, nn.Module):
         签名不同, 但 swap 钩子 (wait_for_block / submit_move_blocks) 对 forward
         透明, 只夹在 block 调用前后.
         """
+        eager_fusion.install_krea2_packed_projections(self)
         for block_idx, block in enumerate(self.blocks):
             if self.blocks_to_swap:
                 self.offloader.wait_for_block(block_idx)

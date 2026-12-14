@@ -209,6 +209,7 @@
 | --- | --- | --- |
 | **[image_compression_bandwidth_audit_20261102.md](image_compression_bandwidth_audit_20261102.md)** | 专题入口 | 图像压缩 → 有效带宽：6 篇材料核验与本机实测 |
 | **[convrot_lifecycle_fix_90hx_20261003.md](convrot_lifecycle_fix_90hx_20261003.md)** | 专题入口 | 完成step图释放、offloader显式CPU park/restore、共享模型族兼容与真实VAE短测；不含500步长测。 |
+| **[eager_triton_fusion_five_families_ga102_20261214.md](eager_triton_fusion_five_families_ga102_20261214.md)** | 阶段实测 | 五族 Eager-First 通用 Triton 融合层（`library/ops/` + `--dit_triton_fusion`）GA102 统一口径单块对照：`off/auto/all` 实现 **1.23×–1.60×** 加速、峰值显存降 **42.1–344.5 MiB**、BF16 相对 L2 `0.11%–0.99%`。 |
 | [asymflow_parameterization.md](asymflow_parameterization.md) | 阶段快照 | Anima velocity / sigma 参数化记录 |
 | [channel_stats_content_independence.md](channel_stats_content_independence.md) | 阶段快照 | channel stats 与 content independence 分析 |
 | [convrot_90hx_validation_20261002.md](convrot_90hx_validation_20261002.md) | 含勘误指针 | 90HX 同预算速度筛选与否定结果；全程峰值口径见后续生命周期复测。 |

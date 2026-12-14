@@ -716,10 +716,16 @@ class Attention(nn.Module):
             kv = self.kv_proj(context)
             k, v = kv.unflatten(-1, (2, self.n_heads, self.head_dim)).unbind(dim=-3)
 
-        q = self.q_norm(q)
-        k = self.k_norm(k)
+        from library.anima.eager_fusion import qknorm_rope
+
+        fused_qk = qknorm_rope(self, q, k, rope_cos_sin)
+        if fused_qk is None:
+            q = self.q_norm(q)
+            k = self.k_norm(k)
+        else:
+            q, k = fused_qk
         v = self.v_norm(v)
-        if self.is_selfattn and rope_cos_sin is not None:
+        if self.is_selfattn and rope_cos_sin is not None and fused_qk is None:
             q, k = apply_rotary_pos_emb_qk(
                 q, k, rope_cos_sin, tensor_format=self.qkv_format
             )
@@ -1499,6 +1505,11 @@ class Block(nn.Module):
         gate: torch.Tensor,
         branch: torch.Tensor,
     ) -> torch.Tensor:
+        from library.anima.eager_fusion import residual_gate
+
+        result = residual_gate(self, residual, gate, branch)
+        if result is not None:
+            return result
         if not self.fp32_residual:
             return residual + gate * branch
         return residual.float() + gate.float() * branch.float()
@@ -1584,6 +1595,11 @@ class Block(nn.Module):
             if fuse:
                 from library.quantization.jetfire_fused_wiring import anima_norm
                 return anima_norm(self, _x, _norm_layer, _scale, _shift, group)
+            from library.anima.eager_fusion import layernorm_mod
+
+            result = layernorm_mod(self, _x, _norm_layer, _scale, _shift, flatten=group != "mlp")
+            if result is not None:
+                return result
             result = _norm_layer(_x) * (1 + _scale) + _shift
             return result if group == "mlp" else result.flatten(1, 3)
 
@@ -1619,8 +1635,12 @@ class Block(nn.Module):
                 block_idx=self._block_idx,
                 block_phase="self_attn",
             )
-        x_B_T_H_W_D = self._gated_residual_add(
-            x_B_T_H_W_D, gate_self_attn_B_T_1_1_D, result
+        from library.anima.eager_fusion import residual_gate_norm_mod
+
+        x_B_T_H_W_D, normalized_x = residual_gate_norm_mod(
+            self, x_B_T_H_W_D, gate_self_attn_B_T_1_1_D, result,
+            self.layer_norm_cross_attn, scale_cross_attn_B_T_D, shift_cross_attn_B_T_D,
+            group="cross", bypass=bypass,
         )
         if _finite_checks_enabled(attn_params.debug_finite_checks):
             _assert_finite_tensor(
@@ -1646,13 +1666,11 @@ class Block(nn.Module):
                 block_idx=self._block_idx,
                 block_phase="cross_attn",
             )
-        normalized_x = _adaln_fn(
-            x_B_T_H_W_D,
-            self.layer_norm_cross_attn,
-            scale_cross_attn_B_T_1_1_D,
-            shift_cross_attn_B_T_1_1_D,
-            "cross",
-        )
+        if normalized_x is None:
+            normalized_x = _adaln_fn(
+                x_B_T_H_W_D, self.layer_norm_cross_attn,
+                scale_cross_attn_B_T_1_1_D, shift_cross_attn_B_T_1_1_D, "cross",
+            )
         result = self.cross_attn(
             normalized_x,
             attn_params,
@@ -1668,8 +1686,10 @@ class Block(nn.Module):
                 block_idx=self._block_idx,
                 block_phase="cross_attn",
             )
-        x_B_T_H_W_D = self._gated_residual_add(
-            x_B_T_H_W_D, gate_cross_attn_B_T_1_1_D, result
+        x_B_T_H_W_D, normalized_x = residual_gate_norm_mod(
+            self, x_B_T_H_W_D, gate_cross_attn_B_T_1_1_D, result,
+            self.layer_norm_mlp, scale_mlp_B_T_D, shift_mlp_B_T_D,
+            group="mlp", bypass=bypass,
         )
         if _finite_checks_enabled(attn_params.debug_finite_checks):
             _assert_finite_tensor(
@@ -1695,9 +1715,10 @@ class Block(nn.Module):
                 block_idx=self._block_idx,
                 block_phase="mlp",
             )
-        normalized_x = _adaln_fn(
-            x_B_T_H_W_D, self.layer_norm_mlp, scale_mlp_B_T_1_1_D, shift_mlp_B_T_1_1_D, "mlp"
-        )
+        if normalized_x is None:
+            normalized_x = _adaln_fn(
+                x_B_T_H_W_D, self.layer_norm_mlp, scale_mlp_B_T_1_1_D, shift_mlp_B_T_1_1_D, "mlp"
+            )
         mlp_options = {"fuse": False} if bypass and getattr(self.mlp, "_jetfire_fused_enabled", False) else {}
         if self.training and self.mlp_checkpointing:
             result = torch_checkpoint(

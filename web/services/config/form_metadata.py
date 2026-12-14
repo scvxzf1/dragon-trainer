@@ -206,6 +206,10 @@ FIELD_HELP: dict[str, dict[str, str]] = {
         "en": "[Experimental] Fuse supported normalization/modulation and MLP activations directly into 32x32 block-INT8 inputs on Anima, MOSS-Image, and Krea-2 (default off; unsupported families keep the linear path).",
         "ko": "[실험적] Anima, MOSS-Image, Krea-2에서 지원되는 정규화/변조 및 MLP 활성 함수를 32x32 블록 INT8 입력으로 직접 융합합니다(기본값 꺼짐; 미지원 모델군은 선형 레이어 경로를 유지합니다).",
     },
+    "dit_triton_fusion": {
+        "en": "Eager DiT Triton fusion for training and inference: off (default), auto (no packing), all, or a comma-separated subset of norm, act, rope, pack. MOSS-specific settings take priority.",
+        "ko": "Eager 학습 및 추론용 DiT Triton 융합입니다. off(기본값), auto(패킹 제외), all 또는 norm, act, rope, pack의 쉼표 구분 조합을 선택합니다. MOSS 전용 설정이 우선합니다.",
+    },
     "moss_triton_fusion": {
         "en": "MOSS-Image Triton elementwise kernel fusion: off (default; respects MOSS_TRITON_FUSION env var), all (SiTU-GLU + RMSNorm/AdaLN), situ, or norm.",
         "ko": "MOSS-Image Triton 요소별 커널 융합 모드입니다. off(기본값; MOSS_TRITON_FUSION 환경 변수 유지), all(SiTU-GLU + RMSNorm/AdaLN), situ 또는 norm을 선택합니다.",
@@ -488,6 +492,7 @@ FORM_GROUPS = {
         "jetfire_backward_scale",
         "jetfire_stochastic_rounding",
         "jetfire_fused_nonlinear",
+        "dit_triton_fusion",
         "moss_triton_fusion",
         "convrot_group_size",
         "convrot_scope",

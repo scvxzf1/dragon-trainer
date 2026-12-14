@@ -431,6 +431,8 @@ def _get(config: Mapping[str, Any] | object, key: str, default: Any = None) -> A
     return getattr(config, key, default)
 
 
+_COMPAT_CHECKED_KEYS = frozenset({"dit_triton_fusion", "moss_triton_fusion"})
+
 _NETWORK_ARGS_PROTECTED_KEYS = frozenset({
     "model_family", "network_module", "network_args",
     "torch_compile", "compile_dynamic_seq", "compile_seq_bands",
@@ -443,7 +445,7 @@ _NETWORK_ARGS_PROTECTED_KEYS = frozenset({
     "nf4_prequantized_path", "nf4_dir1", "krea2_attn_fp16",
     "jetfire_mode", "jetfire_scope", "jetfire_backward_scale", "jetfire_stochastic_rounding",
     "jetfire_fused_nonlinear",
-    "qwen_image_2_1_task", "moss_te_quantization", "moss_triton_fusion",
+    "qwen_image_2_1_task", "moss_te_quantization", *_COMPAT_CHECKED_KEYS,
 })
 
 _NETWORK_ARGS_EXTRA_KEYS = frozenset({
@@ -1279,6 +1281,14 @@ def check_training_compat(
         ):
             if active:
                 out.error("qwen_fused_projections_" + key, key, "Experimental projection packing requires " + detail)
+    raw_dit_fusion = _get(config, "dit_triton_fusion", "off")
+    if raw_dit_fusion != "off":
+        from library.ops.fusion_config import normalize_dit_triton_fusion
+
+        try:
+            normalize_dit_triton_fusion(raw_dit_fusion)
+        except ValueError as exc:
+            out.error("invalid_dit_triton_fusion", "dit_triton_fusion", str(exc))
     raw_moss_fusion = _get(config, "moss_triton_fusion", "off")
     if raw_moss_fusion is None:
         moss_fusion = "off"

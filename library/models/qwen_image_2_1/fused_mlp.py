@@ -20,6 +20,11 @@ class FrozenQwenImage21SwiGLU(nn.Module):
         self.out = out
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        if not torch.compiler.is_compiling() and not getattr(self, "_disable_eager_fusion", False):
+            from library.ops import act_fusion_enabled, fused_swiglu_packed
+
+            if act_fusion_enabled():
+                return self.out(fused_swiglu_packed(self.gate_up(hidden_states), gate_first=True))
         gate, up = self.gate_up(hidden_states).chunk(2, dim=-1)
         return self.out(torch.nn.functional.silu(gate) * up)
 

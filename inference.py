@@ -51,6 +51,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ``argv=None`` reads ``sys.argv`` (the CLI path). Pass an explicit list to
     build an args namespace programmatically — see ``examples/01_generate.py``.
     """
+    from library.training.cli_args import add_dit_triton_fusion_argument
+
     parser = argparse.ArgumentParser(description="Dragon Trainer inference CLI")
 
     parser.add_argument("--dit", type=str, default=None, help="DiT directory or path")
@@ -74,6 +76,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "stage; use bf16 together with --text_encoder_cpu/--device cpu for CPU "
         "inference.",
     )
+    add_dit_triton_fusion_argument(parser)
     parser.add_argument(
         "--moss_triton_fusion",
         type=str,
@@ -892,6 +895,13 @@ def main():
     if latents_mode:
         decode_latent_files(args, device)
     else:
+        from library.ops.fusion_config import configure_dit_triton_fusion
+
+        if model_family == "moss_image":
+            from library.training.model_loading import resolve_moss_fusion_args
+
+            args = resolve_moss_fusion_args(args)
+        configure_dit_triton_fusion(getattr(args, "dit_triton_fusion", "off"))
         inference_mode = (
             "batch" if args.from_file else "interactive" if args.interactive else "single"
         )

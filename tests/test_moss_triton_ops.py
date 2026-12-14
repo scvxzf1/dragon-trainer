@@ -5,12 +5,14 @@ from __future__ import annotations
 from ast import literal_eval
 from pathlib import Path
 import re
+from statistics import median
 
 import pytest
 import torch
 
 import inference
-from library.models.moss_image.math import _Block, _RMSNorm, _situ
+from library.models.moss_image import math as moss_math
+from library.models.moss_image.math import _Block, _RMSNorm, _RoPE, _situ
 from library.models.moss_image.triton_ops import (
     MOSS_TRITON_FUSION_CHOICES,
     build_span_sample_ids,
@@ -24,8 +26,10 @@ from library.models.moss_image.triton_ops import (
     set_moss_triton_fusion_mode,
     situ_fusion_enabled,
 )
+from library.ops import FrozenPackedLinear, set_dit_triton_fusion_mode
 from library.training.cli_args import setup_parser
 from library.training.compat_matrix import check_training_compat
+from networks.lora_modules.lora import LoRAModule
 from web.services.config import metadata, schema_gate
 from web.services.config.compat_messages_zh import STATIC_COMPAT_MESSAGES_ZH
 
@@ -40,6 +44,120 @@ def _rel_l2(a: torch.Tensor, b: torch.Tensor) -> float:
 def _require_cuda():
     if not torch.cuda.is_available():
         pytest.skip("CUDA required for MOSS Triton op tests")
+
+
+@pytest.fixture(autouse=True)
+def _isolate_fusion_modes(monkeypatch):
+    monkeypatch.delenv("DRAGON_DIT_TRITON_FUSION", raising=False)
+    monkeypatch.delenv("MOSS_TRITON_FUSION", raising=False)
+    set_dit_triton_fusion_mode(None)
+    set_moss_triton_fusion_mode(None)
+    yield
+    set_dit_triton_fusion_mode(None)
+    set_moss_triton_fusion_mode(None)
+
+
+@pytest.mark.parametrize("global_mode,local_mode,expected", [
+    ("act,rope", "off", (True, False)),
+    ("norm,pack", "off", (False, True)),
+    ("auto", "off", (True, True)),
+    ("rope,pack", "off", (False, False)),
+    ("all", "situ", (True, False)),
+    ("act", "norm", (False, True)),
+    ("pack", "all", (True, True)),
+])
+def test_moss_inherits_only_when_off(monkeypatch, global_mode, local_mode, expected):
+    monkeypatch.setenv("DRAGON_DIT_TRITON_FUSION", global_mode)
+    assert configure_moss_triton_fusion(local_mode) == local_mode
+    assert (situ_fusion_enabled(), norm_fusion_enabled()) == expected
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("packed", [False, True])
+def test_moss_attention_rope_and_residual_gradients(device, packed, monkeypatch):
+    if device == "cuda":
+        _require_cuda()
+    torch.manual_seed(21)
+    spans = ((0, 5), (5, 13)) if packed else None
+    shape = (1, 13, 64) if packed else (2, 8, 64)
+    rope = _RoPE(16, 10000).to(device)(2, 2, shape[1] - 4, device)
+    inputs = tuple(torch.randn(shape, device=device, requires_grad=True) for _ in range(4))
+    query, key, value, residual = inputs
+    gate = torch.randn(2, 64, device=device, requires_grad=True)
+    upstream = torch.randn_like(residual)
+    ids = build_span_sample_ids(spans, residual.device) if packed else None
+    if packed:
+        expected = torch.cat([
+            moss_math._attention(query[:, start:end], key[:, start:end], value[:, start:end],
+                                 rope[:, start:end], 4) * gate[index]
+            for index, (start, end) in enumerate(spans)
+        ], dim=1) + residual
+    else:
+        expected = residual + moss_math._attention(query, key, value, rope, 4) * gate[:, None]
+    expected_grads = torch.autograd.grad(expected, (*inputs, gate), upstream)
+
+    def unexpected_eager(*args):
+        pytest.fail("fused attention called eager _rotate")
+
+    monkeypatch.setattr(moss_math, "_rotate", unexpected_eager)
+    set_dit_triton_fusion_mode("rope,norm")
+    if packed:
+        out = moss_math._attention_packed(query, key, value, rope, 4, spans)
+    else:
+        out = moss_math._attention(query, key, value, rope, 4)
+    actual = moss_math._residual(residual, out, gate, norm_fusion_enabled(), spans, ids)
+    actual_grads = torch.autograd.grad(actual, (*inputs, gate), upstream)
+    for result, reference in zip((actual, *actual_grads), (expected, *expected_grads)):
+        torch.testing.assert_close(result, reference, atol=2e-5, rtol=2e-5)
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_moss_frozen_qkv_lora_gradients_and_keys(device):
+    if device == "cuda":
+        _require_cuda()
+    torch.manual_seed(75)
+    block = _Block(64, 128, 4).to(device).requires_grad_(False)
+    source = torch.randn(2, 13, 64, device=device, requires_grad=True)
+    set_dit_triton_fusion_mode("pack")
+    block._qkv(source)
+    adapters = torch.nn.ModuleList()
+    for name in ("q", "k", "v"):
+        adapter = LoRAModule(f"proj_{name}", block.proj[name], lora_dim=4, alpha=4)
+        adapter.apply_to()
+        torch.nn.init.normal_(adapter.lora_up.weight, std=0.1)
+        adapters.append(adapter.to(device))
+    original = tuple(adapters.parameters())
+    keys = tuple(block.state_dict()), tuple(adapters.state_dict())
+    upstream = tuple(torch.randn_like(source) for _ in range(3))
+    set_dit_triton_fusion_mode("off")
+    expected = block._qkv(source)
+    expected_grads = torch.autograd.grad(expected, (source, *original), upstream)
+    set_dit_triton_fusion_mode("pack")
+    actual = block._qkv(source)
+    actual_grads = torch.autograd.grad(actual, (source, *original), upstream)
+    packed = block._packed_qkv()
+    assert isinstance(packed, FrozenPackedLinear)
+    assert packed is block._packed_qkv()
+    assert tuple(chain[0] for chain in packed._lora_chains) == tuple(adapters)
+    assert all(block.proj[name].weight.data_ptr() == part.data_ptr()
+               for name, part in zip(("q", "k", "v"), packed.weight.chunk(3)))
+    assert keys == (tuple(block.state_dict()), tuple(adapters.state_dict()))
+    assert all(current is initial for current, initial in zip(adapters.parameters(), original))
+    assert all(grad.isfinite().all() and grad.count_nonzero() for grad in actual_grads)
+    for result, reference in zip((*actual, *actual_grads), (*expected, *expected_grads)):
+        torch.testing.assert_close(result, reference, atol=2e-5, rtol=2e-5)
+
+
+def test_moss_pack_respects_trainable_and_hooked_linears():
+    block = _Block(32, 64, 2)
+    set_dit_triton_fusion_mode("all")
+    source = torch.randn(2, 5, 32)
+    block._qkv(source)[2].sum().backward()
+    assert block.proj["v"].weight.grad is not None
+    block.requires_grad_(False)
+    block._qkv(source)
+    block.proj["v"].register_forward_hook(lambda module, args, out: torch.zeros_like(out))
+    assert block._qkv(source)[2].count_nonzero() == 0
 
 
 def test_fused_situ_glu_fp32_and_bf16_fwd_bwd():
@@ -202,6 +320,108 @@ def test_moss_block_eager_vs_fused_parity(monkeypatch, packed: bool):
     print(f"[_Block packed={packed} bf16 fused vs eager] y_rel_l2={rel_y:.6e}, dx_rel_l2={rel_dx:.6e}")
     assert rel_y < 1e-2
     assert rel_dx < 1e-2
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("layout", ["batched", "packed", "tuple"])
+def test_moss_block_all_fusions_bf16(device, layout, monkeypatch):
+    if device == "cuda":
+        _require_cuda()
+    torch.manual_seed(234)
+    block = _Block(128, 256, 4).to(device, torch.bfloat16).requires_grad_(False)
+    block.gradient_checkpointing = True
+    block.q_norm.weight.uniform_(0.75, 1.25)
+    block.k_norm.weight.uniform_(0.75, 1.25)
+    block.norm2.weight.uniform_(0.75, 1.25).requires_grad_()
+    rotary = _RoPE(32, 10000).to(device)
+    ropes = tuple(rotary(3, 4, length, device).bfloat16() for length in (3, 7))
+    spans = None if layout == "batched" else ((0, 15), (15, 34))
+    rope = ropes[0] if spans is None else (ropes if layout == "tuple" else torch.cat(ropes, 1))
+    shape = (2, 15, 128) if spans is None else (1, 34, 128)
+    source = torch.randn(shape, device=device, dtype=torch.bfloat16, requires_grad=True)
+    if layout == "batched":
+        source = source.transpose(0, 1).contiguous().transpose(0, 1)
+        block.proj["o"].register_forward_hook(
+            lambda module, args, out: out.transpose(0, 1).contiguous().transpose(0, 1)
+        )
+    modulation = torch.randn(2, 6, 128, device=device, dtype=torch.bfloat16, requires_grad=True)
+    upstream = torch.randn_like(source)
+
+    def run(mode):
+        set_dit_triton_fusion_mode(mode)
+        output = block(source, rope, modulation, spans=spans)
+        return output, *torch.autograd.grad(output, (source, modulation, block.norm2.weight), upstream)
+
+    expected = run("off")
+    calls = []
+    residual_modulate = moss_math.fused_residual_gate_norm_mod
+
+    def record_gate(*args, sample_ids=None, **kwargs):
+        calls.append(sample_ids)
+        return residual_modulate(*args, sample_ids=sample_ids, **kwargs)
+
+    monkeypatch.setattr(moss_math, "fused_residual_gate_norm_mod", record_gate)
+    actual = run("all")
+    assert len(calls) == (4 if layout == "tuple" else 2)
+    assert all((ids is not None) == (layout == "packed") for ids in calls)
+    errors = [_rel_l2(result, reference) for result, reference in zip(actual, expected)]
+    print(f"[MOSS all {device} {layout}] relative L2 (output, input grad, modulation grad, norm2 grad)={errors}")
+    assert all(result.dtype == torch.bfloat16 for result in actual)
+    assert errors[0] < 0.01 and max(errors[1:]) < 0.02
+
+
+@pytest.mark.parametrize("packed", [False, True])
+def test_moss_norm_hooks_preserve_module_calls(packed):
+    block = _Block(32, 64, 2)
+    source = torch.randn(1 if packed else 2, 9, 32)
+    rope = _RoPE(16, 10000)(2, 2, 5, "cpu")
+    modulation = torch.randn(2, 6, 32)
+    spans = ((0, 4), (4, 9)) if packed else None
+    hooked = []
+    for norm in (block.norm1, block.norm2):
+        norm.register_forward_pre_hook(lambda module, args: hooked.append(module))
+    set_moss_triton_fusion_mode("norm")
+    block(source, rope, modulation, spans=spans)
+    assert hooked == [block.norm1, block.norm2]
+
+
+def test_moss_block_bf16_cuda_step_time():
+    _require_cuda()
+    torch.manual_seed(123)
+    block = _Block(3072, 8192, 24).to("cuda", torch.bfloat16).requires_grad_(False)
+    block.gradient_checkpointing = True
+    source = torch.randn(2, 1024, 3072, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    rope = _RoPE(128, 10000).cuda()(30, 32, 64, "cuda").bfloat16()
+    modulation = torch.randn(2, 6, 3072, device="cuda", dtype=torch.bfloat16)
+    upstream = torch.randn_like(source)
+
+    def step():
+        source.grad = None
+        block(source, rope, modulation).backward(upstream)
+
+    modes = ("off", "all")
+    for mode in modes:
+        set_dit_triton_fusion_mode(mode)
+        for _ in range(5):
+            step()
+        assert source.grad.isfinite().all()
+    torch.cuda.synchronize()
+    timings = {mode: [] for mode in modes}
+    for mode in modes * 3:
+        set_dit_triton_fusion_mode(mode)
+        torch.cuda.reset_peak_memory_stats()
+        start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+        start.record()
+        for _ in range(10):
+            step()
+        end.record()
+        end.synchronize()
+        timings[mode].append(start.elapsed_time(end) / 10)
+        print(f"[MOSS {mode}] peak allocated/reserved MiB: "
+              f"{torch.cuda.max_memory_allocated() / 2**20:.1f}/{torch.cuda.max_memory_reserved() / 2**20:.1f}")
+    for mode, samples in timings.items():
+        print(f"[MOSS {mode}] ms/step={samples}, median={median(samples):.4f}")
+        assert min(samples) > 0
 
 
 def test_moss_triton_fusion_mode_resolution(monkeypatch):

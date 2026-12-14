@@ -5,6 +5,7 @@ import logging
 import torch
 
 from library.config.normalize import normalize_base_compute
+from library.ops.fusion_config import configure_dit_triton_fusion
 from .triton_ops import configure_moss_triton_fusion
 
 logger = logging.getLogger(__name__)
@@ -34,6 +35,8 @@ def load_dit(trainer, args, weight_dtype, accelerator, text_encoders):
 
     swap = int(getattr(args, "blocks_to_swap", 0) or 0)
     trainer.is_swapping_blocks = bool(swap)
+    if hasattr(args, "dit_triton_fusion"):
+        configure_dit_triton_fusion(args.dit_triton_fusion)
     configured_fusion = getattr(args, "moss_triton_fusion", "off")
     effective_fusion = configure_moss_triton_fusion(configured_fusion)
     if effective_fusion != "off":
@@ -49,6 +52,9 @@ def load_dit(trainer, args, weight_dtype, accelerator, text_encoders):
         device=loading_device,
     )
     model.set_attn_mode(getattr(args, "attn_mode", "torch"))
+    if swap or jetfire or getattr(model, "_qtip_family", None):
+        for block in model.layers:
+            block._allow_qkv_pack = False
     if getattr(args, "gradient_checkpointing", False):
         model.enable_gradient_checkpointing()
     if swap:
