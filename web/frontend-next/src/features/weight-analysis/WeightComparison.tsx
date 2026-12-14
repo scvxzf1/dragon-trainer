@@ -1,6 +1,7 @@
 import type { CompareResult } from "./api";
 import { fmt, percent } from "./format";
 import { Metric, WeightResultSummary } from "./WeightResultSummary";
+import { hasAdapterDetails } from "./AdapterDetailsPanel";
 
 export type CompareView = "a" | "b" | "diff" | "side";
 const views = [["a", "A"], ["b", "B"], ["diff", "差异"], ["side", "并列"]] as const;
@@ -40,7 +41,7 @@ export function WeightComparison({ data }: { data: CompareResult }) {
     </div>
     {[data.primary, data.comparison].map((result, index) => {
       const label = index === 0 ? "权重 A" : "权重 B";
-      return <details key={label} open={result.unsupported?.unsupported}>
+      return <details key={label} open={Boolean(result.unsupported?.unsupported || hasAdapterDetails(result) || result.summary.spectral_summary)}>
         <summary>{label} · {result.file.name} · {result.model_family || "未知模型族"} · 范数 {fmt(index === 0 ? summary.global_norm_a : summary.global_norm_b)}</summary>
         <WeightResultSummary result={result} label={label} />
       </details>;
