@@ -11,7 +11,8 @@ import type { DataRoot } from "./dataManagementTypes";
 import { formatBytes } from "./format";
 import "./CacheGovernanceDrawer.css";
 
-const preferredRoots = ["dataset-cache", "postprocessed-dataset", "post-image-dataset", "image-dataset"];
+const allowedCacheRoots = new Set(["project-output", "training-runs"]);
+const preferredRoots = ["postprocessed-dataset", "dataset-cache", "post-image-dataset", "image-dataset", "project-output"];
 const categories: CleanupCategory[] = ["schema_drifted", "foreign_family", "orphan_no_image"];
 
 type Draft = {
@@ -176,7 +177,8 @@ export function CacheGovernanceDrawer({ roots, onClose, onCompleted }: {
   onClose: () => void;
   onCompleted: (message: string) => void;
 }) {
-  const available = roots.filter((root) => root.path && root.size_state !== "unavailable" && /dataset|cache/.test(root.id));
+  const available = roots.filter((root) => root.path && root.size_state !== "unavailable"
+    && (/dataset|cache/.test(root.id) || allowedCacheRoots.has(root.id)));
   const [draft, setDraft] = useState(() => initialDraft(available));
   const [selected, setSelected] = useState<CleanupCategory[]>([]);
   const [confirmed, setConfirmed] = useState(false);

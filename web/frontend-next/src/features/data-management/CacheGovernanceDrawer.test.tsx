@@ -13,6 +13,7 @@ const root: DataRoot = {
 const roots: DataRoot[] = [
   { ...root, id: "models", label: "模型", path: "models", access: "read_only" },
   { ...root, id: "dataset-cache", size_state: "unavailable" },
+  { ...root, id: "project-output", label: "项目输出", path: "output", access: "cleanup" },
   { ...root, id: "image-dataset", label: "原始数据集", path: "image_dataset", access: "read_only" },
   root,
 ];
@@ -91,7 +92,7 @@ it("过滤不可用和非数据根，按 MOSS 参数巡检并展示统计和截�
   setup();
   const select = screen.getByLabelText(/缓存根目录/);
   expect(select).toHaveValue(root.id);
-  expect(within(select).getAllByRole("option")).toHaveLength(2);
+  expect(within(select).getAllByRole("option")).toHaveLength(3);
   expect(within(screen.getByLabelText(/当前模型族/)).getAllByRole("option")).toHaveLength(5);
   expect(screen.queryByLabelText(/MOSS 最大 Token 长度/)).toBeNull();
   configureMoss();
