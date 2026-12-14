@@ -20,6 +20,7 @@ from safetensors.torch import load_file as _load_safetensors
 from tqdm import tqdm
 
 from library.anima import training as anima_train_utils
+from library.env import resolve_model_family
 from library.runtime.device import clean_memory_on_device
 from library.training.cmmd import (
     cmmd_from_pools,
@@ -155,6 +156,17 @@ def _try_cmmd_validation(
     cache, ``load_reference_features`` failure, or any sampling exception)."""
     args = ctx.args
     accelerator = ctx.accelerator
+
+    if getattr(args, "model_family", None) is not None:
+        family = resolve_model_family(args)
+    else:
+        family = "anima"
+    if family != "anima":
+        logger.info(
+            "CMMD validation is Anima-only (model_family=%s); using unbiased FM-MSE validation.",
+            family,
+        )
+        return False
 
     if val.dataset_group is None:
         return False
@@ -295,14 +307,18 @@ def _try_cmmd_validation(
     cmmd_value = cmmd_from_pools(ref_pool, gen_pool)
     val_loss_recorder.add(epoch=epoch, step=global_step, loss=cmmd_value)
 
+    cmmd_logs = {
+        log_avg_key: cmmd_value,
+        log_div_key: cmmd_value - val.train_loss_recorder.moving_average,
+        log_avg_key.removesuffix("_average") + "_cmmd": cmmd_value,
+        log_avg_key.removesuffix("_average") + "_n": len(ref_items),
+    }
     if ctx.is_tracking:
-        logs = {
-            log_avg_key: cmmd_value,
-            log_div_key: cmmd_value - val.train_loss_recorder.moving_average,
-            log_avg_key.removesuffix("_average") + "_cmmd": cmmd_value,
-            log_avg_key.removesuffix("_average") + "_n": len(ref_items),
-        }
-        logging_fn(accelerator, logs, global_step, epoch + 1)
+        logging_fn(accelerator, cmmd_logs, global_step, epoch + 1)
+    else:
+        progress_sink = getattr(trainer, "progress_sink", None)
+        if progress_sink is not None and accelerator.is_main_process:
+            progress_sink.log(cmmd_logs, global_step=global_step, epoch=epoch + 1)
     return True
 
 
@@ -340,6 +356,13 @@ def _run_fm_validation(
     )
     val_timesteps_step = 0
     per_sigma_losses = {s: [] for s in val.sigmas}
+    pass_losses: list[float] = []
+    raw_seed = (
+        args.validation_seed
+        if getattr(args, "validation_seed", None) is not None
+        else getattr(args, "seed", 0)
+    )
+    seed = int(raw_seed) if raw_seed is not None else 0
 
     try:
         for val_step, batch in enumerate(val.dataloader):
@@ -347,6 +370,8 @@ def _run_fm_validation(
                 break
 
             for sigma in val.sigmas:
+                item_seed = seed + val_step * 1009 + int(round(float(sigma) * 997))
+                trainer._switch_rng_state(item_seed)
                 trainer.on_step_start(ctx, batch, is_train=False)
                 args.t_min = args.t_max = sigma
 
@@ -356,6 +381,7 @@ def _run_fm_validation(
                     epoch=epoch, step=val_timesteps_step, loss=current_loss
                 )
                 per_sigma_losses[sigma].append(current_loss)
+                pass_losses.append(current_loss)
                 val_progress_bar.update(1)
                 val_progress_bar.set_postfix(
                     {
@@ -368,17 +394,25 @@ def _run_fm_validation(
     finally:
         val_progress_bar.close()
 
-    if ctx.is_tracking:
+    if pass_losses:
+        pass_avg = sum(pass_losses) / len(pass_losses)
+        train_avg = val.train_loss_recorder.moving_average
         logs = {
             log_avg_key: val_loss_recorder.moving_average,
-            log_div_key: val_loss_recorder.moving_average
-            - val.train_loss_recorder.moving_average,
+            log_div_key: val_loss_recorder.moving_average - train_avg,
             log_avg_key.removesuffix("_average") + "_fm_fallback": 1.0,
+            "loss/validation/unbiased_fm_mse": pass_avg,
+            "loss/validation/unbiased_fm_gap": pass_avg - train_avg,
         }
         for s, losses in per_sigma_losses.items():
             if losses:
                 logs[f"loss/validation/sigma_{s:.2f}"] = sum(losses) / len(losses)
-        logging_fn(accelerator, logs, global_step, epoch + 1)
+        if ctx.is_tracking:
+            logging_fn(accelerator, logs, global_step, epoch + 1)
+        else:
+            progress_sink = getattr(trainer, "progress_sink", None)
+            if progress_sink is not None and accelerator.is_main_process:
+                progress_sink.log(logs, global_step=global_step, epoch=epoch + 1)
 
 
 def _run_validation_baselines(
