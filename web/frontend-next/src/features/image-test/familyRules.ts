@@ -44,7 +44,7 @@ const FAMILY_DEFAULTS: Record<string, FamilyDefaults> = {
   },
   moss_image: {
     ...EULER_DEFAULTS, attentionModes: ["torch", "sdpa"], defaultAttentionMode: "torch",
-    supportsLora: false, requiresBf16: true, supportedTextEncoderDtypes: ["same", "bf16"],
+    supportsLora: true, requiresBf16: true, supportedTextEncoderDtypes: ["same", "bf16"],
   },
 };
 
