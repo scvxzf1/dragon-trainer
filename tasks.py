@@ -330,6 +330,14 @@ COMMANDS = {
         utilities.cmd_collect_qtip_hessian,
         "[experimental] Collect QTIP diag_h or block_ldlq Hessian sidecars from calibration inputs.",
     ),
+    "convert-mixed-nf4": (
+        utilities.cmd_convert_mixed_nf4,
+        "Convert or inspect a canonical mixed NF4 checkpoint; pass -- --help for options",
+    ),
+    "convert-base": (
+        utilities.cmd_convert_base,
+        "Unified base-model quantization catalog, plan, conversion, and verification",
+    ),
     # ── Experimental ──────────────────────────────────────────────────
     # Unstable methods kept under exp-* so they don't pollute the main command
     # surface. May produce broken output, change without notice, or be removed.

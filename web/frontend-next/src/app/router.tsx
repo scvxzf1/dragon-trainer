@@ -66,6 +66,7 @@ const CaptioningPage = lazy(async () => {
 
 const ImageTestPage = lazy(async () => ({ default: (await import("../features/image-test/ImageTestPage")).ImageTestPage }));
 const WeightAnalysisPage = lazy(async () => ({ default: (await import("../features/weight-analysis/WeightAnalysisPage")).WeightAnalysisPage }));
+const BaseQuantizePage = lazy(async () => ({ default: (await import("../features/base-quantize/BaseQuantizePage")).BaseQuantizePage }));
 const EnvironmentPage = lazy(async () => ({ default: (await import("../features/environment/EnvironmentPage")).EnvironmentPage }));
 const PreviewWorkspace = lazy(async () => ({ default: (await import("../features/preview-workspace/PreviewWorkspace")).PreviewWorkspace }));
 const DataManagementPage = lazy(async () => ({ default: (await import("../features/data-management/DataManagementPage")).DataManagementPage }));
@@ -134,6 +135,7 @@ export const router = createBrowserRouter(
         { path: "/settings", element: lazyPage(<SettingsPage />) },
         { path: "/image-test", element: lazyPage(<ImageTestPage />) },
         { path: "/weight-analysis", element: lazyPage(<WeightAnalysisPage />) },
+        { path: "/base-quantize", element: lazyPage(<BaseQuantizePage />) },
         { path: "/environment", element: lazyPage(<EnvironmentPage />) },
         { path: "/preview", element: lazyPage(<PreviewWorkspace />) },
         { path: "/data", element: lazyPage(<DataManagementPage />) },

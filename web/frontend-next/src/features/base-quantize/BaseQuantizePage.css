@@ -1,0 +1,140 @@
+.bq-page {
+  max-width: 1420px;
+}
+
+.bq-columns {
+  display: grid;
+  grid-template-columns: minmax(0, 1.2fr) minmax(320px, 0.8fr);
+  gap: 28px;
+  align-items: start;
+}
+
+.bq-columns > .tool-section {
+  min-width: 0;
+}
+
+.bq-form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  margin: 14px 0;
+}
+
+.bq-hint {
+  margin: -6px 0 8px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.bq-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+  margin: 14px 0;
+}
+
+.bq-presets button[aria-pressed="true"] {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-color: var(--accent);
+}
+
+.bq-presets button:disabled {
+  opacity: 0.45;
+}
+
+.bq-required {
+  padding: 9px;
+  border: 1px solid var(--danger);
+  background: color-mix(in srgb, var(--danger) 8%, var(--surface));
+  border-radius: 4px;
+}
+
+.bq-output {
+  display: flex;
+  gap: 8px;
+}
+
+.bq-output input {
+  min-width: 0;
+  flex: 1;
+}
+
+.bq-warning {
+  padding: 10px 12px;
+  color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 9%, var(--surface));
+  border-left: 3px solid var(--danger);
+}
+
+.bq-overwrite {
+  color: var(--danger);
+  margin-left: 8px;
+}
+
+.bq-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 16px 0;
+}
+
+.bq-advanced {
+  margin: 18px 0;
+  padding: 12px 0;
+  border-block: 1px solid var(--line);
+}
+
+.bq-advanced summary {
+  cursor: pointer;
+  color: var(--accent);
+}
+
+.bq-actions {
+  margin-top: 16px;
+}
+
+.bq-summary {
+  margin: 12px 0 18px;
+}
+
+.bq-summary h3,
+.bq-status h3 {
+  font-size: 14px;
+}
+
+.bq-kept-details {
+  margin-top: 12px;
+}
+
+.bq-history-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  margin-top: 20px;
+}
+
+.bq-history-head a {
+  color: var(--accent);
+}
+
+.bq-status .tool-list button {
+  margin-top: 5px;
+}
+
+@container workspace (max-width: 850px) {
+  .bq-columns {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@container workspace (max-width: 540px) {
+  .bq-form-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .bq-output {
+    flex-direction: column;
+  }
+}
