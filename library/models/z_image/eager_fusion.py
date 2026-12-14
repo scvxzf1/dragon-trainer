@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import weakref
 from types import MethodType
 
 import torch
@@ -18,12 +19,18 @@ from torch.nn import functional as F
 from library import ops
 
 
-def _packed_projection(linears):
+def _packed_projection(linears, model_ref=None):
     """Resolve adapters after apply_to, sharing only the live split weights.
 
     No cached module may pin a CUDA allocation across swap or preview offload.
     Reuse a packed allocation only while all projections still own its slices.
     """
+    model = model_ref() if model_ref is not None else None
+    if model is not None and (
+        getattr(model, "_z_image_block_swap_adapter", None) is not None
+        or getattr(model, "offloader", None) is not None
+    ):
+        return None
     if any(
         type(layer) is not nn.Linear or layer.weight.requires_grad or layer.bias is not None
         for layer in linears
@@ -54,7 +61,7 @@ def _packed_projection(linears):
 
 
 def _feed_forward(self, x):
-    packed = _packed_projection((self.w1, self.w3)) if self._z_pack else None
+    packed = _packed_projection((self.w1, self.w3), self._z_model_ref) if self._z_pack else None
     if packed is None:
         if not self._z_act:
             return FeedForward.forward(self, x)
@@ -73,7 +80,7 @@ def _feed_forward(self, x):
 class _EagerProcessor(ZSingleStreamAttnProcessor):
     def __call__(self, attn, hidden_states, encoder_hidden_states=None, attention_mask=None, freqs_cis=None):
         projections = (attn.to_q, attn.to_k, attn.to_v)
-        packed = _packed_projection(projections) if self.pack else None
+        packed = _packed_projection(projections, self._z_model_ref) if self.pack else None
         if packed is None and (not self.rope or freqs_cis is None):
             return super().__call__(attn, hidden_states, encoder_hidden_states, attention_mask, freqs_cis)
         outputs = (
@@ -140,6 +147,7 @@ def install_z_image_eager_fusion(dit, *, pack_linears: bool | None = None) -> in
     if not (norm or act or rope or pack):
         return 0
     swap = getattr(dit, "_z_image_block_swap_adapter", None)
+    model_ref = weakref.ref(dit)
     installed = 0
     for block in dit.modules():
         if not isinstance(block, ZImageTransformerBlock):
@@ -155,6 +163,7 @@ def install_z_image_eager_fusion(dit, *, pack_linears: bool | None = None) -> in
                     swap.inner_forwards[index] = MethodType(_block_forward, block)
                 changed = True
         ffn = block.feed_forward
+        ffn._z_model_ref = model_ref
         if act or pack:
             if getattr(ffn.forward, "__func__", None) is FeedForward.forward:
                 ffn.forward = MethodType(_feed_forward, ffn)
@@ -171,5 +180,6 @@ def install_z_image_eager_fusion(dit, *, pack_linears: bool | None = None) -> in
                 changed = True
             if isinstance(processor, _EagerProcessor):
                 processor.rope, processor.pack = rope, pack
+                processor._z_model_ref = model_ref
         installed += int(changed)
     return installed

@@ -132,6 +132,7 @@ def test_bf16_forward_backward(mode, full, request):
 def test_prepare_then_attach_lora_and_reuse_after_relocation(monkeypatch):
     block = _block(qk_norm=True)
     reference = deepcopy(block)
+    inputs = _inputs(block)
     monkeypatch.setenv("DRAGON_DIT_TRITON_FUSION", "all")
     prepare_z_image_attention(block, "torch", dtype=torch.float32)
     processor = block.attention.processor
@@ -175,6 +176,71 @@ def test_pack_respects_hooks_and_trainable_projections():
     block(*_inputs(block)).sum().backward()
     assert seen == [True]
     assert block.attention.to_q.weight.grad.count_nonzero()
+
+
+@pytest.mark.parametrize("mode", ["auto", "all"])
+def test_quantized_projection_fusions_skip_packing(mode, monkeypatch):
+    class QuantizedProjection(nn.Module):
+        def __init__(self, linear):
+            super().__init__()
+            self.base = linear
+
+        def forward(self, value):
+            return self.base(value)
+
+    block = _block(qk_norm=True)
+    reference = deepcopy(block)
+    inputs = _inputs(block)
+    for path in (
+        "attention.to_q", "attention.to_k", "attention.to_v",
+        "feed_forward.w1", "feed_forward.w3",
+    ):
+        block.set_submodule(path, QuantizedProjection(block.get_submodule(path)))
+    calls = {"act": 0, "rope": 0}
+    fused_act = ops.fused_swiglu
+    fused_rope = ops.fused_qknorm_rope_cos_sin
+
+    def record_act(*args, **kwargs):
+        calls["act"] += 1
+        return fused_act(*args, **kwargs)
+
+    def record_rope(*args, **kwargs):
+        calls["rope"] += 1
+        return fused_rope(*args, **kwargs)
+
+    monkeypatch.setattr(ops, "fused_swiglu", record_act)
+    monkeypatch.setattr(ops, "fused_qknorm_rope_cos_sin", record_rope)
+    expected = reference(*inputs)
+    ops.set_dit_triton_fusion_mode(mode)
+    assert install_z_image_eager_fusion(block) == 1
+    actual = block(*inputs)
+    torch.testing.assert_close(actual, expected, atol=2e-6, rtol=2e-5)
+    assert calls == {"act": 1, "rope": 1}
+
+
+@pytest.mark.parametrize("mode", ["auto", "all"])
+def test_block_swap_disables_lazy_pack_after_master_capture(mode):
+    model = ZImageTransformer2DModel(
+        dim=128, n_layers=3, n_refiner_layers=1, n_heads=1, n_kv_heads=1,
+        cap_feat_dim=32, axes_dims=[32, 48, 48], axes_lens=[64, 64, 64],
+    ).requires_grad_(False)
+    ops.set_dit_triton_fusion_mode(mode)
+    install_z_image_eager_fusion(model)
+    adapter = enable_z_image_block_swap(model, 1, torch.device("cpu"))
+    adapter.offloader.prepare_block_devices_before_forward(adapter.blocks)
+    assert adapter.offloader._cpu_weight_masters is not None
+
+    block = model.layers[0]
+    projections = (block.feed_forward.w1, block.feed_forward.w3)
+    pointers = tuple(layer.weight.data_ptr() for layer in projections)
+    masters = adapter.offloader._cpu_weight_masters[0]
+    master_values = tuple(masters[name].clone() for name in ("feed_forward.w1", "feed_forward.w3"))
+    output = block.feed_forward(torch.randn(2, 3, model.dim))
+
+    assert output.shape == (2, 3, model.layers[0].feed_forward.w2.out_features)
+    assert tuple(layer.weight.data_ptr() for layer in projections) == pointers
+    for name, expected in zip(("feed_forward.w1", "feed_forward.w3"), master_values):
+        assert torch.equal(masters[name], expected)
 
 
 @pytest.mark.parametrize("swap_first", [False, True])

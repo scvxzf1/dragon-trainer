@@ -160,6 +160,49 @@ def test_moss_pack_respects_trainable_and_hooked_linears():
     assert block._qkv(source)[2].count_nonzero() == 0
 
 
+@pytest.mark.parametrize("mode", ["auto", "all"])
+def test_moss_quantized_qkv_and_jetfire_norm_fallback(mode, monkeypatch):
+    class QuantizedProjection(torch.nn.Module):
+        def __init__(self, linear):
+            super().__init__()
+            self.base = linear
+
+        def forward(self, value):
+            return self.base(value)
+
+    block = _Block(32, 64, 2).requires_grad_(False)
+    for name in ("q", "k", "v"):
+        block.proj[name] = QuantizedProjection(block.proj[name])
+    block._allow_qkv_pack = False
+    set_dit_triton_fusion_mode(mode)
+    configure_moss_triton_fusion("off")
+    source = torch.randn(2, 5, 32)
+    qkv = block._qkv(source)
+    assert all(value.shape == source.shape for value in qkv)
+    assert situ_fusion_enabled() and norm_fusion_enabled()
+
+    jetfire_block = _Block(32, 64, 2).requires_grad_(False)
+    jetfire_block._jetfire_fused_enabled = True
+    jetfire_block.proj["q"]._jetfire_base_forward = lambda value: value
+    residual = torch.randn_like(source)
+    branch = torch.randn_like(source)
+    gate = torch.randn(2, 32)
+    scale, shift = torch.randn(2, 32), torch.randn(2, 32)
+    monkeypatch.setattr(
+        moss_math, "fused_residual_gate_norm_mod",
+        lambda *args, **kwargs: pytest.fail("Jetfire projection must use eager norm fallback"),
+    )
+    actual_residual, actual_norm = jetfire_block._ffn_input(
+        residual, branch, gate, scale, shift, torch.float32,
+        norm_fusion_enabled(), None, None,
+    )
+    expected_residual = residual + branch * gate[:, None]
+    torch.testing.assert_close(actual_residual, expected_residual)
+    torch.testing.assert_close(
+        actual_norm, jetfire_block.norm2(expected_residual) * (1 + scale[:, None]) + shift[:, None]
+    )
+
+
 def test_fused_situ_glu_fp32_and_bf16_fwd_bwd():
     _require_cuda()
     torch.manual_seed(42)
