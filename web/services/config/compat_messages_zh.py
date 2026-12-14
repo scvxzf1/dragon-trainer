@@ -254,6 +254,21 @@ STATIC_COMPAT_MESSAGES_ZH: dict[str, str] = {
     "invalid_dit_triton_fusion": (
         "dit_triton_fusion 仅支持 off、auto、all，或用逗号组合 norm、act、rope、pack。"
     ),
+    "dit_triton_fusion_compile_bypass": (
+        "开启 torch_compile 时，编译块优先使用编译路径，不会使用 Eager Triton 融合。"
+    ),
+    "dit_triton_fusion_pack_block_swap": (
+        "块交换时会跳过或不兼容 pack 投影打包；建议设置 dit_triton_fusion=auto。"
+    ),
+    "dit_triton_fusion_jetfire_fused_overlap": (
+        "Jetfire 融合层由 jetfire_fused_nonlinear 优先处理，dit_triton_fusion 作用于其余非 Jetfire 算子。"
+    ),
+    "dit_triton_fusion_moss_overlap": (
+        "MOSS 上 moss_triton_fusion 优先于 dit_triton_fusion；如需使用共享设置，请关闭 moss_triton_fusion。"
+    ),
+    "dit_triton_fusion_pipeline_parallel": (
+        "分布式或流水线并行运行时会禁用 Eager Triton 融合。"
+    ),
     "invalid_moss_triton_fusion": (
         "moss_triton_fusion 仅支持 off、all、situ 或 norm。"
     ),

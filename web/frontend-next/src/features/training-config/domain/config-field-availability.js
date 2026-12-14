@@ -166,6 +166,26 @@ export function configFieldAvailability(key, context = {}) {
     const pipelineParallel = context.pipelineParallel === true
         || toggleEnabled(context, 'pipeline_parallel');
 
+    if (key === 'dit_triton_fusion' && !choiceEnabled(contextValue(context, key, 'off'))) {
+        if (pipelineParallel) {
+            return unavailable('流水线并行运行时会禁用 Eager Triton 融合。', 'dit-triton-fusion-pipeline-parallel');
+        }
+        if (toggleEnabled(context, 'torch_compile')) {
+            return unavailable('torch_compile 会绕过 Eager Triton 融合。', 'dit-triton-fusion-torch-compile');
+        }
+    }
+    if (
+        key === 'moss_triton_fusion'
+        && modelFamily === 'moss_image'
+        && choiceEnabled(contextValue(context, 'dit_triton_fusion', 'off'))
+        && !choiceEnabled(contextValue(context, key, 'off'))
+    ) {
+        return unavailable(
+            '共享 dit_triton_fusion 已启用；请关闭 legacy moss_triton_fusion，改用 dit_triton_fusion。',
+            'moss-triton-fusion-superseded-by-dit',
+        );
+    }
+
     const pipelineCapability = modelFamilyPipelineCapability(modelFamily);
     if (key === 'pipeline_parallel_blocks_to_swap' && pipelineCapability?.supports_stage_block_swap !== true) {
         return unavailable('流水线交换块数仅适用于 Krea-2。', 'pipeline-swap-model-family');

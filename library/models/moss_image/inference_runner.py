@@ -25,6 +25,10 @@ def _load_moss_dit(args, dtype, device):
     from library.quantization.qtip_inference import log_qtip_inference_summary
 
     log_qtip_inference_summary(dit, family="moss_image")
+    from library.ops.fusion_config import dit_triton_fusion_mode, log_dit_triton_fusion_summary
+
+    if dit_triton_fusion_mode() != "off":
+        log_dit_triton_fusion_summary("moss_image")
     if pack_fusion_enabled() and not getattr(dit, "_qtip_family", None):
         dit.requires_grad_(False)
     return dit

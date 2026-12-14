@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 
 DIT_TRITON_FUSION_CHOICES = ("off", "auto", "all", "norm", "act", "rope", "pack")
@@ -12,6 +13,7 @@ _SINGLE_TOKENS = {
 }
 _SUBSET_ORDER = ("norm", "act", "rope", "pack")
 _RUNTIME_FUSION_MODE: str | None = None
+logger = logging.getLogger(__name__)
 
 
 def normalize_dit_triton_fusion(value: str | None) -> str:
@@ -70,6 +72,46 @@ def rope_fusion_enabled() -> bool:
 def pack_fusion_enabled() -> bool:
     mode = dit_triton_fusion_mode()
     return mode in {"all", "pack"} or ("," in mode and "pack" in mode.split(","))
+
+
+def dit_triton_fusion_includes_pack(mode: str | None) -> bool:
+    """Return whether a normalized fusion mode enables projection packing."""
+    normalized = normalize_dit_triton_fusion(mode)
+    return normalized in {"all", "pack"} or (
+        "," in normalized and "pack" in normalized.split(",")
+    )
+
+
+def log_dit_triton_fusion_summary(
+    family: str,
+    *,
+    installed: int | None = None,
+    packed: int | None = None,
+    logger_instance: logging.Logger | None = None,
+) -> dict | None:
+    """Log and return the effective inference fusion configuration when enabled."""
+    mode = dit_triton_fusion_mode()
+    if mode == "off":
+        return None
+    summary = {
+        "family": family,
+        "mode": mode,
+        "norm": norm_fusion_enabled(),
+        "act": act_fusion_enabled(),
+        "rope": rope_fusion_enabled(),
+        "pack": pack_fusion_enabled(),
+    }
+    if installed is not None:
+        summary["installed"] = installed
+    if packed is not None:
+        summary["packed"] = packed
+    (logger_instance or logger).info(
+        "[dit_triton_fusion][inference] family=%s mode=%s norm=%s act=%s rope=%s pack=%s%s%s",
+        family, mode, summary["norm"], summary["act"], summary["rope"], summary["pack"],
+        f" installed={installed}" if installed is not None else "",
+        f" packed={packed}" if packed is not None else "",
+    )
+    return summary
 
 
 def effective_moss_fusion_flags(moss_mode: str | None = None) -> tuple[bool, bool]:

@@ -16,6 +16,28 @@ import { FORM_UI_PERSIST_DEFAULT_FIELDS, NETWORK_ARG_FIELD_SPECS } from "./defau
 
 afterEach(cleanup);
 
+it("gates shared Triton fusion and superseded MOSS fusion", () => {
+  for (const [context, code] of [
+    [{ values: { dit_triton_fusion: "off", pipeline_parallel: true } }, "dit-triton-fusion-pipeline-parallel"],
+    [{ values: { dit_triton_fusion: "off", torch_compile: true } }, "dit-triton-fusion-torch-compile"],
+  ] as const) {
+    expect(configFieldAvailability("dit_triton_fusion", context)).toMatchObject({
+      enabled: false, code,
+    });
+  }
+  expect(configFieldAvailability("dit_triton_fusion", {
+    values: { dit_triton_fusion: "auto", pipeline_parallel: true, torch_compile: true },
+  })).toMatchObject({ enabled: true, code: null });
+  expect(configFieldAvailability("moss_triton_fusion", {
+    modelFamily: "moss_image",
+    values: { dit_triton_fusion: "auto", moss_triton_fusion: "off" },
+  })).toMatchObject({
+    enabled: false,
+    code: "moss-triton-fusion-superseded-by-dit",
+    reason: expect.stringContaining("dit_triton_fusion"),
+  });
+});
+
 const jetfireSelectFields = [
   ["jetfire_mode", ["bidirectional_int8", "forward_int8_backward_bf16"]],
   ["jetfire_scope", ["main_blocks", "mlp", "all"]],

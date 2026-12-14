@@ -144,6 +144,11 @@ def install_z_image_eager_fusion(dit, *, pack_linears: bool | None = None) -> in
     """Install once per block, returning the number of newly patched blocks."""
     norm, act, rope = ops.norm_fusion_enabled(), ops.act_fusion_enabled(), ops.rope_fusion_enabled()
     pack = ops.pack_fusion_enabled() if pack_linears is None else pack_linears
+    if pack_linears is None and (
+        getattr(dit, "blocks_to_swap", None)
+        or getattr(dit, "_z_image_block_swap_adapter", None) is not None
+    ):
+        pack = False
     if not (norm or act or rope or pack):
         return 0
     swap = getattr(dit, "_z_image_block_swap_adapter", None)

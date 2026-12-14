@@ -26,6 +26,10 @@ def _load_z_image_dit(args, dtype, device):
     from library.quantization.qtip_inference import log_qtip_inference_summary
 
     log_qtip_inference_summary(dit, family="z_image")
+    from library.ops.fusion_config import dit_triton_fusion_mode, log_dit_triton_fusion_summary
+
+    if dit_triton_fusion_mode() != "off":
+        log_dit_triton_fusion_summary("z_image")
     return dit
 
 
