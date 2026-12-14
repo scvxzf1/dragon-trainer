@@ -225,6 +225,8 @@ def _sum_weight(local, param):
 
 
 def _sum_mod(local, shape, dtype, ids):
+    if local is None:
+        return None
     dim = shape[-1]
     if ids is None:
         result = local.reshape(shape[0], -1, dim).sum(dim=1, dtype=torch.float32)
@@ -357,11 +359,12 @@ class _ResidualGateRmsNorm(torch.autograd.Function):
         dout = torch.empty_like(out) if ctx.needs_input_grad[1] else None
         dw_local = _partial(out, ctx.has_weight and ctx.needs_input_grad[2])
         dg_local = _partial(out, ctx.needs_input_grad[3])
-        _residual_bwd[(rows,)](grad_out.contiguous().view(rows, dim), out.view(rows, dim),
-            weight if ctx.has_weight else None, gate, None, inv, dout.view(rows, dim) if dout is not None else None,
-            dw_local, dg_local,
-            dim, triton.next_power_of_2(dim), ctx.tokens, False, ctx.tanh_gate,
-            num_warps=8 if dim >= 2048 else 4)
+        if dout is not None or dw_local is not None or dg_local is not None:
+            _residual_bwd[(rows,)](grad_out.contiguous().view(rows, dim), out.view(rows, dim),
+                weight if ctx.has_weight else None, gate, None, inv, dout.view(rows, dim) if dout is not None else None,
+                dw_local, dg_local,
+                dim, triton.next_power_of_2(dim), ctx.tokens, False, ctx.tanh_gate,
+                num_warps=8 if dim >= 2048 else 4)
         return dx, dout, _sum_weight(dw_local, weight), _sum_mod(dg_local, gate.shape, gate.dtype, None), None, None
 
 

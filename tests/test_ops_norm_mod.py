@@ -274,3 +274,23 @@ def test_cuda_residual_gate_norm_mod_checkpoint(dtype, tolerance):
         _assert_close(got, want, tolerance)
     for got, want in zip(grads, ref_grads):
         _assert_close(got, want, tolerance)
+
+
+def test_cuda_residual_gate_rmsnorm_frozen_gate_and_weight():
+    _cuda_required()
+    torch.manual_seed(31)
+    x0, out0 = (torch.randn(2, 4, 128, device="cuda", dtype=torch.bfloat16) for _ in range(2))
+    weight = torch.randn(128, device="cuda", dtype=torch.bfloat16)
+    gate = torch.randn(2, 128, device="cuda", dtype=torch.bfloat16)
+    dy = torch.randn_like(x0)
+
+    x, out = x0.clone().requires_grad_(), out0.clone().requires_grad_()
+    actual = fused_residual_gate_rmsnorm(x, out, weight, gate, tanh_gate=True)
+    actual.backward(dy)
+
+    rx, ro = x0.clone().requires_grad_(), out0.clone().requires_grad_()
+    expected = rx + gate.unsqueeze(1).tanh() * _torch_rms(ro, weight)
+    expected.backward(dy)
+    _assert_close(actual, expected, 1e-2)
+    _assert_close(x.grad, rx.grad, 1e-2)
+    _assert_close(out.grad, ro.grad, 1e-2)
