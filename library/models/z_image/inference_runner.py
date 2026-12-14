@@ -32,6 +32,26 @@ def _load_z_image_dit(args, dtype, device):
     return dit
 
 
+def _load_z_image_dit_with_lora(args, dtype, device):
+    from library.inference.plain_lora import attach_plain_lora
+
+    dit = _load_z_image_dit(args, dtype, device)
+    try:
+        network = attach_plain_lora(
+            args, dit, family="z_image", device=device, dtype=dtype
+        )
+        prepare_z_image_attention(
+            dit,
+            getattr(args, "attn_mode", "torch"),
+            dtype=dtype,
+        )
+        return dit, network
+    except BaseException:
+        del dit
+        clean_memory_on_device(device)
+        raise
+
+
 class ZImageInferenceRunner:
     family = "z_image"
     supports_reference_conditioning = False
@@ -49,8 +69,9 @@ class ZImageInferenceRunner:
         height, width = (int(value) for value in args.image_size)
         if height <= 0 or width <= 0 or height % 16 or width % 16:
             raise ValueError("Z-Image image_size must be positive and divisible by 16")
-        if getattr(args, "lora_weight", None):
-            raise SystemExit("Z-Image standalone inference currently does not support LoRA.")
+        raw_loras = getattr(args, "lora_weight", None)
+        if isinstance(raw_loras, (list, tuple)) and len(raw_loras) > 1:
+            raise SystemExit("Z-Image standalone inference supports at most one plain LoRA.")
 
     @staticmethod
     def prepare(args, *, mode: str = "single") -> None:
@@ -115,29 +136,22 @@ class ZImageInferenceRunner:
         )
         return runtime.run_stage(
             "dit",
-            lambda: _load_z_image_dit(args, dtype, device),
-            lambda dit: (
-                prepare_z_image_attention(
-                    dit,
-                    getattr(args, "attn_mode", "torch"),
-                    dtype=dtype,
+            lambda: _load_z_image_dit_with_lora(args, dtype, device),
+            lambda loaded: generate_z_image(
+                loaded[0],
+                cond,
+                uncond,
+                height=int(args.image_size[0]),
+                width=int(args.image_size[1]),
+                sample_steps=int(args.infer_steps),
+                guidance_scale=float(args.guidance_scale),
+                flow_shift=float(
+                    getattr(args, "flow_shift", 6.0) or 6.0
                 ),
-                generate_z_image(
-                    dit,
-                    cond,
-                    uncond,
-                    height=int(args.image_size[0]),
-                    width=int(args.image_size[1]),
-                    sample_steps=int(args.infer_steps),
-                    guidance_scale=float(args.guidance_scale),
-                    flow_shift=float(
-                        getattr(args, "flow_shift", 6.0) or 6.0
-                    ),
-                    seed=int(args.seed),
-                    device=device,
-                    dtype=dtype,
-                ),
-            )[1],
+                seed=int(args.seed),
+                device=device,
+                dtype=dtype,
+            ),
         )
 
     def save_output(self, args, latent, device):

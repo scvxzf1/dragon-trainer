@@ -257,7 +257,6 @@ def _normalize_image_test_request(
         text_encoder_dtype=text_encoder_dtype,
         width=width,
         height=height,
-        weight_path=weight_path_raw,
     )
     if attn_mode not in family_spec.supported_attention_modes:
         raise ValueError(
@@ -373,7 +372,6 @@ def _normalize_image_test_family_options(
     text_encoder_dtype: str,
     width: int,
     height: int,
-    weight_path: str,
 ) -> dict[str, Any]:
     if "qwen_reference" in family_spec.supported_inference_option_groups:
         return _normalize_qwen_image_test_options(
@@ -393,7 +391,6 @@ def _normalize_image_test_family_options(
             text_encoder_dtype=text_encoder_dtype,
             width=width,
             height=height,
-            weight_path=weight_path,
         )
     return {}
 
@@ -465,15 +462,12 @@ def _normalize_moss_image_test_options(
     text_encoder_dtype: str,
     width: int,
     height: int,
-    weight_path: str,
 ) -> dict[str, str]:
     quantization = _normalize_choice(
         payload.get("moss_te_quantization") or cfg.get("moss_te_quantization") or "nf4",
         {"nf4", "bf16"},
         "MOSS-Image 文本编码器量化",
     )
-    if weight_path:
-        raise ValueError("MOSS-Image 独立生图测试当前暂不支持加载 LoRA 权重")
     if runtime_dtype != "bf16":
         raise ValueError("MOSS-Image 生图测试仅支持 bf16 推理精度")
     effective_text_encoder_dtype = runtime_dtype if text_encoder_dtype == "same" else text_encoder_dtype

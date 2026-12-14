@@ -338,7 +338,6 @@ def test_image_test_moss_normalization_and_cli(
     ("overrides", "message"),
     [
         ({"attn_mode": "flash"}, "MOSS-Image 注意力后端不支持 'flash'"),
-        ({"weight_path": "missing.safetensors"}, "MOSS-Image 独立生图测试当前暂不支持加载 LoRA 权重"),
         ({"runtime_dtype": "fp16", "text_encoder_dtype": "bf16"}, "MOSS-Image 生图测试仅支持 bf16"),
         ({"text_encoder_dtype": "fp32"}, "MOSS-Image 文本编码器仅支持 bf16"),
         ({"width": 1000}, "MOSS-Image 分辨率必须为 16 的倍数"),

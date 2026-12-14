@@ -224,98 +224,15 @@ def prepare_qwen_image_2_1_text(
 
 
 def _load_plain_lora(args, dit: torch.nn.Module, device: torch.device, dtype: torch.dtype):
-    paths = getattr(args, "lora_weight", None)
-    if isinstance(paths, str):
-        paths = [paths]
-    if not paths:
-        return None
-    from library.inference.models import (
-        _load_lora_state_dict_for_inference,
-        _read_lora_metadata,
-        _resolve_lora_multiplier_for_index,
-    )
-    from networks import lora_anima
+    from library.inference.plain_lora import attach_plain_lora
 
-    path = str(paths[0])
-    metadata = _read_lora_metadata(path)
-    # Qwen's network factory validates the family stamp and target spec.  The
-    # explicit spec check here keeps unsupported LoKr/LoHa variants fail-closed
-    # for this initial plain-LoRA-only standalone path.
-    stamped_spec = str(metadata.get("ss_network_spec", "lora")).strip().lower() or "lora"
-    if stamped_spec != "lora":
-        raise ValueError(
-            "Qwen Image 2.1 standalone inference currently supports plain LoRA only; "
-            f"checkpoint {path} declares ss_network_spec={stamped_spec!r}"
-        )
-    lora_sd = _load_lora_state_dict_for_inference(args, path)
-    unsupported_keys = sorted(key for key in lora_sd if not key.startswith("lora_unet_"))
-    if unsupported_keys:
-        raise ValueError(
-            f"Qwen Image 2.1 LoRA checkpoint {path}: unexpected keys "
-            f"({len(unsupported_keys)}): {unsupported_keys[:5]}"
-        )
-    if not lora_sd:
-        raise ValueError(f"Qwen Image 2.1 LoRA has no DiT tensors: {path}")
-    # The from-weights factory requires a saved alpha for each down weight;
-    # unlike direct module construction, it does not fill missing alphas.
-    missing_alpha = sorted(
-        key.removesuffix(".lora_down.weight") + ".alpha"
-        for key in lora_sd if key.endswith(".lora_down.weight")
-        and key.removesuffix(".lora_down.weight") + ".alpha" not in lora_sd
+    return attach_plain_lora(
+        args,
+        dit,
+        family="qwen_image_2_1",
+        device=device,
+        dtype=dtype,
     )
-    if missing_alpha:
-        raise ValueError(
-            f"Qwen Image 2.1 LoRA checkpoint {path}: missing keys "
-            f"({len(missing_alpha)}): {missing_alpha[:5]}"
-        )
-    multiplier = _resolve_lora_multiplier_for_index(getattr(args, "lora_multiplier", 1.0), 0)
-    network, weights_sd = lora_anima.create_network_from_weights(
-        multiplier=multiplier,
-        file=path,
-        ae=None,
-        text_encoders=[],
-        unet=dit,
-        weights_sd=lora_sd,
-        metadata=metadata,
-        for_inference=True,
-    )
-    if getattr(getattr(network, "cfg", None), "model_family", None) != "qwen_image_2_1":
-        raise ValueError(
-            f"Qwen Image 2.1 inference requires checkpoint {path} stamped "
-            "ss_model_family=qwen_image_2_1"
-        )
-    # apply_to both registers the adapter modules and monkey-patches DiT.
-    # Inspect their future state first, excluding the temporary base-module
-    # reference that apply_to removes, so malformed files leave DiT untouched.
-    expected = dict(network.state_dict())
-    for lora in network.unet_loras:
-        expected.update({
-            f"{lora.lora_name}.{key}": value
-            for key, value in lora.state_dict().items()
-            if not key.startswith("org_module.")
-        })
-    weights_sd = dict(weights_sd)
-    missing = sorted(expected.keys() - weights_sd.keys())
-    unexpected = sorted(weights_sd.keys() - expected.keys())
-    mismatched = sorted(
-        key for key in expected.keys() & weights_sd.keys()
-        if expected[key].shape != weights_sd[key].shape
-    )
-    if missing or unexpected or mismatched:
-        raise ValueError(
-            f"Qwen Image 2.1 LoRA checkpoint {path}: "
-            f"missing keys ({len(missing)}): {missing[:5]}; "
-            f"unexpected keys ({len(unexpected)}): {unexpected[:5]}; "
-            f"shape mismatches ({len(mismatched)}): {mismatched[:5]}"
-        )
-    network.apply_to([], dit, apply_text_encoder=False, apply_unet=True)
-    try:
-        network.load_state_dict(weights_sd, strict=True)
-    except RuntimeError as exc:
-        raise ValueError(f"Qwen Image 2.1 LoRA checkpoint {path} failed strict loading: {exc}") from exc
-    network.to(device=device, dtype=dtype).eval()
-    logger.info("Qwen Image 2.1 plain LoRA attached: %s (multiplier=%s)", path, multiplier)
-    return network
 
 
 def load_qwen_image_2_1_dit_for_inference(

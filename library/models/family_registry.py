@@ -104,6 +104,7 @@ class ModelFamilySpec:
     supported_preview_tasks: frozenset[str] = frozenset({"t2i"})
     max_preview_references: int = 0
     supported_inference_option_groups: frozenset[str] = frozenset()
+    inference_lora_policy: str = "existing"
     topology: TopologyCapabilitySpec = _DEFAULT_TOPOLOGY
     attention: AttentionCapabilitySpec = _DEFAULT_ATTENTION
     compile_spec: CompileCapabilitySpec = _DEFAULT_COMPILE
@@ -271,6 +272,7 @@ MODEL_FAMILY_REGISTRY: dict[str, ModelFamilySpec] = {
         plain_lora_only=False,
         supported_inference_modes=frozenset({"single"}),
         supported_inference_samplers=frozenset({"euler"}),
+        inference_lora_policy="plain_single",
         supported_attention_modes=frozenset({"torch", "flash", "sdpa"}),
         sdpa_aliases_to_torch=True,
         flash_runtime_dtypes=frozenset({"bf16"}),
@@ -329,6 +331,7 @@ MODEL_FAMILY_REGISTRY: dict[str, ModelFamilySpec] = {
         supported_inference_option_groups=frozenset({"qwen_reference"}),
         supported_inference_modes=frozenset({"single"}),
         supported_inference_samplers=frozenset({"euler"}),
+        inference_lora_policy="plain_single",
         supported_attention_modes=frozenset({"torch", "sdpa", "flash"}),
         sdpa_aliases_to_torch=True,
         flash_runtime_dtypes=frozenset({"bf16"}),
@@ -381,6 +384,7 @@ MODEL_FAMILY_REGISTRY: dict[str, ModelFamilySpec] = {
         plain_lora_only=True,
         supported_inference_modes=frozenset({"single"}),
         supported_inference_samplers=frozenset({"euler"}),
+        inference_lora_policy="plain_single",
         supported_attention_modes=frozenset({"torch", "sdpa"}),
         sdpa_aliases_to_torch=True,
         flash_runtime_dtypes=None,
@@ -542,6 +546,7 @@ def model_family_capability_catalog() -> tuple[dict[str, object], ...]:
                 "max_preview_references": spec.max_preview_references,
                 "supported_inference_modes": sorted(spec.supported_inference_modes),
                 "supported_inference_samplers": sorted(spec.supported_inference_samplers),
+                "inference_lora_policy": spec.inference_lora_policy,
                 "image_test_flow_shift_default": spec.image_test_flow_shift_default,
                 "automatic_flow_shift": spec.automatic_flow_shift,
                 "flash_runtime_dtypes": (
