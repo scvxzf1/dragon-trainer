@@ -1,9 +1,9 @@
 # Eager-First 通用 Triton 融合层（五族 GA102 实测报告）
 
-状态：阶段实测（已完成 L2 五族单块对照 + L3 五族 BF16 50 步对照 + L3 Batch-2 `flash_attn`/Qwen 2.1 `pack+swap`/量化叠加免 swap 50 步对照；400+ 步长程出图质量评测待后续按需补测）
-测试类型与证据层级：L1 CPU/契约与前端校验 + L2 GA102 五族共享 Triton 算子核前后向数值对齐与单块 ABBA 性能基准 + L3 GA102 五族 50 步 `train.py` 端到端对照（含 Batch-1 `off` vs `auto` 与 Batch-2 `flash_attn`、`pack+swap`、NF4/mixed-NF4/Jetfire 免 swap 叠 Buff）
-基线与分支：`dev @ a4790ae7`（Batch-1 L3 基于 `dev @ 1d9cccd8`，L2 基于 `dev @ ab6dbed3`；Batch-2 集成 `07eda680`/`f017b129`/`6ddb1010`/`d03ea4b3`/`e9b3dbca`/`a4790ae7`）
-证据产物：`output/tests/eager_triton_five_families_20261214/bench_results.json`（L2）｜`output/tests/l3_eager_triton_50step_20261214/summary.json`（L3 Batch-1）｜`output/tests/l3_flash_quant_pack_50step_20261214/summary.json`（L3 Batch-2）
+状态：阶段实测（已完成 L2 五族单块对照 + L3 五族 BF16 50 步对照 + L3 Batch-2 `flash_attn`/Qwen 2.1 `pack+swap`/量化叠加免 swap 50 步对照 + `dev @ 5e30099c` 修复后 MOSS `w8a8_jetfire` 超级核 50 步复测；400+ 步长程出图质量评测待后续按需补测）
+测试类型与证据层级：L1 CPU/契约与前端校验 + L2 GA102 五族共享 Triton 算子核前后向数值对齐与单块 ABBA 性能基准 + L3 GA102 五族 50 步 `train.py` 端到端对照（含 Batch-1 `off` vs `auto`、Batch-2 `flash_attn`/`pack+swap`/NF4+mixed-NF4+Jetfire 免 swap 叠 Buff 及 `5e30099c` 缺陷修复后 MOSS 复测）
+基线与分支：`dev @ 5e30099c`（Batch-1 L3 基于 `dev @ 1d9cccd8`，L2 基于 `dev @ ab6dbed3`；Batch-2 基于 `dev @ a4790ae7`；MOSS `w8a8_jetfire` 超级核复测基于 `dev @ 5e30099c`）
+证据产物：`output/tests/eager_triton_five_families_20261214/bench_results.json`（L2）｜`output/tests/l3_eager_triton_50step_20261214/summary.json`（L3 Batch-1）｜`output/tests/l3_flash_quant_pack_50step_20261214/summary.json`（L3 Batch-2）｜`output/tests/l3_moss_jetfire_superkernel_50step_20261214/summary.json`（`5e30099c` MOSS 复测）
 
 ## 1. 目标与总体架构
 
@@ -95,7 +95,7 @@ L3 裁定：
 | `qwen21_torch_all_s16` | `torch` | `all` | 16 | `4.622 / 4.672` | **1.103×**（vs `5.100s`） | `8.936 / 9.186` | `0.36094` | `0 / 384` |
 | `qwen21_flash_all_s16` | `flash` | `all` | 16 | **`2.571 / 2.723`** | **1.984×**（vs `5.100s`） | `8.968 / 9.264` | `0.36098` | `0 / 384` |
 
-- [qwen_image_2_1/eager_fusion.py](../../library/models/qwen_image_2_1/eager_fusion.py) 与 [qwen_image_2_1/training_blocks.py](../../library/models/qwen_image_2_1/training_blocks.py) 在 `offloader` 捕获 CPU master 权重前完成 `FrozenPackedQKV` 与 `FrozenQwenImage21SwiGLU` 打包并适配 `foreach` / `slab` 回填后，`dit_triton_fusion="all"` 与 `blocks_to_swap=16` 已可稳定跑满 50 步（日志仅保留 `extra_args.py` 的通用提示警告）。
+- [qwen_image_2_1/eager_fusion.py](../../library/models/qwen_image_2_1/eager_fusion.py) 与 [qwen_image_2_1/training_blocks.py](../../library/models/qwen_image_2_1/training_blocks.py) 在 `offloader` 捕获 CPU master 权重前完成 `FrozenPackedQKV` 与 `FrozenQwenImage21SwiGLU` 打包并适配 `foreach` / `slab` 回填后，`dit_triton_fusion="all"` 与 `blocks_to_swap=16` 已可稳定跑满 50 步（注：Batch-2 时 `compat_matrix.py` 仍会发出通用的 `dit_triton_fusion_pack_block_swap` 提示，`dev @ 5e30099c` 已为 `qwen_image_2_1` BF16 底模 + BF16 swap 传输豁免该误告警）。
 - `torch` 下 `all` 相比 `off`（`5.100s`）提速至 `4.622s`（1.103×）；叠加 `flash` 后从 `4.622s` 骤降至 **`2.571s`**（较 Batch-1 `torch+off` **1.984×**），显存与 `auto` 持平（Alloc `8.968` vs `8.936 GiB`）。
 
 ### 6.3 Group C：量化底座 + Eager 融合免 `blocks_to_swap` 叠 Buff（全员 `swap=0`）
@@ -113,13 +113,27 @@ L3 裁定：
 - `qwen_image_2_1` 使用预量化 `main-mlp-nf4-v1`（`qwen_image_2.1_nf4.safetensors` + `base_compute="bf16"`）叠加 `flash` + `auto` 后，**同时实现 `swap=16→0`、峰值显存降 40.2%（`5.634 GiB`）与 1.945× 步时提速**；与全精度 BF16 `flash+all+swap=16`（`2.571s`, `8.968 GiB`）速度几乎打平且省下 `3.33 GiB`。
 - `moss_image` 通过 `w8a8_jetfire` + `dit_triton_fusion="auto"` 在 `swap=0` 稳定跑满 50 步（`7.084 / 7.410 GiB`），免去 12 块 PCIe swap 且比原 BF16 `swap=12 off` 快 **1.302×**。
 
+### 6.4 缺陷修复后复测：MOSS `w8a8_jetfire` 恢复 `_ffn_input` 超级核（`dev @ 5e30099c`）
+
+审计发现原 Batch-2（`dev @ a4790ae7`）运行期间，[moss_image/math.py](../../library/models/moss_image/math.py) 的 `_ffn_input` 额外检查了 `all(type(layer) is nn.Linear and not hasattr(layer, "_jetfire_base_forward") for layer in self.proj.values())`，导致不触碰 `self.proj` 的跨子层超级核 `fused_residual_gate_norm_mod` 在非融合 `w8a8_jetfire`（与 QTIP）下被误跳过、回退为拆分的 `_residual` + `_modulate` 两个独立 Triton 核。`dev @ 5e30099c` 移除该误限（仅当 `_jetfire_fused_enabled=True` 走 `moss_ffn` 时跳过）后，于相同 GA102、相同 8 样本缓存、相同 `swap=0` 协议下独立成对复测 50 步（`output/tests/l3_moss_jetfire_superkernel_50step_20261214/summary.json`）：
+
+| 试验臂（`dev @ 5e30099c`） | `dit_triton_fusion` | 中位 / 均值步时 (s) | min–max 步时 / 总训练 (s) | `off / auto` 提速 | 对比修复前 `a4790ae7` | 峰值 Alloc / Reserved (GiB) | `step1 → step50` (`mean_loss`) | NaN / Keys |
+| --- | --- | ---: | ---: | ---: | --- | ---: | --- | --- |
+| `moss_jetfire_torch_off_s0` | `off` | `2.748 / 3.339` | `2.710–9.295 / 174.17` | 1.000× | `2.760 → 2.748s` (-0.43%) | `7.592 / 7.859` | `0.73792 → 0.64359` (`0.62152`) | `0 / 504` |
+| `moss_jetfire_torch_auto_s0` | `auto` | **`2.008 / 2.653`** | `2.000–9.095 / 141.21` | **1.369×**（均值 `1.259×`） | `2.019 → 2.008s` (-0.54%) | `7.084 / 7.410` | `0.73734 → 0.64347` (`0.62137`) | `0 / 504` |
+
+复测裁定：
+
+1. **端到端结果**：恢复 `_ffn_input` `fused_residual_gate_norm_mod` 超级核后，`auto` 稳定跑满 50 步（`rc=0`, `nan=0/0`, `504` 键完全一致），中位步时从 `2.748s` 降至 **`2.008s`**（`auto/off = 1.369×`，相比 Batch-1 BF16 `swap=12 off` `2.629s` 快 **1.309×**），`mean_loss` 差值仅 `-1.5e-4`，峰值显存保持 `7.084 / 7.410 GiB`。
+2. **与修复前对比的客观归因**：相对 Batch-2 修复前 `auto`（`2.019 / 2.662s`），本次 `2.008 / 2.653s` 仅快约 `11 ms`（`-0.54%`，与同期 `off` 基线的 `-0.43%` 同量级）。主要原因是修复前拆开的 `_residual`（`fused_residual_gate`）与 `_modulate`（`fused_rms_norm_mod`）本身已是 Triton 融合核，而 `w8a8_jetfire` 下 MOSS 42 层耗时主导项是 W8A8 量化 GEMM 与激活量化核，合并该边界核主要消除每次前/反向各 1 次核发射与 1 次残差写回，在真实整网端到端中属于微幅正收益；该修复的价值主要是打通 QTIP/非融合 Jetfire 的超级核一致性并消除错误回退分支。
+
 ## 7. GA102 20 GiB 推荐组合与覆盖边界
 
 | 模型族 | GA102 20 GiB Eager-First 推荐配置 | 实测步时 / 峰值 Alloc（`swap`） |
 | --- | --- | --- |
 | `anima` | `base_compute="bf16"` + `attn_mode="flash"` + `dit_triton_fusion="auto"` | `0.849s` / `5.152 GiB`（`swap=0`） |
 | `z_image` | `base_compute="bf16"` + `attn_mode="flash"` 或 `"torch"` + `dit_triton_fusion="auto"` | `2.176–2.206s` / `13.388 GiB`（`swap=0`） |
-| `moss_image` | BF16：`dit_triton_fusion="auto"` + `swap=12`；免 swap 省显存：`w8a8_jetfire` + `dit_triton_fusion="auto"` | `1.791s` / `8.774 GiB`（`swap=12`）或 `2.019s` / `7.084 GiB`（`swap=0`） |
+| `moss_image` | BF16：`dit_triton_fusion="auto"` + `swap=12`；免 swap 省显存：`w8a8_jetfire` + `dit_triton_fusion="auto"` | `1.791s` / `8.774 GiB`（`swap=12`）或 `2.008s` / `7.084 GiB`（`swap=0`，`5e30099c` 复测） |
 | `qwen_image_2_1` | BF16 最高兼容：`attn_mode="flash"` + `dit_triton_fusion="all"` + `swap=16`；省显存首选：`main-mlp-nf4-v1` + `flash` + `auto` | `2.571s` / `8.968 GiB`（`swap=16`）或 `2.622s` / `5.634 GiB`（`swap=0`） |
 | `krea2_raw` | BF16：`dit_triton_fusion="auto"` + `swap=18`；免 swap 省显存：NF4 + `attn_mode="flash"` + `auto` | `7.576s` / `12.455 GiB`（`swap=18`）或 `7.698s` / `9.076 GiB`（`swap=0`） |
 
