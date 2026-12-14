@@ -1,9 +1,9 @@
 # Eager-First 通用 Triton 融合层（五族 GA102 实测报告）
 
-状态：阶段实测（已完成 L2 五族单块 GA102 统一对照 + L3 五族真实完整权重 50 步 `off` vs `auto` 端到端实测；400+ 步长程出图质量评测待后续按需补测）
-测试类型与证据层级：L1 CPU/契约与前端校验 + L2 GA102 五族共享 Triton 算子核前后向数值对齐与单块 ABBA 性能基准 + L3 GA102 五族真实完整权重 50 步 `train.py` 端到端对照（含 `blocks_to_swap > 0` 稳定性）
-基线与分支：`dev @ 1d9cccd8`（集成自 `codex/eager-triton-fusion-integ @ cd6b1dac`，L2 基于 `dev @ ab6dbed3`）
-证据产物：`output/tests/eager_triton_five_families_20261214/bench_results.json`（L2）｜`output/tests/l3_eager_triton_50step_20261214/summary.json`（L3）
+状态：阶段实测（已完成 L2 五族单块对照 + L3 五族 BF16 50 步对照 + L3 Batch-2 `flash_attn`/Qwen 2.1 `pack+swap`/量化叠加免 swap 50 步对照；400+ 步长程出图质量评测待后续按需补测）
+测试类型与证据层级：L1 CPU/契约与前端校验 + L2 GA102 五族共享 Triton 算子核前后向数值对齐与单块 ABBA 性能基准 + L3 GA102 五族 50 步 `train.py` 端到端对照（含 Batch-1 `off` vs `auto` 与 Batch-2 `flash_attn`、`pack+swap`、NF4/mixed-NF4/Jetfire 免 swap 叠 Buff）
+基线与分支：`dev @ a4790ae7`（Batch-1 L3 基于 `dev @ 1d9cccd8`，L2 基于 `dev @ ab6dbed3`；Batch-2 集成 `07eda680`/`f017b129`/`6ddb1010`/`d03ea4b3`/`e9b3dbca`/`a4790ae7`）
+证据产物：`output/tests/eager_triton_five_families_20261214/bench_results.json`（L2）｜`output/tests/l3_eager_triton_50step_20261214/summary.json`（L3 Batch-1）｜`output/tests/l3_flash_quant_pack_50step_20261214/summary.json`（L3 Batch-2）
 
 ## 1. 目标与总体架构
 
@@ -74,8 +74,55 @@ L3 裁定：
 2. **整网性能与显存**：在开启完整梯度检查点、`AdamW` 更新与实际块交换的端到端条件下，`auto` 在五族全部保持正收益（**1.054×–1.468×**），峰值已分配显存全部低于或持平于 `off`（最多再省 **0.680 GiB**）；`qwen_image_2_1` 受 `swap=16` 与 `auto` 不包含水平投影打包共同约束，`auto` 提速受限于 `1.054×`（无打包 L2 单块 `auto` 也仅 `1.078×`）。
 3. **数值对齐**：五族 50 步 `mean_loss` 与第 50 步损失均紧贴 `off` 基线，无发散或 NaN。
 
-## 6. 覆盖边界与待验证项
+## 6. L3 Batch-2：`flash_attn`、Qwen 2.1 `pack+swap` 与量化免 swap 叠 Buff 实测（`dev @ a4790ae7`）
 
-- **已覆盖**：L1 CPU 接线与前端构建、L2 GA102 单块数值对齐与 `off`/`auto`/`all` 性能对照、L3 GA102 五族真实完整权重 50 步 `off` vs `auto` 端到端训练（含 `swap=0` 与 `swap=12/16/18`）。
-- **仍待按需补测**：`dit_triton_fusion="all"`（含 `FrozenPackedLinear` 水平打包）的整网长训与 `qwen_image_2_1` 非 swap 对比、`flash_attn` 启用后的 Attention 占比变化，以及 400+ 步长程出图主观质量评测。
-- **已知组合边界**（[compat_matrix.py](../../library/training/compat_matrix.py)）：启用 `pack`（`all` 或包含 `pack`）时与 `blocks_to_swap > 0` / `fp32_residual` 等限制遵循各族兼容检查，默认 `dit_triton_fusion="off"` 完全保持原始路径。
+在修复本地 Python 3.13 环境并切换 `.venv -> .venv-cu130`（`torch 2.12.0+cu130`、`triton 3.7.0`、`flash_attn 2.8.3`、`bitsandbytes 0.49.2`）后，合入量化+融合解耦与 Qwen 2.1 `pack+swap` 兼容分支，并在 GA102 上先跑通 12 份相关测试文件（**374 passed, 0 failed, 0 skipped**, 92.08s），随后沿用 `output/tests/l3_eager_triton_50step_20261214/data/` 的相同 8 样本缓存执行三组（10 臂）50 步端到端对照，结果记于 `output/tests/l3_flash_quant_pack_50step_20261214/summary.json`。
+
+### 6.1 Group A：`flash_attn` + Eager `auto`（`blocks_to_swap=0`）
+
+| 模型族 | 试验臂 | 中位/均值步时 (s) | 对比 Batch-1 `torch+off` | 峰值 Alloc / Reserved (GiB) | `step1 → step50` 损失（`mean_loss`） | NaN / Keys |
+| --- | --- | ---: | ---: | ---: | --- | --- |
+| `anima` | `anima_flash_auto` | `0.849 / 0.872` | **1.416×**（vs `1.202s`） | `5.152 / 5.277` | `0.16793 → 0.17637` (`0.18484`) | `0 / 840` |
+| `z_image` | `z_image_flash_auto` | `2.206 / 2.200` | **1.325×**（vs `2.924s`） | `13.388 / 13.604` | `0.42877 → 0.47555` (`0.47211`) | `0 / 408` |
+
+- `anima` 在 `auto`（`0.881s`）基础上开启 `flash_attn` 再降至 `0.849s`（+3.8%）。
+- `z_image` 的 Diffusers `flash_varlen` 与原生 PyTorch cuDNN SDPA 基本持平（`2.206s` vs `2.176s`），主要提速仍来自 `dit_triton_fusion="auto"`。
+
+### 6.2 Group B：Qwen Image 2.1 `pack`（`dit_triton_fusion="all"`）+ `blocks_to_swap=16`
+
+| 试验臂 | Attention | `dit_triton_fusion` | `swap` | 中位/均值步时 (s) | 对比 Batch-1 `torch+off` | 峰值 Alloc / Reserved (GiB) | `mean_loss` | NaN / Keys |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
+| `qwen21_torch_all_s16` | `torch` | `all` | 16 | `4.622 / 4.672` | **1.103×**（vs `5.100s`） | `8.936 / 9.186` | `0.36094` | `0 / 384` |
+| `qwen21_flash_all_s16` | `flash` | `all` | 16 | **`2.571 / 2.723`** | **1.984×**（vs `5.100s`） | `8.968 / 9.264` | `0.36098` | `0 / 384` |
+
+- [qwen_image_2_1/eager_fusion.py](../../library/models/qwen_image_2_1/eager_fusion.py) 与 [qwen_image_2_1/training_blocks.py](../../library/models/qwen_image_2_1/training_blocks.py) 在 `offloader` 捕获 CPU master 权重前完成 `FrozenPackedQKV` 与 `FrozenQwenImage21SwiGLU` 打包并适配 `foreach` / `slab` 回填后，`dit_triton_fusion="all"` 与 `blocks_to_swap=16` 已可稳定跑满 50 步（日志仅保留 `extra_args.py` 的通用提示警告）。
+- `torch` 下 `all` 相比 `off`（`5.100s`）提速至 `4.622s`（1.103×）；叠加 `flash` 后从 `4.622s` 骤降至 **`2.571s`**（较 Batch-1 `torch+off` **1.984×**），显存与 `auto` 持平（Alloc `8.968` vs `8.936 GiB`）。
+
+### 6.3 Group C：量化底座 + Eager 融合免 `blocks_to_swap` 叠 Buff（全员 `swap=0`）
+
+解耦非打包融合（`norm + act + rope`）与水平线性打包（`pack`）的准入条件后，NF4 / mixed-NF4 / `w8a8_jetfire` 均可在 `blocks_to_swap=0` 下直接叠加 `dit_triton_fusion="auto"`（6 臂全部一次通过，MOSS 无需回退 `swap=4`）：
+
+| 模型族与量化配置 | `swap` | `off` 中位/均值 (s) | `auto` 中位/均值 (s) | `auto` / `off` | 对比 BF16+swap `off` | 峰值 Alloc `off → auto` (GiB) | 峰值 Reserved (GiB) | `mean_loss` (`off → auto`) | NaN / Keys |
+| --- | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: | --- |
+| `krea2_raw` (`nf4` + `flash`) | 0 | `9.323 / 9.388` | `7.698 / 7.758` | **1.211×** | `8.858s → 7.698s` (**1.151×**, swap `18→0`) | `9.172 → 9.076`（vs BF16 `12.495` 降 **27.4%**） | `9.484 → 9.367` | `0.18579 → 0.18577` | `0 / 588` |
+| `qwen_image_2_1` (`mixed-NF4` + `flash`) | 0 | `3.108 / 3.120` | **`2.622 / 2.646`** | **1.185×** | `5.100s → 2.622s` (**1.945×**, swap `16→0`) | `6.212 → 5.634`（vs BF16 `9.421` 降 **40.2%**） | `6.406 → 5.953` | `0.35805 → 0.35789` | `0 / 384` |
+| `moss_image` (`w8a8_jetfire` + `torch`) | 0 | `2.760 / 3.354` | **`2.019 / 2.662`** | **1.367×**（均值 `1.260×`） | `2.629s → 2.019s` (**1.302×**, swap `12→0`) | `7.592 → 7.084`（vs BF16 `9.454` 降 **25.1%**） | `7.859 → 7.410` | `0.62151 → 0.62138` | `0 / 504` |
+
+- 每对 `off` vs `auto` 导出的 `.safetensors` 键集合完全一致、全为有限值（`nan=0/0`），`mean_loss` 差值在 `2e-5 ~ 1.6e-4` 之间。
+- `krea2_raw` NF4 在无 swap（Alloc `9.076 GiB`）下，`dit_triton_fusion="auto"` 仍稳定带来 **1.211×** 端到端提速；若目标为纯速度且能接受 `swap=18`，BF16 + `auto`（`7.576s`、`torch`）仍与 NF4+Flash+`auto`（`7.698s`）相近，NF4 主要价值在于免 swap 并释放近 3.4 GiB 峰值显存。
+- `qwen_image_2_1` 使用预量化 `main-mlp-nf4-v1`（`qwen_image_2.1_nf4.safetensors` + `base_compute="bf16"`）叠加 `flash` + `auto` 后，**同时实现 `swap=16→0`、峰值显存降 40.2%（`5.634 GiB`）与 1.945× 步时提速**；与全精度 BF16 `flash+all+swap=16`（`2.571s`, `8.968 GiB`）速度几乎打平且省下 `3.33 GiB`。
+- `moss_image` 通过 `w8a8_jetfire` + `dit_triton_fusion="auto"` 在 `swap=0` 稳定跑满 50 步（`7.084 / 7.410 GiB`），免去 12 块 PCIe swap 且比原 BF16 `swap=12 off` 快 **1.302×**。
+
+## 7. GA102 20 GiB 推荐组合与覆盖边界
+
+| 模型族 | GA102 20 GiB Eager-First 推荐配置 | 实测步时 / 峰值 Alloc（`swap`） |
+| --- | --- | --- |
+| `anima` | `base_compute="bf16"` + `attn_mode="flash"` + `dit_triton_fusion="auto"` | `0.849s` / `5.152 GiB`（`swap=0`） |
+| `z_image` | `base_compute="bf16"` + `attn_mode="flash"` 或 `"torch"` + `dit_triton_fusion="auto"` | `2.176–2.206s` / `13.388 GiB`（`swap=0`） |
+| `moss_image` | BF16：`dit_triton_fusion="auto"` + `swap=12`；免 swap 省显存：`w8a8_jetfire` + `dit_triton_fusion="auto"` | `1.791s` / `8.774 GiB`（`swap=12`）或 `2.019s` / `7.084 GiB`（`swap=0`） |
+| `qwen_image_2_1` | BF16 最高兼容：`attn_mode="flash"` + `dit_triton_fusion="all"` + `swap=16`；省显存首选：`main-mlp-nf4-v1` + `flash` + `auto` | `2.571s` / `8.968 GiB`（`swap=16`）或 `2.622s` / `5.634 GiB`（`swap=0`） |
+| `krea2_raw` | BF16：`dit_triton_fusion="auto"` + `swap=18`；免 swap 省显存：NF4 + `attn_mode="flash"` + `auto` | `7.576s` / `12.455 GiB`（`swap=18`）或 `7.698s` / `9.076 GiB`（`swap=0`） |
+
+- **已覆盖**：L1 CPU/前端校验、L2 GA102 单块数值对齐与性能对照、L3 GA102 五族 50 步 BF16 `off` vs `auto`、`flash_attn`、`qwen_image_2_1` `all+swap=16`，以及 `krea2_raw` NF4 / `qwen_image_2_1` mixed-NF4 / `moss_image` `w8a8_jetfire` 在 `swap=0` 下叠加 `dit_triton_fusion="auto"`。
+- **仍待按需补测**：400+ 步长程出图主观质量评测（尤其是量化+融合叠 Buff 与 `qwen21` `pack+swap` 组合），以及 `krea2_raw` BF16 `flash+auto` 组合。
+- **已知组合边界**（[compat_matrix.py](../../library/training/compat_matrix.py)）：启用 `pack`（`all` 或包含 `pack`）时对 `anima`/`krea2_raw`/`z_image` 仍受 `blocks_to_swap=0` 约束，而量化线性层（NF4/mixed-NF4/QTIP/Jetfire）在 `auto`/`all` 下会自动跳过线性打包并继续启用 `norm`/`act`/`rope` Eager Triton 融合；默认 `dit_triton_fusion="off"` 完全保持原始路径。
