@@ -33,6 +33,27 @@ def _load_moss_dit(args, dtype, device):
     return dit
 
 
+def _load_moss_dit_with_lora(args, dtype, device):
+    from library.inference.plain_lora import attach_plain_lora
+
+    dit = _load_moss_dit(args, dtype, device)
+    if not getattr(args, "lora_weight", None):
+        return dit, None
+    try:
+        if hasattr(dit, "eval"):
+            dit.eval()
+        if hasattr(dit, "requires_grad_"):
+            dit.requires_grad_(False)
+        network = attach_plain_lora(
+            args, dit, family="moss_image", device=device, dtype=dtype
+        )
+        return dit, network
+    except BaseException:
+        del dit
+        clean_memory_on_device(device)
+        raise
+
+
 class MossImageInferenceRunner:
     family = "moss_image"
     supports_reference_conditioning = False
@@ -47,8 +68,9 @@ class MossImageInferenceRunner:
             raise SystemExit("MOSS-Image standalone inference supports only single-prompt mode.")
         if str(getattr(args, "sampler", "euler") or "euler").lower() != "euler":
             raise SystemExit("MOSS-Image standalone inference supports only the Euler sampler.")
-        if getattr(args, "lora_weight", None):
-            raise SystemExit("MOSS-Image standalone inference currently does not support LoRA.")
+        raw_loras = getattr(args, "lora_weight", None)
+        if isinstance(raw_loras, (list, tuple)) and len(raw_loras) > 1:
+            raise SystemExit("MOSS-Image standalone inference supports at most one plain LoRA.")
         height, width = (int(value) for value in args.image_size)
         if height <= 0 or width <= 0 or height % 16 or width % 16:
             raise ValueError("MOSS-Image image_size must be positive and divisible by 16")
@@ -158,9 +180,9 @@ class MossImageInferenceRunner:
         )
         return runtime.run_stage(
             "dit",
-            lambda: _load_moss_dit(args, dtype, device),
-            lambda dit: generate_moss_image(
-                dit,
+            lambda: _load_moss_dit_with_lora(args, dtype, device),
+            lambda loaded: generate_moss_image(
+                loaded[0],
                 cond,
                 uncond,
                 height=int(args.image_size[0]),
