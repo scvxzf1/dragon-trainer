@@ -62,6 +62,7 @@ def test_catalog_tracks_runtime_registry():
         {"id": key, "label": MODEL_FAMILY_REGISTRY[key].display_name}
         for key in MODEL_FAMILY_REGISTRY
     ]
+    assert catalog["cpu_info"]["logical_cores"] >= 1
     for preset in sum((item["presets"] for item in formats.values()), []):
         assert preset["description"]
     assert all("requires_hessian_dir" not in p["params"] for p in formats["qtip_1mad"]["presets"])
@@ -70,7 +71,8 @@ def test_catalog_tracks_runtime_registry():
 @pytest.mark.parametrize("params", [
     {"seed": True}, {"seed": 1.0}, {"score_device": "cuda:-1"},
     {"quantize_device": "cuda:x"}, {"keep_bf16_ratio": True},
-    {"keep_bf16_ratio": 1.0},
+    {"keep_bf16_ratio": 1.0}, {"threads": 0}, {"threads": True},
+    {"interop_threads": 0}, {"interop_threads": False},
 ])
 def test_qtip_validation_fails_closed(params):
     with pytest.raises(ValueError):
@@ -89,9 +91,13 @@ def test_filename_estimate_and_argv():
         "model.safetensors", fmt="qtip_1mad", family="krea2_raw", params={"bits": 3, "L": "auto", "encoder_mode": "scale_refit"},
     ) == "model_qtip_3b_l8_scale_refit.safetensors"
     assert estimate_output_bytes(100, fmt="mixed_nf4") == 64 * 1024 * 1024
-    argv = build_converter_argv(fmt="mixed_nf4", action="plan", family="krea2_raw", source="in.safetensors", output=None, params={"policy": "main-mlp"})
+    argv = build_converter_argv(fmt="mixed_nf4", action="plan", family="krea2_raw", source="in.safetensors", output=None, params={"policy": "main-mlp", "threads": 6, "interop_threads": 2})
     assert argv[:3] == ["scripts/quantization/convert_mixed_nf4.py", "--family", "krea2_raw"]
     assert "--plan-only" in argv and "--policy" in argv
+    assert "--threads" in argv and "6" in argv
+    assert "--interop-threads" in argv and "2" in argv
+    qtip_argv = build_converter_argv(fmt="qtip_1mad", action="plan", family="krea2_raw", source="in.safetensors", output=None, params={"bits": 4, "threads": 4, "interop_threads": 1})
+    assert "--threads" in qtip_argv and "--interop-threads" in qtip_argv
 
 
 @pytest.mark.parametrize(

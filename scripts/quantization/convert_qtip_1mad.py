@@ -191,9 +191,12 @@ def convert(
     scale_refit_iters: int = 2,
     hessian_damp: float = 0.01,
     hessian_dir: str | Path | None = None,
+    threads: int | None = None,
+    interop_threads: int | None = None,
 ) -> dict:
     import torch
 
+    from library.quantization.base_export import apply_cpu_thread_config
     from library.quantization.hybrid_scorer import plan_hybrid_quantization
     from library.quantization.policy import qtip_candidate_paths
     from library.quantization.qtip_checkpoint import save_qtip_checkpoint
@@ -222,6 +225,7 @@ def convert(
     )
     _validate_ordinary_safetensors(source_files)
 
+    apply_cpu_thread_config(threads, interop_threads)
     source_sha = _source_sha256(source_path)
     loaded_model = model if model is not None else _load_source_model(family, source_path, torch.bfloat16)
     candidates = qtip_candidate_paths(loaded_model, family, scope=aqlora_scope)
@@ -321,6 +325,8 @@ def main(argv=None) -> None:
     parser.add_argument("--scale-refit-iters", type=int, default=2)
     parser.add_argument("--hessian-damp", type=float, default=0.01)
     parser.add_argument("--hessian-dir", default=None)
+    parser.add_argument("--threads", type=int, default=None)
+    parser.add_argument("--interop-threads", type=int, default=None)
     parser.add_argument("--report-json", default=None)
     parser.add_argument("--plan-only", action="store_true")
     parser.add_argument("--verify-only", action="store_true")
@@ -358,6 +364,8 @@ def main(argv=None) -> None:
             scale_refit_iters=args.scale_refit_iters,
             hessian_damp=args.hessian_damp,
             hessian_dir=args.hessian_dir,
+            threads=args.threads,
+            interop_threads=args.interop_threads,
         )
     print(json.dumps(result, ensure_ascii=False, sort_keys=True), flush=True)
 

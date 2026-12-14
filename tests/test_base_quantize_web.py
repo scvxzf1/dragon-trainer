@@ -284,3 +284,59 @@ async def test_stop_active_and_auto_verify_process(tmp_path, monkeypatch):
         stopped_verify = await client.post("/api/base-quantize/stop")
         assert stopped_verify.status == 200
         assert (await stopped_verify.json())["status"] == "stopped"
+
+
+@_async_test
+async def test_gpu_isolation_and_cpu_resource_controls(tmp_path, monkeypatch):
+    monkeypatch.setattr(service_module.settings_service, "resolve_output_root", lambda: tmp_path)
+    monkeypatch.setattr(service_module, "resolve_web_python_executable", lambda root=None: "python")
+    captured = []
+
+    async def fake_exec(*args, **kwargs):
+        captured.append({"args": args, "env": kwargs.get("env", {}), "preexec_fn": kwargs.get("preexec_fn")})
+        return _Process(['{"quantized_weights":2}'])
+
+    monkeypatch.setattr(service_module.asyncio, "create_subprocess_exec", fake_exec)
+    app = _app(tmp_path)
+    async with TestClient(TestServer(app)) as client:
+        catalog = await (await client.get("/api/base-quantize/catalog")).json()
+        assert catalog["cpu_info"]["logical_cores"] >= 1
+
+        source = _source(tmp_path)
+        bad_gpu = await client.post("/api/base-quantize/plan", json=_payload(source, gpu_index=-1))
+        assert bad_gpu.status == 400
+        bad_prio = await client.post("/api/base-quantize/plan", json=_payload(source, cpu_priority="urgent"))
+        assert bad_prio.status == 400
+
+        cuda_req = {
+            "format": "qtip_1mad",
+            "family": "krea2_raw",
+            "source": str(source),
+            "gpu_index": 1,
+            "cpu_priority": "low",
+            "params": {
+                "bits": 4,
+                "score_device": "cpu",
+                "quantize_device": "cuda",
+                "threads": 6,
+                "interop_threads": 2,
+            },
+        }
+        res = await client.post("/api/base-quantize/plan", json=cuda_req)
+        assert res.status == 200
+        await _wait_idle(app)
+        assert len(captured) == 1
+        call = captured[0]
+        assert call["env"]["CUDA_DEVICE_ORDER"] == "PCI_BUS_ID"
+        assert call["env"]["CUDA_VISIBLE_DEVICES"] == "1"
+        assert call["env"]["OMP_NUM_THREADS"] == "6"
+        assert call["env"]["MKL_NUM_THREADS"] == "6"
+        assert "--threads" in call["args"] and "--interop-threads" in call["args"]
+        assert callable(call["preexec_fn"])
+
+        cpu_req = _payload(source, gpu_index=1, cpu_priority="normal")
+        res_cpu = await client.post("/api/base-quantize/plan", json=cpu_req)
+        assert res_cpu.status == 200
+        await _wait_idle(app)
+        assert "CUDA_VISIBLE_DEVICES" not in captured[1]["env"] or captured[1]["env"]["CUDA_VISIBLE_DEVICES"] == service_module.os.environ.get("CUDA_VISIBLE_DEVICES")
+        assert captured[1]["preexec_fn"] is None

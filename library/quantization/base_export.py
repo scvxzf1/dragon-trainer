@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+import os
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -69,7 +70,30 @@ def _catalog_data() -> tuple[list[dict[str, Any]], list[str]]:
 
 def get_base_quant_catalog() -> dict[str, Any]:
     formats, families = _catalog_data()
-    return {"formats": formats, "families": [{"id": fid, "label": MODEL_FAMILY_REGISTRY[fid].display_name} for fid in families]}
+    return {
+        "formats": formats,
+        "families": [{"id": fid, "label": MODEL_FAMILY_REGISTRY[fid].display_name} for fid in families],
+        "cpu_info": {"logical_cores": max(1, os.cpu_count() or 1)},
+    }
+
+
+def apply_cpu_thread_config(threads: int | None = None, interop_threads: int | None = None) -> None:
+    """Apply PyTorch CPU intra-op and inter-op thread settings when specified."""
+    import torch
+
+    for label, value, setter in (
+        ("threads", threads, torch.set_num_threads),
+        ("interop_threads", interop_threads, torch.set_num_interop_threads),
+    ):
+        if value is None:
+            continue
+        if type(value) is not int or value <= 0:
+            raise ValueError(f"{label} must be positive")
+        try:
+            setter(value)
+        except RuntimeError:
+            if label == "threads":
+                raise
 
 
 def _device_valid(value: Any) -> bool:
@@ -97,9 +121,9 @@ def validate_base_quant_request(*, fmt: str, action: str, family: str, source: s
     if action == "plan" and output is not None and not output:
         raise ValueError("output must be non-empty when provided")
     allowed_params = (
-        {"bits", "L", "seq_len", "seed", "encoder_mode", "scale_refit_iters", "hessian_damp", "hessian_dir", "cache_dir", "score_quant_format", "alpha_attn", "aqlora_scope", "aqlora_metric", "aqlora_budget_mode", "keep_bf16_ratio", "score_device", "quantize_device"}
+        {"bits", "L", "seq_len", "seed", "threads", "interop_threads", "encoder_mode", "scale_refit_iters", "hessian_damp", "hessian_dir", "cache_dir", "score_quant_format", "alpha_attn", "aqlora_scope", "aqlora_metric", "aqlora_budget_mode", "keep_bf16_ratio", "score_device", "quantize_device"}
         if fmt == "qtip_1mad" else
-        {"policy", "threads", "keep_bf16_ratio", "aqlora_scope", "aqlora_metric", "aqlora_budget_mode", "score_device", "quantize_device"}
+        {"policy", "threads", "interop_threads", "keep_bf16_ratio", "aqlora_scope", "aqlora_metric", "aqlora_budget_mode", "score_device", "quantize_device"}
     )
     unknown_params = set(params or ()) - allowed_params
     if unknown_params:
@@ -153,9 +177,10 @@ def validate_base_quant_request(*, fmt: str, action: str, family: str, source: s
         for key in ("score_device", "quantize_device"):
             if not _device_valid(values.get(key)):
                 raise ValueError(f"invalid {key}")
-        threads = values.get("threads")
-        if threads is not None and (type(threads) is not int or threads <= 0):
-            raise ValueError("threads must be positive")
+    for key in ("threads", "interop_threads"):
+        thread_value = values.get(key)
+        if thread_value is not None and (type(thread_value) is not int or thread_value <= 0):
+            raise ValueError(f"{key} must be positive")
     return values
 
 
@@ -208,8 +233,8 @@ def build_converter_argv(*, fmt: str, action: str, family: str, source: str | No
     elif action == "verify":
         argv.append("--verify-only")
         return argv
-    names = ("bits", "L", "seq_len", "seed", "aqlora_scope", "aqlora_metric", "aqlora_budget_mode", "keep_bf16_ratio", "alpha_attn", "score_quant_format", "score_device", "quantize_device", "cache_dir", "encoder_mode", "scale_refit_iters", "hessian_damp", "hessian_dir") if fmt == "qtip_1mad" else ("threads", "policy", "keep_bf16_ratio", "aqlora_scope", "aqlora_metric", "aqlora_budget_mode", "score_device", "quantize_device")
-    flags = {"seq_len": "--seq-len", "keep_bf16_ratio": "--keep-bf16-ratio", "alpha_attn": "--alpha-attn", "score_quant_format": "--score-quant-format", "score_device": "--score-device", "quantize_device": "--quantize-device", "cache_dir": "--cache-dir", "encoder_mode": "--encoder-mode", "scale_refit_iters": "--scale-refit-iters", "hessian_damp": "--hessian-damp", "hessian_dir": "--hessian-dir", "aqlora_scope": "--aqlora-scope", "aqlora_metric": "--aqlora-metric", "aqlora_budget_mode": "--aqlora-budget-mode"}
+    names = ("bits", "L", "seq_len", "seed", "threads", "interop_threads", "aqlora_scope", "aqlora_metric", "aqlora_budget_mode", "keep_bf16_ratio", "alpha_attn", "score_quant_format", "score_device", "quantize_device", "cache_dir", "encoder_mode", "scale_refit_iters", "hessian_damp", "hessian_dir") if fmt == "qtip_1mad" else ("threads", "interop_threads", "policy", "keep_bf16_ratio", "aqlora_scope", "aqlora_metric", "aqlora_budget_mode", "score_device", "quantize_device")
+    flags = {"seq_len": "--seq-len", "interop_threads": "--interop-threads", "keep_bf16_ratio": "--keep-bf16-ratio", "alpha_attn": "--alpha-attn", "score_quant_format": "--score-quant-format", "score_device": "--score-device", "quantize_device": "--quantize-device", "cache_dir": "--cache-dir", "encoder_mode": "--encoder-mode", "scale_refit_iters": "--scale-refit-iters", "hessian_damp": "--hessian-damp", "hessian_dir": "--hessian-dir", "aqlora_scope": "--aqlora-scope", "aqlora_metric": "--aqlora-metric", "aqlora_budget_mode": "--aqlora-budget-mode"}
     for name in names:
         value = values.get(name)
         if value is None:

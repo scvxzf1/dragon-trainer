@@ -93,6 +93,7 @@ const catalog = {
     { id: "anima", label: "Anima" },
     { id: "moss_image", label: "MOSS" },
   ],
+  cpu_info: { logical_cores: 16 },
   gpu_busy: false,
   gpu_busy_reason: null,
 };
@@ -163,6 +164,16 @@ function setup(options: { initialRunning?: boolean; asyncLifecycle?: boolean } =
       calls.push({ url, body });
 
       if (url === "/api/base-quantize/catalog") return jsonResponse(catalog);
+      if (url.startsWith("/api/training/gpus")) {
+        return jsonResponse({
+          ok: true,
+          gpus: [
+            { index: 0, name: "GTX 1050", memory_total_gb: 4.0, memory_used_gb: 1.5, gpu_util: 0 },
+            { index: 1, name: "RTX 3090", memory_total_gb: 20.0, memory_used_gb: 0.5, gpu_util: 0 },
+          ],
+          stale: false,
+        });
+      }
       if (url === "/api/settings/model-configs") {
         return jsonResponse({
           ok: true,
@@ -320,8 +331,8 @@ it("updates UI from running to completed via status polling and renders real QTI
   expect(planBody).toMatchObject({ bits: 4, L: null, seq_len: 2048 });
 
   await user.click(screen.getByRole("button", { name: "2-bit Diag-H 探索" }));
-  expect(screen.getByLabelText(/Hessian 目录/)).toBeRequired();
-  await user.type(screen.getByLabelText(/Hessian 目录/), "/data/hessian");
+  expect(screen.getByLabelText("Hessian 目录（必填）")).toBeRequired();
+  await user.type(screen.getByLabelText("Hessian 目录（必填）"), "/data/hessian");
 
   const writeText = vi.fn(async () => undefined);
   Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
@@ -341,4 +352,38 @@ it("stops an active task", async () => {
   await screen.findByLabelText("量化格式");
   await userEvent.setup().click(screen.getByRole("button", { name: "停止任务" }));
   await waitFor(() => expect(calls.some(({ url }) => url.endsWith("/stop"))).toBe(true));
+});
+
+it("selects GPU, configures CPU quantization resources, and toggles field help popovers", async () => {
+  localStorage.removeItem("dragon-next.base-quantize-gpu.v1");
+  const calls = setup({ asyncLifecycle: false });
+  await screen.findByLabelText("量化格式");
+  const user = userEvent.setup();
+
+  expect(await screen.findByText("主机 16 逻辑核")).toBeInTheDocument();
+  const gpu1Radio = await screen.findByRole("radio", { name: "GPU 1 · RTX 3090" });
+  expect(gpu1Radio).toBeChecked();
+
+  await user.selectOptions(screen.getByLabelText("量化设备"), "cuda");
+  await user.click(screen.getByRole("radio", { name: "GPU 0 · GTX 1050" }));
+  await user.click(screen.getByRole("button", { name: "后台省资源 (4核)" }));
+  expect(screen.getByLabelText("CPU 线程数")).toHaveValue(4);
+  expect(screen.getByLabelText("算子间线程数")).toHaveValue(1);
+  expect(screen.getByLabelText("CPU 调度优先级")).toHaveValue("low");
+
+  await user.click(screen.getByRole("button", { name: "查看位宽帮助" }));
+  expect(await screen.findByRole("note", { name: "位宽说明" })).toBeInTheDocument();
+  await user.click(screen.getByRole("button", { name: "关闭字段帮助" }));
+  expect(screen.queryByRole("note", { name: "位宽说明" })).not.toBeInTheDocument();
+
+  await user.type(screen.getByLabelText("DiT 源路径"), "/models/krea.safetensors");
+  await user.click(screen.getByRole("button", { name: "预估分层 (Plan)" }));
+  await waitFor(() => expect(calls.some(({ url }) => url.endsWith("/plan"))).toBe(true));
+  const planBody = calls.find(({ url }) => url.endsWith("/plan"))?.body as Record<string, unknown>;
+  expect(planBody.gpu_index).toBe(0);
+  expect(planBody.cpu_priority).toBe("low");
+  expect(planBody.params).toMatchObject({ quantize_device: "cuda", threads: 4, interop_threads: 1 });
+
+  await user.click(screen.getByRole("button", { name: "刷新 GPU 列表" }));
+  await waitFor(() => expect(calls.some(({ url }) => url === "/api/training/gpus?refresh=1")).toBe(true));
 });

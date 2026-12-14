@@ -102,7 +102,10 @@ class BaseQuantizeService:
                 raise ValueError("待校验文件必须以 .safetensors 结尾")
             if not output.is_file():
                 raise FileNotFoundError("待校验输出文件不存在")
-        if any(str(params.get(key, "")).startswith("cuda") for key in ("score_device", "quantize_device")):
+        gpu_index = _parse_gpu_index(payload.get("gpu_index")) if action != "verify" else None
+        cpu_priority = _parse_cpu_priority(payload.get("cpu_priority")) if action != "verify" else "normal"
+        using_gpu = any(str(params.get(key, "")).startswith("cuda") for key in ("score_device", "quantize_device"))
+        if using_gpu:
             busy, reason = self._gpu_busy_status()
             if busy:
                 raise RuntimeError(reason or "GPU 正忙，请等待当前任务完成")
@@ -115,10 +118,18 @@ class BaseQuantizeService:
                                     source=str(source) if source else None,
                                     output=str(output) if output else None,
                                     params=params, report_json=str(report_path) if action == "plan" else None)
+        proc_env = self._subprocess_env(
+            gpu_index=gpu_index, using_gpu=using_gpu, threads=params.get("threads"),
+        )
+        exec_kwargs: dict[str, Any] = {
+            "cwd": str(self.root), "env": proc_env,
+            "stdout": asyncio.subprocess.PIPE, "stderr": asyncio.subprocess.STDOUT,
+        }
+        if os.name == "posix" and cpu_priority == "low":
+            exec_kwargs["preexec_fn"] = _lower_process_priority
         try:
             self.process = await asyncio.create_subprocess_exec(
-                resolve_web_python_executable(root=self.root), *argv, cwd=str(self.root), env=self._subprocess_env(),
-                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+                resolve_web_python_executable(root=self.root), *argv, **exec_kwargs,
             )
         except Exception:
             shutil.rmtree(job_dir, ignore_errors=True)
@@ -132,6 +143,7 @@ class BaseQuantizeService:
         self.plan_report = self.result = self.verify_result = None
         self.last_request = {"format": fmt, "family": family, "source": str(source) if source else None,
                              "output": str(output) if output else None, "params": params,
+                             "gpu_index": gpu_index, "cpu_priority": cpu_priority,
                              "auto_verify": bool(payload.get("auto_verify"))}
         self._stop_requested = False
         self._job_dir, self._report_path = job_dir, report_path if action == "plan" else None
@@ -341,10 +353,22 @@ class BaseQuantizeService:
             process.kill()
             await process.wait()
 
-    def _subprocess_env(self) -> dict[str, str]:
+    def _subprocess_env(
+        self,
+        *,
+        gpu_index: int | None = None,
+        using_gpu: bool = False,
+        threads: int | None = None,
+    ) -> dict[str, str]:
         env = os.environ.copy()
         env["PYTHONPATH"] = os.pathsep.join(filter(None, (str(self.root), env.get("PYTHONPATH", ""))))
         env["PYTHONUNBUFFERED"] = "1"
+        if using_gpu and gpu_index is not None:
+            env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
+            env["CUDA_VISIBLE_DEVICES"] = str(gpu_index)
+        if threads is not None:
+            for key in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+                env[key] = str(threads)
         return env
 
     def _load_history(self) -> list[dict[str, Any]]:
@@ -368,6 +392,33 @@ class BaseQuantizeService:
             atomic_write_text(self._history_path(), json.dumps(self.history, ensure_ascii=False, indent=2))
         except OSError as exc:
             self.logs.append(f"保存量化历史失败: {exc}")
+
+
+def _parse_gpu_index(value: Any) -> int | None:
+    if value is None or value == "":
+        return None
+    if isinstance(value, bool):
+        raise ValueError("gpu_index 必须为非负整数")
+    if isinstance(value, int):
+        parsed = value
+    elif isinstance(value, str) and value.strip().isascii() and value.strip().isdecimal():
+        parsed = int(value.strip())
+    else:
+        raise ValueError("gpu_index 必须为非负整数")
+    if parsed < 0:
+        raise ValueError("gpu_index 必须为非负整数")
+    return parsed
+
+
+def _parse_cpu_priority(value: Any) -> str:
+    raw = str(value or "normal").strip().lower()
+    if raw not in ("normal", "low"):
+        raise ValueError("cpu_priority 仅支持 normal 或 low")
+    return raw
+
+
+def _lower_process_priority() -> None:
+    os.nice(10)
 
 
 def _format_ts(value: float | None) -> str:

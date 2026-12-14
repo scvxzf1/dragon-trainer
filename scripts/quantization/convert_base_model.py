@@ -37,6 +37,7 @@ def main(argv=None):
     parser.add_argument("--alpha-attn", type=float)
     parser.add_argument("--policy")
     parser.add_argument("--threads", type=int)
+    parser.add_argument("--interop-threads", type=int)
     parser.add_argument("--aqlora-scope")
     parser.add_argument("--aqlora-metric")
     parser.add_argument("--aqlora-budget-mode")
@@ -62,14 +63,14 @@ def main(argv=None):
             if args.action == "verify":
                 result = converter.verify(family=args.family, output=args.output, source=args.source)
             else:
-                convert_params = {k: values.get(k) for k in ("bits", "L", "seq_len", "seed", "encoder_mode", "scale_refit_iters", "hessian_damp", "hessian_dir", "cache_dir", "score_quant_format", "alpha_attn", "aqlora_scope", "aqlora_metric", "aqlora_budget_mode", "keep_bf16_ratio", "score_device", "quantize_device") if values.get(k) is not None}
+                convert_params = {k: values.get(k) for k in ("bits", "L", "seq_len", "seed", "threads", "interop_threads", "encoder_mode", "scale_refit_iters", "hessian_damp", "hessian_dir", "cache_dir", "score_quant_format", "alpha_attn", "aqlora_scope", "aqlora_metric", "aqlora_budget_mode", "keep_bf16_ratio", "score_device", "quantize_device") if values.get(k) is not None}
                 result = converter.convert(family=args.family, source=args.source, output=args.output, report_json=args.report_json, plan_only=args.action == "plan", **convert_params)
         else:
             from scripts.quantization import convert_mixed_nf4 as converter
             if args.action == "verify":
                 result = converter.verify(family=args.family, output=args.output, source=args.source)
             else:
-                convert_params = {k: values.get(k) for k in ("policy", "threads", "keep_bf16_ratio", "aqlora_scope", "aqlora_metric", "aqlora_budget_mode", "score_device", "quantize_device") if values.get(k) is not None}
+                convert_params = {k: values.get(k) for k in ("policy", "threads", "interop_threads", "keep_bf16_ratio", "aqlora_scope", "aqlora_metric", "aqlora_budget_mode", "score_device", "quantize_device") if values.get(k) is not None}
                 result = converter.convert(family=args.family, source=args.source, output=args.output, report_json=args.report_json, plan_only=args.action == "plan", **convert_params)
     except (ValueError, FileNotFoundError, FileExistsError) as exc:
         parser.error(str(exc))

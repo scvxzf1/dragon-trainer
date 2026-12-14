@@ -208,6 +208,7 @@ def convert(
     source,
     output=None,
     threads=None,
+    interop_threads=None,
     policy="main-mlp",
     keep_bf16_ratio=0.15,
     aqlora_scope=None,
@@ -219,6 +220,7 @@ def convert(
     plan_only=False,
 ):
     import torch
+    from library.quantization.base_export import apply_cpu_thread_config
     from library.quantization.format import inspect_mixed_nf4
     source = Path(source).expanduser()
     output = Path(output).expanduser() if output is not None else None
@@ -230,8 +232,7 @@ def convert(
         if (any("nf4" in key.lower() or "quant" in key.lower() for key in (handle.metadata() or {}))
                 or any(handle.get_slice(key).get_dtype() not in ("BF16", "F32") for key in handle.keys())):
             raise ValueError("Source must contain ordinary BF16/FP32 tensors, without quantization")
-    if threads is not None:
-        torch.set_num_threads(threads)
+    apply_cpu_thread_config(threads, interop_threads)
     if plan_only and policy in ("main-mlp", "all-linear"):
         return _static_plan(source, family, policy, report_json)
     if family == "anima" and policy == "main-mlp":
@@ -310,6 +311,7 @@ def main(argv=None):
     parser.add_argument("--source")
     parser.add_argument("--output")
     parser.add_argument("--threads", type=int)
+    parser.add_argument("--interop-threads", type=int)
     parser.add_argument("--policy", choices=("main-mlp", "all-linear", "aqlora"), default="main-mlp")
     parser.add_argument("--keep-bf16-ratio", type=float, default=0.15, help="BF16 retention ratio within the selected AQLoRA scope candidates")
     from library.quantization.aqlora import AQLORA_SCOPES
@@ -340,6 +342,7 @@ def main(argv=None):
             source=args.source,
             output=args.output,
             threads=args.threads,
+            interop_threads=args.interop_threads,
             policy=args.policy,
             keep_bf16_ratio=args.keep_bf16_ratio,
             aqlora_scope=args.aqlora_scope,

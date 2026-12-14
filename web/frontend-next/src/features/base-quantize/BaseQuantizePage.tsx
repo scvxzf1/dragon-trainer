@@ -1,10 +1,12 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
+import { RefreshCw } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { QueryFeedback } from "../../components/QueryFeedback";
 import {
   baseQuantizeKeys,
   fetchBaseQuantCatalog,
   fetchBaseQuantStatus,
+  fetchGpus,
   fetchQuantizeModelConfigs,
   planQuantization,
   startQuantization,
@@ -16,12 +18,27 @@ import {
 } from "./api";
 import { QuantizeForm, type QuantizeDraft } from "./QuantizeForm";
 import { QuantizeStatusPanel } from "./QuantizeStatusPanel";
+import { normalizeQuantizeGpus } from "./quantizeHelpers";
 import "../tools.css";
 import "./BaseQuantizePage.css";
+
+const GPU_STORAGE_KEY = "dragon-next.base-quantize-gpu.v1";
+
+function readSavedGpuIndex(): number | null {
+  try {
+    const raw = localStorage.getItem(GPU_STORAGE_KEY);
+    if (raw == null || raw === "" || !/^\d+$/.test(raw)) return null;
+    return Number.parseInt(raw, 10);
+  } catch {
+    return null;
+  }
+}
 
 export function BaseQuantizePage() {
   const queryClient = useQueryClient();
   const [suggestion, setSuggestion] = useState<SuggestOutputResponse | null>(null);
+  const [selectedGpuIndex, setSelectedGpuIndex] = useState<number | null>(readSavedGpuIndex);
+  const forceGpuRefresh = useRef(false);
 
   const catalog = useQuery({
     queryKey: baseQuantizeKeys.catalog,
@@ -35,12 +52,43 @@ export function BaseQuantizePage() {
     retry: false,
   });
 
+  const gpusQuery = useQuery({
+    queryKey: baseQuantizeKeys.gpus,
+    queryFn: ({ signal }) => {
+      const force = forceGpuRefresh.current;
+      forceGpuRefresh.current = false;
+      return fetchGpus(signal, force);
+    },
+    retry: false,
+  });
+
   const status = useQuery({
     queryKey: baseQuantizeKeys.status,
     queryFn: ({ signal }) => fetchBaseQuantStatus(signal),
     refetchInterval: (query) => (query.state.data?.running ? 1500 : 10000),
     retry: false,
   });
+
+  const gpus = useMemo(
+    () => (gpusQuery.error || gpusQuery.data?.stale ? [] : normalizeQuantizeGpus(gpusQuery.data?.gpus)),
+    [gpusQuery.data, gpusQuery.error],
+  );
+
+  useEffect(() => {
+    if (!gpus.length) return;
+    if (selectedGpuIndex != null && gpus.some((gpu) => gpu.index === selectedGpuIndex)) return;
+    const best = gpus.reduce((a, b) => ((b.memoryTotalGb ?? 0) > (a.memoryTotalGb ?? 0) ? b : a), gpus[0]);
+    setSelectedGpuIndex(best.index);
+  }, [gpus, selectedGpuIndex]);
+
+  useEffect(() => {
+    if (selectedGpuIndex == null) return;
+    try {
+      localStorage.setItem(GPU_STORAGE_KEY, String(selectedGpuIndex));
+    } catch {
+      /* Storage may be unavailable. */
+    }
+  }, [selectedGpuIndex]);
 
   const applyStatusSnapshot = (data: BaseQuantStatusResponse) => {
     queryClient.setQueryData(baseQuantizeKeys.status, data);
@@ -61,6 +109,8 @@ export function BaseQuantizePage() {
         params: draft.params,
         output: draft.output,
         auto_verify: draft.auto_verify,
+        gpu_index: draft.gpu_index,
+        cpu_priority: draft.cpu_priority,
       }),
     onSuccess: applyStatusSnapshot,
   });
@@ -88,6 +138,11 @@ export function BaseQuantizePage() {
     },
   });
 
+  const refreshGpus = () => {
+    forceGpuRefresh.current = true;
+    void gpusQuery.refetch();
+  };
+
   const running = Boolean(status.data?.running);
   const busy =
     running || plan.isPending || start.isPending || verify.isPending || stop.isPending;
@@ -111,12 +166,15 @@ export function BaseQuantizePage() {
         </div>
         <button
           type="button"
+          className="bq-refresh-btn"
           onClick={() => {
             void catalog.refetch();
             void status.refetch();
             void configs.refetch();
+            refreshGpus();
           }}
         >
+          <RefreshCw size={15} aria-hidden="true" />
           刷新
         </button>
       </header>
@@ -136,6 +194,14 @@ export function BaseQuantizePage() {
                 pretrained_model_name_or_path: item.pretrained_model_name_or_path,
               })) || []
             }
+            gpus={gpus}
+            gpuLoading={gpusQuery.isPending}
+            gpuError={gpusQuery.error ? gpusQuery.error.message : null}
+            gpuStale={Boolean(gpusQuery.data?.stale)}
+            selectedGpuIndex={selectedGpuIndex}
+            onSelectGpu={setSelectedGpuIndex}
+            onRefreshGpus={refreshGpus}
+            logicalCores={catalog.data.cpu_info?.logical_cores || 8}
             gpuBusy={catalog.data.gpu_busy}
             busyReason={catalog.data.gpu_busy_reason}
             running={running}
@@ -158,6 +224,8 @@ export function BaseQuantizePage() {
                 family: draft.family,
                 source: draft.source,
                 params: draft.params,
+                gpu_index: draft.gpu_index,
+                cpu_priority: draft.cpu_priority,
               })
             }
             onStart={(draft) => start.mutate(draft)}

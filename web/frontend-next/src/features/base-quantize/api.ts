@@ -1,5 +1,8 @@
 import { apiRequest } from "../../api/client";
+import { fetchGpus, type GpuInfo, type GpuInventory } from "../live-monitor/api";
 import type { ModelConfigResponse } from "../settings/api";
+
+export { fetchGpus, type GpuInfo, type GpuInventory };
 
 export type QuantizeFormat = "qtip_1mad" | "mixed_nf4";
 
@@ -33,6 +36,7 @@ export type BaseQuantCatalogResponse = {
   ok: boolean;
   formats: BaseQuantFormatCatalog[];
   families: { id: string; label: string }[];
+  cpu_info?: { logical_cores: number };
   gpu_busy: boolean;
   gpu_busy_reason: string | null;
 };
@@ -69,11 +73,15 @@ export type BaseQuantStatusResponse = {
   history: BaseQuantHistoryEntry[];
 };
 
+export type CpuPriority = "normal" | "low";
+
 export type QuantizeRequest = {
   format: string;
   family: string;
   source: string;
   params: Record<string, unknown>;
+  gpu_index?: number | null;
+  cpu_priority?: CpuPriority;
 };
 
 export type SuggestOutputResponse = {
@@ -91,6 +99,7 @@ export const baseQuantizeKeys = {
   catalog: ["base-quantize", "catalog"] as const,
   status: ["base-quantize", "status"] as const,
   models: ["base-quantize", "models"] as const,
+  gpus: ["base-quantize", "gpus"] as const,
 };
 
 export const fetchBaseQuantCatalog = (signal?: AbortSignal) =>

@@ -1,12 +1,15 @@
 import { useEffect, useMemo, useState } from "react";
-import type { BaseQuantFormatCatalog, QuantizeFormat, SuggestOutputResponse } from "./api";
+import type { BaseQuantFormatCatalog, CpuPriority, QuantizeFormat, SuggestOutputResponse } from "./api";
+import { BaseQuantFieldHelp, QuantizeField } from "./BaseQuantFieldHelp";
+import type { BaseQuantHelpKey } from "./baseQuantHelp";
+import { QuantizeDeviceSection } from "./QuantizeDeviceSection";
 import {
   ADVANCED_PARAM_LABELS,
   ALLOWED_PARAM_KEYS,
   coerceParams,
   describeSourceKinds,
-  formatBytes,
   isPresetActive,
+  type QuantizeGpuDevice,
 } from "./quantizeHelpers";
 
 export type QuantizeDraft = {
@@ -15,6 +18,8 @@ export type QuantizeDraft = {
   source: string;
   output: string;
   auto_verify: boolean;
+  gpu_index: number | null;
+  cpu_priority: CpuPriority;
   params: Record<string, unknown>;
 };
 
@@ -29,6 +34,14 @@ type Props = {
   formats: BaseQuantFormatCatalog[];
   families: { id: string; label: string }[];
   configs: SavedModelItem[];
+  gpus: QuantizeGpuDevice[];
+  gpuLoading: boolean;
+  gpuError: string | null;
+  gpuStale: boolean;
+  selectedGpuIndex: number | null;
+  onSelectGpu: (index: number) => void;
+  onRefreshGpus: () => void;
+  logicalCores: number;
   gpuBusy: boolean;
   busyReason: string | null;
   running: boolean;
@@ -65,33 +78,22 @@ const OPTION_KEYS: Record<string, string> = {
   score_quant_format: "score_quant_formats",
 };
 
-export function QuantizeForm({
-  formats,
-  families,
-  configs,
-  gpuBusy,
-  busyReason,
-  running,
-  busy,
-  stopPending,
-  suggestPending,
-  suggestion,
-  onClearSuggestion,
-  onSuggest,
-  onPlan,
-  onStart,
-  onVerify,
-  onStop,
-}: Props) {
+export function QuantizeForm(props: Props) {
+  const {
+    formats, families, configs, gpus, gpuLoading, gpuError, gpuStale,
+    selectedGpuIndex, onSelectGpu, onRefreshGpus, logicalCores, gpuBusy, busyReason,
+    running, busy, stopPending, suggestPending, suggestion,
+    onClearSuggestion, onSuggest, onPlan, onStart, onVerify, onStop,
+  } = props;
+
   const [format, setFormat] = useState<QuantizeFormat>(formats[0]?.id || "qtip_1mad");
   const spec = formats.find((item) => item.id === format) || formats[0];
-  const availableFamilies = families.filter((item) =>
-    spec?.supported_families.includes(item.id),
-  );
+  const availableFamilies = families.filter((item) => spec?.supported_families.includes(item.id));
   const [family, setFamily] = useState(availableFamilies[0]?.id || "");
   const [source, setSource] = useState("");
   const [output, setOutput] = useState("");
   const [autoVerify, setAutoVerify] = useState(true);
+  const [cpuPriority, setCpuPriority] = useState<CpuPriority>("normal");
   const [params, setParams] = useState<Record<string, unknown>>({});
 
   const capabilities = spec?.family_capabilities[family];
@@ -99,6 +101,7 @@ export function QuantizeForm({
   const presets = (spec?.presets || []).filter(
     (preset) => !preset.supported_families || preset.supported_families.includes(family),
   );
+  const usingGpu = params.score_device === "cuda" || params.quantize_device === "cuda";
   const draft = useMemo<QuantizeDraft>(
     () => ({
       format,
@@ -106,9 +109,11 @@ export function QuantizeForm({
       source: source.trim(),
       output: output.trim(),
       auto_verify: autoVerify,
+      gpu_index: usingGpu ? selectedGpuIndex : null,
+      cpu_priority: cpuPriority,
       params: coerceParams(format, params),
     }),
-    [format, family, source, output, autoVerify, params],
+    [format, family, source, output, autoVerify, usingGpu, selectedGpuIndex, cpuPriority, params],
   );
 
   useEffect(() => {
@@ -156,28 +161,32 @@ export function QuantizeForm({
     onClearSuggestion();
   };
 
-  const renderField = (key: string, label: string, options?: unknown[]) => (
-    <label className="tool-field" key={key}>
-      {label}
-      {options ? (
-        <select
-          value={key === "L" && params[key] == null ? "auto" : String(params[key] ?? "")}
-          onChange={(event) => updateParam(key, event.target.value)}
-        >
-          {options.map((option) => (
-            <option key={String(option)} value={String(option)}>
-              {String(option)}
-            </option>
-          ))}
-        </select>
-      ) : (
-        <input
-          value={String(params[key] ?? "")}
-          onChange={(event) => updateParam(key, event.target.value)}
-        />
-      )}
-    </label>
-  );
+  const renderField = (key: string, label: string, options?: unknown[]) => {
+    const fieldId = `bq-${key}`;
+    return (
+      <QuantizeField id={fieldId} label={label} helpKey={key as BaseQuantHelpKey} key={key}>
+        {options ? (
+          <select
+            id={fieldId}
+            value={key === "L" && params[key] == null ? "auto" : String(params[key] ?? "")}
+            onChange={(event) => updateParam(key, event.target.value)}
+          >
+            {options.map((option) => (
+              <option key={String(option)} value={String(option)}>
+                {String(option)}
+              </option>
+            ))}
+          </select>
+        ) : (
+          <input
+            id={fieldId}
+            value={String(params[key] ?? "")}
+            onChange={(event) => updateParam(key, event.target.value)}
+          />
+        )}
+      </QuantizeField>
+    );
+  };
 
   const encoderMode = String(params.encoder_mode || "base");
   const needsHessian =
@@ -187,204 +196,191 @@ export function QuantizeForm({
     format === "qtip_1mad"
       ? QTIP_ADVANCED_KEYS
       : mixedPolicy === "aqlora"
-        ? (["aqlora_scope", "aqlora_metric", "aqlora_budget_mode", "threads"] as const)
-        : (["threads"] as const);
-  const usingGpu = params.score_device === "cuda" || params.quantize_device === "cuda";
+        ? (["aqlora_scope", "aqlora_metric", "aqlora_budget_mode"] as const)
+        : ([] as const);
 
   return (
     <form
-      className="tool-section"
+      className="bq-card bq-form-card"
       data-tour="base-quantize-form"
       onSubmit={(event) => {
         event.preventDefault();
         if (!busy) onStart(draft);
       }}
     >
-      <h2>量化配置</h2>
-      <div className="bq-form-grid">
-        <label className="tool-field tool-field-wide">
-          已保存模型快速填入
-          <select value="" onChange={(event) => applySavedModel(event.target.value)}>
-            <option value="">选择模型配置</option>
-            {configs
-              .filter((item) => item.pretrained_model_name_or_path)
-              .map((item) => (
-                <option key={item.id} value={item.id}>
-                  {item.name} · {item.model_family}
-                </option>
-              ))}
-          </select>
-        </label>
-
-        <label className="tool-field">
-          量化格式
-          <select
-            value={format}
-            onChange={(event) => {
-              setFormat(event.target.value as QuantizeFormat);
-              onClearSuggestion();
-            }}
-          >
-            {formats.map((item) => (
-              <option key={item.id} value={item.id}>
-                {item.label}
-              </option>
-            ))}
-          </select>
-        </label>
-
-        <label className="tool-field">
-          模型族
-          <select
-            value={family}
-            onChange={(event) => {
-              setFamily(event.target.value);
-              onClearSuggestion();
-            }}
-            required
-          >
-            {availableFamilies.map((item) => (
-              <option key={item.id} value={item.id}>
-                {item.label}
-              </option>
-            ))}
-          </select>
-        </label>
-
-        <label className="tool-field tool-field-wide">
-          DiT 源路径
-          <input
-            value={source}
-            onChange={(event) => {
-              setSource(event.target.value);
-              onClearSuggestion();
-            }}
-            required
-          />
-        </label>
+      <div className="bq-card-head">
+        <h2>量化配置</h2>
+        <span className="bq-card-badge">{spec?.label || format}</span>
       </div>
 
-      <p className="bq-hint">{describeSourceKinds(capabilities?.source_kinds)}</p>
+      <div className="bq-card-body">
+        <section className="bq-group">
+          <div className="bq-form-grid">
+            <QuantizeField id="bq-saved-model" label="已保存模型快速填入" helpKey="saved_model" className="tool-field tool-field-wide">
+              <select id="bq-saved-model" value="" onChange={(event) => applySavedModel(event.target.value)}>
+                <option value="">选择模型配置</option>
+                {configs
+                  .filter((item) => item.pretrained_model_name_or_path)
+                  .map((item) => (
+                    <option key={item.id} value={item.id}>
+                      {item.name} · {item.model_family}
+                    </option>
+                  ))}
+              </select>
+            </QuantizeField>
 
-      {presets.length > 0 && (
-        <div className="bq-presets" aria-label="量化预设">
-          {presets.map((preset) => (
-            <button
-              type="button"
-              key={preset.id}
-              title={preset.description}
-              aria-pressed={isPresetActive(preset.params, params)}
-              onClick={() => setParams((current) => ({ ...current, ...preset.params }))}
-            >
-              {preset.label}
-            </button>
-          ))}
-        </div>
-      )}
+            <QuantizeField id="bq-format" label="量化格式" helpKey="format">
+              <select
+                id="bq-format"
+                value={format}
+                onChange={(event) => {
+                  setFormat(event.target.value as QuantizeFormat);
+                  onClearSuggestion();
+                }}
+              >
+                {formats.map((item) => (
+                  <option key={item.id} value={item.id}>
+                    {item.label}
+                  </option>
+                ))}
+              </select>
+            </QuantizeField>
 
-      <div className="bq-form-grid">
-        {format === "qtip_1mad" ? (
-          <>
-            {renderField("bits", "位宽", spec?.options.bits || [4, 3, 2])}
-            {renderField("L", "分层 L", L_OPTIONS)}
-            {renderField(
-              "encoder_mode",
-              "编码模式",
-              spec?.options.encoder_modes || ["base", "scale_refit", "diag_h", "block_ldlq"],
-            )}
-            {needsHessian && (
-              <label className="tool-field bq-required">
-                Hessian 目录（必填）
-                <input
-                  value={String(params.hessian_dir || "")}
-                  onChange={(event) => updateParam("hessian_dir", event.target.value)}
-                  required
-                />
-              </label>
-            )}
-            {renderField("keep_bf16_ratio", "保留 BF16 比例")}
-          </>
-        ) : (
-          <>
-            {renderField("policy", "量化策略", policies)}
-            {mixedPolicy === "aqlora" && renderField("keep_bf16_ratio", "保留 BF16 比例")}
-          </>
-        )}
-      </div>
+            <QuantizeField id="bq-family" label="模型族" helpKey="family">
+              <select
+                id="bq-family"
+                value={family}
+                onChange={(event) => {
+                  setFamily(event.target.value);
+                  onClearSuggestion();
+                }}
+                required
+              >
+                {availableFamilies.map((item) => (
+                  <option key={item.id} value={item.id}>
+                    {item.label}
+                  </option>
+                ))}
+              </select>
+            </QuantizeField>
 
-      <details className="bq-advanced">
-        <summary>高级参数</summary>
-        <div className="bq-form-grid">
-          {advancedKeys.map((key) =>
-            renderField(key, ADVANCED_PARAM_LABELS[key] || key, spec?.options[OPTION_KEYS[key]]),
+            <QuantizeField id="bq-source" label="DiT 源路径" helpKey="source" className="tool-field tool-field-wide">
+              <input
+                id="bq-source"
+                value={source}
+                onChange={(event) => {
+                  setSource(event.target.value);
+                  onClearSuggestion();
+                }}
+                required
+              />
+            </QuantizeField>
+          </div>
+          <p className="bq-hint">{describeSourceKinds(capabilities?.source_kinds)}</p>
+        </section>
+
+        <section className="bq-group">
+          {presets.length > 0 && (
+            <div className="bq-presets-wrap">
+              <div className="bq-field-label">
+                <span className="bq-section-label">快捷预设</span>
+                <BaseQuantFieldHelp field="presets" label="快捷预设" />
+              </div>
+              <div className="bq-presets" aria-label="量化预设">
+                {presets.map((preset) => (
+                  <button
+                    type="button"
+                    key={preset.id}
+                    title={preset.description}
+                    aria-pressed={isPresetActive(preset.params, params)}
+                    onClick={() => setParams((current) => ({ ...current, ...preset.params }))}
+                  >
+                    {preset.label}
+                  </button>
+                ))}
+              </div>
+            </div>
           )}
-        </div>
-      </details>
 
-      <h3>设备与输出</h3>
-      <div className="bq-form-grid">
-        {renderField("score_device", "评分设备", spec?.options.devices || ["cpu", "cuda"])}
-        {renderField("quantize_device", "量化设备", spec?.options.devices || ["cpu", "cuda"])}
-        <label className="tool-field tool-field-wide">
-          输出路径
-          <span className="bq-output">
-            <input
-              value={output}
-              onChange={(event) => setOutput(event.target.value)}
-              required
-            />
-            <button
-              type="button"
-              disabled={!source.trim() || busy || suggestPending}
-              onClick={() => onSuggest(draft)}
-            >
-              自动建议路径
-            </button>
-          </span>
-        </label>
-      </div>
+          <div className="bq-form-grid">
+            {format === "qtip_1mad" ? (
+              <>
+                {renderField("bits", "位宽", spec?.options.bits || [4, 3, 2])}
+                {renderField("L", "分层 L", L_OPTIONS)}
+                {renderField(
+                  "encoder_mode",
+                  "编码模式",
+                  spec?.options.encoder_modes || ["base", "scale_refit", "diag_h", "block_ldlq"],
+                )}
+                {needsHessian && (
+                  <QuantizeField id="bq-hessian_dir" label="Hessian 目录（必填）" helpKey="hessian_dir" className="tool-field bq-required">
+                    <input
+                      id="bq-hessian_dir"
+                      value={String(params.hessian_dir || "")}
+                      onChange={(event) => updateParam("hessian_dir", event.target.value)}
+                      required
+                    />
+                  </QuantizeField>
+                )}
+                {renderField("keep_bf16_ratio", "保留 BF16 比例")}
+              </>
+            ) : (
+              <>
+                {renderField("policy", "量化策略", policies)}
+                {mixedPolicy === "aqlora" && renderField("keep_bf16_ratio", "保留 BF16 比例")}
+              </>
+            )}
+          </div>
 
-      {gpuBusy && usingGpu && (
-        <p className="bq-warning" role="alert">
-          GPU 正忙：{busyReason || "其他任务正在使用 GPU"}
-        </p>
-      )}
+          <details className="bq-advanced">
+            <summary>高级参数</summary>
+            {advancedKeys.length > 0 ? (
+              <div className="bq-form-grid">
+                {advancedKeys.map((key) =>
+                  renderField(key, ADVANCED_PARAM_LABELS[key] || key, spec?.options[OPTION_KEYS[key]]),
+                )}
+              </div>
+            ) : (
+              <p className="bq-resource-note">
+                当前策略暂无额外高级参数；CPU 线程与算子间线程可在下方「CPU 量化资源」调节。
+              </p>
+            )}
+          </details>
+        </section>
 
-      {suggestion && (
-        <p className="tool-muted">
-          预计 {formatBytes(suggestion.estimated_bytes)} / 可用 {formatBytes(suggestion.free_bytes)}
-          {suggestion.enough_space ? " · 空间充足" : " · 空间不足"}
-          {suggestion.exists && <strong className="bq-overwrite">目标已存在</strong>}
-        </p>
-      )}
-
-      <label className="bq-check">
-        <input
-          type="checkbox"
-          checked={autoVerify}
-          onChange={(event) => setAutoVerify(event.target.checked)}
+        <QuantizeDeviceSection
+          devices={spec?.options.devices || ["cpu", "cuda"]}
+          params={params}
+          updateParam={updateParam}
+          gpus={gpus}
+          gpuLoading={gpuLoading}
+          gpuError={gpuError}
+          gpuStale={gpuStale}
+          selectedGpuIndex={selectedGpuIndex}
+          onSelectGpu={onSelectGpu}
+          onRefreshGpus={onRefreshGpus}
+          gpuBusy={gpuBusy}
+          busyReason={busyReason}
+          logicalCores={logicalCores}
+          cpuPriority={cpuPriority}
+          onChangeCpuPriority={setCpuPriority}
+          output={output}
+          onChangeOutput={setOutput}
+          autoVerify={autoVerify}
+          onChangeAutoVerify={setAutoVerify}
+          sourceEmpty={!source.trim()}
+          outputEmpty={!output.trim()}
+          hessianMissing={needsHessian && !String(params.hessian_dir || "").trim()}
+          running={running}
+          busy={busy}
+          stopPending={stopPending}
+          suggestPending={suggestPending}
+          suggestion={suggestion}
+          onSuggest={() => onSuggest(draft)}
+          onPlan={() => onPlan(draft)}
+          onVerify={() => onVerify(draft)}
+          onStop={onStop}
         />
-        转换完成后自动校验
-      </label>
-
-      <div className="tool-row bq-actions">
-        <button type="button" disabled={!source.trim() || busy} onClick={() => onPlan(draft)}>
-          预估分层 (Plan)
-        </button>
-        <button
-          type="submit"
-          disabled={!source.trim() || !output.trim() || busy || (needsHessian && !String(params.hessian_dir || "").trim())}
-        >
-          开始量化
-        </button>
-        <button type="button" disabled={!output.trim() || busy} onClick={() => onVerify(draft)}>
-          仅校验输出 (Verify)
-        </button>
-        {running && (
-          <button type="button" disabled={stopPending} onClick={onStop}>
-            停止任务
-          </button>
-        )}
       </div>
     </form>
   );
