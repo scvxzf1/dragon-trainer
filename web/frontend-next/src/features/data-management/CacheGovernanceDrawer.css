@@ -1,0 +1,135 @@
+.cache-governance {
+  display: grid;
+  grid-template-columns: minmax(280px, 32%) minmax(0, 1fr);
+  gap: 20px;
+  min-height: 0;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.cache-governance :is(fieldset, p, h3, dl, dd, ul) {
+  margin: 0;
+  min-width: 0;
+}
+
+.cache-governance :is(fieldset, section, .cache-results, .cache-scope label) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: start;
+  gap: 12px;
+}
+
+.cache-governance .cache-controls,
+.cache-results {
+  min-height: 0;
+  overflow-y: auto;
+  padding: 0 6px 4px 0;
+  border: 0;
+}
+
+.cache-controls fieldset,
+.cache-results section {
+  padding: 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+}
+
+.cache-controls legend {
+  padding: 0 5px;
+  font-weight: 600;
+}
+
+.cache-governance .cache-scope label {
+  gap: 5px;
+}
+
+.cache-scope :is(input, select) {
+  min-width: 0;
+  width: 100%;
+  text-overflow: ellipsis;
+}
+
+.cache-governance :is(small, p) {
+  color: var(--muted);
+  line-height: 1.6;
+}
+
+.cache-categories label,
+.cache-confirm label,
+.cache-summary,
+.cache-confirm,
+.cache-distribution dl > div {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.cache-summary,
+.cache-confirm,
+.cache-distribution dl > div {
+  flex-wrap: wrap;
+  justify-content: space-between;
+}
+
+.cache-summary {
+  padding: 12px;
+  border-radius: var(--radius-sm);
+  background: var(--accent-soft);
+  color: var(--accent-hover);
+}
+
+.cache-distribution {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(240px, 100%), 1fr));
+  gap: 16px;
+}
+
+.cache-distribution dl > div {
+  padding: 5px 0;
+  border-bottom: 1px solid var(--line);
+  font-variant-numeric: tabular-nums;
+}
+
+.cache-files,
+.cache-blockers {
+  overflow-y: auto;
+  max-height: 36dvh;
+  padding: 0;
+  list-style: none;
+}
+
+.cache-files li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 3px 10px;
+  padding: 9px;
+}
+
+.cache-files li:nth-child(odd) {
+  background: var(--surface-subtle);
+}
+
+.cache-files small {
+  grid-column: 1 / -1;
+}
+
+.cache-governance [role="alert"] {
+  color: var(--danger);
+}
+
+.cache-blockers {
+  max-height: 16dvh;
+}
+
+@media (max-width: 900px) {
+  .cache-governance {
+    grid-template-columns: minmax(0, 1fr);
+    flex: none;
+  }
+
+  .cache-governance .cache-controls,
+  .cache-results {
+    overflow: visible;
+    padding: 0;
+  }
+}

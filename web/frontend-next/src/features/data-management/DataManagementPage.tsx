@@ -1,5 +1,5 @@
 import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
-import { RefreshCw, Search, SlidersHorizontal, Trash2 } from "lucide-react";
+import { RefreshCw, ScanSearch, Search, SlidersHorizontal, Trash2 } from "lucide-react";
 import { useMemo, useRef, useState } from "react";
 import { DataRootSection, isReadOnly, knownSize, countLabel, type EntryFilter, type EntrySort } from "./DataRootSection";
 import { QueryFeedback } from "../../components/QueryFeedback";
@@ -12,6 +12,7 @@ import type {
 } from "./dataManagementTypes";
 import type { RetentionScopeOption } from "./retentionTypes";
 import { RetentionDrawer } from "./RetentionDrawer";
+import { CacheGovernanceDrawer } from "./CacheGovernanceDrawer";
 import { formatBytes, formatDate } from "./format";
 import "../tools.css";
 import "./DataManagementPage.css";
@@ -52,6 +53,7 @@ export function DataManagementPage() {
   const [notice, setNotice] = useState("");
   const [resultError, setResultError] = useState("");
   const [retentionOpen, setRetentionOpen] = useState(false);
+  const [cacheOpen, setCacheOpen] = useState(false);
   const [focusRoot, setFocusRoot] = useState<{ id: string; seq: number } | null>(null);
   const preview = useMutation({
     mutationFn: ({ rootId, items }: { rootId: string; items: string[]; generation: number }) => previewCleanup(rootId, items),
@@ -255,6 +257,9 @@ export function DataManagementPage() {
     <header className="data-management-heading">
       <div><h1>数据管理</h1><p>查阅项目数据占用，仅清理明确的训练产物和缓存</p></div>
       <div className="data-management-heading-actions">
+        <button type="button" onClick={() => setCacheOpen(true)} disabled={!roots.length || preview.isPending || cleanup.isPending}>
+          <ScanSearch size={16} />五族缓存体检
+        </button>
         <button type="button" className="data-management-retention-open" data-guide="data-retention" onClick={() => {
           previewGeneration.current += 1;
           setPlan(null);
@@ -374,6 +379,13 @@ export function DataManagementPage() {
         }} disabled={cleanup.isPending}>取消</button><button type="button" className="data-management-danger" onClick={submitCleanup} disabled={!confirmed || Boolean(plan.blocked.length) || cleanup.isPending}><Trash2 size={16} />{cleanup.isPending ? "正在清理" : "确认永久删除"}</button></div>
       </div>
     </CommandDialog>}
+    {cacheOpen && <CacheGovernanceDrawer roots={roots} onClose={() => setCacheOpen(false)} onCompleted={(message) => {
+      setNotice(message);
+      setResultError("");
+      setSelectedItems([]);
+      setSelectedRootId(null);
+      void queryClient.invalidateQueries({ queryKey: ["data-management"] });
+    }} />}
     {retentionOpen ? <RetentionDrawer options={retentionOptions} onClose={() => setRetentionOpen(false)} onCompleted={(message) => {
       setNotice(message);
       setResultError("");
