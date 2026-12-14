@@ -148,8 +148,17 @@ def test_plain_lora_fail_closed_guards(tmp_path, family, bad_case):
         args = SimpleNamespace(lora_weight=[str(ckpt)], lora_multiplier=[1.0])
 
     target = deepcopy(base)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError) as exc_info:
         attach_plain_lora(args, target, family=family, device=torch.device("cpu"), dtype=torch.float32)
+    expected_token = {
+        "missing_family": "ss_model_family",
+        "wrong_family": "ss_model_family",
+        "bad_spec": "plain LoRA only",
+        "te_key": "unexpected keys",
+        "missing_alpha": "missing keys",
+        "multi_lora": "at most one plain LoRA",
+    }[bad_case]
+    assert expected_token in str(exc_info.value)
 
 
 def test_z_image_and_moss_runners_accept_single_lora_and_qtip_or_fusion(monkeypatch, tmp_path):
@@ -169,13 +178,38 @@ def test_z_image_and_moss_runners_accept_single_lora_and_qtip_or_fusion(monkeypa
     ops.configure_dit_triton_fusion("auto")
     try:
         z_dit, z_net = z_image_runner._load_z_image_dit_with_lora(z_args, torch.float32, torch.device("cpu"))
-        assert z_net is not None
+        assert z_net is not None and not z_dit.training
+        assert all(not p.requires_grad for p in z_dit.parameters())
         assert torch.isfinite(_forward_sample("z_image", z_dit)).all()
     finally:
         ops.set_dit_triton_fusion_mode(None)
 
     m_base = _mini_moss()
     m_ckpt = _save_plain_lora(tmp_path, "moss_image", deepcopy(m_base))
+    # MOSS pack/eager fusion with plain LoRA attached must still run and preserve LoRA delta.
+    ops.configure_dit_triton_fusion("all")
+    try:
+        m_packed_args = SimpleNamespace(
+            dit="dit",
+            text_encoder="te",
+            sampler="euler",
+            image_size=[64, 64],
+            lora_weight=[str(m_ckpt)],
+            lora_multiplier=[1.0],
+            moss_triton_fusion="all",
+            moss_te_quantization="bf16",
+            runtime_dtype="bf16",
+            text_encoder_dtype="bf16",
+            device=torch.device("cpu"),
+        )
+        monkeypatch.setattr(moss_runner, "load_moss_transformer", lambda *a, **k: deepcopy(m_base))
+        m_fused_dit, m_fused_net = moss_runner._load_moss_dit_with_lora(m_packed_args, torch.float32, torch.device("cpu"))
+        assert m_fused_net is not None
+        assert torch.isfinite(_forward_sample("moss_image", m_fused_dit)).all()
+    finally:
+        moss_runner.configure_moss_triton_fusion("off")
+        ops.set_dit_triton_fusion_mode(None)
+
     m_base._qtip_family = "moss_image"
     m_args = SimpleNamespace(
         dit="dit",
