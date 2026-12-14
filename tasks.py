@@ -308,6 +308,10 @@ COMMANDS = {
         utilities.cmd_plan_vram,
         "Recommend legality-filtered training configs across five families for a VRAM budget",
     ),
+    "cache-audit": (
+        utilities.cmd_cache_audit,
+        "Audit five-family preprocess caches and safely clean orphaned/drifted/foreign sidecars",
+    ),
     "training-hot": (
         utilities.cmd_training_hot,
         "Run short training hot-test matrix (pass -- --dry-run, --case gui:loha, etc.)",

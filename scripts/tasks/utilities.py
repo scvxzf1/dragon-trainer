@@ -455,3 +455,10 @@ def cmd_plan_vram(extra):
     if extra and extra[0] == "--":
         extra = extra[1:]
     run([PY, "scripts/plan_vram.py", *extra])
+
+
+def cmd_cache_audit(extra):
+    """Audit five-family preprocess caches and safely plan/apply non-active sidecar cleanup."""
+    if extra and extra[0] == "--":
+        extra = extra[1:]
+    run([PY, "scripts/cache_audit.py", *extra])
