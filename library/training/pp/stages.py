@@ -422,6 +422,29 @@ class FrozenBoundaryPipelineStage(PipelineStage):
     ``PipelineStage``, which is what ``conditioning="local"`` uses.
     """
 
+    @staticmethod
+    def _normalize_boundary_args(
+        tensors: Any,
+        frozen: tuple[int, ...],
+        *,
+        active_requires_grad: bool,
+    ) -> Any:
+        if not isinstance(tensors, tuple) or not active_requires_grad:
+            return tensors
+        normalized: list[Any] = []
+        frozen_set = set(frozen)
+        for index, value in enumerate(tensors):
+            if (
+                isinstance(value, torch.Tensor)
+                and value.is_floating_point()
+                and index not in frozen_set
+                and not value.requires_grad
+            ):
+                normalized.append(value.detach().requires_grad_(True))
+            else:
+                normalized.append(value)
+        return tuple(normalized)
+
     def __init__(
         self,
         *args: Any,
@@ -429,11 +452,25 @@ class FrozenBoundaryPipelineStage(PipelineStage):
         frozen_output_indices: Sequence[int] = (),
         **kwargs: Any,
     ) -> None:
-        super().__init__(*args, **kwargs)
         self._frozen_input_indices = tuple(sorted({int(i) for i in frozen_input_indices}))
         self._frozen_output_indices = tuple(
             sorted({int(i) for i in frozen_output_indices})
         )
+        stage_index = int(kwargs.get("stage_index", args[1] if len(args) > 1 else 0))
+        num_stages = int(kwargs.get("num_stages", args[2] if len(args) > 2 else 1))
+        if "input_args" in kwargs:
+            kwargs["input_args"] = self._normalize_boundary_args(
+                kwargs["input_args"],
+                self._frozen_input_indices,
+                active_requires_grad=stage_index > 0,
+            )
+        if "output_args" in kwargs:
+            kwargs["output_args"] = self._normalize_boundary_args(
+                kwargs["output_args"],
+                self._frozen_output_indices,
+                active_requires_grad=stage_index < num_stages - 1,
+            )
+        super().__init__(*args, **kwargs)
         self._validate_indices()
 
     @property
@@ -444,9 +481,53 @@ class FrozenBoundaryPipelineStage(PipelineStage):
     def frozen_output_indices(self) -> tuple[int, ...]:
         return self._frozen_output_indices
 
+    if not hasattr(PipelineStage, "inputs_meta"):
+
+        @property
+        def inputs_meta(self) -> tuple[Any, ...]:
+            return self._stage_inputs_meta()
+
+    if not hasattr(PipelineStage, "get_outputs_meta"):
+
+        def get_outputs_meta(self) -> tuple[Any, ...]:
+            return self._stage_outputs_meta()
+
+    def _stage_inputs_meta(self) -> tuple[Any, ...]:
+        if "inputs_meta" in self.__dict__:
+            legacy = self.__dict__["inputs_meta"]
+            if legacy is not None:
+                return tuple(legacy)
+        if hasattr(PipelineStage, "inputs_meta"):
+            legacy = getattr(super(), "inputs_meta", None)
+            if legacy is not None:
+                return tuple(legacy)
+        for holder_name in ("_user_meta", "_stage_meta"):
+            holder = getattr(self, holder_name, None)
+            inputs = getattr(holder, "inputs", None)
+            if inputs is not None:
+                return tuple(inputs)
+        return ()
+
+    def _stage_outputs_meta(self) -> tuple[Any, ...]:
+        legacy = getattr(self, "_outputs_meta", None)
+        if legacy is not None:
+            return tuple(legacy)
+        if hasattr(PipelineStage, "get_outputs_meta"):
+            getter = getattr(super(), "get_outputs_meta", None)
+            if callable(getter):
+                outputs = getter()
+                if outputs is not None:
+                    return tuple(outputs)
+        for holder_name in ("_stage_meta", "_user_meta"):
+            holder = getattr(self, holder_name, None)
+            outputs = getattr(holder, "outputs", None)
+            if outputs is not None:
+                return tuple(outputs)
+        return ()
+
     def _validate_indices(self) -> None:
-        inputs_meta = self.inputs_meta or ()
-        outputs_meta = getattr(self, "_outputs_meta", None) or ()
+        inputs_meta = self._stage_inputs_meta()
+        outputs_meta = self._stage_outputs_meta()
         for index in self._frozen_input_indices:
             if not 0 <= index < len(inputs_meta):
                 raise PipelineParallelError(
@@ -495,7 +576,7 @@ class FrozenBoundaryPipelineStage(PipelineStage):
         grads = super()._retrieve_recv_grads(bwd_chunk_id)
         if not self._frozen_output_indices:
             return grads
-        full: list[Any] = [None] * len(self.get_outputs_meta())
+        full: list[Any] = [None] * len(self._stage_outputs_meta())
         keep = [
             index
             for index in range(len(full))

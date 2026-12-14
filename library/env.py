@@ -122,9 +122,13 @@ def _resolve_project_relative_override(value: str, *, label: str) -> Path:
 
 
 
+def _webui_paths_file() -> Path:
+    return project_root() / ".anima-webui-settings.toml"
+
+
 def _webui_paths_section() -> dict[str, str]:
     """Read project-local ``.anima-webui-settings.toml [paths]`` overrides."""
-    webui_paths_file = project_root() / ".anima-webui-settings.toml"
+    webui_paths_file = _webui_paths_file()
     if not webui_paths_file.exists():
         return {}
     try:
@@ -158,7 +162,7 @@ def get_configs_root() -> Path:
     load_dotenv()
 
     # 1. 优先读取项目根目录下的 WebUI 路径配置文件（不跟随 configs/ 移动）
-    webui_paths_file = project_root() / ".anima-webui-settings.toml"
+    webui_paths_file = _webui_paths_file()
     if webui_paths_file.exists():
         try:
             import toml

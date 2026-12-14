@@ -607,9 +607,9 @@ def build_loop_state(
         batches_per_epoch=(
             int(batches_per_epoch)
             if batches_per_epoch is not None
-            else len(train_dataloader)
+            else (len(train_dataloader) if train_dataloader is not None else 0)
         ),
-        resume_skipped_batches=max(0, int(resume_skipped_batches)),
+        resume_skipped_batches=max(0, int(resume_skipped_batches or 0)),
     )
 
 

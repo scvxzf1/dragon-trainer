@@ -812,6 +812,8 @@ def _run_preprocess_te_from_plugin(
     ]
     if spec.supports_diff_output_preservation:
         optional_args.extend(_diff_output_preservation_args(extra))
+    if plugin.family == "anima":
+        optional_args.extend(_vocab_pack_args())
     optional_args.extend([*_reuse_overwrite_args(row, kind="te"), *extra])
     cmd.extend(optional_args)
     run(cmd)

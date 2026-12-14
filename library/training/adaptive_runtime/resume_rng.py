@@ -23,7 +23,7 @@ def validate_rng(state):
         states = state["cuda"]
         if type(initialized) is not bool or not isinstance(states, list):
             raise ValueError("Invalid CUDA RNG fields")
-        if initialized != torch.cuda.is_initialized():
+        if initialized and not torch.cuda.is_initialized():
             raise ValueError("CUDA RNG initialization differs")
         expected = torch.cuda.device_count() if initialized else 0
         if len(states) != expected:
