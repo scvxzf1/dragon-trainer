@@ -79,10 +79,9 @@ class AnimaLegacyInferenceRunner:
 
         def load_dit():
             model = load_dit_model(args, gen_settings.device, gen_settings.runtime_dtype)
-            from library.ops.fusion_config import dit_triton_fusion_mode, log_dit_triton_fusion_summary
+            from library.ops.fusion_config import log_dit_triton_fusion_summary
 
-            if dit_triton_fusion_mode() != "off":
-                log_dit_triton_fusion_summary("anima")
+            log_dit_triton_fusion_summary("anima")
             return model
 
         return runtime.run_stage(

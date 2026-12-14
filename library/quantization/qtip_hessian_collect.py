@@ -1,6 +1,7 @@
 """Offline QTIP Hessian collection for supported runtime model families."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 import fnmatch
 from pathlib import Path
 import re
@@ -40,9 +41,8 @@ def _parse_timesteps(value: str | Iterable[float]) -> list[float]:
 def _patterns(value: str | Iterable[str] | None) -> list[str]:
     if value is None:
         return []
-    if isinstance(value, str):
-        return [item.strip() for item in value.split(",") if item.strip()]
-    return [str(item).strip() for item in value if str(item).strip()]
+    items = [value] if isinstance(value, str) else value
+    return [token.strip() for item in items for token in str(item).split(",") if token.strip()]
 
 
 def _matches(name: str, patterns: list[str]) -> bool:
@@ -74,7 +74,10 @@ def _latent_files(cache_dir: Path, family: str) -> list[Path]:
 
 def _load_cache_sample(path: Path, family: str) -> tuple[torch.Tensor, Any]:
     with np.load(path) as archive:
-        keys = sorted(key for key in archive.files if key.startswith("latents"))
+        keys = sorted(
+            key for key in archive.files
+            if key.startswith("latents") and not key.startswith("latents_flipped")
+        )
         if not keys:
             raise ValueError(f"latent cache has no latents key: {path}")
         latent = torch.from_numpy(np.asarray(archive[keys[0]])).float()
@@ -122,31 +125,55 @@ def _load_cache_sample(path: Path, family: str) -> tuple[torch.Tensor, Any]:
     return latent, text_value
 
 
+def _cfg_int(config: Any, key: str, default: int) -> int:
+    if config is None:
+        return default
+    value = config.get(key, default) if isinstance(config, dict) else getattr(config, key, default)
+    return default if value is None else int(value)
+
+
+def _synthetic_latent_shape(family: str, config: Any) -> tuple[int, ...]:
+    if family == "krea2_raw":
+        channels = _cfg_int(config, "channels", 16)
+        patch = max(1, _cfg_int(config, "patch", 2))
+        side = 8 if 8 % patch == 0 else patch * 4
+        return (1, channels, 1, side, side)
+    if family == "z_image":
+        return (1, _cfg_int(config, "in_channels", 16), 1, 8, 8)
+    if family == "qwen_image_2_1":
+        return (1, 64, 8, 8)
+    return (1, _cfg_int(config, "in_channels", 128), 8, 8)
+
+
+def _synthetic_text(family: str, config: Any, generator: torch.Generator, dtype: torch.dtype) -> Any:
+    if family == "krea2_raw":
+        txtdim = _cfg_int(config, "txtdim", 2560)
+        txtlayers = _cfg_int(config, "txtlayers", 12)
+        return (
+            torch.randn((1, 8, txtlayers, txtdim), generator=generator, dtype=dtype),
+            torch.ones((1, 8), dtype=torch.bool),
+        )
+    if family == "z_image":
+        cap_dim = _cfg_int(config, "cap_feat_dim", 2560)
+        return [torch.randn((8, cap_dim), generator=generator, dtype=dtype)]
+    hidden_width = 4096 if family == "qwen_image_2_1" else _cfg_int(config, "text_dim", 4096)
+    return (
+        torch.randn((1, 8, hidden_width), generator=generator, dtype=dtype),
+        torch.ones((1, 8), dtype=torch.bool),
+    )
+
+
 def _synthetic_samples(model: torch.nn.Module, family: str, count: int, dtype: torch.dtype, seed: int):
     config = getattr(model, "config", None)
-    hidden_width = {
-        "krea2_raw": 2560,
-        "z_image": int(getattr(config, "cap_feat_dim", 2560)) if config is not None else 2560,
-        "qwen_image_2_1": 4096,
-        "moss_image": int(getattr(config, "text_dim", 4096)) if config is not None else 4096,
-    }[family]
-    if family == "krea2_raw":
-        shape = (1, 16, 1, 8, 8)
-        text = (torch.randn((1, 8, 12, 2560), dtype=dtype), torch.ones((1, 8), dtype=torch.bool))
-    elif family == "z_image":
-        shape = (1, 16, 1, 8, 8)
-        text = [torch.randn((8, hidden_width), dtype=dtype)]
-    elif family == "qwen_image_2_1":
-        shape = (1, 64, 8, 8)
-        text = (torch.randn((1, 8, hidden_width), dtype=dtype), torch.ones((1, 8), dtype=torch.bool))
-    else:
-        shape = (1, 128, 8, 8)
-        text = (torch.randn((1, 8, hidden_width), dtype=dtype), torch.ones((1, 8), dtype=torch.bool))
-    samples = []
+    shape = _synthetic_latent_shape(family, config)
     generator = torch.Generator(device="cpu").manual_seed(seed)
-    for _ in range(count):
-        samples.append((torch.randn(shape, generator=generator, dtype=dtype), text))
-    return samples
+    return [
+        (
+            torch.randn(shape, generator=generator, dtype=dtype),
+            _synthetic_text(family, config, generator, dtype),
+        )
+        for _ in range(count)
+    ]
 
 
 def _family_forward(family: str, model: torch.nn.Module, latent: torch.Tensor, text: Any, sigma: torch.Tensor):
@@ -226,22 +253,61 @@ def _collect_chunk(
         accumulators.clear()
 
 
+@contextmanager
+def _prepare_model_device(
+    model: torch.nn.Module,
+    family: str,
+    device: str | torch.device,
+    dtype: torch.dtype,
+    stream_blocks: bool,
+):
+    model.eval()
+    target_device = torch.device(device)
+    if not stream_blocks or target_device.type == "cpu":
+        model.to(device=target_device, dtype=dtype)
+        yield
+        return
+    root = MODEL_FAMILY_REGISTRY[family].topology.block_container
+    blocks = getattr(model, root, None)
+    if blocks is None:
+        raise ValueError(f"Model for {family!r} is missing block container {root!r} for stream_blocks")
+    model.to(device="cpu", dtype=dtype)
+    for name, child in model.named_children():
+        if name != root:
+            child.to(device=target_device)
+    for param in model.parameters(recurse=False):
+        param.data = param.data.to(device=target_device)
+    for buf in model.buffers(recurse=False):
+        buf.data = buf.data.to(device=target_device)
+    handles = []
+    def _move_to_target(mod: torch.nn.Module, _args: Any) -> None:
+        mod.to(device=target_device)
+
+    def _move_to_cpu(mod: torch.nn.Module, _args: Any, _out: Any) -> None:
+        mod.to(device="cpu")
+
+    try:
+        for block in blocks:
+            handles.append(block.register_forward_pre_hook(_move_to_target))
+            handles.append(block.register_forward_hook(_move_to_cpu))
+        yield
+    finally:
+        for handle in handles:
+            handle.remove()
+        for block in blocks:
+            block.to(device="cpu")
+
+
 def _prepare_samples(
     model: torch.nn.Module,
     family: str,
-    cache_dir: str | Path | None,
-    synthetic: bool,
+    latent_files: list[Path] | None,
     num_samples: int,
     dtype: torch.dtype,
     seed: int,
 ) -> list[tuple[torch.Tensor, Any]]:
-    if cache_dir is None and not synthetic:
-        raise ValueError("one of cache_dir or synthetic is required")
-    if cache_dir is not None:
-        files = _latent_files(Path(cache_dir).expanduser(), family)
-        if not files:
-            raise FileNotFoundError(f"no {family} latent sidecars found under {cache_dir}")
-        return [_load_cache_sample(path, family) for path in files[:num_samples]]
+    if latent_files is not None:
+        return [_load_cache_sample(path, family) for path in latent_files[:num_samples]]
     return _synthetic_samples(model, family, num_samples, dtype, seed)
 
 
@@ -266,6 +332,7 @@ def collect_qtip_hessian(
     device: str | torch.device = "cpu",
     acc_device: str | torch.device = "cpu",
     dtype: torch.dtype = torch.bfloat16,
+    stream_blocks: bool = False,
     resume: bool = False,
     dry_run: bool = False,
 ) -> dict:  # guard-ok: orchestration facade delegates filtering and chunk collection
@@ -273,6 +340,8 @@ def collect_qtip_hessian(
         raise ValueError(f"Unsupported QTIP runtime family: {family!r}")
     if mode not in ("diag_h", "block_ldlq"):
         raise ValueError("mode must be 'diag_h' or 'block_ldlq'")
+    if dtype != torch.bfloat16:
+        raise ValueError("QTIP Hessian collection requires dtype=torch.bfloat16")
     if num_samples < 1 or max_modules_per_pass < 0:
         raise ValueError("num_samples must be positive and max_modules_per_pass must be >= 0")
     if cache_dir is None and not synthetic:
@@ -284,8 +353,11 @@ def collect_qtip_hessian(
     selected = [name for name in candidates if _matches(name, patterns) and _block_filtered(name, family, block_indices)]
     if not selected:
         raise ValueError("no QTIP Hessian target modules remain after filtering")
+    latent_files = _latent_files(Path(cache_dir).expanduser(), family) if cache_dir is not None else None
+    if latent_files is not None and not latent_files:
+        raise FileNotFoundError(f"no {family} latent sidecars found under {cache_dir}")
+    planned_samples = min(num_samples, len(latent_files)) if latent_files is not None else num_samples
     output_path = Path(output_dir).expanduser()
-    output_path.mkdir(parents=True, exist_ok=True)
     files = {name: resolve_hessian_file(output_path, name) for name in selected}
     if not resume:
         existing = [str(path) for path in files.values() if path.exists()]
@@ -304,15 +376,16 @@ def collect_qtip_hessian(
         pending.append(name)
     sample_count = 0
     if not dry_run and pending:
-        samples = _prepare_samples(model, family, cache_dir, synthetic, num_samples, dtype, seed)
+        output_path.mkdir(parents=True, exist_ok=True)
+        samples = _prepare_samples(model, family, latent_files, num_samples, dtype, seed)
         sample_count = len(samples)
-        model.to(device=device, dtype=dtype).eval()
         chunk_size = max_modules_per_pass or len(pending)
-        for start in range(0, len(pending), chunk_size):
-            _collect_chunk(
-                model, family, pending[start : start + chunk_size], samples, steps, qcfg, mode,
-                device=device, acc_device=acc_device, dtype=dtype, seed=seed, files=files,
-            )
+        with _prepare_model_device(model, family, device, dtype, stream_blocks):
+            for start in range(0, len(pending), chunk_size):
+                _collect_chunk(
+                    model, family, pending[start : start + chunk_size], samples, steps, qcfg, mode,
+                    device=device, acc_device=acc_device, dtype=dtype, seed=seed, files=files,
+                )
     return {
         "family": family,
         "output_dir": str(output_path),
@@ -323,8 +396,9 @@ def collect_qtip_hessian(
         "total_modules": len(selected),
         "module_names": selected,
         "pending_modules": pending,
-        "num_samples": sample_count if not dry_run else (num_samples if (cache_dir is not None or synthetic) else 0),
+        "num_samples": planned_samples if dry_run else sample_count,
         "timesteps": steps,
+        "stream_blocks": bool(stream_blocks),
         "dry_run": dry_run,
     }
 

@@ -78,4 +78,4 @@ python tasks.py convert-qtip -- \
 ```
 
 需要完整旋转 Hessian 时，将两条命令中的 `diag_h` / `--mode` 替换为
-`block_ldlq`，并保持相同的 `--hessian-dir`。
+`block_ldlq`，并保持相同的 `--hessian-dir`。针对 13B / 42 层大模型在 20 GiB 显卡上做 CUDA 采集，可追加 `--device cuda --stream-blocks` 逐块流式搬运主干层以控峰值显存。

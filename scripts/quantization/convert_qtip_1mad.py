@@ -96,6 +96,20 @@ def _load_source_model(family: str, source: Path, dtype):
     raise ValueError(f"Unsupported QTIP family: {family!r}")
 
 
+def _validate_source_path(family: str, source: Path) -> list[Path]:
+    if family not in SUPPORTED_FAMILIES:
+        raise ValueError(f"Unsupported QTIP runtime family: {family!r}")
+    if source.is_dir():
+        if family not in _DIR_ALLOWED_FAMILIES:
+            raise ValueError(f"Family {family!r} requires a single BF16 .safetensors file, not a directory")
+        return _resolve_diffusers_component_files(source)[1]
+    if not source.is_file() or source.suffix != ".safetensors" or family not in _SINGLE_FILE_FAMILIES:
+        if family not in _SINGLE_FILE_FAMILIES and source.exists():
+            raise ValueError(f"Family {family!r} requires a local Diffusers directory as source")
+        raise ValueError("Source must be a local single BF16 .safetensors file or supported Diffusers directory")
+    return [source]
+
+
 def _validate_conversion_args(
     *,
     family: str,
@@ -105,7 +119,7 @@ def _validate_conversion_args(
     bits: int,
     L: int,
     seq_len: int,
-) -> None:
+) -> list[Path]:
     if family not in SUPPORTED_FAMILIES:
         raise ValueError(f"Unsupported QTIP runtime family: {family!r}")
     if bits not in (2, 3, 4) or not (bits <= L <= 12) or seq_len < 1:
@@ -114,15 +128,7 @@ def _validate_conversion_args(
         raise ValueError("output is required unless plan_only=True")
     if output is not None and output.exists():
         raise FileExistsError(f"Refusing to overwrite: {output}")
-    if source.is_dir():
-        if family not in _DIR_ALLOWED_FAMILIES:
-            raise ValueError(f"Family {family!r} requires a single BF16 .safetensors file, not a directory")
-        _resolve_diffusers_component_files(source)
-        return
-    if not source.is_file() or source.suffix != ".safetensors" or family not in _SINGLE_FILE_FAMILIES:
-        if family not in _SINGLE_FILE_FAMILIES and source.exists():
-            raise ValueError(f"Family {family!r} requires a local Diffusers directory as source")
-        raise ValueError("Source must be a local single BF16 .safetensors file or supported Diffusers directory")
+    return _validate_source_path(family, source)
 
 
 def _validate_ordinary_safetensors(files: list[Path]) -> None:
@@ -205,7 +211,7 @@ def convert(
     resolved_L = _default_L(bits) if L is None else int(L)
     source_path = Path(source).expanduser()
     output_path = Path(output).expanduser() if output is not None else None
-    _validate_conversion_args(
+    source_files = _validate_conversion_args(
         family=family,
         source=source_path,
         output=output_path,
@@ -213,11 +219,6 @@ def convert(
         bits=bits,
         L=resolved_L,
         seq_len=seq_len,
-    )
-    source_files = (
-        _resolve_diffusers_component_files(source_path)[1]
-        if source_path.is_dir()
-        else [source_path]
     )
     _validate_ordinary_safetensors(source_files)
 

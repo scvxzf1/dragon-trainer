@@ -70,8 +70,7 @@ def rope_fusion_enabled() -> bool:
 
 
 def pack_fusion_enabled() -> bool:
-    mode = dit_triton_fusion_mode()
-    return mode in {"all", "pack"} or ("," in mode and "pack" in mode.split(","))
+    return dit_triton_fusion_includes_pack(dit_triton_fusion_mode())
 
 
 def dit_triton_fusion_includes_pack(mode: str | None) -> bool:

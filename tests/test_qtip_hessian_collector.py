@@ -196,10 +196,22 @@ def test_fail_closed_and_registration(tmp_path):
         model=model, family="moss_image", output_dir=out_dir, dry_run=True, synthetic=True, seq_len=64,
     )
     assert dry["dry_run"] is True and dry["collected"] == 0 and dry["total_modules"] == 4
+    assert dry["num_samples"] == 12 and not out_dir.exists()
+    empty_cache = tmp_path / "empty_cache"
+    empty_cache.mkdir()
+    with pytest.raises(FileNotFoundError):
+        collect_qtip_hessian(
+            model=model, family="moss_image", output_dir=out_dir, cache_dir=empty_cache, dry_run=True, seq_len=64,
+        )
+    out_dir.mkdir(parents=True, exist_ok=True)
     save_file({"diag_h": torch.ones(64, dtype=torch.float64)}, str(out_dir / "layers.0.a.safetensors"))
     with pytest.raises(FileExistsError):
         collect_qtip_hessian(
             model=model, family="moss_image", output_dir=out_dir, synthetic=True, seq_len=64, resume=False,
+        )
+    with pytest.raises(ValueError, match="dtype"):
+        collect_qtip_hessian(
+            model=model, family="moss_image", output_dir=tmp_path, synthetic=True, dtype=torch.float32,
         )
     with pytest.raises(ValueError):
         collect_qtip_hessian(model=model, family="anima", output_dir=tmp_path, synthetic=True)
@@ -209,3 +221,158 @@ def test_fail_closed_and_registration(tmp_path):
         collect_qtip_hessian(model=model, family="moss_image", output_dir=tmp_path)
     import tasks
     assert "collect-qtip-hessian" in tasks.COMMANDS
+
+
+def test_npz_excludes_flipped_latents_and_dry_run_counts_cache(tmp_path):
+    from library.quantization.qtip_hessian_collect import _load_cache_sample
+
+    for index in range(2):
+        np.savez(
+            tmp_path / f"sample_{index}_512x512_moss_image.npz",
+            latents_8x8=np.zeros((128, 8, 8), dtype=np.float32),
+            latents_flipped_8x8=np.full((128, 8, 8), 999.0, dtype=np.float32),
+        )
+        save_file(
+            {"hiddens": torch.ones((4, 64), dtype=torch.bfloat16), "mask": torch.ones(4, dtype=torch.bool)},
+            str(tmp_path / f"sample_{index}_moss_image_te_bf16.safetensors"),
+        )
+    latent, _ = _load_cache_sample(tmp_path / "sample_0_512x512_moss_image.npz", "moss_image")
+    assert torch.count_nonzero(latent) == 0
+    model = _Tiny("moss_image").to(dtype=torch.bfloat16)
+    dry = collect_qtip_hessian(
+        model=model, family="moss_image", output_dir=tmp_path / "dry_out",
+        cache_dir=tmp_path, num_samples=12, dry_run=True, seq_len=64,
+    )
+    assert dry["num_samples"] == 2 and not (tmp_path / "dry_out").exists()
+
+
+def test_comma_module_filter_and_synthetic_determinism(tmp_path):
+    from library.models.krea2_raw.dit import SingleMMDiTConfig, SingleStreamDiT
+    from library.quantization.qtip_hessian_collect import _synthetic_samples
+
+    model = _Tiny("moss_image").to(dtype=torch.bfloat16)
+    dry = collect_qtip_hessian(
+        model=model, family="moss_image", output_dir=tmp_path / "filtered",
+        synthetic=True, module_filter=["layers.0.a,layers.1.b"], dry_run=True, seq_len=64,
+    )
+    assert dry["module_names"] == ["layers.0.a", "layers.1.b"]
+
+    custom_krea = SingleStreamDiT(SingleMMDiTConfig(
+        features=64, tdim=64, txtdim=128, heads=1, multiplier=1, layers=1,
+        patch=2, channels=8, txtlayers=3, txtheads=1, txtkvheads=1,
+    )).to(dtype=torch.bfloat16)
+    run_a = _synthetic_samples(custom_krea, "krea2_raw", count=2, dtype=torch.bfloat16, seed=11)
+    run_b = _synthetic_samples(custom_krea, "krea2_raw", count=2, dtype=torch.bfloat16, seed=11)
+    assert tuple(run_a[0][0].shape) == (1, 8, 1, 8, 8)
+    assert tuple(run_a[0][1][0].shape) == (1, 8, 3, 128)
+    assert torch.equal(run_a[0][0], run_b[0][0]) and torch.equal(run_a[0][1][0], run_b[0][1][0])
+    assert not torch.equal(run_a[0][1][0], run_a[1][1][0])
+
+
+def _real_tiny_model(family: str) -> torch.nn.Module:
+    if family == "krea2_raw":
+        from library.models.krea2_raw.dit import SingleMMDiTConfig, SingleStreamDiT
+        return SingleStreamDiT(SingleMMDiTConfig(
+            features=64, tdim=64, txtdim=64, heads=1, multiplier=1, layers=1,
+            patch=2, channels=16, txtlayers=2, txtheads=1, txtkvheads=1,
+        )).to(dtype=torch.bfloat16)
+    if family == "z_image":
+        from diffusers import ZImageTransformer2DModel
+        return ZImageTransformer2DModel(
+            dim=64, n_layers=1, n_refiner_layers=1, n_heads=2, n_kv_heads=2,
+            in_channels=16, cap_feat_dim=64, axes_dims=(8, 12, 12),
+        ).to(dtype=torch.bfloat16)
+    if family == "qwen_image_2_1":
+        from diffusers import QwenImage21Transformer2DModel
+        return QwenImage21Transformer2DModel(
+            num_layers=1, num_attention_heads=1, attention_head_dim=64,
+            context_in_dim=4096, axes_dims_rope=(16, 24, 24), mlp_ratio=1,
+        ).to(dtype=torch.bfloat16)
+    from library.models.moss_image.dit import MOSSImageTransformer
+    return MOSSImageTransformer(
+        dim=64, ffn_dim=64, num_heads=1, num_layers=1, text_dim=64, freq_dim=64,
+    ).to(dtype=torch.bfloat16)
+
+
+@pytest.mark.parametrize("family", ["krea2_raw", "z_image", "qwen_image_2_1", "moss_image"])
+def test_real_forward_for_loss_four_families_bf16_deterministic(tmp_path, family):
+    model = _real_tiny_model(family)
+    res_a = collect_qtip_hessian(
+        model=model, family=family, output_dir=tmp_path / "run_a",
+        synthetic=True, num_samples=2, timesteps="0.5", seq_len=64, seed=7,
+    )
+    res_b = collect_qtip_hessian(
+        model=model, family=family, output_dir=tmp_path / "run_b",
+        synthetic=True, num_samples=2, timesteps="0.5", seq_len=64, seed=7,
+    )
+    assert res_a["collected"] >= 4 and res_a["collected"] == res_b["collected"]
+    for rel_name in res_a["module_names"]:
+        diag_a, _ = load_qtip_hessian((tmp_path / "run_a") / f"{rel_name}.safetensors")
+        diag_b, _ = load_qtip_hessian((tmp_path / "run_b") / f"{rel_name}.safetensors")
+        assert diag_a is not None and torch.isfinite(diag_a).all() and torch.equal(diag_a, diag_b)
+
+
+def test_collect_cli_validation_and_dry_run(tmp_path, monkeypatch, capsys):
+    import json
+    from scripts.quantization import collect_qtip_hessian as cli
+
+    src_file = tmp_path / "krea_dummy.safetensors"
+    model = _Tiny("krea2_raw").to(dtype=torch.bfloat16)
+    save_file(model.state_dict(), str(src_file))
+    with pytest.raises(SystemExit):
+        cli.main(["--family", "krea2_raw", "--source", str(src_file), "--output-dir", str(tmp_path), "--dtype", "fp32"])
+    with pytest.raises(ValueError):
+        cli.main(["--family", "krea2_raw", "--source", str(tmp_path / "missing.safetensors"), "--output-dir", str(tmp_path)])
+    with pytest.raises(ValueError, match="Diffusers directory"):
+        cli.main(["--family", "moss_image", "--source", str(src_file), "--output-dir", str(tmp_path)])
+    monkeypatch.setattr(cli, "_load_source_model", lambda *_args: model)
+    report_path = tmp_path / "report.json"
+    cli.main([
+        "--family", "krea2_raw", "--source", str(src_file), "--output-dir", str(tmp_path / "out"),
+        "--synthetic", "--dry-run", "--module-filter", "blocks.0.a,blocks.0.b",
+        "--stream-blocks", "--report-json", str(report_path),
+    ])
+    stdout_payload = json.loads(capsys.readouterr().out)
+    assert stdout_payload["module_names"] == ["blocks.0.a", "blocks.0.b"]
+    assert stdout_payload["stream_blocks"] is True
+    assert json.loads(report_path.read_text(encoding="utf-8")) == stdout_payload
+
+
+def test_stream_blocks_hook_lifecycle_and_error_cleanup(monkeypatch):
+    from library.quantization.qtip_hessian_collect import _prepare_model_device
+
+    class _SpyModule(nn.Module):
+        def __init__(self, label: str, log: list[tuple[str, str]]):
+            super().__init__()
+            self.label = label
+            self.log = log
+            self.proj = nn.Linear(8, 8, bias=False)
+
+        def to(self, *args, **kwargs):
+            device = kwargs.get("device") if "device" in kwargs else (args[0] if args else None)
+            if device is not None:
+                dev_type = torch.device(device).type
+                self.log.append((self.label, dev_type))
+                if dev_type != "cpu":
+                    return self
+            return super().to(*args, **kwargs)
+
+        def forward(self, x):
+            return self.proj(x)
+
+    log: list[tuple[str, str]] = []
+    model = nn.Module()
+    model.prefix = _SpyModule("prefix", log)
+    model.layers = nn.ModuleList([_SpyModule("layer0", log), _SpyModule("layer1", log)])
+    x = torch.randn((2, 8), dtype=torch.bfloat16)
+    with _prepare_model_device(model, "moss_image", "meta", torch.bfloat16, stream_blocks=True):
+        log.clear()
+        model.layers[0](x)
+    assert log == [("layer0", "meta"), ("layer0", "cpu"), ("layer0", "cpu"), ("layer1", "cpu")]
+    log.clear()
+    with pytest.raises(RuntimeError):
+        with _prepare_model_device(model, "moss_image", "meta", torch.bfloat16, stream_blocks=True):
+            log.clear()
+            raise RuntimeError("boom")
+    assert log == [("layer0", "cpu"), ("layer1", "cpu")]
+    assert not model.layers[0]._forward_pre_hooks and not model.layers[0]._forward_hooks

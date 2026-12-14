@@ -15,8 +15,8 @@ from library.quantization.qtip_hessian_collect import collect_qtip_hessian
 from scripts.quantization.convert_qtip_1mad import (
     SUPPORTED_FAMILIES,
     _load_source_model,
-    _resolve_diffusers_component_files,
     _validate_ordinary_safetensors,
+    _validate_source_path,
 )
 
 
@@ -39,7 +39,12 @@ def main(argv=None) -> None:
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--acc-device", default="cpu")
-    parser.add_argument("--dtype", choices=("bf16", "fp32"), default="bf16")
+    parser.add_argument("--dtype", choices=("bf16",), default="bf16")
+    parser.add_argument(
+        "--stream-blocks",
+        action="store_true",
+        help="Stream main transformer blocks between CPU and --device one block at a time to fit large models in 20 GiB VRAM.",
+    )
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--report-json", default=None)
@@ -47,9 +52,9 @@ def main(argv=None) -> None:
     if args.family not in QTIP_RUNTIME_FAMILIES:
         parser.error(f"unsupported family: {args.family}")
     source = Path(args.source).expanduser()
-    files = _resolve_diffusers_component_files(source)[1] if source.is_dir() else [source]
+    files = _validate_source_path(args.family, source)
     _validate_ordinary_safetensors(files)
-    dtype = torch.bfloat16 if args.dtype == "bf16" else torch.float32
+    dtype = torch.bfloat16
     model = _load_source_model(args.family, source, dtype)
     result = collect_qtip_hessian(
         model=model,
@@ -70,6 +75,7 @@ def main(argv=None) -> None:
         device=args.device,
         acc_device=args.acc_device,
         dtype=dtype,
+        stream_blocks=args.stream_blocks,
         resume=args.resume,
         dry_run=args.dry_run,
     )
