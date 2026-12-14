@@ -46,9 +46,10 @@ def test_fused_matches_dequant_linear(bits, length, seq_len, dtype, rows):
     rotated = _apply_hadamard64(x, qweight.config, padded, dtype)
     weight = triton_dequantize_qtip_1mad_rotated(qweight, padded, dtype=dtype)
     expected = F.linear(rotated, weight, bias)
+    expected_exact = F.linear(rotated.float(), weight.float(), bias.float()).to(dtype)
     assert torch.nn.functional.cosine_similarity(actual.float().flatten(), expected.float().flatten(), dim=0) >= 0.9999
     torch.testing.assert_close(
-        actual.float(), expected.float(),
+        actual.float(), expected_exact.float(),
         rtol=1e-2, atol=2e-2 if dtype is torch.bfloat16 else 1e-2,
     )
 

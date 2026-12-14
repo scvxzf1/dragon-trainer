@@ -66,7 +66,7 @@ def setup_loop(tmp_path, monkeypatch, *, failure=None, skipped=False, budget=Non
         profile_started=False, profile_range=None, global_step=0, initial_step=0, is_tracking=False,
         stage_index=-1, current_step=SimpleNamespace(value=0), train_dataloader=[object()],
         progress_bar=SimpleNamespace(update=lambda n: steps.append("progress")),
-        saver=SimpleNamespace(maybe_save_step=lambda *a: None),
+        saver=SimpleNamespace(maybe_save_step=lambda *a, **_k: None),
         optimizer_train_fn=lambda: steps.append("train_mode"),
     )
 

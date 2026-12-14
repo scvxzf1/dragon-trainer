@@ -390,21 +390,18 @@ def test_boundary_skip_plan_is_identical_for_both_stages():
 
 
 def test_stock_schedules_reject_single_microbatch():
-    """torch 2.10 rejects ``n_microbatches < num_stages`` for every schedule.
-
-    This is why the ``microbatches == 1`` case is driven through the per-chunk
-    stage API instead of ``ScheduleGPipe``: it is *not* a 1F1B claim, and it is
-    not a GPipe-schedule claim either.
+    """``Schedule1F1B`` rejects ``n_microbatches < num_stages`` (and ``h.build_schedule``
+    rejects ``microbatches == 1`` for every schedule including ``gpipe``, even though
+    torch 2.12 lifted the ``n_microbatches < num_stages`` check on ``ScheduleGPipe``).
     """
 
-    from torch.distributed.pipelining import Schedule1F1B, ScheduleGPipe
+    from torch.distributed.pipelining import Schedule1F1B
 
     class _StubStage:
         num_stages = 2
 
-    for schedule_type in (ScheduleGPipe, Schedule1F1B):
-        with pytest.raises(ValueError, match="Number of microbatches"):
-            schedule_type(_StubStage(), n_microbatches=1)
+    with pytest.raises(ValueError, match="Number of microbatches"):
+        Schedule1F1B(_StubStage(), n_microbatches=1)
 
     with pytest.raises(ValueError, match="n_microbatches >= num_stages"):
         h.build_schedule(_StubStage(), microbatches=1, schedule="gpipe")

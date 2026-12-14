@@ -27,6 +27,31 @@ def _chdir_repo_root(repo_root: Path):
         os.chdir(prev)
 
 
+@pytest.fixture(autouse=True)
+def _isolate_host_webui_paths_file(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    """Prevent host `.anima-webui-settings.toml` / env overrides from leaking into tests.
+
+    Tests that explicitly monkeypatch ``library.env.project_root`` to a temp dir
+    continue reading ``tmp_path / ".anima-webui-settings.toml"`` unchanged.
+    """
+    import library.env as library_env
+
+    isolated_file = tmp_path / ".host-isolated-webui-settings.toml"
+    monkeypatch.delenv("ANIMA_WEBUI_SETTINGS_FILE", raising=False)
+    monkeypatch.delenv("ANIMA_CONFIGS_ROOT", raising=False)
+    monkeypatch.delenv("ANIMA_TRAINING_HISTORY_ROOT", raising=False)
+    monkeypatch.delenv("ANIMA_TRAINING_QUEUE_ROOT", raising=False)
+    monkeypatch.setattr(
+        library_env,
+        "_webui_paths_file",
+        lambda: (
+            isolated_file
+            if library_env.project_root() == REPO_ROOT
+            else library_env.project_root() / ".anima-webui-settings.toml"
+        ),
+    )
+
+
 @pytest.fixture
 def tiny_args() -> argparse.Namespace:
     return argparse.Namespace(

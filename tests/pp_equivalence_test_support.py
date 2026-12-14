@@ -817,14 +817,24 @@ def build_pipeline_stage(
 ):
     """Wrap a stage module in the counting ``PipelineStage``."""
 
+    def _with_active_grad(tensors: Sequence[torch.Tensor], active: bool) -> tuple[torch.Tensor, ...]:
+        if not active:
+            return tuple(tensors)
+        return tuple(
+            t.detach().requires_grad_(True)
+            if isinstance(t, torch.Tensor) and t.is_floating_point() and not t.requires_grad
+            else t
+            for t in tensors
+        )
+
     stage_type = build_counting_stage_class()
     return stage_type(
         module,
         module.rank,
         2,
         torch.device("cpu"),
-        input_args=tuple(input_args),
-        output_args=tuple(output_args),
+        input_args=_with_active_grad(input_args, module.rank > 0),
+        output_args=_with_active_grad(output_args, module.rank < 1),
     )
 
 
@@ -859,6 +869,11 @@ def step_single_microbatch(
     internal setup hooks; the stock schedules call exactly these.
     """
 
+    from torch.distributed.pipelining import stage as _pt_stage
+
+    inference_mode_cls = getattr(_pt_stage, "InferenceMode", None)
+    if inference_mode_cls is not None and getattr(stage, "_inference_mode", None) is None:
+        stage._inference_mode = inference_mode_cls.STATIC
     stage.has_backward = True
     stage.clear_runtime_states()
     stage._prepare_forward_infra(1, tuple(inputs) if rank == 0 else (), {})

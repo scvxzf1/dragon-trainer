@@ -271,6 +271,16 @@ def test_s2_model_revision_conflict_and_configs_root_switch_do_not_move_files(
     )
     monkeypatch.setattr(library_env, "project_root", lambda: tmp_path)
     monkeypatch.delenv("ANIMA_CONFIGS_ROOT", raising=False)
+    monkeypatch.delenv("ANIMA_WEBUI_SETTINGS_FILE", raising=False)
+    from web.services._dynamic_path import DynamicPath
+    from web.services import config_service
+    from web.services.config import dataset_presets_api as dataset_presets_api_impl
+
+    dynamic_configs = DynamicPath(library_env.get_configs_root)
+    dynamic_presets = DynamicPath(lambda: library_env.get_configs_root() / "datasets")
+    for mod in (config_service, dataset_presets_api_impl):
+        monkeypatch.setattr(mod, "CONFIGS_DIR", dynamic_configs, raising=False)
+        monkeypatch.setattr(mod, "DATASET_PRESETS_DIR", dynamic_presets, raising=False)
     settings_file = configs / "web-ui-settings.toml"
     settings_file.write_text(
         '[global]\noutput_root = "output/runs"\nunknown_setting = "keep"\n',

@@ -5,6 +5,7 @@ import os
 import signal
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 import toml
@@ -12,6 +13,71 @@ import torch
 from safetensors.torch import save_file
 
 from scripts.qwen_image_2_1 import variant_hot_acceptance as harness
+
+
+@pytest.fixture(autouse=True)
+def _synthetic_stage3_reference(monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory):
+    if harness.BASE_CONFIG.is_file() and harness.DATASET.is_file():
+        return
+    root = tmp_path_factory.mktemp("qwen_stage3_ref")
+    ref_dir = root / "reference"
+    models_dir = root / "models"
+    image_dir = root / "images"
+    cache_dir = root / "cache"
+    for d in (ref_dir, models_dir, image_dir, cache_dir):
+        d.mkdir(parents=True, exist_ok=True)
+    dit_path = models_dir / "qwen_dit.safetensors"
+    qwen3_path = models_dir / "qwen3_vl.safetensors"
+    vae_path = models_dir / "qwen_vae.safetensors"
+    sample_img = image_dir / "sample_0001.png"
+    sample_cache = cache_dir / "sample_0001_512x512_qwen_image_2_1.npz"
+    for p in (dit_path, qwen3_path, vae_path, sample_img, sample_cache):
+        p.write_bytes(b"stub")
+
+    dataset_path = ref_dir / "dataset.toml"
+    base_cfg_path = ref_dir / "config.toml"
+    dataset_payload = {
+        "datasets": [
+            {
+                "resolution": [512, 512],
+                "subsets": [
+                    {
+                        "image_dir": str(image_dir),
+                        "path_pattern": "sample_0001.png",
+                        "cache_dir": str(cache_dir),
+                        "num_repeats": 1,
+                    }
+                ],
+            }
+        ]
+    }
+    config_payload = {
+        "model_family": "qwen_image_2_1",
+        "network_module": "networks.lora_anima",
+        "network_dim": 16,
+        "network_alpha": 16.0,
+        "dataset_config": str(dataset_path),
+        "seed": 1234,
+        "pretrained_model_name_or_path": str(dit_path),
+        "qwen3": str(qwen3_path),
+        "vae": str(vae_path),
+        "mixed_precision": "bf16",
+        "base_compute": "bf16",
+        "gradient_checkpointing": True,
+        "blocks_to_swap": 24,
+        "torch_compile": True,
+        "attn_mode": "torch",
+        "qwen_fused_projections": "off",
+        "selective_checkpoint": "off",
+        "selective_checkpoint_blocks": "",
+        "cpu_offload_checkpointing": False,
+        "unsloth_offload_checkpointing": False,
+    }
+    dataset_path.write_text(toml.dumps(dataset_payload), encoding="utf-8")
+    base_cfg_path.write_text(toml.dumps(config_payload), encoding="utf-8")
+    monkeypatch.setattr(harness, "REFERENCE", ref_dir)
+    monkeypatch.setattr(harness, "BASE_CONFIG", base_cfg_path)
+    monkeypatch.setattr(harness, "DATASET", dataset_path)
 
 
 def test_variant_configs_preserve_stage3_contract(tmp_path):

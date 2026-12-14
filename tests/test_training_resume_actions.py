@@ -313,6 +313,7 @@ def test_resume_from_history_uses_snapshot_and_resume_args(tmp_path, monkeypatch
 def test_resume_from_history_forwards_gpu_whitelist(tmp_path, monkeypatch):
     history_dir, task_id, state_dir = _write_resume_history(tmp_path)
     monkeypatch.setattr(training_service, "HISTORY_DIR", history_dir)
+    monkeypatch.setattr(_resume_pipeline_gate, "ensure_gpu_whitelist_authorized", lambda selection: None)
     _patch_resume_runtime_output_root(monkeypatch, tmp_path)
 
     svc = TrainingService(web.Application())

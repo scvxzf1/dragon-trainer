@@ -61,6 +61,8 @@ def test_skip_cache_check_accepts_matching_bucket_latent_key(tmp_path):
     np.savez(
         npz_path,
         latents_96x96=np.zeros((16, 96, 96), dtype=np.float32),
+        original_size_96x96=np.array([768, 768]),
+        crop_ltrb_96x96=np.array([0, 0, 768, 768]),
     )
     strategy = AnimaLatentsCachingStrategy(
         cache_to_disk=True,

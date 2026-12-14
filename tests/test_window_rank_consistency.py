@@ -125,16 +125,25 @@ def test_one_collective_per_boundary_not_per_microbatch(monkeypatch):
 
 
 def test_microbatch_body_reduces_only_at_the_boundary(monkeypatch):
-    """同一窗口内 4 个微批只产生 1 次应用判定（窗口判定另计）。"""
-    fake = _FakeDist(peer_values=[0.0, 0.0])
+    """同一窗口内 4 个微批只产生 1 次边界判定（agree_step）+ 1 次窗口判定（window_reason）。"""
+    fake = _FakeDist(peer_values=[0.0])
     harness = Harness(monkeypatch, num_steps=4, batches=4, loss_plan=[1.0, 2.0, 3.0, 4.0])
     harness.state.accelerator.num_processes = 2
+    reduce_calls: list[tuple[str, tuple[int, ...], bool]] = []
+
+    def tracking_reduce(tensor, reduction="mean"):
+        reduce_calls.append((reduction, tuple(tensor.shape), harness.accelerator.sync_gradients))
+        return tensor
+
+    monkeypatch.setattr(harness.accelerator, "reduce", tracking_reduce)
     _install(monkeypatch, fake)
 
     harness.run()
 
     assert harness.state.window_commits == 1
-    assert len(fake.calls) == 2, f"期望 1 次边界判定 + 1 次窗口判定，实际 {fake.calls}"
+    assert len(fake.calls) == 1, f"期望 1 次窗口判定，实际 {fake.calls}"
+    assert reduce_calls, "边界应通过 accelerator.reduce 执行一次跨卡共识"
+    assert all(sync for _, _, sync in reduce_calls), "非边界微批不得触发任何跨卡归约"
 
 
 # ---------------------------------------------------------------------------

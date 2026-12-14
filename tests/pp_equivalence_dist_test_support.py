@@ -201,8 +201,20 @@ def _compare_on_rank(rank: int, case: CaseConfig) -> dict[str, Any]:
             "on_wire": [entry.name for entry in spec if entry.on_wire],
             "skipped": list(skipped_entries(spec)),
             "plan": list(grad_exchange_plan(spec)),
-            "stage_output_tensors": len(stage.get_outputs_meta()),
-            "stage_input_tensors": len(getattr(stage, "inputs_meta", ()) or ()),
+            "stage_output_tensors": len(
+                stage.get_outputs_meta()
+                if hasattr(stage, "get_outputs_meta")
+                else (
+                    getattr(getattr(stage, "_stage_meta", None), "outputs", None)
+                    or getattr(getattr(stage, "_user_meta", None), "outputs", None)
+                    or ()
+                )
+            ),
+            "stage_input_tensors": len(
+                getattr(stage, "inputs_meta", None)
+                or getattr(getattr(stage, "_user_meta", None), "inputs", None)
+                or ()
+            ),
             "grad_send_slots": (
                 len(stage.grad_send_info) if stage.grad_send_info is not None else None
             ),

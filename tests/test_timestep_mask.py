@@ -220,8 +220,10 @@ def test_sample_and_validation_paths_clear_timestep_mask():
             "def _sample_image_inference("
         )
     ]
-    assert "net.eval()" in sample_fn
-    assert "clear_timestep_mask" in sample_fn
+    lifecycle_src = (root / "library/training/preview_lifecycle.py").read_text(encoding="utf-8")
+    assert "preview_lifecycle(" in sample_fn
+    assert "network.eval()" in lifecycle_src
+    assert "include_timestep_mask=True" in lifecycle_src
 
     val_fn = val_src[
         val_src.index("def run_validation(") : val_src.index("def _try_cmmd_validation(")

@@ -146,7 +146,7 @@ def test_sample_prompts_without_schedule_do_not_trigger_qwen3_or_te_cache() -> N
     assert "def sample_preview_enabled(args) -> bool:" in bootstrap_source
     assert "if text_encoders[0] is not None and sample_preview_enabled(args):" in cache_fn
     assert "sampling_enabled = sample_preview_enabled(args)" in encoder_decision
-    assert "or sampling_enabled" in encoder_decision
+    assert "or (sampling_enabled and not sample_prompt_cache_hit)" in encoder_decision
     assert 'getattr(args, "sample_prompts", None)' not in encoder_decision
     assert "from library.training.text_encoder_cache import (" in train_source
 
