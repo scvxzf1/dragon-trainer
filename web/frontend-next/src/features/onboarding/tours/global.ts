@@ -26,6 +26,8 @@ const overview: Record<PagePath, [target: string, description: string]> = {
     "用已保存的配置独立推理，验证提示词、采样参数和权重效果。支持参考图编辑的 Qwen 配置还能用多张参考图验证编辑效果。"],
   "/weight-analysis": ["weight-source",
     "静态分析 safetensors 权重。通过热力图、组件和 Block 视图了解 LoRA 结构，或开启 A/B 对比查看两份权重的差异。"],
+  "/base-quantize": ["base-quantize-header",
+    "为已登记的基础模型生成量化权重。先预估分层并确认输出空间，再启动转换；完成后可自动或手动校验。"],
   "/environment": ["environment-header",
     "检查 Web 服务的 Python 依赖、PyTorch 和 GPU / CUDA 环境。遇到错误时查看分组提示，也可复制报告协助排查。"],
 };
@@ -39,7 +41,7 @@ export const globalSteps: (Step & { path: PagePath })[] = [
   {
     path: "/training",
     ...step("app-nav", "工作台导航",
-      "主导航连接十个工作空间，「辅助工具」里还有三项工具。可用「步骤目录」跳到任意页，或按 Esc 退出。引导只带你浏览，不会保存配置或启动任务。"),
+      "主导航连接十个工作空间，「辅助工具」里还有四项工具。可用「步骤目录」跳到任意页，或按 Esc 退出。引导只带你浏览，不会保存配置或启动任务。"),
   },
   ...workspaceLinks.map(([path, name]) => overviewStep(path, name)),
   ...toolLinks.map(([path, name]) => overviewStep(path, `辅助工具 · ${name}`)),

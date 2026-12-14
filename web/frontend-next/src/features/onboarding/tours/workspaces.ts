@@ -145,6 +145,16 @@ export const workspaces = {
         "「开始分析」后可查看支持的热力图、组件和 Block 统计。对比时注意差值按 B 减 A 计算，可导出 JSON。"),
     ],
   },
+  "/base-quantize": {
+    related: ["/models", "/weight-analysis", "/training"],
+    steps: [
+      step("base-quantize-form", "选择模型与量化方案",
+        "从已保存模型快速填入 DiT 路径和模型族，再按支持范围选择格式、预设与设备。"),
+      step("base-quantize-status", "预估、转换并校验",
+        "先查看分层计划和磁盘空间，再启动量化。状态区展示结果、保留的 BF16 模块、日志与近期输出。",
+        ["/models", "/weight-analysis"]),
+    ],
+  },
   "/environment": {
     related: ["/models", "/settings", "/training"],
     steps: [

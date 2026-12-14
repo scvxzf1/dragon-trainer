@@ -1,6 +1,6 @@
 import {
   Activity, Box, Captions, Cpu, Database, FolderTree, History, Image,
-  Images, ListTodo, Monitor, ScanSearch, Settings,
+  Images, Layers, ListTodo, Monitor, ScanSearch, Settings,
 } from "lucide-react";
 
 export const workspaceLinks = [
@@ -19,6 +19,7 @@ export const workspaceLinks = [
 export const toolLinks = [
   ["/image-test", "生图测试", Image],
   ["/weight-analysis", "权重分析", ScanSearch],
+  ["/base-quantize", "基座量化", Layers],
   ["/environment", "环境检测", Activity],
 ] as const;
 

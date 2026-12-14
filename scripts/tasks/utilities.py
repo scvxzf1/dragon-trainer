@@ -427,3 +427,17 @@ def cmd_convert_qtip(extra):
     if extra and extra[0] == "--":
         extra = extra[1:]
     run([PY, "scripts/quantization/convert_qtip_1mad.py", *extra])
+
+
+def cmd_convert_mixed_nf4(extra):
+    """Convert or inspect a canonical mixed NF4 base checkpoint."""
+    if extra and extra[0] == "--":
+        extra = extra[1:]
+    run([PY, "scripts/quantization/convert_mixed_nf4.py", *extra])
+
+
+def cmd_convert_base(extra):
+    """Plan, convert, or verify a supported quantized base model."""
+    if extra and extra[0] == "--":
+        extra = extra[1:]
+    run([PY, "scripts/quantization/convert_base_model.py", *extra])

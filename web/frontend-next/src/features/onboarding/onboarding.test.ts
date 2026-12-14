@@ -7,7 +7,7 @@ import { localGuide } from "./tours/local";
 
 describe("onboarding routes", () => {
   it("starts at training and covers every primary and auxiliary link in navigation order", () => {
-    expect(globalSteps).toHaveLength(14);
+    expect(globalSteps).toHaveLength(15);
     expect(globalSteps.map(({ path }) => path)).toEqual([
       "/training", ...[...workspaceLinks, ...toolLinks].map(([path]) => path),
     ]);
@@ -15,13 +15,13 @@ describe("onboarding routes", () => {
       .toEqual(["app-nav", "training-setup-header", "dataset-topbar"]);
     expect(globalSteps[2].body).toMatch(/预览.*编辑蒙版.*打标/);
     expect(globalSteps[6].body).toMatch(/时间线.*详情/);
-    expect(new Set(globalSteps.map(({ target }) => target)).size).toBe(14);
+    expect(new Set(globalSteps.map(({ target }) => target)).size).toBe(15);
   });
 
   it.each([
     ["/training", 6], ["/datasets", 5], ["/data", 3], ["/queue", 4], ["/monitor", 3],
     ["/history", 4], ["/preview", 3], ["/models", 3], ["/captioning", 3], ["/settings", 3],
-    ["/image-test", 3], ["/weight-analysis", 2], ["/environment", 2], ["/datasets/masks", 2],
+    ["/image-test", 3], ["/weight-analysis", 2], ["/base-quantize", 2], ["/environment", 2], ["/datasets/masks", 2],
     ["/datasets/workspace/preview", 2], ["/datasets/workspace/masks", 3],
     ["/datasets/workspace/tagging", 3], ["/datasets/workspace/tagging/prompts", 3],
     ["/history/aggregate", 2], ["/history/record", 2], ["/captioning/assets", 3],
