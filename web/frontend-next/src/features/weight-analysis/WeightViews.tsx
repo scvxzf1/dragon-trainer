@@ -1,7 +1,9 @@
-import { useMemo, useState } from "react";
-import type { CandidateRow, LayerRow, WeightResult } from "./api";
+import { useEffect, useMemo, useState } from "react";
+import type { CandidateRow, CompareResult, LayerRow, WeightResult } from "./api";
 import { WeightHeatmap } from "./WeightHeatmap";
 import { fmt, layerStatus, percent, statusGroup } from "./format";
+import { ComparisonToolbar, type CompareView } from "./WeightComparison";
+import { DiffHeatmap, GroupDiff, LayerDiff } from "./WeightDiff";
 
 type Tab = "heatmap" | "layers" | "components" | "blocks" | "style" | "character" | "diagnostics" | "metadata";
 const statusLabel: Record<string, string> = { valid: "正常", zero: "全零", missing_pair: "缺对", invalid_shape: "形状错误", nonfinite: "非有限", unsupported: "不支持", failed: "失败", unknown: "未知" };
@@ -60,17 +62,47 @@ function Metadata({ result }: { result: WeightResult }) {
   return <div className="weight-metadata"><h3>可安全分享</h3>{safe.length ? <dl>{safe.map(([key, value]) => <div key={key}><dt>{key}</dt><dd>{value}</dd></div>)}</dl> : <p className="tool-muted">无安全元数据</p>}<details><summary>完整可读元数据</summary><input aria-label="搜索元数据" value={search} onChange={event => setSearch(event.target.value)} placeholder="搜索键或值" /><dl>{all.map(([key, value]) => <div key={key}><dt>{key}</dt><dd>{value}</dd></div>)}</dl></details></div>;
 }
 
-export function WeightViews({ primary, comparison, compare, primaryLabel = "权重 A" }: { primary?: WeightResult; comparison?: WeightResult; compare: boolean; primaryLabel?: string }) {
+function WeightPanel({ tab, result, label, sharedMax }: { tab: Tab; result: WeightResult; label: string; sharedMax?: number }) {
+  if (tab === "heatmap") return <WeightHeatmap data={result.heatmap} label={label}
+    maxValue={sharedMax ?? result.heatmap?.max_value ?? 0} sharedScale={sharedMax != null}
+    mappedLayers={result.layers.filter(layer => typeof layer.block === "number").length} totalLayers={result.layers.length} />;
+  if (tab === "layers") return <LayerTable rows={result.layers} />;
+  if (tab === "components") return <SimpleRows rows={result.component_summary} columns={["组件", "层数", "范数", "贡献"]} />;
+  return <SimpleRows rows={result.block_summary} columns={["Block", "层数", "范数", "贡献"]} />;
+}
+
+function DiffPanel({ tab, data }: { tab: Tab; data: CompareResult }) {
+  if (tab === "heatmap") return <DiffHeatmap data={data.heatmap} />;
+  if (tab === "layers") return <LayerDiff rows={data.layers} />;
+  if (tab === "components") return <GroupDiff rows={data.component_diff} label="组件" />;
+  return <GroupDiff rows={data.block_diff} label="Block" />;
+}
+
+export function WeightViews({ primary, comparison, diff, primaryLabel = "权重 A" }: { primary?: WeightResult; comparison?: WeightResult; diff?: CompareResult; primaryLabel?: string }) {
   const [tab, setTab] = useState<Tab>("heatmap");
+  const [view, setView] = useState<CompareView>(diff?.compatibility.comparable ? "diff" : "side");
+  useEffect(() => {
+    if (diff?.compatibility.comparable) setView("diff");
+    else setView(current => (current === "diff" ? "side" : current));
+  }, [diff]);
   if (!primary) return null;
   const maxValue = Math.max(primary.heatmap?.max_value || 0, comparison?.heatmap?.max_value || 0);
   const tabs: [Tab, string][] = [["heatmap", "热力图"], ["layers", "全部层"], ["components", "组件"], ["blocks", "Block"], ["style", "风格候选(启发式)"], ["character", "角色候选(启发式)"], ["diagnostics", "诊断"], ["metadata", "元数据"]];
   const candidates = tab === "style" ? primary.style_top20 : primary.character_top20;
+  const supportsDiff = ["heatmap", "layers", "components", "blocks"].includes(tab);
+  const parallel = comparison && view === "side";
   return <div className="weight-view-tabs"><div className="tool-row weight-tabs" role="tablist" aria-label="分析视图">{tabs.map(([key, label]) => <button type="button" role="tab" aria-selected={tab === key} key={key} onClick={() => setTab(key)}>{label}</button>)}</div>
-    {tab === "heatmap" && <div className="weight-heatmap-view"><WeightHeatmap data={primary.heatmap} label={compare ? "权重 A" : primaryLabel === "权重 B" ? "权重 B" : "区块 × 组件"} maxValue={maxValue} sharedScale={Boolean(comparison)} mappedLayers={primary.layers.filter(layer => typeof layer.block === "number").length} totalLayers={primary.layers.length} />{comparison && <WeightHeatmap data={comparison.heatmap} label="权重 B" maxValue={maxValue} sharedScale mappedLayers={comparison.layers.filter(layer => typeof layer.block === "number").length} totalLayers={comparison.layers.length} />}</div>}
-    {tab === "layers" && <LayerTable rows={primary.layers} />}
-    {tab === "components" && <SimpleRows rows={primary.component_summary} columns={["组件", "层数", "范数", "贡献"]} />}
-    {tab === "blocks" && <SimpleRows rows={primary.block_summary} columns={["Block", "层数", "范数", "贡献"]} />}
+    {supportsDiff && <>
+      {comparison && <ComparisonToolbar view={view} onChange={setView} comparable={Boolean(diff?.compatibility.comparable)} />}
+      {diff && view === "diff" ? <DiffPanel tab={tab} data={diff} /> :
+        <div className={parallel ? "weight-side-panels" : "weight-heatmap-view"}>
+          {view !== "b" && <div>{comparison && tab !== "heatmap" && <h3>{primaryLabel}</h3>}
+            <WeightPanel tab={tab} label={primaryLabel} result={primary} sharedMax={parallel ? maxValue : undefined} /></div>}
+          {comparison && view !== "a" && <div>{tab !== "heatmap" && <h3>权重 B</h3>}
+            <WeightPanel tab={tab} label="权重 B" result={comparison} sharedMax={parallel ? maxValue : undefined} /></div>}
+        </div>}
+    </>}
+    {!supportsDiff && comparison && <h3>权重 A · {primary.file.name}</h3>}
     {(tab === "style" || tab === "character") && <>{primary.summary.heuristic_supported === false && <p role="alert" className="tool-error weight-heuristic-warning">当前模型族未提供专属启发式权重表；以下结果仅基于 Anima 28 层经验作顺序参考。</p>}<CandidateTable rows={candidates} title={tab === "style" ? "风格候选" : "角色候选"} /></>}
     {tab === "diagnostics" && <Diagnostics result={primary} />}
     {tab === "metadata" && <Metadata result={primary} />}

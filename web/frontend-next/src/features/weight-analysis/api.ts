@@ -22,3 +22,63 @@ export type WeightResult = { ok: boolean; schema_version?: number; model_family?
 export const fetchWeightCandidates = (signal?: AbortSignal) => apiRequest<WeightListing>("/api/analysis/weights", { signal });
 export const inspectWeight = (path: string, taskId?: string) => apiRequest<WeightResult>("/api/analysis/inspect", { method: "POST", body: JSON.stringify({ path, ...(taskId ? { task_id: taskId } : {}) }) });
 export function inspectWeightFile(file: File) { const body = new FormData(); body.append("file", file); return apiRequest<WeightResult>("/api/analysis/inspect-upload", { method: "POST", body }); }
+
+export type WeightSourceValue = { path: string; file: File | null; taskId?: string; name?: string };
+type DiffMetrics = {
+  fro_a: number | null; fro_b: number | null; norm_delta: number | null;
+  delta_distance: number | null; cosine_similarity: number | null;
+};
+export type CompareLayerRow = DiffMetrics & {
+  name: string; branch: string; block: number | null; component: string;
+  match_status: "matched" | "only_a" | "only_b" | "incompatible";
+  rms_a: number | null; rms_b: number | null; relative_distance: number | null;
+  energy_share_delta: number | null; reason: string;
+};
+export type CompareGroup = DiffMetrics & {
+  label: string; matched_count: number; only_a: number; only_b: number;
+};
+export type CompareResult = {
+  ok: boolean; schema_version?: number; primary: WeightResult; comparison: WeightResult;
+  compatibility: {
+    comparable: boolean; reason: string; same_family: boolean; same_architecture: boolean;
+    base_model_match: "matched" | "mismatch" | "unknown";
+  };
+  coverage: { matched: number; only_a: number; only_b: number; incompatible: number };
+  summary: {
+    global_norm_a: number; global_norm_b: number; global_norm_delta: number;
+    global_distance: number | null; global_cosine: number | null; relative_distance: number | null;
+    mean_cosine: number | null; flipped_layer_count: number;
+  };
+  layers: CompareLayerRow[];
+  component_diff: (CompareGroup & { component: string })[];
+  block_diff: (CompareGroup & { block: number | null })[];
+  heatmap: {
+    blocks: number[]; components: string[]; norm_delta_matrix: (number | null)[][];
+    distance_matrix: (number | null)[][]; cosine_matrix: (number | null)[][];
+    status_matrix: string[][]; max_abs_norm_delta: number; max_distance: number;
+  };
+};
+
+function pathInput(source: WeightSourceValue) {
+  return { path: source.path.trim(), ...(source.taskId ? { task_id: source.taskId } : {}) };
+}
+
+export function compareWeights(first: WeightSourceValue, second: WeightSourceValue) {
+  const body = JSON.stringify({ a: pathInput(first), b: pathInput(second), mode: "basic" });
+  return apiRequest<CompareResult>("/api/analysis/compare", { method: "POST", body });
+}
+
+export function compareWeightUploads(first: WeightSourceValue, second: WeightSourceValue) {
+  const body = new FormData();
+  function append(side: string, source: WeightSourceValue) {
+    if (source.file) body.append(`file_${side}`, source.file);
+    else {
+      body.append(`path_${side}`, source.path.trim());
+      if (source.taskId) body.append(`task_id_${side}`, source.taskId);
+    }
+  }
+  append("a", first);
+  append("b", second);
+  body.append("mode", "basic");
+  return apiRequest<CompareResult>("/api/analysis/compare-upload", { method: "POST", body });
+}

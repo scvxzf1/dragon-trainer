@@ -1,8 +1,9 @@
-import { cleanup, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, it, vi } from "vitest";
 import { jsonResponse, renderInApp } from "../../test/renderInApp";
 import { WeightAnalysisPage } from "./WeightAnalysisPage";
+import type { CompareResult, WeightResult } from "./api";
 
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 
@@ -59,9 +60,8 @@ it("uses a shared color scale for both weights in comparison mode", async () => 
   });
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     if (String(input) === "/api/analysis/weights") return jsonResponse({ weights: [], count: 0 });
-    if (String(input) === "/api/analysis/inspect" && init?.body) {
-      const path = JSON.parse(String(init.body)).path as string;
-      return jsonResponse(path === "output/a.safetensors" ? result("a.safetensors", 2) : result("b.safetensors", 4));
+    if (String(input) === "/api/analysis/compare" && init?.body) {
+      return jsonResponse({ ...comparePayload(), primary: result("a.safetensors", 2), comparison: result("b.safetensors", 4) });
     }
     throw new Error(`Unexpected ${input}`);
   }));
@@ -72,6 +72,7 @@ it("uses a shared color scale for both weights in comparison mode", async () => 
   await user.type(screen.getByRole("textbox", { name: "权重 B路径" }), "output/b.safetensors");
   await user.click(screen.getByRole("button", { name: "开始分析" }));
 
+  await user.click(await screen.findByRole("button", { name: "并列" }));
   const first = await screen.findByRole("region", { name: "权重 A热力图" });
   const second = screen.getByRole("region", { name: "权重 B热力图" });
   expect(screen.getAllByText(/A\/B 共同最大值归一化/)).toHaveLength(2);
@@ -79,7 +80,7 @@ it("uses a shared color scale for both weights in comparison mode", async () => 
   expect(within(second).getByRole("cell").getAttribute("style")).toBe("background-color: color-mix(in srgb, var(--primary) 58%, var(--surface));");
 });
 
-function resultPayload(name = "a.safetensors", overrides: Record<string, unknown> = {}) {
+function resultPayload(name = "a.safetensors", overrides: Partial<WeightResult> = {}): WeightResult {
   return {
     ok: true, file: { name, path: `output/${name}`, abs_path: `/secret/${name}` }, adapter_type: "LoRA", model_family: "z_image",
     summary: { layer_count: 2, block_count: 1, total_energy: 1, global_fro_norm: 1, valid_layer_count: 1, zero_layer_count: 1, failed_layer_count: 0, heuristic_supported: false },
@@ -134,9 +135,10 @@ it("renders a numbered all-zero heatmap", async () => {
   expect(screen.getByText(/检测到有效零值格子（全零 ΔW）/)).toBeInTheDocument();
 });
 
-it("keeps a successful side when the comparison request fails", async () => {
+it("keeps A when compare returns 404 and B inspection fails", async () => {
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     if (String(input) === "/api/analysis/weights") return jsonResponse({ weights: [], count: 0 });
+    if (String(input) === "/api/analysis/compare") return jsonResponse({ error: "Not found" }, 404);
     const path = JSON.parse(String(init?.body)).path;
     return path.startsWith("b") ? jsonResponse({ ok: false, error: "B failed" }, 400) : jsonResponse(resultPayload());
   }));
@@ -147,13 +149,15 @@ it("keeps a successful side when the comparison request fails", async () => {
   await user.type(screen.getByRole("textbox", { name: "权重 B路径" }), "b.safetensors");
   await user.click(screen.getByRole("button", { name: "开始分析" }));
   expect(await screen.findByRole("alert")).toHaveTextContent("权重 B 分析失败：B failed");
+  expect(screen.getByText(/对比接口返回 404/)).toBeInTheDocument();
   expect(screen.getByText("z_image")).toBeInTheDocument();
   expect(screen.queryByText("B - A 总能量")).not.toBeInTheDocument();
 });
 
-it("shows B when A fails in a comparison", async () => {
+it("shows B when A fails in a comparison after a 404 fallback", async () => {
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     if (String(input) === "/api/analysis/weights") return jsonResponse({ weights: [], count: 0 });
+    if (String(input) === "/api/analysis/compare") return jsonResponse({ error: "Not found" }, 404);
     const path = JSON.parse(String(init?.body)).path;
     return path.startsWith("a") ? jsonResponse({ ok: false, error: "A failed" }, 400) : jsonResponse(resultPayload("b.safetensors"));
   }));
@@ -222,4 +226,154 @@ it("exports a share JSON without absolute paths or private metadata", async () =
   expect(text).not.toContain("private_dataset_path");
   expect(text).toContain("ss_output_name");
   HTMLAnchorElement.prototype.click = originalClick;
+});
+
+function comparePayload(): CompareResult {
+  const group = { matched_count: 2, only_a: 1, only_b: 1, fro_a: 4, fro_b: 3, norm_delta: -1, delta_distance: 4.5, cosine_similarity: 0.2 };
+  const matched = { name: "reverse", branch: "main", block: 2, component: "attn", match_status: "matched" as const,
+    fro_a: 3, fro_b: 2, rms_a: 1, rms_b: 1, norm_delta: -1, delta_distance: 4, cosine_similarity: -0.25,
+    relative_distance: 1.33, energy_share_delta: -0.1, reason: "" };
+  const unmatched = { ...matched, delta_distance: null, cosine_similarity: null, relative_distance: null };
+  return {
+    ok: true, primary: resultPayload(), comparison: resultPayload("b.safetensors", { layers: [{ name: "layer-b" }] }),
+    compatibility: { comparable: true, same_family: true, same_architecture: true, reason: "", base_model_match: "matched" },
+    coverage: { matched: 2, only_a: 1, only_b: 1, incompatible: 1 },
+    summary: { global_norm_a: 4, global_norm_b: 3, global_norm_delta: -1, global_distance: 4.5,
+      global_cosine: 0.2, relative_distance: 1.125, mean_cosine: 0.25, flipped_layer_count: 1 },
+    layers: [matched, { ...matched, name: "aligned", cosine_similarity: 0.75, delta_distance: 2, relative_distance: 2 },
+      { ...unmatched, name: "left", match_status: "only_a", fro_b: null },
+      { ...unmatched, name: "right", match_status: "only_b", fro_a: null },
+      { ...unmatched, name: "invalid", match_status: "incompatible", reason: "shape mismatch" }],
+    component_diff: [{ ...group, component: "attn", label: "Attention diff" }],
+    block_diff: [{ ...group, block: 2, label: "Block 2 diff" }],
+    heatmap: { blocks: [2], components: ["attn", "mlp"], norm_delta_matrix: [[-1, null]], distance_matrix: [[4.5, null]],
+      cosine_matrix: [[0.2, null]], status_matrix: [["matched", "only_a"]], max_abs_norm_delta: 1, max_distance: 4.5 },
+  };
+}
+
+const singleQuery = "/?task_a=job%20A&file_a=run%2Fa.safetensors";
+const pairQuery = `${singleQuery}&task_b=job-B&file_b=b.safetensors`;
+
+function setupAnalysis(response = () => jsonResponse(comparePayload())) {
+  const weights = [
+    { name: "a.safetensors", file: "run/a.safetensors", abs_path: "/private/a.safetensors", scope_label: "本任务", task_id: "job A" },
+    { name: "b.safetensors", file: "b.safetensors", output_name: "输出 B", task_id: "job-B" },
+  ];
+  const fetcher = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (input === "/api/analysis/weights") return jsonResponse({ weights, count: 2, truncated: true });
+    if (input === "/api/analysis/inspect") return jsonResponse(resultPayload());
+    if (input === "/api/analysis/compare" || input === "/api/analysis/compare-upload") return response();
+    throw new Error(`Unexpected ${init?.method} ${input}`);
+  });
+  vi.stubGlobal("fetch", fetcher);
+  const { router } = renderInApp(<WeightAnalysisPage />);
+  const navigate = (query: string) => act(async () => { await router.navigate(query); });
+  const posts = () => fetcher.mock.calls.filter(([, init]) => init?.method === "POST");
+  return { navigate, posts, user: userEvent.setup() };
+}
+
+it("inspects A then compares once per history URL without substituting local paths", async () => {
+  const { navigate, posts } = setupAnalysis();
+  await navigate(singleQuery);
+  await screen.findByRole("region", { name: "区块 × 组件热力图" });
+  const first = { task_id: "job A", path: "run/a.safetensors" };
+  expect(posts()[0][0]).toBe("/api/analysis/inspect");
+  expect(JSON.parse(String(posts()[0][1]?.body))).toEqual(first);
+  await navigate(pairQuery);
+  const summary = within(await screen.findByRole("region", { name: "对比摘要" }));
+  expect(screen.getByRole("checkbox", { name: "A/B 对比" })).toBeChecked();
+  expect(screen.getByLabelText("权重 A路径")).toHaveValue(first.path);
+  expect(screen.getByLabelText("权重 B路径")).toHaveValue("b.safetensors");
+  expect(posts()).toHaveLength(2);
+  expect(posts()[1][0]).toBe("/api/analysis/compare");
+  expect(JSON.parse(String(posts()[1][1]?.body))).toEqual({ a: first, b: { task_id: "job-B", path: "b.safetensors" }, mode: "basic" });
+  for (const [label, value] of [["全局真实距离", "4.5"], ["全局余弦", "0.2"], ["匹配覆盖率", "40%"], ["相对距离", "112.5%"], ["方向反转层数", "1"]]) {
+    expect(summary.getByText(label).parentElement).toHaveTextContent(value);
+  }
+  expect(summary.getByText("2 / 1 / 1 / 1")).toBeInTheDocument();
+});
+
+it("shares A, B, difference and parallel views across heatmap, layers, components and blocks", async () => {
+  const { navigate, user } = setupAnalysis();
+  await navigate(pairQuery);
+  const toolbar = within(await screen.findByRole("group", { name: "对比视图" }));
+  const view = (name: string) => user.click(toolbar.getByRole("button", { name }));
+  const tab = (name: string) => user.click(screen.getByRole("tab", { name }));
+  expect(toolbar.getByRole("button", { name: "差异" })).toHaveAttribute("aria-pressed", "true");
+  expect(screen.getByRole("cell", { name: /attn.*真实距离 4.5/ })).toHaveTextContent("4.5");
+  expect(screen.getByRole("cell", { name: /mlp.*仅 A/ })).toHaveTextContent("—");
+  await user.selectOptions(screen.getByLabelText("差异热图指标"), "delta");
+  expect(screen.getByRole("cell", { name: /attn.*范数差值/ })).toHaveTextContent("-1");
+  await view("A");
+  expect(screen.getByRole("region", { name: "权重 A热力图" })).toBeInTheDocument();
+  expect(screen.queryByRole("region", { name: "权重 B热力图" })).not.toBeInTheDocument();
+  await view("B");
+  await tab("全部层");
+  expect(screen.getByText(/layer-b/)).toBeInTheDocument();
+  await view("并列");
+  expect(screen.getAllByRole("table")).toHaveLength(2);
+  await view("差异");
+  expect(screen.getAllByRole("row")[1]).toHaveTextContent("reverse");
+  await user.selectOptions(screen.getByLabelText("差异层排序"), "relative_distance");
+  expect(screen.getAllByRole("row")[1]).toHaveTextContent("aligned");
+  await user.click(screen.getByRole("button", { name: /方向反转/ }));
+  expect(screen.getAllByRole("row")).toHaveLength(2);
+  expect(screen.getByText(/Block 2 · reverse/)).toBeInTheDocument();
+  for (const [name, layer] of [["仅 A", "left"], ["仅 B", "right"], ["不兼容", "invalid"]]) {
+    await user.click(screen.getByRole("button", { name }));
+    expect(screen.getAllByRole("row")[1]).toHaveTextContent(layer);
+  }
+  await tab("组件");
+  expect(screen.getByText("Attention diff")).toBeInTheDocument();
+  await tab("Block");
+  expect(screen.getByText("Block 2 diff")).toBeInTheDocument();
+});
+
+it("keeps recent choices and grouped search available and swaps task identities", async () => {
+  const { user, posts } = setupAnalysis();
+  await user.click(screen.getByRole("checkbox", { name: "A/B 对比" }));
+  const recent = within(screen.getByRole("complementary", { name: "最近权重" }));
+  await user.click(await recent.findByRole("button", { name: /a.safetensors.*设为 A/ }));
+  await user.click(recent.getAllByRole("button", { name: "设为 B" })[1]);
+  await user.click(screen.getByLabelText("权重 A选择已有权重"));
+  const dialog = within(screen.getByRole("dialog"));
+  expect(dialog.getByRole("group", { name: "本任务 · job A" })).toBeInTheDocument();
+  expect(dialog.getByRole("group", { name: "输出 B · job-B" })).toBeInTheDocument();
+  expect(dialog.getByText(/列表已截断/)).toBeInTheDocument();
+  await user.keyboard("{Enter}{Escape}");
+  expect(posts()).toHaveLength(0);
+  await user.click(screen.getByRole("button", { name: "开始分析" }));
+  await screen.findByText("全局真实距离");
+  await user.click(screen.getByRole("button", { name: /交换 A\/B/ }));
+  expect(screen.queryByText("全局真实距离")).not.toBeInTheDocument();
+  expect(screen.getByLabelText("权重 A路径")).toHaveValue("b.safetensors");
+  expect(screen.getByLabelText("权重 B路径")).toHaveValue("/private/a.safetensors");
+  await user.click(screen.getByRole("button", { name: "开始分析" }));
+  expect(JSON.parse(String(posts()[1][1]?.body))).toMatchObject({ a: { task_id: "job-B" }, b: { task_id: "job A" } });
+});
+
+it("posts mixed uploads as multipart in either direction and warns on incompatible families", async () => {
+  const payload = comparePayload();
+  payload.compatibility = { comparable: false, reason: "family mismatch", same_family: false, same_architecture: false, base_model_match: "mismatch" };
+  const { navigate, user, posts } = setupAnalysis(() => jsonResponse(payload));
+  await navigate(singleQuery);
+  await user.click(screen.getByRole("checkbox", { name: "A/B 对比" }));
+  const file = new File(["test"], "upload.safetensors");
+  await user.upload(screen.getByLabelText("上传权重 B文件"), file);
+  await user.click(screen.getByRole("button", { name: "开始分析" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent(/不可比.*跨模型族.*底座模型不匹配.*family mismatch/);
+  expect(screen.getByRole("button", { name: "差异" })).toBeDisabled();
+  expect(screen.getByRole("button", { name: "并列" })).toHaveAttribute("aria-pressed", "true");
+  expect(posts()[1][0]).toBe("/api/analysis/compare-upload");
+  expect(Object.fromEntries(posts()[1][1]?.body as FormData)).toEqual({ path_a: "run/a.safetensors", task_id_a: "job A", file_b: file, mode: "basic" });
+  await user.click(screen.getByRole("button", { name: /交换 A\/B/ }));
+  await user.click(screen.getByRole("button", { name: "开始分析" }));
+  expect(Object.fromEntries(posts()[2][1]?.body as FormData)).toEqual({ file_a: file, path_b: "run/a.safetensors", task_id_b: "job A", mode: "basic" });
+});
+
+it.each([400, 500])("surfaces compare HTTP %s without inspecting either side", async status => {
+  const { navigate, posts } = setupAnalysis(() => jsonResponse({ error: "compare failed" }, status));
+  await navigate(pairQuery);
+  expect(await screen.findByRole("alert")).toHaveTextContent("A/B 对比失败：compare failed");
+  expect(posts().map(([url]) => url)).toEqual(["/api/analysis/compare"]);
 });
