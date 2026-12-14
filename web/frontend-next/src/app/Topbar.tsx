@@ -1,6 +1,7 @@
 import { matchPath, NavLink, useLocation } from "react-router-dom";
 import { Layers3, Sun, Moon, Menu, PanelLeft, PanelTop, Wrench } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { GpuLeaseBadge } from "../components/GpuLeaseBadge";
 import { Button } from "../components/ui/Button";
 import { GuideEntry } from "../features/onboarding/GuideEntry";
 import { useGuideActive } from "../features/onboarding/context";
@@ -228,6 +229,7 @@ export function Topbar() {
         ))}
       </nav>
       <div className="nav-footer">
+        <GpuLeaseBadge />
         <GuideEntry />
         <AuxiliaryTools sidebar={navigationLayout === "sidebar"} onNavigate={() => setExpanded(false)} />
         <div className="nav-appearance-controls">

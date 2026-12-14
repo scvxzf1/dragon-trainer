@@ -372,6 +372,24 @@ it("loads Qwen edit from the config and submits both imported references in orde
   expect(readImageTestState().draft.reference_images).toEqual(references);
 });
 
+it("submits a selected plain MOSS LoRA without Anima layer controls", async () => {
+  restoreSelectedDraft();
+  const fetcher = apiFetcher({ model_family: "moss_image" }, [MOSS_CAPABILITY]);
+  vi.stubGlobal("fetch", fetcher);
+  renderInApp(<ImageTestPage />);
+  await screen.findByLabelText("MOSS 文本编码器精度");
+  const weight = screen.getByLabelText(/LoRA 权重路径/) as HTMLInputElement;
+  await waitFor(() => expect(weight.list?.options).toHaveLength(1));
+  const path = weight.list!.options[0].value;
+  expect(path).toBe("/models/lora.safetensors");
+  await userEvent.type(weight, path);
+  expect(screen.queryByText(/分层/)).not.toBeInTheDocument();
+  expect(screen.queryByLabelText(/分层/)).not.toBeInTheDocument();
+  const body = await submitImageTest(fetcher);
+  expect(body).toMatchObject({ weight_path: path, config: { model_family: "moss_image" } });
+  expect(body).not.toHaveProperty("anima_selective_lora");
+});
+
 it.each(["nf4", "bf16"])("restricts MOSS options and submits %s text encoder quantization", async (quantization) => {
   restoreSelectedDraft({
     attn_mode: "flash", text_encoder_dtype: "fp16", runtime_dtype: "fp32", weight_path: "/models/lora.safetensors",
@@ -391,14 +409,14 @@ it.each(["nf4", "bf16"])("restricts MOSS options and submits %s text encoder qua
   expect(screen.getByLabelText("文本编码器精度")).toHaveValue("same");
   expect(screen.getByLabelText("推理精度")).toHaveValue("bf16");
   expect(screen.getByLabelText("推理精度")).toBeDisabled();
-  const weight = screen.getByPlaceholderText("MOSS-Image 暂不支持加载 LoRA");
-  expect(weight).toBeDisabled();
-  expect(weight).toHaveValue("");
+  const weight = screen.getByLabelText(/LoRA 权重路径/);
+  expect(weight).toBeEnabled();
+  expect(weight).toHaveValue("/models/lora.safetensors");
   await userEvent.selectOptions(field, quantization);
 
   const body = await submitImageTest(fetcher);
   expect(body).toMatchObject({
-    attn_mode: "torch", sampler: "euler", flow_shift: "", weight_path: "",
+    attn_mode: "torch", sampler: "euler", flow_shift: "", weight_path: "/models/lora.safetensors",
     runtime_dtype: "bf16", text_encoder_dtype: "same", moss_te_quantization: quantization,
   });
   expect(body).not.toHaveProperty("qwen_image_2_1_task");
@@ -424,7 +442,7 @@ it.each([
   const body = await submitImageTest(fetcher);
   expect(body).toMatchObject({ sampler: "euler", runtime_dtype: "bf16", flow_shift: "" });
   if (family === "moss") {
-    expect(screen.getByPlaceholderText("MOSS-Image 暂不支持加载 LoRA")).toBeDisabled();
+    expect(screen.getByLabelText(/LoRA 权重路径/)).toBeEnabled();
     expect(body.moss_te_quantization).toBe("nf4");
   } else {
     expect(body.qwen_image_2_1_task).toBe("t2i");
