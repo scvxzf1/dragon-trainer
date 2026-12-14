@@ -127,47 +127,74 @@ def test_moss_loader_priority(monkeypatch, local, env, expected):
 
 
 @pytest.mark.parametrize("family", ["qwen_image_2_1", "moss_image"])
-def test_inference_installs_pack_for_each_loaded_model(monkeypatch, family):
-    from diffusers import QwenImage21Transformer2DModel
-    from library.models.qwen_image_2_1.family import forward_for_loss
-    from library.models.qwen_image_2_1.fused_mlp import FrozenQwenImage21SwiGLU
-
+def test_inference_configures_pack_before_generation(monkeypatch, family):
     args = inference.parse_args([*INFER_ARGS, "--model_family", family, "--dit_triton_fusion", "pack"])
     monkeypatch.setattr(inference, "parse_args", lambda: args)
+    modes = []
 
-    @torch.no_grad()
     def generate(args, settings):
-        assert ops.pack_fusion_enabled()
-        for _ in range(2):
-            if family == "moss_image":
-                model = _moss_model()
-                latent = model(torch.randn(1, 128, 2, 2), torch.tensor([0.5]), torch.randn(1, 3, 32)).sample
-                assert model.layers[0]._qkv_cache is not None
-            else:
-                model = QwenImage21Transformer2DModel(
-                    num_layers=1, attention_head_dim=16, num_attention_heads=4, axes_dims_rope=(4, 6, 6),
-                ).eval().requires_grad_(False)
-                latent = forward_for_loss(model, torch.randn(1, 64, 2, 4), torch.randn(1, 6, 4096),
-                                          torch.ones(1, 6, dtype=torch.bool), torch.tensor([0.5]))
-                assert isinstance(model.transformer_blocks[0].img_mlp, FrozenQwenImage21SwiGLU)
-            assert torch.isfinite(latent).all()
-            assert not model._forward_pre_hooks
-        return latent
+        modes.append(ops.dit_triton_fusion_mode())
 
     runner = SimpleNamespace(generate_latent=generate, save_output=lambda *args: None)
     monkeypatch.setattr(inference, "prepare_inference_family", lambda *args: runner)
     inference.main()
+    assert modes == ["pack"]
 
 
-def test_failed_inference_removes_pending_hooks():
-    models = []
+@pytest.mark.parametrize("mode", ["off", "pack"])
+@torch.no_grad()
+def test_qwen_runner_installs_fusion_after_lora(monkeypatch, mode):
+    from diffusers import QwenImage21Transformer2DModel
+    from library.models.qwen_image_2_1 import inference_runner as qwen_runner
+    from library.models.qwen_image_2_1.family import forward_for_loss
+    from library.models.qwen_image_2_1.fused_mlp import FrozenQwenImage21SwiGLU
 
-    def fail(*args):
-        models.append(_moss_model())
-        raise RuntimeError("load aborted")
+    dit = QwenImage21Transformer2DModel(
+        num_layers=1, attention_head_dim=16, num_attention_heads=4, axes_dims_rope=(4, 6, 6),
+    )
+    original_mlp = dit.transformer_blocks[0].img_mlp
+    adapter = object()
 
-    ops.configure_dit_triton_fusion("pack")
-    with pytest.raises(RuntimeError, match="load aborted"):
-        inference._generate_with_dit_fusion(SimpleNamespace(generate_latent=fail), None, None, "moss_image")
-    assert not models[0]._forward_pre_hooks
-    assert not _moss_model()._forward_pre_hooks
+    def attach_lora(args, model, device, dtype):
+        assert model.transformer_blocks[0].img_mlp is original_mlp
+        return adapter
+
+    monkeypatch.setattr(qwen_runner, "load_qwen_image_2_1_transformer", lambda *args, **kwargs: dit)
+    monkeypatch.setattr(qwen_runner, "_load_plain_lora", attach_lora)
+    ops.configure_dit_triton_fusion(mode)
+    loaded, network = qwen_runner.load_qwen_image_2_1_dit_for_inference(
+        SimpleNamespace(dit="dit"), torch.device("cpu"), torch.float32
+    )
+
+    assert loaded is dit
+    assert network is adapter
+    if mode == "pack":
+        assert isinstance(loaded.transformer_blocks[0].img_mlp, FrozenQwenImage21SwiGLU)
+    else:
+        assert loaded.transformer_blocks[0].img_mlp is original_mlp
+    latent = forward_for_loss(loaded, torch.randn(1, 64, 2, 4), torch.randn(1, 6, 4096),
+                              torch.ones(1, 6, dtype=torch.bool), torch.tensor([0.5]))
+    assert torch.isfinite(latent).all()
+
+
+@pytest.mark.parametrize("mode,qtip,packed", [
+    ("off", False, False), ("pack", True, False), ("pack", False, True),
+])
+@torch.no_grad()
+def test_moss_runner_freezes_non_qtip_dit_for_pack_fusion(monkeypatch, mode, qtip, packed):
+    from library.models.moss_image import inference_runner as moss_runner
+
+    dit = _moss_model()
+    if qtip:
+        dit._qtip_family = "moss_image"
+    monkeypatch.setattr(moss_runner, "load_moss_transformer", lambda *args, **kwargs: dit)
+    ops.configure_dit_triton_fusion(mode)
+    loaded = moss_runner._load_moss_dit(
+        SimpleNamespace(dit="dit"), torch.float32, torch.device("cpu")
+    )
+
+    assert loaded is dit
+    assert loaded.layers[0].proj["q"].weight.requires_grad is not packed
+    latent = loaded(torch.randn(1, 128, 2, 2), torch.tensor([0.5]), torch.randn(1, 3, 32)).sample
+    assert torch.isfinite(latent).all()
+    assert (loaded.layers[0]._qkv_cache is not None) is packed

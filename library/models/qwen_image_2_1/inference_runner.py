@@ -29,6 +29,7 @@ from library.models.qwen_image_2_1.weights import (
     load_qwen_image_2_1_transformer,
     load_qwen_image_2_1_vae,
 )
+from library.ops.fusion_config import dit_triton_fusion_mode
 from library.runtime.device import clean_memory_on_device
 
 logger = logging.getLogger(__name__)
@@ -333,6 +334,12 @@ def load_qwen_image_2_1_dit_for_inference(
         prepare_qwen_image_2_1_attention(dit, mode, dtype=dtype)
         dit.eval().requires_grad_(False)
         network = _load_plain_lora(args, dit, device, dtype)
+        if dit_triton_fusion_mode() != "off":
+            from library.models.qwen_image_2_1.eager_fusion import (
+                install_qwen_image_2_1_eager_fusion,
+            )
+
+            install_qwen_image_2_1_eager_fusion(dit)
         return dit, network
     except BaseException:
         del dit

@@ -872,44 +872,6 @@ def _generate_qwen_image_2_1_latent(args, gen_settings) -> torch.Tensor:
     return QwenImage21InferenceRunner().generate_latent(args, gen_settings)
 
 
-def _generate_with_dit_fusion(runner, args, gen_settings, family):
-    """Install on the first DiT forward, after the runner attaches adapters."""
-    from contextlib import ExitStack
-    from threading import get_ident
-    from library.ops.fusion_config import dit_triton_fusion_mode, pack_fusion_enabled
-
-    if family == "qwen_image_2_1" and dit_triton_fusion_mode() != "off":
-        from diffusers import QwenImage21Transformer2DModel as dit_type
-        from library.models.qwen_image_2_1.eager_fusion import install_qwen_image_2_1_eager_fusion as install
-        blocks_name = "transformer_blocks"
-    elif family == "moss_image" and pack_fusion_enabled():
-        from library.models.moss_image.dit import MOSSImageTransformer as dit_type
-        blocks_name = "layers"
-
-        def install(model):
-            if not getattr(model, "_qtip_family", None):
-                model.requires_grad_(False)
-    else:
-        return runner.generate_latent(args, gen_settings)
-
-    owner = get_ident()
-
-    def on_registration(module, name, child):
-        if name != blocks_name or not isinstance(module, dit_type) or get_ident() != owner:
-            return
-
-        def prepare_dit(model, inputs):
-            handle.remove()
-            if not model.training:
-                install(model)
-
-        handle = stack.enter_context(module.register_forward_pre_hook(prepare_dit))
-
-    with ExitStack() as stack:
-        stack.enter_context(torch.nn.modules.module.register_module_module_registration_hook(on_registration))
-        return runner.generate_latent(args, gen_settings)
-
-
 def main():
     args = parse_args()
     model_family = resolve_model_family(args)
@@ -962,7 +924,7 @@ def main():
             # generate() no longer writes the resolved seed back to args, so
             # pin it here for save_output()'s filename + metadata.
             args.seed = resolve_seed(args)
-            latent = _generate_with_dit_fusion(runner, args, gen_settings, model_family)
+            latent = runner.generate_latent(args, gen_settings)
             runner.save_output(args, latent, device)
 
     logger.info("Done!")

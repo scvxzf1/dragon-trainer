@@ -15,6 +15,7 @@ from library.models.moss_image.text_encoder_runtime import load_moss_text_encode
 from library.models.moss_image.training_preview import decode_moss_latent
 from library.models.moss_image.triton_ops import configure_moss_triton_fusion
 from library.models.moss_image.weights import load_moss_transformer, load_moss_vae
+from library.ops.fusion_config import pack_fusion_enabled
 from library.runtime.device import clean_memory_on_device
 
 
@@ -24,6 +25,8 @@ def _load_moss_dit(args, dtype, device):
     from library.quantization.qtip_inference import log_qtip_inference_summary
 
     log_qtip_inference_summary(dit, family="moss_image")
+    if pack_fusion_enabled() and not getattr(dit, "_qtip_family", None):
+        dit.requires_grad_(False)
     return dit
 
 
