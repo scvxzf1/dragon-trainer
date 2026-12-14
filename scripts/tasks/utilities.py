@@ -427,3 +427,10 @@ def cmd_convert_qtip(extra):
     if extra and extra[0] == "--":
         extra = extra[1:]
     run([PY, "scripts/quantization/convert_qtip_1mad.py", *extra])
+
+
+def cmd_collect_qtip_hessian(extra):
+    """Collect QTIP Hessian sidecars; run with ``-- --help`` for all flags."""
+    if extra and extra[0] == "--":
+        extra = extra[1:]
+    run([PY, "scripts/quantization/collect_qtip_hessian.py", *extra])

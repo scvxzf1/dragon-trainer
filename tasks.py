@@ -326,6 +326,10 @@ COMMANDS = {
         "[experimental] Convert a local BF16 DiT safetensors or Diffusers directory to canonical "
         "QTIP 1MAD x AQLoRA v2 (supports krea2_raw, z_image, qwen_image_2_1, moss_image; pass -- --help for all flags)",
     ),
+    "collect-qtip-hessian": (
+        utilities.cmd_collect_qtip_hessian,
+        "[experimental] Collect QTIP diag_h or block_ldlq Hessian sidecars from calibration inputs.",
+    ),
     # ── Experimental ──────────────────────────────────────────────────
     # Unstable methods kept under exp-* so they don't pollute the main command
     # surface. May produce broken output, change without notice, or be removed.
