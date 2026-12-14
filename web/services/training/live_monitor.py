@@ -35,6 +35,7 @@ from web.services.training.live_utils import (
     _progress_event_key,
     _progress_event_wall_ts,
 )
+from web.services.gpu_arbiter import get_gpu_arbiter
 from web.services.training.task_lifecycle import cancel_run_tasks, track_run_task
 
 def get_status_snapshot(self) -> dict[str, Any]:
@@ -133,6 +134,19 @@ async def _read_output(self, process=None, generation: int | None = None):
         and not stop_requested
         and pending_train is not None
     )
+    app = getattr(self, "app", None)
+    lease_id = getattr(self, "_gpu_lease_id", None)
+    if app is not None and lease_id:
+        arbiter = get_gpu_arbiter(app)
+        if start_pending:
+            await arbiter.handoff(
+                lease_id,
+                job_type="training",
+                job_id=queue_item_id or f"training:{pending_train.get('variant', '')}",
+            )
+        else:
+            self._gpu_lease_id = None
+            await arbiter.release(lease_id)
     if queue_item_id and not start_pending:
         queue_failed = (not stop_requested) and rc != 0
         if stop_requested:

@@ -6,6 +6,7 @@ import asyncio
 import time
 from typing import Any
 
+from web.services.gpu_arbiter import GpuBusyError
 from web.services.training.common import _format_ts
 from web.services.training.resume import (
     _resume_scheduler_state_required,
@@ -159,11 +160,25 @@ async def _dispatch_queue(self) -> None:
                 self._queue_launching_item_id = ""
     await self._broadcast_queue()
     if not failed and item is not None:
+        waiting_gpu = False
         try:
             async with self._launch_lock:
                 if getattr(self, "_shutting_down", False) or item.get("state") != "running":
                     return
                 await self._start_queue_item(item)
+        except GpuBusyError as exc:
+            waiting_gpu = True
+            item.update({
+                "state": "queued",
+                "message": f"等待 GPU 空闲: {exc}",
+                "started_at": None,
+                "started_at_text": "",
+                "finished_at": None,
+                "finished_at_text": "",
+            })
+            self._current_queue_item_id = ""
+            self.status = "idle"
+            self._save_queue()
         except Exception as e:
             failed = True
             now = time.time()
@@ -181,8 +196,11 @@ async def _dispatch_queue(self) -> None:
         finally:
             if self._queue_launching_item_id == queue_item_id:
                 self._queue_launching_item_id = ""
-        if failed:
+        if failed or waiting_gpu:
             await self._broadcast_queue()
+        if waiting_gpu:
+            _schedule_queue_dispatch_wake(self, time.time() + 5.0)
+            return
     if failed:
         self._schedule_queue_dispatch()
 

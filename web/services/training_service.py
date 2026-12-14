@@ -114,7 +114,12 @@ class TrainingService:
             except Exception:
                 pass
             self._queue_dispatch_wake_handle = None
+            self._gpu_lease_id: str | None = None
             self._launch_lock = asyncio.Lock()
+            if self.app is not None:
+                from web.services.gpu_arbiter import get_gpu_arbiter
+
+                get_gpu_arbiter(self.app).add_release_listener(self._schedule_queue_dispatch)
             _mark_orphaned_running_history_tasks()
             self._repair_queue_on_startup()
 
