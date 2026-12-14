@@ -1,8 +1,58 @@
 import { act, cleanup, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { renderInApp } from "../../test/renderInApp";
+import { jsonResponse, renderInApp } from "../../test/renderInApp";
+import { HistoryWeights } from "./HistoryWeights";
+import { useCompareSelection } from "../weight-analysis/compareSelection";
 import { HistoryAssets } from "./HistoryAssets";
+
+describe("history weight analysis links", () => {
+  afterEach(() => {
+    cleanup();
+    useCompareSelection.getState().select();
+    vi.unstubAllGlobals();
+  });
+
+  function history(taskId: string) {
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = new URL(String(input), "http://localhost");
+      if (url.pathname !== "/api/preview/weights") return jsonResponse([]);
+      const name = url.searchParams.get("offset") === "100" ? "second.safetensors" : "first #&.safetensors";
+      const file = `run/${name}`;
+      return jsonResponse({ total: 101, weights: [{ file, name, abs_path: `/private/${file}`, size_bytes: 1, scope_label: "本任务" }] });
+    }));
+    const app = renderInApp(<HistoryWeights taskId={taskId} metrics={[]} />);
+    app.router.patchRoutes(null, [{ path: "/weight-analysis", element: <p>分析页</p> }]);
+    return app;
+  }
+
+  it("navigates to analysis using only encoded task and relative file", async () => {
+    const { router } = history("job #&");
+    await userEvent.setup().click(await screen.findByRole("button", { name: "分析" }));
+    await screen.findByText("分析页");
+    expect(router.state.location.pathname).toBe("/weight-analysis");
+    expect(router.state.location.search).toBe("?task_a=job%20%23%26&file_a=run%2Ffirst%20%23%26.safetensors");
+  });
+
+  it("remembers A across tasks and pages, cancels and navigates with two relative files", async () => {
+    const user = userEvent.setup();
+    const firstPage = history("job-1");
+    await user.click(await screen.findByRole("button", { name: "加入对比" }));
+    await user.click(screen.getByRole("button", { name: "取消" }));
+    await user.click(screen.getByRole("button", { name: "加入对比" }));
+    expect(screen.getByRole("button", { name: "已选 A" })).toBeDisabled();
+    firstPage.unmount();
+    const { router } = history("job-2");
+    await user.click(await screen.findByRole("button", { name: "下一页权重" }));
+    await screen.findByRole("link", { name: "second.safetensors" });
+    expect(screen.getByText(/已暂存权重 A/)).toHaveTextContent("first #&.safetensors（任务 job-1）");
+    await user.click(screen.getByRole("button", { name: "作为 B 对比" }));
+    await screen.findByText("分析页");
+    expect(router.state.location.pathname).toBe("/weight-analysis");
+    expect(router.state.location.search).toBe("?task_a=job-1&file_a=run%2Ffirst%20%23%26.safetensors&task_b=job-2&file_b=run%2Fsecond.safetensors");
+    expect(useCompareSelection.getState().first).toBeUndefined();
+  });
+});
 
 describe("history asset path copying", () => {
   afterEach(() => {

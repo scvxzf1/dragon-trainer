@@ -1,7 +1,7 @@
-import type { AnalysisRow, WeightResult, WeightSummary } from "./api";
+import type { WeightResult, WeightSummary } from "./api";
 import { fmt, percent, statusGroup } from "./format";
 
-function Metric({ label, value }: { label: string; value: string }) {
+export function Metric({ label, value }: { label: string; value: string }) {
   return <div className="tool-metric"><strong>{value}</strong><span>{label}</span></div>;
 }
 
@@ -34,36 +34,4 @@ export function WeightResultSummary({ result, label }: { result: WeightResult; l
         <Metric label="中后段 / 早段（相对深度）" value={fmt(ratio)} />
       </div>}
   </article>;
-}
-
-function difference(primary?: number, comparison?: number) {
-  return primary == null || comparison == null ? "—" : fmt(comparison - primary);
-}
-
-function componentNorms(rows: AnalysisRow[]) {
-  return new Map(rows.map(row => [row.label || row.component || "其他", row.fro_norm]));
-}
-
-export function WeightComparison({ primary, comparison }: { primary: WeightResult; comparison: WeightResult }) {
-  if (primary.unsupported?.unsupported || comparison.unsupported?.unsupported) return null;
-  const first = primary.summary;
-  const second = comparison.summary;
-  if (!first.layer_count || !second.layer_count) return null;
-  const left = componentNorms(primary.component_summary);
-  const right = componentNorms(comparison.component_summary);
-  const components = [...new Set([...left.keys(), ...right.keys()])];
-  return <section className="weight-comparison">
-    <div className="tool-grid">
-      <Metric label="B - A 层数" value={difference(first.layer_count, second.layer_count)} />
-      {first.global_fro_norm != null && second.global_fro_norm != null
-        ? <Metric label="B - A 全局范数" value={difference(first.global_fro_norm, second.global_fro_norm)} />
-        : <Metric label="B - A 总能量" value={difference(first.total_energy, second.total_energy)} />}
-    </div>
-    {components.length > 0 && <><h3>组件差值 · B - A</h3>
-      <div className="tool-table-wrap"><table className="tool-table">
-        <thead><tr><th>组件</th><th>A 范数</th><th>B 范数</th><th>差值</th></tr></thead>
-        <tbody>{components.map(name => <tr key={name}><td>{name}</td><td>{fmt(left.get(name))}</td><td>{fmt(right.get(name))}</td>
-          <td>{difference(left.get(name), right.get(name))}</td></tr>)}</tbody>
-      </table></div></>}
-  </section>;
 }

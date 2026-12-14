@@ -1,6 +1,8 @@
 import { useQuery } from "@tanstack/react-query";
 import { useState } from "react";
 import { Copy, Download, Folder } from "lucide-react";
+import { useNavigate } from "react-router-dom";
+import { analysisLink, isRelativeWeight, useCompareSelection } from "../weight-analysis/compareSelection";
 import { finiteNumber, formatLoss } from "../../components/trainingNumbers";
 import { AssetPagination } from "./AssetPagination";
 import { HistoryHotstart } from "./HistoryHotstart";
@@ -13,6 +15,7 @@ export function HistoryWeights({ taskId, metrics }: { taskId: string; metrics: H
   const [offset, setOffset] = useState(0);
   const [sort, setSort] = useState("recent");
   const [copyStatus, setCopyStatus] = useState("");
+  const { first, select } = useCompareSelection();
   const query = useQuery({
     queryKey: ["history-weights", taskId, offset, sort],
     queryFn: ({ signal }) => fetchHistoryWeights(taskId, signal, WEIGHTS_PAGE_SIZE, offset, sort),
@@ -46,6 +49,10 @@ export function HistoryWeights({ taskId, metrics }: { taskId: string; metrics: H
         </select></label>
       </div>
     </header>
+    {first && <div className="history-compare-selection" role="status">
+      <span>已暂存权重 A · {first.name}（任务 {first.taskId}），可跨页或跨任务选择 B。</span>
+      <button type="button" onClick={() => select()}>取消</button>
+    </div>}
     {directory && <div className="history-weight-directory"><Folder size={15} aria-hidden="true" /><span>公共目录（本页）</span>
       <code title={directory}>{directory}</code><button type="button" aria-label="复制权重目录" title="复制权重目录" onClick={() => void copyPath(directory, "权重目录")}><Copy size={14} /></button>
     </div>}
@@ -79,5 +86,25 @@ function WeightRow({ weight, taskId, loss, onCopy }: {
     <button type="button" aria-label={`复制 ${weight.name} 的本地路径`} title={weight.abs_path || "本地绝对路径不可用"}
       disabled={!weight.abs_path} onClick={() => void onCopy(weight.abs_path || "", `${weight.name}的路径`)}><Copy aria-hidden="true" size={14} /></button>
     <HistoryHotstart weight={weight} />
+    <AnalysisActions weight={weight} taskId={taskId} />
+  </div>;
+}
+
+function AnalysisActions({ weight, taskId }: { weight: HistoryWeight; taskId: string }) {
+  const navigate = useNavigate();
+  const { first, select } = useCompareSelection();
+  const item = { taskId, file: weight.file, name: weight.name };
+  const selected = first?.taskId === taskId && first.file === weight.file;
+  const available = isRelativeWeight(item.file);
+  function join() {
+    if (!first) return select(item);
+    select();
+    navigate(analysisLink(first, item));
+  }
+  return <div className="history-weight-analysis" title={available ? weight.name : "缺少相对文件路径"}>
+    <button type="button" disabled={!available} onClick={() => navigate(analysisLink(item))}>分析</button>
+    <button type="button" disabled={!available || selected} onClick={join}>
+      {selected ? "已选 A" : first ? "作为 B 对比" : "加入对比"}
+    </button>
   </div>;
 }
