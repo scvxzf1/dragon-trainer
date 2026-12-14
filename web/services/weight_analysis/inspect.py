@@ -38,7 +38,10 @@ def _inspect_file(weight_path: Path) -> dict[str, Any]:
 
 def inspect_weight_bytes(data: bytes, *, filename: str = "uploaded.safetensors") -> dict[str, Any]:
     """Inspect an uploaded safetensors file without persisting it to outputs."""
+    return _inspect_upload_source(data, filename)[0]
 
+
+def _inspect_upload_source(data: bytes, filename: str):
     clean_name = Path(str(filename or "uploaded.safetensors").replace("\\", "/")).name
     if Path(clean_name).suffix.lower() not in WEIGHT_EXTS:
         raise ValueError("只支持 .safetensors 权重文件")
@@ -47,15 +50,17 @@ def inspect_weight_bytes(data: bytes, *, filename: str = "uploaded.safetensors")
     metadata, keys = call("_read_safetensors_header_bytes", data)
     adapter_type, unsupported = call("_detect_adapter_type", keys, metadata)
     base_payload = call("_uploaded_base_payload", clean_name, len(data), metadata, adapter_type, unsupported)
-    return call(
+    state = {} if unsupported.get("unsupported") else call("_load_safetensors_tensors_bytes", data)
+    payload = call(
         "_inspect_loaded_weight",
         file_name=clean_name,
         metadata=metadata,
         adapter_type=adapter_type,
         unsupported=unsupported,
         base_payload=base_payload,
-        load_state=lambda: call("_load_safetensors_tensors_bytes", data),
+        load_state=lambda: state,
     )
+    return payload, state
 
 
 def _inspect_loaded_weight(
