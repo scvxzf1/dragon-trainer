@@ -152,6 +152,89 @@ def test_batched_adaln_boundaries_and_norm_hooks(device, monkeypatch):
         set_dit_triton_fusion_mode(None)
 
 
+def test_qknorm_rope_ignores_jetfire_weight_marker(monkeypatch):
+    attention = torch.nn.Module()
+    attention.is_selfattn = True
+    attention.qkv_format = "bshd"
+    attention.qkv_proj = torch.nn.Linear(16, 48, bias=False)
+    attention.qkv_proj._jetfire_input_format = "e8m0"
+    attention.q_norm = torch.nn.LayerNorm(8)
+    attention.k_norm = torch.nn.LayerNorm(8)
+    q = torch.randn(1, 3, 2, 8)
+    k = torch.randn_like(q)
+    rope = (torch.ones(3, 4), torch.zeros(3, 4))
+    expected = (q + 1, k + 1)
+    monkeypatch.setattr(eager_fusion, "fused_qknorm_rope_cos_sin", lambda *args, **kwargs: expected)
+    set_dit_triton_fusion_mode("rope")
+    try:
+        actual = eager_fusion.qknorm_rope(attention, q, k, rope)
+        assert actual[0] is expected[0] and actual[1] is expected[1]
+    finally:
+        set_dit_triton_fusion_mode(None)
+
+
+def test_layernorm_and_residual_fusion_allow_other_jetfire_groups(monkeypatch):
+    class DummyBlock:
+        _jetfire_fused_enabled = True
+        fp32_residual = False
+
+    block = DummyBlock()
+    x = torch.randn(1, 1, 2, 2, 8)
+    scale, shift = torch.randn(1, 1, 1, 1, 8), torch.randn(1, 1, 1, 1, 8)
+    norm = torch.nn.LayerNorm(8, elementwise_affine=False)
+    calls = []
+    monkeypatch.setattr(eager_fusion, "fused_layernorm_mod", lambda *args, **kwargs: calls.append("norm") or x)
+    monkeypatch.setattr(eager_fusion, "fused_residual_gate", lambda *args, **kwargs: calls.append("residual") or x)
+    set_dit_triton_fusion_mode("norm")
+    try:
+        torch.testing.assert_close(
+            eager_fusion.layernorm_mod(block, x, norm, scale, shift, flatten=False), x
+        )
+        assert eager_fusion.residual_gate(block, x, x, x) is x
+    finally:
+        set_dit_triton_fusion_mode(None)
+    assert calls == ["norm", "residual"]
+
+
+@pytest.mark.parametrize("jetfire_group", [None, "qkv", "cross"])
+def test_residual_gate_norm_mod_uses_only_relevant_jetfire_group(monkeypatch, jetfire_group):
+    class DummyBlock:
+        _jetfire_fused_enabled = True
+
+        def _gated_residual_add(self, x, gate, branch):
+            return x + gate * branch
+
+    block = DummyBlock()
+    if jetfire_group is not None:
+        setattr(block, f"_jetfire_{jetfire_group}_ok", True)
+    x = torch.randn(1, 1, 2, 2, 8)
+    branch = torch.randn_like(x)
+    gate = torch.randn_like(x)
+    norm = torch.nn.LayerNorm(8, elementwise_affine=False)
+    scale, shift = torch.randn(1, 8), torch.randn(1, 8)
+    calls = []
+
+    def fused(*args, **kwargs):
+        calls.append(True)
+        return args[0] + args[1], args[0]
+
+    monkeypatch.setattr(eager_fusion, "fused_residual_gate_norm_mod", fused)
+    set_dit_triton_fusion_mode("norm")
+    try:
+        result, normalized = eager_fusion.residual_gate_norm_mod(
+            block, x, gate, branch, norm, scale, shift, group="cross", bypass=False
+        )
+    finally:
+        set_dit_triton_fusion_mode(None)
+    if jetfire_group in {"qkv", "cross"}:
+        assert normalized is None
+        torch.testing.assert_close(result, x + gate * branch)
+        assert not calls
+    else:
+        assert normalized is not None
+        assert calls
+
+
 def test_cuda_block_step_time_and_peak_memory_ab():
     if not torch.cuda.is_available():
         pytest.skip("CUDA is unavailable")

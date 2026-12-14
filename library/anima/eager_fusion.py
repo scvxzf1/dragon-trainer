@@ -16,11 +16,7 @@ from library.ops import (
 
 
 def _eager(module: torch.nn.Module, x: torch.Tensor) -> bool:
-    return (
-        not torch.compiler.is_compiling()
-        and not getattr(module, "_jetfire_fused_enabled", False)
-        and not isinstance(x, tuple)
-    )
+    return not torch.compiler.is_compiling() and not isinstance(x, tuple)
 
 
 def _can_modulate(block, x, norm):
@@ -79,7 +75,6 @@ def qknorm_rope(attention, q, k, rope_cos_sin):
     if (
         not torch.compiler.is_compiling()
         and not getattr(attention, "_jetfire_fused_enabled", False)
-        and not hasattr(projection, "_jetfire_input_format")
         and not isinstance(q, tuple)
         and q.ndim == 4
         and k.ndim == 4
