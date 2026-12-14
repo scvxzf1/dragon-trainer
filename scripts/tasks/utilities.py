@@ -452,13 +452,17 @@ def cmd_convert_base(extra):
 
 def cmd_plan_vram(extra):
     """Recommend legality-filtered Top-K training configs for a VRAM budget."""
-    if extra and extra[0] == "--":
-        extra = extra[1:]
-    run([PY, "scripts/plan_vram.py", *extra])
+    from scripts.plan_vram import main as plan_vram_main
+
+    rc = plan_vram_main(extra[1:] if extra[:1] == ["--"] else extra)
+    if rc:
+        raise SystemExit(rc)
 
 
 def cmd_cache_audit(extra):
     """Audit five-family preprocess caches and safely plan/apply non-active sidecar cleanup."""
-    if extra and extra[0] == "--":
-        extra = extra[1:]
-    run([PY, "scripts/cache_audit.py", *extra])
+    from scripts.cache_audit import main as cache_audit_main
+
+    rc = cache_audit_main(extra[1:] if extra[:1] == ["--"] else extra)
+    if rc:
+        raise SystemExit(rc)

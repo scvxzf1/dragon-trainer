@@ -348,3 +348,25 @@ def test_cli_cache_audit_and_tasks_registration(tmp_path: Path):
     plan_payload = json.loads(plan_proc.stdout)
     assert plan_payload["plan_revision"].startswith("cache-v1:")
     assert plan_payload["delete_count"] == 2
+
+    tasks_proc = subprocess.run(
+        [
+            sys.executable,
+            "tasks.py",
+            "cache-audit",
+            "--",
+            "--cache_dir",
+            str(cache),
+            "--model_family",
+            "moss_image",
+            "--moss_te_quantization",
+            "nf4",
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=30,
+    )
+    tasks_payload = json.loads(tasks_proc.stdout)
+    assert tasks_payload["by_status"]["valid_active"]["count"] == 1

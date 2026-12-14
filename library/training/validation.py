@@ -137,6 +137,16 @@ def run_validation(
         clean_memory_on_device(accelerator.device)
 
 
+def is_cmmd_supported_family(args) -> bool:
+    """Return True iff the resolved model family supports CMMD sampling."""
+    family = (
+        resolve_model_family(args)
+        if getattr(args, "model_family", None) is not None
+        else "anima"
+    )
+    return family == "anima"
+
+
 def _try_cmmd_validation(
     trainer,
     *,
@@ -157,11 +167,12 @@ def _try_cmmd_validation(
     args = ctx.args
     accelerator = ctx.accelerator
 
-    if getattr(args, "model_family", None) is not None:
-        family = resolve_model_family(args)
-    else:
-        family = "anima"
-    if family != "anima":
+    if not is_cmmd_supported_family(args):
+        family = (
+            resolve_model_family(args)
+            if getattr(args, "model_family", None) is not None
+            else "anima"
+        )
         logger.info(
             "CMMD validation is Anima-only (model_family=%s); using unbiased FM-MSE validation.",
             family,

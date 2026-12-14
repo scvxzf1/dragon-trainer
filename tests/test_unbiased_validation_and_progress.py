@@ -12,7 +12,12 @@ from aiohttp import web
 
 from library.training.log_dispatch import dispatch_logs
 from library.training.progress import ProgressSink, read_status
-from library.training.validation import _run_fm_validation, run_validation
+from library.training.train_session import is_vae_needed_for_session
+from library.training.validation import (
+    _run_fm_validation,
+    is_cmmd_supported_family,
+    run_validation,
+)
 from web.services import training_service as training_service_mod
 from web.services.training.progress_parser import (
     metric_from_progress_jsonl_event,
@@ -351,3 +356,25 @@ def test_progress_parser_and_training_service_support_fm_mse_val_events(tmp_path
     assert metrics[1]["kind"] == "val"
     assert metrics[1]["val_mode"] == "fm_mse"
     assert metrics[1]["val_loss"] == pytest.approx(0.145)
+
+
+def test_cmmd_family_guard_skips_vae_load_for_non_anima():
+    assert is_cmmd_supported_family(SimpleNamespace()) is True
+    assert is_cmmd_supported_family(SimpleNamespace(model_family="anima")) is True
+    dummy_val = object()
+    assert is_vae_needed_for_session(
+        SimpleNamespace(model_family="anima", use_cmmd=True),
+        cache_latents=True,
+        sampling_enabled=False,
+        val_dataset_group=dummy_val,
+    ) is True
+
+    for family in ("krea2_raw", "z_image", "qwen_image_2_1", "moss_image"):
+        args = SimpleNamespace(model_family=family, use_cmmd=True)
+        assert is_cmmd_supported_family(args) is False
+        assert is_vae_needed_for_session(
+            args,
+            cache_latents=True,
+            sampling_enabled=False,
+            val_dataset_group=dummy_val,
+        ) is False

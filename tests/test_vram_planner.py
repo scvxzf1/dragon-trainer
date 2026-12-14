@@ -142,6 +142,28 @@ def test_cli_plan_vram_json_and_tasks_registration():
     assert payload["model_family"] == "krea2_raw"
     assert len(payload["recommendations"]) >= 1
 
+    tasks_proc = subprocess.run(
+        [
+            sys.executable,
+            "tasks.py",
+            "plan-vram",
+            "--",
+            "--model_family",
+            "krea2_raw",
+            "--vram_gb",
+            "20",
+            "--sm",
+            "8.6",
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=30,
+    )
+    tasks_payload = json.loads(tasks_proc.stdout)
+    assert tasks_payload["model_family"] == "krea2_raw"
+
 
 def test_web_vram_plan_route_contracts():
     async def exercise():

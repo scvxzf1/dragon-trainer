@@ -41,6 +41,7 @@ from library.training.precision_policy import (
     resolve_mixed_precision,
     resolve_vae_dtype,
 )
+from library.training.validation import is_cmmd_supported_family
 from library.training.adaptive_runtime.resume_runtime import startup_log
 from library.training.adaptive_runtime.training_runtime import notify as adaptive_notify, validate_entry
 from library.training.progress import ProgressSink, run_scope
@@ -108,6 +109,22 @@ def verify_resume_cursor(
             decision.code,
             decision.message,
         )
+
+
+def is_vae_needed_for_session(
+    args,
+    *,
+    cache_latents: bool,
+    sampling_enabled: bool,
+    val_dataset_group,
+) -> bool:
+    """Return True iff the training session must load the VAE weights."""
+    cmmd_validation = (
+        val_dataset_group is not None
+        and bool(getattr(args, "use_cmmd", True))
+        and is_cmmd_supported_family(args)
+    )
+    return (not cache_latents) or sampling_enabled or cmmd_validation
 
 
 def run_training_session(trainer, args) -> None:
@@ -290,14 +307,14 @@ def _run_training_session(trainer, args) -> None:
 
     # CMMD validation generates samples and decodes them through the VAE
     # (see library/training/validation.py). It reads cached TE outputs, so
-    # it needs the VAE but not the text encoder.
-    cmmd_validation = val_dataset_group is not None and getattr(
-        args, "use_cmmd", True
+    # it needs the VAE but not the text encoder. Non-Anima families skip CMMD
+    # and run FM-MSE directly on cached latents, so they never need the VAE.
+    vae_needed = is_vae_needed_for_session(
+        args,
+        cache_latents=cache_latents,
+        sampling_enabled=sampling_enabled,
+        val_dataset_group=val_dataset_group,
     )
-    # VAE: needed only to live-encode (caching off), to decode training
-    # samples, or to decode CMMD validation samples. With caching on the
-    # cache is guaranteed complete above, so no encode pass is required.
-    vae_needed = (not cache_latents) or sampling_enabled or cmmd_validation
 
     # Qwen3 TE: needed only to live-encode (caching off), to encode active
     # sample prompts, or when the text encoder itself is being trained.
