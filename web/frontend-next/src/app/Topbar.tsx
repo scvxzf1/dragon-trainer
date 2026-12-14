@@ -1,4 +1,4 @@
-import { NavLink } from "react-router-dom";
+import { matchPath, NavLink, useLocation } from "react-router-dom";
 import { Layers3, Sun, Moon, Menu, PanelLeft, PanelTop, Wrench } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Button } from "../components/ui/Button";
@@ -165,6 +165,26 @@ function SidebarResizer() {
   );
 }
 
+function AuxiliaryTools({ sidebar, onNavigate }: { sidebar: boolean; onNavigate: () => void }) {
+  const { pathname } = useLocation();
+  const details = useRef<HTMLDetailsElement>(null);
+  useLayoutEffect(() => {
+    if (details.current) details.current.open = sidebar && toolLinks.some(([path]) => matchPath({ path, end: false }, pathname));
+  }, [pathname, sidebar]);
+
+  return <details ref={details}>
+    <summary aria-label="辅助工具" title="辅助工具"><Wrench size={16} aria-hidden="true" /><span>辅助工具</span></summary>
+    <div className="nav-aux-links">
+      {toolLinks.map(([to, label, Icon]) => (
+        <NavLink key={to} to={to} aria-label={label} title={label} onClick={onNavigate}
+          style={({ isActive }) => isActive ? { color: "var(--accent)", background: "var(--accent-soft)", fontWeight: 600 } : undefined}>
+          <Icon size={16} aria-hidden="true" /><span>{label}</span>
+        </NavLink>
+      ))}
+    </div>
+  </details>;
+}
+
 export function Topbar() {
   const [expanded, setExpanded] = useState(false);
   const { theme, setTheme, navigationLayout, setNavigationLayout } = useAppearance();
@@ -209,16 +229,7 @@ export function Topbar() {
       </nav>
       <div className="nav-footer">
         <GuideEntry />
-        <details>
-          <summary aria-label="辅助工具" title="辅助工具"><Wrench size={16} aria-hidden="true" /><span>辅助工具</span></summary>
-          <div className="nav-aux-links">
-            {toolLinks.map(([to, label, Icon]) => (
-              <NavLink key={to} to={to} aria-label={label} title={label} onClick={() => setExpanded(false)}>
-                <Icon size={16} aria-hidden="true" /><span>{label}</span>
-              </NavLink>
-            ))}
-          </div>
-        </details>
+        <AuxiliaryTools sidebar={navigationLayout === "sidebar"} onNavigate={() => setExpanded(false)} />
         <div className="nav-appearance-controls">
           <Button
             variant="ghost"
