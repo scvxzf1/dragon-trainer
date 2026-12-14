@@ -143,7 +143,7 @@ class ImageTestService:
                 )
                 await arbiter.bind_pid(lease.lease_id, getattr(self.process, "pid", None))
                 self._gpu_lease_id = lease.lease_id
-            except Exception:
+            except BaseException:
                 self._gpu_lease_id = None
                 await arbiter.release(lease.lease_id)
                 raise
