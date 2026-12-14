@@ -448,3 +448,10 @@ def cmd_convert_base(extra):
     if extra and extra[0] == "--":
         extra = extra[1:]
     run([PY, "scripts/quantization/convert_base_model.py", *extra])
+
+
+def cmd_plan_vram(extra):
+    """Recommend legality-filtered Top-K training configs for a VRAM budget."""
+    if extra and extra[0] == "--":
+        extra = extra[1:]
+    run([PY, "scripts/plan_vram.py", *extra])
