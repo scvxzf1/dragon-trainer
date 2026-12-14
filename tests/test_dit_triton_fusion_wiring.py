@@ -178,8 +178,12 @@ def test_z_image_skips_pack_when_block_swap_is_active(monkeypatch, swap_marker):
             self.feed_forward = FakeFeedForward()
             self.attention = FakeAttention()
 
+    class FakeModel:
+        def modules(self):
+            return [block]
+
     block = FakeBlock()
-    model = SimpleNamespace(modules=lambda: [block])
+    model = FakeModel()
     setattr(model, swap_marker, 1 if swap_marker == "blocks_to_swap" else object())
     monkeypatch.setattr(eager_fusion, "ZImageTransformerBlock", FakeBlock)
     monkeypatch.setattr(eager_fusion, "FeedForward", FakeFeedForward)
@@ -270,7 +274,7 @@ def test_qwen_runner_installs_fusion_after_lora(monkeypatch, mode):
 
     dit = QwenImage21Transformer2DModel(
         num_layers=1, attention_head_dim=16, num_attention_heads=4, axes_dims_rope=(4, 6, 6),
-    )
+    ).to(dtype=torch.bfloat16)
     original_mlp = dit.transformer_blocks[0].img_mlp
     adapter = object()
 
@@ -282,7 +286,7 @@ def test_qwen_runner_installs_fusion_after_lora(monkeypatch, mode):
     monkeypatch.setattr(qwen_runner, "_load_plain_lora", attach_lora)
     ops.configure_dit_triton_fusion(mode)
     loaded, network = qwen_runner.load_qwen_image_2_1_dit_for_inference(
-        SimpleNamespace(dit="dit"), torch.device("cpu"), torch.float32
+        SimpleNamespace(dit="dit"), torch.device("cpu"), torch.bfloat16
     )
 
     assert loaded is dit
@@ -291,8 +295,13 @@ def test_qwen_runner_installs_fusion_after_lora(monkeypatch, mode):
         assert isinstance(loaded.transformer_blocks[0].img_mlp, FrozenQwenImage21SwiGLU)
     else:
         assert loaded.transformer_blocks[0].img_mlp is original_mlp
-    latent = forward_for_loss(loaded, torch.randn(1, 64, 2, 4), torch.randn(1, 6, 4096),
-                              torch.ones(1, 6, dtype=torch.bool), torch.tensor([0.5]))
+    latent = forward_for_loss(
+        loaded,
+        torch.randn(1, 64, 2, 4, dtype=torch.bfloat16),
+        torch.randn(1, 6, 4096, dtype=torch.bfloat16),
+        torch.ones(1, 6, dtype=torch.bool),
+        torch.tensor([0.5]),
+    )
     assert torch.isfinite(latent).all()
 
 
