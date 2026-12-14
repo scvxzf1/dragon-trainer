@@ -4,7 +4,7 @@ import { formatBytes } from "../data-management/format";
 import type { WeightCandidate, WeightSourceValue } from "./api";
 
 export const candidateSource = (item: WeightCandidate): WeightSourceValue => ({
-  path: item.abs_path || item.file, file: null, taskId: item.task_id, name: item.name,
+  path: item.abs_path || item.file, file: null, taskId: item.task_id || item.taskId, name: item.name,
 });
 
 function scopeName(item: WeightCandidate) {

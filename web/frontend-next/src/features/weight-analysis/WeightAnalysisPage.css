@@ -51,6 +51,12 @@
 .weight-guide article p { margin: 0; color: var(--muted); font-size: 13px; }
 .weight-summary { margin: 20px 0; }
 .weight-summary h3 { margin-bottom: 10px; }
+.weight-adapter { border-left: 3px solid var(--accent); background: var(--surface-subtle); padding: 12px; margin-top: 12px; font-size: 13px; }
+.weight-adapter caption { text-align: left; padding: 8px; }
+.weight-block-check { display: inline-flex; gap: 5px; align-items: center; white-space: nowrap; margin-right: 8px; cursor: pointer; }
+.weight-view-tabs details > summary { cursor: pointer; }
+.weight-view-tabs .tool-table td:has(details) { white-space: normal; min-width: 135px; }
+.weight-analysis-page fieldset { border: 1px solid var(--line); padding: 14px; min-width: 0; }
 .weight-comparison { margin: 20px 0; }
 .weight-comparison h3 { margin: 16px 0 8px; }
 .weight-export { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }

@@ -4,10 +4,7 @@ import { QueryFeedback } from "../../components/QueryFeedback";
 import { fetchWeightCandidates } from "./api";
 import { useWeightAnalysis } from "./useWeightAnalysis";
 import { RecentWeights, WeightSource } from "./WeightSource";
-import { WeightResultSummary } from "./WeightResultSummary";
-import { WeightComparison } from "./WeightComparison";
 import { WeightViews } from "./WeightViews";
-import { WeightExportButton } from "./WeightExportButton";
 import "../tools.css";
 import "./WeightAnalysisPage.css";
 
@@ -23,7 +20,7 @@ function WeightGuide() {
 }
 
 export function WeightAnalysisPage() {
-  const { first, second, compare, analysis, analyze, changeFirst, changeSecond, toggle, swap } = useWeightAnalysis();
+  const { first, second, compare, spectral, setSpectral, analysis, analyze, changeFirst, changeSecond, toggle, swap } = useWeightAnalysis();
   const { result, other, comparison, errorA, errorB, error, pending } = analysis;
   const candidates = useQuery({ queryKey: ["weight-analysis", "weights"], queryFn: ({ signal }) => fetchWeightCandidates(signal), retry: false });
   const options = { candidates: candidates.data?.weights ?? [], truncated: candidates.data?.truncated };
@@ -40,6 +37,7 @@ export function WeightAnalysisPage() {
           {compare && <WeightSource label="权重 B" source={second} {...options} onChange={changeSecond} />}
           <div className="tool-row weight-actions" data-guide={!result && !other ? "weight-results" : undefined}>
             <label><input type="checkbox" checked={compare} onChange={event => toggle(event.target.checked)} /> A/B 对比</label>
+            <label><input type="checkbox" checked={spectral} onChange={event => setSpectral(event.target.checked)} /> 深度谱分析 (QR+SVD)</label>
             {compare && <button type="button" onClick={swap}>⇅ 交换 A/B</button>}
             <button type="submit" disabled={!first.path.trim() || (compare && !second.path.trim())}><Search size={16} />{pending ? "分析中，重新分析" : "开始分析"}</button>
           </div>
@@ -53,12 +51,7 @@ export function WeightAnalysisPage() {
     </form>
     {pending && <p role="status">正在分析权重…</p>}
     {!pending && !result && !other && <WeightGuide />}
-    {(result || other) && <section className="tool-section" data-guide="weight-results">
-      <div className="tool-section-head"><h2>分析结果</h2><WeightExportButton primary={result} comparison={other} compareResult={comparison} /></div>
-      {comparison && <WeightComparison data={comparison} />}
-      {!comparison && result && <WeightResultSummary result={result} label="权重 A" />}
-      {!comparison && other && <WeightResultSummary result={other} label="权重 B" />}
-      <WeightViews primary={result ?? other} comparison={result ? other : undefined} diff={comparison} primaryLabel={compare ? result ? "权重 A" : "权重 B" : "区块 × 组件"} />
-    </section>}
+    {(result || other) && <WeightViews result={result} other={other} diff={comparison}
+      taskA={first.taskId} taskB={second.taskId} compare={compare} />}
   </main>;
 }
