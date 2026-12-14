@@ -68,13 +68,14 @@ def _denoise_group(anima, group_args, contexts, gen_settings, pending_decodes):
 def _denoise_batch(anima, prompt_args, prompt_keys, prepared_contexts, gen_settings, batch_size):
     groups = []
     for index, item in enumerate(prompt_args):
+        flow_shift = getattr(item, "flow_shift", None)
         key = (
             item.prompt,
             getattr(item, "negative_prompt", ""),
             tuple(item.image_size),
             int(item.infer_steps),
             float(item.guidance_scale),
-            float(getattr(item, "flow_shift", 0.0)),
+            None if flow_shift is None else float(flow_shift),
             str(getattr(item, "sampler", "")),
         )
         if groups and groups[-1][0] == key and len(groups[-1][1]) < batch_size:
