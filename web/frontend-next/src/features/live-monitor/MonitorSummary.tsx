@@ -1,6 +1,7 @@
 import { finiteNumber, formatLearningRate, formatLoss, formatStep } from "../../components/trainingNumbers";
 import type { GpuInfo, TrainingStatus } from "./api";
 import { isTrainingMetric } from "../../components/metricSemantics";
+import { validationLossSample } from "../../components/metricSeries";
 import { Activity, Cpu } from "lucide-react";
 
 const RUNNING_STATES = new Set(["running", "training", "compiling", "caching", "saving"]);
@@ -51,6 +52,7 @@ export function MonitorSummary({ status }: { status: TrainingStatus }) {
   const progress = status.latest_progress || {};
   const latest = status.latest_metric || {};
   const metric = isTrainingMetric(latest) ? latest : {};
+  const validation = validationLossSample(latest);
   const system = status.latest_system || {};
   const step = finiteNumber(progress.current) ?? finiteNumber(metric.step);
   const total = finiteNumber(progress.total) ?? finiteNumber(metric.total);
@@ -66,6 +68,7 @@ export function MonitorSummary({ status }: { status: TrainingStatus }) {
     ["最近采样速度", String(progress.rate || metric.rate || "未记录")],
     ["采样最高温度", quantity(system.gpu_temp, "°C")],
   ];
+  if (validation) fields.push(["验证 Loss", [formatLoss(validation.loss), validation.mode].filter(Boolean).join(" · ")]);
   return <div className="monitor-telemetry-banner">
     <section className="monitor-progress-card" aria-label="任务进度">
       <div className="monitor-progress-heading">

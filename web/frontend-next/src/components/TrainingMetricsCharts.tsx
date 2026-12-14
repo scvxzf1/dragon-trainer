@@ -1,23 +1,35 @@
 import { useState } from "react";
 import { MetricsChart } from "./MetricsChart";
 import { CombinedTrainingChart } from "./CombinedTrainingChart";
-import { metricSeries } from "./metricSeries";
+import { metricSeries, validationLossSummary } from "./metricSeries";
 import { isTrainingMetric } from "./metricSemantics";
-import { finiteNumber } from "./trainingNumbers";
+import { finiteNumber, formatLoss } from "./trainingNumbers";
 import "./TrainingMetricsCharts.css";
 
 const METRIC_OPTIONS = [
   { key: "loss", label: "Loss 趋势" },
   { key: "lr", label: "学习率趋势" },
   { key: "cmmd", label: "验证 CMMD" },
+  { key: "val_loss", label: "验证 Loss" },
+  { key: "val_divergence", label: "验证偏移" },
 ] as const;
+
+function validationValues({ latest, best }: NonNullable<ReturnType<typeof validationLossSummary>>) {
+  const describe = ({ loss, step, mode }: typeof latest) =>
+    `${formatLoss(loss)}${step === undefined ? "" : ` @ step ${step}`}${mode ? ` · ${mode}` : ""}`;
+  return [`最新验证 Loss: ${describe(latest)}`, `最佳验证 Loss: ${describe(best)}`];
+}
 
 export function TrainingMetricsCharts({ points, total }: { points: Record<string, unknown>[]; total?: number }) {
   const trainingPoints = points.filter(isTrainingMetric);
   const hasLearningRate = metricSeries(trainingPoints, "lr", 0, 0, false).data.length > 0;
-  const availableMetrics = METRIC_OPTIONS.filter(({ key }) => key === "loss"
-    || key === "lr" && hasLearningRate
-    || key === "cmmd" && points.some((point) => finiteNumber(point.cmmd) !== undefined));
+  const validation = validationLossSummary(points);
+  const availableMetrics = METRIC_OPTIONS.filter(({ key }) => {
+    if (key === "loss") return true;
+    if (key === "lr") return hasLearningRate;
+    if (key === "val_loss") return !!validation;
+    return points.some((point) => finiteNumber(point[key]) !== undefined);
+  });
   const [hiddenMetrics, setHiddenMetrics] = useState<Set<string>>(() => new Set());
   const [hiddenValues, setHiddenValues] = useState<Set<string>>(() => new Set());
   const visibleMetrics = availableMetrics.filter(({ key }) => !hiddenMetrics.has(key));
@@ -41,6 +53,7 @@ export function TrainingMetricsCharts({ points, total }: { points: Record<string
     const value = key === "lr" ? data.at(-1)![1].toExponential(3) : data.at(-1)![1].toPrecision(4);
     return [`最新 ${label}: ${value}`];
   });
+  if (validation) latestValues.push(...validationValues(validation));
   return <>
     <div className="training-metric-controls">
     <div className="training-metric-visibility" role="group" aria-label="训练曲线显隐">
@@ -63,8 +76,8 @@ export function TrainingMetricsCharts({ points, total }: { points: Record<string
     <CombinedTrainingChart points={points} total={total}
       visible={[!hiddenMetrics.has("loss"), hasLearningRate && !hiddenMetrics.has("lr")]}
       values={[!hiddenValues.has("loss"), !hiddenValues.has("lr")]} />
-    {availableMetrics.some(({ key }) => key === "cmmd")
-      ? <MetricsChart points={points} total={total} metric="cmmd" label="验证 CMMD" hidden={hiddenMetrics.has("cmmd")} /> : null}
+    {availableMetrics.filter(({ key }) => key !== "loss" && key !== "lr").map(({ key, label }) =>
+      <MetricsChart key={key} points={points} total={total} metric={key} label={label} hidden={hiddenMetrics.has(key)} />)}
     {!visibleMetrics.length ? <p className="training-metrics-empty">已隐藏所有训练曲线</p> : null}
   </>;
 }

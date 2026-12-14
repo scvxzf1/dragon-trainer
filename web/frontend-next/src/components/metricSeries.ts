@@ -1,6 +1,26 @@
 import { finiteNumber } from "./trainingNumbers";
 import { isTrainingMetric } from "./metricSemantics";
 
+export function validationLossSample(point: Record<string, unknown>) {
+  const loss = finiteNumber(point.val_loss);
+  if (loss === undefined) return undefined;
+  const step = finiteNumber(point.step ?? point.current);
+  const mode = typeof point.val_mode === "string" ? point.val_mode.trim() : "";
+  return { loss, step: step !== undefined && step >= 0 && Number.isSafeInteger(step) ? step : undefined, mode };
+}
+
+export function validationLossSummary(points: Record<string, unknown>[]) {
+  let latest: ReturnType<typeof validationLossSample>;
+  let best: ReturnType<typeof validationLossSample>;
+  for (const point of points) {
+    const sample = validationLossSample(point);
+    if (!sample) continue;
+    latest = sample;
+    if (!best || sample.loss < best.loss) best = sample;
+  }
+  return latest && best ? { latest, best } : undefined;
+}
+
 export function metricSeries(points: Record<string, unknown>[], metric: string, limit: number, smoothing: number, timeAxis: boolean) {
   const window = limit ? points.slice(-limit) : points;
   const offset = points.length - window.length;

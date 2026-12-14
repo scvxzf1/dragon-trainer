@@ -5,6 +5,42 @@ import { renderInApp } from "../../test/renderInApp";
 import type { HistoryTaskSummary } from "./api";
 import { HistoryOverview } from "./HistoryOverview";
 
+describe("history validation summary", () => {
+  afterEach(cleanup);
+
+  it("shows the latest and best validation loss without changing training loss or step", () => {
+    renderInApp(<HistoryOverview detail={{ task: { job: "training", state: "idle" }, metrics: [
+      { step: 8, loss: 0.5 },
+      { kind: "val", step: 10, loss: 0.4, val_loss: 0.4 },
+      { ev: "val", step: 20, loss: 0, val_loss: 0, val_mode: "fm_mse" },
+      { kind: "val", step: 30, loss: 0.25, val_loss: 0.25, val_mode: "fm_mse" },
+      { kind: "val", step: 40, loss: 0.1, cmmd: 0.1, val_mode: "cmmd" },
+    ] }} />);
+    const stats = screen.getByLabelText("训练摘要");
+    const label = screen.getByText("验证 Loss（最佳 @ step 20）");
+    expect(stats).toContainElement(label);
+    expect(label).toHaveTextContent("fm_mse");
+    expect(label.nextElementSibling).toHaveTextContent("最新 0.2500 · 最佳 0.0000");
+    expect(screen.getByText("末次有效 Loss").nextElementSibling).toHaveTextContent("0.5000");
+    expect(screen.getByText("最后步数").nextElementSibling).toHaveTextContent(/^8$/);
+  });
+
+  it("omits missing validation metadata instead of inventing a step or mode", () => {
+    renderInApp(<HistoryOverview detail={{ task: { job: "training" }, metrics: [{ val_loss: 0.3 }] }} />);
+    expect(screen.getByText("验证 Loss").nextElementSibling).toHaveTextContent("最新 0.3000 · 最佳 0.3000");
+    expect(screen.getByLabelText("训练摘要")).not.toHaveTextContent(/@ step|fm_mse/);
+  });
+
+  it("retains the three original stats without a finite validation loss", () => {
+    renderInApp(<HistoryOverview detail={{ task: { job: "training" }, metrics: [
+      { kind: "val", val_loss: NaN, val_divergence: 0, val_mode: "fm_mse" },
+    ] }} />);
+    const stats = screen.getByLabelText("训练摘要");
+    expect(stats.children).toHaveLength(3);
+    expect(stats).not.toHaveTextContent(/验证 Loss|fm_mse/);
+  });
+});
+
 describe("history overview checkpoint source", () => {
   afterEach(cleanup);
 

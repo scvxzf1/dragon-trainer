@@ -19,6 +19,7 @@ export function HistoryOverview({ detail, onViewChange, onMonitor }: {
   const task = detail.task;
   const training = task?.job === "training";
   const summary = historySummary(task, detail.metrics);
+  const validation = summary.validation;
   const { stepTarget } = overviewProgress(detail);
   const outcomeSummaryBits = [
     task?.finished_at_text ? `结束于 ${task.finished_at_text}` : "",
@@ -37,6 +38,12 @@ export function HistoryOverview({ detail, onViewChange, onMonitor }: {
       <div><dt>{task?.state === "running" ? "最新 Loss" : "末次有效 Loss"}</dt><dd>{formatLoss(summary.loss)}</dd></div>
       <div><dt>{stepTarget ? "实际 / 目标步数" : "最后步数"}</dt><dd>{formatStep(summary.step)}{stepTarget ? ` / ${stepTarget}` : ""}</dd></div>
       <div><dt>运行时长</dt><dd>{formatDuration(task?.started_at, task?.finished_at)}</dd></div>
+      {validation && <div>
+        <dt>验证 Loss{validation.best.step !== undefined ? `（最佳 @ step ${validation.best.step}）` : ""}
+          {validation.latest.mode && <span> · {validation.latest.mode}</span>}
+        </dt>
+        <dd>最新 {formatLoss(validation.latest.loss)} · 最佳 {formatLoss(validation.best.loss)}</dd>
+      </div>}
     </dl> : task?.job === "preprocess" ? <section className="history-overview-section">
       <h2>预处理结果</h2>
       <OverviewInfo rows={[
