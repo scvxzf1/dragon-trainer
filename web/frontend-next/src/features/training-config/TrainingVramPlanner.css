@@ -1,0 +1,101 @@
+.training-config-page .training-command-bar:has(> .training-vram-command) {
+  flex-wrap: wrap;
+}
+
+.vram-backdrop .command-dialog {
+  width: min(1120px, 100%);
+}
+
+.vram-planner,
+.vram-hardware,
+.vram-cards,
+.vram-diff {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+}
+
+.vram-planner {
+  font-size: 13px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+
+.vram-planner :is(p, h3, dl, dd, fieldset) {
+  margin: 0;
+}
+
+.vram-planner fieldset,
+.vram-planner label,
+.vram-card header,
+.vram-diff > div {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.vram-planner fieldset {
+  gap: 12px 20px;
+  border: 0;
+  padding: 0;
+}
+
+.vram-planner input[type="number"] { width: 148px; }
+.vram-planner input[type="checkbox"] { accent-color: var(--accent); }
+.vram-planner summary { cursor: pointer; color: var(--accent-hover); }
+.vram-planner details p { margin-top: 6px; }
+
+.vram-hardware,
+.vram-card {
+  padding: 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+}
+
+.vram-hardware { background: var(--surface-subtle); }
+.vram-cards { grid-template-columns: repeat(auto-fit, minmax(min(100%, 310px), 1fr)); }
+
+.vram-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.vram-card h3 { font-size: 15px; }
+.vram-card button { margin-top: auto; }
+.vram-card[data-fits="false"] { border-color: var(--warning-line); }
+.vram-tier {
+  padding: 2px 8px;
+  border-radius: 6px;
+  font-weight: 600;
+  background: var(--accent-soft);
+  color: var(--accent-hover);
+}
+
+.vram-card[data-fits="false"] .vram-tier,
+.vram-warning {
+  background: var(--warning-soft);
+  color: var(--ink);
+}
+
+.vram-metrics {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(80px, 1fr));
+  gap: 8px;
+}
+
+.vram-metrics dt { color: var(--muted); font-size: 12px; }
+.vram-metrics dd { font-size: 15px; font-weight: 650; }
+.vram-diff { gap: 4px; }
+.vram-diff > div {
+  justify-content: space-between;
+  padding-top: 4px;
+  border-top: 1px solid var(--line);
+  font-size: 12px;
+}
+
+.vram-diff span { color: var(--muted); }
+.vram-diff b { color: var(--ink); }
