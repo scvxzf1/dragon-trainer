@@ -78,6 +78,25 @@ def _observe(monkeypatch):
     return calls
 
 
+class _ProjectionStub(nn.Module):
+    def __init__(self, layer, *, jetfire=False):
+        super().__init__()
+        self.layer = layer
+        if jetfire:
+            self._jetfire_base_forward = layer.forward
+
+    @property
+    def weight(self):
+        return self.layer.weight
+
+    @property
+    def bias(self):
+        return self.layer.bias
+
+    def forward(self, hidden):
+        return self.layer(hidden)
+
+
 def _compare(actual, expected, *, bf16):
     errors = []
     for result, reference in zip(actual, expected, strict=True):
@@ -240,8 +259,39 @@ def test_pack_skips_trainable_custom_and_quantized_projections():
     assert eager_fusion.install_krea2_packed_projections(block) == 0
     block = _tiny()
     block.mlp.up = nn.Identity()
-    assert eager_fusion.for_block(block) is None
+    assert eager_fusion.for_block(block) is not None
+    assert eager_fusion.install_krea2_packed_projections(block) == 1
+    assert eager_fusion.for_block(block).gate_up is None
+
+
+def test_quantized_projections_keep_activation_fusions(monkeypatch):
+    block = _tiny()
+    for owner, names in (
+        (block.attn, ("wq", "wk", "wv", "gate", "wo")),
+        (block.mlp, ("gate", "up", "down")),
+    ):
+        for name in names:
+            layer = getattr(owner, name)
+            setattr(owner, name, _ProjectionStub(layer, jetfire=name == "wq"))
+
+    ops.set_dit_triton_fusion_mode("auto")
+    fusion = eager_fusion.for_block(block)
+    assert fusion is not None
+    assert fusion.norm and fusion.act and fusion.rope
     assert eager_fusion.install_krea2_packed_projections(block) == 0
+
+    calls = _observe(monkeypatch)
+    hidden, vec, freqs = _inputs(block)
+    result = block(hidden, vec, freqs)
+    assert torch.isfinite(result).all()
+    assert calls["fused_residual_gate_norm_mod"] == 1
+
+
+def test_jetfire_fused_projections_disable_activation_fusion():
+    block = _tiny()
+    block.attn._jetfire_fused_enabled = True
+    ops.set_dit_triton_fusion_mode("auto")
+    assert eager_fusion.for_block(block) is None
 
 
 def test_auto_install_after_lora_in_dit_loop():
