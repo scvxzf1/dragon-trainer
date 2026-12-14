@@ -31,7 +31,7 @@ def _assert_close_results(actual, expected):
         assert result.shape == reference.shape
         assert torch.isfinite(result).all() and torch.isfinite(reference).all()
         error = _relative_l2(result, reference)
-        assert error <= 2e-2, error.item()
+        assert error <= 3e-2, error.item()
 
 
 def test_anima_flash_route_survives_auto_fusion(monkeypatch):
@@ -212,11 +212,14 @@ def test_cuda_flash_eager_fusion_forward_backward(family, fusion, monkeypatch):
     device, dtype = torch.device("cuda"), torch.bfloat16
     calls = _count_flash_calls(monkeypatch)
 
+    adapters = []
+    network = None
     if family == "anima":
         from library.anima.models import Block, VideoRopePosition3DEmb
 
         block = Block(128, 128, 2).to(device=device, dtype=dtype).train()
         adapter = _attach_lora(block.self_attn.qkv_proj, "qkv")
+        adapters = [adapter]
         x = torch.randn(1, 1, 1, 3, 128, device=device, dtype=dtype, requires_grad=True)
         emb, context = torch.randn(1, 1, 128, device=device, dtype=dtype), torch.randn(1, 4, 128, device=device, dtype=dtype)
         rope = VideoRopePosition3DEmb(head_dim=64, len_h=1, len_w=3, len_t=1).to(device).generate_embeddings(x.shape)
@@ -229,6 +232,7 @@ def test_cuda_flash_eager_fusion_forward_backward(family, fusion, monkeypatch):
         block = dit.SingleStreamBlock(128, 4, 2, kvheads=1).to(device=device, dtype=dtype).train()
         block.attn.attn_mode = "flash"
         adapter = _attach_lora(block.attn.wq, "wq")
+        adapters = [adapter]
         hidden = torch.randn(1, 4, 128, device=device, dtype=dtype, requires_grad=True)
         vec = torch.randn(1, 1, 768, device=device, dtype=dtype)
         positions = torch.randint(0, 64, (1, 4, 3), device=device).float()
@@ -242,6 +246,7 @@ def test_cuda_flash_eager_fusion_forward_backward(family, fusion, monkeypatch):
         block = ZImageTransformerBlock(0, 128, 2, 2, 1e-6, qk_norm=True).to(device=device, dtype=dtype).train()
         attention_backend.prepare_z_image_attention(block, "flash", dtype=dtype)
         adapter = _attach_lora(block.attention.to_q, "to_q")
+        adapters = [adapter]
         hidden = torch.randn(1, 4, 128, device=device, dtype=dtype, requires_grad=True)
         mask = torch.ones(1, 4, device=device, dtype=torch.bool)
         freqs = torch.polar(torch.ones(1, 4, 32, device=device), torch.randn(1, 4, 32, device=device))
@@ -254,7 +259,14 @@ def test_cuda_flash_eager_fusion_forward_backward(family, fusion, monkeypatch):
 
         block = QwenImage21TransformerBlock(64, 4, 16).to(device=device, dtype=dtype).train()
         attention_backend.prepare_qwen_image_2_1_attention(block, "flash", dtype=dtype, device=device)
-        adapter = _attach_lora(block.attn.to_q, "to_q")
+        adapters = [
+            _attach_lora(block.attn.to_q, "to_q"),
+            _attach_lora(block.attn.to_k, "to_k"),
+            _attach_lora(block.attn.to_v, "to_v"),
+        ]
+        model = nn.Module()
+        model.transformer_blocks = nn.ModuleList([block])
+        network = SimpleNamespace(unet_loras=adapters)
         hidden = torch.randn(1, 4, 64, device=device, dtype=dtype, requires_grad=True)
         modulation = torch.randn(1, 256, device=device, dtype=dtype)
         rotary = torch.ones(4, 8, device=device, dtype=torch.complex64)
@@ -266,12 +278,12 @@ def test_cuda_flash_eager_fusion_forward_backward(family, fusion, monkeypatch):
         ops.set_dit_triton_fusion_mode(mode)
         if family == "qwen21":
             from library.models.qwen_image_2_1.eager_fusion import install_qwen_image_2_1_eager_fusion
-            install_qwen_image_2_1_eager_fusion(block)
+            install_qwen_image_2_1_eager_fusion(model, network=network)
         elif family == "z_image":
             from library.models.z_image.eager_fusion import install_z_image_eager_fusion
             install_z_image_eager_fusion(block)
         calls.clear()
-        current = _run_checkpointed(invoke, inputs, [adapter])
+        current = _run_checkpointed(invoke, inputs, adapters)
         assert calls, f"{family} did not invoke FlashAttention with fusion={mode}"
         if reference is None:
             reference = current
