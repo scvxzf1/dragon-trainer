@@ -6,6 +6,7 @@ import math
 from typing import Any, Iterable, Mapping
 
 from web.services.weight_analysis.constants import TOP_LAYER_LIMIT
+from web.services.weight_analysis.spectral import spectral_summary
 from web.services.weight_analysis.topology import resolve_topology
 
 
@@ -68,6 +69,7 @@ def _summary(
         "global_fro_norm": math.sqrt(total_energy),
         "mean_rms": sum(layer["rms"] for layer in layers) / len(layers) if layers else 0.0,
         "rank_summary": _distribution(layers, "rank"),
+        "spectral_summary": spectral_summary(layers),
         "alpha_summary": _distribution(layers, "alpha"),
         "heuristic_supported": topology.heuristic_supported,
         "depth_profile": profile,

@@ -78,7 +78,19 @@ ANIMA_SELECTIVE_PRESETS = {
     },
 }
 
-_ANIMA_SELECTIVE_BLOCK_SET = frozenset(ANIMA_SELECTIVE_BLOCKS)
+_ANIMA_MAX_SUPPORTED_BLOCKS = 40
+
+
+def blocks_for_anima_depth(num_blocks: int = 28) -> tuple[str, ...]:
+    if type(num_blocks) is not int or not 1 <= num_blocks <= _ANIMA_MAX_SUPPORTED_BLOCKS:
+        raise ValueError(f"num_blocks must be between 1 and {_ANIMA_MAX_SUPPORTED_BLOCKS}")
+    return tuple(f"block_{index}" for index in range(num_blocks))
+
+
+_ANIMA_SUPPORTED_BLOCKS = (
+    *blocks_for_anima_depth(_ANIMA_MAX_SUPPORTED_BLOCKS), *ANIMA_LLM_ADAPTER_BLOCKS, *ANIMA_SPECIAL_BLOCKS,
+)
+_ANIMA_SELECTIVE_BLOCK_SET = frozenset(_ANIMA_SUPPORTED_BLOCKS)
 _ANIMA_SELECTIVE_PRESET_IDS = frozenset(ANIMA_SELECTIVE_PRESETS.keys())
 _ANIMA_LLM_ADAPTER_BLOCK_RE = re.compile(r"(?:^|_)llm_adapter_blocks_(\d+)_")
 _ANIMA_MAIN_BLOCK_RE = re.compile(r"(?:^|_)blocks_(\d+)_")
@@ -130,7 +142,7 @@ def normalize_anima_selective_blocks(
         raw_items = [str(item or "").strip() for item in values]
 
     selected = {item for item in raw_items if item in _ANIMA_SELECTIVE_BLOCK_SET}
-    return [block for block in ANIMA_SELECTIVE_BLOCKS if block in selected]
+    return [block for block in _ANIMA_SUPPORTED_BLOCKS if block in selected]
 
 
 def preset_block_strengths_for_anima_selective(preset: Any) -> dict[str, float]:
@@ -183,7 +195,7 @@ def enabled_blocks_from_anima_selective_strengths(
     preset: Any = "default",
 ) -> list[str]:
     strengths = normalize_anima_selective_block_strengths(values, preset=preset)
-    return [block for block in ANIMA_SELECTIVE_BLOCKS if strengths.get(block, 0.0) > 0.0]
+    return [block for block in _ANIMA_SUPPORTED_BLOCKS if strengths.get(block, 0.0) > 0.0]
 
 
 def classify_anima_lora_key(key: str) -> str:
@@ -229,10 +241,7 @@ def apply_anima_selective_lora(
         selected = set(normalize_anima_selective_blocks(enabled_blocks, preset=preset))
         if not selected:
             return {}
-        normalized_strengths = {
-            block: (scale if block in selected else 0.0)
-            for block in ANIMA_SELECTIVE_BLOCKS
-        }
+        normalized_strengths = dict.fromkeys(selected, scale)
         scale = 1.0
 
     filtered: dict[str, torch.Tensor] = {}

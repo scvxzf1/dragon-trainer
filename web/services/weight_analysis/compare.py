@@ -9,14 +9,13 @@ from itertools import zip_longest
 import math
 from typing import Any
 
-import torch
-
 from web.services.weight_analysis import inspect, layers
 from web.services.weight_analysis.cache import SCHEMA_VERSION
 from web.services.weight_analysis.constants import FACTOR_SUFFIXES
 from web.services.weight_analysis.context import call
 from web.services.weight_analysis.io import open_tensors
 from web.services.weight_analysis.layers import Row, State
+from web.services.weight_analysis.spectral import validate_mode
 from web.services.weight_analysis.summary import _ordered_components
 from web.services.weight_analysis.topology import _normalize_component
 
@@ -29,17 +28,17 @@ def compare_weights(path_a: str, path_b: str, *, task_a: Row | None = None, task
     )
 
 
-def _inspect_source(source: Row, training_service: Any):
+def _inspect_source(source: Row, training_service: Any, mode: str):
     if not isinstance(source, dict) or ("bytes" in source) == ("path" in source):
         raise ValueError("每侧只能指定一个权重文件或路径")
     if "bytes" in source:
         if not isinstance(source["bytes"], bytes):
             raise ValueError("上传权重必须为 bytes")
-        payload, state = inspect._inspect_upload_source(source["bytes"], source.get("filename"))
+        payload, state = inspect._inspect_upload_source(source["bytes"], source.get("filename"), mode)
         return payload, partial(nullcontext, state)
     task = source.get("task")
     weight_path = call("resolve_analysis_weight", source["path"], task=task, training_service=training_service)
-    payload = call("inspect_weight", weight_path.as_uri(), task=task, training_service=training_service)
+    payload = call("inspect_weight", weight_path.as_uri(), task=task, training_service=training_service, mode=mode)
     return payload, partial(open_tensors, weight_path)
 
 
@@ -91,25 +90,20 @@ def _factors(state: State, layer: Row) -> State:
             if prefix + suffix in state}
 
 
-def _linear_pair(factors_a: State, factors_b: State, scale_a: float, scale_b: float) -> tuple[float, float]:
-    down_a, up_a = (factors_a[key].double() for key in FACTOR_SUFFIXES["LoRA"])
-    down_b, up_b = (factors_b[key].double() for key in FACTOR_SUFFIXES["LoRA"])
-    inner = ((up_b.T @ up_a) * (down_a @ down_b.T).T).sum().item() * scale_a * scale_b
-    up_cat = torch.cat((scale_b * up_b, -scale_a * up_a), dim=1)
-    down_cat = torch.cat((down_b, down_a), dim=0)
-    upper_up = torch.linalg.qr(up_cat, mode="r").R
-    upper_down = torch.linalg.qr(down_cat.T, mode="r").R
-    distance = torch.linalg.vector_norm(upper_up @ upper_down.T).item()
-    return inner, distance
-
-
 def _pair_metrics(left: Row, right: Row, state_a: State, state_b: State) -> tuple[float, float]:
+    """Use the Gram identity except near cancellation, where direct tile differences preserve precision."""
     scale_a, scale_b = left["alpha"] / left["rank"], right["alpha"] / right["rank"]
     if not scale_a or not scale_b:
         return 0.0, right["fro_norm"] if not scale_a else left["fro_norm"]
     factors_a, factors_b = _factors(state_a, left), _factors(state_b, right)
     if left["adapter_type"] == right["adapter_type"] == "LoRA" and len(left["shape"]) == 2:
-        return _linear_pair(factors_a, factors_b, scale_a, scale_b)
+        down_a, up_a = (factors_a[key] for key in FACTOR_SUFFIXES["LoRA"])
+        down_b, up_b = (factors_b[key] for key in FACTOR_SUFFIXES["LoRA"])
+        inner = layers.linear_inner(up_a, down_a, up_b, down_b) * scale_a * scale_b
+        energy = left["fro_norm"] ** 2 + right["fro_norm"] ** 2
+        distance_sq = energy - 2 * inner
+        if distance_sq > 1e-6 * energy:
+            return inner, math.sqrt(distance_sq)
     shape, read_a = layers.delta_reader(left["adapter_type"], factors_a, scale_a)
     _, read_b = layers.delta_reader(right["adapter_type"], factors_b, scale_b)
     inner = distance_sq = 0.0
@@ -136,6 +130,8 @@ def _compare_layer(left: Row | None, right: Row | None, state_a: State, state_b:
         row[f"fro_{side}"] = item["fro_norm"] if item else None
         for key in ("rms", "adapter_type", "shape"):
             row[f"{key}_{side}"] = item[key] if item else None
+        if item and "spectral" in item:
+            row[f"spectral_{side}"] = item["spectral"]
     if not left or not right:
         row["match_status"] = "only_a" if left else "only_b"
         return row
@@ -256,10 +252,9 @@ def _heatmap(rows: list[Row]) -> Row:
 
 def compare_weight_sources(source_a: Row, source_b: Row, *, training_service: Any = None, mode: str = "basic") -> Row:
     """Compare server paths and/or in-memory uploads without persisting tensors."""
-    if mode != "basic":
-        raise ValueError("权重比较仅支持 basic 模式")
-    primary, open_a = _inspect_source(source_a, training_service)
-    comparison, open_b = _inspect_source(source_b, training_service)
+    validate_mode(mode)
+    primary, open_a = _inspect_source(source_a, training_service, mode)
+    comparison, open_b = _inspect_source(source_b, training_service, mode)
     compatibility = _compatibility(primary, comparison)
     rows = []
     if compatibility["comparable"]:

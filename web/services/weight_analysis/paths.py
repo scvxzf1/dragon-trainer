@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from web.services import path_safety, preview_service, settings_service
-from web.services.weight_analysis.constants import MAX_ANALYSIS_WEIGHT_LIMIT, WEIGHT_EXTS
+from web.services.weight_analysis.constants import MAX_ANALYSIS_WEIGHT_LIMIT
 from web.services.weight_analysis.context import get
 
 TASK_SCAN_LIMIT = 160
@@ -39,10 +39,7 @@ def list_analysis_weights(
     if task:
         if task.get("output_dir") and not _task_output_dir(task):
             raise ValueError("训练输出目录不合法")
-        payload = preview_service.list_training_weights(
-            task,
-            allow_latest_fallback=allow_latest_fallback,
-        )
+        payload = preview_service.list_training_weights(task, allow_latest_fallback=allow_latest_fallback, include_moe=True)
         weights = [
             _analysis_weight_meta(item, task)
             for item in payload.get("weights", [])[:limit]
@@ -90,14 +87,16 @@ def list_analysis_weights(
                 weights_by_path[key] = meta
 
     try:
-        add_listing(preview_service.list_training_weights(None, allow_latest_fallback=allow_latest_fallback))
+        add_listing(preview_service.list_training_weights(
+            None, allow_latest_fallback=allow_latest_fallback, include_moe=True,
+        ))
     except Exception as exc:  # 仅影响下拉候选，不影响手填路径分析。
         errors.append(str(exc))
 
     for source_task in scanned:
         try:
             add_listing(
-                preview_service.list_training_weights(source_task, allow_latest_fallback=False),
+                preview_service.list_training_weights(source_task, allow_latest_fallback=False, include_moe=True),
                 source_task=source_task,
             )
         except Exception as exc:

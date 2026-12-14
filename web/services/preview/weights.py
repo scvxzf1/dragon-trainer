@@ -18,6 +18,7 @@ def list_training_weights(
     limit: int | None = None,
     offset: int = 0,
     sort: str = "legacy",
+    include_moe: bool = False,
 ) -> dict[str, Any]:
     task = task or {}
     output_dir = str(task.get("output_dir") or "")
@@ -46,7 +47,7 @@ def list_training_weights(
         if p.is_file()
         and not p.is_symlink()
         and p.suffix.lower() in get("WEIGHT_EXTS")
-        and not p.name.endswith("_moe.safetensors")
+        and (include_moe or not p.name.endswith("_moe.safetensors"))
     ]
     if output_name:
         named = [p for p in candidates if p.name.startswith(output_name)]

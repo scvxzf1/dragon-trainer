@@ -8,6 +8,7 @@ from typing import Any, Iterable, Mapping
 import torch
 
 from web.services.weight_analysis.constants import CHARACTER_PRIORITY, FACTOR_SUFFIXES, STYLE_PRIORITY
+from web.services.weight_analysis.spectral import linear_spectrum
 from web.services.weight_analysis.topology import _normalize_component as _normalize_component
 from web.services.weight_analysis.topology import parse_layer_name, resolve_topology
 
@@ -16,7 +17,8 @@ State = Mapping[str, torch.Tensor]
 Row = dict[str, Any]
 
 
-def _compute_layers(state: State, adapter_type: str, metadata: Mapping[str, str], *, mixed: bool = True) -> list[Row]:
+def _compute_layers(state: State, adapter_type: str, metadata: Mapping[str, str], *, mixed: bool = True,
+                    mode: str = "basic") -> list[Row]:
     if adapter_type not in FACTOR_SUFFIXES:
         return []
     groups = set()
@@ -28,7 +30,7 @@ def _compute_layers(state: State, adapter_type: str, metadata: Mapping[str, str]
     topology = resolve_topology(metadata, (prefix for prefix, _ in groups))
     rows = []
     for prefix, adapter in sorted(groups):
-        row = _compute_one(state, prefix, adapter, metadata)
+        row = _compute_one(state, prefix, adapter, metadata, mode)
         row.update(parse_layer_name(prefix, topology))
         row["heuristic_supported"] = topology.heuristic_supported and row["branch"] == "main"
         rows.append(row)
@@ -47,7 +49,7 @@ def _compute_lokr_layers(state: State, metadata: Mapping[str, str]) -> list[Row]
     return _compute_layers(state, "LoKr", metadata, mixed=False)
 
 
-def _compute_one(state: State, prefix: str, adapter: str, metadata: Mapping[str, str]) -> Row:
+def _compute_one(state: State, prefix: str, adapter: str, metadata: Mapping[str, str], mode: str) -> Row:
     suffixes = FACTOR_SUFFIXES[adapter]
     if adapter == "LoKr":
         suffixes = tuple(
@@ -69,7 +71,10 @@ def _compute_one(state: State, prefix: str, adapter: str, metadata: Mapping[str,
             rank = max(1, _rank_from_down(down, metadata))
             alpha = _alpha_value(state, prefix, default=rank)
             if up.ndim == down.ndim == 2:
-                return _linear_stats(prefix, up, down, alpha, rank)
+                row = _linear_stats(prefix, up, down, alpha, rank)
+                if mode == "spectral":
+                    row["spectral"] = linear_spectrum(up, down, alpha / rank, zero=row["status"] == "zero")
+                return row
         elif adapter == "LoHa":
             first_a, first_b, second_a, second_b = tensors
             if any(tensor.ndim != 2 for tensor in tensors):
@@ -92,15 +97,19 @@ def _compute_one(state: State, prefix: str, adapter: str, metadata: Mapping[str,
         return _layer_error(prefix, adapter, str(exc), tensors)
 
 
+def linear_inner(up_a: torch.Tensor, down_a: torch.Tensor, up_b: torch.Tensor, down_b: torch.Tensor) -> float:
+    up64, down64 = up_a.double(), down_a.double()
+    other_up = up64 if up_b is up_a else up_b.double()
+    other_down = down64 if down_b is down_a else down_b.double()
+    return (up64.T @ other_up).mul_(down64 @ other_down.T).sum().item()
+
+
 def _linear_stats(name: str, up: torch.Tensor, down: torch.Tensor, alpha: float, rank: int) -> Row:
     if up.shape[1] != down.shape[0]:
         raise ValueError(f"LoRA rank 不匹配: up={tuple(up.shape)}, down={tuple(down.shape)}")
     scale = alpha / rank
     shape = [up.shape[0], down.shape[1]]
-    up64, down64 = up.double(), down.double()
-    gram = (up64.T @ up64).mul_(down64 @ down64.T)
-    energy = max(0.0, gram.sum().item() * scale**2)
-    del up64, down64, gram
+    energy = max(0.0, linear_inner(up, down, up, down) * scale**2)
     abs_sum = maximum = 0.0
     chunk_rows = max(1, min(512, 2**20 // shape[1]))
     for up_chunk in up.split(chunk_rows):
