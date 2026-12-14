@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import gc
 import logging
 import math
@@ -11,8 +12,10 @@ from typing import Any, Optional, Tuple
 
 import torch
 
+from library.inference.family_output import save_pil_image
 from library.inference.output import _build_png_info, get_time_flag, save_latent
 from library.inference.family_runner import FamilyInferenceRunner
+from library.inference.precision import resolve_runtime_dtype, resolve_text_encoder_dtype
 from library.models.qwen_image_2_1.attention_backend import (
     normalize_qwen_image_2_1_attention_mode,
     prepare_qwen_image_2_1_attention,
@@ -95,6 +98,93 @@ class QwenImage21InferenceRunner:
     def save_output(self, args, latent, device):
         return save_qwen_image_2_1_output(args, latent, device)
 
+    def batch_condition_key(self, args):
+        return (
+            args.prompt or "",
+            getattr(args, "negative_prompt", "") or "",
+            str(resolve_text_encoder_dtype(args)),
+        )
+
+    @contextmanager
+    def load_batch_text(self, args, gen_settings):
+        from library.models.qwen_image_2_1.text_encoder_runtime import loaded_text_encoder_for_cache
+
+        dtype = resolve_text_encoder_dtype(args)
+        execution_device = (
+            torch.device("cpu")
+            if getattr(args, "text_encoder_cpu", False)
+            else gen_settings.device
+        )
+        encoder = load_qwen_image_2_1_text_encoder(args.text_encoder, dtype=dtype, device="cpu")
+        try:
+            with loaded_text_encoder_for_cache(
+                encoder,
+                dtype=dtype,
+                device=str(execution_device),
+                offload="auto" if execution_device.type == "cuda" else "off",
+                cache_policy="auto",
+            ):
+                yield encoder
+        finally:
+            del encoder
+            gc.collect()
+            clean_memory_on_device(gen_settings.device)
+
+    def encode_batch_condition(self, encoder, args, gen_settings):
+        positive = _encode_prompt(
+            encoder,
+            args.text_encoder,
+            args.prompt or "",
+            device=gen_settings.device,
+            dtype=gen_settings.runtime_dtype,
+        )
+        negative = _encode_prompt(
+            encoder,
+            args.text_encoder,
+            getattr(args, "negative_prompt", "") or "",
+            device=gen_settings.device,
+            dtype=gen_settings.runtime_dtype,
+        )
+        return positive, negative
+
+    def load_batch_dit(self, args, gen_settings):
+        return load_qwen_image_2_1_dit_for_inference(
+            args,
+            gen_settings.device,
+            gen_settings.runtime_dtype,
+        )
+
+    def sample_batch_latent(self, loaded, args, condition, gen_settings):
+        positive, negative = condition
+        return generate_qwen_image_2_1(
+            args,
+            loaded[0],
+            loaded[1],
+            positive,
+            negative,
+            gen_settings.device,
+            int(args.seed),
+            gen_settings.runtime_dtype,
+            reference=None,
+        )
+
+    def load_batch_vae(self, args, gen_settings):
+        return load_qwen_image_2_1_vae(
+            args.vae,
+            dtype=gen_settings.runtime_dtype,
+            device=gen_settings.device,
+        )
+
+    def decode_batch_item(self, vae, args, latent, gen_settings):
+        image = decode_latent(vae, latent.to(device=gen_settings.device))
+        save_pil_image(
+            args,
+            image,
+            seed=int(args.seed),
+            png_info_factory=_build_png_info,
+            prefix=get_time_flag(),
+        )
+
 
 _UNSUPPORTED_ANIMA_OPTIONS = {
     "pgraft": "--pgraft",
@@ -125,14 +215,15 @@ def validate_qwen_image_2_1_inference_args(args, *, mode: str = "single") -> Non
     from library.quantization.qtip_inference import validate_qtip_inference_args
 
     validate_qtip_inference_args(args, family="qwen_image_2_1")
-    if mode != "single":
+    if mode not in {"single", "batch"}:
         raise SystemExit(
-            "Qwen Image 2.1 standalone inference currently supports only "
-            "single-prompt mode."
+            "Qwen Image 2.1 standalone inference supports only single and batch modes."
         )
     from library.models.qwen_image_2_1.inference_conditions import validate_task
 
     validate_task(args)
+    if mode == "batch" and str(getattr(args, "qwen_image_2_1_task", None) or "t2i").lower() != "t2i":
+        raise SystemExit("Qwen Image 2.1 batch inference currently supports only T2I mode.")
     if str(getattr(args, "runtime_dtype", "bf16") or "bf16") != "bf16":
         raise SystemExit("Qwen Image 2.1 standalone inference requires BF16 runtime precision.")
     sampler = str(getattr(args, "sampler", "euler") or "euler").lower()

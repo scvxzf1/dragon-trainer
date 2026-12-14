@@ -628,6 +628,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Interactive mode: read prompts from console",
     )
     parser.add_argument(
+        "--mode",
+        type=str,
+        choices=["single", "batch", "interactive"],
+        default=None,
+        help="Execution mode (single, batch with --from_file, or interactive). Defaults to flag inference.",
+    )
+    parser.add_argument(
         "--infer_batch_size",
         type=int,
         default=1,
@@ -766,9 +773,53 @@ def preprocess_prompts_for_batch(
 # region Batch / interactive modes
 
 
-def process_batch_prompts(prompts_data: List[Dict], args: argparse.Namespace) -> None:
-    """Run the staged Anima batch pipeline."""
-    run_anima_batch_prompts(prompts_data, args, apply_overrides=apply_overrides)
+def _resolve_inference_mode(args: argparse.Namespace, *, latents_mode: bool) -> str:
+    explicit = getattr(args, "mode", None)
+    from_file = bool(getattr(args, "from_file", None))
+    interactive = bool(getattr(args, "interactive", False))
+    if latents_mode:
+        if explicit is not None:
+            raise SystemExit("--mode cannot be combined with --latent_path.")
+        return "decode"
+    if explicit is None:
+        if from_file and interactive:
+            raise SystemExit("--from_file and --interactive cannot be combined.")
+        return "batch" if from_file else "interactive" if interactive else "single"
+    if explicit == "batch":
+        if not from_file:
+            raise SystemExit("--mode batch requires --from_file.")
+        if interactive:
+            raise SystemExit("--mode batch cannot be combined with --interactive.")
+        return "batch"
+    if explicit == "interactive":
+        if from_file:
+            raise SystemExit("--mode interactive cannot be combined with --from_file.")
+        return "interactive"
+    if from_file or interactive:
+        raise SystemExit("--mode single cannot be combined with --from_file or --interactive.")
+    return "single"
+
+
+def process_batch_prompts(
+    prompts_data: List[Dict],
+    args: argparse.Namespace,
+    *,
+    runner: Any = None,
+) -> None:
+    """Run the staged batch pipeline for Anima or a non-Anima model family."""
+    if runner is None or getattr(runner, "family", "anima") == "anima":
+        run_anima_batch_prompts(prompts_data, args, apply_overrides=apply_overrides)
+        return
+    from library.inference.family_batch import run_family_batch_prompts
+
+    run_family_batch_prompts(
+        runner,
+        prompts_data,
+        args,
+        apply_overrides=apply_overrides,
+        get_generation_settings=get_generation_settings,
+        resolve_seed=resolve_seed,
+    )
 
 
 def process_interactive(args: argparse.Namespace) -> None:
@@ -893,6 +944,7 @@ def main():
     args.device = device
 
     if latents_mode:
+        _resolve_inference_mode(args, latents_mode=True)
         decode_latent_files(args, device)
     else:
         from library.ops.fusion_config import configure_dit_triton_fusion
@@ -902,20 +954,18 @@ def main():
 
             args = resolve_moss_fusion_args(args)
         configure_dit_triton_fusion(getattr(args, "dit_triton_fusion", "off"))
-        inference_mode = (
-            "batch" if args.from_file else "interactive" if args.interactive else "single"
-        )
+        inference_mode = _resolve_inference_mode(args, latents_mode=False)
         runner = prepare_inference_family(args, model_family, inference_mode)
 
-        if args.from_file:
+        if inference_mode == "batch":
             # Batch mode from file
             with open(args.from_file, "r", encoding="utf-8") as f:
                 prompt_lines = f.readlines()
 
             prompts_data = preprocess_prompts_for_batch(prompt_lines, args)
-            process_batch_prompts(prompts_data, args)
+            process_batch_prompts(prompts_data, args, runner=runner)
 
-        elif args.interactive:
+        elif inference_mode == "interactive":
             process_interactive(args)
 
         else:

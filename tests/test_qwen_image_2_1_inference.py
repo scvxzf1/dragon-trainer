@@ -31,7 +31,7 @@ def _args(**overrides):
 
 def test_qwen_registry_exposes_initial_standalone_t2i_contract():
     spec = get_model_family_spec("qwen_image_2_1")
-    assert spec.supported_inference_modes == frozenset({"single"})
+    assert spec.supported_inference_modes == frozenset({"single", "batch"})
     assert spec.supported_inference_samplers == frozenset({"euler"})
 
 

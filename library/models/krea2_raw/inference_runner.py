@@ -111,6 +111,63 @@ class Krea2InferenceRunner:
             family=self.family,
         )
 
+    def batch_condition_key(self, args):
+        return (
+            args.prompt or "",
+            getattr(args, "negative_prompt", "") or "",
+            str(resolve_text_encoder_dtype(args)),
+        )
+
+    def load_batch_text(self, args, gen_settings):
+        return load_krea2_text_encoder_for_inference(args, gen_settings.device)
+
+    def encode_batch_condition(self, encoder, args, gen_settings):
+        return encode_krea2_prompts(
+            args,
+            encoder,
+            gen_settings.device,
+            gen_settings.runtime_dtype,
+        )
+
+    def load_batch_dit(self, args, gen_settings):
+        return load_krea2_dit_for_inference(
+            args,
+            gen_settings.device,
+            gen_settings.runtime_dtype,
+        )
+
+    def sample_batch_latent(self, loaded, args, condition, gen_settings):
+        cond_emb, uncond_emb = condition
+        return generate_krea2(
+            args,
+            loaded[0],
+            loaded[1],
+            cond_emb,
+            uncond_emb,
+            gen_settings.device,
+            int(args.seed),
+            gen_settings.runtime_dtype,
+        )
+
+    def load_batch_vae(self, args, gen_settings):
+        from library.models import qwen_vae as qwen_image_autoencoder_kl
+
+        vae = qwen_image_autoencoder_kl.load_vae(
+            args.vae,
+            device="cpu",
+            disable_mmap=True,
+            spatial_chunk_size=getattr(args, "vae_chunk_size", None),
+            disable_cache=getattr(args, "vae_disable_cache", False),
+        )
+        vae.to(dtype=gen_settings.runtime_dtype)
+        vae.eval()
+        return vae
+
+    def decode_batch_item(self, vae, args, latent, gen_settings):
+        from library.inference.output import save_output
+
+        save_output(args, vae, latent, gen_settings.device)
+
 
 # Krea-2 首日不支持的 anima-only 推理旁路. 触及即拒绝, 不静默跑错.
 _KREA2_UNSUPPORTED_ANIMA_ONLY = {
@@ -139,11 +196,10 @@ def validate_krea2_inference_args(args, *, mode: str = "single") -> None:
     validate_qtip_inference_args(args, family="krea2_raw")
     if mode not in {"single", "batch", "interactive"}:
         raise ValueError(f"Unknown Krea-2 inference mode: {mode!r}")
-    if mode != "single":
-        flag = "--from_file" if mode == "batch" else "--interactive"
+    if mode == "interactive":
         raise SystemExit(
-            f"Krea-2-Raw inference currently supports only single-prompt mode; "
-            f"{flag} is not implemented."
+            "Krea-2-Raw inference currently supports only single and batch modes; "
+            "--interactive is not implemented."
         )
 
     offenders = [
