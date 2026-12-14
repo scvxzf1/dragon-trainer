@@ -80,11 +80,11 @@ describe("OnboardingFlow component integration", () => {
     expect(router.state.location.pathname).toBe("/training");
 
     const globalDialog = await screen.findByRole("dialog", { name: "全局快速引导" });
-    expect(globalDialog).toHaveTextContent("1 / 14");
+    expect(globalDialog).toHaveTextContent("1 / 15");
     expect(within(globalDialog).queryByRole("button", { name: "深入本页" })).not.toBeInTheDocument();
 
     fireEvent.click(within(globalDialog).getByRole("button", { name: "下一步" }));
-    expect(globalDialog).toHaveTextContent("2 / 14");
+    expect(globalDialog).toHaveTextContent("2 / 15");
     fireEvent.click(within(globalDialog).getByRole("button", { name: "深入本页" }));
 
     const localDialog = await screen.findByRole("dialog", { name: "本页详细引导" });

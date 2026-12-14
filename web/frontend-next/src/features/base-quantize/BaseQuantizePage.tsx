@@ -12,7 +12,7 @@ export function BaseQuantizePage() {
   const catalog = useQuery({ queryKey: baseQuantizeKeys.catalog, queryFn: ({ signal }) => fetchBaseQuantCatalog(signal), retry: false });
   const configs = useQuery({ queryKey: baseQuantizeKeys.models, queryFn: ({ signal }) => fetchQuantizeModelConfigs(signal), retry: false });
   const status = useQuery({ queryKey: baseQuantizeKeys.status, queryFn: ({ signal }) => fetchBaseQuantStatus(signal), refetchInterval: (query) => query.state.data?.running ? 1500 : 10000, retry: false });
-  const plan = useMutation({ mutationFn: planQuantization });
+  const plan = useMutation({ mutationFn: planQuantization, onSuccess: () => void status.refetch() });
   const start = useMutation({ mutationFn: (draft: QuantizeDraft) => startQuantization({ ...draft, output: draft.output, auto_verify: draft.auto_verify }), onSuccess: () => void status.refetch() });
   const verify = useMutation({ mutationFn: (draft: QuantizeDraft) => verifyQuantization({ format: draft.format, family: draft.family, output: draft.output, source: draft.source || null }), onSuccess: () => void status.refetch() });
   const stop = useMutation({ mutationFn: stopQuantization, onSuccess: () => void status.refetch() });
