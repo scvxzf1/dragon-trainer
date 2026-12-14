@@ -40,4 +40,34 @@
 .weight-tabs button:last-child { border-right: 0; }
 .weight-tabs button[aria-selected="true"] { background: var(--accent-soft); color: var(--accent); }
 .weight-heatmap-view { margin-top: 16px; }
+.weight-guide { border-bottom: 0; }
+.weight-guide > h2 { margin: 0 0 14px; font-size: 17px; }
+.weight-guide article { padding: 16px; border: 1px solid var(--line); background: var(--surface); border-radius: 4px; }
+.weight-guide article > svg { color: var(--accent); }
+.weight-guide article h3 { margin: 8px 0; }
+.weight-guide article p { margin: 0; color: var(--muted); font-size: 13px; }
+.weight-summary { margin: 20px 0; }
+.weight-summary h3 { margin-bottom: 10px; }
+.weight-comparison { margin: 20px 0; }
+.weight-comparison h3 { margin: 16px 0 8px; }
+.weight-export { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.weight-export label { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; }
+.weight-layer-controls { margin: 14px 0; }
+.weight-layer-controls input { min-width: 220px; }
+.weight-layer-controls select { min-height: 36px; }
+.weight-status { display: inline-block; padding: 2px 7px; border-radius: 10px; background: var(--surface-subtle); white-space: nowrap; }
+.weight-status.is-valid { color: var(--success); }
+.weight-status.is-zero { color: var(--muted); }
+.weight-status.is-nonfinite, .weight-status.is-invalid_shape, .weight-status.is-failed { color: var(--danger); }
+.weight-heuristic-warning { padding: 12px; border: 1px solid var(--danger); background: var(--surface-subtle); }
+.weight-metadata dl { display: grid; grid-template-columns: minmax(130px, 0.4fr) 1fr; margin: 8px 0 18px; }
+.weight-metadata dl > div { display: contents; }
+.weight-metadata dt, .weight-metadata dd { padding: 7px; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
+.weight-metadata dt { color: var(--muted); }
+.weight-metadata dd { margin: 0; }
+.weight-metadata details > summary { cursor: pointer; }
+.weight-metadata details input { margin-top: 10px; max-width: 360px; }
+.weight-picker-panel > .tool-muted { padding: 4px 8px; font-size: 12px; }
+.weight-recent button small { font-size: 11px; }
+.weight-view-tabs { margin-top: 14px; }
 @container workspace (max-width: 760px) { .weight-workspace { grid-template-columns: minmax(0, 1fr); } .weight-recent { border-left: 0; border-top: 1px solid var(--line); padding: 14px 0 0; } .weight-workspace.is-comparing .weight-sources { grid-template-columns: minmax(0, 1fr); } }
