@@ -1,9 +1,9 @@
 # Eager-First 通用 Triton 融合层（五族 GA102 实测报告）
 
-状态：阶段实测（L2 五族单块 GA102 统一对照；五族真实整模端到端长训待后续按需补测）
-测试类型与证据层级：L1 CPU/契约与前端校验 + L2 GA102 五族共享 Triton 算子核前后向数值对齐与单块 ABBA 性能基准
-基线与分支：`codex/eager-triton-fusion-integ`（基于 `dev @ ab6dbed3`，集成提交 `cd6b1dac`）
-证据产物：`output/tests/eager_triton_five_families_20261214/bench_results.json`
+状态：阶段实测（已完成 L2 五族单块 GA102 统一对照 + L3 五族真实完整权重 50 步 `off` vs `auto` 端到端实测；400+ 步长程出图质量评测待后续按需补测）
+测试类型与证据层级：L1 CPU/契约与前端校验 + L2 GA102 五族共享 Triton 算子核前后向数值对齐与单块 ABBA 性能基准 + L3 GA102 五族真实完整权重 50 步 `train.py` 端到端对照（含 `blocks_to_swap > 0` 稳定性）
+基线与分支：`dev @ 1d9cccd8`（集成自 `codex/eager-triton-fusion-integ @ cd6b1dac`，L2 基于 `dev @ ab6dbed3`）
+证据产物：`output/tests/eager_triton_five_families_20261214/bench_results.json`（L2）｜`output/tests/l3_eager_triton_50step_20261214/summary.json`（L3）
 
 ## 1. 目标与总体架构
 
@@ -52,7 +52,30 @@
    - `qwen_image_2_1` 依赖水平打包解除小投影切分瓶颈，`all`（`+pack`）将其加速比从 `1.078×` 推升至 **1.233×**。
 3. **关键演进实证**：Wave 2 初版因 `norm_mod` 反向走 eager PyTorch 碎核与 `index_add_` 导致 `anima`/`qwen_image_2_1` 慢 `10%–14%`；Wave 3–4 补齐全 Triton 反向核、零拷贝 `dx` 透传、跨布局零重排 stride RoPE 及跨子层超级核 `fused_residual_gate_norm_mod` 后全面反超基线。
 
-## 5. 覆盖边界与待验证项
+## 5. L3 五族真实完整权重 50 步端到端 A/B 实测（`dev @ 1d9cccd8`）
 
-- 本报告核心性能数据为 GA102（`sm_86`）单 Block 合成张量 A/B 实测与各族单元测试（含 LoRA 梯度与重算一致性）；五族完整大模型端到端多步真实训练吞吐与出图对比、以及 `blocks_to_swap > 0` 整网长程稳定性仍待按需真机补测。
-- 已知组合边界（[compat_matrix.py](../../library/training/compat_matrix.py)）：启用 `pack`（`all` 或包含 `pack`）时与 `blocks_to_swap > 0` / `fp32_residual` 等限制遵循各族兼容检查，默认 `dit_triton_fusion="off"` 完全保持原始路径。
+在合并进 `dev @ 1d9cccd8` 后，使用真实完整底座权重与 8 张真实训练样本（匿名化软链至 `sample_01..sample_08`，统一 `batch_size=1`、`enable_bucket=true`、`bucket_no_upscale=true`、`1024` 恒定 token 桶）在 `train.py` 端到端跑满 `max_train_steps=50` 对照 `dit_triton_fusion="off"` vs `"auto"`：
+
+- **物理环境与负载快照**：GA102 20 GiB（`sm_86`，UUID `GPU-9bbe681a-4cef-322d-bac9-bc67f2dc0b8e`，PCI-e `0000:04:00.0`，驱动 `580.196.07`；空载 Gen 1 → 负载下 `z_image`/`moss_image`/`qwen_image_2_1` 升至 PCIe Gen 3 ×16；系统另有 GTX 1050 `sm_61` 已通过 `CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1` 隔离）。快照见 `output/tests/l3_eager_triton_50step_20261214/env_snapshot.json`。
+- **公共控制变量**：`seed=42`、`mixed_precision="bf16"`、`base_compute="bf16"`、`torch_compile=false`、`attn_mode="torch"`（环境 `flash_attn` 不可用）、`gradient_checkpointing=true`、`selective_checkpoint="off"`、`network_module="networks.lora_anima"`（plain LoRA，`dim=16, alpha=16`）、`AdamW` + `constant` LR、`skip_cache_check=false`。每臂均验证 `run_end status="ok"`、`final_step=50`、非空 `.safetensors` 落盘与前 5 步预热排除后的 step 6–50（45 步）真实墙钟步时（`ts[i] - ts[i-1]`）。
+- **权重来源与预处理**：Anima（`anima-base-v1.0.safetensors`）、Z-Image（Diffusers 全套）与 Qwen Image 2.1（`qwen_image_2.1_bf16.safetensors` + `qwen3vl_8b_bf16.safetensors` + `qwen_image_2.1_vae_bf16.safetensors`，32px VAE 桶对齐 `896x1184`）读取自 `/mnt/nvme512-nv2/`；MOSS-Image（`MOSS-Image-DiT` + NF4 TE，开启 `blocks_to_swap=12`）读取自修复后的 `models/moss_image`；Krea-2（`krea2_raw_bf16.safetensors`，26.28 GB，`blocks_to_swap=18`）读取自本地 `models/`。
+
+| 模型族 | `blocks_to_swap` | `off` 中位/均值步时 (s) | `auto` 中位/均值步时 (s) | 端到端提速 | 峰值 Alloc `off → auto` (GiB) | 峰值 Reserved `off → auto` (GiB) | `mean_loss` (`off → auto`) | NaN / Keys |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `anima` | 0 | `1.202 / 1.225` | `0.881 / 0.906` | **1.364×** | `5.267 → 5.153` | `5.416 → 5.279` | `0.16766 → 0.16767` | `0 / 840` |
+| `z_image` | 0 | `2.924 / 2.911` | `2.176 / 2.186` | **1.344×** | `13.874 → 13.389` | `13.998 → 13.547` | `0.46576 → 0.46560` | `0 / 408` |
+| `moss_image` | 12 | `2.629 / 2.642` | `1.791 / 1.938` | **1.468×** | `9.454 → 8.774` | `9.596 → 8.969` | `0.63600 → 0.63591` | `0 / 504` |
+| `qwen_image_2_1` | 16 | `5.100 / 5.113` | `4.839 / 4.887` | **1.054×** | `9.421 → 8.936` | `9.543 → 9.186` | `0.36332 → 0.36397` | `0 / 384` |
+| `krea2_raw` | 18 | `8.858 / 8.891` | `7.576 / 7.683` | **1.169×** | `12.495 → 12.455` | `12.938 → 12.742` | `0.16641 → 0.16641` | `0 / 588` |
+
+L3 裁定：
+
+1. **运行与兼容稳定性**：五族 10 臂全部退出码 `0` 跑满 50 步，包含 `moss_image`（`swap=12`）、`qwen_image_2_1`（`swap=16`）与 `krea2_raw`（`swap=18`）三种 `blocks_to_swap > 0` 真实场景，无 OOM、无冲突，且 `off` 与 `auto` 导出的 LoRA `safetensors` 键集合完全一致、全为有限值。
+2. **整网性能与显存**：在开启完整梯度检查点、`AdamW` 更新与实际块交换的端到端条件下，`auto` 在五族全部保持正收益（**1.054×–1.468×**），峰值已分配显存全部低于或持平于 `off`（最多再省 **0.680 GiB**）；`qwen_image_2_1` 受 `swap=16` 与 `auto` 不包含水平投影打包共同约束，`auto` 提速受限于 `1.054×`（无打包 L2 单块 `auto` 也仅 `1.078×`）。
+3. **数值对齐**：五族 50 步 `mean_loss` 与第 50 步损失均紧贴 `off` 基线，无发散或 NaN。
+
+## 6. 覆盖边界与待验证项
+
+- **已覆盖**：L1 CPU 接线与前端构建、L2 GA102 单块数值对齐与 `off`/`auto`/`all` 性能对照、L3 GA102 五族真实完整权重 50 步 `off` vs `auto` 端到端训练（含 `swap=0` 与 `swap=12/16/18`）。
+- **仍待按需补测**：`dit_triton_fusion="all"`（含 `FrozenPackedLinear` 水平打包）的整网长训与 `qwen_image_2_1` 非 swap 对比、`flash_attn` 启用后的 Attention 占比变化，以及 400+ 步长程出图主观质量评测。
+- **已知组合边界**（[compat_matrix.py](../../library/training/compat_matrix.py)）：启用 `pack`（`all` 或包含 `pack`）时与 `blocks_to_swap > 0` / `fp32_residual` 等限制遵循各族兼容检查，默认 `dit_triton_fusion="off"` 完全保持原始路径。
