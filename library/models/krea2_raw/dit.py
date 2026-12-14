@@ -633,11 +633,13 @@ class SingleStreamBlock(nn.Module):
             )
         else:
             attn_output = _attn_step(x)
-        x = eager_fusion.residual(fusion, x, pregate, attn_output)
         if fused and self._jetfire_mlp_ok:
+            x = eager_fusion.residual(fusion, x, pregate, attn_output)
             args = krea_norm_args(self, self.postnorm, postscale, postshift, "mlp")
             return x + postgate * self.mlp(x, jetfire_norm=args).to(compute_dtype)
-        mlp_input = eager_fusion.modulate(fusion, self.postnorm, x, postscale, postshift)
+        x, mlp_input = eager_fusion.residual_modulate(
+            fusion, x, attn_output, pregate, self.postnorm, postscale, postshift
+        )
         mlp_output = self.mlp(mlp_input, fusion=fusion) if fusion is not None else self.mlp(mlp_input)
         x = eager_fusion.residual(fusion, x, postgate, mlp_output.to(compute_dtype))
         return x

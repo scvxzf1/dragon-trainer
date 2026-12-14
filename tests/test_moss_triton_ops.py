@@ -332,36 +332,57 @@ def test_moss_block_all_fusions_bf16(device, layout, monkeypatch):
     block.gradient_checkpointing = True
     block.q_norm.weight.uniform_(0.75, 1.25)
     block.k_norm.weight.uniform_(0.75, 1.25)
+    block.norm2.weight.uniform_(0.75, 1.25).requires_grad_()
     rotary = _RoPE(32, 10000).to(device)
     ropes = tuple(rotary(3, 4, length, device).bfloat16() for length in (3, 7))
     spans = None if layout == "batched" else ((0, 15), (15, 34))
     rope = ropes[0] if spans is None else (ropes if layout == "tuple" else torch.cat(ropes, 1))
     shape = (2, 15, 128) if spans is None else (1, 34, 128)
     source = torch.randn(shape, device=device, dtype=torch.bfloat16, requires_grad=True)
+    if layout == "batched":
+        source = source.transpose(0, 1).contiguous().transpose(0, 1)
+        block.proj["o"].register_forward_hook(
+            lambda module, args, out: out.transpose(0, 1).contiguous().transpose(0, 1)
+        )
     modulation = torch.randn(2, 6, 128, device=device, dtype=torch.bfloat16, requires_grad=True)
     upstream = torch.randn_like(source)
 
     def run(mode):
         set_dit_triton_fusion_mode(mode)
         output = block(source, rope, modulation, spans=spans)
-        return output, *torch.autograd.grad(output, (source, modulation), upstream)
+        return output, *torch.autograd.grad(output, (source, modulation, block.norm2.weight), upstream)
 
     expected = run("off")
     calls = []
-    residual_gate = moss_math.fused_residual_gate
+    residual_modulate = moss_math.fused_residual_gate_norm_mod
 
-    def record_gate(*args, sample_ids=None):
+    def record_gate(*args, sample_ids=None, **kwargs):
         calls.append(sample_ids)
-        return residual_gate(*args, sample_ids=sample_ids)
+        return residual_modulate(*args, sample_ids=sample_ids, **kwargs)
 
-    monkeypatch.setattr(moss_math, "fused_residual_gate", record_gate)
+    monkeypatch.setattr(moss_math, "fused_residual_gate_norm_mod", record_gate)
     actual = run("all")
-    assert len(calls) >= 2
+    assert len(calls) == (4 if layout == "tuple" else 2)
     assert all((ids is not None) == (layout == "packed") for ids in calls)
     errors = [_rel_l2(result, reference) for result, reference in zip(actual, expected)]
-    print(f"[MOSS all {device} {layout}] relative L2 (output, input grad, modulation grad)={errors}")
+    print(f"[MOSS all {device} {layout}] relative L2 (output, input grad, modulation grad, norm2 grad)={errors}")
     assert all(result.dtype == torch.bfloat16 for result in actual)
     assert errors[0] < 0.01 and max(errors[1:]) < 0.02
+
+
+@pytest.mark.parametrize("packed", [False, True])
+def test_moss_norm_hooks_preserve_module_calls(packed):
+    block = _Block(32, 64, 2)
+    source = torch.randn(1 if packed else 2, 9, 32)
+    rope = _RoPE(16, 10000)(2, 2, 5, "cpu")
+    modulation = torch.randn(2, 6, 32)
+    spans = ((0, 4), (4, 9)) if packed else None
+    hooked = []
+    for norm in (block.norm1, block.norm2):
+        norm.register_forward_pre_hook(lambda module, args: hooked.append(module))
+    set_moss_triton_fusion_mode("norm")
+    block(source, rope, modulation, spans=spans)
+    assert hooked == [block.norm1, block.norm2]
 
 
 def test_moss_block_bf16_cuda_step_time():

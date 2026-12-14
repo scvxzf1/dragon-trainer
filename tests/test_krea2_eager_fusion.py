@@ -71,7 +71,7 @@ def _observe(monkeypatch):
 
         monkeypatch.setattr(owner, name, counted)
 
-    for name in ("fused_rmsnorm_mod", "fused_residual_gate", "fused_swiglu",
+    for name in ("fused_rmsnorm_mod", "fused_residual_gate", "fused_residual_gate_norm_mod", "fused_swiglu",
                  "fused_sigmoid_gate_mul", "fused_qknorm_rope_2x2"):
         watch(ops, name)
     watch(ops.FrozenPackedLinear, "forward")
@@ -117,7 +117,7 @@ def test_checkpoint_and_lora_gradients(device, mode, monkeypatch):
     print(f"{device} {mode} max relative L2 (output and gradients)={error:.6g}")
     assert tuple(block.state_dict()) == original_keys
     assert bool(calls["forward"]) == packed
-    for name in ("fused_rmsnorm_mod", "fused_residual_gate"):
+    for name in ("fused_rmsnorm_mod", "fused_residual_gate", "fused_residual_gate_norm_mod"):
         assert bool(calls[name]) == (mode in ("norm", "auto", "all"))
     for name in ("fused_swiglu", "fused_sigmoid_gate_mul"):
         assert bool(calls[name]) == (mode in ("act", "auto", "all"))
@@ -126,6 +126,44 @@ def test_checkpoint_and_lora_gradients(device, mode, monkeypatch):
     calls.clear()
     torch.testing.assert_close(block(*inputs), expected[0], atol=0, rtol=0)
     assert not calls
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("simplify", [False, True])
+def test_residual_modulate_mlp_checkpoint(device, simplify, monkeypatch):
+    monkeypatch.setattr(dit, "_PP_SIMPLIFY", simplify)
+    monkeypatch.setattr(dit, "_PP_MLP_CKPT", True)
+    monkeypatch.setattr(dit, "_PP_MLP_CHUNKS", 4)
+    block = _tiny(device)
+    block.enable_gradient_checkpointing()
+    hidden, vec, freqs = _inputs(block)
+    inputs = hidden.transpose(0, 1).contiguous().transpose(0, 1), vec, freqs
+    block.attn.wo.register_forward_hook(lambda module, args, out: out.transpose(0, 1).contiguous().transpose(0, 1))
+    upstream = torch.randn_like(inputs[0])
+
+    def run():
+        output = block(*inputs)
+        return output.detach(), *torch.autograd.grad(output, (*inputs[:2], block.postnorm.scale), upstream)
+
+    expected = run()
+    calls = _observe(monkeypatch)
+    ops.set_dit_triton_fusion_mode("norm")
+    _compare(run(), expected, bf16=device == "cuda")
+    assert calls["fused_residual_gate_norm_mod"] == 2
+    assert calls["fused_rmsnorm_mod"] == (2 if simplify else 3)
+
+
+def test_postnorm_hook_preserves_module_call(monkeypatch):
+    block = _tiny()
+    inputs = _inputs(block)
+    hooked = []
+    block.postnorm.register_forward_hook(lambda *args: hooked.append(True))
+    calls = _observe(monkeypatch)
+    ops.set_dit_triton_fusion_mode("norm")
+    block(*inputs)
+    assert hooked == [True]
+    assert not calls["fused_residual_gate_norm_mod"]
+    assert calls["fused_residual_gate"] == 2
 
 
 @pytest.mark.parametrize("device", DEVICES)
@@ -245,19 +283,21 @@ def test_real_width_rope_checkpoint_ab(monkeypatch, capsys):
         output = block(*inputs)
         return output.detach(), *torch.autograd.grad(output, inputs[:2], upstream)
 
-    for mode in ("off", "rope"):
+    modes = ("off", "rope", "rope,norm")
+    errors = {}
+    for mode in modes:
         ops.set_dit_triton_fusion_mode(mode)
         for _ in range(3):
             values = step()
         if mode == "off":
             reference = tuple(value.cpu() for value in values)
         else:
-            error = _compare(tuple(value.cpu() for value in values), reference, bf16=True)
+            errors[mode] = _compare(tuple(value.cpu() for value in values), reference, bf16=True)
         del values
 
-    timings = {"off": [], "rope": []}
-    peaks = {"off": [], "rope": []}
-    for mode in ("off", "rope", "rope", "off"):
+    timings = {mode: [] for mode in modes}
+    peaks = {mode: [] for mode in modes}
+    for mode in (*modes, *reversed(modes)):
         ops.set_dit_triton_fusion_mode(mode)
         torch.cuda.synchronize()
         torch.cuda.reset_peak_memory_stats()
@@ -269,8 +309,9 @@ def test_real_width_rope_checkpoint_ab(monkeypatch, capsys):
         peaks[mode].append((torch.cuda.max_memory_allocated() / 2**20, torch.cuda.max_memory_reserved() / 2**20))
     with capsys.disabled():
         print(f"\n{torch.cuda.get_device_properties(0)} BF16 B=1 L=2048 D=6144 GQA=48:12 "
-              f"block fwd+bwd, warmup=3, ABBA 5 steps/window, max relative L2={error:.6g}")
+              f"block fwd+bwd, warmup=3, ABCCBA 5 steps/window, max relative L2={errors}")
         for mode, times in timings.items():
             print(f"{mode}: ms={[round(value, 3) for value in times]}, median={median(times):.3f} ms, "
                   f"peak MiB (allocated, reserved)={peaks[mode]}")
-        print(f"off/rope speedup={median(timings['off']) / median(timings['rope']):.3f}x")
+        for mode in modes[1:]:
+            print(f"off/({mode}) speedup={median(timings['off']) / median(timings[mode]):.3f}x")
