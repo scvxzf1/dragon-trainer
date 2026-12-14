@@ -127,19 +127,50 @@ def list_analysis_weights(
     }
 
 
+def _task_relative_weight(value: str, task_dir: Path, allowed: list[Path]) -> Path:
+    relative = Path(path_safety.normalize_user_path_value(value))
+    candidates = [relative]
+    if len(relative.parts) == 1:
+        candidates.extend(Path(subdir) / relative for subdir in ("training_output", "output_dir"))
+    elif relative.parts[0] == task_dir.name:
+        candidates.append(Path(*relative.parts[1:]))
+    for candidate in candidates:
+        resolved = (task_dir / candidate).resolve()
+        if not resolved.is_relative_to(task_dir) or not path_safety.is_under_allowed_dirs(resolved, allowed):
+            raise ValueError("路径超出允许范围")
+        if resolved.suffix.lower() != ".safetensors":
+            raise ValueError("只支持 .safetensors 文件")
+        if resolved.is_file():
+            return resolved
+    raise FileNotFoundError("权重文件不存在")
+
+
 def resolve_analysis_weight(value: str, *, task: dict[str, Any] | None = None, training_service: Any = None) -> Path:
     """Resolve analysis weight path via shared path_safety allowlist policy."""
+    raw = path_safety.normalize_user_path_value(value)
+    if not raw:
+        raise ValueError("请填写权重路径")
+    if path_safety.contains_parent_ref(value) or path_safety.contains_parent_ref(raw):
+        raise ValueError("权重路径不能包含 ..")
+    if Path(raw).suffix.lower() != ".safetensors":
+        raise ValueError("只支持 .safetensors 权重文件")
     if task or training_service is None:
         allowed = _allowed_weight_dirs(task=task)
     else:
         allowed = _allowed_weight_dirs(training_service=training_service)
+    task_dir = _task_output_dir(task) if task and not Path(raw).is_absolute() else None
     try:
-        resolved = path_safety.resolve_allowed_file(
-            value,
-            root=_root(),
-            allowed_dirs=allowed,
-            require_suffix=".safetensors",
-        )
+        try:
+            resolved = path_safety.resolve_allowed_file(
+                value, root=_root(), allowed_dirs=allowed, require_suffix=".safetensors",
+            )
+        except ValueError:
+            if task_dir is None:
+                raise
+            resolved = _task_relative_weight(value, task_dir, allowed)
+        else:
+            if task_dir is not None and not resolved.is_file():
+                resolved = _task_relative_weight(value, task_dir, allowed)
     except ValueError as exc:
         msg = str(exc)
         if "路径为空" in msg:

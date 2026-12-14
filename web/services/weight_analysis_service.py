@@ -1,7 +1,7 @@
 """Static safetensors ΔW analysis for LoRA / LoHa / LoKr weights.
 
 The service deliberately stays CPU-only and model-free: it reads tensors from a
-single ``.safetensors`` file, reconstructs equivalent adapter deltas where the
+``.safetensors`` files, reconstructs equivalent adapter deltas where the
 layout is supported, and summarizes static weight energy.  It does not load the
 DiT, run prompt inference, or write back to user checkpoints.
 
@@ -18,6 +18,8 @@ from web.services.weight_analysis import io as _wa_io
 from web.services.weight_analysis import layers as _wa_layers
 from web.services.weight_analysis import paths as _wa_paths
 from web.services.weight_analysis import summary as _wa_summary
+from web.services.weight_analysis.compare import compare_weight_sources as compare_weight_sources
+from web.services.weight_analysis.compare import compare_weights as compare_weights
 
 ROOT = _wa_constants.ROOT
 WEIGHT_EXTS = _wa_constants.WEIGHT_EXTS
