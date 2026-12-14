@@ -11,6 +11,7 @@ from library.ops import (
     extract_lora_adapters,
     fused_qknorm_rope_cos_sin,
     fused_residual_gate,
+    fused_residual_gate_norm_mod,
     pack_frozen_linears,
     pack_fusion_enabled,
     rope_fusion_enabled,
@@ -119,6 +120,24 @@ def _residual(x, out, gate, use_norm, spans=None, sample_ids=None):
         [out[:, start:end] * gate[index : index + 1, None] for index, (start, end) in enumerate(spans)],
         dim=1,
     )
+
+
+def _plain_norm(norm):
+    return (type(norm) is _RMSNorm and "forward" not in vars(norm)
+            and not norm._forward_hooks and not norm._forward_pre_hooks
+            and not norm._backward_hooks and not norm._backward_pre_hooks)
+
+
+def _modulate(norm, x, scale, shift, dtype, use_norm, spans, sample_ids):
+    if use_norm and _plain_norm(norm):
+        return fused_rms_norm_mod(x, norm.weight, scale, shift, dtype, sample_ids=sample_ids)
+    normalized = norm(x)
+    if spans is None:
+        return (normalized * (1 + scale[:, None]) + shift[:, None]).to(dtype)
+    return torch.cat([
+        normalized[:, start:end] * (1 + scale[index : index + 1, None]) + shift[index : index + 1, None]
+        for index, (start, end) in enumerate(spans)
+    ], dim=1).to(dtype)
 
 
 class _TextBlock(nn.Module):
@@ -246,6 +265,19 @@ class _Block(nn.Module):
         k = self.k_norm(k.unflatten(-1, (self.heads, -1))).flatten(2)
         return q, k, v
 
+    def _ffn_input(self, x, out, gate, scale, shift, dtype, use_norm, spans=None, sample_ids=None):
+        if (use_norm and x.dtype == out.dtype == gate.dtype and _plain_norm(self.norm2)
+                and not torch.compiler.is_compiling() and not torch.distributed.is_initialized()
+                and all(type(layer) is nn.Linear and not hasattr(layer, "_jetfire_base_forward")
+                        for layer in self.proj.values())):
+            return fused_residual_gate_norm_mod(
+                x.contiguous(), out.contiguous(), gate.contiguous(),
+                self.norm2.weight.contiguous(), scale.contiguous(), shift.contiguous(),
+                is_rms=True, out_dtype=dtype, sample_ids=sample_ids, scale_offset=1.0,
+            )
+        x = _residual(x, out, gate, use_norm, spans, sample_ids)
+        return x, _modulate(self.norm2, x, scale, shift, dtype, use_norm, spans, sample_ids)
+
     def _forward(self, x, rope, modulation):
         shift_a, scale_a, gate_a, shift_f, scale_f, gate_f = modulation.unbind(1)
         dtype = _module_dtype(self.proj['q'])
@@ -255,20 +287,15 @@ class _Block(nn.Module):
         if fused:
             from library.quantization.jetfire_fused_wiring import moss_ffn, moss_norm
             y = moss_norm(self, x, self.norm1, scale_a, shift_a, dtype, None, "qkv")
-        elif use_norm:
-            y = fused_rms_norm_mod(x, self.norm1.weight, scale_a, shift_a, dtype)
         else:
-            y = (self.norm1(x) * (1 + scale_a[:, None]) + shift_a[:, None]).to(dtype)
+            y = _modulate(self.norm1, x, scale_a, shift_a, dtype, use_norm, None, None)
         q, k, v = self._qkv(y)
         attn_out = self.proj['o'](_attention(q, k, v, rope, self.heads))
-        x = _residual(x, attn_out, gate_a, use_norm)
         if fused:
+            x = _residual(x, attn_out, gate_a, use_norm)
             del y, q, k, v, attn_out
             return x + moss_ffn(self, x, scale_f, shift_f, dtype, None) * gate_f[:, None]
-        if use_norm:
-            y = fused_rms_norm_mod(x, self.norm2.weight, scale_f, shift_f, dtype)
-        else:
-            y = (self.norm2(x) * (1 + scale_f[:, None]) + shift_f[:, None]).to(dtype)
+        x, y = self._ffn_input(x, attn_out, gate_a, scale_f, shift_f, dtype, use_norm)
         if use_situ:
             ffn_in = fused_situ_glu(self.proj['ffn_up_gate'](y))
         else:
@@ -287,36 +314,17 @@ class _Block(nn.Module):
         if fused:
             from library.quantization.jetfire_fused_wiring import moss_ffn, moss_norm
             y = moss_norm(self, x, self.norm1, scale_a, shift_a, dtype, sample_ids, "qkv")
-        elif use_norm:
-            y = fused_rms_norm_mod(x, self.norm1.weight, scale_a, shift_a, dtype, sample_ids=sample_ids)
         else:
-            normed1 = self.norm1(x)
-            y = torch.cat(
-                [
-                    normed1[:, s:e] * (1 + scale_a[i : i + 1, None]) + shift_a[i : i + 1, None]
-                    for i, (s, e) in enumerate(spans)
-                ],
-                dim=1,
-            ).to(dtype)
+            y = _modulate(self.norm1, x, scale_a, shift_a, dtype, use_norm, spans, sample_ids)
         q, k, v = self._qkv(y)
         attn_out = _attention_packed(q, k, v, rope, self.heads, spans)
         proj_o = self.proj['o'](attn_out)
-        x = _residual(x, proj_o, gate_a, use_norm, spans, sample_ids)
         if fused:
+            x = _residual(x, proj_o, gate_a, use_norm, spans, sample_ids)
             del y, q, k, v, attn_out, proj_o
             ffn_out = moss_ffn(self, x, scale_f, shift_f, dtype, sample_ids)
-        elif use_norm:
-            y = fused_rms_norm_mod(x, self.norm2.weight, scale_f, shift_f, dtype, sample_ids=sample_ids)
         else:
-            normed2 = self.norm2(x)
-            y = torch.cat(
-                [
-                    normed2[:, s:e] * (1 + scale_f[i : i + 1, None]) + shift_f[i : i + 1, None]
-                    for i, (s, e) in enumerate(spans)
-                ],
-                dim=1,
-            ).to(dtype)
-        if not fused:
+            x, y = self._ffn_input(x, proj_o, gate_a, scale_f, shift_f, dtype, use_norm, spans, sample_ids)
             if use_situ:
                 ffn_in = fused_situ_glu(self.proj['ffn_up_gate'](y))
             else:

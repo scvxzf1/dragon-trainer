@@ -76,15 +76,20 @@ class _Fusion:
         return mlp.down(ops.fused_swiglu(gate, up) if self.act else F.silu(gate) * up)
 
 
-def modulate(fusion, norm, hidden, scale, shift):
-    if fusion is not None and fusion.norm:
-        from .dit import RMSNorm
+def _can_modulate(fusion, norm):
+    if fusion is None or not fusion.norm:
+        return False
+    from .dit import RMSNorm
 
-        if _plain(norm, RMSNorm):
-            return ops.fused_rmsnorm_mod(
-                hidden, weight=norm.scale, scale=scale, shift=shift, eps=norm.eps,
-                weight_offset=1.0, scale_offset=1.0,
-            )
+    return _plain(norm, RMSNorm)
+
+
+def modulate(fusion, norm, hidden, scale, shift):
+    if _can_modulate(fusion, norm):
+        return ops.fused_rmsnorm_mod(
+            hidden, weight=norm.scale, scale=scale, shift=shift, eps=norm.eps,
+            weight_offset=1.0, scale_offset=1.0,
+        )
     return ((1 + scale) * norm(hidden) + shift).to(hidden.dtype)
 
 
@@ -92,6 +97,17 @@ def residual(fusion, hidden, gate, output):
     if fusion is not None and fusion.norm:
         return ops.fused_residual_gate(hidden, output, gate, tanh_gate=False)
     return hidden + gate * output
+
+
+def residual_modulate(fusion, hidden, output, gate, norm, scale, shift):
+    if _can_modulate(fusion, norm):
+        return ops.fused_residual_gate_norm_mod(
+            hidden.contiguous(), output.contiguous(), gate.contiguous(),
+            norm.scale.contiguous(), scale.contiguous(), shift.contiguous(),
+            eps=norm.eps, is_rms=True, weight_offset=1.0, scale_offset=1.0,
+        )
+    hidden = residual(fusion, hidden, gate, output)
+    return hidden, modulate(None, norm, hidden, scale, shift)
 
 
 def attention_gate(fusion, output, gate):
