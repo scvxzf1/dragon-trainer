@@ -27,6 +27,7 @@ from library.quantization.base_export import (
 )
 from web.services import path_safety, settings_service
 from web.services.atomic_io import atomic_write_text
+from web.services.gpu_arbiter import get_gpu_arbiter, resolve_cuda_device_indices
 from web.services.project_python import resolve_web_python_executable
 
 
@@ -36,6 +37,8 @@ class BaseQuantizeService:
         self.root = Path(app.get("root") or Path(__file__).resolve().parents[2]).resolve()
         self.process: asyncio.subprocess.Process | None = None
         self._monitor_task: asyncio.Task | None = None
+        self._launch_lock = asyncio.Lock()
+        self._gpu_lease_id: str | None = None
         self._stop_requested = False
         self.status = "idle"
         self.running = False
@@ -151,16 +154,16 @@ class BaseQuantizeService:
             raise ValueError(f"Hessian 目录可用磁盘空间不足，至少建议预留 {required} 字节")
         gpu_index = _parse_gpu_index(payload.get("gpu_index"))
         cpu_priority = _parse_cpu_priority(payload.get("cpu_priority"))
-        using_gpu = any(str(params.get(k, "")).startswith("cuda") for k in ("device", "acc_device"))
-        if using_gpu:
-            busy, reason = self._gpu_busy_status()
-            if busy:
-                raise RuntimeError(reason or "GPU 正忙，请等待当前任务完成")
+        has_cuda = any(str(params.get(k, "")).strip().lower().startswith("cuda") for k in ("device", "acc_device"))
+        proc_env = self._subprocess_env(gpu_index=gpu_index, using_gpu=has_cuda, threads=params.get("threads"))
+        using_gpu, gpu_indices = resolve_cuda_device_indices(
+            params, ("device", "acc_device"), gpu_index=gpu_index, env=proc_env,
+        )
         job_dir = settings_service.resolve_output_root() / ".base-quantize" / "reports" / uuid.uuid4().hex
         job_dir.mkdir(parents=True, exist_ok=True)
         return await self._spawn_tracked_process(
             action="collect_hessian", fmt="qtip_1mad", family=family, argv=argv,
-            proc_env=self._subprocess_env(gpu_index=gpu_index, using_gpu=using_gpu, threads=params.get("threads")),
+            proc_env=proc_env, using_gpu=using_gpu, gpu_indices=gpu_indices,
             cpu_priority=cpu_priority, job_dir=job_dir, report_path=None,
             last_request={"format": "qtip_1mad", "family": family, "source": str(source),
                           "output": str(output_dir), "params": params, "gpu_index": gpu_index,
@@ -182,11 +185,17 @@ class BaseQuantizeService:
                 raise FileNotFoundError("待校验输出文件不存在")
         gpu_index = _parse_gpu_index(payload.get("gpu_index")) if action != "verify" else None
         cpu_priority = _parse_cpu_priority(payload.get("cpu_priority")) if action != "verify" else "normal"
-        using_gpu = any(str(params.get(key, "")).startswith("cuda") for key in ("score_device", "quantize_device"))
-        if using_gpu:
-            busy, reason = self._gpu_busy_status()
-            if busy:
-                raise RuntimeError(reason or "GPU 正忙，请等待当前任务完成")
+        has_cuda = any(
+            str(params.get(key, "")).strip().lower().startswith("cuda")
+            for key in ("score_device", "quantize_device", "device", "acc_device")
+        )
+        proc_env = self._subprocess_env(
+            gpu_index=gpu_index, using_gpu=has_cuda, threads=params.get("threads"),
+        )
+        using_gpu, gpu_indices = resolve_cuda_device_indices(
+            params, ("score_device", "quantize_device", "device", "acc_device"),
+            gpu_index=gpu_index, env=proc_env,
+        )
 
         output_root = settings_service.resolve_output_root()
         job_dir = output_root / ".base-quantize" / "reports" / uuid.uuid4().hex
@@ -196,11 +205,9 @@ class BaseQuantizeService:
                                     source=str(source) if source else None,
                                     output=str(output) if output else None,
                                     params=params, report_json=str(report_path) if action == "plan" else None)
-        proc_env = self._subprocess_env(
-            gpu_index=gpu_index, using_gpu=using_gpu, threads=params.get("threads"),
-        )
         return await self._spawn_tracked_process(
             action=action, fmt=fmt, family=family, argv=argv, proc_env=proc_env,
+            using_gpu=using_gpu, gpu_indices=gpu_indices,
             cpu_priority=cpu_priority, job_dir=job_dir,
             report_path=report_path if action == "plan" else None,
             last_request={"format": fmt, "family": family, "source": str(source) if source else None,
@@ -210,6 +217,13 @@ class BaseQuantizeService:
             auto_verify=bool(payload.get("auto_verify")),
         )
 
+    async def _release_gpu_lease(self) -> None:
+        lease_id = self._gpu_lease_id
+        if not lease_id:
+            return
+        self._gpu_lease_id = None
+        await get_gpu_arbiter(self.app).release(lease_id)
+
     async def _spawn_tracked_process(
         self,
         *,
@@ -218,6 +232,8 @@ class BaseQuantizeService:
         family: str,
         argv: list[str],
         proc_env: dict[str, str],
+        using_gpu: bool = False,
+        gpu_indices: frozenset[int] | None = None,
         cpu_priority: str,
         job_dir: Path,
         report_path: Path | None,
@@ -230,27 +246,47 @@ class BaseQuantizeService:
         }
         if os.name == "posix" and cpu_priority == "low":
             exec_kwargs["preexec_fn"] = _lower_process_priority
-        try:
-            self.process = await asyncio.create_subprocess_exec(
-                resolve_web_python_executable(root=self.root), *argv, **exec_kwargs,
+        arbiter = get_gpu_arbiter(self.app)
+        async with self._launch_lock:
+            if self.running:
+                shutil.rmtree(job_dir, ignore_errors=True)
+                raise RuntimeError("已有基座量化任务正在运行")
+            if using_gpu:
+                lease = await arbiter.acquire("base_quantize", f"{action}:{job_dir.name}", gpu_indices)
+                legacy_reason = self._unleased_legacy_busy_reason()
+                if legacy_reason is not None:
+                    await arbiter.release(lease.lease_id)
+                    shutil.rmtree(job_dir, ignore_errors=True)
+                    raise RuntimeError(legacy_reason)
+            else:
+                lease = None
+            try:
+                self.process = await asyncio.create_subprocess_exec(
+                    resolve_web_python_executable(root=self.root), *argv, **exec_kwargs,
+                )
+                if lease is not None:
+                    await arbiter.bind_pid(lease.lease_id, getattr(self.process, "pid", None))
+                    self._gpu_lease_id = lease.lease_id
+            except Exception:
+                self._gpu_lease_id = None
+                if lease is not None:
+                    await arbiter.release(lease.lease_id)
+                shutil.rmtree(job_dir, ignore_errors=True)
+                raise
+            self.status, self.running, self.action = "running", True, action
+            self._history_action = action
+            self.format, self.family = fmt, family
+            self.error = None
+            self.started_at, self.finished_at = time.time(), None
+            self.logs.clear()
+            self.plan_report = self.result = self.verify_result = None
+            self.last_request = last_request
+            self._stop_requested = False
+            self._job_dir, self._report_path = job_dir, report_path
+            self._monitor_task = asyncio.create_task(
+                self._monitor(action, argv, last_request.get("params") or {}, auto_verify)
             )
-        except Exception:
-            shutil.rmtree(job_dir, ignore_errors=True)
-            raise
-        self.status, self.running, self.action = "running", True, action
-        self._history_action = action
-        self.format, self.family = fmt, family
-        self.error = None
-        self.started_at, self.finished_at = time.time(), None
-        self.logs.clear()
-        self.plan_report = self.result = self.verify_result = None
-        self.last_request = last_request
-        self._stop_requested = False
-        self._job_dir, self._report_path = job_dir, report_path
-        self._monitor_task = asyncio.create_task(
-            self._monitor(action, argv, last_request.get("params") or {}, auto_verify)
-        )
-        return self.get_status_snapshot()
+            return self.get_status_snapshot()
 
     def _normalize_payload(self, payload: dict[str, Any], *, action: str, need_source: bool) -> tuple[str, str, Path | None, dict[str, Any], Path | None]:
         fmt = str(payload.get("format") or "")
@@ -328,15 +364,26 @@ class BaseQuantizeService:
             ancestor = ancestor.parent
         return shutil.disk_usage(ancestor).free
 
-    def _gpu_busy_status(self) -> tuple[bool, str | None]:
+    def _unleased_legacy_busy_reason(self) -> str | None:
         training = self.app.get("training_service")
-        if training is not None:
+        if training is not None and not getattr(training, "_gpu_lease_id", None):
             status = training.get_status_snapshot() if hasattr(training, "get_status_snapshot") else {}
             if str(getattr(training, "status", "") or "") == "running" or bool(status.get("running")):
-                return True, "当前有训练或预处理任务正在运行"
+                return "当前有训练或预处理任务正在运行"
         image_test = self.app.get("image_test_service")
-        if image_test is not None and image_test.get_status_snapshot().get("running"):
-            return True, "当前有生图测试任务正在运行"
+        if image_test is not None and not getattr(image_test, "_gpu_lease_id", None):
+            if image_test.get_status_snapshot().get("running"):
+                return "当前有生图测试任务正在运行"
+        return None
+
+    def _gpu_busy_status(self) -> tuple[bool, str | None]:
+        leases = get_gpu_arbiter(self.app).snapshot_sync()
+        if leases:
+            lease = leases[0]
+            return True, f"当前有 {lease.job_type} 任务正在占用 GPU"
+        legacy_reason = self._unleased_legacy_busy_reason()
+        if legacy_reason is not None:
+            return True, legacy_reason
         return False, None
 
     async def _monitor(self, action: str, argv: list[str], params: dict[str, Any], auto_verify: bool) -> None:
@@ -357,6 +404,7 @@ class BaseQuantizeService:
                     if self._stop_requested:
                         self.status = "stopped"
                     else:
+                        await self._release_gpu_lease()
                         self.action = "verify"
                         verify_argv = build_converter_argv(
                             fmt=self.format, action="verify", family=self.family,
@@ -387,9 +435,12 @@ class BaseQuantizeService:
             self.error = f"基座量化监控异常: {exc}"
             self.logs.append(self.error)
         finally:
+            process = self.process
             self.running = False
             self.finished_at = time.time()
             self.process = None
+            if process is None or process.returncode is not None:
+                await self._release_gpu_lease()
             self._persist_history()
             if self._job_dir:
                 shutil.rmtree(self._job_dir, ignore_errors=True)
@@ -443,6 +494,8 @@ class BaseQuantizeService:
                 await self._monitor_task
             except asyncio.CancelledError:
                 pass
+        if self.process is None or self.process.returncode is not None:
+            await self._release_gpu_lease()
 
     async def _terminate_process(self) -> None:
         process = self.process

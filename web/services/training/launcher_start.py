@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import sys
 import time
@@ -396,7 +397,23 @@ async def _start_pending_training(self, pending: dict[str, Any]) -> None:
             use_runtime_dir=False,
             queue_item_id=pending.get("queue_item_id") or "",
         )
+    except asyncio.CancelledError:
+        app = getattr(self, "app", None)
+        lease_id = getattr(self, "_gpu_lease_id", None)
+        if app is not None and lease_id:
+            from web.services.gpu_arbiter import get_gpu_arbiter
+
+            self._gpu_lease_id = None
+            await get_gpu_arbiter(app).release(lease_id)
+        raise
     except Exception as e:
+        app = getattr(self, "app", None)
+        lease_id = getattr(self, "_gpu_lease_id", None)
+        if app is not None and lease_id:
+            from web.services.gpu_arbiter import get_gpu_arbiter
+
+            self._gpu_lease_id = None
+            await get_gpu_arbiter(app).release(lease_id)
         msg = f"自动开始训练失败: {e}"
         queue_item_id = str(pending.get("queue_item_id") or "")
         if queue_item_id:

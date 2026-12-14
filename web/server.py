@@ -172,10 +172,12 @@ def create_app() -> web.Application:
 
 async def _on_startup(app: web.Application) -> None:
     from web.services.base_quantize_service import BaseQuantizeService
+    from web.services.gpu_arbiter import get_gpu_arbiter
     from web.services.image_test_service import ImageTestService
     from web.services.tagging import TaggingService
     from web.services.training_service import TrainingService
 
+    get_gpu_arbiter(app)
     svc = TrainingService(app)
     app["image_test_service"] = ImageTestService(app)
     app["base_quantize_service"] = BaseQuantizeService(app)

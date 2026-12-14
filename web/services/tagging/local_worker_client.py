@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import os
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -86,12 +87,14 @@ class LocalTaggingWorkerClient:
         job_id: str = "",
         command: Sequence[str] | None = None,
         root: Path | None = None,
+        on_spawn: Callable[[int], Awaitable[None] | None] | None = None,
     ):
         self.provider = str(provider or "").strip().lower()
         self.settings = dict(settings)
         self.job_id = str(job_id or "")[:64]
         self.command = list(command) if command is not None else None
         self.root = Path(root or ROOT).resolve()
+        self._on_spawn = on_spawn
         self.runtime_warning = ""
         self.last_progress = (0, 0)
         self.last_pid: int | None = None
@@ -115,6 +118,10 @@ class LocalTaggingWorkerClient:
             process = await self._spawn()
             self._process = process
             self.last_pid = process.pid
+            if self._on_spawn is not None:
+                hook_result = self._on_spawn(process.pid)
+                if inspect.isawaitable(hook_result):
+                    await hook_result
             if process.stdout is None or process.stdin is None or process.stderr is None:
                 raise LocalWorkerError("无法建立本地打标 Worker 通信管道", phase="initialization")
             stderr_task = asyncio.create_task(_capture_stderr(process.stderr))

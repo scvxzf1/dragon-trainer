@@ -41,12 +41,15 @@ class TaggingService:
     """Compose provider settings, connectivity checks, and job management."""
 
     def __init__(self, app=None):
+        from web.services.gpu_arbiter import get_gpu_arbiter
+
         self.app = app
         current = load_settings()
         global_settings = get_global_settings()
         self.jobs = TaggingJobManager(
             log_retention_lines=current.get("log_retention_lines", 200),
             max_retained_jobs=global_settings.get("tagging_max_retained_jobs", 40),
+            gpu_arbiter=get_gpu_arbiter(app) if app is not None else None,
         )
         self.model_downloads = ModelDownloadService()
         self.tag_dictionary = TagDictionaryService()

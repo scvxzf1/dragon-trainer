@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import time
 import uuid
 from collections import OrderedDict
@@ -12,6 +13,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from web.services.data_cleanup_gate import guard_data_launch
+from web.services.gpu_arbiter import GpuArbiter, GpuBusyError, resolve_env_gpu_indices
 from . import caption_edit
 from .batch_update import update_candidates
 from .caption_snapshots import (
@@ -20,7 +22,12 @@ from .caption_snapshots import (
     create_snapshot as create_caption_snapshot,
 )
 from .client import OpenAICompatibleClient, TaggingApiError
-from .local_worker_client import LocalTaggingWorkerClient, LocalWorkerError
+from .local_worker_client import (
+    LocalTaggingWorkerClient,
+    LocalWorkerError,
+    build_worker_environment,
+    selected_gpu_index,
+)
 from .memory_log import DEFAULT_LOG_RETENTION_LINES, TaggingMemoryLog
 from .profiles import get_effective_settings
 from .settings import load_settings
@@ -69,8 +76,10 @@ class TaggingJobManager:
         log_retention_lines: int = DEFAULT_LOG_RETENTION_LINES,
         max_retained_jobs: int = DEFAULT_MAX_RETAINED_JOBS,
         local_worker_factory: Callable[..., LocalTaggingWorkerClient] | None = None,
+        gpu_arbiter: GpuArbiter | None = None,
     ):
         self.jobs: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        self._gpu_arbiter = gpu_arbiter
         self._tasks: dict[str, asyncio.Task] = {}
         self._cancel_events: dict[str, asyncio.Event] = {}
         # One job-level write lock: write-back and rerun must never overlap, so
@@ -742,6 +751,17 @@ class TaggingJobManager:
         else:
             self._finish(job, self._final_state(job))
 
+    @staticmethod
+    def _accepts_on_spawn(factory: Any) -> bool:
+        try:
+            sig = inspect.signature(factory)
+        except (TypeError, ValueError):
+            return False
+        params = sig.parameters
+        return "on_spawn" in params or any(
+            param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()
+        )
+
     async def _run_local_job(
         self,
         job: dict[str, Any],
@@ -754,16 +774,44 @@ class TaggingJobManager:
         provider = str(settings.get("provider") or "").strip().lower()
         job_id = str(job.get("id") or "")
         run_items = run_items if run_items is not None else self._run_items(job)
-        try:
-            worker = self._local_worker_factory(
-                provider=provider,
-                settings=settings,
-                job_id=job_id,
+        if cancel_event.is_set():
+            self._mark_local_canceled(job)
+            return
+
+        device = str(settings.get("device") or "auto").strip().lower()
+        lease = None
+        if self._gpu_arbiter is not None and device != "cpu":
+            gpu_idx = selected_gpu_index(settings)
+            gpu_indices = (
+                frozenset({gpu_idx})
+                if gpu_idx is not None
+                else resolve_env_gpu_indices(build_worker_environment(settings))
             )
+            try:
+                lease = await self._gpu_arbiter.acquire("tagging", job_id, gpu_indices)
+            except GpuBusyError as exc:
+                self._fail_local_job(job, provider, exc, phase="initialization", run_items=run_items)
+                return
+
+        worker_kwargs: dict[str, Any] = {
+            "provider": provider,
+            "settings": settings,
+            "job_id": job_id,
+        }
+        if lease is not None and self._accepts_on_spawn(self._local_worker_factory):
+            lease_id = lease.lease_id
+            worker_kwargs["on_spawn"] = lambda pid, lid=lease_id: self._gpu_arbiter.bind_pid(lid, pid)
+
+        try:
+            worker = self._local_worker_factory(**worker_kwargs)
         except Exception as exc:  # noqa: BLE001 - injected factories may vary
+            if lease is not None and self._gpu_arbiter is not None:
+                await self._gpu_arbiter.release(lease.lease_id)
             self._fail_local_job(job, provider, exc, phase="initialization", run_items=run_items)
             return
         if cancel_event.is_set():
+            if lease is not None and self._gpu_arbiter is not None:
+                await self._gpu_arbiter.release(lease.lease_id)
             self._mark_local_canceled(job)
             return
 
@@ -793,6 +841,8 @@ class TaggingJobManager:
             return
         finally:
             self._local_workers.pop(job_id, None)
+            if lease is not None and self._gpu_arbiter is not None:
+                await self._gpu_arbiter.release(lease.lease_id)
         runtime_warning = str(getattr(worker, "runtime_warning", "") or "").strip()
         if runtime_warning:
             job["settings"]["runtime_warning"] = runtime_warning[:500]

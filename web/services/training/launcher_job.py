@@ -9,6 +9,7 @@ from typing import Any
 
 import psutil
 
+from web.services.gpu_arbiter import get_gpu_arbiter, resolve_env_gpu_indices
 from web.services.training.common import _format_ts
 from web.services.training.launch_support import (
     _command_has_option,
@@ -54,6 +55,19 @@ async def _launch_job(
     queue_item_id: str = "",
     distributed_mode: str | None = None,
 ):
+    app = getattr(self, "app", None)
+    arbiter = get_gpu_arbiter(app) if app is not None else None
+    lease_id = getattr(self, "_gpu_lease_id", None) if arbiter is not None else None
+    if arbiter is not None:
+        gpu_indices = resolve_env_gpu_indices(env, gpu_whitelist)
+        job_id = queue_item_id or f"{job}:{variant}"
+        if lease_id:
+            await arbiter.handoff(lease_id, job_type=job, job_id=job_id, gpu_indices=gpu_indices)
+        else:
+            lease = await arbiter.acquire(job, job_id, gpu_indices)
+            lease_id = lease.lease_id
+            self._gpu_lease_id = lease_id
+
     self._run_generation += 1
     generation = self._run_generation
     self._stopping = False
@@ -156,9 +170,15 @@ async def _launch_job(
             cwd=str(_root()),
             start_new_session=True,
         )
+        if arbiter is not None and lease_id:
+            await arbiter.bind_pid(lease_id, getattr(self.process, "pid", None))
     except Exception as e:
         self.status = "idle"
         self._finish_history_task(state="error", message=f"任务启动失败: {e}", returncode=-1)
+        if arbiter is not None and lease_id:
+            if getattr(self, "_gpu_lease_id", None) == lease_id:
+                self._gpu_lease_id = None
+            await arbiter.release(lease_id)
         raise
     self._remember_log("status", f"{command_label}: {' '.join(cmd)}")
     if gpu_whitelist:
@@ -285,6 +305,11 @@ async def _stop_unlocked(self):
         return
 
     await cancel_run_tasks(self, generation)
+    app = getattr(self, "app", None)
+    lease_id = getattr(self, "_gpu_lease_id", None)
+    if app is not None and lease_id:
+        self._gpu_lease_id = None
+        await get_gpu_arbiter(app).release(lease_id)
     self.status = "idle"
     self._stopping = False
     message = "预处理已停止" if job == "preprocess" else "训练已停止"
