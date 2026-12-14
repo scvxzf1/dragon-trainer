@@ -20,15 +20,22 @@ def _plain(module, expected):
             and not module._backward_hooks and not module._backward_pre_hooks)
 
 
-def _eligible(block):
+def _eligible_activations(block):
     attn, mlp = block.attn, block.mlp
     return (
         not getattr(block, "fp32_residual", False)
         and not hasattr(block, "_krea_compile_base_forward")
         and not any(getattr(owner, "_jetfire_fused_enabled", False) for owner in (block, attn, mlp))
-        and all(type(layer) is nn.Linear and not hasattr(layer, "_jetfire_base_forward") for layer in (
-            attn.wq, attn.wk, attn.wv, attn.gate, attn.wo, mlp.gate, mlp.up, mlp.down
-        ))
+    )
+
+
+def _eligible_pack(owner, names):
+    layers = tuple(getattr(owner, name) for name in names)
+    return (
+        not any(hasattr(target, marker) for target in (owner, *layers)
+                for marker in ("_jetfire_fused_enabled", "_jetfire_base_forward"))
+        and all(type(layer) is nn.Linear and not layer.weight.requires_grad
+                and (layer.bias is None or not layer.bias.requires_grad) for layer in layers)
     )
 
 
@@ -38,7 +45,7 @@ def _enabled():
 
 
 def for_block(block):
-    if _enabled() and _eligible(block):
+    if _enabled() and _eligible_activations(block):
         return _Fusion(block)
     return None
 
@@ -137,13 +144,11 @@ def _views(packed, layers):
 
 
 def _packed(owner, names, *, install=False):
+    if not _eligible_pack(owner, names):
+        return None
     layers = tuple(getattr(owner, name) for name in names)
     packed = getattr(owner, "_krea_packed", None)
     if packed is None and not install:
-        return None
-    if hasattr(owner, "_jetfire_fused_enabled") or any(
-           hasattr(layer, "_jetfire_fused_enabled") or layer.weight.requires_grad
-           or (layer.bias is not None and layer.bias.requires_grad) for layer in layers):
         return None
     try:
         chains = tuple(ops.extract_lora_adapters(layer) for layer in layers)
@@ -171,7 +176,7 @@ def install_krea2_packed_projections(dit) -> int:
         return 0
     count = 0
     for block in getattr(dit, "blocks", (dit,)):
-        if not _eligible(block):
+        if not _eligible_activations(block):
             continue
         for owner, names in ((block.attn, _QKVG), (block.mlp, _GATE_UP)):
             count += _packed(owner, names, install=True) is not None
