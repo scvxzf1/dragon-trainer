@@ -90,6 +90,60 @@ def _convert_model_aqlora(model, source, output, *, family, aqlora_scope, aqlora
     return save_mixed_nf4(model, output, family=family, source_sha256=_source_sha256(source), policy=AQLORA_POLICY, aqlora_scope=scope, aqlora_metric=aqlora_metric, aqlora_budget_mode=aqlora_budget_mode, keep_bf16_ratio=keep_bf16_ratio, quantize_device=quantize_device, aqlora_plan=plan)
 
 
+def _static_plan(source, family, policy, report_json):
+    from library.quantization.policy import (
+        ALL_LINEAR_POLICY,
+        POLICY,
+        model_paths,
+    )
+
+    if family == "anima":
+        from safetensors import safe_open
+        from library.anima.mixed_nf4.conversion import validate_model_shapes, validate_source
+        from library.anima.mixed_nf4.format import quantized_paths
+        if policy != "main-mlp":
+            raise ValueError("Anima static planning supports only main-mlp")
+        with safe_open(str(source), framework="pt", device="cpu") as handle:
+            prefix, shapes = validate_source(handle)
+            validate_model_shapes(shapes)
+        candidates = tuple(sorted(
+            key[len(prefix):-7] for key, shape in shapes.items()
+            if key.startswith(prefix) and key.endswith(".weight") and len(shape) == 2
+        ))
+        quantized = tuple(quantized_paths())
+    else:
+        import torch
+        model = _load_source_model(family, source, torch.bfloat16)
+        quant_policy = ALL_LINEAR_POLICY if policy == "all-linear" else POLICY
+        quantized = tuple(model_paths(model, family, quant_policy))
+        candidates = tuple(sorted(
+            name for name, module in model.named_modules()
+            if name and type(module) is torch.nn.Linear
+        ))
+    if not quantized or not set(quantized).issubset(candidates):
+        raise ValueError("Mixed NF4 plan targets do not match candidate Linear modules")
+    kept = tuple(path for path in candidates if path not in set(quantized))
+    report = {
+        "family": family,
+        "policy": policy,
+        "candidate_count": len(candidates),
+        "quantized_count": len(quantized),
+        "kept_bf16_count": len(kept),
+        "quantized_modules": list(quantized),
+        "kept_bf16_modules": list(kept),
+        "keep_bf16_ratio": len(kept) / len(candidates) if candidates else 0.0,
+    }
+    _write_report_dict(report, report_json)
+    return report
+
+
+def _write_report_dict(report, report_json):
+    if report_json is not None:
+        report_path = Path(report_json).expanduser()
+        report_path.parent.mkdir(parents=True, exist_ok=True)
+        report_path.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
 def convert(
     *,
     family,
@@ -120,6 +174,8 @@ def convert(
             raise ValueError("Source must contain ordinary BF16/FP32 tensors, without quantization")
     if threads is not None:
         torch.set_num_threads(threads)
+    if plan_only and policy in ("main-mlp", "all-linear"):
+        return _static_plan(source, family, policy, report_json)
     if family == "anima" and policy == "main-mlp":
         from library.anima.mixed_nf4 import convert_checkpoint
         return convert_checkpoint(source, output, device="cpu", threads=threads)
@@ -148,8 +204,8 @@ def _validate_conversion_args(family, source, output, policy, threads, plan_only
         raise ValueError("all-linear policy is unsupported for this family")
     if policy == "main-mlp" and topology.mixed_nf4_mlp_spec is None:
         raise ValueError("main-mlp policy is unsupported for this family")
-    if plan_only and policy != "aqlora":
-        raise ValueError("--plan-only requires --policy aqlora")
+    if plan_only and policy not in ("main-mlp", "all-linear", "aqlora"):
+        raise ValueError("--plan-only requires a supported mixed NF4 policy")
     if not plan_only and output is None:
         raise ValueError("output is required unless plan_only=True")
     if output is not None and output.exists():

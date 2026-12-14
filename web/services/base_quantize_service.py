@@ -1,0 +1,339 @@
+"""Web orchestration for base-model quantization exports."""
+
+from __future__ import annotations
+
+import asyncio
+from collections import deque
+from datetime import datetime
+import json
+import os
+from pathlib import Path
+import shutil
+import time
+from typing import Any
+import uuid
+
+from aiohttp import web
+
+from library.quantization.base_export import (
+    build_converter_argv,
+    estimate_output_bytes,
+    get_base_quant_catalog,
+    suggest_output_filename,
+    validate_base_quant_request,
+)
+from web.services import path_safety, settings_service
+from web.services.atomic_io import atomic_write_text
+from web.services.project_python import resolve_web_python_executable
+
+
+class BaseQuantizeService:
+    def __init__(self, app: web.Application):
+        self.app = app
+        self.root = Path(app.get("root") or Path(__file__).resolve().parents[2]).resolve()
+        self.process: asyncio.subprocess.Process | None = None
+        self._monitor_task: asyncio.Task | None = None
+        self._stop_requested = False
+        self.status = "idle"
+        self.running = False
+        self.action: str | None = None
+        self._history_action: str | None = None
+        self.format: str | None = None
+        self.family: str | None = None
+        self.error: str | None = None
+        self.started_at: float | None = None
+        self.finished_at: float | None = None
+        self.logs: deque[str] = deque(maxlen=500)
+        self.last_request: dict[str, Any] = {}
+        self.plan_report: dict[str, Any] | None = None
+        self.result: dict[str, Any] | None = None
+        self.verify_result: dict[str, Any] | None = None
+        self.history = self._load_history()
+        self._job_dir: Path | None = None
+        self._report_path: Path | None = None
+
+    def get_status_snapshot(self) -> dict[str, Any]:
+        now = time.time()
+        elapsed = max(0.0, (self.finished_at or now) - self.started_at) if self.started_at else 0.0
+        return {
+            "ok": self.status != "failed", "status": self.status, "running": self.running,
+            "action": self.action, "format": self.format, "family": self.family,
+            "error": self.error, "started_at_text": _format_ts(self.started_at),
+            "finished_at_text": _format_ts(self.finished_at), "elapsed_sec": round(elapsed, 3),
+            "logs": list(self.logs), "last_request": self.last_request,
+            "plan_report": self.plan_report, "result": self.result,
+            "verify_result": self.verify_result, "history": self.history,
+        }
+
+    def get_catalog(self) -> dict[str, Any]:
+        busy, reason = self._gpu_busy_status()
+        return {"ok": True, **get_base_quant_catalog(), "gpu_busy": busy, "gpu_busy_reason": reason}
+
+    def suggest_output(self, payload: dict[str, Any]) -> dict[str, Any]:
+        fmt, family, source, params, _output = self._normalize_payload(payload, action="plan", need_source=True)
+        source_bytes = self._source_size(source)
+        filename = suggest_output_filename(source, fmt=fmt, family=family, params=params)
+        output = source.parent / filename
+        estimated = estimate_output_bytes(source_bytes, fmt=fmt, params=params)
+        free = self._free_bytes(output.parent)
+        return {"ok": True, "output": str(output), "filename": filename, "source_bytes": source_bytes,
+                "estimated_bytes": estimated, "free_bytes": free,
+                "enough_space": free >= max(256 * 1024 * 1024, int(estimated * 1.2)), "exists": output.exists()}
+
+    async def plan(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return await self._launch(payload, "plan")
+
+    async def start(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return await self._launch(payload, "convert")
+
+    async def verify(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return await self._launch(payload, "verify")
+
+    async def _launch(self, payload: dict[str, Any], action: str) -> dict[str, Any]:
+        if self.running:
+            raise RuntimeError("已有基座量化任务正在运行")
+        fmt, family, source, params, output = self._normalize_payload(
+            payload, action=action, need_source=action != "verify"
+        )
+        if action == "convert":
+            self._validate_output(source, output, fmt, params)
+        elif action == "verify":
+            if output is None or output.suffix.lower() != ".safetensors":
+                raise ValueError("待校验文件必须以 .safetensors 结尾")
+            if not output.is_file():
+                raise FileNotFoundError("待校验输出文件不存在")
+        if any(str(params.get(key, "")).startswith("cuda") for key in ("score_device", "quantize_device")):
+            busy, reason = self._gpu_busy_status()
+            if busy:
+                raise RuntimeError(reason or "GPU 正忙，请等待当前任务完成")
+
+        output_root = settings_service.resolve_output_root()
+        job_dir = output_root / ".base-quantize" / "reports" / uuid.uuid4().hex
+        job_dir.mkdir(parents=True, exist_ok=True)
+        report_path = job_dir / "report.json"
+        argv = build_converter_argv(fmt=fmt, action=action, family=family,
+                                    source=str(source) if source else None,
+                                    output=str(output) if output else None,
+                                    params=params, report_json=str(report_path) if action == "plan" else None)
+        self.process = await asyncio.create_subprocess_exec(
+            resolve_web_python_executable(root=self.root), *argv, cwd=str(self.root), env=self._subprocess_env(),
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+        )
+        self.status, self.running, self.action = "running", True, action
+        self._history_action = action
+        self.format, self.family = fmt, family
+        self.error = None
+        self.started_at, self.finished_at = time.time(), None
+        self.logs.clear()
+        self.plan_report = self.result = self.verify_result = None
+        self.last_request = {"format": fmt, "family": family, "source": str(source) if source else None,
+                             "output": str(output) if output else None, "params": params,
+                             "auto_verify": bool(payload.get("auto_verify"))}
+        self._stop_requested = False
+        self._job_dir, self._report_path = job_dir, report_path if action == "plan" else None
+        self._monitor_task = asyncio.create_task(self._monitor(action, argv, params, bool(payload.get("auto_verify"))))
+        return self.get_status_snapshot()
+
+    def _normalize_payload(self, payload: dict[str, Any], *, action: str, need_source: bool) -> tuple[str, str, Path | None, dict[str, Any], Path | None]:
+        fmt = str(payload.get("format") or "")
+        family = str(payload.get("family") or "")
+        params = payload.get("params") if isinstance(payload.get("params"), dict) else {}
+        source = self._resolve_input(payload.get("source"), "source", optional=not need_source)
+        output = self._resolve_input(payload.get("output"), "output", optional=action == "plan")
+        hessian = self._resolve_input(params.get("hessian_dir"), "hessian_dir", optional=True)
+        cache = self._resolve_input(params.get("cache_dir"), "cache_dir", optional=True)
+        if hessian is not None:
+            params = {**params, "hessian_dir": str(hessian)}
+        if cache is not None:
+            params = {**params, "cache_dir": str(cache)}
+        validate_base_quant_request(fmt=fmt, action=action, family=family,
+                                    source=str(source) if source else None,
+                                    output=str(output) if output else None, params=params)
+        if source is not None:
+            self._validate_source(source, fmt, family)
+        if hessian is not None and not hessian.is_dir():
+            raise FileNotFoundError("hessian_dir 必须是已存在目录")
+        return fmt, family, source, params, output
+
+    def _resolve_input(self, value: Any, label: str, *, optional: bool) -> Path | None:
+        raw = path_safety.normalize_user_path_value(str(value or ""))
+        if not raw:
+            if optional:
+                return None
+            raise ValueError(f"{label} 不能为空")
+        if path_safety.contains_parent_ref(raw):
+            raise ValueError(f"{label} 路径不允许包含 ..")
+        path = Path(raw)
+        return path.resolve() if path.is_absolute() else (self.root / path).resolve()
+
+    def _validate_source(self, source: Path, fmt: str, family: str) -> None:
+        spec = next(item for item in get_base_quant_catalog()["formats"] if item["id"] == fmt)
+        kinds = spec["family_capabilities"][family]["source_kinds"]
+        if "file" in kinds and source.is_file() and source.suffix.lower() == ".safetensors":
+            return
+        if "dir" in kinds and source.is_dir():
+            return
+        raise ValueError("source 必须符合该模型族支持的 safetensors 文件或 Diffusers 目录格式")
+
+    def _validate_output(self, source: Path | None, output: Path | None, fmt: str, params: dict[str, Any]) -> None:
+        assert source is not None and output is not None
+        if output.suffix.lower() != ".safetensors":
+            raise ValueError("输出文件必须以 .safetensors 结尾")
+        if output == source:
+            raise ValueError("输出路径不能与源路径相同")
+        if output.exists():
+            raise FileExistsError("输出文件已存在，拒绝覆盖")
+        estimate = estimate_output_bytes(self._source_size(source), fmt=fmt, params=params)
+        required = max(256 * 1024 * 1024, int(estimate * 1.2))
+        if self._free_bytes(output.parent) < required:
+            raise ValueError(f"输出磁盘空间不足，至少需要 {required} 字节可用空间")
+
+    def _source_size(self, source: Path) -> int:
+        if source.is_file():
+            return source.stat().st_size
+        roots = [source / "transformer"] if (source / "transformer").is_dir() else [source]
+        return sum(path.stat().st_size for root in roots for path in root.glob("*.safetensors") if path.is_file())
+
+    @staticmethod
+    def _free_bytes(path: Path) -> int:
+        ancestor = path
+        while not ancestor.exists() and ancestor != ancestor.parent:
+            ancestor = ancestor.parent
+        return shutil.disk_usage(ancestor).free
+
+    def _gpu_busy_status(self) -> tuple[bool, str | None]:
+        training = self.app.get("training_service")
+        if training is not None:
+            status = training.get_status_snapshot() if hasattr(training, "get_status_snapshot") else {}
+            if str(getattr(training, "status", "") or "") == "running" or bool(status.get("running")):
+                return True, "当前有训练或预处理任务正在运行"
+        image_test = self.app.get("image_test_service")
+        if image_test is not None and image_test.get_status_snapshot().get("running"):
+            return True, "当前有生图测试任务正在运行"
+        return False, None
+
+    async def _monitor(self, action: str, argv: list[str], params: dict[str, Any], auto_verify: bool) -> None:
+        code = await self._consume_process()
+        if self._stop_requested:
+            self.status = "stopped"
+        elif code != 0:
+            self.status, self.error = "failed", f"基座量化异常退出 (code={code})"
+        elif action == "plan":
+            self.plan_report = self._read_json(self._report_path)
+            self.status = "completed"
+        else:
+            self.result = self._last_json_log()
+            if action == "verify":
+                self.verify_result = self.result
+            if action == "convert" and auto_verify:
+                self.action = "verify"
+                verify_argv = build_converter_argv(fmt=self.format, action="verify", family=self.family,
+                                                   source=self.last_request.get("source"), output=self.last_request.get("output"), params=params)
+                self.process = await asyncio.create_subprocess_exec(
+                    resolve_web_python_executable(root=self.root), *verify_argv, cwd=str(self.root),
+                    env=self._subprocess_env(), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+                verify_code = await self._consume_process()
+                self.verify_result = self._last_json_log()
+                if verify_code != 0:
+                    self.status, self.error = "failed", f"量化结果校验异常退出 (code={verify_code})"
+                else:
+                    self.status = "completed"
+            else:
+                self.status = "completed"
+        self.running = False
+        self.finished_at = time.time()
+        self.process = None
+        self._persist_history()
+        if self._job_dir:
+            shutil.rmtree(self._job_dir, ignore_errors=True)
+        self._monitor_task = None
+
+    async def _consume_process(self) -> int:
+        assert self.process is not None
+        if self.process.stdout is not None:
+            while line := await self.process.stdout.readline():
+                text = line.decode("utf-8", errors="replace").strip()
+                if text:
+                    self.logs.append(text)
+        return await self.process.wait()
+
+    def _last_json_log(self) -> dict[str, Any] | None:
+        for line in reversed(self.logs):
+            try:
+                value = json.loads(line)
+                if isinstance(value, dict):
+                    return value
+            except (ValueError, TypeError):
+                continue
+        return None
+
+    @staticmethod
+    def _read_json(path: Path | None) -> dict[str, Any] | None:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8")) if path else None
+            return data if isinstance(data, dict) else None
+        except (OSError, ValueError):
+            return None
+
+    async def stop(self) -> dict[str, Any]:
+        if not self.running or self.process is None:
+            raise RuntimeError("当前没有运行中的基座量化任务")
+        self._stop_requested = True
+        await self._terminate_process()
+        if self._monitor_task:
+            await self._monitor_task
+        return self.get_status_snapshot()
+
+    async def shutdown(self) -> None:
+        if self.process is not None:
+            self._stop_requested = True
+            await self._terminate_process()
+        if self._monitor_task is not None and self._monitor_task is not asyncio.current_task():
+            self._monitor_task.cancel()
+            try:
+                await self._monitor_task
+            except asyncio.CancelledError:
+                pass
+
+    async def _terminate_process(self) -> None:
+        process = self.process
+        if process is None or process.returncode is not None:
+            return
+        process.terminate()
+        try:
+            await asyncio.wait_for(process.wait(), timeout=5)
+        except asyncio.TimeoutError:
+            process.kill()
+            await process.wait()
+
+    def _subprocess_env(self) -> dict[str, str]:
+        env = os.environ.copy()
+        env["PYTHONPATH"] = os.pathsep.join(filter(None, (str(self.root), env.get("PYTHONPATH", ""))))
+        env["PYTHONUNBUFFERED"] = "1"
+        return env
+
+    def _load_history(self) -> list[dict[str, Any]]:
+        try:
+            value = json.loads(self._history_path().read_text(encoding="utf-8"))
+            return value[:30] if isinstance(value, list) else []
+        except (OSError, ValueError):
+            return []
+
+    def _history_path(self) -> Path:
+        return settings_service.resolve_output_root() / ".base-quantize" / "history.json"
+
+    def _persist_history(self) -> None:
+        entry = {"id": self._job_dir.name if self._job_dir else uuid.uuid4().hex,
+                 "action": self._history_action or self.action, "format": self.format, "family": self.family,
+                 "source": self.last_request.get("source") or "", "output": self.last_request.get("output") or "",
+                 "status": self.status, "verified": self.verify_result is not None,
+                 "finished_at_text": _format_ts(self.finished_at), "summary": self.verify_result or self.result or self.plan_report}
+        self.history = ([entry] + self.history)[:30]
+        try:
+            atomic_write_text(self._history_path(), json.dumps(self.history, ensure_ascii=False, indent=2))
+        except OSError as exc:
+            self.logs.append(f"保存量化历史失败: {exc}")
+
+
+def _format_ts(value: float | None) -> str:
+    return datetime.fromtimestamp(value).astimezone().isoformat(timespec="seconds") if value else ""

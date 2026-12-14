@@ -15,6 +15,7 @@ const routeScales: Record<string, string> = {
   settings: "settings",
   history: "history_overview",
   "weight-analysis": "weight_analysis",
+  "base-quantize": "base_quantize",
   "image-test": "image_test",
   environment: "environment",
 };

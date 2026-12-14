@@ -31,6 +31,17 @@ configs/base.toml
 | `base_config` | `library/config/schema.py` | TOML 父配置递归合并 | 默认无 | 复用大块配置 | 嵌套过深会增加来源理解成本 | 否 |
 | `dataset_config` | 方法配置、WebUI 数据集选择 | 指向独立数据集蓝图 | 如 `configs/datasets/ip_adapter.toml`、`configs/datasets/easycontrol.toml` | 多数据集/方法专用数据布局 | 改图像、caption、分桶后需重建缓存 | 是 |
 
+### Phase 1 基座量化导出
+
+统一入口 `python tasks.py convert-base` 将导出流程分成三个动作：`--action plan` 只生成计划，`--action convert` 发布量化产物，`--action verify` 核验既有产物；`--format` 取 `qtip_1mad` 或 `mixed_nf4`，`--print-catalog` 打印当前兼容目录。脚本化场景仍可使用 `python tasks.py convert-qtip` 与 `python tasks.py convert-mixed-nf4`；后者的 `--plan-only` 支持 `main-mlp`、`all-linear`、`aqlora` 三种 policy。
+
+| 格式 | 支持的模型族 | 关键兼容约束 |
+| --- | --- | --- |
+| `qtip_1mad` | `krea2_raw`、`z_image`、`qwen_image_2_1`、`moss_image`；不含 `anima` | 2/3/4-bit + AQLoRA；encoder mode 为 `base`、`scale_refit`、`diag_h`、`block_ldlq`。`diag_h` 与 `block_ldlq` 在 `convert` 时必须给 `--hessian-dir`。 |
+| `mixed_nf4` | `anima`、`krea2_raw`、`z_image`、`qwen_image_2_1`；不含 `moss_image` | `main-mlp` 与 `aqlora` 适用于四族；`all-linear` 只适用于 `qwen_image_2_1`。 |
+
+导出产物供训练或独立推理按文件头 manifest 自动识别；基座量化不会改变训练配置合并链，也不等同于运行期 `base_compute=nf4`。
+
 ## 显存优化配置
 
 | 配置名 | 所在位置 | 作用 | 默认值/候选值 | 适用场景 | 风险或副作用 | UI 暴露 |
@@ -44,6 +55,7 @@ configs/base.toml
 | `block_swap_int8_restore_chunk_rows` | `library/training/cli_args.py`、`library/runtime/block_swap_config.py`、WebUI catalog | `reuse_storage` 模式每次处理的行数 | 默认 `0`（整块） | 压低非融合模式的瞬时显存峰值 | 行数过小会增加 kernel 次数并变慢。env 回退 `ANIMA_BLOCK_SWAP_INT8_RESTORE_CHUNK_ROWS` | 是 |
 | `auto_block_swap` / `block_swap_auto` | `library/training/auto_block_swap/`、`library/runtime/block_swap_auto.py`、WebUI catalog | 启动前独立校准块交换数（`auto_block_swap`）或首步优化器边界一次性晋升常驻块（`block_swap_auto`） | 默认关闭 | 未知硬件初始标定或按显存余量减少换块 | 实验功能；不支持 PP 等拓扑，详见 `docs/configuration/auto-block-swap.md` | `auto_block_swap` 是；`block_swap_auto` CLI |
 | `base_compute` / `nf4_prequantized_path` / `nf4_dir1` / `krea2_attn_fp16` | `configs/base.toml`、`configs/methods/krea2_lora_nf4_fp16.toml`、`library/quantization/`、WebUI catalog | 基座量化精度（`bf16`/`nf4` 主流档及 `w8a16_convrot`/`w8a8_convrot` 兼容对照）与 Krea-2 `sm<80` 内层 FP16 路径 | `base_compute` 默认 `bf16`；`nf4_dir1`/`krea2_attn_fp16` 默认 `false` | 低显存量化训练、Krea-2 V100/Turing NF4 或 Anima/Krea-2 兼容对照 | NF4 外层 compute 恒为 BF16；`nf4_dir1`/`krea2_attn_fp16` 仅限 `sm<80` Krea-2；8-bit 优先用 `w8a8_jetfire` | 是 |
+| 基座量化导出 | `tasks.py convert-base`、`scripts/quantization/convert_base_model.py`、`scripts/quantization/convert_qtip_1mad.py`、`scripts/quantization/convert_mixed_nf4.py` | 将普通 BF16 基座导出为 `qtip_1mad` 或 `mixed_nf4` 自包含产物，并执行计划/转换/核验 | 统一入口：`--format qtip_1mad|mixed_nf4`、`--action plan|convert|verify`、`--print-catalog`；直接入口仍为 `convert-qtip` / `convert-mixed-nf4` | 离线量化后供训练或独立推理加载 | 族与 policy 必须遵守兼容矩阵；QTIP 的 `diag_h`/`block_ldlq` 转换需要 `--hessian-dir`；输出拒绝覆盖既有文件 | CLI；`/next` 工作台 |
 | `base_compute=w8a8_jetfire` / `jetfire_mode` / `jetfire_scope` / `jetfire_backward_scale` / `jetfire_stochastic_rounding` / `jetfire_fused_nonlinear` | `library/training/cli_args.py`、`library/quantization/jetfire_wiring.py`、WebUI catalog | 五族主推 8-bit 路径：冻结 DiT Linear 的 32×32 Triton INT8 训练、反向随机舍入与融合非线性 | 默认不启用；`jetfire_stochastic_rounding=false`、`jetfire_fused_nonlinear=false`，其余见 [Jetfire M2.3](experimental/jetfire-triton-m23.md) | 全部五个模型族的 8-bit LoRA 训练 | 换块仅支持 `bf16` 传输，拒绝 INT8/FP8；`jetfire_fused_nonlinear` 仅在 Anima / MOSS / Krea-2 生效；Anima 400 步 `fused+SR` 已实测 | 是 |
 | `dit_triton_fusion` | `library/ops/fusion_config.py`、训练与推理 CLI `--dit_triton_fusion` | 五族 Eager 共享 Triton 融合，按族和算子支持情况生效 | 默认 `off`（仍读取 `DRAGON_DIT_TRITON_FUSION`），`auto` 启用 `norm`、`act`、`rope`，`all` 再尝试 `pack` | CLI 可单选或用逗号组合归一化、激活、RoPE 和冻结投影打包四项 | 打包要求投影满足冻结等条件，首次编译和打包有额外开销。对照见[五族单块基准](../scripts/benchmarks/bench_eager_triton_five_families.py) | 是 |
 | `moss_triton_fusion` | `library/training/cli_args.py`、`library/models/moss_image/{integration,triton_ops}.py`、`inference.py`、WebUI catalog | MOSS-Image 专属 Triton 逐元素融合开关（SiTU-GLU 与 RMSNorm/AdaLN） | 默认 `off`，候选 `off`、`all`、`situ`、`norm` | MOSS-Image 训练与独立推理降显存提速（兼容 BF16 / `w8a8_jetfire` / QTIP 1MAD） | 非 `off` 时优先决定 SiTU 与归一化。`off` 时先读 `MOSS_TRITON_FUSION`，仍关闭则继承 `dit_triton_fusion` 的 `act` 与 `norm`。共享 `rope`、`pack` 不受影响。见 [MOSS Triton 融合 A/B](findings/moss_ga102_triton_fusion_ab_20261210.md) | 是 |
@@ -163,6 +175,7 @@ configs/base.toml
 | 资源快捷按钮 `OOM 兜底` | `web/frontend-next/src/features/training-config/resourceGroups.ts` | block swap + selective checkpoint | `blocks_to_swap=12`、`selective_checkpoint=mlp_only`、`profile=off` | 普通路径仍 OOM | 会变慢；不适合作为 LoKr 首选 fallback | 是 |
 | Web 全局设置 | `configs/web-ui-settings.toml`、`web/services/settings_service.py` | 输出根目录、配置根和界面比例 | `output_root=output/runs` | WebUI runtime 输出和界面默认值 | 文档不应固化本机绝对路径 | 是 |
 | 全局模型配置库 | `configs/web-ui-settings.toml`、`web/services/model_config_service.py` | 有序五模型族（Anima/Krea-2/Z-Image/Qwen Image 2.1/MOSS-Image）路径组合与只读能力标签 | `model_config_library.items`；默认项镜像 `[global]` 路径与 `model_family` | 新建预设、配置页选择和旧消费者兼容 | 默认项切换会影响空路径配置的回退值 | 是 |
+| **基座量化**工作台 | `/next` 侧边栏工具、`/base-quantize` | 独立执行 Phase 1 基座量化导出，不进入训练配置合并链 | 预设选择、格式/模型族/策略等变体参数、Plan 预览、异步 subprocess、自动 verify、历史日志 | 交互式导出与核验 QTIP 1MAD / mixed NF4 | 启动前检查磁盘空间并阻止 GPU 冲突；转换失败保留日志，不自动重试或覆盖输出 | 是 |
 
 ## 实验方法配置
 
