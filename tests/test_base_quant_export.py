@@ -21,11 +21,15 @@ from library.quantization.policy import FAMILIES
 from scripts.quantization.convert_mixed_nf4 import convert
 
 
-def _source(path: Path, family="krea2_raw"):
+def _source(path: Path, family="krea2_raw", *, packed_qwen=False):
     root, mlp, names = FAMILIES[family]
     state = {}
-    for name in names:
-        state[f"{root}.0.{mlp}.{name}.weight"] = torch.randn(64, 64, dtype=torch.bfloat16)
+    if packed_qwen and family == "qwen_image_2_1":
+        state[f"{root}.0.{mlp}.gate_up.weight"] = torch.randn(128, 64, dtype=torch.bfloat16)
+        state[f"{root}.0.{mlp}.out.weight"] = torch.randn(64, 64, dtype=torch.bfloat16)
+    else:
+        for name in names:
+            state[f"{root}.0.{mlp}.{name}.weight"] = torch.randn(64, 64, dtype=torch.bfloat16)
     state[f"{root}.0.attn.weight"] = torch.randn(64, 64, dtype=torch.bfloat16)
     if family == "qwen_image_2_1":
         state["tiny.weight"] = torch.randn(64, 64, dtype=torch.bfloat16)
@@ -78,33 +82,48 @@ def test_qtip_validation_fails_closed(params):
 
 def test_filename_estimate_and_argv():
     assert suggest_output_filename("model.safetensors", fmt="mixed_nf4", family="krea2_raw") == "model_nf4_main_mlp.safetensors"
+    assert suggest_output_filename(
+        "model.safetensors", fmt="qtip_1mad", family="krea2_raw", params={"bits": 4, "L": None},
+    ) == "model_qtip_4b_l10.safetensors"
+    assert suggest_output_filename(
+        "model.safetensors", fmt="qtip_1mad", family="krea2_raw", params={"bits": 3, "L": "auto", "encoder_mode": "scale_refit"},
+    ) == "model_qtip_3b_l8_scale_refit.safetensors"
     assert estimate_output_bytes(100, fmt="mixed_nf4") == 64 * 1024 * 1024
     argv = build_converter_argv(fmt="mixed_nf4", action="plan", family="krea2_raw", source="in.safetensors", output=None, params={"policy": "main-mlp"})
     assert argv[:3] == ["scripts/quantization/convert_mixed_nf4.py", "--family", "krea2_raw"]
     assert "--plan-only" in argv and "--policy" in argv
 
 
-@pytest.mark.parametrize("policy,family", [("main-mlp", "krea2_raw"), ("all-linear", "qwen_image_2_1")])
-def test_static_plan_does_not_load_model_or_write_output(tmp_path, monkeypatch, policy, family):
-    source = _source(tmp_path / "source.safetensors", family)
-    monkeypatch.setattr("scripts.quantization.convert_mixed_nf4._load_source_model", lambda *a: _tiny_model(family))
+@pytest.mark.parametrize(
+    "policy,family,packed_qwen",
+    [
+        ("main-mlp", "krea2_raw", False),
+        ("main-mlp", "z_image", False),
+        ("all-linear", "qwen_image_2_1", False),
+        ("all-linear", "qwen_image_2_1", True),
+    ],
+)
+def test_static_plan_does_not_load_model_or_write_output(tmp_path, monkeypatch, policy, family, packed_qwen):
+    source = _source(tmp_path / "source.safetensors", family, packed_qwen=packed_qwen)
+
+    def _forbid_model_load(*_args, **_kwargs):
+        pytest.fail("_load_source_model must not be called for static plan")
+
+    monkeypatch.setattr("scripts.quantization.convert_mixed_nf4._load_source_model", _forbid_model_load)
     report_path = tmp_path / "report.json"
     report = convert(family=family, source=source, policy=policy, plan_only=True, report_json=report_path)
     assert report["quantized_count"] == len(report["quantized_modules"]) > 0
     assert report["kept_bf16_count"] == len(report["kept_bf16_modules"])
     assert report_path.exists() and json.loads(report_path.read_text()) == report
+    if packed_qwen:
+        assert "transformer_blocks.0.img_mlp.gate_layer" in report["quantized_modules"]
+        assert "transformer_blocks.0.img_mlp.proj" in report["quantized_modules"]
 
 
-def test_aqlora_plan_uses_synthetic_weights(tmp_path):
+def test_aqlora_plan_uses_synthetic_weights(tmp_path, monkeypatch):
     source = _source(tmp_path / "source.safetensors")
-    monkeypatch = pytest.MonkeyPatch()
-    monkeypatch.setattr("scripts.quantization.convert_mixed_nf4._load_source_model", lambda *args: _tiny_model())
-    try:
-        report = convert(family="krea2_raw", source=source, policy="aqlora", plan_only=True, keep_bf16_ratio=0.25)
-    except ImportError as exc:
-        pytest.skip(f"AQLoRA optional dependency unavailable: {exc}")
-    finally:
-        monkeypatch.undo()
+    monkeypatch.setattr("scripts.quantization.convert_mixed_nf4._load_source_model", lambda *_args: _tiny_model())
+    report = convert(family="krea2_raw", source=source, policy="aqlora", plan_only=True, keep_bf16_ratio=0.25)
     assert report["candidate_count"] == report["quantized_count"] + report["kept_bf16_count"]
     assert report["keep_bf16_ratio"] == 0.25
 

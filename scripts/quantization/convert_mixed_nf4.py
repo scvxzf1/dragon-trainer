@@ -90,12 +90,48 @@ def _convert_model_aqlora(model, source, output, *, family, aqlora_scope, aqlora
     return save_mixed_nf4(model, output, family=family, source_sha256=_source_sha256(source), policy=AQLORA_POLICY, aqlora_scope=scope, aqlora_metric=aqlora_metric, aqlora_budget_mode=aqlora_budget_mode, keep_bf16_ratio=keep_bf16_ratio, quantize_device=quantize_device, aqlora_plan=plan)
 
 
+def _read_static_linear_shapes(source, family):
+    from safetensors import safe_open
+    from library.quantization.policy import FAMILIES
+
+    root = FAMILIES[family][0]
+    with safe_open(str(source), framework="pt", device="cpu") as handle:
+        raw_shapes = {
+            key: tuple(int(dim) for dim in handle.get_slice(key).get_shape())
+            for key in handle.keys()
+        }
+    prefix = ""
+    if not any(key.startswith(f"{root}.") for key in raw_shapes):
+        for candidate_prefix in ("model.diffusion_model.", "transformer."):
+            if any(key.startswith(f"{candidate_prefix}{root}.") for key in raw_shapes):
+                prefix = candidate_prefix
+                break
+    linear_shapes = {}
+    for key, shape in raw_shapes.items():
+        if prefix and not key.startswith(prefix):
+            continue
+        trimmed = key[len(prefix):] if prefix else key
+        if not trimmed.endswith(".weight") or len(shape) != 2:
+            continue
+        module_path = trimmed[:-7]
+        if (
+            family == "qwen_image_2_1"
+            and module_path.startswith("transformer_blocks.")
+            and module_path.endswith(".img_mlp.gate_up")
+            and shape[0] % 2 == 0
+        ):
+            half_rows = shape[0] // 2
+            base = module_path[:-len("gate_up")]
+            linear_shapes[f"{base}gate_layer"] = (half_rows, shape[1])
+            linear_shapes[f"{base}proj"] = (half_rows, shape[1])
+            continue
+        linear_shapes[module_path] = shape
+    return linear_shapes
+
+
 def _static_plan(source, family, policy, report_json):
-    from library.quantization.policy import (
-        ALL_LINEAR_POLICY,
-        POLICY,
-        model_paths,
-    )
+    from library.models.family_registry import MODEL_FAMILY_REGISTRY
+    from library.quantization.policy import FAMILIES, POLICY, policy_paths
 
     if family == "anima":
         from safetensors import safe_open
@@ -112,14 +148,36 @@ def _static_plan(source, family, policy, report_json):
         ))
         quantized = tuple(quantized_paths())
     else:
-        import torch
-        model = _load_source_model(family, source, torch.bfloat16)
-        quant_policy = ALL_LINEAR_POLICY if policy == "all-linear" else POLICY
-        quantized = tuple(model_paths(model, family, quant_policy))
-        candidates = tuple(sorted(
-            name for name, module in model.named_modules()
-            if name and type(module) is torch.nn.Linear
-        ))
+        linear_shapes = _read_static_linear_shapes(source, family)
+        candidates = tuple(sorted(linear_shapes))
+        if policy == "all-linear":
+            spec = MODEL_FAMILY_REGISTRY.get(family)
+            if spec is None or not spec.topology.supports_all_linear_nf4:
+                raise ValueError("All-linear NF4 policy is supported only for qwen_image_2_1")
+            quantized = tuple(sorted(
+                path for path, shape in linear_shapes.items()
+                if shape[0] % 64 == 0 and shape[1] % 64 == 0
+            ))
+            if not quantized:
+                raise ValueError(f"{family} model has no mod-64 eligible Linear modules")
+        else:
+            root = FAMILIES[family][0]
+            indices = {
+                int(parts[1])
+                for path in candidates
+                if path.startswith(f"{root}.")
+                for parts in (path.split("."),)
+                if len(parts) >= 3 and parts[1].isascii() and parts[1].isdecimal()
+            }
+            if not indices or indices != set(range(len(indices))):
+                raise ValueError("Expected complete main block collection")
+            quantized = tuple(policy_paths(family, len(indices), POLICY))
+            for path in quantized:
+                shape = linear_shapes.get(path)
+                if shape is None:
+                    raise ValueError(f"Missing policy module: {path}")
+                if shape[0] % 64 or shape[1] % 64:
+                    raise ValueError(f"NF4 dimensions must be divisible by 64: {path}")
     if not quantized or not set(quantized).issubset(candidates):
         raise ValueError("Mixed NF4 plan targets do not match candidate Linear modules")
     kept = tuple(path for path in candidates if path not in set(quantized))

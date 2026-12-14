@@ -43,16 +43,6 @@ def _source(path: Path, family: str = "krea2_raw") -> tuple[Path, nn.Module]:
     return path, model
 
 
-def _tiny_qtip_model() -> nn.Module:
-    torch.manual_seed(23)
-    model = nn.Module()
-    block = nn.Module()
-    block.attn = nn.Module()
-    block.attn.proj = nn.Linear(64, 64, dtype=torch.bfloat16)
-    model.blocks = nn.ModuleList([block])
-    return model.eval()
-
-
 def _run_base(monkeypatch, capsys, *, family, source, fmt, action, output=None, model=None, **options):
     model = model if model is not None else _tiny_model(family)
     monkeypatch.setattr(
@@ -131,8 +121,7 @@ def test_mixed_nf4_qwen_all_linear_unified_e2e(tmp_path, monkeypatch, capsys):
 
 
 def test_qtip_unified_base_scale_refit_and_diag_h_e2e(tmp_path, monkeypatch, capsys):
-    source, _ = _source(tmp_path / "qtip.safetensors")
-    model = _tiny_qtip_model()
+    source, model = _source(tmp_path / "qtip.safetensors")
     monkeypatch.setattr("scripts.quantization.convert_qtip_1mad._load_source_model", lambda *_args: model)
     monkeypatch.setattr("scripts.quantization.convert_mixed_nf4._load_source_model", lambda *_args: model)
 
@@ -188,36 +177,12 @@ def test_tasks_subprocess_catalog_plan_and_mixed_help(tmp_path):
     assert {family["id"] for family in catalog["families"]} >= set(formats["mixed_nf4"]["supported_families"])
 
     source, _ = _source(tmp_path / "subprocess.safetensors")
-    shim_dir = tmp_path / "python-shim"
-    shim_dir.mkdir()
-    (shim_dir / "sitecustomize.py").write_text(
-        "import torch\n"
-        "from torch import nn\n"
-        "from library.models.krea2_raw import weights\n"
-        "from library.quantization.policy import FAMILIES\n"
-        "def _tiny(*args, **kwargs):\n"
-        "    model = nn.Module()\n"
-        "    block = nn.Module()\n"
-        "    mlp = nn.Module()\n"
-        "    root, mlp_name, names = FAMILIES['krea2_raw']\n"
-        "    for name in names:\n"
-        "        setattr(mlp, name, nn.Linear(64, 64, dtype=torch.bfloat16))\n"
-        "    setattr(block, mlp_name, mlp)\n"
-        "    setattr(model, root, nn.ModuleList([block]))\n"
-        "    return model\n"
-        "weights.load_krea2_dit = _tiny\n",
-        encoding="utf-8",
-    )
-    subprocess_env = env.copy()
-    subprocess_env["PYTHONPATH"] = os.pathsep.join(
-        [str(shim_dir), str(ROOT), "/mnt/ssd/训练器相关/dragon-trainer/.venv/lib/python3.13/site-packages"]
-    )
     report = tmp_path / "subprocess-plan.json"
     plan_run = subprocess.run(
         [py, "tasks.py", "convert-base", "--", "--format", "mixed_nf4", "--action", "plan",
          "--family", "krea2_raw", "--source", str(source), "--policy", "main-mlp",
          "--report-json", str(report)],
-        cwd=ROOT, env=subprocess_env, check=True, capture_output=True, text=True, timeout=20,
+        cwd=ROOT, env=env, check=True, capture_output=True, text=True, timeout=20,
     )
     plan = json.loads(next(line for line in plan_run.stdout.splitlines() if line.startswith("{")))
     assert plan["quantized_count"] == 3

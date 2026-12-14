@@ -115,10 +115,14 @@ class BaseQuantizeService:
                                     source=str(source) if source else None,
                                     output=str(output) if output else None,
                                     params=params, report_json=str(report_path) if action == "plan" else None)
-        self.process = await asyncio.create_subprocess_exec(
-            resolve_web_python_executable(root=self.root), *argv, cwd=str(self.root), env=self._subprocess_env(),
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
-        )
+        try:
+            self.process = await asyncio.create_subprocess_exec(
+                resolve_web_python_executable(root=self.root), *argv, cwd=str(self.root), env=self._subprocess_env(),
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+            )
+        except Exception:
+            shutil.rmtree(job_dir, ignore_errors=True)
+            raise
         self.status, self.running, self.action = "running", True, action
         self._history_action = action
         self.format, self.family = fmt, family
@@ -146,14 +150,16 @@ class BaseQuantizeService:
             params = {**params, "hessian_dir": str(hessian)}
         if cache is not None:
             params = {**params, "cache_dir": str(cache)}
-        validate_base_quant_request(fmt=fmt, action=action, family=family,
-                                    source=str(source) if source else None,
-                                    output=str(output) if output else None, params=params)
+        normalized_params = validate_base_quant_request(
+            fmt=fmt, action=action, family=family,
+            source=str(source) if source else None,
+            output=str(output) if output else None, params=params,
+        )
         if source is not None:
             self._validate_source(source, fmt, family)
         if hessian is not None and not hessian.is_dir():
             raise FileNotFoundError("hessian_dir 必须是已存在目录")
-        return fmt, family, source, params, output
+        return fmt, family, source, normalized_params, output
 
     def _resolve_input(self, value: Any, label: str, *, optional: bool) -> Path | None:
         raw = path_safety.normalize_user_path_value(str(value or ""))
@@ -172,7 +178,10 @@ class BaseQuantizeService:
         if "file" in kinds and source.is_file() and source.suffix.lower() == ".safetensors":
             return
         if "dir" in kinds and source.is_dir():
-            return
+            roots = [source / "transformer"] if (source / "transformer").is_dir() else [source]
+            if any(path.is_file() for root in roots for path in root.glob("*.safetensors")):
+                return
+            raise ValueError("source 目录中未找到 .safetensors 权重文件")
         raise ValueError("source 必须符合该模型族支持的 safetensors 文件或 Diffusers 目录格式")
 
     def _validate_output(self, source: Path | None, output: Path | None, fmt: str, params: dict[str, Any]) -> None:
@@ -181,6 +190,10 @@ class BaseQuantizeService:
             raise ValueError("输出文件必须以 .safetensors 结尾")
         if output == source:
             raise ValueError("输出路径不能与源路径相同")
+        if output.parent.exists() and not output.parent.is_dir():
+            raise ValueError("输出路径的父目录不是有效目录")
+        if not output.parent.exists():
+            raise FileNotFoundError(f"输出目录不存在: {output.parent}")
         if output.exists():
             raise FileExistsError("输出文件已存在，拒绝覆盖")
         estimate = estimate_output_bytes(self._source_size(source), fmt=fmt, params=params)
@@ -213,40 +226,62 @@ class BaseQuantizeService:
         return False, None
 
     async def _monitor(self, action: str, argv: list[str], params: dict[str, Any], auto_verify: bool) -> None:
-        code = await self._consume_process()
-        if self._stop_requested:
-            self.status = "stopped"
-        elif code != 0:
-            self.status, self.error = "failed", f"基座量化异常退出 (code={code})"
-        elif action == "plan":
-            self.plan_report = self._read_json(self._report_path)
-            self.status = "completed"
-        else:
-            self.result = self._last_json_log()
-            if action == "verify":
-                self.verify_result = self.result
-            if action == "convert" and auto_verify:
-                self.action = "verify"
-                verify_argv = build_converter_argv(fmt=self.format, action="verify", family=self.family,
-                                                   source=self.last_request.get("source"), output=self.last_request.get("output"), params=params)
-                self.process = await asyncio.create_subprocess_exec(
-                    resolve_web_python_executable(root=self.root), *verify_argv, cwd=str(self.root),
-                    env=self._subprocess_env(), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
-                verify_code = await self._consume_process()
-                self.verify_result = self._last_json_log()
-                if verify_code != 0:
-                    self.status, self.error = "failed", f"量化结果校验异常退出 (code={verify_code})"
+        try:
+            code = await self._consume_process()
+            if self._stop_requested:
+                self.status = "stopped"
+            elif code != 0:
+                self.status, self.error = "failed", f"基座量化异常退出 (code={code})"
+            elif action == "plan":
+                self.plan_report = self._read_json(self._report_path)
+                self.status = "completed"
+            else:
+                self.result = self._last_json_log()
+                if action == "verify":
+                    self.verify_result = self.result
+                if action == "convert" and auto_verify:
+                    if self._stop_requested:
+                        self.status = "stopped"
+                    else:
+                        self.action = "verify"
+                        verify_argv = build_converter_argv(
+                            fmt=self.format, action="verify", family=self.family,
+                            source=self.last_request.get("source"),
+                            output=self.last_request.get("output"), params=params,
+                        )
+                        self.process = await asyncio.create_subprocess_exec(
+                            resolve_web_python_executable(root=self.root),
+                            *verify_argv, cwd=str(self.root),
+                            env=self._subprocess_env(),
+                            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+                        )
+                        verify_code = await self._consume_process()
+                        self.verify_result = self._last_json_log()
+                        if self._stop_requested:
+                            self.status = "stopped"
+                        elif verify_code != 0:
+                            self.status, self.error = "failed", f"量化结果校验异常退出 (code={verify_code})"
+                        else:
+                            self.status = "completed"
                 else:
                     self.status = "completed"
-            else:
-                self.status = "completed"
-        self.running = False
-        self.finished_at = time.time()
-        self.process = None
-        self._persist_history()
-        if self._job_dir:
-            shutil.rmtree(self._job_dir, ignore_errors=True)
-        self._monitor_task = None
+        except asyncio.CancelledError:
+            self.status = "stopped" if self._stop_requested else "failed"
+            raise
+        except Exception as exc:
+            self.status = "failed"
+            self.error = f"基座量化监控异常: {exc}"
+            self.logs.append(self.error)
+        finally:
+            self.running = False
+            self.finished_at = time.time()
+            self.process = None
+            self._persist_history()
+            if self._job_dir:
+                shutil.rmtree(self._job_dir, ignore_errors=True)
+            self._job_dir = None
+            self._report_path = None
+            self._monitor_task = None
 
     async def _consume_process(self) -> int:
         assert self.process is not None
@@ -276,7 +311,7 @@ class BaseQuantizeService:
             return None
 
     async def stop(self) -> dict[str, Any]:
-        if not self.running or self.process is None:
+        if not self.running:
             raise RuntimeError("当前没有运行中的基座量化任务")
         self._stop_requested = True
         await self._terminate_process()
@@ -326,7 +361,7 @@ class BaseQuantizeService:
         entry = {"id": self._job_dir.name if self._job_dir else uuid.uuid4().hex,
                  "action": self._history_action or self.action, "format": self.format, "family": self.family,
                  "source": self.last_request.get("source") or "", "output": self.last_request.get("output") or "",
-                 "status": self.status, "verified": self.verify_result is not None,
+                 "status": self.status, "verified": self.status == "completed" and self.verify_result is not None,
                  "finished_at_text": _format_ts(self.finished_at), "summary": self.verify_result or self.result or self.plan_report}
         self.history = ([entry] + self.history)[:30]
         try:

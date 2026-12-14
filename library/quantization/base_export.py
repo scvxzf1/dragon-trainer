@@ -164,14 +164,18 @@ def suggest_output_filename(source: str | Path, *, fmt: str, family: str, params
     path = Path(source)
     stem = path.name or "model" if path.is_dir() or path.suffix != ".safetensors" else path.stem
     if fmt == "qtip_1mad":
-        bits = values.get("bits", 4)
-        level = values.get("L", 10 if bits == 4 else 8)
-        mode = values.get("encoder_mode", "base")
+        bits_raw = values.get("bits")
+        bits = 4 if bits_raw is None else int(bits_raw)
+        level_raw = values.get("L")
+        level = (10 if bits == 4 else 8) if level_raw in (None, "", "auto") else int(level_raw)
+        mode = values.get("encoder_mode") or "base"
         suffix = f"_{mode}" if mode != "base" else ""
         return f"{stem}_qtip_{bits}b_l{level}{suffix}.safetensors"
     if fmt == "mixed_nf4":
-        policy = values.get("policy", "main-mlp")
-        suffix = f"_r{round(float(values.get('keep_bf16_ratio', 0.15)) * 100)}" if policy == "aqlora" else ""
+        policy = values.get("policy") or "main-mlp"
+        keep_raw = values.get("keep_bf16_ratio")
+        keep_ratio = 0.15 if keep_raw is None else float(keep_raw)
+        suffix = f"_r{round(keep_ratio * 100)}" if policy == "aqlora" else ""
         return f"{stem}_nf4_{policy.replace('-', '_')}{suffix}.safetensors"
     raise ValueError(f"Unknown base quant format: {fmt!r}")
 
@@ -179,7 +183,9 @@ def suggest_output_filename(source: str | Path, *, fmt: str, family: str, params
 def estimate_output_bytes(source_bytes: int, *, fmt: str, params: Mapping[str, Any] | None = None) -> int:
     values = dict(params or {})
     if fmt == "qtip_1mad":
-        estimate = source_bytes * (values.get("bits", 4) / 16.0 + 0.15)
+        bits_raw = values.get("bits")
+        bits = 4 if bits_raw is None else int(bits_raw)
+        estimate = source_bytes * (bits / 16.0 + 0.15)
     elif fmt == "mixed_nf4":
         estimate = source_bytes * 0.65
     else:
