@@ -47,6 +47,7 @@
 - **采样批次块交换生命周期**：训练预览在一批样张进出时统一切换块交换并恢复 adapter 状态与 RNG（见 [采样生命周期验收](findings/sampling_batch_lifecycle_20261002.md)）；通用预览 VAE 分块解码策略 `sample_vae_decode` 覆盖全部 5 个模型族（见 [训练预览显存策略](configuration/sample-preview-memory.md)）。
 
 ### 2. 精度改写与 NF4 边界
+- **五族 Eager Triton 融合**：`--dit_triton_fusion` 默认 `off`（仍读取 `DRAGON_DIT_TRITON_FUSION`）。`auto` 在各族支持的路径启用 `norm`、`act`、`rope`，`all` 额外尝试 `pack`。CLI 也可单选或用逗号组合这四项。MOSS-Image 的 SiTU 与归一化优先采用非 `off` 的 `moss_triton_fusion`，其次读取 `MOSS_TRITON_FUSION`，两者均关闭时继承共享设置。`rope` 和 `pack` 始终由共享设置控制。参见[五族 BF16 单块基准](../scripts/benchmarks/bench_eager_triton_five_families.py)。
 - **Pre-Ampere（`sm<80`）精度复检**：`library/training/precision_policy.py::resolve_mixed_precision` 在不支持原生 BF16 Tensor Core 的设备（如 V100 `sm70`、Turing `sm75`）上会将默认 `bf16` 改写为 `fp16`，随后 `train_session.py` 强制执行 `recheck_compat_after_precision_resolve` 二次门禁，确保改写后的精度仍满足目标模型族契约。
 - **NF4 路径区分**：
   - Krea-2 支持 `base_compute="nf4"`（外层 `compute_dtype` 恒为 BF16）；在 `sm<80` 上可通过显式实验开关 `--nf4_dir1` + `--krea2_attn_fp16`（`configs/methods/krea2_lora_nf4_fp16.toml`）启用外层 BF16 + 内层 FP16 逐层缩放路径（豁免全局 `bf16->fp16` 改写）。
