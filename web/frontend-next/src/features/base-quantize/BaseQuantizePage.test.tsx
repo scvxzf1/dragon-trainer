@@ -7,7 +7,7 @@ import { BaseQuantizePage } from "./BaseQuantizePage";
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 
 const qtip = { id: "qtip_1mad", label: "QTIP 1MAD", description: "QTIP", supported_families: ["qwen_image_2_1", "krea2_raw"], family_capabilities: { qwen_image_2_1: { source_kinds: ["diffusers"], policies: ["main-mlp", "aqlora", "all-linear"] }, krea2_raw: { source_kinds: ["single_file"] } }, presets: [{ id: "qtip_4b_base", label: "4-bit 平衡", description: "", params: { bits: 4, encoder_mode: "base" } }, { id: "qtip_3b_base", label: "3-bit 显存", description: "", params: { bits: 3, encoder_mode: "base" } }, { id: "qtip_3b_scale_refit", label: "3-bit Scale Refit", description: "", params: { bits: 3, encoder_mode: "scale_refit" } }, { id: "qtip_2b_diag_h", label: "2-bit Diag-H 探索", description: "", params: { bits: 2, encoder_mode: "diag_h" }, requires_hessian_dir: true }, { id: "qtip_2b_block_ldlq", label: "2-bit Block-LDLQ", description: "", params: { bits: 2, encoder_mode: "block_ldlq" }, requires_hessian_dir: true }], defaults: { bits: 4, L: "auto", encoder_mode: "base", score_device: "cpu", quantize_device: "cpu" }, options: { aqlora_scopes: ["attention", "mlp"], aqlora_metrics: ["hessian"], aqlora_budget_modes: ["ratio"], score_quant_formats: ["int8"] } };
-const mixed = { ...qtip, id: "mixed_nf4", label: "Mixed NF4", supported_families: ["qwen_image_2_1", "krea2_raw"], family_capabilities: { qwen_image_2_1: { source_kinds: ["diffusers"], policies: ["main-mlp", "aqlora", "all-linear"] }, krea2_raw: { source_kinds: ["single_file"], policies: ["main-mlp", "aqlora"] } }, presets: [{ id: "nf4_main_mlp", label: "Main-MLP", description: "", params: { policy: "main-mlp" } }, { id: "nf4_aqlora", label: "AQLoRA", description: "", params: { policy: "aqlora" } }, { id: "nf4_all_linear", label: "All-Linear", description: "", params: { policy: "all-linear" } }], defaults: { policy: "main-mlp" } };
+const mixed = { ...qtip, id: "mixed_nf4", label: "Mixed NF4", supported_families: ["qwen_image_2_1", "krea2_raw", "anima"], family_capabilities: { qwen_image_2_1: { source_kinds: ["diffusers"], policies: ["main-mlp", "aqlora", "all-linear"] }, krea2_raw: { source_kinds: ["single_file"], policies: ["main-mlp", "aqlora"] }, anima: { source_kinds: ["file"], policies: ["main-mlp", "aqlora"] } }, presets: [{ id: "nf4_main_mlp", label: "Main-MLP", description: "", params: { policy: "main-mlp" } }, { id: "nf4_aqlora", label: "AQLoRA", description: "", params: { policy: "aqlora" } }, { id: "nf4_all_linear", label: "All-Linear", description: "", params: { policy: "all-linear" } }], defaults: { policy: "main-mlp" } };
 const catalog = { ok: true, formats: [qtip, mixed], families: [{ id: "qwen_image_2_1", label: "Qwen Image 2.1" }, { id: "krea2_raw", label: "Krea-2" }, { id: "anima", label: "Anima" }, { id: "moss_image", label: "MOSS" }], gpu_busy: false, gpu_busy_reason: null };
 const idle = { ok: true, status: "idle", running: false, action: null, format: null, family: null, error: null, started_at_text: "", finished_at_text: "", elapsed_sec: 0, logs: [], last_request: {}, plan_report: null, result: null, verify_result: null, history: [] };
 function setup(initialRunning = false, response = catalog) {
@@ -16,7 +16,7 @@ function setup(initialRunning = false, response = catalog) {
     const url = String(input); const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : undefined; calls.push({ url, body });
     if (url === "/api/base-quantize/catalog") return jsonResponse(response);
     if (url === "/api/base-quantize/status") return jsonResponse({ ...idle, running: initialRunning, status: initialRunning ? "running" : "idle" });
-    if (url === "/api/settings/model-configs") return jsonResponse({ ok: true, items: [{ id: "saved", name: "Saved Qwen", model_family: "qwen_image_2_1", pretrained_model_name_or_path: "/models/qwen" }], default_id: "saved", revision: "1" });
+    if (url === "/api/settings/model-configs") return jsonResponse({ ok: true, items: [{ id: "saved", name: "Saved Qwen", model_family: "qwen_image_2_1", pretrained_model_name_or_path: "/models/qwen" }, { id: "saved-anima", name: "Saved Anima", model_family: "anima", pretrained_model_name_or_path: "/models/anima.safetensors" }], default_id: "saved", revision: "1" });
     if (url.endsWith("suggest-output")) return jsonResponse({ ok: true, output: "/models/qwen-qtip", filename: "qwen-qtip", source_bytes: 100, estimated_bytes: 50, free_bytes: 1000, enough_space: true, exists: false });
     if (url.endsWith("/plan")) return jsonResponse({ ...idle, status: "completed", action: "plan", plan_report: { quantized_count: 10, kept_bf16_count: 2 }, logs: ["plan done"] });
     if (url.endsWith("/start")) return jsonResponse({ ...idle, status: "completed", action: "convert", result: { quantized_count: 10 }, logs: ["converted"] });
@@ -38,7 +38,7 @@ it("loads catalog and saved configs with defaults", async () => {
 });
 
 it("filters families and policy options by format and family", async () => {
-  setup(); await screen.findByLabelText("量化格式");
+  const calls = setup(); await screen.findByLabelText("量化格式");
   const user = userEvent.setup();
   expect(screen.queryByRole("option", { name: "Anima" })).not.toBeInTheDocument();
   await user.selectOptions(screen.getByLabelText("量化格式"), "mixed_nf4");
@@ -49,6 +49,17 @@ it("filters families and policy options by format and family", async () => {
   expect(screen.getByRole("option", { name: "all-linear" })).toBeInTheDocument();
   await user.click(screen.getByRole("button", { name: "All-Linear" }));
   expect(screen.getByLabelText("量化策略")).toHaveValue("all-linear");
+  await user.type(screen.getByLabelText("DiT 源路径"), "/models/qwen.safetensors");
+  await user.click(screen.getByRole("button", { name: "预估分层 (Plan)" }));
+  await waitFor(() => expect(calls.some(({ url }) => url.endsWith("/plan"))).toBe(true));
+  const planParams = calls.find(({ url }) => url.endsWith("/plan"))?.body?.params as Record<string, unknown>;
+  expect(planParams).toMatchObject({ policy: "all-linear" });
+  expect(planParams).not.toHaveProperty("bits");
+  expect(planParams).not.toHaveProperty("encoder_mode");
+  await user.selectOptions(screen.getByLabelText("量化格式"), "qtip_1mad");
+  await user.selectOptions(screen.getByRole("combobox", { name: "已保存模型快速填入" }), "saved-anima");
+  expect(screen.getByLabelText("量化格式")).toHaveValue("mixed_nf4");
+  expect(screen.getByLabelText("模型族")).toHaveValue("anima");
 });
 
 it("shows Hessian requirement and applies presets", async () => {

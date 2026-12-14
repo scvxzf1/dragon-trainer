@@ -115,11 +115,8 @@ class BaseQuantizeService:
                                     source=str(source) if source else None,
                                     output=str(output) if output else None,
                                     params=params, report_json=str(report_path) if action == "plan" else None)
-        env = os.environ.copy()
-        existing_pythonpath = env.get("PYTHONPATH", "")
-        env["PYTHONPATH"] = os.pathsep.join(filter(None, (str(self.root), existing_pythonpath)))
         self.process = await asyncio.create_subprocess_exec(
-            resolve_web_python_executable(root=self.root), *argv, cwd=str(self.root), env=env,
+            resolve_web_python_executable(root=self.root), *argv, cwd=str(self.root), env=self._subprocess_env(),
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
         )
         self.status, self.running, self.action = "running", True, action
@@ -208,7 +205,7 @@ class BaseQuantizeService:
         training = self.app.get("training_service")
         if training is not None:
             status = training.get_status_snapshot() if hasattr(training, "get_status_snapshot") else {}
-            if str(getattr(training, "status", "")) == "running" or status.get("running") or getattr(training, "current_task_id", ""):
+            if str(getattr(training, "status", "") or "") == "running" or bool(status.get("running")):
                 return True, "当前有训练或预处理任务正在运行"
         image_test = self.app.get("image_test_service")
         if image_test is not None and image_test.get_status_snapshot().get("running"):
@@ -312,12 +309,13 @@ class BaseQuantizeService:
     def _subprocess_env(self) -> dict[str, str]:
         env = os.environ.copy()
         env["PYTHONPATH"] = os.pathsep.join(filter(None, (str(self.root), env.get("PYTHONPATH", ""))))
+        env["PYTHONUNBUFFERED"] = "1"
         return env
 
     def _load_history(self) -> list[dict[str, Any]]:
         try:
             value = json.loads(self._history_path().read_text(encoding="utf-8"))
-            return value[-30:] if isinstance(value, list) else []
+            return value[:30] if isinstance(value, list) else []
         except (OSError, ValueError):
             return []
 
