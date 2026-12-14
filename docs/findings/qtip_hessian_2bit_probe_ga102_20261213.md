@@ -60,3 +60,22 @@
 1. **Block-LDLQ 收益显著大于仅对角加权**：仅做尺度重拟合与对角 Hessian 在 8 层平均上分别带来 `+0.24 dB` 与 `+0.36 dB`（`2b_l10`）/`+0.59 dB`（`3b_l8`）；加入旋转域跨块相关性误差补偿 `block_ldlq` 后，`3b_l8` 跳升 **`+4.40 dB`**（相对 L2 误差 `0.0964 -> 0.0607`），`2b_l10` 跳升 **`+4.37 dB`**（相对 `2b_l8_base` 提升 **`+4.91 dB`**），在 `attn.wq` 与 `attn.wk` 上 2-bit `block_ldlq` 反超未校准 3-bit 基线 `3b_l8_base`，全块平均距 `3b_l8_base` 仅差 `0.92 dB`。
 2. **注意敏感投影仍是 2-bit 短板**：`attn.wo` 与 `mlp.down` 即便经过 `block_ldlq`，在 2-bit 下仍分别为 `15.51 dB` 与 `14.65 dB`；结合既有 AQLoRA 混合保留策略（优先保留高敏感 `attn.wo` / `mlp.down` 为 BF16），可为全模型 2-bit / 3-bit 混合配置提供明确分层依据。
 3. **离线耗时与待验收边界**：按 Block-14 编码耗时外推至全模型，AQLoRA 保留后 `3b_l8_block_ldlq` 离线导出约需 ~30 分钟、`2b_l10_block_ldlq` 约需 ~55 分钟（同输入组共享 $L D L^T$ 分解可进一步缩短）；整模型 28 块导出、`inference.py` 多图视觉对比与 LoRA 短训冒烟留待独立 GPU 空闲窗口推进。
+
+---
+
+## 4. CPU 校准与离线导出 CLI
+
+先收集与转换分离的 Hessian sidecar，再执行 canonical QTIP 导出：
+
+```bash
+python tasks.py collect-qtip-hessian -- \
+  --family krea2_raw --source models/diffusion_models/model.safetensors \
+  --synthetic --output-dir output/qtip-hessian --mode diag_h
+python tasks.py convert-qtip -- \
+  --family krea2_raw --source models/diffusion_models/model.safetensors \
+  --output output/qtip/model_diag.safetensors \
+  --encoder-mode diag_h --hessian-dir output/qtip-hessian
+```
+
+需要完整旋转 Hessian 时，将两条命令中的 `diag_h` / `--mode` 替换为
+`block_ldlq`，并保持相同的 `--hessian-dir`。
