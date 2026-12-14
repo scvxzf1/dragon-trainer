@@ -11,7 +11,7 @@ from library.env import resolve_model_family
 MODES = frozenset({"off", "mlp", "qkv", "all"})
 
 
-def _install_eager_fusion(args, model):
+def _install_eager_fusion(args, model, network=None):
     if resolve_model_family(args) != "qwen_image_2_1":
         return
     from library.ops import configure_dit_triton_fusion, pack_fusion_enabled
@@ -19,14 +19,25 @@ def _install_eager_fusion(args, model):
     mode = configure_dit_triton_fusion(getattr(args, "dit_triton_fusion", None))
     if mode == "off":
         return
-    if (getattr(args, "torch_compile", False) or int(getattr(args, "qwen_saved_projection_blocks", 0) or 0)
-            or str(getattr(args, "base_compute", "bf16") or "bf16").lower() != "bf16"):
+    if getattr(args, "torch_compile", False) or int(getattr(args, "qwen_saved_projection_blocks", 0) or 0):
         for block in model.transformer_blocks:
             block.attn._disable_eager_fusion = block.img_mlp._disable_eager_fusion = True
         return
     from .eager_fusion import install_qwen_image_2_1_eager_fusion
 
-    install_qwen_image_2_1_eager_fusion(model, pack_linears=pack_fusion_enabled())
+    base_compute = str(getattr(args, "base_compute", "bf16") or "bf16").lower()
+    transfer_dtype = str(getattr(args, "block_swap_transfer_dtype", "bf16") or "bf16").lower()
+    quantized = getattr(model, "_mixed_nf4_family", None) or getattr(model, "_qtip_family", None)
+    jetfire = any(
+        getattr(owner, "_jetfire_fused_enabled", False) or hasattr(owner, "_jetfire_base_forward")
+        for block in model.transformer_blocks
+        for owner in (block, block.attn, block.img_mlp, *block.attn.modules(), *block.img_mlp.modules())
+    )
+    pack_linears = (
+        pack_fusion_enabled() and base_compute == "bf16" and transfer_dtype == "bf16"
+        and not quantized and not jetfire
+    )
+    install_qwen_image_2_1_eager_fusion(model, pack_linears=pack_linears, network=network)
 
 
 def install_training_block_projections(args, model: nn.Module, network) -> tuple[int, int]:
@@ -43,7 +54,7 @@ def install_training_block_projections(args, model: nn.Module, network) -> tuple
     if mode not in MODES:
         raise ValueError(f"qwen_fused_projections must be one of {sorted(MODES)}")
     if mode == "off":
-        _install_eager_fusion(args, model)
+        _install_eager_fusion(args, model, network=network)
         return 0, 0
     if resolve_model_family(args) != "qwen_image_2_1":
         raise ValueError("qwen_fused_projections is only supported for qwen_image_2_1")
@@ -121,5 +132,5 @@ def install_training_block_projections(args, model: nn.Module, network) -> tuple
         from library.models.qwen_image_2_1.segmented_training import install_segmented_training
 
         install_segmented_training(model, count=saved_blocks, budget_mib=budget_mib)
-    _install_eager_fusion(args, model)
+    _install_eager_fusion(args, model, network=network)
     return mlp_count, qkv_count

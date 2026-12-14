@@ -46,6 +46,7 @@ def device(request):
 def _model(device, *, mlp_lora=False, width=64, head_dim=16):
     torch.manual_seed(142)
     model = nn.Module()
+    model.enable_gradient_checkpointing = lambda: None
     with torch.device(device):
         block = QwenImage21TransformerBlock(width, width // head_dim, head_dim).bfloat16()
         block.requires_grad_(False)
@@ -222,12 +223,14 @@ def test_rope_adjacent_complex_pairs_and_norm_hooks(device):
         assert hooked[0].count_nonzero() == 0
 
 
-@pytest.mark.parametrize("reason", ["compile", "mixed_nf4", "segmented"])
+@pytest.mark.parametrize("reason", ["compile", "mixed_nf4", "qtip", "segmented"])
 def test_training_exclusions(reason):
     model, network = _model("cpu")
     block = model.transformer_blocks[0]
     if reason == "mixed_nf4":
         model._mixed_nf4_family = "qwen_image_2_1"
+    if reason == "qtip":
+        model._qtip_family = "qwen_image_2_1"
     segmented = reason == "segmented"
     if segmented:
         model.gradient_checkpointing = True
@@ -239,9 +242,71 @@ def test_training_exclusions(reason):
     if segmented:
         assert block._qwen_segmented_forward.original_forward.__func__ is QwenImage21TransformerBlock.forward
         assert block.attn._disable_eager_fusion and block.img_mlp._disable_eager_fusion
+    elif reason in {"mixed_nf4", "qtip"}:
+        assert "forward" in vars(block) and "forward" in vars(block.img_mlp)
+        assert type(block.attn.processor) is not QwenImage21AttnProcessor
     else:
         assert "forward" not in vars(block) and "forward" not in vars(block.img_mlp)
         assert type(block.attn.processor) is QwenImage21AttnProcessor
+
+
+@pytest.mark.parametrize("variant", ["mixed_nf4", "qtip", "jetfire"])
+def test_quantized_projection_keeps_activation_and_rope_fusion(monkeypatch, variant):
+    model, _ = _model("cpu")
+    block = model.transformer_blocks[0]
+    if variant == "mixed_nf4":
+        model._mixed_nf4_family = "qwen_image_2_1"
+    elif variant == "qtip":
+        model._qtip_family = "qwen_image_2_1"
+    else:
+        block.attn.to_q._jetfire_fused_enabled = True
+    calls = []
+    monkeypatch.setattr(ops, "fused_swiglu", lambda gate, up: calls.append("act") or gate * up)
+    ops.set_dit_triton_fusion_mode("all")
+    assert install_qwen_image_2_1_eager_fusion(model, pack_linears=True) == 1
+    assert "forward" in vars(block) and "forward" in vars(block.img_mlp)
+    assert not isinstance(block.img_mlp, FrozenQwenImage21SwiGLU)
+    assert type(block.attn.processor) is not QwenImage21AttnProcessor
+    block.img_mlp(torch.randn(1, 2, 64, dtype=torch.bfloat16))
+    assert calls == ["act"]
+
+
+@pytest.mark.parametrize("restore_mode", ["foreach", "slab"])
+def test_pack_precedes_real_swap_master_capture(restore_mode):
+    from library.models.qwen_image_2_1.block_swap import enable_qwen_image_2_1_block_swap
+
+    models = [_model("cpu") for _ in range(3)]
+    model, network = models[0]
+    model.transformer_blocks = nn.ModuleList([item.transformer_blocks[0] for item, _ in models])
+    network.unet_loras = [lora for _, item_network in models for lora in item_network.unet_loras]
+    enable_qwen_image_2_1_block_swap(model, 1, torch.device("cpu"), restore_mode=restore_mode)
+    offloader = model.offloader
+    assert offloader._cpu_weight_masters is None
+    assert all(entry is None for entry in offloader._block_module_maps)
+    args = SimpleNamespace(
+        model_family="qwen_image_2_1", dit_triton_fusion="all", qwen_fused_projections="off",
+        block_swap_transfer_dtype="bf16",
+    )
+    install_training_block_projections(args, model, network)
+    assert all(isinstance(block.img_mlp, FrozenQwenImage21SwiGLU) for block in model.transformer_blocks)
+    assert all("packed_qkv" in block.attn._modules for block in model.transformer_blocks)
+    assert offloader._cpu_weight_masters is None
+    model.offloader.prepare_block_devices_before_forward(model.transformer_blocks, free_cache=False)
+    assert len(offloader._cpu_weight_masters) == 3
+    for block_masters in offloader._cpu_weight_masters:
+        assert "attn.packed_qkv" in block_masters
+        assert "img_mlp.gate_up" in block_masters
+        assert not any(name in block_masters for name in ("attn.to_q", "attn.to_k", "attn.to_v"))
+
+
+def test_unsupported_qkv_adapter_skips_only_qkv_packing():
+    model, network = _model("cpu")
+    network.unet_loras[0].supports_packed_qkv = False
+    _install(model, network, "all")
+    block = model.transformer_blocks[0]
+    assert "packed_qkv" not in block.attn._modules
+    assert isinstance(block.img_mlp, FrozenQwenImage21SwiGLU)
+    assert "forward" in vars(block)
 
 
 def test_unmasked_swap_inner_forward_and_trainable_base():

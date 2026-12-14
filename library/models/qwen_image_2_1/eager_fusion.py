@@ -74,7 +74,12 @@ def _install_mlp(block, pack_linears):
     projections = mlp.gate_layer, mlp.proj, mlp.out
     if pack_linears is None:
         pack_linears = ops.pack_fusion_enabled() and not any(layer.weight.requires_grad for layer in projections)
-    if pack_linears and all(_plain(layer, nn.Linear) for layer in projections):
+    if pack_linears and all(
+        _plain(layer, nn.Linear) and layer.weight.dtype == torch.bfloat16
+        and not getattr(layer, "_jetfire_fused_enabled", False)
+        and not hasattr(layer, "_jetfire_base_forward")
+        for layer in projections
+    ):
         block.img_mlp = fuse_qwen_image_2_1_mlp(mlp, freeze=True)
     elif ops.act_fusion_enabled():
         mlp.forward = MethodType(_swiglu_forward, mlp)
@@ -143,16 +148,70 @@ def _block_forward(
     return hidden_states.clip(-65504, 65504) if hidden_states.dtype == torch.float16 else hidden_states
 
 
-def install_qwen_image_2_1_eager_fusion(model, *, pack_linears=None) -> int:
+def _pack_qkv_if_eligible(model, blocks, network):
+    if network is None or getattr(model, "_mixed_nf4_family", None) or getattr(model, "_qtip_family", None):
+        return
+    if getattr(model, "_qwen_image_2_1_blocks_compiled", False):
+        return
+    offloader = getattr(model, "offloader", None)
+    if offloader is not None and (
+        getattr(offloader, "_cpu_weight_masters", None) is not None
+        or any(entry is not None for entry in getattr(offloader, "_block_module_maps", ()))
+    ):
+        return
+    from networks.lora_modules.base import BaseLoRAModule
+    from .packed_qkv import install_qwen_image_2_1_packed_qkv
+
+    loras = getattr(network, "unet_loras", None)
+    if not isinstance(loras, (list, tuple)):
+        return
+    by_projection = {
+        id(lora.org_module_ref[0]): lora for lora in loras
+        if isinstance(lora, BaseLoRAModule) and lora.org_module_ref[0] is not None
+    }
+    qkv_loras = []
+    for block in blocks:
+        projections = tuple(getattr(block.attn, name, None) for name in ("to_q", "to_k", "to_v"))
+        group = tuple(by_projection.get(id(projection)) for projection in projections)
+        if any(lora is None or not getattr(lora, "supports_packed_qkv", False) for lora in group):
+            return
+        if any(
+            type(projection) is not nn.Linear or projection.bias is not None
+            or projection.weight.dtype != torch.bfloat16 or projection.weight.requires_grad
+            or getattr(projection, "_jetfire_fused_enabled", False)
+            or hasattr(projection, "_jetfire_base_forward")
+            for projection in projections
+        ):
+            return
+        qkv_loras.extend(group)
+    try:
+        install_qwen_image_2_1_packed_qkv(model, qkv_loras, freeze=True)
+    except (TypeError, RuntimeError, ValueError):
+        return
+
+
+def install_qwen_image_2_1_eager_fusion(model, *, pack_linears=None, network=None) -> int:
     """Install before swap captures weights. Explicit pack_linears=True opts into base freezing."""
     if (ops.dit_triton_fusion_mode() == "off" or getattr(model, "_qwen_image_2_1_blocks_compiled", False)
-            or getattr(model, "_mixed_nf4_family", None) or getattr(model, "_qtip_family", None)):
+    ):
         return 0
     from diffusers.models.transformers.transformer_qwenimage21 import QwenImage21TransformerBlock
 
     blocks = _check_install_timing(model)
     if any(hasattr(block, "_qwen_segmented_forward") for block in blocks):
         return 0
+    pack = ops.pack_fusion_enabled() if pack_linears is None else pack_linears
+    pack = bool(pack) and not (
+        getattr(model, "_mixed_nf4_family", None) or getattr(model, "_qtip_family", None)
+    )
+    if pack and any(
+        getattr(owner, "_jetfire_fused_enabled", False) or hasattr(owner, "_jetfire_base_forward")
+        for block in blocks
+        for owner in (block, block.attn, block.img_mlp, *block.attn.modules(), *block.img_mlp.modules())
+    ):
+        pack = False
+    if pack:
+        _pack_qkv_if_eligible(model, blocks, network)
     adapter = getattr(model, "_qwen_image_2_1_block_swap_adapter", None)
     installed = 0
     for index, block in enumerate(blocks):
@@ -160,7 +219,7 @@ def install_qwen_image_2_1_eager_fusion(model, *, pack_linears=None) -> int:
             continue
         if ops.rope_fusion_enabled():
             _install_rope(block.attn)
-        _install_mlp(block, pack_linears)
+        _install_mlp(block, pack)
         forward = block.forward if adapter is None else adapter.inner_forwards[index]
         if ops.norm_fusion_enabled() and getattr(forward, "__func__", None) is QwenImage21TransformerBlock.forward:
             if adapter is None:
