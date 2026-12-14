@@ -392,3 +392,176 @@ def test_stream_blocks_hook_lifecycle_and_error_cleanup(monkeypatch):
             raise RuntimeError("boom")
     assert log == [("layer0", "cpu"), ("layer1", "cpu")]
     assert not model.layers[0]._forward_pre_hooks and not model.layers[0]._forward_hooks
+
+
+class _CudaStreamBlock(nn.Module):
+    def __init__(self, dim: int = 64):
+        super().__init__()
+        self.a = nn.Linear(dim, dim, bias=False)
+        self.b = nn.Linear(dim, dim, bias=True)
+        self.register_buffer("scale", torch.full((dim,), 0.75, dtype=torch.bfloat16))
+        self.register_buffer("opt_none", None)
+        self.empty_param = nn.Parameter(torch.empty(0, dtype=torch.bfloat16))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.b(torch.tanh(self.a(x))) * self.scale
+
+
+class _CudaStreamModel(nn.Module):
+    def __init__(self, num_layers: int = 3, dim: int = 64):
+        super().__init__()
+        self.prefix = nn.Linear(dim, dim, bias=False)
+        self.layers = nn.ModuleList([_CudaStreamBlock(dim) for _ in range(num_layers)])
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h = self.prefix(x)
+        for layer in self.layers:
+            h = layer(h)
+        return h
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_cuda_async_stream_blocks_block_ldlq_parity_and_restore(monkeypatch, tmp_path):
+    torch.manual_seed(42)
+    base_model = _CudaStreamModel(num_layers=3, dim=64).to(dtype=torch.bfloat16)
+    sync_model = _CudaStreamModel(num_layers=3, dim=64).to(dtype=torch.bfloat16)
+    sync_model.load_state_dict(base_model.state_dict())
+
+    module = importlib.import_module("library.quantization.qtip_hessian_collect")
+    fixed_inputs = [
+        torch.randn((8, 64), dtype=torch.bfloat16),
+        torch.randn((8, 64), dtype=torch.bfloat16),
+    ]
+    call_idx = {"n": 0}
+
+    def _fake_forward(_family, current, _latent, _text, _sigma):
+        idx = call_idx["n"] % len(fixed_inputs)
+        call_idx["n"] += 1
+        return current(fixed_inputs[idx].to(device="cuda", dtype=torch.bfloat16))
+
+    monkeypatch.setattr(module, "_family_forward", _fake_forward)
+    sync_dir = tmp_path / "sync"
+    async_dir = tmp_path / "async"
+
+    sync_res = collect_qtip_hessian(
+        model=sync_model,
+        family="moss_image",
+        output_dir=sync_dir,
+        mode="block_ldlq",
+        synthetic=True,
+        num_samples=2,
+        timesteps="0.2,0.8",
+        seq_len=64,
+        device="cuda",
+        dtype=torch.bfloat16,
+        stream_blocks=False,
+    )
+
+    orig_ptrs = [layer.a.weight.data.data_ptr() for layer in base_model.layers]
+    orig_buf_ptrs = [layer.scale.data_ptr() for layer in base_model.layers]
+    orig_to_calls: list[str] = []
+    for i, layer in enumerate(base_model.layers):
+        orig_to = layer.to
+
+        def _guarded_to(*args, _orig=orig_to, _i=i, **kwargs):
+            # Track any .to() after initial CPU staging in _prepare_model_device.
+            if base_model.layers[0]._forward_pre_hooks:
+                orig_to_calls.append(f"layer{_i}")
+            return _orig(*args, **kwargs)
+
+        monkeypatch.setattr(layer, "to", _guarded_to)
+
+    call_idx["n"] = 0
+    async_res = collect_qtip_hessian(
+        model=base_model,
+        family="moss_image",
+        output_dir=async_dir,
+        mode="block_ldlq",
+        synthetic=True,
+        num_samples=2,
+        timesteps="0.2,0.8",
+        seq_len=64,
+        max_modules_per_pass=3,
+        device="cuda",
+        dtype=torch.bfloat16,
+        stream_blocks=True,
+    )
+
+    assert not orig_to_calls
+    assert sync_res["collected"] == 6 and async_res["collected"] == 6
+    sync_files = sorted(p.name for p in sync_dir.glob("*.safetensors"))
+    async_files = sorted(p.name for p in async_dir.glob("*.safetensors"))
+    assert sync_files == async_files
+    for name in sync_files:
+        d_sync, h_sync = load_qtip_hessian(sync_dir / name)
+        d_async, h_async = load_qtip_hessian(async_dir / name)
+        assert d_sync is not None and d_async is not None
+        assert h_sync is not None and h_async is not None
+        torch.testing.assert_close(d_async, d_sync, atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(h_async, h_sync, atol=1e-5, rtol=1e-5)
+
+    for layer, w_ptr, b_ptr in zip(base_model.layers, orig_ptrs, orig_buf_ptrs):
+        assert layer.a.weight.device.type == "cpu"
+        assert layer.a.weight.data.data_ptr() == w_ptr
+        assert not layer.a.weight.is_pinned()
+        assert layer.scale.device.type == "cpu"
+        assert layer.scale.data_ptr() == b_ptr
+        assert layer.opt_none is None
+        assert layer.empty_param.device.type == "cpu"
+        assert not layer._forward_pre_hooks and not layer._forward_hooks
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_cuda_async_stream_blocks_mid_forward_error_recovery():
+    from library.quantization.qtip_hessian_collect import _prepare_model_device
+
+    model = _CudaStreamModel(num_layers=3, dim=64).to(dtype=torch.bfloat16)
+    orig_ptrs = [layer.a.weight.data.data_ptr() for layer in model.layers]
+    orig_buf_ptrs = [layer.scale.data_ptr() for layer in model.layers]
+    x = torch.randn((4, 64), device="cuda", dtype=torch.bfloat16)
+
+    def _boom_forward(_x):
+        raise RuntimeError("mid-forward boom")
+
+    model.layers[1].forward = _boom_forward  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="mid-forward boom"):
+        with _prepare_model_device(model, "moss_image", "cuda", torch.bfloat16, stream_blocks=True):
+            _ = model(x)
+
+    for layer, w_ptr, b_ptr in zip(model.layers, orig_ptrs, orig_buf_ptrs):
+        assert layer.a.weight.device.type == "cpu"
+        assert layer.a.weight.data.data_ptr() == w_ptr
+        assert layer.scale.device.type == "cpu"
+        assert layer.scale.data_ptr() == b_ptr
+        assert layer.opt_none is None
+        assert not layer._forward_pre_hooks and not layer._forward_hooks
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_cuda_async_stream_blocks_nonlinear_and_multipass():
+    from library.quantization.qtip_hessian_collect import _prepare_model_device
+
+    torch.manual_seed(7)
+    stream_model = _CudaStreamModel(num_layers=4, dim=64).to(dtype=torch.bfloat16)
+    ref_model = _CudaStreamModel(num_layers=4, dim=64).to(device="cuda", dtype=torch.bfloat16)
+    ref_model.load_state_dict(stream_model.state_dict())
+
+    def _run_sequence(mod: _CudaStreamModel, x: torch.Tensor) -> torch.Tensor:
+        h = mod.prefix(x)
+        for idx in (0, 2, 1, 3):
+            h = mod.layers[idx](h)
+        h = mod.layers[0](mod.layers[0](h))
+        h = mod.layers[3](mod.layers[1](h))
+        return h
+
+    x = torch.randn((4, 64), device="cuda", dtype=torch.bfloat16)
+    with torch.no_grad():
+        ref_out = _run_sequence(ref_model, x)
+        with _prepare_model_device(stream_model, "moss_image", "cuda", torch.bfloat16, stream_blocks=True):
+            stream_out = _run_sequence(stream_model, x)
+
+    torch.testing.assert_close(stream_out, ref_out, atol=0.0, rtol=0.0)
+    for layer in stream_model.layers:
+        assert layer.a.weight.device.type == "cpu"
+        assert layer.scale.device.type == "cpu"
+        assert not layer._forward_pre_hooks and not layer._forward_hooks
