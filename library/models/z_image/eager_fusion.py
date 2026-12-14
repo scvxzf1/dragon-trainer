@@ -19,6 +19,14 @@ from torch.nn import functional as F
 from library import ops
 
 
+def _has_block_swap(model) -> bool:
+    return model is not None and bool(
+        getattr(model, "blocks_to_swap", 0)
+        or getattr(model, "_z_image_block_swap_adapter", None) is not None
+        or getattr(model, "offloader", None) is not None
+    )
+
+
 def _packed_projection(linears, model_ref=None):
     """Resolve adapters after apply_to, sharing only the live split weights.
 
@@ -26,13 +34,14 @@ def _packed_projection(linears, model_ref=None):
     Reuse a packed allocation only while all projections still own its slices.
     """
     model = model_ref() if model_ref is not None else None
-    if model is not None and (
-        getattr(model, "_z_image_block_swap_adapter", None) is not None
-        or getattr(model, "offloader", None) is not None
-    ):
+    if _has_block_swap(model):
         return None
     if any(
-        type(layer) is not nn.Linear or layer.weight.requires_grad or layer.bias is not None
+        type(layer) is not nn.Linear
+        or layer.weight.requires_grad
+        or layer.bias is not None
+        or getattr(layer, "_jetfire_fused_enabled", False)
+        or hasattr(layer, "_jetfire_base_forward")
         for layer in linears
     ):
         return None
@@ -144,10 +153,7 @@ def install_z_image_eager_fusion(dit, *, pack_linears: bool | None = None) -> in
     """Install once per block, returning the number of newly patched blocks."""
     norm, act, rope = ops.norm_fusion_enabled(), ops.act_fusion_enabled(), ops.rope_fusion_enabled()
     pack = ops.pack_fusion_enabled() if pack_linears is None else pack_linears
-    if pack_linears is None and (
-        getattr(dit, "blocks_to_swap", None)
-        or getattr(dit, "_z_image_block_swap_adapter", None) is not None
-    ):
+    if pack_linears is None and _has_block_swap(dit):
         pack = False
     if not (norm or act or rope or pack):
         return 0

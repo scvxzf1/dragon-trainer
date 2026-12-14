@@ -340,7 +340,7 @@ def load_qwen_image_2_1_dit_for_inference(
             )
             from library.ops.fusion_config import log_dit_triton_fusion_summary
 
-            installed = install_qwen_image_2_1_eager_fusion(dit)
+            installed = install_qwen_image_2_1_eager_fusion(dit, network=network)
             log_dit_triton_fusion_summary(
                 "qwen_image_2_1", installed=installed, logger_instance=logger
             )

@@ -181,26 +181,42 @@ def test_moss_quantized_qkv_and_jetfire_norm_fallback(mode, monkeypatch):
     assert all(value.shape == source.shape for value in qkv)
     assert situ_fusion_enabled() and norm_fusion_enabled()
 
-    jetfire_block = _Block(32, 64, 2).requires_grad_(False)
-    jetfire_block._jetfire_fused_enabled = True
-    jetfire_block.proj["q"]._jetfire_base_forward = lambda value: value
     residual = torch.randn_like(source)
     branch = torch.randn_like(source)
     gate = torch.randn(2, 32)
     scale, shift = torch.randn(2, 32), torch.randn(2, 32)
-    monkeypatch.setattr(
-        moss_math, "fused_residual_gate_norm_mod",
-        lambda *args, **kwargs: pytest.fail("Jetfire projection must use eager norm fallback"),
-    )
-    actual_residual, actual_norm = jetfire_block._ffn_input(
-        residual, branch, gate, scale, shift, torch.float32,
-        norm_fusion_enabled(), None, None,
-    )
-    expected_residual = residual + branch * gate[:, None]
-    torch.testing.assert_close(actual_residual, expected_residual)
-    torch.testing.assert_close(
-        actual_norm, jetfire_block.norm2(expected_residual) * (1 + scale[:, None]) + shift[:, None]
-    )
+    calls = 0
+    real_fused_norm = moss_math.fused_residual_gate_norm_mod
+
+    def spy_fused_norm(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return real_fused_norm(*args, **kwargs)
+
+    monkeypatch.setattr(moss_math, "fused_residual_gate_norm_mod", spy_fused_norm)
+
+    def assert_ffn_input(target_block, expected_calls):
+        actual_residual, actual_norm = target_block._ffn_input(
+            residual, branch, gate, scale, shift, torch.float32,
+            norm_fusion_enabled(), None, None,
+        )
+        assert calls == expected_calls
+        expected_residual = residual + branch * gate[:, None]
+        torch.testing.assert_close(actual_residual, expected_residual)
+        torch.testing.assert_close(
+            actual_norm, target_block.norm2(expected_residual) * (1 + scale[:, None]) + shift[:, None]
+        )
+
+    # Quantized projections and non-fused Jetfire still use fused_residual_gate_norm_mod.
+    assert_ffn_input(block, 1)
+
+    non_fused_jetfire = _Block(32, 64, 2).requires_grad_(False)
+    non_fused_jetfire.proj["q"]._jetfire_base_forward = lambda value: value
+    assert_ffn_input(non_fused_jetfire, 2)
+
+    fused_jetfire = _Block(32, 64, 2).requires_grad_(False)
+    fused_jetfire._jetfire_fused_enabled = True
+    assert_ffn_input(fused_jetfire, 2)
 
 
 def test_fused_situ_glu_fp32_and_bf16_fwd_bwd():

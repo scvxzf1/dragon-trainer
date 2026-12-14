@@ -156,8 +156,7 @@ def test_qknorm_rope_ignores_jetfire_weight_marker(monkeypatch):
     attention = torch.nn.Module()
     attention.is_selfattn = True
     attention.qkv_format = "bshd"
-    attention.qkv_proj = torch.nn.Linear(16, 48, bias=False)
-    attention.qkv_proj._jetfire_input_format = "e8m0"
+    attention._jetfire_fused_enabled = True
     attention.q_norm = torch.nn.LayerNorm(8)
     attention.k_norm = torch.nn.LayerNorm(8)
     q = torch.randn(1, 3, 2, 8)

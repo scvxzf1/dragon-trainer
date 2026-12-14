@@ -90,6 +90,26 @@ def test_compat_fusion_warnings_and_chinese_messages():
         assert STATIC_COMPAT_MESSAGES_ZH[code]
 
 
+def test_compat_qwen_pack_block_swap_exemption():
+    supported = check_training_compat({
+        "model_family": "qwen_image_2_1",
+        KEY: "all",
+        "blocks_to_swap": 16,
+        "base_compute": "bf16",
+        "block_swap_transfer_dtype": "bf16",
+    })
+    assert "dit_triton_fusion_pack_block_swap" not in {issue.code for issue in supported.warnings}
+
+    for overrides in ({"block_swap_transfer_dtype": "fp8"}, {"base_compute": "w8a8_jetfire"}):
+        result = check_training_compat({
+            "model_family": "qwen_image_2_1",
+            KEY: "all",
+            "blocks_to_swap": 16,
+            **overrides,
+        })
+        assert "dit_triton_fusion_pack_block_swap" in {issue.code for issue in result.warnings}
+
+
 def test_fusion_summary_logging_for_each_family(caplog):
     from library.ops.fusion_config import log_dit_triton_fusion_summary
 
@@ -295,6 +315,46 @@ def test_qwen_runner_installs_fusion_after_lora(monkeypatch, mode):
         assert isinstance(loaded.transformer_blocks[0].img_mlp, FrozenQwenImage21SwiGLU)
     else:
         assert loaded.transformer_blocks[0].img_mlp is original_mlp
+    latent = forward_for_loss(
+        loaded,
+        torch.randn(1, 64, 2, 4, dtype=torch.bfloat16),
+        torch.randn(1, 6, 4096, dtype=torch.bfloat16),
+        torch.ones(1, 6, dtype=torch.bool),
+        torch.tensor([0.5]),
+    )
+    assert torch.isfinite(latent).all()
+
+
+@torch.no_grad()
+def test_qwen_runner_packs_qkv_when_plain_lora_attached(monkeypatch):
+    from diffusers import QwenImage21Transformer2DModel
+    from library.models.qwen_image_2_1 import inference_runner as qwen_runner
+    from library.models.qwen_image_2_1.family import forward_for_loss
+    from library.models.qwen_image_2_1.fused_mlp import FrozenQwenImage21SwiGLU
+    from networks.lora_modules.lora import LoRAModule
+
+    dit = QwenImage21Transformer2DModel(
+        num_layers=1, attention_head_dim=16, num_attention_heads=4, axes_dims_rope=(4, 6, 6),
+    ).to(dtype=torch.bfloat16).requires_grad_(False)
+    block = dit.transformer_blocks[0]
+    loras = []
+    for name in ("to_q", "to_k", "to_v"):
+        lora = LoRAModule(name, getattr(block.attn, name), lora_dim=4, alpha=4).to(dtype=torch.bfloat16)
+        lora.apply_to()
+        loras.append(lora)
+    network = SimpleNamespace(unet_loras=loras)
+
+    monkeypatch.setattr(qwen_runner, "load_qwen_image_2_1_transformer", lambda *args, **kwargs: dit)
+    monkeypatch.setattr(qwen_runner, "_load_plain_lora", lambda *args, **kwargs: network)
+    ops.configure_dit_triton_fusion("pack")
+    loaded, attached = qwen_runner.load_qwen_image_2_1_dit_for_inference(
+        SimpleNamespace(dit="dit"), torch.device("cpu"), torch.bfloat16
+    )
+
+    assert loaded is dit
+    assert attached is network
+    assert isinstance(block.img_mlp, FrozenQwenImage21SwiGLU)
+    assert "packed_qkv" in block.attn._modules
     latent = forward_for_loss(
         loaded,
         torch.randn(1, 64, 2, 4, dtype=torch.bfloat16),

@@ -267,9 +267,8 @@ class _Block(nn.Module):
 
     def _ffn_input(self, x, out, gate, scale, shift, dtype, use_norm, spans=None, sample_ids=None):
         if (use_norm and x.dtype == out.dtype == gate.dtype and _plain_norm(self.norm2)
-                and not torch.compiler.is_compiling() and not torch.distributed.is_initialized()
-                and all(type(layer) is nn.Linear and not hasattr(layer, "_jetfire_base_forward")
-                        for layer in self.proj.values())):
+                and not getattr(self, "_jetfire_fused_enabled", False)
+                and not torch.compiler.is_compiling() and not torch.distributed.is_initialized()):
             return fused_residual_gate_norm_mod(
                 x.contiguous(), out.contiguous(), gate.contiguous(),
                 self.norm2.weight.contiguous(), scale.contiguous(), shift.contiguous(),

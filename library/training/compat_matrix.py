@@ -1325,8 +1325,15 @@ def check_training_compat(  # guard-ok: preserve established validation ordering
                 "dit_triton_fusion_compile_bypass", "dit_triton_fusion",
                 "torch_compile takes precedence and bypasses eager Triton fusion on compiled blocks.",
             )
-        if dit_triton_fusion_includes_pack(dit_fusion) and (
-            blocks_to_swap > 0 or _bool_value(_get(config, "auto_block_swap"), False)
+        qwen_pack_swap_supported = (
+            qwen_image_2_1_family
+            and base_compute == "bf16"
+            and str(_get(config, "block_swap_transfer_dtype", "bf16") or "bf16").lower() == "bf16"
+        )
+        if (
+            dit_triton_fusion_includes_pack(dit_fusion)
+            and (blocks_to_swap > 0 or _bool_value(_get(config, "auto_block_swap"), False))
+            and not qwen_pack_swap_supported
         ):
             out.warning(
                 "dit_triton_fusion_pack_block_swap", "dit_triton_fusion",

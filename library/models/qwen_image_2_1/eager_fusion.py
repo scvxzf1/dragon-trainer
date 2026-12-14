@@ -148,16 +148,21 @@ def _block_forward(
     return hidden_states.clip(-65504, 65504) if hidden_states.dtype == torch.float16 else hidden_states
 
 
+def _swap_masters_captured(model) -> bool:
+    offloader = getattr(model, "offloader", None)
+    if offloader is None:
+        return bool(getattr(model, "blocks_to_swap", 0))
+    return (
+        not hasattr(offloader, "_cpu_weight_masters")
+        or offloader._cpu_weight_masters is not None
+        or any(entry is not None for entry in getattr(offloader, "_block_module_maps", ()))
+    )
+
+
 def _pack_qkv_if_eligible(model, blocks, network):
     if network is None or getattr(model, "_mixed_nf4_family", None) or getattr(model, "_qtip_family", None):
         return
-    if getattr(model, "_qwen_image_2_1_blocks_compiled", False):
-        return
-    offloader = getattr(model, "offloader", None)
-    if offloader is not None and (
-        getattr(offloader, "_cpu_weight_masters", None) is not None
-        or any(entry is not None for entry in getattr(offloader, "_block_module_maps", ()))
-    ):
+    if getattr(model, "_qwen_image_2_1_blocks_compiled", False) or _swap_masters_captured(model):
         return
     from networks.lora_modules.base import BaseLoRAModule
     from .packed_qkv import install_qwen_image_2_1_packed_qkv
@@ -209,6 +214,8 @@ def install_qwen_image_2_1_eager_fusion(model, *, pack_linears=None, network=Non
         for block in blocks
         for owner in (block, block.attn, block.img_mlp, *block.attn.modules(), *block.img_mlp.modules())
     ):
+        pack = False
+    if pack and _swap_masters_captured(model):
         pack = False
     if pack:
         _pack_qkv_if_eligible(model, blocks, network)

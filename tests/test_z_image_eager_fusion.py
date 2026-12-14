@@ -218,6 +218,40 @@ def test_quantized_projection_fusions_skip_packing(mode, monkeypatch):
     assert calls == {"act": 1, "rope": 1}
 
 
+def test_jetfire_marked_projections_skip_packing_and_keep_eager_fusions(monkeypatch):
+    block = _block(qk_norm=True)
+    reference = deepcopy(block)
+    inputs = _inputs(block)
+    block.attention.to_q._jetfire_base_forward = lambda value: value
+    block.feed_forward.w1._jetfire_fused_enabled = True
+    calls = {"act": 0, "rope": 0}
+    fused_act = ops.fused_swiglu
+    fused_rope = ops.fused_qknorm_rope_cos_sin
+
+    def record_act(*args, **kwargs):
+        calls["act"] += 1
+        return fused_act(*args, **kwargs)
+
+    def record_rope(*args, **kwargs):
+        calls["rope"] += 1
+        return fused_rope(*args, **kwargs)
+
+    monkeypatch.setattr(ops, "fused_swiglu", record_act)
+    monkeypatch.setattr(ops, "fused_qknorm_rope_cos_sin", record_rope)
+    expected = reference(*inputs)
+    ops.set_dit_triton_fusion_mode("all")
+    assert install_z_image_eager_fusion(block) == 1
+    actual = block(*inputs)
+    torch.testing.assert_close(actual, expected, atol=2e-6, rtol=2e-5)
+    assert calls == {"act": 1, "rope": 1}
+    for projections in (
+        (block.attention.to_q, block.attention.to_k, block.attention.to_v),
+        (block.feed_forward.w1, block.feed_forward.w3),
+    ):
+        storages = {layer.weight.untyped_storage().data_ptr() for layer in projections}
+        assert len(storages) == len(projections)
+
+
 @pytest.mark.parametrize("mode", ["auto", "all"])
 def test_block_swap_disables_lazy_pack_after_master_capture(mode):
     model = ZImageTransformer2DModel(

@@ -71,10 +71,8 @@ def residual_gate(block, x, gate, branch):
 
 
 def qknorm_rope(attention, q, k, rope_cos_sin):
-    projection = attention.qkv_proj if attention.is_selfattn else attention.q_proj
     if (
         not torch.compiler.is_compiling()
-        and not getattr(attention, "_jetfire_fused_enabled", False)
         and not isinstance(q, tuple)
         and q.ndim == 4
         and k.ndim == 4

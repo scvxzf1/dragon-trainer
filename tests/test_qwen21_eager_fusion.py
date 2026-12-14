@@ -299,6 +299,20 @@ def test_pack_precedes_real_swap_master_capture(restore_mode):
         assert not any(name in block_masters for name in ("attn.to_q", "attn.to_k", "attn.to_v"))
 
 
+def test_uninspectable_offloader_skips_pack_but_keeps_eager_fusions():
+    model, network = _model("cpu")
+    model.offloader = SimpleNamespace()
+    ops.set_dit_triton_fusion_mode("all")
+
+    assert install_qwen_image_2_1_eager_fusion(model, network=network) == 1
+    block = model.transformer_blocks[0]
+    assert not isinstance(block.img_mlp, FrozenQwenImage21SwiGLU)
+    assert "packed_qkv" not in block.attn._modules
+    assert "forward" in vars(block)
+    assert "forward" in vars(block.img_mlp)
+    assert type(block.attn.processor) is not QwenImage21AttnProcessor
+
+
 def test_unsupported_qkv_adapter_skips_only_qkv_packing():
     model, network = _model("cpu")
     network.unet_loras[0].supports_packed_qkv = False
