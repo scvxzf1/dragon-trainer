@@ -77,6 +77,7 @@ def setup_config_routes(app: web.Application) -> None:
     app.router.add_get("/api/methods/{method}/variants", handle_variants)
     app.router.add_get("/api/presets", handle_presets)
     app.router.add_get("/api/config/model-families", handle_model_families)
+    app.router.add_post("/api/config/vram-plan", handle_vram_plan)
     app.router.add_get("/api/config/merged", handle_merged)
     app.router.add_get("/api/config/steps", handle_steps)
     app.router.add_get("/api/config/data-dirs/suggest", handle_data_dirs_suggest)
@@ -144,6 +145,57 @@ async def handle_model_families(request: web.Request) -> web.Response:
     return web.json_response(
         {"ok": True, "items": list(model_family_capability_catalog())}
     )
+
+
+async def handle_vram_plan(request: web.Request) -> web.Response:
+    from library.training.vram_planner import detect_local_gpu_budget, plan_vram_profiles
+
+    try:
+        data = await request.json()
+    except Exception:
+        return web.json_response({"ok": False, "error": "请求体必须是合法 JSON"}, status=400)
+    if not isinstance(data, dict):
+        return web.json_response({"ok": False, "error": "请求体必须是对象"}, status=400)
+
+    vram_gib = data.get("vram_gib")
+    if vram_gib is None:
+        vram_gib = data.get("vram_gb")
+    sm = data.get("sm")
+    if vram_gib is None or sm is None:
+        detected = detect_local_gpu_budget()
+        if vram_gib is None:
+            if detected is None:
+                return web.json_response(
+                    {"ok": False, "error": "vram_gib 未提供且当前无可用本地 GPU 探测结果"},
+                    status=400,
+                )
+            vram_gib = detected["vram_gib"]
+        if sm is None and detected is not None:
+            sm = detected["sm"]
+
+    base_config = data.get("base_config")
+    if base_config is not None and not isinstance(base_config, dict):
+        return web.json_response({"ok": False, "error": "base_config 必须是对象"}, status=400)
+
+    try:
+        result = await asyncio.to_thread(
+            plan_vram_profiles,
+            model_family=str(data.get("model_family") or "anima"),
+            vram_gib=vram_gib,
+            sm=sm if sm is not None else (8, 6),
+            resolution=int(data.get("resolution", 1024)),
+            batch_size=int(data.get("batch_size", 1)),
+            lora_rank=int(data.get("lora_rank", 16)),
+            task=data.get("task"),
+            num_blocks=data.get("num_blocks"),
+            include_prequantized=bool(data.get("include_prequantized", True)),
+            include_experimental=bool(data.get("include_experimental", False)),
+            top_k=int(data.get("top_k", 3)),
+            base_config=base_config,
+        )
+        return web.json_response({"ok": True, **result})
+    except (ValueError, TypeError) as exc:
+        return web.json_response({"ok": False, "error": str(exc)}, status=400)
 
 
 async def handle_merged(request: web.Request) -> web.Response:

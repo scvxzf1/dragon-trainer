@@ -304,6 +304,10 @@ COMMANDS = {
         utilities.cmd_config_compat,
         "Print compile/checkpoint/block-swap compatibility diagnostics",
     ),
+    "plan-vram": (
+        utilities.cmd_plan_vram,
+        "Recommend legality-filtered training configs across five families for a VRAM budget",
+    ),
     "training-hot": (
         utilities.cmd_training_hot,
         "Run short training hot-test matrix (pass -- --dry-run, --case gui:loha, etc.)",
