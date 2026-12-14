@@ -262,9 +262,9 @@ class _NormMod(torch.autograd.Function):
             ids, output.view(rows, args["D"]), stats,
             None, None, None, **args, RMS=rms, EPS=eps, WEIGHT_OFFSET=weight_offset,
             SCALE_OFFSET=scale_offset, TOKEN_GATE=False, TANH_GATE=False)
-        ctx.save_for_backward(x2, weight if weight is not None else dummy,
-            bias if bias is not None else dummy, scale.reshape(-1, args["D"]).contiguous() if scale is not None else dummy,
-            shift.reshape(-1, args["D"]).contiguous() if shift is not None else dummy,
+        ctx.save_for_backward(x2, weight_arg if weight is not None else dummy,
+            bias_arg if bias is not None else dummy, scale_arg if scale is not None else dummy,
+            shift_arg if shift is not None else dummy,
             ids if ids is not None else dummy, stats)
         ctx.has_weight, ctx.has_bias, ctx.has_scale = weight is not None, bias is not None, scale is not None
         ctx.rms, ctx.weight_offset, ctx.scale_offset = rms, weight_offset, scale_offset
@@ -304,16 +304,19 @@ class _ResidualGate(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, out, gate, sample_ids, tanh_gate, token_gate):
         rows, args = _launch_args(x)
-        y = torch.empty_like(x)
-        ids = _contiguous(sample_ids) if sample_ids is not None else x
-        _residual_fwd[(rows,)](x.contiguous().view(rows, args["D"]), out.contiguous().view(rows, args["D"]),
-            None, gate.contiguous().view(-1, args["D"]), _contiguous(sample_ids), y.view(rows, args["D"]), None,
+        y = torch.empty(x.shape, device=x.device, dtype=x.dtype)
+        out2 = out.contiguous()
+        gate2 = gate.contiguous() if token_gate else gate.reshape(-1, args["D"]).contiguous()
+        ids = _contiguous(sample_ids) if sample_ids is not None else out2
+        _residual_fwd[(rows,)](x.contiguous().view(rows, args["D"]), out2.view(rows, args["D"]),
+            None, gate2.view(-1, args["D"]), _contiguous(sample_ids), y.view(rows, args["D"]), None,
             args["D"], args["BLOCK_D"], args["TOKENS"], token_gate, tanh_gate, 1e-6,
             num_warps=args["num_warps"])
-        ctx.save_for_backward(out, gate.contiguous(), ids)
+        ctx.save_for_backward(out2, gate2, ids)
         ctx.rows, ctx.dim, ctx.tokens = rows, args["D"], args["TOKENS"]
         ctx.has_ids, ctx.tanh_gate, ctx.token_gate = sample_ids is not None, tanh_gate, token_gate
         ctx.x_shape, ctx.x_dtype = x.shape, x.dtype
+        ctx.gate_shape, ctx.gate_dtype = gate.shape, gate.dtype
         return y
 
     @staticmethod
@@ -322,16 +325,16 @@ class _ResidualGate(torch.autograd.Function):
         rows, dim = ctx.rows, ctx.dim
         dx = grad_out if ctx.needs_input_grad[0] and grad_out.dtype == ctx.x_dtype else (
             grad_out.to(ctx.x_dtype) if ctx.needs_input_grad[0] else None)
-        dout = torch.empty_like(out) if ctx.needs_input_grad[1] else None
+        dout = torch.empty(out.shape, device=out.device, dtype=out.dtype) if ctx.needs_input_grad[1] else None
         dg_local = _partial(out, ctx.needs_input_grad[2] and not ctx.token_gate)
-        dg = torch.empty_like(gate) if ctx.needs_input_grad[2] and ctx.token_gate else None
-        _residual_bwd[(rows,)](grad_out.contiguous().view(rows, dim), out.contiguous().view(rows, dim),
+        dg = torch.empty(ctx.gate_shape, device=out.device, dtype=ctx.gate_dtype) if ctx.needs_input_grad[2] and ctx.token_gate else None
+        _residual_bwd[(rows,)](grad_out.contiguous().view(rows, dim), out.view(rows, dim),
             None, gate, ids if ctx.has_ids else None, None, dout.view(rows, dim) if dout is not None else None,
             None, dg_local if dg_local is not None else dg, dim,
             triton.next_power_of_2(dim), ctx.tokens, ctx.token_gate, ctx.tanh_gate,
             num_warps=8 if dim >= 2048 else 4)
         if dg_local is not None:
-            dg = _sum_gate(dg_local, gate, ids if ctx.has_ids else None, False)
+            dg = _sum_mod(dg_local, ctx.gate_shape, ctx.gate_dtype, ids if ctx.has_ids else None)
         return dx, dout, dg, None, None, None
 
 
@@ -339,14 +342,19 @@ class _ResidualGateRmsNorm(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, out, weight, gate, eps, tanh_gate):
         rows, args = _launch_args(x)
-        y, inv = torch.empty_like(x), torch.empty((rows,), device=x.device, dtype=torch.float32)
-        _residual_fwd[(rows,)](x.contiguous().view(rows, args["D"]), out.contiguous().view(rows, args["D"]),
-            _contiguous(weight), gate.contiguous().view(-1, args["D"]), None, y.view(rows, args["D"]), inv,
+        out2 = out.contiguous()
+        weight_arg = _contiguous(weight)
+        gate2 = gate.reshape(-1, args["D"]).contiguous()
+        y = torch.empty(x.shape, device=x.device, dtype=x.dtype)
+        inv = torch.empty((rows,), device=x.device, dtype=torch.float32)
+        _residual_fwd[(rows,)](x.contiguous().view(rows, args["D"]), out2.view(rows, args["D"]),
+            weight_arg, gate2, None, y.view(rows, args["D"]), inv,
             args["D"], args["BLOCK_D"], args["TOKENS"], False, tanh_gate, eps,
             num_warps=args["num_warps"])
-        ctx.save_for_backward(out, weight if weight is not None else out, gate, inv)
+        ctx.save_for_backward(out2, weight_arg if weight is not None else out2, gate2, inv)
         ctx.has_weight, ctx.tanh_gate, ctx.tokens = weight is not None, tanh_gate, args["TOKENS"]
         ctx.rows, ctx.dim, ctx.x_shape, ctx.x_dtype = rows, args["D"], x.shape, x.dtype
+        ctx.gate_shape, ctx.gate_dtype = gate.shape, gate.dtype
         ctx.weight_shape = None if weight is None else weight.shape
         return y
 
@@ -356,7 +364,7 @@ class _ResidualGateRmsNorm(torch.autograd.Function):
         rows, dim = ctx.rows, ctx.dim
         dx = grad_out if ctx.needs_input_grad[0] and grad_out.dtype == ctx.x_dtype else (
             grad_out.to(ctx.x_dtype) if ctx.needs_input_grad[0] else None)
-        dout = torch.empty_like(out) if ctx.needs_input_grad[1] else None
+        dout = torch.empty(out.shape, device=out.device, dtype=out.dtype) if ctx.needs_input_grad[1] else None
         dw_local = _partial(out, ctx.has_weight and ctx.needs_input_grad[2])
         dg_local = _partial(out, ctx.needs_input_grad[3])
         if dout is not None or dw_local is not None or dg_local is not None:
@@ -365,7 +373,7 @@ class _ResidualGateRmsNorm(torch.autograd.Function):
                 dw_local, dg_local,
                 dim, triton.next_power_of_2(dim), ctx.tokens, False, ctx.tanh_gate,
                 num_warps=8 if dim >= 2048 else 4)
-        return dx, dout, _sum_weight(dw_local, weight), _sum_mod(dg_local, gate.shape, gate.dtype, None), None, None
+        return dx, dout, _sum_weight(dw_local, weight), _sum_mod(dg_local, ctx.gate_shape, ctx.gate_dtype, None), None, None
 
 
 class _ResidualGateNormMod(torch.autograd.Function):
@@ -374,24 +382,31 @@ class _ResidualGateNormMod(torch.autograd.Function):
                 weight_offset, scale_offset, out_dtype, sample_ids, tanh_gate):
         rows, args = _launch_args(x)
         ids = _contiguous(sample_ids)
+        out2 = out.contiguous()
+        weight_arg = _contiguous(weight)
+        bias_arg = _contiguous(bias)
+        scale_arg = scale.reshape(-1, args["D"]).contiguous()
+        shift_arg = shift.reshape(-1, args["D"]).contiguous() if shift is not None else None
+        token_gate = gate.shape == x.shape
+        gate_arg = gate.contiguous() if token_gate else gate.reshape(-1, args["D"]).contiguous()
         dummy = x
-        x_next = torch.empty_like(x)
+        x_next = torch.empty(x.shape, device=x.device, dtype=x.dtype)
         y_next = torch.empty(x.shape, device=x.device, dtype=out_dtype or x.dtype)
         stats = torch.empty((rows, 1 if is_rms else 2), device=x.device, dtype=torch.float32)
-        _norm_mod_fwd[(rows,)](x.contiguous().view(rows, args["D"]), _contiguous(weight), _contiguous(bias),
-            scale.reshape(-1, args["D"]).contiguous(), shift.reshape(-1, args["D"]) if shift is not None else None,
-            ids, y_next.view(rows, args["D"]), stats, out.contiguous().view(rows, args["D"]),
-            gate.contiguous().view(-1, args["D"]), x_next.view(rows, args["D"]),
+        _norm_mod_fwd[(rows,)](x.contiguous().view(rows, args["D"]), weight_arg, bias_arg,
+            scale_arg, shift_arg, ids, y_next.view(rows, args["D"]), stats, out2.view(rows, args["D"]),
+            gate_arg.view(-1, args["D"]), x_next.view(rows, args["D"]),
             **args, RMS=is_rms, EPS=eps, WEIGHT_OFFSET=weight_offset, SCALE_OFFSET=scale_offset,
-            TOKEN_GATE=gate.shape == x.shape, TANH_GATE=tanh_gate)
-        ctx.save_for_backward(x_next, out, gate, weight if weight is not None else dummy,
-            scale.reshape(-1, args["D"]).contiguous(), shift.reshape(-1, args["D"]) if shift is not None else dummy,
-            bias if bias is not None else dummy, ids if ids is not None else dummy, stats)
+            TOKEN_GATE=token_gate, TANH_GATE=tanh_gate)
+        ctx.save_for_backward(x_next, out2, gate_arg, weight_arg if weight is not None else dummy,
+            scale_arg, shift_arg if shift is not None else dummy,
+            bias_arg if bias is not None else dummy, ids if ids is not None else dummy, stats)
         ctx.has_weight, ctx.has_shift, ctx.has_bias = weight is not None, shift is not None, bias is not None
-        ctx.has_ids, ctx.is_rms, ctx.tanh_gate = ids is not None, is_rms, tanh_gate
+        ctx.has_ids, ctx.is_rms, ctx.tanh_gate, ctx.token_gate = ids is not None, is_rms, tanh_gate, token_gate
         ctx.weight_offset, ctx.scale_offset = weight_offset, scale_offset
         ctx.weight_shape, ctx.scale_shape = None if weight is None else weight.shape, scale.shape
         ctx.shift_shape, ctx.bias_shape = None if shift is None else shift.shape, None if bias is None else bias.shape
+        ctx.gate_shape, ctx.gate_dtype = gate.shape, gate.dtype
         ctx.tokens, ctx.dim, ctx.x_shape = args["TOKENS"], args["D"], x.shape
         return x_next, y_next
 
@@ -399,13 +414,13 @@ class _ResidualGateNormMod(torch.autograd.Function):
     def backward(ctx, dx_next, dy_next):
         x_next, out, gate, weight, scale, shift, bias, ids, stats = ctx.saved_tensors
         rows, dim = _rows(x_next)[:2]
-        dy = torch.zeros_like(x_next) if dy_next is None else dy_next.contiguous()
-        upstream = torch.zeros_like(x_next) if dx_next is None else dx_next.contiguous()
+        dy = torch.zeros(x_next.shape, device=x_next.device, dtype=x_next.dtype) if dy_next is None else dy_next.contiguous()
+        upstream = torch.zeros(x_next.shape, device=x_next.device, dtype=x_next.dtype) if dx_next is None else dx_next.contiguous()
         needs = ctx.needs_input_grad
-        dx = torch.empty_like(x_next) if needs[0] else None
-        dout = torch.empty_like(out) if needs[1] else None
-        dg_local = _partial(out, needs[2] and not (gate.shape == x_next.shape))
-        dg = torch.empty_like(gate) if needs[2] and gate.shape == x_next.shape else None
+        dx = torch.empty(x_next.shape, device=x_next.device, dtype=x_next.dtype) if needs[0] else None
+        dout = torch.empty(out.shape, device=out.device, dtype=out.dtype) if needs[1] else None
+        dg_local = _partial(out, needs[2] and not ctx.token_gate)
+        dg = torch.empty(ctx.gate_shape, device=out.device, dtype=ctx.gate_dtype) if needs[2] and ctx.token_gate else None
         dw_local = _partial(out, ctx.has_weight and needs[3])
         ds_local = _partial(out, needs[4])
         db_local = _partial(out, ctx.has_bias and needs[6])
@@ -414,13 +429,13 @@ class _ResidualGateNormMod(torch.autograd.Function):
             dy.view(rows, dim), dx, dw_local, db_local, ds_local, out.view(rows, dim), gate,
             upstream.view(rows, dim), dout.view(rows, dim) if dout is not None else None, dg_local if dg_local is not None else dg,
             dim, triton.next_power_of_2(dim), ctx.tokens, ctx.is_rms,
-            ctx.weight_offset if ctx.is_rms else 0.0, ctx.scale_offset, gate.shape == x_next.shape,
+            ctx.weight_offset if ctx.is_rms else 0.0, ctx.scale_offset, ctx.token_gate,
             ctx.tanh_gate, num_warps=8 if dim >= 2048 else 4)
         dweight = _sum_weight(dw_local, weight) if dw_local is not None else None
         dbias = _sum_weight(db_local, bias) if db_local is not None else None
         dscale = _sum_mod(ds_local, ctx.scale_shape, scale.dtype, ids if ctx.has_ids else None) if ds_local is not None else None
         dshift = _sum_mod(dy, ctx.shift_shape, shift.dtype, ids if ctx.has_ids else None) if ctx.has_shift and needs[5] else None
-        dgate = _sum_gate(dg_local, gate, ids if ctx.has_ids else None, False) if dg_local is not None else dg
+        dgate = _sum_mod(dg_local, ctx.gate_shape, ctx.gate_dtype, ids if ctx.has_ids else None) if dg_local is not None else dg
         return dx, dout, dgate, dweight, dscale, dshift, dbias, None, None, None, None, None, None, None
 
 
