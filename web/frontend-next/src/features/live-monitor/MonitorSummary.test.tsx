@@ -5,6 +5,33 @@ import { MonitorSummary } from "./MonitorSummary";
 afterEach(cleanup);
 afterEach(() => vi.useRealTimers());
 
+it("shows the latest validation event separately from the training progress loss", () => {
+  const { rerender } = render(<MonitorSummary status={{
+    job: "training",
+    latest_progress: { current: 8, loss: 0.2 },
+    latest_metric: { kind: "val", step: 8, loss: 0.35, val_loss: 0.35, val_mode: "fm_mse" },
+  }} />);
+  const metrics = screen.getByRole("region", { name: "实时指标" });
+  expect(metrics).toContainElement(screen.getByText("验证 Loss"));
+  expect(screen.getByText("验证 Loss").parentElement).toHaveTextContent("0.3500 · fm_mse");
+  expect(screen.getByText("Loss").parentElement).toHaveTextContent("0.2000");
+
+  rerender(<MonitorSummary status={{ job: "training", latest_metric: { kind: "train", val_loss: 0 } }} />);
+  expect(screen.getByText("验证 Loss").nextElementSibling).toHaveTextContent(/^0\.0000$/);
+  expect(metrics).not.toHaveTextContent("fm_mse");
+});
+
+it("keeps live metrics unchanged without a finite validation loss", () => {
+  const { rerender } = render(<MonitorSummary status={{ job: "training" }} />);
+  const metrics = screen.getByRole("region", { name: "实时指标" });
+  const original = metrics.innerHTML;
+  expect(metrics).not.toHaveTextContent("验证 Loss");
+  rerender(<MonitorSummary status={{ job: "training", latest_metric: {
+    kind: "val", loss: 0.9, val_loss: Infinity, val_mode: "fm_mse", val_divergence: 0,
+  } }} />);
+  expect(metrics.innerHTML).toBe(original);
+});
+
 it("does not display validation CMMD as live loss", () => {
   const { rerender } = render(<MonitorSummary status={{ job: "training", latest_metric: { kind: "val", loss: 0.91 } }} />);
   expect(screen.getByText("Loss").parentElement).toHaveTextContent("未记录");

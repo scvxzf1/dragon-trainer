@@ -8,6 +8,35 @@ vi.mock("./MetricsChart", () => ({
 
 afterEach(cleanup);
 
+it("keeps the original controls and values when validation fields are absent or invalid", () => {
+  const points = [{ step: 1, loss: 0.5, lr: 0.001, cmmd: 0.4 }];
+  const { container, rerender } = render(<TrainingMetricsCharts points={points} />);
+  const original = container.innerHTML;
+  expect(screen.getAllByRole("checkbox")).toHaveLength(5);
+  expect(screen.queryByText(/验证 Loss|验证偏移/)).not.toBeInTheDocument();
+  rerender(<TrainingMetricsCharts points={[...points,
+    { kind: "val", val_loss: NaN, val_divergence: Infinity, val_mode: "fm_mse" },
+    { kind: "val", val_loss: " ", val_divergence: null },
+  ]} />);
+  expect(container.innerHTML).toBe(original);
+});
+
+it("offers each validation curve independently and only summarizes finite loss", () => {
+  const { rerender } = render(<TrainingMetricsCharts points={[{ val_divergence: 0, val_mode: "fm_mse" }]} />);
+  expect(screen.getByRole("checkbox", { name: "验证偏移" })).toBeChecked();
+  expect(screen.getByTestId("chart-val_divergence")).toBeVisible();
+  expect(screen.queryByTestId("chart-val_loss")).not.toBeInTheDocument();
+  expect(screen.queryByText(/验证 Loss|fm_mse/)).not.toBeInTheDocument();
+
+  rerender(<TrainingMetricsCharts points={[{ val_loss: 0 }]} />);
+  expect(screen.getByRole("checkbox", { name: "验证 Loss" })).toBeChecked();
+  expect(screen.getByTestId("chart-val_loss")).toBeVisible();
+  expect(screen.queryByTestId("chart-val_divergence")).not.toBeInTheDocument();
+  expect(screen.queryByText("验证偏移")).not.toBeInTheDocument();
+  expect(screen.getByText("最新验证 Loss: 0.0000")).toBeVisible();
+  expect(screen.getByText("最佳验证 Loss: 0.0000")).toBeVisible();
+});
+
 it("ignores non-training STEP when discovering legacy learning-rate samples", () => {
   render(<TrainingMetricsCharts points={[
     { ev: "sample", step: 99, loss: 999, lr: 9 },

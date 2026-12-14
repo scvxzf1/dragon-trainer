@@ -41,6 +41,45 @@ it("preserves a real MetricsChart's window, smoothing, and keyboard inspection w
   expect(cmmdCanvasCall()?.[5]).toBe(true);
 });
 
+it("renders and toggles validation charts independently without mixing their samples into training", () => {
+  render(<TrainingMetricsCharts points={[
+    { step: 1, loss: 0.8, lr: 0.001 },
+    { kind: "val", step: 2, loss: 0.2, val_loss: 0.2, val_divergence: -0.1, val_mode: "fm_mse" },
+    { ev: "val", step: 3, loss: 0.3, val_loss: 0.3, val_divergence: 0, val_mode: "fm_mse" },
+    { kind: "val", step: 4, loss: 0.1, cmmd: 0.1, val_mode: "cmmd" },
+  ]} />);
+  const values = within(screen.getByRole("group", { name: "Loss 与学习率数值显隐" }));
+  expect(values.getByText("最新 Loss: 0.8000")).toBeVisible();
+  expect(values.getByText("最新 学习率: 1.000e-3")).toBeVisible();
+  expect(values.getByText("最新验证 Loss: 0.3000 @ step 3 · fm_mse")).toBeVisible();
+  expect(values.getByText("最佳验证 Loss: 0.2000 @ step 2 · fm_mse")).toBeVisible();
+  expect(screen.getByRole("group", { name: "Loss 与学习率趋势，1 个点" })).toBeVisible();
+
+  const loss = screen.getByRole("region", { name: "验证 Loss" });
+  const divergence = screen.getByRole("region", { name: "验证偏移" });
+  fireEvent.keyDown(within(loss).getByRole("group", { name: "验证 Loss，2 个点" }), { key: "ArrowRight" });
+  fireEvent.keyDown(within(divergence).getByRole("group", { name: "验证偏移，2 个点" }), { key: "ArrowLeft" });
+  expect(within(loss).getByText("检查点 1/2 · STEP: 2 · 验证 Loss: 0.2000")).toBeVisible();
+  expect(within(divergence).getByText("检查点 2/2 · STEP: 3 · 验证偏移: 0.000")).toBeVisible();
+
+  const toggle = (name: string) => fireEvent.click(screen.getByRole("checkbox", { name }));
+  toggle("验证 Loss");
+  expect(loss).toHaveAttribute("hidden");
+  expect(divergence).toBeVisible();
+  toggle("验证偏移");
+  expect(divergence).toHaveAttribute("hidden");
+  expect(screen.getByRole("region", { name: "验证 CMMD" })).toBeVisible();
+  toggle("Loss 趋势");
+  toggle("学习率趋势");
+  toggle("验证 CMMD");
+  expect(screen.getByText("已隐藏所有训练曲线")).toBeVisible();
+  toggle("验证 Loss");
+  expect(screen.queryByText("已隐藏所有训练曲线")).not.toBeInTheDocument();
+  expect(loss).toBeVisible();
+  toggle("验证偏移");
+  expect(divergence).toBeVisible();
+});
+
 it("keeps Loss and LR values independently inspectable from their curves", () => {
   const points = [
     { step: 1, loss: 0.8, lr: 0.001 },

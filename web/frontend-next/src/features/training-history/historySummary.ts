@@ -1,6 +1,7 @@
 import { parse } from "smol-toml";
 import { finiteNumber, latestNumber } from "../../components/trainingNumbers";
 import { isTrainingMetric } from "../../components/metricSemantics";
+import { validationLossSummary } from "../../components/metricSeries";
 import type { HistoryResumeSource, HistoryTaskDetail, HistoryTaskSummary } from "./api";
 
 const STATE_LABELS: Record<string, string> = {
@@ -15,10 +16,12 @@ export function historySummary(task?: HistoryTaskSummary, metrics: Record<string
   // Persisted summary is shared with the list; series only fills missing values.
   const training = task?.job === "training";
   const trainingMetrics = metrics.filter(isTrainingMetric);
+  const validation = training ? validationLossSummary(metrics) : undefined;
   return {
     step: training ? finiteNumber(task.last_step) ?? latestNumber(trainingMetrics, "step") : undefined,
     loss: training ? finiteNumber(task.final_loss) ?? latestNumber(trainingMetrics, "loss") : undefined,
     lr: training ? latestNumber(trainingMetrics, "lr") : undefined,
+    ...(validation && { validation }),
   };
 }
 
