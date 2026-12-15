@@ -62,7 +62,7 @@ def test_jetfire_runtime_base_compute_family_parity():
         "anima", "krea2_raw", "z_image", "qwen_image_2_1", "moss_image",
     }
     for family in ("z_image", "qwen_image_2_1", "moss_image"):
-        assert registered[family] == {"bf16", "w8a8_jetfire"}
+        assert registered[family] == {"bf16", "w8a8_jetfire", "w8a8_fp8", "w8a8_mxfp8"}
 
 
 def test_jetfire_form_surfaces_match_cli_schema():
