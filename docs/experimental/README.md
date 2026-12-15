@@ -24,6 +24,7 @@
 | [anima-native-fp16-acceptance.md](anima-native-fp16-acceptance.md) | 原生 FP16 集中严格验收与独立训练质量协议 |
 | [anima-mixed-nf4.md](anima-mixed-nf4.md) | Anima 固定 MLP 策略 BF16/NF4 保存与加载实验 |
 | [multi-family-mixed-nf4.md](multi-family-mixed-nf4.md) | Krea-2、Z-Image、Qwen Image 2.1 主干 MLP 混合 NF4 格式、加载与转换（不含 `moss_image`，与 `--nf4_dir1` 边界独立） |
+| [fp8-mxfp8-training.md](fp8-mxfp8-training.md) | 五族冻结底模 LoRA 的 RowWise FP8 与 32×32 MXFP8，配置限制、远端 GPU 探测与验收门槛 |
 | [jetfire-block-int8-ref.md](jetfire-block-int8-ref.md) | Jetfire 2D INT8 CPU 参考，三种块 scale、微小梯度和双档 autograd 对照 |
 | [jetfire-triton-m21.md](jetfire-triton-m21.md) | Jetfire 32×32 INT8 Triton 融合前向、BF16 反向与 GA102 验收探针 |
 | [jetfire-triton-m22.md](jetfire-triton-m22.md) | Jetfire 双向 INT8 反向、保存激活字节与 Krea-2 同 swap 对照探针 |

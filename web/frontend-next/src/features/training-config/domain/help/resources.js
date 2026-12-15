@@ -271,14 +271,14 @@ export const FIELD_HELP_RESOURCES_ZH = {
       '只作用于交换出去的冻结底模权重，不影响 LoRA 与优化器精度。',
     ],
     constraints: [
-      'Jetfire 启用块交换时必须使用 bf16，以原样搬运打包权重；不支持 int8 或 fp8 压缩传输。',
+      'Jetfire、FP8 和 MXFP8 启用块交换时必须使用 bf16，以原样搬运打包权重；不支持 int8 或 fp8_e4m3 压缩传输。',
       { text: 'MOSS-Image 目前仅支持 bf16 与 int8（int8 会对每步 loss 带来轻微量化偏移）。', families: ['moss_image'] },
     ],
     relatedKeys: ['base_compute', 'block_swap_restore_mode', 'mixed_precision'],
   },
   base_compute: {
     version: 2,
-    summary: '选择冻结 DiT 主模型的计算精度或底模量化模式（不改变 LoRA 与优化器精度）。',
+    summary: '选择冻结 DiT 的计算路径（含实验性 FP8 / MXFP8），不改变 LoRA 与优化器精度。',
     recommendation: '常规基线首选 bf16；sm80+ 设备 8-bit 省显存与提速主推 w8a8_jetfire（兼容五个模型族）；Krea-2 低显存极限场景可选 nf4。ConvRot 仅作 Anima / Krea-2 兼容对照保留。',
     options: [
       { value: 'bf16', when: '标准非量化底模路径（默认，出图基线最稳）。' },
@@ -294,6 +294,16 @@ export const FIELD_HELP_RESOURCES_ZH = {
         when: '五个模型族主推 8-bit 路径：32×32 分块 INT8 训练，兼顾省显存与提速。',
         detail: '默认双向 INT8；Anima / MOSS-Image / Krea-2 可叠加融合非线性与反向随机舍入。',
       },
+      {
+        value: 'w8a8_fp8',
+        when: 'Ada（sm_89+）可试用 RowWise FP8。',
+        detail: '权重与激活逐行量化，反向先把权重行 scale 乘入输出梯度，再逐行量化。',
+      },
+      {
+        value: 'w8a8_mxfp8',
+        when: 'Blackwell（sm_100 / sm_120）可试用 MXFP8。',
+        detail: '每个 32×32 权重块共享一个 E8M0 scale，激活和梯度按 1×32 分组。',
+      },
     ],
     guidance: [
       {
@@ -307,9 +317,11 @@ export const FIELD_HELP_RESOURCES_ZH = {
       '运行期 nf4 仅限 Krea-2，ConvRot 仅限 Anima / Krea-2；预量化 mixed-NF4 与 QTIP 1MAD 权重均须保持 base_compute=bf16（不要改选 nf4）。',
       { text: '离线 QTIP 1MAD 预量化权重（python tasks.py convert-qtip 导出）支持 Krea-2 / Z-Image / Qwen Image 2.1 / MOSS-Image 的训练与 inference.py 独立推理（Anima 仍拦截；四族均已通过 GA102 完整权重真机冒烟，其中 Krea-2 已过 400 步质量对照、blocks_to_swap=12 与独立推理出图验证），训练要求 base_compute=bf16、mixed_precision=bf16、torch_compile=false 与 plain LoRA；启用 blocks_to_swap 时须保持 block_swap_transfer_dtype=bf16（拒绝 int8/fp8），Qwen 2.1 须关闭 qwen_fused_projections 与分段训练。', families: ['krea2_raw', 'z_image', 'qwen_image_2_1', 'moss_image'] },
       'Jetfire 面向全部五个模型族（目标 sm80+），与 DoRA 和 PP v0 互斥。',
-      '普通 blocks_to_swap 已通过 BlockSwapManagedTensor 搬运打包权重，须用 block_swap_transfer_dtype=bf16，不支持 int8 或 fp8。',
+      'FP8 / MXFP8 首版要求冻结底模、mixed_precision=bf16、full_fp16=false。使用 eager 训练，关闭 torch_compile、流水线并行和 DoRA，不叠加其他底模量化。',
+      '两种 FP8 路径都要求 dit_triton_fusion 和 moss_triton_fusion 为 off，同时检查 DRAGON_DIT_TRITON_FUSION 和 MOSS_TRITON_FUSION 环境变量。硬件未达门槛或 scaled_mm 正反向探测失败会直接报错，不自动回退。',
+      'Jetfire、FP8 和 MXFP8 在 blocks_to_swap > 0 时须用 block_swap_transfer_dtype=bf16 原样搬运打包权重，不支持 int8 或 fp8_e4m3。',
       { text: '常驻 Jetfire 层的 custom_op 已在 Anima 上实测 torch_compile 零图断，预热后较 eager 提速；交换层不走该路径。', families: ['anima'] },
-      { text: 'qwen_fused_projections 仅支持 base_compute=bf16，不能与 Jetfire 同用。', families: ['qwen_image_2_1'] },
+      { text: 'qwen_fused_projections 仅支持 base_compute=bf16，不能与 Jetfire、FP8 或 MXFP8 同用。', families: ['qwen_image_2_1'] },
       { text: 'Z-Image 和 MOSS-Image 仍不支持 torch_compile。', families: ['z_image', 'moss_image'] },
     ],
     advanced: [

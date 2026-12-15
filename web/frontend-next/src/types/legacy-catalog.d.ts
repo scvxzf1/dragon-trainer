@@ -51,6 +51,10 @@ declare module "*domain/config-values.js" {
 }
 declare module "*domain/config-field-availability.js" {
   export const JETFIRE_FIELD_KEYS: ReadonlySet<string>;
+  export function fp8FieldAvailability(
+    key: string,
+    context: Record<string, unknown>,
+  ): { enabled: boolean; reason: string; code: string } | null;
   export function configFieldAvailability(
     key: string,
     context: Record<string, unknown>,

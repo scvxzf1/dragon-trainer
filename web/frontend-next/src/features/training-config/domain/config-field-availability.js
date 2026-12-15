@@ -9,7 +9,10 @@ import {
     VERA_SCOPED_FIELD_KEYS,
 } from './defaults.js';
 import { normalizeBooleanConfigValue } from './config-field-types.js';
+import { parseBooleanNetworkArg, parseNetworkArgEntry } from './network-args.js';
 import {
+    fp8RequiredValue,
+    isFp8BaseCompute,
     modelFamilyCapability,
     modelFamilyOptionSupported,
     modelFamilyPipelineCapability,
@@ -127,6 +130,52 @@ function choiceEnabled(value) {
     return !['', '0', 'false', 'none', 'off', 'disabled'].includes(String(value ?? '').trim().toLowerCase());
 }
 
+function fp8NetworkConflicts(raw) {
+    let options = raw;
+    if (typeof raw === 'string' && raw) {
+        try {
+            options = JSON.parse(raw);
+        } catch {
+            return ['network_args'];
+        }
+    }
+    if (Array.isArray(options)) {
+        options = Object.fromEntries(options.map(parseNetworkArgEntry).filter(Boolean)
+            .map(({ arg, value }) => [arg.toLowerCase(), value]));
+    }
+    return ['dora', 'dora_wd', 'use_dora', 'train_base', 'unfreeze_base', 'unfrozen']
+        .filter((flag) => parseBooleanNetworkArg(options?.[flag]))
+        .map((flag) => `network_args.${flag}`);
+}
+
+export function fp8FieldAvailability(key, context) {
+    const baseCompute = context.baseCompute || contextValue(context, 'base_compute');
+    if (!isFp8BaseCompute(baseCompute)) return null;
+    if (key === 'base_compute') {
+        const conflicts = ['full_fp16', 'train_base', 'unfreeze_base', 'unfrozen', 'dora', 'use_dora',
+            'qwen_fused_projections'].filter((flag) => toggleEnabled(context, flag));
+        for (const path of ['nf4_prequantized_path', 'convrot_prequant_path']) {
+            if (contextValue(context, path)) conflicts.push(path);
+        }
+        if (contextValue(context, 'convrot_weight_source') === 'prequant_checkpoint') conflicts.push('convrot_weight_source');
+        conflicts.push(...fp8NetworkConflicts(contextValue(context, 'network_args')));
+        if (!conflicts.length) return null;
+        return {
+            enabled: true, code: 'fp8-config-conflict',
+            reason: `FP8 / MXFP8 与 ${conflicts.join('、')} 冲突，请修改原始配置或切换底模计算路径。`,
+        };
+    }
+    const required = fp8RequiredValue(key, context.values);
+    if (required === undefined) return null;
+    const current = typeof required === 'boolean'
+        ? toggleEnabled(context, key) || (key === 'pipeline_parallel' && context.pipelineParallel === true)
+        : String(contextValue(context, key, required)).trim().toLowerCase();
+    const reason = key === 'pipeline_parallel'
+        ? 'FP8 / MXFP8 与流水线并行互斥，请关闭流水线并行或切换底模计算路径。'
+        : `FP8 / MXFP8 仅支持冻结底模的 BF16 eager 训练，要求 ${key}=${required}。`;
+    return { enabled: current !== required, reason, code: `fp8-${key.replaceAll('_', '-')}` };
+}
+
 export function jetfireFieldModeSupported(key, values) {
     return !JETFIRE_BACKWARD_FIELD_KEYS.has(key)
         || (values?.jetfire_mode ?? FORM_UI_DEFAULTS.jetfire_mode) === 'bidirectional_int8';
@@ -165,6 +214,11 @@ export function configFieldAvailability(key, context = {}) {
     const familyCapability = modelFamilyCapability(modelFamily);
     const pipelineParallel = context.pipelineParallel === true
         || toggleEnabled(context, 'pipeline_parallel');
+
+    if (key !== 'moss_triton_fusion' || modelFamily === 'moss_image' || choiceEnabled(contextValue(context, key))) {
+        const fp8 = fp8FieldAvailability(key, context);
+        if (fp8) return fp8;
+    }
 
     if (key === 'dit_triton_fusion' && !choiceEnabled(contextValue(context, key, 'off'))) {
         if (pipelineParallel) {

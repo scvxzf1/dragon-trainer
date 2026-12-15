@@ -154,7 +154,7 @@ export function TrainingFieldEditor({
                 {field.help || FIELD_HELP_SUMMARY_ZH[field.key]}
               </small>
             )}
-            {!availability.enabled && (
+            {availability.reason && (
               <small className="field-availability-reason">
                 {availability.reason}
               </small>
