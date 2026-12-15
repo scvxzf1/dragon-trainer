@@ -77,6 +77,11 @@ def normalize_base_compute(value: Any) -> str:
     return aliases[text]
 
 
+def requires_post_apply_packing(value: Any) -> bool:
+    """Whether the frozen base must stay on CPU until adapters are applied."""
+    return normalize_base_compute(value) == "w8a8_jetfire"
+
+
 def to_plain_config(value: Any) -> Any:
     """Recursively convert config mapping/list containers to pickle-safe types."""
     if isinstance(value, Mapping):

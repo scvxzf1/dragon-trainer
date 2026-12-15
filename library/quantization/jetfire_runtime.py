@@ -8,6 +8,11 @@ from fnmatch import fnmatchcase
 import torch
 from torch import nn
 
+from .frozen_linear_wiring import (
+    is_frozen_packable_linear as _is_frozen_linear,
+    iter_unique_linear_aliases as _linear_aliases,
+    uses_block_swap_for_packed_base,
+)
 from .jetfire_block_int8 import quantize_block_int8_2d
 from .jetfire_triton import (
     JetfireTritonLinear,
@@ -42,34 +47,8 @@ def _matches(name: str, patterns: tuple[str, ...]) -> bool:
     return any(fnmatchcase(name, pattern) or pattern in name for pattern in patterns)
 
 
-def _linear_aliases(root_module: nn.Module) -> Iterable[list[str]]:
-    paths_by_layer = {}
-    for name, layer in root_module.named_modules(remove_duplicate=False):
-        if name and type(layer) is nn.Linear:
-            paths_by_layer.setdefault(id(layer), []).append(name)
-    return paths_by_layer.values()
-
-
-def _is_frozen_linear(layer: nn.Linear, min_features: int) -> bool:
-    weight = layer.weight
-    return (
-        min(layer.in_features, layer.out_features) >= min_features
-        and weight is not None and not weight.requires_grad and not weight.is_meta
-        and weight.untyped_storage().size() > 0
-        and (layer.bias is None or not layer.bias.requires_grad)
-    )
-
-
 def _uses_block_swap(model: nn.Module) -> bool:
-    if not getattr(model, "blocks_to_swap", 0):
-        return False
-    offloader = getattr(model, "offloader", None)
-    if offloader is not None:
-        if offloader.transfer_dtype != "bf16":
-            raise ValueError("Jetfire block swap requires block_swap_transfer_dtype=bf16")
-        if offloader._cpu_weight_masters is not None:
-            raise RuntimeError("Pack Jetfire weights before block swap prepares its CPU masters")
-    return True
+    return uses_block_swap_for_packed_base(model, method_name="Jetfire")
 
 
 def _pack_frozen_weight(

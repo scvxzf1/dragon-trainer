@@ -4,7 +4,7 @@ import logging
 
 import torch
 
-from library.config.normalize import normalize_base_compute
+from library.config.normalize import requires_post_apply_packing
 from library.ops.fusion_config import configure_dit_triton_fusion
 from .triton_ops import configure_moss_triton_fusion
 
@@ -41,10 +41,10 @@ def load_dit(trainer, args, weight_dtype, accelerator, text_encoders):
     effective_fusion = configure_moss_triton_fusion(configured_fusion)
     if effective_fusion != "off":
         logger.info("[moss] triton_fusion=%s (config=%s)", effective_fusion, configured_fusion)
-    jetfire = normalize_base_compute(getattr(args, "base_compute", "bf16")) == "w8a8_jetfire"
+    post_apply_packing = requires_post_apply_packing(getattr(args, "base_compute", "bf16"))
     loading_device = (
         "cpu"
-        if swap or pipeline_parallel_enabled(args) or jetfire
+        if swap or pipeline_parallel_enabled(args) or post_apply_packing
         else accelerator.device
     )
     model = load_moss_transformer(
@@ -52,7 +52,7 @@ def load_dit(trainer, args, weight_dtype, accelerator, text_encoders):
         device=loading_device,
     )
     model.set_attn_mode(getattr(args, "attn_mode", "torch"))
-    if swap or jetfire or getattr(model, "_qtip_family", None):
+    if swap or post_apply_packing or getattr(model, "_qtip_family", None):
         for block in model.layers:
             block._allow_qkv_pack = False
     if getattr(args, "gradient_checkpointing", False):
