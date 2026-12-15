@@ -319,7 +319,7 @@ export const FIELD_OPTIONS = {
     // 0 = one buffer per swapped slot (fastest, swap x 48 MiB); 1 = one shared
     // buffer (lowest footprint, makes swap 6/7 fit); 2 = two-buffer ring.
     block_swap_int8_staging_ring: [0, 1, 2],
-    base_compute: ['bf16', 'w8a16_convrot', 'w8a8_convrot', 'nf4', 'w8a8_jetfire'],
+    base_compute: ['bf16', 'w8a16_convrot', 'w8a8_convrot', 'nf4', 'w8a8_jetfire', 'w8a8_fp8', 'w8a8_mxfp8'],
     jetfire_mode: ['bidirectional_int8', 'forward_int8_backward_bf16'],
     jetfire_scope: ['main_blocks', 'mlp', 'all'],
     jetfire_backward_scale: ['fp32', 'e8m0'],
@@ -476,6 +476,8 @@ export const FIELD_OPTION_LABELS = {
         w8a16_convrot: 'W8A16 ConvRot 量化',
         w8a8_convrot: 'W8A8 ConvRot 量化',
         w8a8_jetfire: 'W8A8 Jetfire 量化（8-bit 推荐 / 实验）',
+        w8a8_fp8: 'W8A8 FP8 RowWise（实验）',
+        w8a8_mxfp8: 'W8A8 MXFP8 32×32（Blackwell 实验）',
     },
     jetfire_mode: {
         bidirectional_int8: '双向 INT8',

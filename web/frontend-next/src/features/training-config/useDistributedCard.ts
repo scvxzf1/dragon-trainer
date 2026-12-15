@@ -1,5 +1,5 @@
-import { useMemo } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { fp8FieldAvailability } from "./domain/config-field-availability.js";
 import {
   fetchDistributedDiagnosis,
   fetchDistributedSettings,
@@ -69,15 +69,12 @@ export function useDistributedCard({ state, open }: Props) {
   });
 
   const wiredFamilies = diagnosisQuery.data?.wired_families;
-  const ppAvailable = useMemo(
-    () => ppWiredForFamily(family, wiredFamilies) && device.devices.length >= 2,
-    [family, wiredFamilies, device.devices.length],
-  );
   const ppBlockedReason = !ppWiredForFamily(family, wiredFamilies)
     ? `模型族 ${family} 尚未接入流水线并行（仅 anima / moss_image / krea2_raw 支持）`
     : device.devices.length < 2
       ? "流水线并行至少需要两张 GPU"
-      : "";
+      : fp8FieldAvailability("pipeline_parallel", { values: draft })?.reason ?? "";
+  const ppAvailable = !ppBlockedReason;
 
   function changeMode(next: DistributedMode) {
     if (next === mode) return;

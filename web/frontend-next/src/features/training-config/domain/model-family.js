@@ -14,7 +14,7 @@ export const FALLBACK_MODEL_FAMILIES = Object.freeze([
             compile_seq_bands: false,
             compile_inductor_modes: [],
             allows_cudagraphs: false,
-            runtime_base_compute: ['bf16', 'w8a8_jetfire'],
+            runtime_base_compute: ['bf16', 'w8a8_jetfire', 'w8a8_fp8', 'w8a8_mxfp8'],
             mixed_precisions: ['bf16', 'fp16', 'no'],
             block_swap_transfer_dtypes: ['bf16', 'int8'],
             selective_checkpoint_modes: ['off'],
@@ -53,7 +53,7 @@ export const FALLBACK_MODEL_FAMILIES = Object.freeze([
             compile_seq_bands: true,
             compile_inductor_modes: ['default', 'max-autotune', 'max-autotune-no-cudagraphs', 'reduce-overhead'],
             allows_cudagraphs: true,
-            runtime_base_compute: ['bf16', 'w8a16_convrot', 'w8a8_convrot', 'w8a8_jetfire'],
+            runtime_base_compute: ['bf16', 'w8a16_convrot', 'w8a8_convrot', 'w8a8_jetfire', 'w8a8_fp8', 'w8a8_mxfp8'],
             mixed_precisions: ['bf16', 'fp16', 'no'],
             block_swap_transfer_dtypes: ['bf16', 'fp8_e4m3', 'int8'],
             selective_checkpoint_modes: [
@@ -95,7 +95,7 @@ export const FALLBACK_MODEL_FAMILIES = Object.freeze([
             compile_seq_bands: false,
             compile_inductor_modes: ['default'],
             allows_cudagraphs: false,
-            runtime_base_compute: ['bf16', 'nf4', 'w8a16_convrot', 'w8a8_convrot', 'w8a8_jetfire'],
+            runtime_base_compute: ['bf16', 'nf4', 'w8a16_convrot', 'w8a8_convrot', 'w8a8_jetfire', 'w8a8_fp8', 'w8a8_mxfp8'],
             mixed_precisions: ['bf16', 'fp16', 'no'],
             block_swap_transfer_dtypes: ['bf16', 'fp8_e4m3', 'int8'],
             selective_checkpoint_modes: ['every_other', 'off'],
@@ -134,7 +134,7 @@ export const FALLBACK_MODEL_FAMILIES = Object.freeze([
             compile_seq_bands: false,
             compile_inductor_modes: [],
             allows_cudagraphs: false,
-            runtime_base_compute: ['bf16', 'w8a8_jetfire'],
+            runtime_base_compute: ['bf16', 'w8a8_jetfire', 'w8a8_fp8', 'w8a8_mxfp8'],
             mixed_precisions: ['bf16', 'fp16', 'no'],
             block_swap_transfer_dtypes: ['bf16', 'fp8_e4m3', 'int8'],
             selective_checkpoint_modes: ['off'],
@@ -174,7 +174,7 @@ export const FALLBACK_MODEL_FAMILIES = Object.freeze([
             compile_seq_bands: false,
             compile_inductor_modes: ['default'],
             allows_cudagraphs: false,
-            runtime_base_compute: ['bf16', 'w8a8_jetfire'],
+            runtime_base_compute: ['bf16', 'w8a8_jetfire', 'w8a8_fp8', 'w8a8_mxfp8'],
             mixed_precisions: ['bf16', 'fp16', 'no'],
             block_swap_transfer_dtypes: ['bf16', 'fp8_e4m3', 'int8'],
             selective_checkpoint_modes: ['off'],
@@ -275,6 +275,18 @@ function qwenSupportedNetworkSpecs(capability) {
     return ['lora', 'loha', 'lokr'];
 }
 
+export function isFp8BaseCompute(value) {
+    return ['w8a8_fp8', 'w8a8_mxfp8', 'fp8', 'mxfp8'].includes(String(value).trim().toLowerCase());
+}
+
+export function fp8RequiredValue(key, values) {
+    if (key === 'mixed_precision' || key === 'precision_preference') return 'bf16';
+    if (key === 'block_swap_transfer_dtype' && Number(values?.blocks_to_swap) > 0) return 'bf16';
+    if (key === 'dit_triton_fusion' || key === 'moss_triton_fusion') return 'off';
+    if (['torch_compile', 'pipeline_parallel', 'nf4_dir1', 'dora_wd'].includes(key)) return false;
+    return undefined;
+}
+
 export function modelFamilyOptionSupported(fieldKey, family, option, context) {
     if (fieldKey === 'auto_block_swap_preference' && option === 'ram') {
         return isKrea2ModelFamily(family);
@@ -283,7 +295,11 @@ export function modelFamilyOptionSupported(fieldKey, family, option, context) {
     const value = String(option ?? '').trim();
     const lower = value.toLowerCase();
     const ui = capability?.ui_constraints || null;
-    if (fieldKey === 'base_compute' && lower === 'w8a8_jetfire') {
+    if (isFp8BaseCompute(context?.values?.base_compute)) {
+        const required = fp8RequiredValue(fieldKey, context.values);
+        if (required !== undefined && lower !== String(required)) return false;
+    }
+    if (fieldKey === 'base_compute' && (lower === 'w8a8_jetfire' || isFp8BaseCompute(lower))) {
         return Array.isArray(ui?.runtime_base_compute) && ui.runtime_base_compute.includes(lower);
     }
     if (!capability) return true;

@@ -64,6 +64,7 @@
   | `mixed_nf4` | `anima`、`krea2_raw`、`z_image`、`qwen_image_2_1`（不含 `moss_image`） | `main-mlp` 与 `aqlora` 适用于上述四族；`all-linear` 仅适用于 `qwen_image_2_1`。 |
 
   `/next` 的侧边栏工具进入独立页面 **「基座量化」**（`/base-quantize`）。工作台提供预设选择、格式/族/策略等变体参数、Plan 预览、带磁盘空间与 GPU 冲突保护的异步 subprocess 转换、自动 verify 与历史日志；它只负责导出与核验，不改变训练配置合并链。
+- **FP8 / MXFP8（实验）**：`anima`、`krea2_raw`、`z_image`、`qwen_image_2_1`、`moss_image` 的普通冻结底模 LoRA 训练支持 `base_compute="w8a8_fp8"`（RowWise）或 `"w8a8_mxfp8"`（32×32 共享 scale）。首版要求 BF16 eager、关闭融合与 PP，换块仅用 BF16 传输。设备须通过双向 `scaled_mm` 探测，逐族真机质量待验收。详见[配置、接入点与 GPU 探针](experimental/fp8-mxfp8-training.md)。
 - **Jetfire INT8（五族主推 8-bit 方案）**：全部 5 个模型族的普通训练入口开放实验参数 `--base_compute w8a8_jetfire`；`w8a8_convrot` / `w8a16_convrot` 保留为 Anima / Krea-2 兼容对照方案。
   - **Eager**：Krea-2 13B、MOSS-Image 42 层（`512×512` 与 `1024×1024 bs=1/2`，早期 1024 档 Jetfire 单独提速 `1.16×`）与 Anima 28 层已在 GA102 通过无换块 `train.py` 冒烟；Z-Image 与 Qwen Image 2.1 已通过官方宽度 4 层 Diffusers 架构探针，完整权重冒烟仍待完成（见[多族实测](findings/jetfire_three_families_ga102_20261211.md)）。MOSS-Image 1024 两个 batch 档也已验证 Fusion 与 Jetfire 可叠加，数据见 [Wave 1–2 实测](findings/jetfire_wave12_ga102_20261212.md)。
   - **块交换**：五族接入 `block_swap_transfer_dtype=bf16` 的原样搬运路径，不支持 Jetfire 与 INT8/FP8 量化传输叠加。GA102 端到端证据是 Krea-2 13B `blocks_to_swap=8` 短训，不等同于其余族的换块真机验收。
