@@ -1,16 +1,20 @@
 """Attach experimental Jetfire packed weights after training adapters apply."""
 from __future__ import annotations
 
-from collections import defaultdict
 from dataclasses import dataclass
 
 import torch
 from torch import nn
 
 from library.runtime.block_swap_payload import BlockSwapManagedTensor
-from library.runtime.convrot.checks import is_dora_module, raise_if_compiled
-from library.runtime.convrot.free_base import free_linear_weight_storage
+from library.runtime.convrot.checks import raise_if_compiled
 
+from .frozen_linear_wiring import (
+    _org_forward_owner as _org_forward_owner,
+    collect_loras_by_linear,
+    install_lora_base_forward,
+    is_in_quant_scope,
+)
 from .jetfire_runtime import (
     _is_frozen_linear,
     _linear_aliases,
@@ -31,13 +35,6 @@ from .jetfire_triton import (
 )
 
 
-_MAIN_STACKS = {"blocks", "layers", "transformer_blocks", "single_blocks", "double_blocks"}
-_EXCLUDED_FRAGMENTS = ("norm", "embed", "time", "final", "head", "adaln", "modulation")
-_EXCLUDED_SEGMENTS = {"mod", "img_mod", "txt_mod"}
-_MLP_PATHS = {"mlp", "feed_forward", "img_mlp", "txt_mlp"}
-_MLP_PROJECTIONS = {
-    "w1", "w2", "w3", "gate", "up", "down", "layer1", "layer2", "fc1", "fc2", "ffn_up_gate", "ffn_down",
-}
 _Z_IMAGE_TIMESTEP_DTYPE_PROJECTION = "t_embedder.mlp.0"
 
 
@@ -60,46 +57,11 @@ class JetfireApplySummary:
 
 
 def _in_scope(name: str, scope: str) -> bool:
-    if scope == "all":
-        return name != _Z_IMAGE_TIMESTEP_DTYPE_PROJECTION
-    path = name.lower()
-    parts = path.split(".")
-    if not _MAIN_STACKS.intersection(parts[:-1]) or "llm_adapter" in parts:
-        return False
-    if any(fragment in path for fragment in _EXCLUDED_FRAGMENTS) or _EXCLUDED_SEGMENTS.intersection(parts):
-        return False
-    if scope == "main_blocks" or _MLP_PATHS.intersection(parts):
-        return True
-    return (
-        parts[-1].removesuffix("_proj") in _MLP_PROJECTIONS
-        and not any("attn" in part or "attention" in part for part in parts[:-1])
-    )
-
-
-def _org_forward_owner(lora):
-    return getattr(getattr(lora, "org_forward", None), "__self__", None)
+    return is_in_quant_scope(name, scope, excluded_names=(_Z_IMAGE_TIMESTEP_DTYPE_PROJECTION,))
 
 
 def _loras_by_linear(network: nn.Module) -> dict[int, list[nn.Module]]:
-    unet_loras = tuple(getattr(network, "unet_loras", ()))
-    text_loras = tuple(getattr(network, "text_encoder_loras", ()))
-    if any(is_dora_module(lora) for lora in (*unet_loras, *text_loras)):
-        raise ValueError("Jetfire is not supported with DoRA adapters.")
-
-    loras_by_linear: dict[int, list[nn.Module]] = defaultdict(list)
-    bases: dict[int, nn.Linear] = {}
-    for lora in unet_loras:
-        base = getattr(lora, "org_module", None)
-        refs = getattr(lora, "org_module_ref", ())
-        if base is None and refs:
-            base = refs[0]
-        if base is None:
-            owner = _org_forward_owner(lora)
-            base = bases.get(id(owner), owner)
-        if isinstance(base, nn.Linear):
-            loras_by_linear[id(base)].append(lora)
-            bases[id(lora)] = base
-    return loras_by_linear
+    return collect_loras_by_linear(network, method_name="Jetfire")
 
 
 def _make_base_forward(
@@ -165,12 +127,7 @@ def _patch_lora_base(
         layer, scale_format, mode, backward_scale_format, block_swap=block_swap,
         stochastic_rounding=stochastic_rounding,
     )
-    adapter_ids = {id(lora) for lora in loras}
-    for lora in loras:
-        if id(_org_forward_owner(lora)) not in adapter_ids:
-            lora.org_forward = base_forward
-    freed_bytes = free_linear_weight_storage(layer)
-    layer.weight.untyped_storage().resize_(0)
+    freed_bytes = install_lora_base_forward(layer, loras, base_forward)
     return freed_bytes, packed.codes.nbytes + scale_bits.nbytes
 
 

@@ -23,7 +23,7 @@ import torch
 from library.config import loader as config_util
 from library.config.io import load_dataset_config_from_base
 from library.config.loader import BlueprintGenerator, ConfigSanitizer
-from library.config.normalize import normalize_base_compute
+from library.config.normalize import normalize_base_compute, requires_post_apply_packing
 from library.datasets import (
     collator_class,
     load_arbitrary_dataset,
@@ -1232,7 +1232,7 @@ class TrainingBootstrap:
 
         if train_unet or (
             getattr(unet, "blocks_to_swap", 0)
-            and normalize_base_compute(getattr(args, "base_compute", "bf16")) == "w8a8_jetfire"
+            and requires_post_apply_packing(getattr(args, "base_compute", "bf16"))
         ):
             unet = trainer.prepare_unet_with_accelerator(args, accelerator, unet)
         else:

@@ -13,7 +13,7 @@ import torch
 from torch import nn
 
 from library.anima import weights as anima_utils
-from library.config.normalize import normalize_base_compute
+from library.config.normalize import requires_post_apply_packing
 from library.env import resolve_model_family
 from library.models import qwen_vae as qwen_image_autoencoder_kl
 from library.models.family_registry import dispatch_model_family, get_model_family_spec
@@ -275,8 +275,8 @@ def _load_qwen_image_2_1_dit(trainer, args, weight_dtype, accelerator, text_enco
     from library.models.qwen_image_2_1.preview_memory import needs_preview_offloader
 
     preview_offloader = needs_preview_offloader(args)
-    jetfire = normalize_base_compute(getattr(args, "base_compute", "bf16")) == "w8a8_jetfire"
-    loading_device = "cpu" if trainer.is_swapping_blocks or jetfire else accelerator.device
+    post_apply_packing = requires_post_apply_packing(getattr(args, "base_compute", "bf16"))
+    loading_device = "cpu" if trainer.is_swapping_blocks or post_apply_packing else accelerator.device
     model = load_qwen_image_2_1_transformer(
         args.pretrained_model_name_or_path, dtype=weight_dtype, device=loading_device
     )
@@ -315,8 +315,8 @@ def _load_z_image_dit(trainer, args, weight_dtype, accelerator, text_encoders):
     trainer.is_swapping_blocks = bool(
         args.blocks_to_swap is not None and args.blocks_to_swap > 0
     )
-    jetfire = normalize_base_compute(getattr(args, "base_compute", "bf16")) == "w8a8_jetfire"
-    loading_device = "cpu" if trainer.is_swapping_blocks or jetfire else accelerator.device
+    post_apply_packing = requires_post_apply_packing(getattr(args, "base_compute", "bf16"))
+    loading_device = "cpu" if trainer.is_swapping_blocks or post_apply_packing else accelerator.device
     logger.info(
         "Loading Z-Image transformer from %s...",
         args.pretrained_model_name_or_path,
@@ -400,7 +400,7 @@ def _load_krea2_dit(trainer, args, weight_dtype, accelerator, text_encoders):
         if (
             trainer.is_swapping_blocks
             or pipeline_parallel_enabled(args)
-            or base_compute in {"w8a8_jetfire", "jetfire"}
+            or requires_post_apply_packing(getattr(args, "base_compute", "bf16"))
         )
         else accelerator.device
     )
@@ -545,7 +545,11 @@ def _load_anima_dit(trainer, args, weight_dtype, accelerator, text_encoders):
     loading_dtype = weight_dtype
     loading_device = (
         "cpu"
-        if (trainer.is_swapping_blocks or pipeline_parallel_enabled(args))
+        if (
+            trainer.is_swapping_blocks
+            or pipeline_parallel_enabled(args)
+            or requires_post_apply_packing(getattr(args, "base_compute", "bf16"))
+        )
         else accelerator.device
     )
 
