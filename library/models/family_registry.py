@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Mapping, TypeVar
 
+from library.config.normalize import FP8_BASE_RECIPES
 from library.models.capability_specs import (
     AttentionCapabilitySpec,
     CompileCapabilitySpec,
@@ -21,6 +22,7 @@ from library.models.latent_space import (
 
 
 T = TypeVar("T")
+_SHARED_BASE_COMPUTE = frozenset({"bf16", "w8a8_jetfire", *FP8_BASE_RECIPES})
 
 #: Identifier of the only stage-local PP runtime that exists (PP v0).  A family
 #: may only publish it once ``library/training/pp`` can really place, schedule and
@@ -159,7 +161,7 @@ MODEL_FAMILY_REGISTRY: dict[str, ModelFamilySpec] = {
             allows_cudagraphs=True,
         ),
         quantization=QuantizationCapabilitySpec(
-            runtime_base_compute=frozenset({"bf16", "w8a16_convrot", "w8a8_convrot", "w8a8_jetfire"}),
+            runtime_base_compute=_SHARED_BASE_COMPUTE | {"w8a16_convrot", "w8a8_convrot"},
             mixed_precisions=frozenset({"bf16", "fp16", "no"}),
             block_swap_transfer_dtypes=frozenset({"bf16", "fp8_e4m3", "int8"}),
             selective_checkpoint_modes=frozenset(
@@ -233,7 +235,7 @@ MODEL_FAMILY_REGISTRY: dict[str, ModelFamilySpec] = {
             allows_cudagraphs=False,
         ),
         quantization=QuantizationCapabilitySpec(
-            runtime_base_compute=frozenset({"bf16", "nf4", "w8a16_convrot", "w8a8_convrot", "w8a8_jetfire"}),
+            runtime_base_compute=_SHARED_BASE_COMPUTE | {"nf4", "w8a16_convrot", "w8a8_convrot"},
             mixed_precisions=frozenset({"bf16", "fp16", "no"}),
             block_swap_transfer_dtypes=frozenset({"bf16", "fp8_e4m3", "int8"}),
             selective_checkpoint_modes=frozenset({"off", "every_other"}),
@@ -295,7 +297,7 @@ MODEL_FAMILY_REGISTRY: dict[str, ModelFamilySpec] = {
         ),
         compile_spec=CompileCapabilitySpec(supported=False),
         quantization=QuantizationCapabilitySpec(
-            runtime_base_compute=frozenset({"bf16", "w8a8_jetfire"}),
+            runtime_base_compute=_SHARED_BASE_COMPUTE,
             mixed_precisions=frozenset({"bf16", "fp16", "no"}),
             block_swap_transfer_dtypes=frozenset({"bf16", "fp8_e4m3", "int8"}),
             selective_checkpoint_modes=frozenset({"off"}),
@@ -360,7 +362,7 @@ MODEL_FAMILY_REGISTRY: dict[str, ModelFamilySpec] = {
             allows_cudagraphs=False,
         ),
         quantization=QuantizationCapabilitySpec(
-            runtime_base_compute=frozenset({"bf16", "w8a8_jetfire"}),
+            runtime_base_compute=_SHARED_BASE_COMPUTE,
             mixed_precisions=frozenset({"bf16", "fp16", "no"}),
             block_swap_transfer_dtypes=frozenset({"bf16", "fp8_e4m3", "int8"}),
             selective_checkpoint_modes=frozenset({"off"}),
@@ -403,7 +405,7 @@ MODEL_FAMILY_REGISTRY: dict[str, ModelFamilySpec] = {
         ),
         compile_spec=CompileCapabilitySpec(supported=False),
         quantization=QuantizationCapabilitySpec(
-            runtime_base_compute=frozenset({"bf16", "w8a8_jetfire"}),
+            runtime_base_compute=_SHARED_BASE_COMPUTE,
             mixed_precisions=frozenset({"bf16", "fp16", "no"}),
             block_swap_transfer_dtypes=frozenset({"bf16", "int8"}),
             selective_checkpoint_modes=frozenset({"off"}),

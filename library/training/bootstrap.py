@@ -23,7 +23,7 @@ import torch
 from library.config import loader as config_util
 from library.config.io import load_dataset_config_from_base
 from library.config.loader import BlueprintGenerator, ConfigSanitizer
-from library.config.normalize import normalize_base_compute, requires_post_apply_packing
+from library.config.normalize import FP8_BASE_RECIPES, normalize_base_compute, requires_post_apply_packing
 from library.datasets import (
     collator_class,
     load_arbitrary_dataset,
@@ -529,6 +529,41 @@ class TrainingBootstrap:
         return True
 
     @staticmethod
+    def maybe_apply_fp8_base(args, network, *, unet=None, accelerator=None) -> bool:
+        base_compute = normalize_base_compute(getattr(args, "base_compute", "bf16"))
+        recipe = FP8_BASE_RECIPES.get(base_compute)
+        if recipe is None:
+            return False
+
+        from library.env import resolve_model_family
+        from library.models.family_registry import get_model_family_spec
+        from library.quantization import Fp8Linear, apply_fp8_to_training_model
+
+        family = get_model_family_spec(resolve_model_family(args))
+        if base_compute not in family.quantization.runtime_base_compute or unet is None:
+            raise ValueError(f"{base_compute} requires a supported DiT module for {family.name}")
+        if getattr(unet, "_qtip_family", None) or getattr(unet, "_mixed_nf4_family", None):
+            raise ValueError("FP8 cannot pack QTIP or mixed-NF4 weights")
+        unet.requires_grad_(False)
+        summary = apply_fp8_to_training_model(
+            unet, network, recipe=recipe, pack_device=getattr(accelerator, "device", None),
+        )
+        packed_layers = sum(isinstance(module, Fp8Linear) for module in unet.modules())
+        if not packed_layers:
+            raise ValueError(f"{base_compute} found no packable frozen DiT projections")
+        stats = {
+            "recipe": summary.recipe, "weights_dtype": "float8_e4m3fn", "scope": summary.scope,
+            "packed_layers": packed_layers, "lora_patched": summary.lora_patched,
+            "module_replaced": summary.module_replaced, "skipped": summary.skipped,
+            "freed_base_bytes": summary.freed_base_bytes, "packed_bytes": summary.packed_bytes,
+            "saved_bytes": summary.freed_base_bytes - summary.packed_bytes,
+        }
+        args.base_compute = base_compute
+        args._fp8_metadata = {f"ss_fp8_{key}": str(value) for key, value in stats.items()}
+        logger.info("[fp8] %s", " ".join(f"{key}={value}" for key, value in stats.items()))
+        return True
+
+    @staticmethod
     def should_auto_enable_lora_fp32_compute(args, accelerator, net_kwargs: dict) -> bool:
         if "lora_fp32_compute" in net_kwargs:
             return False
@@ -808,6 +843,7 @@ class TrainingBootstrap:
         # (apply_to/load/grad-ckpt/fp32 residual) and before compile_blocks.
         self.maybe_apply_convrot_base(args, network, unet=unet)
         self.maybe_apply_jetfire_base(args, network, unet=unet, accelerator=accelerator)
+        self.maybe_apply_fp8_base(args, network, unet=unet, accelerator=accelerator)
         qtip_family = getattr(unet, "_qtip_family", None)
         if qtip_family is not None:
             qcfg = getattr(unet, "_qtip_config", None)

@@ -12,6 +12,7 @@ import time
 from accelerate.utils import set_seed
 
 from library import train_util
+from library.config.normalize import FP8_BASE_RECIPES, normalize_base_compute
 from library.datasets import debug_dataset
 from library import strategies as text_strategies
 from library.runtime.accelerator import prepare_accelerator, prepare_dtype, resume_from_local_or_hf_if_specified
@@ -125,6 +126,18 @@ def is_vae_needed_for_session(
         and is_cmmd_supported_family(args)
     )
     return (not cache_latents) or sampling_enabled or cmmd_validation
+
+
+def _load_target_model(trainer, args, weight_dtype, accelerator, *, load_qwen3, load_vae):
+    recipe = FP8_BASE_RECIPES.get(normalize_base_compute(getattr(args, "base_compute", "bf16")))
+    if recipe is not None:
+        from library.quantization import require_fp8_hardware_support
+
+        require_fp8_hardware_support(recipe, accelerator.device)
+    adaptive_notify(trainer, "model_load")
+    return trainer.load_target_model(
+        args, weight_dtype, accelerator, load_qwen3=load_qwen3, load_vae=load_vae,
+    )
 
 
 def run_training_session(trainer, args) -> None:
@@ -396,9 +409,8 @@ def _run_training_session(trainer, args) -> None:
     )
 
     # load target models: unet may be None for lazy loading
-    adaptive_notify(trainer, "model_load")
-    model_version, text_encoder, vae, unet = trainer.load_target_model(
-        args,
+    model_version, text_encoder, vae, unet = _load_target_model(
+        trainer, args,
         weight_dtype,
         accelerator,
         load_qwen3=qwen3_needed,
@@ -740,6 +752,7 @@ def _run_training_session(trainer, args) -> None:
         num_train_epochs=num_train_epochs,
     )
     trainer.update_metadata(metadata, args)  # architecture specific metadata
+    metadata.update(getattr(args, "_fp8_metadata", {}))
     add_dataset_metadata(
         metadata,
         train_dataset_group,

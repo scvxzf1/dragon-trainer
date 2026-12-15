@@ -21,6 +21,8 @@ __all__ = [
     'BF16AutocastLinear4bit',
     'BlockInt8Bytes',
     'BlockInt8Tensor',
+    'Fp8ApplySummary',
+    'Fp8Linear',
     'HiggsConfig',
     'HybridLayerScore',
     'HybridQuantPlan',
@@ -39,6 +41,7 @@ __all__ = [
     'QtipReferenceLinear',
     'QtipTrellisTensor',
     'QtipTritonLinear',
+    'apply_fp8_to_training_model',
     'apply_jetfire_to_training_model',
     'apply_jetfire_fused_nonlinear',
     'apply_qtip_aqlora_to_model',
@@ -65,15 +68,18 @@ __all__ = [
     'jetfire_triton_prequantized_linear',
     'load_mixed_nf4_into',
     'load_qtip_into',
+    'pack_fp8_weight',
     'pack_reference_to_triton',
     'plan_aqlora_mixed_nf4',
     'plan_hybrid_quantization',
     'plan_qtip_aqlora_layers',
+    'probe_fp8_hardware_support',
     'quantize_block_int8_2d',
     'quantize_qtip_trellis',
     'quant_state',
     'qtip_triton_linear',
     'replace_linear_with_jetfire_triton',
+    'require_fp8_hardware_support',
     'restore_nf4_linear',
     'save_hybrid_manifest',
     'save_mixed_nf4',
@@ -90,6 +96,10 @@ __all__ = [
 
 
 def __getattr__(name):
+    if name in {'Fp8ApplySummary', 'apply_fp8_to_training_model'}:
+        return getattr(import_module('.fp8_wiring', __name__), name)
+    if name in {'Fp8Linear', 'pack_fp8_weight', 'probe_fp8_hardware_support', 'require_fp8_hardware_support'}:
+        return getattr(import_module('.fp8_linear', __name__), name)
     if name in {'MANIFEST_KEY', 'inspect_mixed_nf4', 'validate_mixed_nf4_payload'}:
         return getattr(import_module('.format', __name__), name)
     if name in {'HybridLayerScore', 'HybridQuantPlan', 'HybridWeightSource', 'plan_hybrid_quantization',

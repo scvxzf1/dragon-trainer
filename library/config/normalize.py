@@ -8,6 +8,7 @@ from typing import Any
 _TRUTHY_STRINGS = frozenset({"1", "true", "yes", "on"})
 _FALSY_STRINGS = frozenset({"0", "false", "no", "off"})
 _DISABLED_STRINGS = _FALSY_STRINGS | frozenset({"", "none"})
+FP8_BASE_RECIPES = {"w8a8_fp8": "rowwise", "w8a8_mxfp8": "mxfp8_2d"}
 
 
 def parse_bool(
@@ -68,18 +69,24 @@ def normalize_base_compute(value: Any) -> str:
         "nf4": "nf4",
         "w8a8_jetfire": "w8a8_jetfire",
         "jetfire": "w8a8_jetfire",
+        "w8a8_fp8": "w8a8_fp8",
+        "fp8": "w8a8_fp8",
+        "w8a8_mxfp8": "w8a8_mxfp8",
+        "mxfp8": "w8a8_mxfp8",
     }
     if text not in aliases:
         raise ValueError(
             f"unknown base_compute={value!r}; expected bf16 | "
-            "w8a16_convrot | w8a8_convrot | nf4 | w8a8_jetfire"
+            "w8a16_convrot | w8a8_convrot | nf4 | w8a8_jetfire | "
+            "w8a8_fp8 (fp8) | w8a8_mxfp8 (mxfp8)"
         )
     return aliases[text]
 
 
 def requires_post_apply_packing(value: Any) -> bool:
     """Whether the frozen base must stay on CPU until adapters are applied."""
-    return normalize_base_compute(value) == "w8a8_jetfire"
+    mode = normalize_base_compute(value)
+    return mode == "w8a8_jetfire" or mode in FP8_BASE_RECIPES
 
 
 def to_plain_config(value: Any) -> Any:

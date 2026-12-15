@@ -1184,14 +1184,15 @@ def add_dit_training_arguments(parser: argparse.ArgumentParser):
             "bf16 keeps the current path; fp8_e4m3 is experimental and only "
             "quantizes frozen base weights while restoring them to the execution dtype. "
             "int8 is a narrower experiment for selected frozen MLP/attention Linear weights. "
-            "Mutually exclusive with --base_compute w8a16_convrot/w8a8_convrot/w8a8_jetfire."
+            "Mutually exclusive with --base_compute w8a16_convrot/w8a8_convrot/w8a8_jetfire. "
+            "FP8 and MXFP8 training require bf16 transfer when swapping blocks."
         ),
     )
     parser.add_argument(
         "--base_compute",
         type=str,
         default="bf16",
-        choices=["bf16", "w8a16_convrot", "w8a8_convrot", "nf4", "w8a8_jetfire"],
+        choices=["bf16", "w8a16_convrot", "w8a8_convrot", "nf4", "w8a8_jetfire", "w8a8_fp8", "w8a8_mxfp8"],
         help=(
             "[EXPERIMENTAL] Frozen DiT base Linear compute path. "
             "bf16 is the default high-precision path. "
@@ -1203,7 +1204,9 @@ def add_dit_training_arguments(parser: argparse.ArgumentParser):
             "13B->6.6GB, enables 24GB training; verified with block_swap (offloader "
             "NF4 path via Params4bit integral transport). Mutually exclusive with "
             "ConvRot. w8a8_jetfire uses experimental 32x32 INT8 Triton training "
-            "for all five model families; see --jetfire_mode and --jetfire_scope."
+            "for all five model families; see --jetfire_mode and --jetfire_scope. "
+            "w8a8_fp8 (rowwise) and w8a8_mxfp8 (2D MXFP8) require bf16 eager training "
+            "and hardware support for both forward and backward scaled_mm."
         ),
     )
     _add_jetfire_training_arguments(parser)

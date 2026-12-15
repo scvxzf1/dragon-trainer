@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
 
-from library.config.normalize import normalize_base_compute
+from library.config.normalize import FP8_BASE_RECIPES, normalize_base_compute
 from library.models.family_registry import (
     ModelFamilySpec,
     get_model_family_spec,
@@ -556,6 +556,21 @@ def _loads_mixed_nf4_weights(config: Mapping[str, Any] | object, family: str) ->
         return False
 
 
+def _loads_family_nf4_weights(config: Mapping[str, Any] | object, family: str) -> bool:
+    """Detect legacy Anima and self-contained Krea weights outside the shared manifest."""
+    path = _get(config, "pretrained_model_name_or_path")
+    if not path or family not in {"anima", "krea2_raw"}:
+        return False
+    from safetensors import SafetensorError, safe_open
+
+    try:
+        with safe_open(str(Path(path).expanduser()), framework="np") as checkpoint:
+            metadata = checkpoint.metadata() or {}
+        return "anima.mixed_nf4.manifest" in metadata or metadata.get("krea2_nf4_format") == "krea2_raw_nf4"
+    except (OSError, ValueError, SafetensorError):
+        return False
+
+
 def _inspect_qtip_weights_manifest(config: Mapping[str, Any] | object) -> tuple[dict | None, str | None]:
     path = _get(config, "pretrained_model_name_or_path", None)
     if not path:
@@ -647,18 +662,19 @@ def _check_family_base_compute(
             f"{spec.name}_base_compute",
             "base_compute",
             f"{spec.display_name} has no runtime NF4/ConvRot base quantization; "
-            "use base_compute=bf16 or experimental w8a8_jetfire (pre-quantized "
+            "use base_compute=bf16, w8a8_jetfire, w8a8_fp8 or w8a8_mxfp8 (pre-quantized "
             "mixed-NF4 weights load only with base_compute=bf16).",
         )
     elif (
         str(_get(config, "base_compute", "bf16") or "bf16").strip().lower() != "bf16"
-        and _loads_mixed_nf4_weights(config, spec.name)
+        and (_loads_mixed_nf4_weights(config, spec.name)
+             or (base_compute in FP8_BASE_RECIPES and _loads_family_nf4_weights(config, spec.name)))
     ):
         out.error(
             f"{spec.name}_mixed_nf4_base_compute",
             "base_compute",
             f"{spec.display_name} pre-quantized mixed-NF4 weights require "
-            "base_compute=bf16 and cannot be combined with w8a8_jetfire.",
+            f"base_compute=bf16 and cannot be combined with base_compute={base_compute}.",
         )
 
 
@@ -1091,6 +1107,77 @@ def _check_qwen_image_2_1_contract(out: _CompatBuilder, config, *,
            f"{family} layer-range targeting is not implemented")
     forbid("t_min", _get(config, "t_min") is not None or _get(config, "t_max") is not None,
            f"{family} uses the full sigma range")
+
+
+def _check_fp8_compat(
+    out: _CompatBuilder,
+    config: Mapping[str, Any] | object,
+    spec: ModelFamilySpec,
+    base_compute: str,
+    *,
+    block_swap_enabled: bool,
+    transfer_dtype: str,
+    torch_compile: bool,
+    pipeline_parallel: bool,
+    dit_fusion: str,
+    moss_fusion: str,
+) -> None:
+    from library.ops.fusion_config import (
+        dit_triton_fusion_mode,
+        effective_moss_fusion_flags,
+    )
+
+    def reject(key, detail, *, field=None):
+        out.error(f"fp8_{key}", field or key, f"base_compute={base_compute} {detail}.")
+
+    if spec.name not in {"z_image", "qwen_image_2_1"}:
+        _check_family_base_compute(out, config, spec, base_compute)
+    if str(_get(config, "mixed_precision", "bf16")).strip().lower() != "bf16" or _bool_value(_get(config, "full_fp16")):
+        reject("mixed_precision", "requires mixed_precision=bf16 and full_fp16=false")
+    if torch_compile:
+        reject("torch_compile", "requires torch_compile=false")
+    if pipeline_parallel:
+        reject("pipeline_parallel", "does not support pipeline_parallel")
+    if block_swap_enabled and transfer_dtype != "bf16":
+        reject("block_swap_transfer_dtype", "requires block_swap_transfer_dtype=bf16 when swapping blocks")
+    if dit_fusion == "off":
+        try:
+            dit_fusion = dit_triton_fusion_mode()
+        except ValueError as exc:
+            reject("dit_triton_fusion", str(exc))
+            dit_fusion = None
+    if dit_fusion and dit_fusion != "off":
+        reject("dit_triton_fusion", "requires dit_triton_fusion and DRAGON_DIT_TRITON_FUSION to be off")
+    if moss_fusion != "off":
+        reject("moss_triton_fusion", "requires moss_triton_fusion=off")
+    elif spec.name == "moss_image" and dit_fusion == "off":
+        try:
+            if any(effective_moss_fusion_flags()):
+                reject("moss_triton_fusion", "requires MOSS_TRITON_FUSION=off")
+        except ValueError as exc:
+            reject("moss_triton_fusion", str(exc))
+    if _get(config, "nf4_prequantized_path") or _bool_value(_get(config, "nf4_dir1")):
+        reject("nf4", "cannot be combined with nf4_prequantized_path or nf4_dir1", field="base_compute")
+    if _get(config, "convrot_prequant_path") or _get(config, "convrot_weight_source") == "prequant_checkpoint":
+        reject("convrot", "cannot use ConvRot pre-quantized weights", field="base_compute")
+
+    arguments = _get(config, "network_args") or ()
+    if isinstance(arguments, Mapping):
+        options = arguments
+    else:
+        options = {}
+        for item in arguments:
+            key, sep, value = str(item).partition("=")
+            if sep:
+                options[key.strip().lower()] = value
+
+    def enabled(key):
+        return _bool_value(_get(config, key)) or _bool_value(options.get(key))
+
+    if any(enabled(key) for key in ("dora", "dora_wd", "use_dora")):
+        reject("dora", "does not support DoRA adapters", field="dora_wd")
+    if any(enabled(key) for key in ("train_base", "unfreeze_base", "unfrozen")):
+        reject("train_base", "requires frozen DiT base weights")
 
 
 def _check_jetfire_compat(
@@ -1833,6 +1920,13 @@ def check_training_compat(  # guard-ok: preserve established validation ordering
     )
     convrot_active = base_compute in {"w8a16_convrot", "w8a8_convrot"}
     nf4_active = base_compute == "nf4"
+    if base_compute in FP8_BASE_RECIPES:
+        _check_fp8_compat(
+            out, config, family_spec, base_compute,
+            block_swap_enabled=block_swap_enabled, transfer_dtype=block_swap_transfer_dtype,
+            torch_compile=torch_compile, pipeline_parallel=pipeline_parallel,
+            dit_fusion=dit_fusion, moss_fusion=moss_fusion,
+        )
     _check_jetfire_compat(
         out, config, active=base_compute == "w8a8_jetfire",
         block_swap_enabled=block_swap_enabled, transfer_dtype=block_swap_transfer_dtype,
@@ -1902,7 +1996,8 @@ def check_training_compat(  # guard-ok: preserve established validation ordering
             "invalid_base_compute",
             "base_compute",
             f"unknown base_compute={unknown_base_compute!r}; expected bf16 | fp16 | "
-            "none | off | w8a16_convrot | w8a8_convrot | w8a16 | w8a8 | nf4 | w8a8_jetfire | jetfire",
+            "none | off | w8a16_convrot | w8a8_convrot | w8a16 | w8a8 | nf4 | w8a8_jetfire | jetfire | "
+            "w8a8_fp8 | fp8 | w8a8_mxfp8 | mxfp8",
         )
 
     # ConvRot on attention linears + flash + torch.compile can materialize
