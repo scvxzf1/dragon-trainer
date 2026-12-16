@@ -341,7 +341,7 @@ def preview_raw_file_patch(
     content: str | None = None,
 ) -> tuple[bool, str, str, list[str], list[str]]:
     ok, msg, _path, next_content, changed, warnings = _prepare_raw_file_patch(
-        rel_path, values, content=content
+        rel_path, values, content=content, allow_locked=True
     )
     if not ok:
         return False, msg, "", [], list(warnings or [])
@@ -353,13 +353,14 @@ def _prepare_raw_file_patch(
     values: dict[str, Any],
     *,
     content: str | None = None,
+    allow_locked: bool = False,
 ) -> tuple[bool, str, Path | None, str, list[str], list[str]]:
     normalized = _normalize_config_rel_path(rel_path)
     path = _safe_resolve(normalized)
     if path is None:
         return False, "路径不合法", None, "", [], []
     meta = get_config_file_meta(normalized)
-    if meta.get("locked"):
+    if meta.get("locked") and not allow_locked:
         return False, f"{_lock_reason_message(meta)}，请使用新名称保存新配置后编辑", None, "", [], []
     if not isinstance(values, dict):
         return False, "字段补丁格式不合法", None, "", [], []

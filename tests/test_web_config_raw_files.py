@@ -889,3 +889,33 @@ def test_patch_raw_file_surfaces_unknown_key_warning(tmp_path: Path, monkeypatch
     assert "custom_user_flag" in changed
     assert "警告" in msg or "unknown key" in msg
 
+
+def test_preview_raw_file_patch_allows_locked_preset_while_patch_rejects(tmp_path: Path, monkeypatch):
+    configs, _dataset_path = _write_minimal_config_tree(tmp_path)
+    _patch_config_service_paths(monkeypatch, tmp_path)
+    methods_dir = configs / "methods"
+    methods_dir.mkdir(parents=True, exist_ok=True)
+    preset_path = methods_dir / "moss_image_lora.toml"
+    original = 'output_name = "moss_image_lora"\n'
+    preset_path.write_text(original, encoding="utf-8")
+    preset_rel = "configs/methods/moss_image_lora.toml"
+
+    preview_ok, preview_msg, preview_content, preview_changed, _warnings = config_service.preview_raw_file_patch(
+        preset_rel,
+        {"output_name": "moss_image_lora_copy"},
+    )
+    assert preview_ok is True, preview_msg
+    assert preview_changed == ["output_name"]
+    assert 'output_name = "moss_image_lora_copy"' in preview_content
+    assert preset_path.read_text(encoding="utf-8") == original
+
+    patch_ok, patch_msg, patch_content, patch_changed, _warnings = config_service.patch_raw_file_values(
+        preset_rel,
+        {"output_name": "moss_image_lora_copy"},
+    )
+    assert patch_ok is False
+    assert "系统预设" in patch_msg
+    assert patch_content == ""
+    assert patch_changed == []
+    assert preset_path.read_text(encoding="utf-8") == original
+
