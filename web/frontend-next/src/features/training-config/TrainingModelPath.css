@@ -1,0 +1,170 @@
+.training-model-path-field {
+  grid-column: 1 / -1;
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+  width: 100%;
+}
+
+.training-model-path-control.is-drag-over input,
+.training-model-path-control.is-drag-over .training-model-browse {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.training-model-drop-status {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.training-model-drop-status button {
+  min-height: 24px;
+  padding: 2px 8px;
+  font-size: 12px;
+}
+
+.training-model-drop-candidates {
+  display: grid;
+  gap: 6px;
+  padding: 8px 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-sm, 6px);
+  background: var(--surface-subtle);
+}
+
+.training-model-drop-candidates-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.training-model-drop-candidates-head button {
+  min-height: 24px;
+  padding: 2px 8px;
+  font-size: 12px;
+}
+
+.training-model-drop-candidate {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm, 4px);
+  background: var(--surface);
+  color: var(--ink);
+  text-align: left;
+  cursor: pointer;
+}
+
+.training-model-drop-candidate:hover,
+.training-model-drop-candidate:focus-visible {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.training-model-drop-candidate code {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-size: 12px;
+}
+
+.training-model-drop-candidate small {
+  flex: 0 0 auto;
+  color: var(--muted);
+}
+
+.training-model-browser .command-dialog {
+  width: min(840px, calc(100vw - 32px));
+  max-width: 840px;
+}
+
+.training-model-browser-body {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+  border-radius: var(--radius-sm, 6px);
+}
+
+.training-model-browser-body.is-drag-over {
+  outline: 2px dashed var(--accent);
+  outline-offset: 4px;
+  background: var(--accent-soft);
+}
+
+.training-model-path-form {
+  display: flex;
+  align-items: center;
+  flex: 1 1 0;
+  gap: 6px;
+  min-width: 0;
+}
+
+.training-model-path-form input {
+  flex: 1 1 0;
+  min-width: 0;
+  height: 36px;
+  padding: 0 9px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-sm, 4px);
+  color: var(--ink);
+  background: var(--surface);
+  font-family: var(--font-mono, monospace);
+  font-size: 12px;
+}
+
+.training-model-path-form button {
+  flex: 0 0 auto;
+  height: 36px;
+  padding: 0 12px;
+}
+
+.training-model-breadcrumbs {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 2px;
+  padding: 4px 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm, 4px);
+  background: var(--surface-subtle);
+  font-size: 12px;
+}
+
+.training-model-breadcrumb-sep {
+  color: var(--muted);
+  user-select: none;
+}
+
+.training-model-breadcrumbs button {
+  min-height: 24px;
+  padding: 2px 6px;
+  border: 0;
+  border-radius: var(--radius-sm, 4px);
+  background: transparent;
+  color: var(--ink);
+  cursor: pointer;
+  font-size: 12px;
+}
+
+.training-model-breadcrumbs button:hover:not(:disabled),
+.training-model-breadcrumbs button:focus-visible:not(:disabled) {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.training-model-breadcrumbs button:disabled {
+  color: var(--muted);
+  font-weight: 600;
+  cursor: default;
+}

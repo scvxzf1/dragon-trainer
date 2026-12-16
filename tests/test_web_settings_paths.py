@@ -37,12 +37,16 @@ def test_model_path_status_kinds(home: Path) -> None:
     assert settings_paths.check_model_path("") == {"path": "", "kind": "empty"}
 
 
-def test_model_path_status_rejects_traversal_and_outside(home: Path) -> None:
+def test_model_path_status_allows_external_and_rejects_traversal(home: Path) -> None:
     root = _model_root(home)
     outside = home / "outside"
     outside.mkdir()
-    with pytest.raises(PermissionError):
-        settings_paths.check_model_path(str(outside))
+    ext_file = outside / "model.safetensors"
+    ext_file.write_bytes(b"1234")
+    assert settings_paths.check_model_path(str(outside))["kind"] == "directory"
+    assert settings_paths.check_model_path(str(ext_file)) == {
+        "path": str(ext_file), "kind": "file", "size_bytes": 4
+    }
     with pytest.raises(ValueError):
         settings_paths.check_model_path(str(root / ".." / "outside"))
 
@@ -71,7 +75,10 @@ def test_routes_status_and_directory_errors(home: Path) -> None:
             assert response.status == 200
             assert (await response.json())["size_bytes"] == 2
             response = await client.get("/api/settings/model-path-status", params={"path": str(home)})
-            assert response.status == 403
+            assert response.status == 200
+            assert (await response.json())["kind"] == "directory"
+            response = await client.get("/api/settings/model-path-status", params={"path": str(home / "..")})
+            assert response.status == 400
             response = await client.get("/api/settings/directories", params={"directory": str(home / "..")})
             assert response.status == 400
 

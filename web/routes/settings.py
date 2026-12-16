@@ -21,7 +21,7 @@ from web.services.settings_service import (
     save_distributed_settings,
     save_global_settings,
 )
-from web.services.model_file_service import list_model_files
+from web.services.model_file_service import list_model_files, locate_model_file
 from web.services import settings_paths
 
 
@@ -31,6 +31,7 @@ def setup_settings_routes(app: web.Application) -> None:
     app.router.add_get("/api/settings/model-configs", handle_model_configs_get)
     app.router.add_put("/api/settings/model-configs", handle_model_configs_put)
     app.router.add_get("/api/settings/model-files", handle_model_files_get)
+    app.router.add_post("/api/settings/model-files/locate", handle_model_files_locate_post)
     app.router.add_get("/api/settings/model-path-status", handle_model_path_status_get)
     app.router.add_get("/api/settings/directories", handle_settings_directories_get)
     app.router.add_get("/api/settings/distributed", handle_distributed_settings_get)
@@ -72,6 +73,31 @@ async def handle_model_files_get(request: web.Request) -> web.Response:
         return web.json_response({"ok": False, "error": message}, status=400 if invalid_path else 503)
     except (ValueError, RuntimeError) as e:
         return web.json_response({"ok": False, "error": str(e)}, status=400)
+
+
+async def handle_model_files_locate_post(request: web.Request) -> web.Response:
+    try:
+        data = await request.json()
+    except ValueError:
+        return web.json_response({"ok": False, "error": "请求体必须是合法 JSON"}, status=400)
+    if not isinstance(data, dict):
+        return web.json_response({"ok": False, "error": "请求体必须是 JSON 对象"}, status=400)
+    try:
+        payload = await asyncio.to_thread(
+            locate_model_file,
+            data.get("filename"),
+            size_bytes=data.get("size_bytes"),
+            hint_dir=data.get("hint_dir"),
+        )
+        return web.json_response(payload)
+    except ModelConfigFileError as e:
+        return web.json_response({"ok": False, "error": str(e)}, status=409)
+    except ValueError as e:
+        return web.json_response({"ok": False, "error": str(e)}, status=400)
+    except OSError as e:
+        invalid_path = e.errno in {errno.ENAMETOOLONG, errno.EINVAL}
+        message = "模型定位路径无效" if invalid_path else "暂时无法搜索模型目录，请稍后重试"
+        return web.json_response({"ok": False, "error": message}, status=400 if invalid_path else 503)
 
 
 async def handle_model_path_status_get(request: web.Request) -> web.Response:

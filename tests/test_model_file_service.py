@@ -37,11 +37,12 @@ def test_filter_sort_page_and_parent_contract(home: Path) -> None:
         "ok": True,
         "roots": [{"name": "models", "path": str(models)}],
         "directory": str(models),
-        "parent": None,
+        "parent": str(home),
+        "selected_file": None,
         "entries": [
             {"name": "a-folder", "path": str(models / "a-folder"), "kind": "directory"},
             {"name": "Z-folder", "path": str(models / "Z-folder"), "kind": "directory"},
-            {"name": "A.BIN", "path": str(models / "A.BIN"), "kind": "file"},
+            {"name": "A.BIN", "path": str(models / "A.BIN"), "kind": "file", "size_bytes": 0},
         ],
         "offset": 0, "next_offset": 3, "total": 8, "truncated": False,
     }
@@ -68,43 +69,46 @@ def test_roots_expand_server_settings_and_deduplicate(home: Path, monkeypatch: p
     assert (home / "settings.toml").read_bytes() == before
 
 
-def test_missing_roots_return_empty_default_but_explicit_missing_is_404(home: Path) -> None:
+def test_missing_roots_fall_back_to_home_but_explicit_missing_is_404(home: Path) -> None:
     payload = model_file_service.list_model_files()
-    assert payload["directory"] == ""
+    assert payload["directory"] == str(home)
     assert payload["entries"] == []
     with pytest.raises(FileNotFoundError):
         model_file_service.list_model_files(str(home / "models"))
 
 
-def test_scope_traversal_hidden_and_symlink_boundaries(home: Path) -> None:
+def test_arbitrary_directory_parent_to_root_and_file_target(home: Path) -> None:
     models = home / "models"
     models.mkdir()
     outside = home / "outside"
     outside.mkdir()
-    (outside / "secret.pt").touch()
+    weight = outside / "secret.pt"
+    weight.write_bytes(b"12345")
     (models / "escape").symlink_to(outside, target_is_directory=True)
-    (models / "escape.pt").symlink_to(outside / "secret.pt")
+    (models / "escape.pt").symlink_to(weight)
     (models / ".hidden").mkdir()
-    (models / "visible-hidden").symlink_to(models / ".hidden", target_is_directory=True)
     (models / "visible").mkdir()
-    (models / ".hidden-link").symlink_to(models / "visible", target_is_directory=True)
     (models / "real.pt").touch()
-    (models / "alias.pt").symlink_to(models / "real.pt")
-    assert [entry["name"] for entry in model_file_service.list_model_files()["entries"]] == ["visible", "alias.pt", "real.pt"]
-    for value in (str(outside), str(models / "escape"), str(models / ".hidden"), str(models / ".hidden-link"), "/"):
-        with pytest.raises(PermissionError):
-            model_file_service.list_model_files(value)
+
+    assert [entry["name"] for entry in model_file_service.list_model_files()["entries"]] == [
+        "escape", "visible", "escape.pt", "real.pt"
+    ]
+    outside_payload = model_file_service.list_model_files(str(outside))
+    assert outside_payload["directory"] == str(outside)
+    assert outside_payload["parent"] == str(home)
+    assert outside_payload["entries"] == [
+        {"name": "secret.pt", "path": str(weight), "kind": "file", "size_bytes": 5}
+    ]
+    file_payload = model_file_service.list_model_files(str(weight))
+    assert file_payload["directory"] == str(outside)
+    assert file_payload["selected_file"] == str(weight)
+
+    root_payload = model_file_service.list_model_files("/")
+    assert root_payload["directory"] == "/"
+    assert root_payload["parent"] is None
+
     with pytest.raises(ValueError, match=r"\.\."):
         model_file_service.list_model_files(str(models / ".." / "outside"))
-
-
-def test_registered_hidden_root_does_not_return_a_forbidden_parent(home: Path) -> None:
-    registered = home / "models" / ".hidden" / "registered"
-    registered.mkdir(parents=True)
-    _configure(home, qwen3=str(registered))
-    assert model_file_service.list_model_files(str(registered))["parent"] is None
-    with pytest.raises(PermissionError):
-        model_file_service.list_model_files(str(registered.parent))
 
 
 def test_filesystem_roots_cannot_be_granted_by_settings(home: Path) -> None:
@@ -139,7 +143,7 @@ def test_route_status_and_read_only_contract(home: Path, monkeypatch: pytest.Mon
         setup_settings_routes(app)
         async with TestServer(app) as server, TestClient(server) as client:
             for query, status in (
-                ({}, 200), ({"directory": str(home)}, 403),
+                ({}, 200), ({"directory": str(home)}, 200),
                 ({"directory": str(models / "missing")}, 404),
                 ({"directory": str(models / "..")}, 400),
                 ({"limit": "no"}, 400), ({"offset": "-1"}, 400),
@@ -190,3 +194,46 @@ def test_route_performs_filesystem_work_off_event_loop(home: Path, monkeypatch: 
     asyncio.run(run())
     assert seen[0][0] != caller_thread
     assert seen[0][1:] == ("models", {"offset": 2, "limit": 10})
+
+
+def test_locate_model_file_and_route(home: Path) -> None:
+    models = home / "models"
+    sub_a = models / "diffusion_models"
+    sub_b = models / "text_encoders"
+    dup_dir = models / "backup"
+    for folder in (sub_a, sub_b, dup_dir):
+        folder.mkdir(parents=True)
+    target = sub_b / "qwen3.safetensors"
+    target.write_bytes(b"123456")
+    other = dup_dir / "qwen3.safetensors"
+    other.write_bytes(b"12")
+    (sub_a / "loop").symlink_to(models, target_is_directory=True)
+
+    exact = model_file_service.locate_model_file("qwen3.safetensors", size_bytes=6, hint_dir=str(sub_a))
+    assert [m["path"] for m in exact["matches"]] == [str(target)]
+    assert exact["matches"][0]["exact_size"] is True
+
+    multi = model_file_service.locate_model_file("qwen3.safetensors", hint_dir=str(sub_a))
+    assert {m["path"] for m in multi["matches"]} == {str(target), str(other)}
+
+    for bad in ("", "../x.pt", "sub/x.pt", "sub\\x.pt"):
+        with pytest.raises(ValueError):
+            model_file_service.locate_model_file(bad)
+
+    async def run() -> None:
+        app = web.Application()
+        setup_settings_routes(app)
+        async with TestServer(app) as server, TestClient(server) as client:
+            resp = await client.post(
+                "/api/settings/model-files/locate",
+                json={"filename": "qwen3.safetensors", "size_bytes": 6, "hint_dir": str(sub_a)},
+            )
+            assert resp.status == 200
+            body = await resp.json()
+            assert body["matches"] == [{"path": str(target), "size_bytes": 6, "exact_size": True}]
+
+            bad_resp = await client.post("/api/settings/model-files/locate", json={"filename": "../evil.pt"})
+            assert bad_resp.status == 400
+            assert (await bad_resp.json())["ok"] is False
+
+    asyncio.run(run())

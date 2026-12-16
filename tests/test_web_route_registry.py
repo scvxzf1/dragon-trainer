@@ -60,6 +60,7 @@ REQUIRED_ROUTES: set[tuple[str, str]] = {
     ("GET", "/api/settings/model-configs"),
     ("PUT", "/api/settings/model-configs"),
     ("GET", "/api/settings/model-files"),
+    ("POST", "/api/settings/model-files/locate"),
     ("GET", "/api/settings/model-path-status"),
     ("GET", "/api/settings/directories"),
     ("GET", "/api/data-management/roots"),

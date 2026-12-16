@@ -34,7 +34,7 @@ afterEach(() => {
   clients.length = 0;
   vi.unstubAllGlobals();
 });
-function setup(payload: ModelFilesPage = page) {
+function setup(payload: ModelFilesPage = page, initialValue = "unchanged") {
   const fetchMock = vi
     .fn()
     .mockResolvedValue(new Response(JSON.stringify(payload), { status: 200 }));
@@ -49,7 +49,7 @@ function setup(payload: ModelFilesPage = page) {
       <TrainingModelPathControl
         fieldKey="vae"
         label="VAE"
-        value="unchanged"
+        value={initialValue}
         disabled={false}
         onChange={onChange}
       />
@@ -137,4 +137,117 @@ it("paginates using the server cursor and clears prior file selection", async ()
     "/api/settings/model-files?offset=100&limit=100",
   );
   expect(screen.getByRole("button", { name: "使用所选文件" })).toBeDisabled();
+});
+
+it("auto-locates initial path, supports address bar & breadcrumbs, and handles drop completion", async () => {
+  const initialPage: ModelFilesPage = {
+    ...page,
+    directory: "/srv/models",
+    parent: "/srv",
+    selected_file: "/srv/models/weights.safetensors",
+  };
+  const { fetchMock, onChange } = setup(
+    initialPage,
+    "/srv/models/weights.safetensors",
+  );
+  await open();
+  expect(fetchMock.mock.calls[0][0]).toContain(
+    "directory=%2Fsrv%2Fmodels%2Fweights.safetensors",
+  );
+  expect(screen.getByRole("button", { name: "使用所选文件" })).toBeEnabled();
+
+  fetchMock.mockResolvedValueOnce(
+    new Response(
+      JSON.stringify({
+        ...page,
+        directory: "/mnt/custom",
+        parent: "/mnt",
+        selected_file: null,
+        entries: [],
+        total: 0,
+      }),
+      { status: 200 },
+    ),
+  );
+  const pathInput = screen.getByLabelText("目录路径");
+  fireEvent.change(pathInput, { target: { value: "/mnt/custom" } });
+  fireEvent.click(screen.getByRole("button", { name: "跳转" }));
+  await screen.findByText("此目录没有可选模型文件或子目录。");
+  expect(fetchMock.mock.calls[1][0]).toContain("directory=%2Fmnt%2Fcustom");
+
+  fetchMock.mockResolvedValueOnce(
+    new Response(
+      JSON.stringify({
+        ...page,
+        directory: "/mnt",
+        parent: "/",
+        selected_file: null,
+      }),
+      { status: 200 },
+    ),
+  );
+  fireEvent.click(screen.getByRole("button", { name: "mnt" }));
+  await screen.findByRole("button", { name: /weights.safetensors/ });
+  expect(fetchMock.mock.calls[2][0]).toContain("directory=%2Fmnt");
+  fireEvent.click(screen.getByRole("button", { name: "取消" }));
+
+  const textInput = screen.getByLabelText("VAE");
+  fireEvent.drop(textInput, {
+    dataTransfer: {
+      files: [],
+      getData: (type: string) =>
+        type === "text/uri-list" ? "file:///mnt/nvme/dit.safetensors" : "",
+    },
+  });
+  expect(onChange).toHaveBeenCalledWith("/mnt/nvme/dit.safetensors");
+
+  fetchMock.mockResolvedValueOnce(
+    new Response(
+      JSON.stringify({
+        ok: true,
+        matches: [
+          {
+            path: "/mnt/models/qwen.safetensors",
+            size_bytes: 12,
+            exact_size: true,
+          },
+        ],
+        searched_roots: ["/mnt/models"],
+      }),
+      { status: 200 },
+    ),
+  );
+  const droppedFile = new File(["123456789012"], "qwen.safetensors");
+  fireEvent.drop(textInput, {
+    dataTransfer: {
+      files: [droppedFile],
+      getData: () => "",
+    },
+  });
+  await waitFor(() =>
+    expect(onChange).toHaveBeenCalledWith("/mnt/models/qwen.safetensors"),
+  );
+
+  fetchMock.mockResolvedValueOnce(
+    new Response(
+      JSON.stringify({
+        ok: true,
+        matches: [
+          { path: "/mnt/a/dup.safetensors", size_bytes: 10, exact_size: false },
+          { path: "/mnt/b/dup.safetensors", size_bytes: 20, exact_size: false },
+        ],
+        searched_roots: ["/mnt"],
+      }),
+      { status: 200 },
+    ),
+  );
+  fireEvent.drop(textInput, {
+    dataTransfer: {
+      files: [new File(["x"], "dup.safetensors")],
+      getData: () => "",
+    },
+  });
+  await screen.findByRole("region", { name: "拖入文件匹配结果" });
+  fireEvent.click(screen.getByText("/mnt/b/dup.safetensors"));
+  expect(onChange).toHaveBeenCalledWith("/mnt/b/dup.safetensors");
 });

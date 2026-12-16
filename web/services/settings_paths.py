@@ -83,17 +83,10 @@ def _validate_page(offset: int, limit: int) -> None:
 
 
 def check_model_path(path: str | None) -> dict[str, Any]:
-    """Inspect a model path without loading it; access is limited to model roots."""
+    """Inspect a server model path without loading weights."""
     if path is None or not str(path).strip():
         return {"path": "", "kind": "empty"}
-    value = str(path)
-    lexical = model_file_service._resolve_path(value, follow_symlinks=False)
-    roots = model_file_service._model_roots()
-    if not model_file_service._is_allowed(lexical, roots) or model_file_service._is_hidden(lexical, roots):
-        raise PermissionError("只能检查服务器配置的模型路径")
-    resolved = lexical.resolve()
-    if not model_file_service._is_allowed(resolved, roots) or model_file_service._is_hidden(resolved, roots):
-        raise PermissionError("只能检查服务器配置的模型路径")
+    resolved = model_file_service._resolve_path(str(path), follow_symlinks=True)
     result: dict[str, Any] = {"path": str(resolved), "kind": "missing"}
     try:
         if resolved.is_file():

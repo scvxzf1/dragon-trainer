@@ -1,6 +1,9 @@
 import { FolderOpen } from "lucide-react";
 import { useState } from "react";
+import { extractParentDirectory, formatFileSize } from "./modelPathDrop";
 import { TrainingModelPathDialog } from "./TrainingModelPathDialog";
+import { useModelPathDrop } from "./useModelPathDrop";
+import "./TrainingModelPath.css";
 
 export function isTrainingModelPath(key: string) {
   return ["pretrained_model_name_or_path", "qwen3", "vae"].includes(key);
@@ -22,17 +25,36 @@ export function TrainingModelPathControl({
   onChange: (value: string) => void;
 }) {
   const [open, setOpen] = useState(false);
+  const drop = useModelPathDrop({
+    hintDir: extractParentDirectory(value),
+    disabled,
+    onResolved: (path) => {
+      if (!disabled) onChange(path);
+    },
+  });
+
   return (
-    <>
-      <span className="training-model-path-control">
+    <div className="training-model-path-field">
+      <span
+        className={
+          drop.dragOver
+            ? "training-model-path-control is-drag-over"
+            : "training-model-path-control"
+        }
+        {...drop.dragProps}
+      >
         <input
           id={`training-control-${fieldKey}`}
           type="text"
           aria-label={label}
+          title="可输入路径、点击浏览，或拖入模型文件自动识别"
           value={value}
           disabled={disabled}
           required={required}
-          onChange={(event) => onChange(event.target.value)}
+          onChange={(event) => {
+            if (drop.status || drop.candidates.length) drop.clearDropFeedback();
+            onChange(event.target.value);
+          }}
         />
         <button
           type="button"
@@ -49,9 +71,45 @@ export function TrainingModelPathControl({
           <FolderOpen size={17} aria-hidden="true" />
         </button>
       </span>
+      {drop.status && (
+        <p className="training-model-drop-status" role="status">
+          <span>{drop.status.text}</span>
+          {drop.status.showBrowse && !disabled && (
+            <button type="button" onClick={() => setOpen(true)}>
+              浏览目录
+            </button>
+          )}
+        </p>
+      )}
+      {drop.candidates.length > 0 && (
+        <div
+          className="training-model-drop-candidates"
+          role="region"
+          aria-label="拖入文件匹配结果"
+        >
+          <div className="training-model-drop-candidates-head">
+            <span>请选择匹配的服务器文件：</span>
+            <button type="button" onClick={drop.clearDropFeedback}>
+              取消
+            </button>
+          </div>
+          {drop.candidates.map((candidate) => (
+            <button
+              type="button"
+              key={candidate.path}
+              className="training-model-drop-candidate"
+              onClick={() => drop.selectCandidate(candidate.path)}
+            >
+              <code>{candidate.path}</code>
+              <small>{formatFileSize(candidate.size_bytes)}</small>
+            </button>
+          ))}
+        </div>
+      )}
       {open && (
         <TrainingModelPathDialog
           label={label}
+          initialPath={value}
           disabled={disabled}
           onClose={() => setOpen(false)}
           onSelect={(path) => {
@@ -60,6 +118,6 @@ export function TrainingModelPathControl({
           }}
         />
       )}
-    </>
+    </div>
   );
 }
