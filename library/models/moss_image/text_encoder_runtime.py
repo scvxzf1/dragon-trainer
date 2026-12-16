@@ -3,11 +3,21 @@
 from __future__ import annotations
 
 import gc
+import logging
+from pathlib import Path
 from types import SimpleNamespace
 
 import torch
 
+from library.models.component_loader_utils import (
+    is_prequantized_hf_dir,
+    load_state_dict_from_path,
+    place_loaded_module,
+    read_hf_config,
+)
 from .cache_policy import resolve_text_encoder_path, validate_quantization
+
+logger = logging.getLogger(__name__)
 
 
 class MossTextEncoderRuntime(torch.nn.Module):
@@ -71,33 +81,89 @@ class MossTextEncoderRuntime(torch.nn.Module):
     def cuda(self, device=None):
         return self.to(torch.device("cuda", device) if device is not None else "cuda")
 
+    def _resolve_model_cls(self, cfg: dict):
+        import transformers
+
+        model_type = cfg.get("model_type")
+        if model_type == "qwen3_5_text":
+            cls = getattr(transformers, "Qwen3_5TextModel", None)
+            if cls is not None:
+                return cls
+            return transformers.AutoModel
+        if model_type in (None, "qwen3_5"):
+            cls = getattr(transformers, "Qwen3_5Model", None)
+            if cls is None:
+                raise RuntimeError("MOSS requires Transformers with Qwen3_5Model support (model config uses 5.12.1)")
+            return cls
+        return transformers.AutoModel
+
+    def _load_single_file(self):
+        import transformers
+
+        file_path = Path(self.path)
+        cfg = read_hf_config(file_path.parent) or {}
+        model_cls = self._resolve_model_cls(cfg)
+        if (file_path.parent / "config.json").is_file():
+            config = model_cls.config_class.from_pretrained(str(file_path.parent), local_files_only=True)
+        else:
+            config = transformers.Qwen3_5TextConfig() if cfg.get("model_type") == "qwen3_5_text" else transformers.Qwen3_5Config()
+        model = model_cls(config)
+        state_dict = load_state_dict_from_path(file_path, device="cpu")
+        if not (set(model.state_dict()) & set(state_dict)):
+            stripped = {
+                k[len("model."):] if k.startswith("model.") else k: v
+                for k, v in state_dict.items()
+            }
+            if set(model.state_dict()) & set(stripped):
+                state_dict = stripped
+        if not (set(model.state_dict()) & set(state_dict)):
+            raise ValueError(f"MOSS text encoder checkpoint matched 0 parameters: {file_path}")
+        info = model.load_state_dict(state_dict, strict=False, assign=True)
+        if info.missing_keys:
+            logger.warning("MOSS single-file text encoder missing keys: %s", info.missing_keys[:5])
+        if info.unexpected_keys:
+            logger.warning("MOSS single-file text encoder unexpected keys: %s", info.unexpected_keys[:5])
+        model.config.use_cache = False
+        self._encoder = place_loaded_module(model, device=self.device, dtype=torch.bfloat16).eval().requires_grad_(False)
+        return self._encoder
+
     def _load(self):
         if self._encoder is not None:
             return self._encoder
-        if self.quantization == "nf4" and self.device.type != "cuda":
+        if Path(self.path).is_file():
+            return self._load_single_file()
+        prequantized = is_prequantized_hf_dir(self.path)
+        if self.quantization == "nf4" and not prequantized and self.device.type != "cuda":
             raise RuntimeError("MOSS NF4 text encoding requires CUDA placement; use quantization='bf16' explicitly for CPU")
-        try:
-            from transformers import Qwen3_5Model
-        except ImportError as exc:
-            raise RuntimeError("MOSS requires Transformers with Qwen3_5Model support (model config uses 5.12.1)") from exc
-        kwargs = {"local_files_only": True, "dtype": torch.bfloat16}
-        if self.quantization == "nf4":
-            if not torch.cuda.is_bf16_supported():
-                raise RuntimeError("MOSS NF4 requires a CUDA device supporting BF16 compute")
-            try:
-                import bitsandbytes  # noqa: F401
-                from transformers import BitsAndBytesConfig
-                import accelerate  # noqa: F401
-            except ImportError as exc:
-                raise RuntimeError("MOSS NF4 requires bitsandbytes and accelerate; no precision fallback is applied") from exc
-            kwargs["quantization_config"] = BitsAndBytesConfig(
-                load_in_4bit=True, bnb_4bit_quant_type="nf4",
-                bnb_4bit_compute_dtype=torch.bfloat16, bnb_4bit_use_double_quant=True,
-            )
-            kwargs["device_map"] = {"": str(self.device)}
-        model = Qwen3_5Model.from_pretrained(self.path, **kwargs)
-        if self.quantization == "bf16":
-            model.to(device=self.device, dtype=torch.bfloat16)
+        cfg = read_hf_config(self.path) or {}
+        model_cls = self._resolve_model_cls(cfg)
+        if prequantized:
+            if self.quantization == "nf4":
+                logger.info("Detected prequantized MOSS text encoder at %s; using native quantization_config instead of online NF4", self.path)
+            kwargs = {"local_files_only": True, "dtype": "auto"}
+            if self.device.type == "cuda":
+                kwargs["device_map"] = {"": str(self.device)}
+            model = model_cls.from_pretrained(self.path, **kwargs)
+            model = place_loaded_module(model, device=self.device, dtype=None)
+        else:
+            kwargs = {"local_files_only": True, "dtype": torch.bfloat16}
+            if self.quantization == "nf4":
+                if not torch.cuda.is_bf16_supported():
+                    raise RuntimeError("MOSS NF4 requires a CUDA device supporting BF16 compute")
+                try:
+                    import bitsandbytes  # noqa: F401
+                    from transformers import BitsAndBytesConfig
+                    import accelerate  # noqa: F401
+                except ImportError as exc:
+                    raise RuntimeError("MOSS NF4 requires bitsandbytes and accelerate; no precision fallback is applied") from exc
+                kwargs["quantization_config"] = BitsAndBytesConfig(
+                    load_in_4bit=True, bnb_4bit_quant_type="nf4",
+                    bnb_4bit_compute_dtype=torch.bfloat16, bnb_4bit_use_double_quant=True,
+                )
+                kwargs["device_map"] = {"": str(self.device)}
+            model = model_cls.from_pretrained(self.path, **kwargs)
+            if self.quantization in {"bf16", "auto"}:
+                model.to(device=self.device, dtype=torch.bfloat16)
         model.config.use_cache = False
         self._encoder = model.eval().requires_grad_(False)
         return self._encoder

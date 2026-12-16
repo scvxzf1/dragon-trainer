@@ -13,11 +13,12 @@ MOSS_TOKENIZER_VERSION = "qwen3_5_qwen2_v1"
 MOSS_TEMPLATE_VERSION = "user_generation_thinking_v1"
 MOSS_MAX_LENGTH = 4096
 MOSS_HIDDEN_SIZE = 4096
+MOSS_TE_QUANTIZATIONS = ("nf4", "bf16", "auto")
 
 
 def validate_quantization(quantization: str) -> str:
-    if quantization not in {"nf4", "bf16"}:
-        raise ValueError("moss_te_quantization must be 'nf4' or 'bf16'")
+    if quantization not in MOSS_TE_QUANTIZATIONS:
+        raise ValueError("moss_te_quantization must be 'nf4', 'bf16', or 'auto'")
     return quantization
 
 
@@ -66,16 +67,31 @@ def validate_cache_metadata(metadata, quantization: str, path: str,
 
 def resolve_text_encoder_path(path: str) -> str:
     root = Path(path).expanduser()
+    if root.is_file():
+        return str(root)
     component = root / "text_encoder" if (root / "text_encoder/config.json").is_file() else root
     if not (component / "config.json").is_file():
-        raise FileNotFoundError(f"MOSS requires a local Transformers text_encoder directory: {path}")
+        raise FileNotFoundError(f"MOSS requires a local Transformers text_encoder directory or checkpoint: {path}")
     return str(component)
 
 
 def resolve_tokenizer_path(path: str) -> str:
     root = Path(path).expanduser()
-    candidates = (root / "tokenizer", root, root.parent / "tokenizer")
+    if root.is_file():
+        candidates = (
+            root.parent / "tokenizer",
+            root.parent,
+            root.parent.parent / "tokenizer",
+        )
+    else:
+        candidates = (root / "tokenizer", root, root.parent / "tokenizer")
     for candidate in candidates:
         if (candidate / "tokenizer_config.json").is_file():
             return str(candidate)
+    for ancestor in (root if root.is_dir() else root.parent, *(root if root.is_dir() else root.parent).parents):
+        comfy_dir = ancestor / "comfy" / "text_encoders"
+        if comfy_dir.is_dir():
+            for child in sorted(comfy_dir.iterdir()):
+                if child.is_dir() and (child / "tokenizer_config.json").is_file():
+                    return str(child)
     raise FileNotFoundError(f"No local MOSS tokenizer at {root} or its adjacent tokenizer directory")

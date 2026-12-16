@@ -114,7 +114,7 @@ export function resolveImageTestConfigDefaults(config: MergedTrainingConfig, rul
       runtime_dtype: IMAGE_TEST_RUNTIME_DTYPES.some((dtype) => dtype === precision) ? precision : "bf16",
     }, rules),
     qwen_image_2_1_task: resolveImageTestQwenTask(String(config.qwen_image_2_1_task ?? "t2i").toLowerCase()),
-    moss_te_quantization: String(config.moss_te_quantization ?? "nf4").toLowerCase() === "bf16" ? "bf16" : "nf4",
+    moss_te_quantization: (["bf16", "auto"].includes(String(config.moss_te_quantization ?? "nf4").toLowerCase()) ? String(config.moss_te_quantization).toLowerCase() : "nf4"),
   };
 }
 

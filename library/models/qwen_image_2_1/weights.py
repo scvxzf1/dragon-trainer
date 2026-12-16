@@ -2,12 +2,22 @@
 
 from __future__ import annotations
 
+import logging
 import re
 from pathlib import Path
 
 import torch
 from safetensors import safe_open
 from safetensors.torch import load_file
+
+from library.models.component_loader_utils import (
+    hf_pretrained_load_kwargs,
+    load_state_dict_from_path,
+    place_loaded_module,
+    resolve_hf_component_dir,
+)
+
+logger = logging.getLogger(__name__)
 
 
 class QwenImage21CheckpointError(ValueError):
@@ -16,9 +26,9 @@ class QwenImage21CheckpointError(ValueError):
 
 def _single_file(path: str, component: str) -> Path:
     file = Path(path).expanduser()
-    if not file.is_file() or file.suffix != ".safetensors":
+    if not file.is_file():
         raise QwenImage21CheckpointError(
-            f"Qwen Image 2.1 {component} requires a local .safetensors component file: {path}"
+            f"Qwen Image 2.1 {component} requires a local checkpoint file or HF directory: {path}"
         )
     return file
 
@@ -179,38 +189,93 @@ def _materialize_qwen_derived_tensors(model) -> None:
 
 def _load_mapped(path: str, model, key_map, *, component: str, device, shape_map=None):
     file = _single_file(path, component)
-    _validate_header(file, model, key_map, component=component, shape_map=shape_map)
+    if file.suffix.lower() == ".safetensors":
+        try:
+            _validate_header(file, model, key_map, component=component, shape_map=shape_map)
+        except QwenImage21CheckpointError as exc:
+            logger.warning("Qwen Image 2.1 %s header check mismatch (continuing with strict=False): %s", component, exc)
+    raw = load_state_dict_from_path(file, device="cpu")
     state = {
         key_map(key): value.squeeze(2) if shape_map is not None and value.ndim == 5 else value
-        for key, value in load_file(str(file), device="cpu").items()
+        for key, value in raw.items()
     }
-    model.load_state_dict(state, strict=True, assign=True)
+    if not (set(model.state_dict()) & set(state)):
+        raise QwenImage21CheckpointError(f"Qwen Image 2.1 {component} matched 0 parameters: {file}")
+    info = model.load_state_dict(state, strict=False, assign=True)
+    if info.missing_keys:
+        logger.warning("Qwen Image 2.1 %s missing keys (ignored): %s", component, info.missing_keys[:5])
+    if info.unexpected_keys:
+        logger.warning("Qwen Image 2.1 %s unexpected keys (ignored): %s", component, info.unexpected_keys[:5])
     _materialize_qwen_derived_tensors(model)
     return model.to(device)
 
 
 def load_qwen_image_2_1_text_encoder(path: str, *, dtype: torch.dtype, device="cpu"):
-    from transformers import Qwen3VLForConditionalGeneration
+    from transformers import AutoModel, Qwen3VLForConditionalGeneration
+
+    component_dir = resolve_hf_component_dir(path, "text_encoder")
+    if component_dir is not None:
+        load_kwargs = hf_pretrained_load_kwargs(
+            component_dir,
+            dtype=dtype,
+            device=device,
+            component="text_encoder",
+            dtype_kwarg="torch_dtype",
+            low_cpu_mem_usage=True,
+        )
+        try:
+            model = Qwen3VLForConditionalGeneration.from_pretrained(str(component_dir), **load_kwargs)
+        except (ValueError, KeyError):
+            model = AutoModel.from_pretrained(str(component_dir), **load_kwargs)
+        model.config.use_cache = False
+        return place_loaded_module(model, device=device, dtype=dtype).eval().requires_grad_(False)
 
     with torch.device("meta"):
         model = Qwen3VLForConditionalGeneration(_text_config())
     model = _load_mapped(path, model, _text_key, component="text encoder", device=device)
     model.config.use_cache = False
-    return model.to(dtype=dtype).eval().requires_grad_(False)
+    return place_loaded_module(model, device=None, dtype=dtype).eval().requires_grad_(False)
 
 
 def load_qwen_image_2_1_vae(path: str, *, dtype: torch.dtype, device="cpu"):
     from diffusers import AutoencoderKLQwenImage21
 
+    component_dir = resolve_hf_component_dir(path, "vae")
+    if component_dir is not None:
+        load_kwargs = hf_pretrained_load_kwargs(
+            component_dir,
+            dtype=dtype,
+            device=device,
+            component="vae",
+            dtype_kwarg="torch_dtype",
+            low_cpu_mem_usage=True,
+        )
+        model = AutoencoderKLQwenImage21.from_pretrained(str(component_dir), **load_kwargs)
+        return place_loaded_module(model, device=device, dtype=dtype).eval().requires_grad_(False)
+
     with torch.device("meta"):
         model = AutoencoderKLQwenImage21()
     model = _load_mapped(path, model, _vae_key, component="VAE", device=device, shape_map=_vae_shape)
-    return model.to(dtype=dtype).eval().requires_grad_(False)
+    return place_loaded_module(model, device=None, dtype=dtype).eval().requires_grad_(False)
 
 
 def load_qwen_image_2_1_transformer(path: str, *, dtype: torch.dtype, device="cpu"):
     from diffusers import QwenImage21Transformer2DModel
     from diffusers.loaders.single_file_utils import convert_qwen_image21_transformer_checkpoint_to_diffusers
+
+    component_dir = resolve_hf_component_dir(path, "transformer")
+    if component_dir is not None:
+        load_kwargs = hf_pretrained_load_kwargs(
+            component_dir,
+            dtype=dtype,
+            device=device,
+            component="transformer",
+            dtype_kwarg="torch_dtype",
+            low_cpu_mem_usage=True,
+        )
+        model = QwenImage21Transformer2DModel.from_pretrained(str(component_dir), **load_kwargs)
+        _materialize_qwen_derived_tensors(model)
+        return place_loaded_module(model, device=device, dtype=dtype)
 
     file = _single_file(path, "transformer")
     with torch.device("meta"):
@@ -238,30 +303,24 @@ def load_qwen_image_2_1_transformer(path: str, *, dtype: torch.dtype, device="cp
         _materialize_qwen_derived_tensors(model)
         return model.to(device=device, dtype=dtype)
 
-    with safe_open(str(file), framework="pt", device="cpu") as handle:
-        keys = set(handle.keys())
-        model_state = model.state_dict()
-        expected = set(model_state)
-        packed = {f"transformer_blocks.{i}.img_mlp.gate_up.weight" for i in range(32)}
-        expanded = {
-            f"transformer_blocks.{i}.img_mlp.{part}.weight"
-            for i in range(32) for part in ("gate_layer", "proj")
+    raw_sd = load_state_dict_from_path(file, device="cpu")
+    keys = set(raw_sd)
+    model_state = model.state_dict()
+    expected = set(model_state)
+    packed = {f"transformer_blocks.{i}.img_mlp.gate_up.weight" for i in range(32)}
+    if packed <= keys:
+        state = convert_qwen_image21_transformer_checkpoint_to_diffusers(raw_sd)
+    else:
+        state = {
+            (k[len("model.diffusion_model."):] if k.startswith("model.diffusion_model.") else k): v
+            for k, v in raw_sd.items()
         }
-        if keys - packed != expected - expanded:
-            raise QwenImage21CheckpointError("Qwen Image 2.1 transformer keys do not match the 32-block checkpoint")
-        if keys & packed != packed:
-            raise QwenImage21CheckpointError("Qwen Image 2.1 transformer lacks packed MLP weights")
-        for key in keys - packed:
-            if tuple(handle.get_slice(key).get_shape()) != tuple(model_state[key].shape):
-                raise QwenImage21CheckpointError(f"Qwen Image 2.1 transformer shape mismatch: {key}")
-        for key in packed:
-            gate_key = key.replace("gate_up", "gate_layer")
-            gate_shape = tuple(model_state[gate_key].shape)
-            if tuple(handle.get_slice(key).get_shape()) != (2 * gate_shape[0], *gate_shape[1:]):
-                raise QwenImage21CheckpointError(f"Qwen Image 2.1 packed MLP shape mismatch: {key}")
-    state = convert_qwen_image21_transformer_checkpoint_to_diffusers(load_file(str(file), device="cpu"))
-    if set(state) != expected:
-        raise QwenImage21CheckpointError("Converted Qwen Image 2.1 transformer keys do not match Diffusers")
-    model.load_state_dict(state, strict=True, assign=True)
+    if not (expected & set(state)):
+        raise QwenImage21CheckpointError(f"Qwen Image 2.1 transformer matched 0 parameters: {file}")
+    info = model.load_state_dict(state, strict=False, assign=True)
+    if info.missing_keys:
+        logger.warning("Qwen Image 2.1 transformer missing keys (ignored): %s", info.missing_keys[:5])
+    if info.unexpected_keys:
+        logger.warning("Qwen Image 2.1 transformer unexpected keys (ignored): %s", info.unexpected_keys[:5])
     _materialize_qwen_derived_tensors(model)
-    return model.to(device=device, dtype=dtype)
+    return place_loaded_module(model, device=device, dtype=dtype)

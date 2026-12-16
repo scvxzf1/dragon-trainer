@@ -69,8 +69,8 @@ def add_sd_models_arguments(parser: argparse.ArgumentParser):
         "None → fall back to resolve_model_family() (env/base.toml, stage 6 truth source).",
     )
     parser.add_argument(
-        "--moss_te_quantization", type=str, choices=("nf4", "bf16"), default="nf4",
-        help="MOSS-Image frozen text encoder: NF4 with BF16 compute (default), or BF16 reference; no fallback.",
+        "--moss_te_quantization", type=str, choices=("nf4", "bf16", "auto"), default="nf4",
+        help="MOSS-Image frozen text encoder: NF4 with BF16 compute (default), BF16 reference, or auto (native/prequantized).",
     )
     add_dit_triton_fusion_argument(parser)
     parser.add_argument(

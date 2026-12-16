@@ -2,14 +2,15 @@
 export const FIELD_HELP_INPUT_ZH = {
   moss_te_quantization: {
     version: 2,
-    summary: 'MOSS-Image 冻结文本编码器的量化精度（nf4 省显存 / bf16 原精度）。',
-    recommendation: '日常用 nf4 即可，显存占用大幅降低；仅在显存充足且做精度对照时切 bf16。',
+    summary: 'MOSS-Image 冻结文本编码器的量化精度（nf4 省显存 / bf16 原精度 / auto 原生或预量化）。',
+    recommendation: '日常用 nf4 即可，显存占用大幅降低；使用 W4A8 等预量化目录时可选 auto（或 nf4 也会自动识别原生量化配置）；显存充足对照选 bf16。',
     options: [
-      { value: 'nf4', when: '降低文本缓存阶段的显存占用（默认）。', detail: '从本地 BF16 权重按需 4-bit 量化。' },
+      { value: 'nf4', when: '降低文本缓存阶段的显存占用（默认）。', detail: '从本地 BF16 权重按需 4-bit 量化；若检测到预量化 config 则自动保留原生配置。' },
       { value: 'bf16', when: '显存充足，希望使用未量化文本编码器时。' },
+      { value: 'auto', when: '加载自带 quantization_config 的预量化权重（如 W4A8）或自动沿用原生精度时。' },
     ],
     cautions: [
-      'nf4 与 bf16 对应的文本缓存文件后缀不同，切换后需重建 MOSS 文本缓存。',
+      'nf4 / bf16 / auto 对应的文本缓存文件后缀不同，切换后需重建 MOSS 文本缓存。',
     ],
     constraints: [
       { text: '仅用于 moss_image，该模型族下 DiT 主体始终保持 BF16。', families: ['moss_image'] },

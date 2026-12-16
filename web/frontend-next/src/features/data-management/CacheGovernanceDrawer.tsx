@@ -21,7 +21,7 @@ type Draft = {
   family: CacheFamily;
   imageRoot: string;
   imagePath: string;
-  quantization: "nf4" | "bf16";
+  quantization: "nf4" | "bf16" | "auto";
   tokenLimit: string;
 };
 
@@ -77,7 +77,7 @@ function ScopeFields({ roots, draft, update, invalidLimit }: {
     {draft.family === "moss_image" && <>
       <label>MOSS 文本编码器量化
         <select value={draft.quantization} onChange={(event) => update({ quantization: event.target.value as Draft["quantization"] })}>
-          <option value="nf4">NF4</option><option value="bf16">BF16</option>
+          <option value="nf4">NF4</option><option value="bf16">BF16</option><option value="auto">Auto</option>
         </select>
       </label>
       <label>MOSS 最大 Token 长度（可选）

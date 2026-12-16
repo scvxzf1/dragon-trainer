@@ -314,7 +314,21 @@ def preflight_training_config(
             return
         add("ok", key, f"{label} 存在", path)
 
-    def check_diffusers_component(key: str, label: str, component: str) -> None:
+    _WEIGHT_INDEX_GLOBS = ("*.safetensors.index.json", "*.bin.index.json")
+    _WEIGHT_FILE_GLOBS = ("*.safetensors", "*.bin", "*.pt", "*.pth", "*.ckpt", "*.gguf")
+
+    def _dir_has_weights(directory: Path) -> bool:
+        return any(
+            any(directory.glob(pattern))
+            for pattern in (*_WEIGHT_FILE_GLOBS, *_WEIGHT_INDEX_GLOBS)
+        )
+
+    def check_model_component_source(
+        key: str,
+        label: str,
+        component: str,
+        suffixes: tuple[str, ...] = (".safetensors", ".pt", ".pth", ".bin", ".ckpt"),
+    ) -> None:
         raw = cfg.get(key)
         if not raw:
             add("error", key, f"{label} 未填写")
@@ -323,20 +337,23 @@ def preflight_training_config(
         if not root.exists():
             add("error", key, f"{label} 不存在", root)
             return
+        if root.is_file():
+            if suffixes and root.suffix.lower() not in suffixes:
+                add("warning", key, f"{label} 后缀不是常见格式 {', '.join(suffixes)}", root)
+                return
+            add("ok", key, f"{label} 存在", root)
+            return
         if not root.is_dir():
-            add("error", key, f"{label} 需要 Diffusers 目录", root)
+            add("error", key, f"{label} 既不是文件也不是目录", root)
             return
         path = root / component if (root / component).is_dir() else root
-        if not (path / "config.json").is_file():
-            add("error", key, f"{label} 缺少 {component}/config.json", root)
+        if (path / "config.json").is_file() or _dir_has_weights(path):
+            add("ok", key, f"{label} 组件目录存在", path)
             return
-        has_weights = any(path.glob("*.safetensors")) or any(
-            path.glob("*.safetensors.index.json")
-        )
-        if not has_weights:
-            add("error", key, f"{label} 缺少 safetensors 权重", root)
-            return
-        add("ok", key, f"{label} Diffusers 组件存在", root)
+        add("error", key, f"{label} 目录缺少 config.json 或权重文件", root)
+
+    def check_diffusers_component(key: str, label: str, component: str) -> None:
+        check_model_component_source(key, label, component)
 
     def check_z_image_component(key: str, label: str, component: str) -> None:
         raw = cfg.get(key)
@@ -348,7 +365,7 @@ def preflight_training_config(
             add("error", key, f"{label} 不存在", root)
             return
         if root.is_dir():
-            check_diffusers_component(key, label, component)
+            check_model_component_source(key, label, component)
         elif root.is_file():
             if component == "transformer":
                 from safetensors import SafetensorError
@@ -370,10 +387,9 @@ def preflight_training_config(
 
             try:
                 validate_z_image_single_file(str(root), component)
+                add("ok", key, f"{label} Z-Image 单文件存在且格式匹配", root)
             except ZImageCheckpointError as exc:
-                add("error", key, f"{label} 单文件格式不兼容: {exc}", root)
-                return
-            add("ok", key, f"{label} Z-Image 单文件存在且格式匹配", root)
+                add("warning", key, f"{label} 单文件非标准格式，将按通用权重尝试加载: {exc}", root)
         else:
             add("error", key, f"{label} 既不是文件也不是目录", root)
             return
@@ -413,7 +429,7 @@ def preflight_training_config(
             )
 
     def check_moss_image_component(key: str, label: str, component: str) -> None:
-        """Validate one MOSS component without accepting single-file checkpoints."""
+        """Validate one MOSS component across Diffusers/HF directories and single files."""
         raw = cfg.get(key)
         if not raw:
             add("error", key, f"{label} 未填写")
@@ -422,8 +438,8 @@ def preflight_training_config(
         if not root.exists():
             add("error", key, f"{label} 不存在", root)
             return
-        if not root.is_dir():
-            if root.is_file() and component == "transformer":
+        if root.is_file():
+            if component == "transformer":
                 from safetensors import SafetensorError
                 from library.quantization.qtip_format import inspect_qtip_checkpoint
 
@@ -436,29 +452,33 @@ def preflight_training_config(
                         return
                 except (OSError, SafetensorError):
                     pass
-            add("error", key, f"{label} 需要本地 Diffusers 目录", root)
+            add("ok", key, f"{label} 单文件存在", root)
+            path = root
+        elif root.is_dir():
+            component_dir = root / component
+            path = component_dir if component_dir.is_dir() else root
+            if not (path / "config.json").is_file() and not _dir_has_weights(path):
+                add("error", key, f"{label} 目录缺少 config.json 或权重文件", root)
+                return
+            add("ok", key, f"{label} MOSS 组件存在", path)
+        else:
+            add("error", key, f"{label} 既不是文件也不是目录", root)
             return
-
-        component_dir = root / component
-        path = component_dir if component_dir.is_dir() else root
-        if not (path / "config.json").is_file():
-            add("error", key, f"{label} 缺少 {component}/config.json", root)
-            return
-        has_weights = any(path.glob("*.safetensors")) or any(
-            path.glob("*.safetensors.index.json")
-        )
-        if not has_weights:
-            add("error", key, f"{label} 缺少 safetensors 权重或索引", root)
-            return
-        add("ok", key, f"{label} MOSS Diffusers 组件存在", path)
 
         if component != "text_encoder":
             return
-        tokenizer_candidates = [root / "tokenizer"]
-        if path != root:
-            tokenizer_candidates.append(path.parent / "tokenizer")
+        if root.is_file():
+            tokenizer_candidates = [
+                root.parent / "tokenizer",
+                root.parent,
+                root.parent.parent / "tokenizer",
+            ]
         else:
-            tokenizer_candidates.append(root.parent / "tokenizer")
+            tokenizer_candidates = [
+                root / "tokenizer",
+                root,
+                (path.parent if path != root else root.parent) / "tokenizer",
+            ]
         tokenizer = next(
             (
                 candidate
@@ -523,13 +543,24 @@ def preflight_training_config(
         check_moss_image_component("qwen3", "Qwen3 文本编码器", "text_encoder")
         check_moss_image_component("vae", "VAE 模型", "vae")
     else:
-        check_file(
+        check_model_component_source(
             "pretrained_model_name_or_path",
             "基础 DiT 模型",
+            "transformer",
             (".safetensors", ".pt", ".pth", ".ckpt"),
         )
-        check_file("qwen3", "Qwen3 文本编码器", (".safetensors", ".pt", ".pth", ".bin"))
-        check_file("vae", "VAE 模型", (".safetensors", ".pt", ".pth", ".ckpt"))
+        check_model_component_source(
+            "qwen3",
+            "Qwen3 文本编码器",
+            "text_encoder",
+            (".safetensors", ".pt", ".pth", ".bin"),
+        )
+        check_model_component_source(
+            "vae",
+            "VAE 模型",
+            "vae",
+            (".safetensors", ".pt", ".pth", ".ckpt"),
+        )
     if cfg.get("pretrained_model_name_or_path"):
         check_mixed_nf4(
             cfg,

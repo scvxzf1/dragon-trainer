@@ -49,7 +49,7 @@ def check_moss_training_contract(out, config):
     for key, default, accepted in (
         ("mixed_precision", "bf16", set(moss_spec.quantization.mixed_precisions)),
         ("base_compute", "bf16", set(moss_spec.quantization.runtime_base_compute)),
-        ("moss_te_quantization", "nf4", {"nf4", "bf16"}),
+        ("moss_te_quantization", "nf4", {"nf4", "bf16", "auto"}),
         ("attn_mode", "torch", set(moss_spec.attention.accepted_modes)),
         ("selective_checkpoint", "off", set(moss_spec.quantization.selective_checkpoint_modes)),
         ("adaptive_precision", "off", {"off"}),

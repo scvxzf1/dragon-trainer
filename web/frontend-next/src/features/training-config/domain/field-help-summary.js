@@ -114,7 +114,7 @@ export const FIELD_HELP_SUMMARY_ZH = Object.freeze({
     "sample_every_n_steps": "每更新多少步自动生成一组预览图（留空或 0 表示关闭按步采样）。",
     "sample_at_first": "训练开始第 0 步先出一次预览图，作为底模未训练前的对比基线。",
     "sample_sampler": "训练预览图的采样器。",
-    "moss_te_quantization": "MOSS-Image 冻结文本编码器的量化精度（nf4 省显存 / bf16 原精度）。",
+    "moss_te_quantization": "MOSS-Image 冻结文本编码器的量化精度（nf4 省显存 / bf16 原精度 / auto 原生或预量化）。",
     "source_image_dir": "兼容旧配置的单目录原图入口，WebUI 会由数据集配置自动镜像第一组目录。",
     "resized_image_dir": "兼容旧配置的缩放图目录，WebUI 运行时会自动分配独立缓存路径。",
     "lora_cache_dir": "兼容旧配置的训练缓存目录（存放 latent 与文本编码 sidecar）。",

@@ -43,7 +43,7 @@ const optionValues: Partial<Record<ImageTestStringField, readonly string[]>> = {
   runtime_dtype: IMAGE_TEST_RUNTIME_DTYPES,
   text_encoder_dtype: ["same", "bf16", "fp16", "fp32"],
   qwen_image_2_1_task: ["t2i", "edit"],
-  moss_te_quantization: ["nf4", "bf16"],
+  moss_te_quantization: ["nf4", "bf16", "auto"],
 };
 
 export type ImageTestStoredState = {

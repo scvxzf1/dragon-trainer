@@ -96,19 +96,23 @@ class MossImageInferenceRunner:
 
     @staticmethod
     def _validate_text_encoder_config(args, text_encoder_device):
+        from library.models.component_loader_utils import is_prequantized_hf_dir
+        from library.models.moss_image.cache_policy import MOSS_TE_QUANTIZATIONS
+
         quantization = str(
             getattr(args, "moss_te_quantization", "nf4") or "nf4"
         ).lower()
-        if quantization not in {"nf4", "bf16"}:
+        if quantization not in MOSS_TE_QUANTIZATIONS:
             raise ValueError(
-                "MOSS-Image text encoder quantization must be 'nf4' or 'bf16'"
+                "MOSS-Image text encoder quantization must be 'nf4', 'bf16', or 'auto'"
             )
         if resolve_text_encoder_dtype(args) != torch.bfloat16:
             raise SystemExit(
                 "MOSS-Image text encoding requires BF16 compute; "
                 "set --text_encoder_dtype bf16."
             )
-        if quantization == "nf4" and text_encoder_device.type != "cuda":
+        te_path = getattr(args, "text_encoder", "") or ""
+        if quantization == "nf4" and not is_prequantized_hf_dir(te_path) and text_encoder_device.type != "cuda":
             raise SystemExit(
                 "MOSS-Image NF4 text encoding requires a CUDA text-encoder "
                 "stage; use --moss_te_quantization bf16 for CPU inference."

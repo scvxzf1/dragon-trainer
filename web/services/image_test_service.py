@@ -491,7 +491,7 @@ def _normalize_moss_image_test_options(
 ) -> dict[str, str]:
     quantization = _normalize_choice(
         payload.get("moss_te_quantization") or cfg.get("moss_te_quantization") or "nf4",
-        {"nf4", "bf16"},
+        {"nf4", "bf16", "auto"},
         "MOSS-Image 文本编码器量化",
     )
     if runtime_dtype != "bf16":

@@ -85,6 +85,10 @@ def _cleanup_text_encoder(model: torch.nn.Module, installed_offload: bool) -> li
         attempt(remove_hooks)
 
     def move_to_cpu() -> None:
+        from library.models.component_loader_utils import is_quantized_hf_model
+
+        if is_quantized_hf_model(model) and getattr(model, "hf_device_map", None):
+            return
         # init_hook can replace parameters before _hf_hook is attached. There
         # is no saved weight on the module to restore in that case; this failed
         # encoder must be discarded rather than materialized with to_empty.
@@ -115,12 +119,20 @@ def text_encoder_for_cache(
     design; ``strategy.py`` reads ``_qwen_execution_device`` instead of
     inspecting those parameters.
     """
+    from library.models.component_loader_utils import is_prequantized_hf_dir
     from library.models.qwen_image_2_1.weights import load_qwen_image_2_1_text_encoder
 
     # Reject policy/device conflicts before loading a multi-GB checkpoint.
     device, offload = resolve_cache_policy(cache_policy, device=device, offload=offload)
-    _resolve_device(device)
-    model = load_qwen_image_2_1_text_encoder(path, dtype=dtype, device="cpu")
+    execution_device = _resolve_device(device)
+    load_device = (
+        str(execution_device)
+        if is_prequantized_hf_dir(path, component="text_encoder")
+        and execution_device.type == "cuda"
+        and offload != "on"
+        else "cpu"
+    )
+    model = load_qwen_image_2_1_text_encoder(path, dtype=dtype, device=load_device)
     with loaded_text_encoder_for_cache(
         model, dtype=dtype, device=device, offload=offload, cache_policy=cache_policy
     ) as prepared:
@@ -143,11 +155,18 @@ def loaded_text_encoder_for_cache(
     installed_offload = False
     stage_error: BaseException | None = None
     try:
-        if _should_offload(core, execution_device, offload):
+        from library.models.component_loader_utils import is_quantized_hf_model
+
+        quantized = is_quantized_hf_model(model)
+        if quantized and getattr(model, "hf_device_map", None):
+            pass
+        elif not quantized and _should_offload(core, execution_device, offload):
             from accelerate import cpu_offload
 
             installed_offload = True
             cpu_offload(core, execution_device=execution_device, offload_buffers=False)
+        elif quantized:
+            core.to(device=execution_device)
         else:
             # Only this core participates in caching; keep unused lm_head on CPU.
             core.to(device=execution_device, dtype=dtype)

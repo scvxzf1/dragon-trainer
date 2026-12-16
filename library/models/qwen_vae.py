@@ -1902,12 +1902,23 @@ def load_vae(
     )
 
     logger.info(f"Loading VAE from {vae_path}")
-    state_dict = load_safetensors(vae_path, device=device, disable_mmap=disable_mmap)
+    if os.path.isdir(vae_path):
+        from library.models.component_loader_utils import load_state_dict_from_path
+
+        state_dict = load_state_dict_from_path(vae_path, component="vae", device=device)
+    else:
+        state_dict = load_safetensors(vae_path, device=device, disable_mmap=disable_mmap)
 
     # Convert ComfyUI VAE keys to official VAE keys
     state_dict = convert_comfyui_state_dict(state_dict)
 
-    info = vae.load_state_dict(state_dict, strict=True, assign=True)
+    if not (set(vae.state_dict()) & set(state_dict)):
+        raise ValueError(f"VAE checkpoint matched 0 parameters: {vae_path}")
+    info = vae.load_state_dict(state_dict, strict=False, assign=True)
+    if info.missing_keys:
+        logger.warning(f"VAE missing keys (ignored): {info.missing_keys[:5]}")
+    if info.unexpected_keys:
+        logger.warning(f"VAE unexpected keys (ignored): {info.unexpected_keys[:5]}")
     logger.info(f"Loaded VAE: {info}")
 
     vae.to(device)

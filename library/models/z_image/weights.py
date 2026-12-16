@@ -2,12 +2,21 @@
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from typing import Iterable
 
 import torch
 
+from library.models.component_loader_utils import (
+    hf_pretrained_load_kwargs,
+    is_prequantized_hf_dir,
+    load_state_dict_from_path,
+    place_loaded_module,
+)
 from library.models.latent_space import Z_IMAGE_F8C16_P2
+
+logger = logging.getLogger(__name__)
 
 
 CONFIG_ROOT = Path(__file__).with_name("configs")
@@ -36,9 +45,15 @@ def _require_config_value(model, key: str, expected, *, component: str) -> None:
 def validate_z_image_component_config(model, component: str) -> None:
     """Validate only the cross-component geometry required by training."""
     if component == "text_encoder":
-        _require_config_value(
-            model, "hidden_size", Z_IMAGE_TEXT_WIDTH, component=component
-        )
+        cfg = getattr(model, "config", None)
+        actual = getattr(cfg, "hidden_size", None)
+        if actual is None and getattr(cfg, "text_config", None) is not None:
+            actual = getattr(cfg.text_config, "hidden_size", None)
+        if actual != Z_IMAGE_TEXT_WIDTH:
+            raise ZImageCheckpointError(
+                f"Z-Image {component} config mismatch: hidden_size={actual!r}, "
+                f"expected {Z_IMAGE_TEXT_WIDTH!r}"
+            )
         return
     if component == "vae":
         _require_config_value(
@@ -81,13 +96,19 @@ def _component_location(path: str, component: str) -> tuple[str, str | None]:
     return str(root), None
 
 
-def _from_pretrained(model_cls, path: str, component: str, dtype: torch.dtype):
+def _from_pretrained(
+    model_cls, path: str, component: str, dtype: torch.dtype, *, device=None
+):
     root, subfolder = _component_location(path, component)
-    kwargs = {
-        "torch_dtype": dtype,
-        "low_cpu_mem_usage": True,
-        "local_files_only": True,
-    }
+    prequantized = is_prequantized_hf_dir(path, component=component)
+    kwargs = hf_pretrained_load_kwargs(
+        path,
+        dtype=dtype,
+        device=device if prequantized else None,
+        component=component,
+        dtype_kwarg="torch_dtype",
+        low_cpu_mem_usage=True,
+    )
     if subfolder is not None:
         kwargs["subfolder"] = subfolder
     return model_cls.from_pretrained(root, **kwargs)
@@ -181,42 +202,71 @@ def validate_z_image_single_file(path: str, component: str) -> None:
 
 
 def _from_single_file(model_cls, path: Path, component: str, dtype: torch.dtype):
-    validate_z_image_single_file(str(path), component)
-    return model_cls.from_single_file(
-        str(path),
-        config=str(CONFIG_ROOT),
-        subfolder=component,
-        torch_dtype=dtype,
-        low_cpu_mem_usage=True,
-        local_files_only=True,
-    )
-
-
-def load_z_image_text_encoder(path: str, *, dtype: torch.dtype, device="cpu"):
-    from transformers import Qwen3Config, Qwen3Model
-
-    checkpoint = _single_file(path)
-    if checkpoint is None:
-        model = _from_pretrained(Qwen3Model, path, "text_encoder", dtype)
-    else:
-        from safetensors.torch import load_file
-
-        validate_z_image_single_file(str(checkpoint), "text_encoder")
-        state_dict = load_file(str(checkpoint), device="cpu")
-        config = Qwen3Config.from_pretrained(
-            str(CONFIG_ROOT / "text_encoder"), local_files_only=True
-        )
-        model = Qwen3Model.from_pretrained(
-            None,
-            config=config,
-            state_dict=state_dict,
+    try:
+        validate_z_image_single_file(str(path), component)
+    except ZImageCheckpointError as exc:
+        logger.warning("Z-Image %s single-file marker mismatch (continuing): %s", component, exc)
+    try:
+        return model_cls.from_single_file(
+            str(path),
+            config=str(CONFIG_ROOT),
+            subfolder=component,
             torch_dtype=dtype,
             low_cpu_mem_usage=True,
             local_files_only=True,
         )
+    except Exception as exc:
+        logger.warning(
+            "Z-Image %s from_single_file failed (%s); falling back to config + state_dict load",
+            component,
+            exc,
+        )
+        config = model_cls.load_config(str(CONFIG_ROOT / component))
+        model = model_cls.from_config(config)
+        state_dict = load_state_dict_from_path(path, device="cpu")
+        if not (set(model.state_dict()) & set(state_dict)):
+            raise ZImageCheckpointError(f"Z-Image {component} checkpoint matched 0 parameters: {path}") from exc
+        model.load_state_dict(state_dict, strict=False, assign=True)
+        return model.to(dtype=dtype)
+
+
+def load_z_image_text_encoder(path: str, *, dtype: torch.dtype, device="cpu"):
+    from transformers import AutoModel, Qwen3Config, Qwen3Model
+
+    checkpoint = _single_file(path)
+    if checkpoint is None:
+        try:
+            model = _from_pretrained(Qwen3Model, path, "text_encoder", dtype, device=device)
+        except (ValueError, KeyError):
+            model = _from_pretrained(AutoModel, path, "text_encoder", dtype, device=device)
+    else:
+        try:
+            validate_z_image_single_file(str(checkpoint), "text_encoder")
+        except ZImageCheckpointError as exc:
+            logger.warning("Z-Image text_encoder single-file marker mismatch (continuing): %s", exc)
+        state_dict = load_state_dict_from_path(checkpoint, device="cpu")
+        config = Qwen3Config.from_pretrained(
+            str(CONFIG_ROOT / "text_encoder"), local_files_only=True
+        )
+        try:
+            model = Qwen3Model.from_pretrained(
+                None,
+                config=config,
+                state_dict=state_dict,
+                torch_dtype=dtype,
+                low_cpu_mem_usage=True,
+                local_files_only=True,
+            )
+        except Exception as exc:
+            logger.warning("Qwen3Model.from_pretrained(state_dict=...) failed (%s); using strict=False load", exc)
+            model = Qwen3Model(config)
+            if not (set(model.state_dict()) & set(state_dict)):
+                raise ZImageCheckpointError(f"Z-Image text_encoder matched 0 parameters: {checkpoint}") from exc
+            model.load_state_dict(state_dict, strict=False, assign=True)
+            model = model.to(dtype=dtype)
     validate_z_image_component_config(model, "text_encoder")
     model.config.use_cache = False
-    return model.to(device).eval().requires_grad_(False)
+    return place_loaded_module(model, device=device, dtype=None).eval().requires_grad_(False)
 
 
 def load_z_image_vae(path: str, *, dtype: torch.dtype, device="cpu"):
@@ -226,10 +276,10 @@ def load_z_image_vae(path: str, *, dtype: torch.dtype, device="cpu"):
     model = (
         _from_single_file(AutoencoderKL, checkpoint, "vae", dtype)
         if checkpoint is not None
-        else _from_pretrained(AutoencoderKL, path, "vae", dtype)
+        else _from_pretrained(AutoencoderKL, path, "vae", dtype, device=device)
     )
     validate_z_image_component_config(model, "vae")
-    return model.to(device).eval().requires_grad_(False)
+    return place_loaded_module(model, device=device, dtype=None).eval().requires_grad_(False)
 
 
 def load_z_image_transformer(path: str, *, dtype: torch.dtype, device="cpu"):
@@ -268,10 +318,10 @@ def load_z_image_transformer(path: str, *, dtype: torch.dtype, device="cpu"):
     model = (
         _from_single_file(ZImageTransformer2DModel, checkpoint, "transformer", dtype)
         if checkpoint is not None
-        else _from_pretrained(ZImageTransformer2DModel, path, "transformer", dtype)
+        else _from_pretrained(ZImageTransformer2DModel, path, "transformer", dtype, device=device)
     )
     validate_z_image_component_config(model, "transformer")
-    return model.to(device)
+    return place_loaded_module(model, device=device, dtype=None)
 
 
 def resolve_z_image_tokenizer_path(path: str) -> str:

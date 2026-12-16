@@ -65,7 +65,7 @@ def main() -> None:
     parser.add_argument("--qwen3", required=True)
     parser.add_argument("--batch_size", type=batch_size_arg, default=1)
     parser.add_argument("--dtype", choices=["bfloat16"], default="bfloat16")
-    parser.add_argument("--moss_te_quantization", choices=["nf4", "bf16"], default="nf4")
+    parser.add_argument("--moss_te_quantization", choices=["nf4", "bf16", "auto"], default="nf4")
     parser.add_argument("--max_token_length", type=int, default=4096)
     parser.add_argument("--caption_shuffle_variants", type=int, default=0)
     parser.add_argument("--caption_tag_dropout_rate", type=float, default=0.0)

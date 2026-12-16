@@ -69,6 +69,10 @@ def _qwen_last_hidden_state(outputs: Any) -> torch.Tensor:
 
 def resolve_tokenizer_path(text_encoder_path: str) -> str:
     path = Path(text_encoder_path).expanduser()
+    if path.is_dir():
+        for candidate in (path, path / "tokenizer"):
+            if (candidate / "tokenizer_config.json").is_file():
+                return str(candidate)
     for parent in (path.parent, *path.parents):
         for candidate in (parent / "tokenizer", parent / "comfy" / "text_encoders" / "qwen25_tokenizer"):
             if (candidate / "tokenizer_config.json").is_file():

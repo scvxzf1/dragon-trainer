@@ -107,7 +107,7 @@ def test_moss_preflight_accepts_model_root_for_all_components(
     assert result["ok"] is True
 
 
-def test_moss_preflight_rejects_missing_tokenizer_and_single_file(
+def test_moss_preflight_rejects_missing_tokenizer_and_accepts_single_file(
     tmp_path: Path, monkeypatch
 ) -> None:
     configs, _ = _write_minimal_moss_fixture(tmp_path, monkeypatch)
@@ -128,19 +128,23 @@ def test_moss_preflight_rejects_missing_tokenizer_and_single_file(
     assert result["ok"] is False
     assert checks["moss_image_tokenizer"]["level"] == "error"
 
+    _write_tokenizer(model_root / "tokenizer")
+    (model_root / "dit.safetensors").write_bytes(b"single-dit")
+    (model_root / "te.safetensors").write_bytes(b"single-te")
+    (model_root / "vae.safetensors").write_bytes(b"single-vae")
     _write_moss_config(
         configs,
-        dit="models/moss/model.safetensors",
-        qwen3="models/moss/text_encoder",
-        vae="models/moss/vae",
+        dit="models/moss/dit.safetensors",
+        qwen3="models/moss/te.safetensors",
+        vae="models/moss/vae.safetensors",
     )
-    (model_root / "model.safetensors").write_bytes(b"not-a-component")
     result = _preflight()
-    assert result["ok"] is False
-    dit_check = next(
-        item for item in result["errors"] if item["key"] == "pretrained_model_name_or_path"
-    )
-    assert "Diffusers 目录" in dit_check["message"]
+    assert result["ok"] is True
+    checks = {item["key"]: item for item in result["checks"]}
+    assert checks["pretrained_model_name_or_path"]["level"] == "ok"
+    assert checks["qwen3"]["level"] == "ok"
+    assert checks["vae"]["level"] == "ok"
+    assert checks["moss_image_tokenizer"]["level"] == "ok"
 
 
 def _write_tokenizer(path: Path) -> None:

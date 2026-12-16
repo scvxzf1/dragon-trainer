@@ -249,15 +249,58 @@ def load_krea2_text_encoder(
     dtype: torch.dtype = torch.bfloat16,
     device: str = "cpu",
 ) -> tuple:
-    """加载 Qwen3-VL-4B (单 safetensors + bundled config).
+    """加载 Qwen3-VL-4B (单 safetensors 或本地 HF/预量化目录).
 
-    返回 (model, tokenizer). model 是 Qwen3VLForConditionalGeneration,
-    eval + frozen + no cache. visual 权重在但 text path 不激活.
+    返回 (model, tokenizer).
     """
     import transformers
+    from transformers import AutoTokenizer
+
+    from library.models.component_loader_utils import (
+        hf_pretrained_load_kwargs,
+        place_loaded_module,
+        resolve_hf_component_dir,
+    )
 
     te_path = str(te_path)
     logger.info(f"Loading Krea-2 Qwen3-VL text encoder from {te_path}")
+
+    component_dir = resolve_hf_component_dir(te_path, "text_encoder")
+    if component_dir is not None:
+        load_kwargs = hf_pretrained_load_kwargs(
+            component_dir,
+            dtype=dtype,
+            device=device,
+            component="text_encoder",
+            dtype_kwarg="torch_dtype",
+            low_cpu_mem_usage=True,
+        )
+        try:
+            model = transformers.Qwen3VLForConditionalGeneration.from_pretrained(
+                str(component_dir), **load_kwargs
+            )
+        except (ValueError, KeyError):
+            model = transformers.AutoModel.from_pretrained(
+                str(component_dir), **load_kwargs
+            )
+        model.config.use_cache = False
+        model = place_loaded_module(model, device=device, dtype=dtype).eval().requires_grad_(False)
+        root = Path(te_path).expanduser()
+        tokenizer_dir = next(
+            (
+                str(candidate)
+                for candidate in (root / "tokenizer", component_dir, root, root.parent / "tokenizer")
+                if (candidate / "tokenizer_config.json").is_file()
+            ),
+            KREA2_TE_BUNDLED_CONFIG_DIR,
+        )
+        tokenizer = AutoTokenizer.from_pretrained(tokenizer_dir, local_files_only=True)
+        if tokenizer.pad_token is None:
+            tokenizer.pad_token = tokenizer.eos_token
+        logger.info(
+            f"Loaded Krea-2 text encoder dir {component_dir}. Parameters: {sum(p.numel() for p in model.parameters()):,}"
+        )
+        return model, tokenizer
 
     config = transformers.Qwen3VLConfig.from_pretrained(
         KREA2_TE_BUNDLED_CONFIG_DIR, local_files_only=True
@@ -293,8 +336,6 @@ def load_krea2_text_encoder(
 
     model.config.use_cache = False
     model = model.to(device, dtype=dtype).eval().requires_grad_(False)
-
-    from transformers import AutoTokenizer
 
     tokenizer = AutoTokenizer.from_pretrained(
         KREA2_TE_BUNDLED_CONFIG_DIR, local_files_only=True

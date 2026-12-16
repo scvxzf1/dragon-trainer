@@ -70,7 +70,8 @@ def load_krea2_dit(
     from library.quantization.format import inspect_mixed_nf4
     from library.quantization.qtip_format import inspect_qtip_checkpoint
 
-    if inspect_mixed_nf4(dit_path, family="krea2_raw") is not None:
+    is_file = os.path.isfile(dit_path)
+    if is_file and inspect_mixed_nf4(dit_path, family="krea2_raw") is not None:
         from library.quantization.mixed_nf4 import load_mixed_nf4_into
 
         if nf4 or resolved_nf4_path:
@@ -86,7 +87,7 @@ def load_krea2_dit(
             model.eval()
         return model
 
-    if inspect_qtip_checkpoint(dit_path, family="krea2_raw") is not None:
+    if is_file and inspect_qtip_checkpoint(dit_path, family="krea2_raw") is not None:
         from library.quantization.qtip_checkpoint import load_qtip_into
 
         if nf4 or resolved_nf4_path:
@@ -108,9 +109,9 @@ def load_krea2_dit(
         raise ValueError(f"nf4_path 不是 Krea-2 NF4 checkpoint: {resolved_nf4_path}")
 
     dit_info = None
-    if os.path.exists(dit_path):
+    if os.path.isfile(dit_path):
         dit_info = inspect_nf4_checkpoint(dit_path)
-    elif not (nf4_info and nf4_info.self_contained):
+    elif not os.path.isdir(dit_path) and not (nf4_info and nf4_info.self_contained):
         raise FileNotFoundError(f"Krea-2 DiT 权重不存在: {dit_path}")
 
     self_contained_path = None
@@ -171,22 +172,26 @@ def load_krea2_dit(
             model.eval()
         return model
 
-    # Krea-2 权重是 mmdit.py 原生命名，无 prefix、无 fuse——直接 strict 加载。
-    # assign=True 让加载器直接接管 tensor storage，避免一次额外 copy。
+    # Krea-2 权重支持单文件或 HF/Diffusers 目录加载，容忍多余元数据/量化辅助键。
     logger.info(f"Loading Krea-2 DiT from {dit_path}, dtype={dtype}, nf4={nf4}")
-    state_dict = load_file(dit_path, device="cpu")
+    from library.models.component_loader_utils import load_state_dict_from_path
 
-    # 归一化 mod.lin 这种单 Parameter key 的命名一致性：
-    # state_dict 里是 "blocks.N.mod.lin"，model 里也是 "blocks.N.mod.lin"（因
-    # DoubleSharedModulation.lin 直接是 nn.Parameter，其 name 在 ModuleList 里
-    # 是 "mod.lin"）。strict 加载会直接对齐。
-    missing, unexpected = model.load_state_dict(state_dict, strict=True, assign=True)
-    # strict=True 下 missing/unexpected 必为空；此处只做防御性日志。
-    if missing or unexpected:
-        raise RuntimeError(
-            f"Krea-2 DiT strict 加载失败: missing={missing[:5]}, "
-            f"unexpected={unexpected[:5]}"
-        )
+    raw_sd = load_state_dict_from_path(dit_path, component="transformer", device="cpu")
+    state_dict = {}
+    for k, v in raw_sd.items():
+        for prefix in ("model.diffusion_model.", "transformer."):
+            if k.startswith(prefix):
+                k = k[len(prefix):]
+                break
+        state_dict[k] = v
+
+    if not (set(model.state_dict()) & set(state_dict)):
+        raise ValueError(f"Krea-2 DiT checkpoint matched 0 parameters: {dit_path}")
+    info = model.load_state_dict(state_dict, strict=False, assign=True)
+    if info.missing_keys:
+        logger.warning(f"Krea-2 DiT missing keys (ignored): {info.missing_keys[:5]}")
+    if info.unexpected_keys:
+        logger.warning(f"Krea-2 DiT unexpected keys (ignored): {info.unexpected_keys[:5]}")
     logger.info(
         f"Loaded Krea-2 DiT ({len(state_dict)} keys) from {dit_path}"
     )

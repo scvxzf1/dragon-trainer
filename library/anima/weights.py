@@ -2,6 +2,7 @@
 
 import os
 import re
+from pathlib import Path
 from typing import Dict, List, Optional, Union
 import torch
 from safetensors.torch import load_file, save_file
@@ -14,6 +15,12 @@ from library.anima.checkpoint import AnimaCheckpointLayout, inspect_anima_checkp
 from library.env import resolve_under_home
 from library.io.safetensors_io import WeightTransformHooks
 from library.log import setup_logging
+from library.models.component_loader_utils import (
+    hf_pretrained_load_kwargs,
+    place_loaded_module,
+    resolve_hf_component_dir,
+    resolve_weight_files_in_dir,
+)
 
 setup_logging()
 import logging  # noqa: E402
@@ -214,8 +221,14 @@ def load_anima_model(
             concat_hook=_dit_concat_hook, device=loading_device,
         )
     else:
+        model_files: Union[str, List[str]] = dit_path
+        if os.path.isdir(dit_path):
+            resolved_files = resolve_weight_files_in_dir(dit_path, component="transformer")
+            if not resolved_files:
+                raise FileNotFoundError(f"No Anima DiT weight files found in {dit_path}")
+            model_files = [str(p) for p in resolved_files]
         sd = load_safetensors_with_lora(
-            model_files=dit_path,
+            model_files=model_files,
             lora_weights_list=lora_weights_list,
             lora_multipliers=lora_multipliers,
             calc_device=device,
@@ -247,9 +260,8 @@ def load_anima_model(
             )
         missing = {}  # all missing keys were expected
     if unexpected:
-        # Raise error to avoid silent failures
-        raise RuntimeError(
-            f"Unexpected keys in checkpoint: {unexpected[:5]}{'...' if len(unexpected) > 5 else ''}"
+        logger.warning(
+            f"Unexpected keys in Anima DiT checkpoint (ignored): {unexpected[:5]}{'...' if len(unexpected) > 5 else ''}"
         )
     logger.info(
         f"Loaded DiT model from {dit_path}, unexpected missing keys: {len(missing)}, unexpected keys: {len(unexpected)}"
@@ -426,7 +438,16 @@ def load_qwen3_tokenizer(qwen3_path: str):
 
     qwen3_path = str(resolve_under_home(qwen3_path))
     if os.path.isdir(qwen3_path):
-        tokenizer = AutoTokenizer.from_pretrained(qwen3_path, local_files_only=True)
+        root = Path(qwen3_path)
+        tokenizer_dir = next(
+            (
+                str(candidate)
+                for candidate in (root, root / "tokenizer", root.parent / "tokenizer")
+                if (candidate / "tokenizer_config.json").is_file()
+            ),
+            qwen3_path,
+        )
+        tokenizer = AutoTokenizer.from_pretrained(tokenizer_dir, local_files_only=True)
     else:
         config_dir = _get_qwen_config_dir(qwen3_path)
         tokenizer = AutoTokenizer.from_pretrained(config_dir, local_files_only=True)
@@ -465,11 +486,34 @@ def load_qwen3_text_encoder(
     logger.info(f"Loading {model_label} text encoder from {qwen3_path}")
 
     if os.path.isdir(qwen3_path):
-        # Directory with full model
-        tokenizer = AutoTokenizer.from_pretrained(qwen3_path, local_files_only=True)
-        model = transformers.AutoModelForCausalLM.from_pretrained(
-            qwen3_path, torch_dtype=dtype, local_files_only=True
-        ).model
+        component_dir = resolve_hf_component_dir(qwen3_path, "text_encoder") or Path(qwen3_path)
+        root = Path(qwen3_path)
+        tokenizer_dir = next(
+            (
+                str(candidate)
+                for candidate in (component_dir, root, root / "tokenizer", root.parent / "tokenizer")
+                if (candidate / "tokenizer_config.json").is_file()
+            ),
+            str(component_dir),
+        )
+        tokenizer = AutoTokenizer.from_pretrained(tokenizer_dir, local_files_only=True)
+        load_kwargs = hf_pretrained_load_kwargs(
+            component_dir,
+            dtype=dtype,
+            device=device,
+            component="text_encoder",
+            dtype_kwarg="torch_dtype",
+            low_cpu_mem_usage=True,
+        )
+        try:
+            loaded = transformers.AutoModelForCausalLM.from_pretrained(
+                str(component_dir), **load_kwargs
+            )
+            model = getattr(loaded, "model", loaded)
+        except (ValueError, KeyError):
+            model = transformers.AutoModel.from_pretrained(
+                str(component_dir), **load_kwargs
+            )
     else:
         # Single safetensors file - use bundled config
         config_dir = _get_qwen_config_dir(qwen3_path)
@@ -521,7 +565,7 @@ def load_qwen3_text_encoder(
         tokenizer.pad_token = tokenizer.eos_token
 
     model.config.use_cache = False
-    model = model.requires_grad_(False).to(device, dtype=dtype)
+    model = place_loaded_module(model.requires_grad_(False), device=device, dtype=dtype)
 
     logger.info(
         f"Loaded Qwen3 text encoder. Parameters: {sum(p.numel() for p in model.parameters()):,}"

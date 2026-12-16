@@ -298,7 +298,7 @@ export const FIELD_LABEL_ZH = {
 
 export const FIELD_OPTIONS = {
     model_family: ['moss_image', 'anima', 'krea2_raw', 'z_image', 'qwen_image_2_1'],
-    moss_te_quantization: ['nf4', 'bf16'],
+    moss_te_quantization: ['nf4', 'bf16', 'auto'],
     qwen_image_2_1_task: ['t2i', 'edit'],
     qwen_text_encoder_cache_policy: ['auto', 'cpu_offload', 'gpu', 'cpu'],
     qwen_sample_swap_mode: ['inherit', 'custom'],

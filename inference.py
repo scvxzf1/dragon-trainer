@@ -71,10 +71,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--moss_te_quantization",
         type=str,
         default="nf4",
-        choices=("nf4", "bf16"),
+        choices=("nf4", "bf16", "auto"),
         help="MOSS-Image text encoder quantization. NF4 requires a CUDA text-encoder "
-        "stage; use bf16 together with --text_encoder_cpu/--device cpu for CPU "
-        "inference.",
+        "stage (unless prequantized); use bf16 or auto for CPU/prequantized inference.",
     )
     add_dit_triton_fusion_argument(parser)
     parser.add_argument(

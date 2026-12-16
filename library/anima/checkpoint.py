@@ -43,12 +43,21 @@ def resolve_checkpoint_files(
     if not raw:
         raise ValueError("Anima checkpoint path list is empty")
 
+    from library.models.component_loader_utils import resolve_weight_files_in_dir
+
     files: list[Path] = []
     seen: set[Path] = set()
     for item in raw:
         path = Path(item).expanduser().resolve()
-        split = get_split_weight_filenames(str(path))
-        for candidate in map(Path, split or [path]):
+        if path.is_dir():
+            dir_files = resolve_weight_files_in_dir(path, component="transformer")
+            if not dir_files:
+                raise FileNotFoundError(f"No Anima checkpoint weights found in directory: {path}")
+            candidates = dir_files
+        else:
+            split = get_split_weight_filenames(str(path))
+            candidates = list(map(Path, split or [path]))
+        for candidate in candidates:
             candidate = candidate.resolve()
             if candidate in seen:
                 continue
