@@ -10,7 +10,7 @@ from uuid import uuid4
 
 import toml
 
-from library.env import resolve_model_family
+from library.env import anima_home, resolve_model_family
 from library.models.family_registry import (
     MODEL_FAMILY_REGISTRY,
     get_model_family_spec,
@@ -21,6 +21,11 @@ from web.services.atomic_io import atomic_write_text
 
 MODEL_CONFIG_SECTION = "model_config_library"
 MODEL_PATH_KEYS = settings_service.GLOBAL_MODEL_PATH_KEYS
+MODEL_PATH_LABELS = {
+    "pretrained_model_name_or_path": "DiT 模型",
+    "qwen3": "Qwen3 文本编码器",
+    "vae": "VAE",
+}
 MODEL_CONFIG_FIELDS = (
     "id",
     "name",
@@ -174,6 +179,12 @@ def _legacy_model_configs(
 ) -> tuple[list[dict[str, str]], str]:
     global_section = raw.get("global") if isinstance(raw.get("global"), dict) else {}
     base = _load_base_settings(settings_file.parent / "base.toml")
+    default_configs_dir = (anima_home() / "configs").resolve()
+    repo_base = (
+        _load_base_settings(default_configs_dir / "base.toml")
+        if settings_file.parent.resolve() != default_configs_dir
+        else {}
+    )
     raw_family = str(
         global_section.get("model_family")
         or base.get("model_family")
@@ -186,7 +197,9 @@ def _legacy_model_configs(
         "model_family": family,
     }
     for key in MODEL_PATH_KEYS:
-        item[key] = _clean_path(global_section.get(key) or base.get(key) or "")
+        item[key] = _clean_path(
+            global_section.get(key) or base.get(key) or repo_base.get(key) or ""
+        )
     return [item], item["id"]
 
 
@@ -244,7 +257,8 @@ def _normalize_library(
         for key in MODEL_PATH_KEYS:
             value = _clean_path(raw_item.get(key))
             if not value:
-                raise ValueError(f"模型配置“{name}”缺少 {key}")
+                label = MODEL_PATH_LABELS.get(key, key)
+                raise ValueError(f"模型配置“{name}”缺少{label}（{key}）")
             item[key] = value
         items.append(item)
 

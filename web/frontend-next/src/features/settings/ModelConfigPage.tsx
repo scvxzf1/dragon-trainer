@@ -28,10 +28,12 @@ import {
 import {
   addModel,
   deleteModel,
+  isModelItemIncomplete,
   modelGroups,
   MODEL_PATHS,
   moveModel,
   reorderModel,
+  validateModelLibrary,
 } from "./modelLibrary";
 import "./settings.css";
 import { FALLBACK_MODEL_FAMILIES } from "../training-config/domain/model-family.js";
@@ -65,13 +67,20 @@ function ModelPathStatusBadge({
   });
   let label = "未填写";
   let tone = "empty";
+  let title: string | undefined;
   const status: ModelPathStatus | undefined = query.data;
   if (query.isFetching) {
     label = "正在检查";
     tone = "pending";
   } else if (query.error) {
-    label = "无法校验";
-    tone = "missing";
+    if (query.error instanceof ApiError && query.error.status === 403) {
+      label = "保存后校验";
+      tone = "empty";
+      title = "外部路径需先保存模型配置后再校验";
+    } else {
+      label = "无法校验";
+      tone = "missing";
+    }
   } else if (status?.kind === "file") {
     label = `文件已就绪 · ${formatModelSize(status.size_bytes)}`;
     tone = "ready";
@@ -82,7 +91,7 @@ function ModelPathStatusBadge({
     label = "路径未找到";
     tone = "missing";
   }
-  return <span className={`model-path-status model-path-status-${tone}`}>{label}</span>;
+  return <span className={`model-path-status model-path-status-${tone}`} title={title}>{label}</span>;
 }
 
 function ModelPathField({
@@ -139,6 +148,7 @@ export function ModelConfigPage() {
     : FALLBACK_MODEL_FAMILIES;
   const modelCapability = (family: string) => findModelCapability(capabilities.data?.items, family);
   const [notice, setNotice] = useState("");
+  const [showValidationError, setShowValidationError] = useState(false);
   const save = useMutation({
     mutationFn: (submitted: ModelConfigResponse) => saveModelConfigs(submitted),
     retry: false,
@@ -153,6 +163,8 @@ export function ModelConfigPage() {
   const requiresServerReload =
     recoveryError?.status === 0 || recoveryError?.status === 409;
   const draft = editor.draft;
+  const activeValidationError =
+    showValidationError && draft ? validateModelLibrary(draft) : null;
   const item =
     draft?.items.find((entry) => entry.id === selectedId) || draft?.items[0];
   const groups = draft ? modelGroups(draft) : [];
@@ -270,8 +282,15 @@ export function ModelConfigPage() {
           <form
             onSubmit={(event) => {
               event.preventDefault();
-              if (!save.isPending && !query.error && !requiresServerReload)
-                save.mutate(draft);
+              if (save.isPending || query.error || requiresServerReload) return;
+              const issue = validateModelLibrary(draft);
+              if (issue) {
+                setShowValidationError(true);
+                save.reset();
+                return;
+              }
+              setShowValidationError(false);
+              save.mutate(draft);
             }}
           >
             <fieldset
@@ -368,6 +387,9 @@ export function ModelConfigPage() {
                           <small>
                             {entry!.model_family}
                             {draft.default_id === entry!.id ? " · 默认" : ""}
+                            {isModelItemIncomplete(entry!) && (
+                              <span className="model-row-incomplete"> · 未填完整</span>
+                            )}
                           </small>
                           <small>{capabilityLabels(modelCapability(entry!.model_family)).join(" · ")}</small>
                         </button>
@@ -420,6 +442,11 @@ export function ModelConfigPage() {
                       type="button"
                       className="danger"
                       disabled={item.id === draft.default_id}
+                      title={
+                        item.id === draft.default_id
+                          ? "请先将其他配置设为默认模型组合后再删除"
+                          : "删除当前模型配置"
+                      }
                       onClick={() => {
                         void confirm({
                           title: "删除模型配置？",
@@ -527,7 +554,10 @@ export function ModelConfigPage() {
                   <button
                     type="button"
                     disabled={!editor.dirty || save.isPending}
-                    onClick={editor.reset}
+                    onClick={() => {
+                      setShowValidationError(false);
+                      editor.reset();
+                    }}
                   >
                     <RotateCcw size={16} />
                     还原修改
@@ -537,6 +567,23 @@ export function ModelConfigPage() {
               </section>
             </fieldset>
           </form>
+        )}
+        {activeValidationError && (
+          <p className="form-error" role="alert">
+            {activeValidationError.message}
+            {activeValidationError.itemId !== item?.id && (
+              <button
+                type="button"
+                onClick={() => {
+                  setSearch("");
+                  setTaskFilter("");
+                  setSelectedId(activeValidationError.itemId);
+                }}
+              >
+                定位到该配置
+              </button>
+            )}
+          </p>
         )}
         {save.error && (
           <p className="form-error" role="alert">
@@ -559,6 +606,7 @@ export function ModelConfigPage() {
                   if (result.data && !result.error) {
                     editor.accept(result.data, editor.draft!);
                     save.reset();
+                    setShowValidationError(false);
                     setNotice("已重新载入服务器模型库");
                   }
                 }}

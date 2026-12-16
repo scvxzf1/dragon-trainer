@@ -785,6 +785,13 @@
 .model-path-status-pending {
   color: var(--accent);
 }
+.model-row-incomplete {
+  color: var(--danger);
+  font-weight: 600;
+}
+.form-error > button {
+  margin-left: 8px;
+}
 .model-path-control .training-model-path-control {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;

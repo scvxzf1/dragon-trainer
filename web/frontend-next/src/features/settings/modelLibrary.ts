@@ -6,6 +6,65 @@ export const MODEL_PATHS = [
   ["vae", "VAE"],
 ] as const;
 
+export type ModelPathKey = (typeof MODEL_PATHS)[number][0];
+
+export type ModelConfigValidationIssue = {
+  itemId: string;
+  itemName: string;
+  fieldKey: "name" | ModelPathKey;
+  fieldLabel: string;
+  message: string;
+};
+
+export function findMissingModelPaths(item: ModelConfigItem) {
+  return MODEL_PATHS.filter(([key]) => !String(item[key] || "").trim());
+}
+
+export function isModelItemIncomplete(item: ModelConfigItem): boolean {
+  return !String(item.name || "").trim() || findMissingModelPaths(item).length > 0;
+}
+
+export function validateModelLibrary(
+  data: ModelConfigResponse,
+): ModelConfigValidationIssue | null {
+  const seenNames = new Map<string, string>();
+  for (const entry of data.items) {
+    const name = String(entry.name || "").trim();
+    if (!name) {
+      return {
+        itemId: entry.id,
+        itemName: "未命名配置",
+        fieldKey: "name",
+        fieldLabel: "名称",
+        message: "存在未填写名称的模型配置，请补全后再保存",
+      };
+    }
+    const normalizedName = name.toLowerCase();
+    if (seenNames.has(normalizedName)) {
+      return {
+        itemId: entry.id,
+        itemName: name,
+        fieldKey: "name",
+        fieldLabel: "名称",
+        message: `模型配置名称“${name}”重复，请修改后再保存`,
+      };
+    }
+    seenNames.set(normalizedName, entry.id);
+    const missing = findMissingModelPaths(entry);
+    if (missing.length > 0) {
+      const [fieldKey, fieldLabel] = missing[0];
+      return {
+        itemId: entry.id,
+        itemName: name,
+        fieldKey,
+        fieldLabel,
+        message: `模型配置“${name}”缺少${fieldLabel}，请补全后再保存`,
+      };
+    }
+  }
+  return null;
+}
+
 export function modelGroups(data: ModelConfigResponse) {
   return data.groups?.length
     ? data.groups

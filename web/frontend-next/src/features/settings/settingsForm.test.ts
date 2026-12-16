@@ -5,7 +5,14 @@ import {
   settingsDraft,
   settingsPatch,
 } from "./settingsForm";
-import { addModel, deleteModel, moveModel, reorderModel } from "./modelLibrary";
+import {
+  addModel,
+  deleteModel,
+  isModelItemIncomplete,
+  moveModel,
+  reorderModel,
+  validateModelLibrary,
+} from "./modelLibrary";
 import type { ModelConfigResponse } from "./api";
 
 describe("global settings draft", () => {
@@ -84,6 +91,48 @@ describe("model library membership", () => {
   it("protects default entries and refuses missing target groups", () => {
     expect(deleteModel(library, "a")).toBe(library);
     expect(moveModel(library, "b", "missing")).toBe(library);
+  });
+  it("detects incomplete items, missing names, duplicate names, and missing model paths", () => {
+    const missingDit = {
+      ...library,
+      items: [
+        { ...library.items[0], name: "Anima 默认配置", pretrained_model_name_or_path: "" },
+        library.items[1],
+      ],
+    };
+    expect(isModelItemIncomplete(missingDit.items[0])).toBe(true);
+    expect(isModelItemIncomplete(missingDit.items[1])).toBe(false);
+    expect(validateModelLibrary(missingDit)).toEqual({
+      itemId: "a",
+      itemName: "Anima 默认配置",
+      fieldKey: "pretrained_model_name_or_path",
+      fieldLabel: "DiT 模型",
+      message: "模型配置“Anima 默认配置”缺少DiT 模型，请补全后再保存",
+    });
+
+    const missingName = {
+      ...library,
+      items: [{ ...library.items[0], name: "   " }],
+    };
+    expect(validateModelLibrary(missingName)).toMatchObject({
+      itemId: "a",
+      fieldKey: "name",
+      fieldLabel: "名称",
+    });
+
+    const duplicateNames = {
+      ...library,
+      items: [
+        { ...library.items[0], name: "Same" },
+        { ...library.items[1], name: "same" },
+      ],
+    };
+    expect(validateModelLibrary(duplicateNames)).toMatchObject({
+      itemId: "b",
+      fieldKey: "name",
+      message: "模型配置名称“same”重复，请修改后再保存",
+    });
+    expect(validateModelLibrary(library)).toBeNull();
   });
 });
 

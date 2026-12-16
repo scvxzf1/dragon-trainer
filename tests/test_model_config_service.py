@@ -114,6 +114,36 @@ def test_model_config_legacy_migration_uses_environment_family(
     assert payload["items"][0]["name"] == "Krea-2 默认配置"
 
 
+def test_model_config_legacy_migration_falls_back_to_repo_base_paths(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_repo = tmp_path / "repo"
+    (fake_repo / "configs").mkdir(parents=True)
+    (fake_repo / "configs" / "base.toml").write_text(
+        toml.dumps(
+            {
+                "pretrained_model_name_or_path": "repo/dit.safetensors",
+                "qwen3": "repo/qwen.safetensors",
+                "vae": "repo/vae.safetensors",
+            }
+        ),
+        encoding="utf-8",
+    )
+    ext_configs = tmp_path / "external-configs"
+    ext_configs.mkdir()
+    settings_file = ext_configs / "web-ui-settings.toml"
+    _patch_settings_file(monkeypatch, settings_file)
+    monkeypatch.setattr(model_config_service, "anima_home", lambda: fake_repo)
+
+    payload = model_config_service.get_model_configs()
+
+    assert payload["items"][0]["pretrained_model_name_or_path"] == "repo/dit.safetensors"
+    assert payload["items"][0]["qwen3"] == "repo/qwen.safetensors"
+    assert payload["items"][0]["vae"] == "repo/vae.safetensors"
+    assert payload["items"][0]["complete"] is True
+
+
 def test_model_config_legacy_migration_rejects_unknown_family(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -340,7 +370,15 @@ def test_model_config_capabilities_come_from_registry_and_are_not_persisted(
         ({"items": [_item("one", "Same"), _item("two", "same")]}, "名称不能重复"),
         (
             {"items": [{**_item("one", "One"), "vae": ""}]},
-            "缺少 vae",
+            "缺少VAE（vae）",
+        ),
+        (
+            {
+                "items": [
+                    {**_item("one", "One"), "pretrained_model_name_or_path": ""}
+                ]
+            },
+            "缺少DiT 模型（pretrained_model_name_or_path）",
         ),
         (
             {"items": [{**_item("one", "One"), "model_family": "unknown"}]},

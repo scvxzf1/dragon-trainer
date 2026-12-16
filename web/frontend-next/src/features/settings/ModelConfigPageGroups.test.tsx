@@ -119,4 +119,71 @@ describe("model config group deletion", () => {
     const put = fetchMock.mock.calls.find(([, init]) => init?.method === "PUT");
     expect(JSON.parse(String(put?.[1]?.body)).groups[0].label).toBe("训练模型");
   });
+
+  it("blocks saving when another item is incomplete, allows jumping to it, and guides default deletion", async () => {
+    const incompleteConfig = {
+      revision: "revision-18",
+      default_id: "default-anima",
+      groups: [{ id: "ungrouped", label: "未分组", item_ids: ["default-anima", "model-2"] }],
+      items: [
+        {
+          id: "default-anima",
+          name: "Anima 默认配置",
+          model_family: "anima",
+          pretrained_model_name_or_path: "",
+          qwen3: "te-1",
+          vae: "vae-1",
+        },
+        {
+          id: "model-2",
+          name: "模型配置 2",
+          model_family: "moss_image",
+          pretrained_model_name_or_path: "dit-2",
+          qwen3: "te-2",
+          vae: "vae-2",
+        },
+      ],
+    };
+    const fetchMock = installFetch(incompleteConfig);
+    const user = userEvent.setup();
+    renderInApp(<ModelConfigPage />);
+
+    const firstRow = await screen.findByRole("button", { name: /Anima 默认配置/ });
+    expect(firstRow).toHaveTextContent("未填完整");
+    expect(screen.getByRole("button", { name: "删除配置" })).toHaveAttribute(
+      "title",
+      "请先将其他配置设为默认模型组合后再删除",
+    );
+
+    await user.click(screen.getByRole("button", { name: /模型配置 2/ }));
+    const nameInput = screen.getByRole("textbox", { name: "名称" });
+    await user.clear(nameInput);
+    await user.type(nameInput, "模型配置 2 修改");
+    await user.click(screen.getByRole("button", { name: "保存模型配置" }));
+
+    expect(fetchMock.mock.calls.some(([, init]) => init?.method === "PUT")).toBe(false);
+    const alert = screen.getByRole("alert");
+    expect(alert).toHaveTextContent("模型配置“Anima 默认配置”缺少DiT 模型，请补全后再保存");
+    await user.click(within(alert).getByRole("button", { name: "定位到该配置" }));
+
+    expect(screen.getByRole("heading", { name: "Anima 默认配置" })).toBeInTheDocument();
+  });
+
+  it("shows a deferred status instead of an error badge when model-path-status returns 403", async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("model-families")) return jsonResponse({ items: [] });
+      if (url.includes("/api/settings/model-path-status")) {
+        return jsonResponse({ error: "只能检查服务器配置的模型路径" }, 403);
+      }
+      return jsonResponse(groupedConfig);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    renderInApp(<ModelConfigPage />);
+
+    await screen.findByRole("button", { name: /Model A/ });
+    const deferredBadges = await screen.findAllByText("保存后校验");
+    expect(deferredBadges.length).toBeGreaterThan(0);
+    expect(screen.queryByText("无法校验")).not.toBeInTheDocument();
+  });
 });
