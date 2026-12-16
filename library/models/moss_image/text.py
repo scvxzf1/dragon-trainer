@@ -1,9 +1,13 @@
 """Qwen3.5 final-state text conditioning matching MOSS encode_prompt."""
 
+import logging
+
 import torch
 
 from library.strategies.text import TextEncodingStrategy, TokenizeStrategy
 from .cache_policy import MOSS_HIDDEN_SIZE, MOSS_MAX_LENGTH, resolve_tokenizer_path
+
+logger = logging.getLogger(__name__)
 
 
 class MossImageTokenizeStrategy(TokenizeStrategy):
@@ -15,10 +19,15 @@ class MossImageTokenizeStrategy(TokenizeStrategy):
         self.max_length = max_length
         self.tokenizer_path = resolve_tokenizer_path(qwen_path)
         self.tokenizer = AutoTokenizer.from_pretrained(self.tokenizer_path, local_files_only=True)
-        if not self.tokenizer.chat_template:
-            raise ValueError("MOSS tokenizer requires the Qwen3.5 chat template")
         if self.tokenizer.pad_token_id is None:
-            raise ValueError("MOSS tokenizer requires a pad token")
+            if self.tokenizer.eos_token is not None:
+                logger.warning("MOSS tokenizer missing pad_token; falling back to eos_token")
+                self.tokenizer.pad_token = self.tokenizer.eos_token
+            else:
+                raise ValueError("MOSS tokenizer requires a pad token or eos token")
+        self._has_chat_template = bool(getattr(self.tokenizer, "chat_template", None))
+        if not self._has_chat_template:
+            logger.warning("MOSS tokenizer missing chat_template; falling back to Qwen3.5 ChatML template")
 
     def tokenize(self, text):
         captions = [text] if isinstance(text, str) else list(text)
@@ -26,10 +35,16 @@ class MossImageTokenizeStrategy(TokenizeStrategy):
             raise ValueError("MOSS captions must be a string or a nonempty list of strings")
         rows = []
         for caption in captions:
-            formatted = self.tokenizer.apply_chat_template(
-                [{"role": "user", "content": caption}], tokenize=False,
-                add_generation_prompt=True, enable_thinking=True,
-            )
+            if self._has_chat_template:
+                formatted = self.tokenizer.apply_chat_template(
+                    [{"role": "user", "content": caption}], tokenize=False,
+                    add_generation_prompt=True, enable_thinking=True,
+                )
+            else:
+                formatted = (
+                    f"<|im_start|>user\n{caption}<|im_end|>\n"
+                    "<|im_start|>assistant\n<think>\n\n</think>\n\n"
+                )
             encoded = self.tokenizer(
                 formatted, return_tensors="pt", truncation=True, max_length=self.max_length,
             )

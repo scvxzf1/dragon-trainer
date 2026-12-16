@@ -334,3 +334,109 @@ def test_preflight_accepts_hf_dir_and_single_file_across_all_families(
     assert checks["qwen3"]["level"] == "ok"
     assert checks["vae"]["level"] in {"ok", "warning"}
     assert result["ok"] is True
+
+
+def test_z_image_and_anima_accept_non_safetensors_pt_files(tmp_path: Path, monkeypatch) -> None:
+    from library.anima.checkpoint import inspect_anima_checkpoint
+    from library.anima.weights import _transform_anima_state_dict
+    from library.models.z_image.weights import _single_file
+
+    pt_file = tmp_path / "model.pt"
+    torch.save(
+        {
+            **{f"net.blocks.{i}.self_attn.q_proj.weight": torch.ones(2048, 2048) for i in range(28)},
+            **{f"net.blocks.{i}.self_attn.q_norm.weight": torch.ones(128) for i in range(28)},
+        },
+        str(pt_file),
+    )
+    assert _single_file(str(pt_file)) == pt_file
+    assert resolve_checkpoint_files(str(pt_file)) == (pt_file.resolve(),)
+    layout = inspect_anima_checkpoint(str(pt_file))
+    assert layout.num_blocks == 28
+
+    transformed = _transform_anima_state_dict(
+        {
+            "net.blocks.0.self_attn.q_proj.weight": torch.ones(2, 2),
+            "net.blocks.0.self_attn.k_proj.weight": torch.ones(2, 2),
+            "net.blocks.0.self_attn.v_proj.weight": torch.ones(2, 2),
+        },
+        dit_weight_dtype=torch.bfloat16,
+        target_device="cpu",
+    )
+    assert transformed["blocks.0.self_attn.qkv_proj.weight"].shape == (6, 2)
+    assert transformed["blocks.0.self_attn.qkv_proj.weight"].dtype == torch.bfloat16
+
+
+def test_moss_and_qwen21_tokenizer_fallbacks_and_runtime_ignores_quant_cast(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import sys
+    from library.models.moss_image.text import MossImageTokenizeStrategy
+    from library.models.qwen_image_2_1.strategy import QwenImage21TokenizeStrategy
+
+    te_dir = _write_hf_dir(
+        tmp_path / "qwen3.5_9b_w4a8",
+        config={"model_type": "qwen3_5_text", "quantization_config": {"quant_method": "compressed-tensors"}},
+        tokenizer=True,
+    )
+
+    class _MinimalTokenizer:
+        pad_token_id = None
+        _pad_token = None
+        eos_token = "<eos>"
+        eos_token_id = 999
+        chat_template = None
+
+        @property
+        def pad_token(self):
+            return self._pad_token
+
+        @pad_token.setter
+        def pad_token(self, value):
+            self._pad_token = value
+            self.pad_token_id = 999 if value == "<eos>" else None
+
+        def encode(self, text, add_special_tokens=False):
+            return [1, 2, 3]
+
+        def __call__(self, prompt, **_kwargs):
+            self.last_prompt = prompt
+            return {
+                "input_ids": torch.tensor([[1, 2]]),
+                "attention_mask": torch.tensor([[1, 1]]),
+            }
+
+    _ = getattr(sys.modules["transformers"], "AutoTokenizer", None)
+    live_transformers = sys.modules["transformers"]
+    tok = _MinimalTokenizer()
+
+    def _fake_tok(_path, **_kw):
+        tok.pad_token = None
+        return tok
+
+    monkeypatch.setattr(live_transformers.AutoTokenizer, "from_pretrained", _fake_tok)
+    moss_tok = MossImageTokenizeStrategy(str(te_dir))
+    assert moss_tok.tokenizer.pad_token == "<eos>"
+    assert moss_tok.tokenizer.pad_token_id == 999
+    out = moss_tok.tokenize("hello")
+    assert len(out) == 2 and "<|im_start|>user\nhello<|im_end|>" in tok.last_prompt
+
+    # Qwen 2.1 should warn rather than raise when pad_token_id != 151643.
+    tok2 = _MinimalTokenizer()
+    tok2.pad_token_id = 999
+    monkeypatch.setattr(live_transformers.AutoTokenizer, "from_pretrained", lambda *_a, **_k: tok2)
+    q21_tok = QwenImage21TokenizeStrategy(str(te_dir))
+    assert q21_tok.tokenizer.pad_token_id == 999
+
+    # MOSS runtime ignores non-BF16 dtype casts on prequantized/auto checkpoints.
+    rt = MossTextEncoderRuntime(str(te_dir), dtype=torch.float16, device="cpu", quantization="auto")
+    assert rt.to(dtype=torch.float16) is rt
+    rt_nf4_prequant = MossTextEncoderRuntime(str(te_dir), dtype=torch.float16, device="cpu", quantization="nf4")
+    assert rt_nf4_prequant.to(dtype=torch.float16) is rt_nf4_prequant
+
+
+def test_shared_vae_placement_skips_quantized_dtype_cast() -> None:
+    q_vae = _FakeHFModel(quantized=True, device_map={"": "cpu"})
+    placed = place_loaded_module(q_vae, device="cpu", dtype=torch.float16)
+    assert placed is q_vae
+    assert q_vae.to_calls == []

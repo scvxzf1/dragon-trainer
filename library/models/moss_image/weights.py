@@ -71,7 +71,8 @@ def load_moss_transformer(path, *, dtype, device="cpu", config=None):
     from library.quantization.qtip_format import inspect_qtip_checkpoint
 
     candidate = Path(path).expanduser()
-    if candidate.is_file() and inspect_qtip_checkpoint(candidate, family="moss_image") is not None:
+    is_st_candidate = candidate.is_file() and candidate.suffix.lower() not in {".pt", ".pth", ".bin", ".ckpt"}
+    if is_st_candidate and inspect_qtip_checkpoint(candidate, family="moss_image") is not None:
         from library.quantization.qtip_checkpoint import load_qtip_into
 
         if dtype != torch.bfloat16:
@@ -80,7 +81,7 @@ def load_moss_transformer(path, *, dtype, device="cpu", config=None):
             model = MOSSImageTransformer(**config) if config is not None else MOSSImageTransformer()
         load_qtip_into(model, candidate, family="moss_image", dtype=dtype, device=device)
         return model.eval()
-    if candidate.is_file() and inspect_mixed_nf4(candidate, family="moss_image") is not None:
+    if is_st_candidate and inspect_mixed_nf4(candidate, family="moss_image") is not None:
         from library.quantization.mixed_nf4 import load_mixed_nf4_into
 
         if dtype != torch.bfloat16:

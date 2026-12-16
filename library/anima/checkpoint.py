@@ -63,16 +63,25 @@ def resolve_checkpoint_files(
                 continue
             if not candidate.is_file():
                 raise FileNotFoundError(f"Anima checkpoint file not found: {candidate}")
-            if candidate.suffix.lower() != ".safetensors":
-                raise ValueError(f"Anima checkpoint must use safetensors: {candidate}")
             files.append(candidate)
             seen.add(candidate)
     return tuple(files)
 
 
 def _read_key_shapes(files: tuple[Path, ...]) -> dict[str, tuple[int, ...]]:
+    from library.models.component_loader_utils import load_state_dict_from_path
+
     shapes: dict[str, tuple[int, ...]] = {}
     for path in files:
+        if path.suffix.lower() != ".safetensors":
+            sd = load_state_dict_from_path(path, device="cpu")
+            for key, tensor in sd.items():
+                if key in shapes:
+                    raise ValueError(
+                        f"Duplicate tensor key across Anima checkpoint shards: {key}"
+                    )
+                shapes[key] = tuple(tensor.shape)
+            continue
         with MemoryEfficientSafeOpen(str(path)) as handle:
             for key in handle.keys():
                 if key in shapes:

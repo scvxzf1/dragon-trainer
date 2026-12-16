@@ -116,12 +116,14 @@ def _from_pretrained(
 
 def _single_file(path: str) -> Path | None:
     candidate = Path(path).expanduser()
-    if candidate.is_file() and candidate.suffix.lower() == _SAFETENSOR_SUFFIX:
+    if candidate.is_file():
         return candidate
     return None
 
 
 def _safetensor_keys(path: Path) -> set[str]:
+    if path.suffix.lower() != _SAFETENSOR_SUFFIX:
+        return set(load_state_dict_from_path(path, device="cpu"))
     from safetensors import safe_open
 
     try:
@@ -287,7 +289,8 @@ def load_z_image_transformer(path: str, *, dtype: torch.dtype, device="cpu"):
 
     from library.quantization.format import inspect_mixed_nf4
 
-    if inspect_mixed_nf4(path, family="z_image") is not None:
+    skip_st_probe = Path(path).expanduser().suffix.lower() in {".pt", ".pth", ".bin", ".ckpt"}
+    if not skip_st_probe and inspect_mixed_nf4(path, family="z_image") is not None:
         from library.quantization.mixed_nf4 import load_mixed_nf4_into
 
         if dtype != torch.bfloat16:
@@ -302,7 +305,7 @@ def load_z_image_transformer(path: str, *, dtype: torch.dtype, device="cpu"):
 
     from library.quantization.qtip_format import inspect_qtip_checkpoint
 
-    if inspect_qtip_checkpoint(path, family="z_image") is not None:
+    if not skip_st_probe and inspect_qtip_checkpoint(path, family="z_image") is not None:
         from library.quantization.qtip_checkpoint import load_qtip_into
 
         if dtype != torch.bfloat16:

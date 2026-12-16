@@ -16,6 +16,7 @@ from library.models.component_loader_utils import (
     read_hf_config,
 )
 from .cache_policy import resolve_text_encoder_path, validate_quantization
+from library.models.component_loader_utils import is_quantized_hf_model
 
 logger = logging.getLogger(__name__)
 
@@ -30,10 +31,18 @@ class MossTextEncoderRuntime(torch.nn.Module):
 
     def __init__(self, path: str, *, dtype: torch.dtype, device, quantization: str):
         super().__init__()
-        if dtype != torch.bfloat16:
-            raise ValueError("MOSS text encoding requires BF16 compute, including NF4")
         self.path = resolve_text_encoder_path(path)
         self.quantization = validate_quantization(quantization)
+        self._prequantized = not Path(self.path).is_file() and is_prequantized_hf_dir(self.path)
+        if dtype != torch.bfloat16:
+            if self._prequantized or self.quantization == "auto":
+                logger.warning(
+                    "Ignoring requested dtype=%s for MOSS prequantized/auto text encoder; keeping native weights",
+                    dtype,
+                )
+                dtype = torch.bfloat16
+            else:
+                raise ValueError("MOSS text encoding requires BF16 compute, including NF4")
         self.register_parameter("_anchor", torch.nn.Parameter(torch.empty(0, dtype=dtype), requires_grad=False))
         self._encoder = None
         self.config = SimpleNamespace(use_cache=False, hidden_size=4096)
@@ -63,7 +72,14 @@ class MossTextEncoderRuntime(torch.nn.Module):
     def to(self, *args, **kwargs):
         device, dtype, non_blocking, _memory_format = torch._C._nn._parse_to(*args, **kwargs)
         if dtype is not None and dtype != torch.bfloat16:
-            raise ValueError("MOSS text encoder supports only BF16 compute; packed NF4 weights cannot be cast")
+            if (
+                getattr(self, "_prequantized", False)
+                or self.quantization == "auto"
+                or (self._encoder is not None and is_quantized_hf_model(self._encoder))
+            ):
+                logger.warning("Ignoring dtype=%s cast on MOSS quantized/auto text encoder", dtype)
+            else:
+                raise ValueError("MOSS text encoder supports only BF16 compute; packed NF4 weights cannot be cast")
         device = self.device if device is None else torch.device(device)
         if device.type not in {"cpu", "cuda"}:
             raise ValueError(f"MOSS text encoder device must be cpu or cuda, got {device}")

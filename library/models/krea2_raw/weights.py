@@ -70,8 +70,8 @@ def load_krea2_dit(
     from library.quantization.format import inspect_mixed_nf4
     from library.quantization.qtip_format import inspect_qtip_checkpoint
 
-    is_file = os.path.isfile(dit_path)
-    if is_file and inspect_mixed_nf4(dit_path, family="krea2_raw") is not None:
+    is_st_file = os.path.isfile(dit_path) and os.path.splitext(dit_path)[1].lower() not in {".pt", ".pth", ".bin", ".ckpt"}
+    if is_st_file and inspect_mixed_nf4(dit_path, family="krea2_raw") is not None:
         from library.quantization.mixed_nf4 import load_mixed_nf4_into
 
         if nf4 or resolved_nf4_path:
@@ -87,7 +87,7 @@ def load_krea2_dit(
             model.eval()
         return model
 
-    if is_file and inspect_qtip_checkpoint(dit_path, family="krea2_raw") is not None:
+    if is_st_file and inspect_qtip_checkpoint(dit_path, family="krea2_raw") is not None:
         from library.quantization.qtip_checkpoint import load_qtip_into
 
         if nf4 or resolved_nf4_path:
@@ -109,9 +109,9 @@ def load_krea2_dit(
         raise ValueError(f"nf4_path 不是 Krea-2 NF4 checkpoint: {resolved_nf4_path}")
 
     dit_info = None
-    if os.path.isfile(dit_path):
+    if is_st_file:
         dit_info = inspect_nf4_checkpoint(dit_path)
-    elif not os.path.isdir(dit_path) and not (nf4_info and nf4_info.self_contained):
+    elif not os.path.exists(dit_path) and not (nf4_info and nf4_info.self_contained):
         raise FileNotFoundError(f"Krea-2 DiT 权重不存在: {dit_path}")
 
     self_contained_path = None

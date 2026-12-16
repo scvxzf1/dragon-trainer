@@ -278,11 +278,12 @@ def load_qwen_image_2_1_transformer(path: str, *, dtype: torch.dtype, device="cp
         return place_loaded_module(model, device=device, dtype=dtype)
 
     file = _single_file(path, "transformer")
+    is_st_file = file.suffix.lower() not in {".pt", ".pth", ".bin", ".ckpt"}
     with torch.device("meta"):
         model = QwenImage21Transformer2DModel()
     from library.quantization.format import inspect_mixed_nf4
 
-    if inspect_mixed_nf4(file, family="qwen_image_2_1") is not None:
+    if is_st_file and inspect_mixed_nf4(file, family="qwen_image_2_1") is not None:
         from library.quantization.mixed_nf4 import load_mixed_nf4_into
 
         load_mixed_nf4_into(model, file, family="qwen_image_2_1", dtype=dtype, device=device)
@@ -294,7 +295,7 @@ def load_qwen_image_2_1_transformer(path: str, *, dtype: torch.dtype, device="cp
 
     from library.quantization.qtip_format import inspect_qtip_checkpoint
 
-    if inspect_qtip_checkpoint(file, family="qwen_image_2_1") is not None:
+    if is_st_file and inspect_qtip_checkpoint(file, family="qwen_image_2_1") is not None:
         from library.quantization.qtip_checkpoint import load_qtip_into
 
         if dtype != torch.bfloat16:

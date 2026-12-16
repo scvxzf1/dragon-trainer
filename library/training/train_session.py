@@ -443,7 +443,9 @@ def _run_training_session(trainer, args) -> None:
     # forms no encode batches so the (absent) VAE is never touched.
     if cache_latents:
         if vae is not None:
-            vae.to(accelerator.device, dtype=vae_dtype)
+            from library.models.component_loader_utils import place_loaded_module
+
+            vae = place_loaded_module(vae, device=accelerator.device, dtype=vae_dtype)
             vae.requires_grad_(False)
             vae.eval()
 
@@ -452,7 +454,8 @@ def _run_training_session(trainer, args) -> None:
             val_dataset_group.new_cache_latents(vae, accelerator)
 
         if vae is not None:
-            vae.to("cpu")
+            if not getattr(vae, "hf_device_map", None):
+                vae.to("cpu")
             clean_memory_on_device(accelerator.device)
 
         accelerator.wait_for_everyone()

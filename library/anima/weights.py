@@ -17,6 +17,7 @@ from library.io.safetensors_io import WeightTransformHooks
 from library.log import setup_logging
 from library.models.component_loader_utils import (
     hf_pretrained_load_kwargs,
+    load_state_dict_from_path,
     place_loaded_module,
     resolve_hf_component_dir,
     resolve_weight_files_in_dir,
@@ -131,6 +132,32 @@ def _dit_concat_hook(
     return None, None
 
 
+def _transform_anima_state_dict(
+    raw_sd: dict[str, torch.Tensor],
+    *,
+    dit_weight_dtype: Optional[torch.dtype],
+    target_device: Union[str, torch.device],
+) -> dict[str, torch.Tensor]:
+    """Apply Anima key rename and projection fusion hooks to an in-memory state_dict."""
+    out: dict[str, torch.Tensor] = {}
+    grouped: dict[str, dict[str, torch.Tensor]] = {}
+    for orig_key, tensor in raw_sd.items():
+        fused_key, _ = _dit_concat_hook(orig_key, None)
+        if fused_key is not None:
+            grouped.setdefault(fused_key, {})[orig_key] = tensor
+            continue
+        out[_dit_rename_hook(orig_key)] = tensor
+    for fused_key, group in grouped.items():
+        _, merged = _dit_concat_hook(next(iter(group)), group)
+        if merged is not None:
+            out[fused_key] = merged
+    for key, tensor in list(out.items()):
+        if dit_weight_dtype is not None and tensor.is_floating_point():
+            tensor = tensor.to(dtype=dit_weight_dtype)
+        out[key] = tensor.to(device=target_device)
+    return out
+
+
 def load_anima_model(
     device: Union[str, torch.device],
     dit_path: str,
@@ -227,15 +254,26 @@ def load_anima_model(
             if not resolved_files:
                 raise FileNotFoundError(f"No Anima DiT weight files found in {dit_path}")
             model_files = [str(p) for p in resolved_files]
-        sd = load_safetensors_with_lora(
-            model_files=model_files,
-            lora_weights_list=lora_weights_list,
-            lora_multipliers=lora_multipliers,
-            calc_device=device,
-            move_to_device=(loading_device == device),
-            dit_weight_dtype=dit_weight_dtype,
-            weight_transform_hooks=rename_hooks,
-        )
+        file_list = [model_files] if isinstance(model_files, str) else model_files
+        if all(Path(p).suffix.lower() == ".safetensors" for p in file_list):
+            sd = load_safetensors_with_lora(
+                model_files=model_files,
+                lora_weights_list=lora_weights_list,
+                lora_multipliers=lora_multipliers,
+                calc_device=device,
+                move_to_device=(loading_device == device),
+                dit_weight_dtype=dit_weight_dtype,
+                weight_transform_hooks=rename_hooks,
+            )
+        else:
+            if lora_weights_list:
+                raise ValueError("Load-time LoRA merge requires safetensors checkpoints")
+            raw_sd = load_state_dict_from_path(dit_path, component="transformer", device="cpu")
+            sd = _transform_anima_state_dict(
+                raw_sd,
+                dit_weight_dtype=dit_weight_dtype,
+                target_device=loading_device if loading_device == device else torch.device("cpu"),
+            )
         missing, unexpected = model.load_state_dict(sd, strict=False, assign=True)
     if missing:
         # Filter out expected missing buffers (initialized in __init__, not saved in checkpoint)

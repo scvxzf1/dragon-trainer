@@ -93,8 +93,15 @@ class QwenImage21TokenizeStrategy(TokenizeStrategy):
         prefix = f"<|im_start|>system\n{SYSTEM_PROMPT}<|im_end|>\n"
         self.drop_idx = len(self.tokenizer.encode(prefix, add_special_tokens=False))
         self.max_length = max_length
+        if self.tokenizer.pad_token_id is None and self.tokenizer.eos_token is not None:
+            self.tokenizer.pad_token = self.tokenizer.eos_token
         if self.tokenizer.pad_token_id != 151643:
-            raise ValueError("Qwen Image 2.1 tokenizer must use Qwen3-VL pad token 151643")
+            import logging
+
+            logging.getLogger(__name__).warning(
+                "Qwen Image 2.1 tokenizer pad_token_id=%r (expected 151643); continuing with configured pad token",
+                self.tokenizer.pad_token_id,
+            )
 
     def tokenize(self, text: Union[str, List[str]]) -> List[torch.Tensor]:
         captions = [text] if isinstance(text, str) else list(text)

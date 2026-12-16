@@ -134,6 +134,8 @@ def _load_qwen_image_2_1_text_encoder(args, weight_dtype):
 
 
 def _load_qwen_vae(args, weight_dtype):
+    from library.models.component_loader_utils import place_loaded_module
+
     vae = qwen_image_autoencoder_kl.load_vae(
         args.vae,
         device="cpu",
@@ -141,7 +143,7 @@ def _load_qwen_vae(args, weight_dtype):
         spatial_chunk_size=args.vae_chunk_size,
         disable_cache=args.vae_disable_cache,
     )
-    vae.to(weight_dtype)
+    vae = place_loaded_module(vae, device=None, dtype=weight_dtype)
     vae.eval()
     return vae
 
