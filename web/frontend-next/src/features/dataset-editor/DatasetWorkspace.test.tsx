@@ -5,6 +5,7 @@ import { createMemoryRouter, RouterProvider } from 'react-router-dom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { useTrainingContextStore } from '../../app/trainingContextStore';
+import { trainingConfigKeys } from '../training-config/api';
 import { DATASET_DETAILED_MANAGEMENT_KEY, DatasetWorkspace } from './DatasetWorkspace';
 import { DatasetImageWorkspacePage } from './DatasetImageWorkspacePage';
 
@@ -378,6 +379,7 @@ function renderWorkspace() {
   ], { initialEntries: ['/datasets'] });
   return {
     router,
+    client,
     ...render(
     <QueryClientProvider client={client}>
       <RouterProvider router={router} />
@@ -523,7 +525,9 @@ describe('DatasetWorkspace', { timeout: 30_000 }, () => {
     const { fetchMock } = createFetchMock();
     vi.stubGlobal('fetch', fetchMock);
     const user = userEvent.setup();
-    renderWorkspace();
+    const { client } = renderWorkspace();
+    const rawKey = trainingConfigKeys.raw('configs/imported/train.toml');
+    client.setQueryData(rawKey, { file: 'configs/imported/train.toml', content: 'source_image_dir = "image_dataset"', revision: 'old' });
     await screen.findByRole('heading', { name: 'alpha.toml' });
 
     expect(screen.getByLabelText('当前训练配置')).toHaveValue('configs/imported/train.toml');
@@ -538,6 +542,7 @@ describe('DatasetWorkspace', { timeout: 30_000 }, () => {
     await user.click(within(dialog).getByRole('button', { name: '确认应用' }));
 
     expect(await screen.findByText('已应用数据集预设')).toBeInTheDocument();
+    expect(client.getQueryState(rawKey)?.isInvalidated).toBe(true);
     const body = requestBody(fetchMock, '/api/config/dataset-presets/apply', 'POST');
     expect(body).toEqual({
       dataset_file: 'configs/datasets/alpha.toml',

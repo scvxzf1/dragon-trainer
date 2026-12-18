@@ -37,7 +37,10 @@ from web.services.config.preflight_compat import (
 )
 from web.services.config.preflight_nf4 import check_mixed_nf4
 from web.services.config.preflight_stage_schedule import check_stage_schedule
-from web.services.config.dataset_rows import merge_stage_schedule_from_dataset_config
+from web.services.config.dataset_rows import (
+    _dataset_path_value,
+    merge_stage_schedule_from_dataset_config,
+)
 from web.services.config.schema_gate import validate_config_mapping
 from web.services.config.preflight_dataset_checks import (
     _check_cache_sidecar_pattern,
@@ -160,7 +163,27 @@ def _validate_lokr_config(cfg: dict) -> list[str]:
     return errors
 
 
-def _check_dataset_image_dirs(cfg: dict, add) -> None:
+def _preflight_subset_image_dir(
+    subset: dict[str, Any], cfg: dict, *, runtime_config: bool
+) -> str:
+    attrs = subset.get("custom_attributes")
+    source_dir = attrs.get("source_dir") if isinstance(attrs, dict) else None
+    if source_dir:
+        return _dataset_path_value(source_dir, cfg)
+
+    image_dir = subset.get("image_dir")
+    if not image_dir:
+        return ""
+    if (
+        str(image_dir).strip() == "{resized_image_dir}"
+        and not runtime_config
+        and cfg.get("source_image_dir")
+    ):
+        return _dataset_path_value(cfg["source_image_dir"], cfg)
+    return _dataset_path_value(image_dir, cfg)
+
+
+def _check_dataset_image_dirs(cfg: dict, add, *, runtime_config: bool = False) -> None:
     """确认训练/预处理图片目录存在且非空。
 
     WebUI 用 ``config_file`` 覆盖启动时，覆盖文件里通常没有数据目录，会静默
@@ -180,6 +203,16 @@ def _check_dataset_image_dirs(cfg: dict, add) -> None:
     # 只读配置里声明的**原始**数据集目录。不要用 dataset_rows：那里已经过
     # apply_auto_data_dirs 派生（例如 source=.../resized 会派生出
     # .../resized_resized），预检阶段该派生目录必然还不存在，会全部误报。
+    # An existing external dataset config is authoritative; inline datasets may
+    # be stale leftovers from a merged training config.
+    dataset_config = str(cfg.get("dataset_config") or "").strip()
+    if dataset_config:
+        resolved_dataset_config = _resolve_project_path(
+            _dataset_path_value(dataset_config, cfg)
+        )
+        if resolved_dataset_config.exists():
+            return
+
     raw_dirs: list[str] = []
     for dataset in cfg.get("datasets") or []:
         if not isinstance(dataset, dict):
@@ -187,12 +220,17 @@ def _check_dataset_image_dirs(cfg: dict, add) -> None:
         subsets = dataset.get("subsets") or []
         if subsets:
             for subset in subsets:
-                if isinstance(subset, dict) and subset.get("image_dir"):
-                    raw_dirs.append(str(subset["image_dir"]))
+                if not isinstance(subset, dict):
+                    continue
+                resolved = _preflight_subset_image_dir(
+                    subset, cfg, runtime_config=runtime_config
+                )
+                if resolved:
+                    raw_dirs.append(resolved)
         elif dataset.get("image_dir"):
-            raw_dirs.append(str(dataset["image_dir"]))
+            raw_dirs.append(_dataset_path_value(dataset["image_dir"], cfg))
     if not raw_dirs and cfg.get("source_image_dir"):
-        raw_dirs.append(str(cfg["source_image_dir"]))
+        raw_dirs.append(_dataset_path_value(cfg["source_image_dir"], cfg))
 
     for raw_in in raw_dirs:
         raw = raw_in.strip()
@@ -568,7 +606,7 @@ def preflight_training_config(
             add,
             skip_experiment_policy_errors=True,
         )
-    _check_dataset_image_dirs(cfg, add)
+    _check_dataset_image_dirs(cfg, add, runtime_config=runtime_config)
     _check_network_weights(cfg, add, variant, preset, methods_subdir, config_file)
     dataset_config_path = _dataset_config_path_from_cfg(cfg)
     if cfg.get("dataset_config") and (

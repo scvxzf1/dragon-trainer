@@ -2,6 +2,7 @@ import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { useState } from 'react';
 
 import { trainingContextKeys } from '../../api/trainingContext';
+import { trainingConfigKeys } from '../training-config/api';
 import type { TrainingContextController } from '../../app/useTrainingContext';
 
 import { applyDatasetPreset } from './api';
@@ -72,6 +73,9 @@ export function DatasetPresetEditor({
       editor.notify(result.message || '已应用到当前训练配置');
       await queryClient.invalidateQueries({
         queryKey: trainingContextKeys.merged(targetTrainingFile!.path, trainingContext.selectedPreset),
+      });
+      await queryClient.invalidateQueries({
+        queryKey: trainingConfigKeys.raw(targetTrainingFile!.path),
       });
     },
   });
