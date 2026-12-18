@@ -97,14 +97,18 @@ export function resolveImageTestFamilyRules(family: unknown, items?: ModelCapabi
 type FamilyOptions = Pick<ImageTestDraft, "sampler" | "attn_mode" | "runtime_dtype">;
 
 function resolveFamilyOptions(options: FamilyOptions): FamilyOptions {
-  return options;
+  return {
+    sampler: options.sampler,
+    attn_mode: options.attn_mode,
+    runtime_dtype: options.runtime_dtype,
+  };
 }
 
 export function resolveImageTestOptions(draft: ImageTestDraft, rules: ImageTestFamilyRules) {
   return {
     ...resolveFamilyOptions(draft),
     text_encoder_dtype: draft.text_encoder_dtype,
-    moss_te_quantization: draft.moss_te_quantization,
+    ...(rules.normalizedFamily === "moss_image" ? { moss_te_quantization: draft.moss_te_quantization } : {}),
   };
 }
 

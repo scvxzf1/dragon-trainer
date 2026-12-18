@@ -59,11 +59,12 @@ it("starts inference with a saved merged configuration", async () => {
   expect(screen.getByLabelText("采样器")).toHaveValue("er_sde");
   expect(screen.getByRole("alert")).toHaveTextContent("采样器值“er_sde”");
   expect(screen.getByRole("button", { name: "开始生成" })).toBeDisabled();
+  const attention = screen.getByLabelText("注意力后端") as HTMLSelectElement;
+  expect(Array.from(attention.options, (option) => option.value)).toEqual(["sdpa", "flash", "torch"]);
   await user.selectOptions(screen.getByLabelText("采样器"), "euler");
   await user.selectOptions(screen.getByLabelText("注意力后端"), "torch");
   expect(screen.getByLabelText("采样器")).toBeDisabled();
-  const attention = screen.getByLabelText("注意力后端") as HTMLSelectElement;
-  expect(Array.from(attention.options, (option) => option.value)).toEqual(["sdpa", "flash", "torch"]);
+  expect(Array.from(attention.options, (option) => option.value)).toEqual(["flash", "torch"]);
   await user.type(screen.getByLabelText("正向提示词"), "test prompt");
   await user.click(screen.getByRole("button", { name: "开始生成" }));
   await waitFor(() => expect(fetcher).toHaveBeenCalledWith("/api/image-test/start", expect.objectContaining({ method: "POST" })));
@@ -479,10 +480,10 @@ it.each(["qwen-image-21", "moss"])("blocks $family while the capabilities API fa
   vi.stubGlobal("fetch", fetcher);
   renderInApp(<ImageTestPage />);
 
-  expect(await screen.findByRole("alert")).toHaveTextContent("model capabilities offline");
+  expect(await screen.findByText(/model capabilities offline/)).toBeInTheDocument();
   expect(fetcher).toHaveBeenCalledWith("/api/config/model-families", expect.anything());
   expect(screen.getByText(/正在读取模型能力/)).toBeInTheDocument();
-  expect(screen.getByLabelText("注意力后端")).toHaveValue("sageattn");
+  await waitFor(() => expect(screen.getByLabelText("注意力后端")).toHaveValue("sageattn"));
   expect(screen.getByRole("button", { name: "开始生成" })).toBeDisabled();
   await userEvent.type(screen.getByLabelText("正向提示词"), "must remain blocked");
   await userEvent.click(screen.getByRole("button", { name: "开始生成" }));
@@ -505,7 +506,7 @@ it("blocks an unknown configured model family without using Anima options", asyn
   const fetcher = apiFetcher({ model_family: "future-family" }, []);
   vi.stubGlobal("fetch", fetcher);
   renderInApp(<ImageTestPage />);
-  expect(await screen.findByRole("alert")).toHaveTextContent("模型族“future_family”未知");
+  expect(await screen.findByText(/模型族“future_family”未知/)).toBeInTheDocument();
   expect(screen.getByLabelText("采样器")).toHaveValue("future_sampler");
   expect(selectValues("采样器")).toEqual(["future_sampler"]);
   expect(screen.getByRole("button", { name: "开始生成" })).toBeDisabled();

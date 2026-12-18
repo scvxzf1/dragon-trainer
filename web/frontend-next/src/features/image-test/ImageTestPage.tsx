@@ -64,13 +64,26 @@ export function ImageTestPage() {
     : !draft.reference_images.length ? "参考图编辑至少需要一张参考图。"
     : draft.reference_images.length > rules.maxReferences ? `参考图最多 ${rules.maxReferences} 张。` : "";
   useEffect(() => {
-    if (guiding || !config.data || rules.status !== "ready") return;
+    if (guiding || !config.data) return;
     const values = resolveImageTestConfigDefaults(config.data, rules);
+    const configPresent: Partial<Record<keyof typeof values, boolean>> = {
+      width: config.data.resolution !== undefined,
+      height: config.data.resolution !== undefined,
+      infer_steps: config.data.sample_steps !== undefined || config.data.infer_steps !== undefined,
+      guidance_scale: config.data.guidance_scale !== undefined || config.data.cfg_scale !== undefined,
+      sampler: config.data.sample_sampler !== undefined,
+      attn_mode: config.data.attn_mode !== undefined,
+      runtime_dtype: config.data.precision_preference !== undefined,
+      text_encoder_dtype: config.data.text_encoder_dtype !== undefined,
+      qwen_image_2_1_task: config.data.qwen_image_2_1_task !== undefined,
+      moss_te_quantization: config.data.moss_te_quantization !== undefined,
+    };
     setDraft((current) => {
       const next = { ...current };
       let changed = false;
       for (const key of Object.keys(values) as (keyof typeof values)[]) {
         if (protectedFields.current.has(key) || current[key] === values[key]) continue;
+        if (rules.status !== "ready" && !configPresent[key]) continue;
         next[key] = values[key];
         changed = true;
       }
@@ -131,7 +144,7 @@ export function ImageTestPage() {
         {([ ["width", "宽度"], ["height", "高度"], ["infer_steps", "采样步数"], ["guidance_scale", "CFG"], ["seed", "种子"], ["lora_multiplier", "LoRA 强度"] ] as const).map(([key, label]) => <label className="tool-field" key={key}>{label}<input type="number" min={key === "seed" ? undefined : 0} step={["guidance_scale", "lora_multiplier"].includes(key) ? "0.1" : "1"} value={draft[key]} onChange={(event) => update(key, event.target.value)} /></label>)}
         <label className="tool-field">采样器<select value={effectiveOptions.sampler} disabled={rules.status !== "ready" || (rules.samplers.length <= 1 && rules.samplers.includes(effectiveOptions.sampler))} onChange={(event) => update("sampler", event.target.value)}>{optionsWithCurrent(rules.samplers, effectiveOptions.sampler).map((value) => <option key={value}>{value}</option>)}</select></label>
         <label className="tool-field">注意力后端<select value={effectiveOptions.attn_mode} disabled={rules.status !== "ready"} onChange={(event) => update("attn_mode", event.target.value)}>{optionsWithCurrent(rules.attentionModes, effectiveOptions.attn_mode).map((value) => <option key={value}>{value}</option>)}</select></label>
-        <label className="tool-field">推理精度<select value={effectiveOptions.runtime_dtype} disabled={rules.status !== "ready" || (runtimeDtypes.length <= 1 && runtimeDtypes.includes(effectiveOptions.runtime_dtype))} onChange={(event) => update("runtime_dtype", event.target.value)}>{optionsWithCurrent(runtimeDtypes, effectiveOptions.runtime_dtype).map((value) => <option key={value}>{value}</option>)}</select></label>
+        <label className="tool-field">推理精度<select value={effectiveOptions.runtime_dtype} disabled={rules.status !== "ready" || (runtimeDtypes.length <= 1 && (runtimeDtypes as readonly string[]).includes(effectiveOptions.runtime_dtype))} onChange={(event) => update("runtime_dtype", event.target.value)}>{optionsWithCurrent(runtimeDtypes, effectiveOptions.runtime_dtype).map((value) => <option key={value}>{value}</option>)}</select></label>
         <label className="tool-field">文本编码器精度<select value={effectiveOptions.text_encoder_dtype} disabled={rules.status !== "ready"} onChange={(event) => update("text_encoder_dtype", event.target.value)}>{optionsWithCurrent(rules.supportedTextEncoderDtypes, effectiveOptions.text_encoder_dtype).map((value) => <option key={value}>{value}</option>)}</select></label>
         {rules.supportsReferenceEdit && <label className="tool-field">Qwen 任务<select value={effectiveQwenTask} onChange={(event) => update("qwen_image_2_1_task", event.target.value)}>
           <option value="t2i">文生图</option><option value="edit">参考图编辑</option>

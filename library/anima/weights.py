@@ -280,10 +280,13 @@ def load_anima_model(
         info = model.load_state_dict(sd, strict=False, assign=True)
         validate_loaded_state_dict(
             model, sd, info, component="Anima DiT", path=dit_path,
-            allowed_missing_fn=lambda key: key.endswith((
-                "seq", "dim_spatial_range", "dim_temporal_range",
-                "inv_freq", "pooled_text_proj.weight", "pooled_text_proj.bias",
-            )),
+            allowed_missing_fn=lambda key: (
+                key.startswith("pooled_text_proj.")
+                or key.endswith((
+                    "seq", "dim_spatial_range", "dim_temporal_range",
+                    "inv_freq",
+                ))
+            ),
             allowed_unexpected_fn=lambda key: (
                 is_quant_aux_key(key)
                 or key.startswith(("llm_adapter.", "text_encoder.", "vae.", "conditioner."))

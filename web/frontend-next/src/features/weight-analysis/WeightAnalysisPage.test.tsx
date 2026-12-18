@@ -58,7 +58,7 @@ it("reports unsupported local weight extensions before sending", async () => {
   const fetcher = vi.fn(async (input: RequestInfo | URL) => String(input) === "/api/analysis/weights" ? jsonResponse({ weights: [], count: 0 }) : jsonResponse(resultPayload()));
   vi.stubGlobal("fetch", fetcher);
   renderInApp(<WeightAnalysisPage />);
-  await userEvent.setup().upload(screen.getByLabelText("上传权重 A文件"), new File(["test"], "unsupported.gguf"));
+  await userEvent.setup({ applyAccept: false }).upload(screen.getByLabelText("上传权重 A文件"), new File(["test"], "unsupported.gguf"));
   expect(screen.getByRole("alert")).toHaveTextContent("不支持扩展名 .gguf");
   expect(screen.getByRole("alert")).toHaveTextContent(".safetensors、.pt、.pth、.bin、.ckpt");
   expect(screen.getByRole("textbox", { name: "权重 A路径" })).toHaveValue("");

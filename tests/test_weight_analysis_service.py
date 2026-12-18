@@ -154,10 +154,14 @@ def test_loha_and_lokr_minimal_weights_are_supported(tmp_path, monkeypatch):
 def test_invalid_missing_and_escaped_paths_are_rejected(tmp_path, monkeypatch):
     root = _patch_weight_analysis_root(tmp_path, monkeypatch)
     out = _training_output(root)
-    bad_ext = out / "demo.ckpt"
-    bad_ext.write_bytes(b"not safetensors")
+    bad_ckpt = out / "demo.ckpt"
+    bad_ckpt.write_bytes(b"not valid checkpoint bytes")
+    with pytest.raises(ValueError, match="读取权重失败"):
+        weight_analysis_service.inspect_weight(str(bad_ckpt))
 
-    with pytest.raises(ValueError, match="只支持 .safetensors"):
+    bad_ext = out / "demo.txt"
+    bad_ext.write_text("not weights", encoding="utf-8")
+    with pytest.raises(ValueError, match="仅支持|只支持"):
         weight_analysis_service.inspect_weight(str(bad_ext))
 
     with pytest.raises(FileNotFoundError):

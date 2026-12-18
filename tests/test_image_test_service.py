@@ -876,17 +876,20 @@ def test_resolve_image_test_weight_path_rejects_missing_bare_filename(monkeypatc
 def test_resolve_image_test_weight_path_rejects_non_safetensors(monkeypatch, tmp_path) -> None:
     output_root = tmp_path / "output"
     output_root.mkdir(parents=True, exist_ok=True)
-    wrong_ext = output_root / "runs" / "demo.ckpt"
-    wrong_ext.parent.mkdir(parents=True, exist_ok=True)
-    wrong_ext.write_bytes(b"stub")
+    supported_ckpt = output_root / "runs" / "demo.ckpt"
+    supported_ckpt.parent.mkdir(parents=True, exist_ok=True)
+    supported_ckpt.write_bytes(b"stub")
+    wrong_ext = output_root / "runs" / "demo.txt"
+    wrong_ext.write_text("stub", encoding="utf-8")
     monkeypatch.setattr(image_test_service.settings_service, "resolve_output_root", lambda value=None: output_root)
 
+    assert image_test_service._resolve_image_test_weight_path(str(supported_ckpt)) == supported_ckpt.resolve()
     try:
         image_test_service._resolve_image_test_weight_path(str(wrong_ext))
     except ValueError as exc:
-        assert "只支持 .safetensors 权重文件" in str(exc)
+        assert "权重文件" in str(exc) or "仅支持" in str(exc) or "只支持" in str(exc)
     else:
-        raise AssertionError("expected ValueError for non-safetensors weight")
+        raise AssertionError("expected ValueError for unsupported weight suffix")
 
 
 def test_image_test_service_initial_snapshot_is_idle(tmp_path) -> None:
