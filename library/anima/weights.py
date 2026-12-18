@@ -561,9 +561,9 @@ def load_qwen3_text_encoder(
             model = transformers.Qwen3ForCausalLM(qwen_config).model
 
         # Load weights
-        if qwen3_path.endswith(".safetensors"):
-            if lora_weights is None:
-                state_dict = load_file(qwen3_path, device="cpu")
+        if lora_weights is not None:
+            if not qwen3_path.endswith(".safetensors"):
+                raise ValueError("LoRA weights merging is only supported for safetensors checkpoints")
             else:
                 state_dict = load_safetensors_with_lora(
                     model_files=qwen3_path,
@@ -574,10 +574,7 @@ def load_qwen3_text_encoder(
                     dit_weight_dtype=None,
                 )
         else:
-            assert lora_weights is None, (
-                "LoRA weights merging is only supported for safetensors checkpoints"
-            )
-            state_dict = torch.load(qwen3_path, map_location="cpu", weights_only=True)
+            state_dict = load_state_dict_from_path(qwen3_path, device="cpu")
 
         # Remove 'model.' prefix if present
         new_sd = {}
@@ -587,7 +584,20 @@ def load_qwen3_text_encoder(
             else:
                 new_sd[k] = v
 
+        allowed_missing = lambda key: key == "lm_head.weight" or key.endswith((
+            "rotary_emb.inv_freq", "original_inv_freq", "inv_freq",
+        ))
+        validate_loaded_state_dict(
+            model, new_sd, None, component=f"{model_label} text encoder", path=qwen3_path,
+            allowed_missing_fn=allowed_missing,
+            allowed_unexpected_fn=is_quant_aux_key,
+        )
         info = model.load_state_dict(new_sd, strict=False)
+        validate_loaded_state_dict(
+            model, new_sd, info, component=f"{model_label} text encoder", path=qwen3_path,
+            allowed_missing_fn=allowed_missing,
+            allowed_unexpected_fn=is_quant_aux_key,
+        )
         logger.info(f"Loaded {model_label} state dict: {info}")
 
     if tokenizer.pad_token is None:
