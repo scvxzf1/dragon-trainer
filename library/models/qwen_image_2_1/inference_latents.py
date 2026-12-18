@@ -30,14 +30,20 @@ def _read_latent(path: Path) -> tuple[torch.Tensor, dict[str, str]]:
     if not path.is_file():
         raise ValueError(f"Qwen Image 2.1 latent file does not exist: {path}")
     metadata = {}
-    if path.suffix == ".safetensors":
+    suffix = path.suffix.lower()
+    if suffix == ".safetensors":
         with safe_open(str(path), framework="pt", device="cpu") as handle:
             if "latent" not in handle.keys():
                 raise ValueError(f"Qwen Image 2.1 latent file lacks 'latent': {path}")
             latent = handle.get_tensor("latent")
             metadata = handle.metadata() or {}
-    else:
+    elif suffix in {".pt", ".pth", ".bin", ".ckpt"}:
         latent = torch.load(path, map_location="cpu", weights_only=True)
+    else:
+        raise ValueError(
+            "Qwen Image 2.1 latent files must use .safetensors, .pt, .pth, .bin, or .ckpt; "
+            f"got {path.suffix or '<no suffix>'}: {path}"
+        )
     if (not isinstance(latent, torch.Tensor) or latent.ndim != 4
             or latent.shape[:2] != (1, 64) or any(size <= 0 for size in latent.shape[-2:])):
         shape = tuple(latent.shape) if isinstance(latent, torch.Tensor) else type(latent).__name__

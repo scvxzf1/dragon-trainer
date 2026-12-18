@@ -258,8 +258,10 @@ def load_krea2_text_encoder(
 
     from library.models.component_loader_utils import (
         hf_pretrained_load_kwargs,
+        is_quant_aux_key,
         place_loaded_module,
         resolve_hf_component_dir,
+        validate_loaded_state_dict,
     )
 
     te_path = str(te_path)
@@ -327,12 +329,19 @@ def load_krea2_text_encoder(
             "expected keys under model.language_model.layers."
         )
 
+    validate_loaded_state_dict(model, new_sd, None, component="Krea-2 text encoder", path=te_path)
     info = model.load_state_dict(new_sd, strict=False)
-    n_missing = len(info.missing_keys)
-    n_unexpected = len(info.unexpected_keys)
-    # visual 权重在, 但若 config 没 visual 字段会 missing; 阶段 1 只用 LM 部分,
-    # 视觉 missing/unexpected 在容忍范围. 这里只 log 不硬断.
-    logger.info(f"Qwen3-VL state dict: missing={n_missing}, unexpected={n_unexpected}")
+    validate_loaded_state_dict(
+        model, new_sd, info, component="Krea-2 text encoder", path=te_path,
+        allowed_missing_fn=lambda key: key.startswith("model.visual.") or key.endswith((
+            "rotary_emb.inv_freq", "original_inv_freq", "lm_head.weight",
+        )),
+        allowed_unexpected_fn=lambda key: (
+            key.startswith("model.visual.")
+            or key.endswith(("rotary_emb.inv_freq", "original_inv_freq", "lm_head.weight"))
+            or is_quant_aux_key(key)
+        ),
+    )
 
     model.config.use_cache = False
     model = model.to(device, dtype=dtype).eval().requires_grad_(False)

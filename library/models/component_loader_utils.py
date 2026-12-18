@@ -120,22 +120,34 @@ def place_loaded_module(model: Any, *, device: Any, dtype: torch.dtype | None = 
     return model
 
 
-def _load_sharded_from_index(index_path: Path) -> list[Path] | None:
+def _load_sharded_from_index(index_path: Path) -> list[Path]:
     try:
         data = json.loads(index_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
+    except (OSError, ValueError, UnicodeError) as exc:
+        raise ValueError(f"Invalid checkpoint index JSON: {index_path}: {exc}") from exc
     weight_map = data.get("weight_map") if isinstance(data, dict) else None
     if not isinstance(weight_map, dict) or not weight_map:
-        return None
+        raise ValueError(f"Checkpoint index has no non-empty weight_map: {index_path}")
+    root = index_path.parent.resolve()
     seen: list[Path] = []
     seen_set: set[Path] = set()
     for shard_name in weight_map.values():
-        shard = (index_path.parent / str(shard_name)).resolve()
-        if shard not in seen_set and shard.is_file():
+        if not isinstance(shard_name, str) or not shard_name:
+            raise ValueError(f"Invalid shard path in checkpoint index {index_path}: {shard_name!r}")
+        relative = Path(shard_name)
+        if relative.is_absolute() or ".." in relative.parts:
+            raise ValueError(f"Shard path escapes checkpoint index directory: {shard_name!r}")
+        shard = (root / relative).resolve()
+        try:
+            shard.relative_to(root)
+        except ValueError as exc:
+            raise ValueError(f"Shard path escapes checkpoint index directory: {shard_name!r}") from exc
+        if shard not in seen_set:
+            if not shard.is_file():
+                raise FileNotFoundError(f"Checkpoint index references missing shard: {shard}")
             seen.append(shard)
             seen_set.add(shard)
-    return seen or None
+    return seen
 
 
 def resolve_weight_files_in_dir(path: str | Path, component: str | None = None) -> list[Path]:
@@ -148,16 +160,12 @@ def resolve_weight_files_in_dir(path: str | Path, component: str | None = None) 
         if not directory.is_dir():
             continue
         for index_file in sorted(directory.glob("*.safetensors.index.json")):
-            shards = _load_sharded_from_index(index_file)
-            if shards:
-                return shards
+            return _load_sharded_from_index(index_file)
         st_files = sorted(directory.glob("*.safetensors"))
         if st_files:
             return st_files
         for index_file in sorted(directory.glob("*.bin.index.json")):
-            shards = _load_sharded_from_index(index_file)
-            if shards:
-                return shards
+            return _load_sharded_from_index(index_file)
         for pattern in ("*.bin", "*.pt", "*.pth", "*.ckpt"):
             files = sorted(directory.glob(pattern))
             if files:
@@ -194,6 +202,70 @@ def load_state_dict_from_path(
             raise FileNotFoundError(f"No weight files found under {target}")
         state_dict: dict[str, torch.Tensor] = {}
         for shard in files:
-            state_dict.update(_load_single_weight_file(shard, device=device))
+            shard_state = _load_single_weight_file(shard, device=device)
+            duplicate_keys = state_dict.keys() & shard_state.keys()
+            if duplicate_keys:
+                raise ValueError(
+                    f"Duplicate tensor keys across checkpoint shards under {target}: "
+                    f"{sorted(duplicate_keys)[:5]}"
+                )
+            state_dict.update(shard_state)
         return state_dict
     raise FileNotFoundError(f"Model path does not exist: {target}")
+
+
+def is_quant_aux_key(key: str) -> bool:
+    """Return whether ``key`` is an explicitly recognized quantization auxiliary tensor.
+
+    These keys carry scales, packing metadata, or quantizer state rather than model
+    parameters.  The list is intentionally explicit so a misspelled model parameter
+    cannot be hidden by a broad ``quant`` substring match.
+    """
+    return (
+        key.endswith((
+            ".weight_scale", ".input_scale", ".weight_packed",
+            ".weight_zero_point", ".weight_g_idx",
+            ".weight_global_scale", ".input_global_scale",
+            "_quant_scale", "extra_quant_scale",
+        ))
+        or key.startswith("quant_state")
+        or ".quant_state" in key
+    )
+
+
+def validate_loaded_state_dict(
+    model: Any,
+    state_dict: dict[str, torch.Tensor],
+    info: Any,
+    *,
+    component: str,
+    path: str | Path,
+    allowed_missing_fn: Any = None,
+    allowed_unexpected_fn: Any = None,
+) -> None:
+    """Fail loudly on missing, unexpected, or shape-incompatible checkpoint keys."""
+    state_fn = getattr(model, "state_dict", None)
+    expected = state_fn() if callable(state_fn) else {}
+    mismatched = []
+    for key in set(expected).intersection(state_dict):
+        expected_shape = getattr(expected[key], "shape", None)
+        actual_shape = getattr(state_dict[key], "shape", None)
+        if expected_shape is not None and actual_shape is not None and tuple(expected_shape) != tuple(actual_shape):
+            mismatched.append((key, tuple(actual_shape), tuple(expected_shape)))
+    if mismatched:
+        raise ValueError(f"{component} checkpoint shape mismatch in {path}: {mismatched[:5]}")
+    if info is None:
+        missing, unexpected = [], []
+    elif isinstance(info, (tuple, list)) and len(info) == 2:
+        missing, unexpected = list(info[0]), list(info[1])
+    else:
+        missing = list(getattr(info, "missing_keys", info.get("missing_keys", []) if isinstance(info, dict) else []))
+        unexpected = list(getattr(info, "unexpected_keys", info.get("unexpected_keys", []) if isinstance(info, dict) else []))
+    allow_missing = allowed_missing_fn or (lambda _key: False)
+    allow_unexpected = allowed_unexpected_fn or (lambda _key: False)
+    missing = [key for key in missing if not allow_missing(key)]
+    unexpected = [key for key in unexpected if not allow_unexpected(key)]
+    if missing:
+        raise ValueError(f"{component} checkpoint missing required keys in {path}: {missing[:10]}")
+    if unexpected:
+        raise ValueError(f"{component} checkpoint has unknown unexpected keys in {path}: {unexpected[:10]}")
