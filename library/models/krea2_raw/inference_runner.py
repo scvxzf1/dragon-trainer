@@ -348,10 +348,10 @@ def load_krea2_dit_for_inference(
         require_krea2_checkpoint_family(network)
         network.apply_to([], dit, apply_text_encoder=False, apply_unet=True)
         info = network.load_state_dict(weights_sd, strict=False)
-        if info.unexpected_keys:
-            logger.debug(
-                "Krea-2 LoRA unexpected keys: %s...",
-                info.unexpected_keys[:5],
+        if info.missing_keys or info.unexpected_keys:
+            raise ValueError(
+                f"Krea-2 LoRA {lora_path}: state dict mismatch; "
+                f"missing keys={info.missing_keys}, unexpected keys={info.unexpected_keys}"
             )
         network.to(device, dtype=runtime_dtype)
         network.eval()

@@ -134,8 +134,8 @@ def _try_merge_unfused_lora(
         if fused_fragment not in model_key_without_weight:
             continue
 
+        found_components = []
         deltas = []
-        all_found = True
         keys_to_remove = []
         for suffix in suffixes:
             old_module = model_key_without_weight.replace(
@@ -151,8 +151,8 @@ def _try_merge_unfused_lora(
                     found_prefix = prefix
                     break
             if found_prefix is None:
-                all_found = False
-                break
+                found_components.append(None)
+                continue
 
             down = lora_sd[down_key].to(calc_device)
             up = lora_sd[up_key].to(calc_device)
@@ -161,13 +161,31 @@ def _try_merge_unfused_lora(
             scale = alpha / dim
 
             delta = multiplier * (up @ down) * scale
-            deltas.append(delta)
+            found_components.append(delta)
             keys_to_remove.extend(
                 [k for k in (down_key, up_key, alpha_key) if k in lora_weight_keys]
             )
 
-        if not all_found or not deltas:
+        if not any(delta is not None for delta in found_components):
             continue
+
+        if model_weight.ndim != 2 or model_weight.shape[0] % len(suffixes) != 0:
+            raise ValueError(
+                f"Cannot merge split LoRA into {model_key_without_weight}: expected a 2D fused weight whose output rows divide evenly across {len(suffixes)} projections, got {tuple(model_weight.shape)}"
+            )
+        slice_rows = model_weight.shape[0] // len(suffixes)
+        for index, delta in enumerate(found_components):
+            if delta is None:
+                delta = torch.zeros(
+                    (slice_rows, model_weight.shape[1]),
+                    device=calc_device,
+                    dtype=model_weight.dtype,
+                )
+            elif tuple(delta.shape) != (slice_rows, model_weight.shape[1]):
+                raise ValueError(
+                    f"Split LoRA delta shape mismatch for {model_key_without_weight} ({suffixes[index]}): expected {(slice_rows, model_weight.shape[1])}, got {tuple(delta.shape)}"
+                )
+            deltas.append(delta)
 
         for k in keys_to_remove:
             lora_weight_keys.discard(k)
@@ -351,10 +369,8 @@ def load_safetensors_with_lora(
 
     for lora_weight_keys in list_of_lora_weight_keys:
         if len(lora_weight_keys) > 0:
-            # if there are still LoRA keys left, it means they are not used in the model
-            # this is a warning, not an error
-            logger.warning(
-                f"Warning: not all LoRA keys are used: {', '.join(lora_weight_keys)}"
+            raise ValueError(
+                "Not all LoRA keys were used: " + ", ".join(sorted(lora_weight_keys))
             )
 
     return state_dict
