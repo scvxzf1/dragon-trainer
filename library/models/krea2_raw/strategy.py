@@ -259,6 +259,7 @@ def load_krea2_text_encoder(
     from library.models.component_loader_utils import (
         hf_pretrained_load_kwargs,
         is_quant_aux_key,
+        load_state_dict_from_path,
         place_loaded_module,
         resolve_hf_component_dir,
         validate_loaded_state_dict,
@@ -309,7 +310,7 @@ def load_krea2_text_encoder(
     )
     model = transformers.Qwen3VLForConditionalGeneration(config)
 
-    state_dict = load_safetensors(te_path, device="cpu")
+    state_dict = load_state_dict_from_path(te_path, device="cpu")
     # 单文件权重 key 形如 "model.language_model.*", "model.visual.*";
     # Qwen3VLForConditionalGeneration 的 state_dict key 形如 "model.language_model.*"
     # ( transformers 会给顶层 model. 前缀 ). 去掉可能的 "model." 重复或保留.
@@ -334,11 +335,11 @@ def load_krea2_text_encoder(
     validate_loaded_state_dict(
         model, new_sd, info, component="Krea-2 text encoder", path=te_path,
         allowed_missing_fn=lambda key: key.startswith("model.visual.") or key.endswith((
-            "rotary_emb.inv_freq", "original_inv_freq", "lm_head.weight",
+            "rotary_emb.inv_freq", "original_inv_freq", "inv_freq", "lm_head.weight",
         )),
         allowed_unexpected_fn=lambda key: (
             key.startswith("model.visual.")
-            or key.endswith(("rotary_emb.inv_freq", "original_inv_freq", "lm_head.weight"))
+            or key.endswith(("rotary_emb.inv_freq", "original_inv_freq", "inv_freq", "lm_head.weight"))
             or is_quant_aux_key(key)
         ),
     )
