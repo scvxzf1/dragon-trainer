@@ -414,16 +414,34 @@ def _count_source_images(
 
 def _dataset_num_repeats(cfg: dict[str, Any]) -> int:
     dataset_config = cfg.get("dataset_config")
-    if dataset_config:
-        path = _safe_resolve(_normalize_config_rel_path(str(dataset_config)))
-        if path is not None and path.exists():
-            try:
-                data = toml.loads(path.read_text(encoding="utf-8"))
-                repeats = []
-                for dataset in data.get("datasets") or []:
-                    for subset in dataset.get("subsets") or []:
-                        repeats.append(_positive_int(subset.get("num_repeats"), 1))
-                return max(1, sum(repeats) or 1)
-            except Exception:
-                return 1
-    return 1
+    if not dataset_config:
+        return 1
+    normalized = _normalize_config_rel_path(str(dataset_config))
+    path = _safe_resolve(normalized)
+    if path is None:
+        raise ValueError(f"数据集配置路径不合法: {dataset_config}")
+    try:
+        data = toml.loads(path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise ValueError(f"无法读取数据集配置 {path}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError(f"数据集配置顶层必须是对象: {path}")
+    datasets = data.get("datasets")
+    if not isinstance(datasets, list) or not datasets:
+        raise ValueError(f"数据集配置 datasets 不能为空: {path}")
+    repeats: list[int] = []
+    for dataset_index, dataset in enumerate(datasets):
+        if not isinstance(dataset, dict):
+            raise ValueError(f"数据集配置 datasets[{dataset_index}] 必须是对象: {path}")
+        subsets = dataset.get("subsets")
+        if not isinstance(subsets, list) or not subsets:
+            raise ValueError(
+                f"数据集配置 datasets[{dataset_index}].subsets 不能为空: {path}"
+            )
+        for subset_index, subset in enumerate(subsets):
+            if not isinstance(subset, dict):
+                raise ValueError(
+                    f"数据集配置 datasets[{dataset_index}].subsets[{subset_index}] 必须是对象: {path}"
+                )
+            repeats.append(_positive_int(subset.get("num_repeats"), 1))
+    return max(1, sum(repeats) or 1)

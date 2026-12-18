@@ -439,8 +439,10 @@ def save_dataset_preset(
     if preserve_existing_stage and path.exists():
         try:
             existing_stage = _stage_schedule_fields_from_dataset_data(toml.loads(path.read_text(encoding="utf-8")))
-        except Exception:
-            existing_stage = {}
+        except Exception as exc:
+            raise ValueError(
+                f"无法读取已有数据集预设 {path}，已拒绝覆盖: {exc}"
+            ) from exc
     if stage_schedule_enabled is not None:
         cfg["stage_schedule_enabled"] = bool(stage_schedule_enabled)
     elif "stage_schedule_enabled" in existing_stage:
@@ -511,6 +513,13 @@ def import_dataset_preset(
 ) -> dict[str, Any]:
     _sync_from_facade()
     stem = _safe_file_stem(name)
+    target = _normalize_dataset_preset_path(
+        f"configs/datasets/{stem}.toml", must_exist=False
+    )
+    if not overwrite:
+        target_path = _safe_resolve(target)
+        if target_path is not None and target_path.exists():
+            raise ValueError("数据集预设已存在，请换一个名称")
     text = str(content or "")
     try:
         data = toml.loads(text)

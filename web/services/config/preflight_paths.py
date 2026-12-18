@@ -20,6 +20,7 @@ from web.services.config.preflight_runtime import (
     load_merged_config,
     resolve_output_root,
 )
+from web.services.model_config_service import ModelConfigFileError
 
 
 def _blank_model_path(value: Any) -> bool:
@@ -56,8 +57,14 @@ def _global_model_path_defaults(fallback: dict[str, Any]) -> dict[str, str]:
     if settings_file.exists():
         try:
             raw = toml.loads(settings_file.read_text(encoding="utf-8"))
-        except toml.TomlDecodeError:
-            raw = {}
+        except (toml.TomlDecodeError, OSError, UnicodeError) as exc:
+            raise ModelConfigFileError(
+                f"无法读取全局设置文件 {settings_file}: {exc}"
+            ) from exc
+        if not isinstance(raw, dict):
+            raise ModelConfigFileError(
+                f"全局设置 TOML 顶层必须是对象: {settings_file}"
+            )
         section = raw.get("global") if isinstance(raw, dict) else {}
         if isinstance(section, dict):
             for key in GLOBAL_MODEL_PATH_KEYS:

@@ -18,6 +18,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+import toml
+
 from library.config.normalize import parse_bool
 from library.models.family_registry import normalize_registered_family
 from web.services.config.preflight_tasks import task_check_config, training_task_summary
@@ -183,6 +185,50 @@ def _preflight_subset_image_dir(
     return _dataset_path_value(image_dir, cfg)
 
 
+def _validate_external_dataset_config(path: Path, add) -> bool:
+    """Validate the external dataset TOML before it suppresses inline checks."""
+    try:
+        data = toml.loads(path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        add("error", "dataset_config", f"数据集配置无法解析: {exc}", path)
+        return False
+    if not isinstance(data, dict):
+        add("error", "dataset_config", "数据集配置顶层必须是对象", path)
+        return False
+    datasets = data.get("datasets")
+    if not isinstance(datasets, list) or not datasets:
+        add("error", "dataset_config", "数据集配置 datasets 必须是非空列表", path)
+        return False
+    for dataset_index, dataset in enumerate(datasets):
+        if not isinstance(dataset, dict):
+            add(
+                "error",
+                "dataset_config",
+                f"数据集配置 datasets[{dataset_index}] 必须是对象",
+                path,
+            )
+            return False
+        subsets = dataset.get("subsets")
+        if not isinstance(subsets, list) or not subsets:
+            add(
+                "error",
+                "dataset_config",
+                f"数据集配置 datasets[{dataset_index}].subsets 必须是非空列表",
+                path,
+            )
+            return False
+        for subset_index, subset in enumerate(subsets):
+            if not isinstance(subset, dict):
+                add(
+                    "error",
+                    "dataset_config",
+                    f"数据集配置 datasets[{dataset_index}].subsets[{subset_index}] 必须是对象",
+                    path,
+                )
+                return False
+    return True
+
+
 def _check_dataset_image_dirs(cfg: dict, add, *, runtime_config: bool = False) -> None:
     """确认训练/预处理图片目录存在且非空。
 
@@ -211,6 +257,7 @@ def _check_dataset_image_dirs(cfg: dict, add, *, runtime_config: bool = False) -
             _dataset_path_value(dataset_config, cfg)
         )
         if resolved_dataset_config.exists():
+            _validate_external_dataset_config(resolved_dataset_config, add)
             return
 
     raw_dirs: list[str] = []
@@ -290,7 +337,11 @@ def preflight_training_config(
     from web.services.training.extra_args import merge_training_extra_args
 
     cfg = merge_training_extra_args(cfg, extra_args)
-    cfg = merge_stage_schedule_from_dataset_config(cfg)
+    dataset_stage_merge_error: ValueError | None = None
+    try:
+        cfg = merge_stage_schedule_from_dataset_config(cfg)
+    except ValueError as exc:
+        dataset_stage_merge_error = exc
     checks: list[dict[str, str]] = []
     errors: list[dict[str, str]] = []
     warnings: list[dict[str, str]] = []
@@ -560,7 +611,17 @@ def preflight_training_config(
 
     if "output_name" in cfg and _is_blank_output_name(cfg.get("output_name")):
         add("error", "output_name", "输出名称未填写")
-    dataset_rows = _dataset_rows_for_estimate(cfg)
+    if dataset_stage_merge_error is not None:
+        add(
+            "error",
+            "dataset_config",
+            str(dataset_stage_merge_error),
+        )
+    try:
+        dataset_rows = _dataset_rows_for_estimate(cfg)
+    except (ValueError, OSError) as exc:
+        dataset_rows = []
+        add("error", "dataset_config", f"数据集配置校验失败: {exc}")
     _check_core_training_semantics(cfg, add, dataset_rows=dataset_rows)
     task_cfg = task_check_config(cfg, _dataset_config_path_from_cfg(cfg), add)
     _check_checkpointing_config(

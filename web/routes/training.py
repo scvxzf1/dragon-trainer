@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 
 from urllib.parse import quote
 
@@ -79,10 +80,30 @@ async def handle_distributed_diagnosis(request: web.Request) -> web.Response:
 
     from web.services.training.distributed import diagnose_distributed_training
 
-    try:
-        data = await request.json()
-    except Exception:
+    body = await request.read()
+    if not body.strip():
         data = {}
+    else:
+        try:
+            data = json.loads(body)
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            return web.json_response(
+                {
+                    "ok": False,
+                    "error": f"请求体必须是有效 JSON: {exc}",
+                    "code": "invalid_json",
+                },
+                status=400,
+            )
+        if not isinstance(data, dict):
+            return web.json_response(
+                {
+                    "ok": False,
+                    "error": "请求体 JSON 顶层必须是对象",
+                    "code": "invalid_request",
+                },
+                status=400,
+            )
     variant = data.get("variant", "lora")
     preset = data.get("preset", "default")
     methods_subdir = data.get("methods_subdir", "gui-methods")
