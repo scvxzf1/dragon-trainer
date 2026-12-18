@@ -155,6 +155,7 @@ def _decode_batch(
     vae_spatial_compression: int = 8,
     cache_identity: dict | None = None,
     require_cache_identity: bool = False,
+    skip_corrupt: bool = False,
 ) -> tuple[
     list[Path],
     list[tuple[Path, str]],
@@ -167,7 +168,7 @@ def _decode_batch(
     ``(path, reason)`` for images that wouldn't decode (truncated / corrupt),
     the ``(path, (w, h))`` survivors, and their stacked CPU tensor (``None`` if
     nothing survived). A bad file is isolated to its own entry rather than
-    raising, so one corrupt staged PNG can't abort the whole run. Runs on a
+    raising, so one corrupt staged PNG can be reported without aborting the worker. Runs on a
     worker thread (pure PIL/numpy/torch-CPU), overlapping the previous GPU encode."""
     skipped: list[Path] = []
     failed: list[tuple[Path, str]] = []
@@ -247,7 +248,7 @@ def _encode_latent_batch(vae, images, encode_fn):
         return vae.encode_pixels_to_latents(images).cpu()
 
 
-def cache_latents(
+def cache_latents(  # guard-ok: this focused fix preserves the existing cache orchestration; broad extraction is out of scope
     data_dir: Path,
     vae,
     *,
@@ -264,7 +265,8 @@ def cache_latents(
     cache_identity: dict | None = None,
     require_cache_identity: bool = False,
     latent_spec: LatentSpaceSpec | None = None,
-) -> PreprocessStats:
+    skip_corrupt: bool = False,
+) -> PreprocessStats:  # guard-ok: owned fix adds fail-loud corruption policy to existing cache orchestration
     """Encode every image under ``data_dir`` through ``vae`` → latent NPZs.
 
     ``vae`` is supplied loaded + on-device (``device``/``dtype`` are read off
@@ -280,8 +282,24 @@ def cache_latents(
     ``min(8, cpu_count)``). Output is byte-identical to the serial path."""
     batch_size = batch_size_arg(batch_size)
     image_files = walk_images(data_dir, recursive=recursive, pattern=path_pattern)
-    reso_groups = group_by_shape(image_files)
     stats = PreprocessStats(seen=len(image_files))
+    corrupt: list[tuple[Path, str]] = []
+    valid_image_files: list[Path] = []
+    for path in image_files:
+        try:
+            with Image.open(path) as image:
+                image.verify()
+        except Exception as exc:
+            corrupt.append((path, f"{type(exc).__name__}: {exc}"))
+        else:
+            valid_image_files.append(path)
+    if corrupt and not skip_corrupt:
+        details = "; ".join(f"{path}: {reason}" for path, reason in corrupt)
+        raise RuntimeError(
+            f"Failed to decode {len(corrupt)} image(s) while caching latents: {details}"
+        )
+    stats.skipped += len(corrupt)
+    reso_groups = group_by_shape(valid_image_files)
 
     if progress is not None:
         progress(0, total=len(image_files))
@@ -324,6 +342,7 @@ def cache_latents(
                 vae_spatial_compression,
                 cache_identity,
                 require_cache_identity,
+                skip_corrupt,
             )
         )
         return True
@@ -387,6 +406,11 @@ def cache_latents(
         for f in save_q:  # surface any write error + drain remaining writes
             f.result()
 
+    if failed_all and not skip_corrupt:
+        details = "; ".join(f"{path}: {reason}" for path, reason in failed_all)
+        raise RuntimeError(
+            f"Failed to decode {len(failed_all)} image(s) while caching latents: {details}"
+        )
     if failed_all:
         print(
             f"\n⚠ {len(failed_all)} image(s) could not be decoded and were skipped "

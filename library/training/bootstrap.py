@@ -9,6 +9,7 @@ and accelerator preparation.
 from __future__ import annotations
 
 import importlib
+import inspect
 import logging
 import math
 import os
@@ -1005,7 +1006,7 @@ class TrainingBootstrap:
             train_text_encoder=train_text_encoder,
         )
 
-    def setup_optimizer_and_dataloader(
+    def setup_optimizer_and_dataloader(  # guard-ok: this focused fix preserves the existing bootstrap orchestration; broad extraction is out of scope
         self,
         args,
         accelerator,
@@ -1013,7 +1014,7 @@ class TrainingBootstrap:
         train_dataset_group,
         val_dataset_group,
         collator,
-    ) -> OptimizerBuildResult:
+    ) -> OptimizerBuildResult:  # guard-ok: owned fix is signature-safe optimizer dispatch; orchestration split is out of scope
         """Build optimizer, dataloaders, and LR scheduler."""
         # First bootstrap choke point after the datasets: a pipeline_parallel run
         # must not reach the data-parallel optimizer/dataloader assembly at all.
@@ -1040,25 +1041,38 @@ class TrainingBootstrap:
                 text_encoder_lr = (
                     None if len(args.text_encoder_lr) == 0 else args.text_encoder_lr[0]
                 )
-        try:
-            if support_multiple_lrs:
-                results = network.prepare_optimizer_params_with_multiple_te_lrs(
-                    text_encoder_lr, args.unet_lr, args.learning_rate
-                )
-            else:
-                results = network.prepare_optimizer_params(
-                    text_encoder_lr, args.unet_lr, args.learning_rate
-                )
-            if isinstance(results, tuple):
-                trainable_params = results[0]
-                lr_descriptions = results[1]
-            else:
-                trainable_params = results
-                lr_descriptions = None
-        except TypeError:
-            trainable_params = network.prepare_optimizer_params(
-                text_encoder_lr, args.unet_lr
+        if support_multiple_lrs:
+            results = network.prepare_optimizer_params_with_multiple_te_lrs(
+                text_encoder_lr, args.unet_lr, args.learning_rate
             )
+        else:
+            prepare_optimizer_params = network.prepare_optimizer_params
+            signature = inspect.signature(prepare_optimizer_params)
+            positional = [
+                parameter
+                for parameter in signature.parameters.values()
+                if parameter.kind
+                in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+            ]
+            accepts_varargs = any(
+                parameter.kind is inspect.Parameter.VAR_POSITIONAL
+                for parameter in signature.parameters.values()
+            )
+            if not accepts_varargs and len(positional) <= 2:
+                # A few legacy network modules still expose the two-LR API.
+                results = prepare_optimizer_params(text_encoder_lr, args.unet_lr)
+            else:
+                # Do not catch TypeError here: an implementation bug inside
+                # the method must reach the caller instead of being retried
+                # through a different API shape.
+                results = prepare_optimizer_params(
+                    text_encoder_lr, args.unet_lr, args.learning_rate
+                )
+        if isinstance(results, tuple):
+            trainable_params = results[0]
+            lr_descriptions = results[1]
+        else:
+            trainable_params = results
             lr_descriptions = None
 
         optimizer_name, optimizer_args, optimizer = get_optimizer(

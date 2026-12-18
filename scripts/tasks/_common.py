@@ -134,20 +134,22 @@ def _path_overrides() -> dict:
         runtime_path = Path(runtime_config)
         if not runtime_path.is_absolute():
             runtime_path = (ROOT / runtime_path).resolve()
-        try:
-            if runtime_path.exists():
+        if runtime_path.exists():
+            try:
                 data = _load_toml_file(runtime_path)
-                overrides = {
-                    k: v
-                    for k, v in data.items()
-                    if k not in {"general", "datasets"}
-                    and not isinstance(v, (dict, list))
-                }
-                _PATH_OVERRIDES_CACHE = overrides
-                _PATH_OVERRIDES_CACHE_KEY = cache_key
-                return overrides
-        except Exception as e:  # noqa: BLE001 — fall back silently to defaults
-            print(f"warn: could not read runtime config overrides: {e}", file=sys.stderr)
+            except Exception as exc:
+                raise RuntimeError(
+                    f"could not read ANIMA_RUNTIME_CONFIG {runtime_path}: {exc}"
+                ) from exc
+            overrides = {
+                k: v
+                for k, v in data.items()
+                if k not in {"general", "datasets"}
+                and not isinstance(v, (dict, list))
+            }
+            _PATH_OVERRIDES_CACHE = overrides
+            _PATH_OVERRIDES_CACHE_KEY = cache_key
+            return overrides
     sys.path.insert(0, str(ROOT))
     try:
         from library.config.io import load_path_overrides

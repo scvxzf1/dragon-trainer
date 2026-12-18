@@ -20,7 +20,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--model_family", default="anima", help="Registered model family (anima, krea2_raw, z_image, qwen_image_2_1, moss_image)")
     parser.add_argument("--vram_gb", type=float, default=None, help="Total GPU VRAM in GiB (auto-detects local CUDA GPU 0 if omitted)")
-    parser.add_argument("--sm", default=None, help="GPU compute capability, e.g. 8.6 or 7.0 (auto-detects or defaults to 8.6)")
+    parser.add_argument("--sm", default=None, help="GPU compute capability, e.g. 8.6 or 7.0 (auto-detects when a local CUDA device is available)")
     parser.add_argument("--resolution", type=int, default=1024, help="Target training bucket resolution (default 1024)")
     parser.add_argument("--batch_size", type=int, default=1, help="Micro-batch size (default 1)")
     parser.add_argument("--lora_rank", type=int, default=16, help="LoRA rank/network_dim (default 16)")
@@ -67,7 +67,9 @@ def main(argv: list[str] | None = None) -> int:
                 parser.error("--vram_gb is required when no local CUDA device is available")
             vram_gib = detected["vram_gib"]
         if sm is None:
-            sm = detected["sm"] if detected is not None else (8, 6)
+            if detected is None:
+                parser.error("--sm is required when local CUDA capability detection is unavailable")
+            sm = detected["sm"]
 
     plan = plan_vram_profiles(
         model_family=args.model_family,

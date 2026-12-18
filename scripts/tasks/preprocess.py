@@ -390,17 +390,21 @@ def _diff_output_preservation_args(explicit_args: list[str]) -> list[str]:
 
 def _dataset_rows(dataset_config: Any, overrides: dict[str, Any] | None = None) -> list[dict[str, Any]]:
     overrides = overrides or {}
+    explicit = dataset_config not in (None, "")
     path = _resolve_project_path(dataset_config)
     if path is None or not path.is_file():
+        if explicit:
+            raise FileNotFoundError(f"dataset_config does not exist: {path or dataset_config}")
         return []
     try:
         data = _load_toml_file(path)
-    except Exception as e:  # noqa: BLE001
-        print(f"warn: could not read dataset_config for preprocess rows: {e}")
-        return []
-    datasets = data.get("datasets") or []
+    except Exception as exc:  # noqa: BLE001
+        raise RuntimeError(f"could not parse dataset_config {path}: {exc}") from exc
+    datasets = data.get("datasets")
     if not isinstance(datasets, list):
-        return []
+        raise TypeError(f"dataset_config.datasets must be a list in {path}")
+    if not datasets:
+        raise ValueError(f"dataset_config contains no datasets: {path}")
     general = data.get("general") if isinstance(data.get("general"), dict) else {}
     general_caption_extension = str(general.get("caption_extension") or "").strip()
     general_prefer_json = _optional_bool(
@@ -496,19 +500,27 @@ def _dataset_rows(dataset_config: Any, overrides: dict[str, Any] | None = None) 
             elif "keep_tokens_separator" in general:
                 row["keep_tokens_separator"] = general_keep_tokens_separator
             rows.append(row)
+    if not rows:
+        raise ValueError(f"dataset_config contains no valid dataset subsets: {path}")
     return rows
 
 
 def _first_dataset_settings(dataset_config: Any) -> dict[str, Any]:
+    explicit = dataset_config not in (None, "")
     path = _resolve_project_path(dataset_config)
     if path is None or not path.is_file():
+        if explicit:
+            raise FileNotFoundError(f"dataset_config does not exist: {path or dataset_config}")
         return {}
     try:
         data = _load_toml_file(path)
-    except Exception as e:  # noqa: BLE001
-        print(f"warn: could not read dataset_config for resize settings: {e}")
-        return {}
-    datasets = data.get("datasets") or []
+    except Exception as exc:  # noqa: BLE001
+        raise RuntimeError(f"could not parse dataset_config {path}: {exc}") from exc
+    datasets = data.get("datasets")
+    if not isinstance(datasets, list):
+        raise TypeError(f"dataset_config.datasets must be a list in {path}")
+    if not datasets:
+        raise ValueError(f"dataset_config contains no datasets: {path}")
     first = datasets[0] if datasets and isinstance(datasets[0], dict) else {}
     if not isinstance(first, dict):
         return {}
@@ -522,9 +534,15 @@ def _preprocess_rows() -> list[dict[str, Any]]:
     from ._common import _path_overrides  # local import: avoids unused circular
 
     overrides = _path_overrides()
-    rows = _dataset_rows(overrides.get("dataset_config"), overrides)
+    dataset_config = overrides.get("dataset_config")
+    rows = _dataset_rows(dataset_config, overrides)
     if rows:
         return rows
+    if dataset_config not in (None, ""):
+        raise ValueError(
+            f"dataset_config contains no valid dataset subsets: "
+            f"{_resolve_project_path(dataset_config)}"
+        )
     return [
         {
             **dict(overrides),
@@ -548,7 +566,7 @@ def _resize_bucket_args(settings: dict[str, Any] | None = None) -> list[str]:
     overrides = _path_overrides()
     if settings is None:
         settings = dict(overrides)
-        rows = _preprocess_rows()
+        rows = _dataset_rows(overrides.get("dataset_config"), overrides)
         if rows:
             settings.update(rows[0])
         settings.update(_first_dataset_settings(overrides.get("dataset_config")))
