@@ -3,12 +3,13 @@
 状态：索引
 适用版本：当前文档树
 
-这里只保留活跃或半活跃的探索与验收提案（共 18 篇）。已经落地收口、已被替代或服务历史阶段合并的提案统一迁入历史归档区，完整归档清单见 [../archive-index.md](../archive-index.md) 与 [_archive/docs/proposal/README.md](../../_archive/docs/proposal/README.md)。
+这里只保留活跃或半活跃的探索与验收提案（共 19 篇）。已经落地收口、已被替代或服务历史阶段合并的提案统一迁入历史归档区，完整归档清单见 [../archive-index.md](../archive-index.md) 与 [_archive/docs/proposal/README.md](../../_archive/docs/proposal/README.md)。
 
 ## 活跃或半活跃提案
 
 | 文档 | 状态 | 说明 |
 | --- | --- | --- |
+| [jetfire-int8-dataflow-survey.md](jetfire-int8-dataflow-survey.md) | 调研与静态方案提案（纯 CPU 验证） | 调研 `Jetfire-INT8Training`、`linghe`、`COAT`、`HALO` 源码，给出 5 族静态 Roofline/HBM 量化表与冻结底座+LoRA `PreQuantizedBlockInt8` 原型验证 |
 | [block_swap_macro_pipeline_plan.md](block_swap_macro_pipeline_plan.md) | 半活跃 / P0'–P2 四族已收口 | Block Swap 宏观流水线 P0'–P3 开发计划：`slab` 恢复、`--block_swap_auto` 四族水位调优与 1 Byte 编码地板已收口；仅剩 NF8 选择性接入与 P3 后续子项待定 |
 | [training_help_refactor_plan_20261005.md](training_help_refactor_plan_20261005.md) | 活跃提案 / P0–P2、P4–P5 完成，P3 交互待实施 | Next 训练配置字段帮助的内容契约、建议优先展示、默认恢复与分阶段验收计划 |
 | [qwen_image_2_1_90hx_optimization_20260927.md](qwen_image_2_1_90hx_optimization_20260927.md) | 半活跃（方案 1、3 已集成，方案 2、4 未实施） | Qwen 2.1 / CMP 90HX INT8 换层热测、32-head 与 GPU wait 证据修正、PCIe 传输预算及结构性优化排序 |
