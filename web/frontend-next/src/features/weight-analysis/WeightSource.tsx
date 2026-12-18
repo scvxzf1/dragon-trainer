@@ -70,7 +70,9 @@ export function WeightSource({ label, source, candidates, truncated, onChange }:
 
   function acceptFile(file?: File) {
     if (!file) return;
-    const message = !file.name.toLowerCase().endsWith(".safetensors") ? "只支持 .safetensors 文件"
+    const supportedExtensions = [".safetensors", ".pt", ".pth", ".bin", ".ckpt"];
+    const extension = file.name.toLowerCase().match(/\.[^.]+$/)?.[0] || "（无扩展名）";
+    const message = !supportedExtensions.includes(extension) ? `不支持扩展名 ${extension}；允许格式：${supportedExtensions.join("、")}`
       : file.size > 512 * 1024 * 1024 ? "文件超过 512 MiB，无法上传分析" : "";
     const next = { path: message ? "" : file.name, file: message ? null : file };
     setRejected(message ? { source: next, message } : undefined);
@@ -96,8 +98,8 @@ export function WeightSource({ label, source, candidates, truncated, onChange }:
     </div>
     <div className="weight-source-path"><input aria-label={`${label}路径`} value={source.path} onChange={event => onChange({ path: event.target.value, file: null })} placeholder="或输入服务端权重路径" />{source.path && <button type="button" className="weight-source-clear" title={`清除${label}`} aria-label={`清除${label}`} onClick={() => onChange({ path: "", file: null })}><X size={15} /></button>}</div>
     <div className={`weight-upload${dragging ? " is-dragging" : ""}`} onDragOver={(event) => { event.preventDefault(); setDragging(true); }} onDragLeave={() => setDragging(false)} onDrop={(event) => { event.preventDefault(); setDragging(false); acceptFile(event.dataTransfer.files[0]); }}>
-      <input ref={input} className="weight-file-input" type="file" accept=".safetensors" aria-label={`上传${label}文件`} tabIndex={-1} onChange={(event) => { acceptFile(event.target.files?.[0]); event.target.value = ""; }} />
-      <button type="button" title="选择或拖入 .safetensors 文件" onClick={() => input.current?.click()}><FileUp size={16} />选择本地文件</button>
+      <input ref={input} className="weight-file-input" type="file" accept=".safetensors,.pt,.pth,.bin,.ckpt" aria-label={`上传${label}文件`} tabIndex={-1} onChange={(event) => { acceptFile(event.target.files?.[0]); event.target.value = ""; }} />
+      <button type="button" title="选择或拖入 .safetensors、.pt、.pth、.bin 或 .ckpt 文件" onClick={() => input.current?.click()}><FileUp size={16} />选择本地文件</button>
     </div>
     {rejected?.source === source && <p role="alert" className="tool-error">{rejected.message}</p>}
   </div>;
