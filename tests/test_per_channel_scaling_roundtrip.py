@@ -22,6 +22,7 @@ Coverage:
 from __future__ import annotations
 
 import torch
+import pytest
 
 from networks.lora_anima.loading import _refuse_unfused_attn_lora_keys
 from networks.lora_modules.base import BaseLoRAModule
@@ -104,9 +105,8 @@ def test_refuse_picks_first_inv_scale_for_fused():
         ), "refuse left an orphan per-component inv_scale"
 
 
-def test_refuse_warns_on_partial_inv_scale(caplog):
-    """Mixing channel-scaled + non-channel-scaled per-component LoRAs is
-    indeterminate on the fused runtime — log + drop, don't crash."""
+def test_refuse_rejects_partial_inv_scale():
+    """Partial channel scaling cannot be represented by one fused module."""
     in_dim = 32
     rank = 4
     out_per = 8
@@ -121,12 +121,22 @@ def test_refuse_warns_on_partial_inv_scale(caplog):
     # Only q has inv_scale — partial set.
     sd["lora_unet_blocks_0_self_attn_q_proj.inv_scale"] = torch.rand(in_dim)
 
-    with caplog.at_level("WARNING"):
+    with pytest.raises(ValueError, match="partial inv_scale"):
         _refuse_unfused_attn_lora_keys(sd)
 
-    fused = "lora_unet_blocks_0_self_attn_qkv_proj"
-    assert f"{fused}.inv_scale" not in sd
-    assert any("partial inv_scale" in r.message for r in caplog.records)
+
+def test_refuse_rejects_partial_dora_magnitude():
+    rank = 2
+    sd = {}
+    for letter in ("q", "k", "v"):
+        prefix = f"lora_unet_blocks_0_self_attn_{letter}_proj"
+        sd[f"{prefix}.lora_down.weight"] = torch.randn(rank, 8)
+        sd[f"{prefix}.lora_up.weight"] = torch.randn(4, rank)
+        sd[f"{prefix}.alpha"] = torch.tensor(float(rank))
+    sd["lora_unet_blocks_0_self_attn_q_proj.magnitude"] = torch.ones(4)
+
+    with pytest.raises(ValueError, match="partial DoRA magnitude"):
+        _refuse_unfused_attn_lora_keys(sd)
 
 
 def test_end_to_end_roundtrip_preserves_forward():

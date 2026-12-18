@@ -141,7 +141,7 @@ def test_expands_resized_image_template_to_source_dir(tmp_path: Path) -> None:
     assert "可用" in checks[0]["message"]
 
 
-def test_existing_external_dataset_config_ignores_inline_datasets(tmp_path: Path) -> None:
+def test_existing_external_dataset_config_must_have_valid_datasets(tmp_path: Path) -> None:
     dataset_config = tmp_path / "dataset.toml"
     dataset_config.write_text("", encoding="utf-8")
     cfg = {
@@ -149,7 +149,9 @@ def test_existing_external_dataset_config_ignores_inline_datasets(tmp_path: Path
         "datasets": [{"subsets": [{"image_dir": str(tmp_path / "stale-inline")}]}],
     }
 
-    assert _run(cfg) == []
+    checks = _run(cfg)
+    assert _levels(checks) == ["error"]
+    assert all(item["key"] == "dataset_config" for item in checks)
 
 
 def test_prefers_subset_custom_source_dir(tmp_path: Path) -> None:
@@ -222,4 +224,6 @@ def test_existing_relative_dataset_config_resolves_against_project_root(
         "datasets": [{"subsets": [{"image_dir": "{resized_image_dir}"}]}],
     }
 
-    assert _run(cfg) == []
+    checks = _run(cfg)
+    assert _levels(checks) == ["error"]
+    assert all(item["key"] == "dataset_config" for item in checks)

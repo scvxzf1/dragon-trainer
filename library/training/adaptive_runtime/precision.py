@@ -246,12 +246,19 @@ def resolve_adaptive_precision(args, *, get_capability=None) -> str:
             if not torch.cuda.is_available():
                 capability = None
             else:
-                capability = torch.cuda.get_device_capability()
+                try:
+                    capability = torch.cuda.get_device_capability()
+                except Exception as exc:
+                    raise RuntimeError(
+                        "Unable to determine CUDA compute capability for adaptive precision"
+                    ) from exc
         elif callable(capability):
             try:
                 capability = capability()
-            except Exception:
-                capability = None
+            except Exception as exc:
+                raise RuntimeError(
+                    "Unable to determine CUDA compute capability for adaptive precision"
+                ) from exc
         if capability is None:
             mixed = str(getattr(args, "mixed_precision", "bf16") or "bf16").strip().lower()
             candidate = {"bf16": "bf16", "fp16": "fp16", "no": "fp32"}.get(mixed, "fp32")

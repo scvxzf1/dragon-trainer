@@ -20,7 +20,7 @@ def _check_output_dir_history_reuse(cfg: dict[str, Any], add) -> None:
     if not _is_web_runtime_training_output_dir(output_dir):
         return
 
-    matches = _history_training_tasks_for_output_dir(output_dir)
+    matches = _history_training_tasks_for_output_dir(output_dir, add)
     if not matches:
         return
     labels = "、".join(_history_output_match_label(item) for item in matches[:3])
@@ -44,7 +44,7 @@ def _is_web_runtime_training_output_dir(path: Path) -> bool:
     run_dir = path.parent
     return _has_web_runtime_dirs(run_dir) or (run_dir / "config.runtime.toml").is_file()
 
-def _history_training_tasks_for_output_dir(output_dir: Path) -> list[dict[str, Any]]:
+def _history_training_tasks_for_output_dir(output_dir: Path, add=None) -> list[dict[str, Any]]:
     history_root = CONFIGS_DIR / "web-training-history"
     if not history_root.is_dir():
         return []
@@ -54,7 +54,13 @@ def _history_training_tasks_for_output_dir(output_dir: Path) -> list[dict[str, A
         target = output_dir
     matches: list[dict[str, Any]] = []
     for meta_path in sorted(history_root.glob("*/meta.json")):
-        task = _read_history_meta_for_output_reuse(meta_path)
+        try:
+            task = _read_history_meta_for_output_reuse(meta_path)
+        except ValueError as exc:
+            if add is None:
+                raise
+            add("error", "history", str(exc), meta_path)
+            continue
         if not task or str(task.get("job") or "") != "training":
             continue
         if _history_task_reuses_output_dir(task, target):
@@ -64,9 +70,11 @@ def _history_training_tasks_for_output_dir(output_dir: Path) -> list[dict[str, A
 def _read_history_meta_for_output_reuse(path: Path) -> dict[str, Any]:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
-        return {}
-    return data if isinstance(data, dict) else {}
+    except Exception as exc:
+        raise ValueError(f"历史训练元数据无法读取，已阻止 output_dir 复用检查: {path}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError(f"历史训练元数据顶层必须是对象，已阻止 output_dir 复用检查: {path}")
+    return data
 
 def _history_task_reuses_output_dir(task: dict[str, Any], target: Path) -> bool:
     for candidate in _history_task_output_candidates(task):

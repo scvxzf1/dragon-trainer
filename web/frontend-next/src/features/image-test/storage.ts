@@ -34,18 +34,9 @@ export const IMAGE_TEST_RUNTIME_DTYPES = ["bf16", "fp16", "fp32"] as const;
 const stringFields = (Object.keys(IMAGE_TEST_DEFAULT_DRAFT) as (keyof ImageTestDraft)[])
   .filter((key): key is ImageTestStringField => key !== "reference_images");
 export const IMAGE_TEST_CONFIG_FIELDS: ImageTestStringField[] = [
-  "width", "height", "infer_steps", "guidance_scale", "sampler", "attn_mode", "runtime_dtype",
+  "width", "height", "infer_steps", "guidance_scale", "sampler", "attn_mode", "runtime_dtype", "text_encoder_dtype",
   "qwen_image_2_1_task", "moss_te_quantization",
 ];
-const optionValues: Partial<Record<ImageTestStringField, readonly string[]>> = {
-  sampler: ["euler", "er_sde", "lcm"],
-  attn_mode: ["flash", "torch", "sdpa", "sageattn", "flex", "xformers"],
-  runtime_dtype: IMAGE_TEST_RUNTIME_DTYPES,
-  text_encoder_dtype: ["same", "bf16", "fp16", "fp32"],
-  qwen_image_2_1_task: ["t2i", "edit"],
-  moss_te_quantization: ["nf4", "bf16", "auto"],
-};
-
 export type ImageTestStoredState = {
   file_path: string;
   preset: string;
@@ -72,7 +63,6 @@ export function readImageTestState(): ImageTestStoredState {
       for (const key of stringFields) {
         const entry = fields[key];
         if (typeof entry !== "string" || entry.length > 100_000) continue;
-        if (optionValues[key] && !optionValues[key]!.includes(entry)) continue;
         if (key === "gpu_index" && entry !== "" && !/^\d+$/.test(entry)) continue;
         draft[key] = entry;
       }

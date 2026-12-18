@@ -78,13 +78,35 @@ def test_krea_text_encoder_rejects_weights_without_language_layers(tmp_path, key
 @pytest.mark.usefixtures("tiny_qwen3_vl_config")
 @pytest.mark.parametrize("prefix", ["", "model."])
 def test_krea_text_encoder_accepts_text_only_weights(tmp_path, prefix) -> None:
+    import transformers
+
     path = tmp_path / "encoder.safetensors"
-    weight = torch.full((32, 32), 3.0)
-    save_file({f"{prefix}language_model.layers.0.self_attn.q_proj.weight": weight}, str(path))
+    config = transformers.Qwen3VLConfig.from_pretrained("unused", local_files_only=True)
+    reference = transformers.Qwen3VLForConditionalGeneration(config)
+    state = {
+        (key if prefix else key[len("model.") :]): value.detach().clone()
+        for key, value in reference.state_dict().items()
+        if key.startswith("model.language_model.")
+    }
+    save_file(state, str(path))
 
     model, _ = krea_strategy_module.load_krea2_text_encoder(str(path), dtype=torch.float32)
 
-    torch.testing.assert_close(model.model.language_model.layers[0].self_attn.q_proj.weight, weight)
+    torch.testing.assert_close(
+        model.model.language_model.layers[0].self_attn.q_proj.weight,
+        reference.model.language_model.layers[0].self_attn.q_proj.weight,
+    )
+
+
+@pytest.mark.usefixtures("tiny_qwen3_vl_config")
+def test_krea_text_encoder_rejects_partial_language_backbone(tmp_path) -> None:
+    path = tmp_path / "encoder.safetensors"
+    save_file(
+        {"language_model.layers.0.self_attn.q_proj.weight": torch.ones(32, 32)},
+        str(path),
+    )
+    with pytest.raises(ValueError, match="missing required keys"):
+        krea_strategy_module.load_krea2_text_encoder(str(path))
 
 
 def _write_variant_cache(

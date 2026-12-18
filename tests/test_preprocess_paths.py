@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from PIL import Image
+import pytest
 import toml
 import torch
 from safetensors import safe_open
@@ -314,6 +315,10 @@ def test_resize_bucket_args_use_dataset_no_upscale(tmp_path, monkeypatch):
                 "bucket_reso_steps = 32",
                 "bucket_no_upscale = true",
                 "",
+                "[[datasets.subsets]]",
+                'image_dir = "post_image_dataset/resized"',
+                'cache_dir = "post_image_dataset/lora"',
+                "",
             ]
         ),
         encoding="utf-8",
@@ -394,6 +399,10 @@ def test_resize_bucket_args_disable_bucket_when_dataset_requests_square_resize(t
                 "[[datasets]]",
                 "resolution = 768",
                 "enable_bucket = false",
+                "",
+                "[[datasets.subsets]]",
+                'image_dir = "post_image_dataset/resized"',
+                'cache_dir = "post_image_dataset/lora"',
             ]
         ),
         encoding="utf-8",
@@ -1136,8 +1145,6 @@ def test_preprocess_dataset_rows_expands_runtime_path_placeholders(tmp_path, mon
 
 
 def test_preprocess_rows_fallback_uses_runtime_top_level_paths(monkeypatch):
-    commands: list[list[str]] = []
-    backups: list[str] = []
     _set_path_overrides_cache(
         monkeypatch,
         {
@@ -1145,36 +1152,10 @@ def test_preprocess_rows_fallback_uses_runtime_top_level_paths(monkeypatch):
             "source_image_dir": "output/runs/demo/source",
             "resized_image_dir": "output/runs/demo/cache/resized",
             "lora_cache_dir": "output/runs/demo/cache/lora",
-            "vae": "D:/models/vae.safetensors",
-            "qwen3": "D:/models/qwen3.safetensors",
-            "pretrained_model_name_or_path": "D:/models/anima.safetensors",
         },
     )
-    monkeypatch.setattr(preprocess, "run", commands.append)
-    monkeypatch.setattr(
-        preprocess,
-        "_run_caption_backup",
-        lambda row: backups.append(row["source_image_dir"]),
-    )
-    monkeypatch.setattr(preprocess, "_build_caption_index_best_effort", lambda: None)
-
-    preprocess.cmd_preprocess([])
-
-    assert backups == ["output/runs/demo/source"]
-    assert len(commands) == 3
-    resize_cmd, vae_cmd, te_cmd = commands
-    assert resize_cmd[resize_cmd.index("--src") + 1] == "output/runs/demo/source"
-    assert (
-        resize_cmd[resize_cmd.index("--dst") + 1]
-        == "output/runs/demo/cache/resized"
-    )
-    assert vae_cmd[vae_cmd.index("--dir") + 1] == "output/runs/demo/cache/resized"
-    assert vae_cmd[vae_cmd.index("--cache_dir") + 1] == "output/runs/demo/cache/lora"
-    assert te_cmd[te_cmd.index("--dir") + 1] == "output/runs/demo/source"
-    assert te_cmd[te_cmd.index("--cache_dir") + 1] == "output/runs/demo/cache/lora"
-    joined = " ".join(" ".join(cmd) for cmd in commands)
-    assert "post_image_dataset" not in joined
-    assert "image_dataset" not in joined
+    with pytest.raises(FileNotFoundError, match="dataset_config does not exist"):
+        preprocess.cmd_preprocess([])
 
 
 def test_preprocess_resize_skips_same_source_and_destination_without_path_override(

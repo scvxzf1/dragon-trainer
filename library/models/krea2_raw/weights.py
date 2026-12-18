@@ -20,6 +20,10 @@ from safetensors.torch import load_file
 from library.env import resolve_under_home
 from library.log import setup_logging
 from library.models.krea2_raw.dit import SingleMMDiTConfig, SingleStreamDiT
+from library.models.component_loader_utils import (
+    is_quant_aux_key,
+    validate_loaded_state_dict,
+)
 
 setup_logging()
 logger = logging.getLogger(__name__)
@@ -187,11 +191,13 @@ def load_krea2_dit(
 
     if not (set(model.state_dict()) & set(state_dict)):
         raise ValueError(f"Krea-2 DiT checkpoint matched 0 parameters: {dit_path}")
+    validate_loaded_state_dict(model, state_dict, None, component="Krea-2 DiT", path=dit_path)
     info = model.load_state_dict(state_dict, strict=False, assign=True)
-    if info.missing_keys:
-        logger.warning(f"Krea-2 DiT missing keys (ignored): {info.missing_keys[:5]}")
-    if info.unexpected_keys:
-        logger.warning(f"Krea-2 DiT unexpected keys (ignored): {info.unexpected_keys[:5]}")
+    validate_loaded_state_dict(
+        model, state_dict, info, component="Krea-2 DiT", path=dit_path,
+        allowed_missing_fn=lambda key: key.endswith(("rope.bands", "inv_freq", "original_inv_freq")),
+        allowed_unexpected_fn=is_quant_aux_key,
+    )
     logger.info(
         f"Loaded Krea-2 DiT ({len(state_dict)} keys) from {dit_path}"
     )

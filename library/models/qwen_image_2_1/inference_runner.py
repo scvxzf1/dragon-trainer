@@ -5,7 +5,6 @@ from __future__ import annotations
 from contextlib import contextmanager
 import gc
 import logging
-import math
 import os
 from pathlib import Path
 from typing import Any, Optional, Tuple
@@ -231,18 +230,10 @@ def validate_qwen_image_2_1_inference_args(args, *, mode: str = "single") -> Non
         raise SystemExit("Qwen Image 2.1 standalone inference supports only the Euler sampler.")
     flow_shift = getattr(args, "flow_shift", None)
     if flow_shift is not None:
-        # The official scheduler derives its dynamic shift from image token
-        # count.  ``3.0`` is the legacy CLI default shared with Anima/Krea;
-        # accept it for compatibility but never feed it into Qwen sampling.
-        try:
-            flow_shift = float(flow_shift)
-        except (TypeError, ValueError) as exc:
-            raise ValueError(f"invalid Qwen Image 2.1 flow_shift: {flow_shift!r}") from exc
-        if not math.isfinite(flow_shift) or flow_shift not in {1.0, 3.0}:
-            raise SystemExit(
-                "Qwen Image 2.1 uses its automatic token-count flow shift; "
-                "--flow_shift must remain 1.0 or the legacy default 3.0."
-            )
+        raise SystemExit(
+            "Qwen Image 2.1 uses automatic token-count flow shift; "
+            "do not pass --flow_shift."
+        )
     unsupported = [
         label
         for name, label in _UNSUPPORTED_ANIMA_OPTIONS.items()

@@ -12,7 +12,7 @@ function WeightGuide() {
   return <section className="tool-section weight-guide" aria-label="权重分析指南">
     <h2>从一份权重开始</h2>
     <div className="tool-grid">
-      <article><FileSearch /><h3>单权重静态解析</h3><p>选择已有权重、输入路径，或拖入本地 .safetensors 文件（≤ 512 MiB）。只分析静态 ΔW，不占用 GPU。</p></article>
+      <article><FileSearch /><h3>单权重静态解析</h3><p>选择已有权重、输入路径，或拖入本地 .safetensors、.pt、.pth、.bin、.ckpt 文件（≤ 512 MiB）。只分析静态 ΔW，不占用 GPU。</p></article>
       <article><GitCompare /><h3>A/B 对比</h3><p>选择两份权重，查看匹配层的真实距离、方向反转和范数差值，也可并列查看共同色标热力图。</p></article>
       <article><Layers /><h3>5 个模型族的主干与分支识别</h3><p>支持 Anima、Krea-2、Z-Image、Qwen Image 2.1 和 MOSS-Image。可按层检查异常并导出分享报告。</p></article>
     </div>
@@ -26,7 +26,7 @@ export function WeightAnalysisPage() {
   const options = { candidates: candidates.data?.weights ?? [], truncated: candidates.data?.truncated };
 
   return <main className="tool-page weight-analysis-page">
-    <header className="tool-heading"><div><h1>权重分析</h1><p>静态读取 safetensors 权重</p></div>
+    <header className="tool-heading"><div><h1>权重分析</h1><p>静态读取 safetensors、PT、PTH、BIN、CKPT 权重</p></div>
       <button type="button" onClick={() => candidates.refetch()} disabled={candidates.isFetching}><RefreshCw size={16} />刷新列表</button>
     </header>
     <QueryFeedback query={candidates} label="权重列表" hasData={Boolean(candidates.data)} />

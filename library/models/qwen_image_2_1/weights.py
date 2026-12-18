@@ -15,6 +15,8 @@ from library.models.component_loader_utils import (
     load_state_dict_from_path,
     place_loaded_module,
     resolve_hf_component_dir,
+    is_quant_aux_key,
+    validate_loaded_state_dict,
 )
 
 logger = logging.getLogger(__name__)
@@ -132,6 +134,11 @@ def _validate_header(path: Path, model, key_map, *, component: str, shape_map=No
                 raise QwenImage21CheckpointError(f"Duplicate mapped {component} key: {target}")
             shape = tuple(handle.get_slice(source).get_shape())
             actual[target] = shape_map(shape) if shape_map is not None else shape
+    def _derived(key: str) -> bool:
+        return key.endswith((".original_inv_freq", ".freqs", ".inv_freq"))
+
+    actual = {key: shape for key, shape in actual.items() if not is_quant_aux_key(key) and not _derived(key)}
+    expected = {key: value for key, value in expected.items() if not is_quant_aux_key(key) and not _derived(key)}
     if set(actual) != set(expected):
         missing = sorted(set(expected) - set(actual))[:5]
         extra = sorted(set(actual) - set(expected))[:5]
@@ -190,10 +197,7 @@ def _materialize_qwen_derived_tensors(model) -> None:
 def _load_mapped(path: str, model, key_map, *, component: str, device, shape_map=None):
     file = _single_file(path, component)
     if file.suffix.lower() == ".safetensors":
-        try:
-            _validate_header(file, model, key_map, component=component, shape_map=shape_map)
-        except QwenImage21CheckpointError as exc:
-            logger.warning("Qwen Image 2.1 %s header check mismatch (continuing with strict=False): %s", component, exc)
+        _validate_header(file, model, key_map, component=component, shape_map=shape_map)
     raw = load_state_dict_from_path(file, device="cpu")
     state = {
         key_map(key): value.squeeze(2) if shape_map is not None and value.ndim == 5 else value
@@ -201,11 +205,15 @@ def _load_mapped(path: str, model, key_map, *, component: str, device, shape_map
     }
     if not (set(model.state_dict()) & set(state)):
         raise QwenImage21CheckpointError(f"Qwen Image 2.1 {component} matched 0 parameters: {file}")
+    validate_loaded_state_dict(model, state, None, component=f"Qwen Image 2.1 {component}", path=file)
     info = model.load_state_dict(state, strict=False, assign=True)
-    if info.missing_keys:
-        logger.warning("Qwen Image 2.1 %s missing keys (ignored): %s", component, info.missing_keys[:5])
-    if info.unexpected_keys:
-        logger.warning("Qwen Image 2.1 %s unexpected keys (ignored): %s", component, info.unexpected_keys[:5])
+    validate_loaded_state_dict(
+        model, state, info, component=f"Qwen Image 2.1 {component}", path=file,
+        allowed_missing_fn=lambda key: key.endswith((
+            ".original_inv_freq", ".freqs", ".inv_freq",
+        )),
+        allowed_unexpected_fn=is_quant_aux_key,
+    )
     _materialize_qwen_derived_tensors(model)
     return model.to(device)
 
@@ -318,10 +326,14 @@ def load_qwen_image_2_1_transformer(path: str, *, dtype: torch.dtype, device="cp
         }
     if not (expected & set(state)):
         raise QwenImage21CheckpointError(f"Qwen Image 2.1 transformer matched 0 parameters: {file}")
+    validate_loaded_state_dict(model, state, None, component="Qwen Image 2.1 transformer", path=file)
     info = model.load_state_dict(state, strict=False, assign=True)
-    if info.missing_keys:
-        logger.warning("Qwen Image 2.1 transformer missing keys (ignored): %s", info.missing_keys[:5])
-    if info.unexpected_keys:
-        logger.warning("Qwen Image 2.1 transformer unexpected keys (ignored): %s", info.unexpected_keys[:5])
+    validate_loaded_state_dict(
+        model, state, info, component="Qwen Image 2.1 transformer", path=file,
+        allowed_missing_fn=lambda key: key.endswith((
+            ".original_inv_freq", ".freqs", ".inv_freq",
+        )),
+        allowed_unexpected_fn=is_quant_aux_key,
+    )
     _materialize_qwen_derived_tensors(model)
     return place_loaded_module(model, device=device, dtype=dtype)

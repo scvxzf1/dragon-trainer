@@ -9,8 +9,10 @@ import torch
 from library.models.component_loader_utils import (
     hf_pretrained_load_kwargs,
     is_prequantized_hf_dir,
+    is_quant_aux_key,
     load_state_dict_from_path,
     place_loaded_module,
+    validate_loaded_state_dict,
 )
 
 logger = logging.getLogger(__name__)
@@ -100,11 +102,13 @@ def load_moss_transformer(path, *, dtype, device="cpu", config=None):
         matched = expected_keys & set(state_dict)
         if not matched:
             raise ValueError(f"MOSS transformer checkpoint matched 0 parameters: {candidate}")
+        validate_loaded_state_dict(model, state_dict, None, component="MOSS transformer", path=candidate)
         info = model.load_state_dict(state_dict, strict=False, assign=True)
-        if info.missing_keys:
-            logger.warning("MOSS single-file transformer missing keys: %s", info.missing_keys[:5])
-        if info.unexpected_keys:
-            logger.warning("MOSS single-file transformer unexpected keys: %s", info.unexpected_keys[:5])
+        validate_loaded_state_dict(
+            model, state_dict, info, component="MOSS transformer", path=candidate,
+            allowed_missing_fn=lambda key: key == "rope.bands",
+            allowed_unexpected_fn=is_quant_aux_key,
+        )
         if hasattr(model, "rope") and getattr(model.rope, "bands", None) is not None:
             if model.rope.bands.is_meta:
                 model.rope.bands = model.rope._default_bands(torch.device(device))
@@ -126,18 +130,23 @@ def load_moss_vae(path, *, dtype, device="cpu"):
                 str(candidate), torch_dtype=dtype, local_files_only=True
             )
             vae = place_loaded_module(vae, device=device, dtype=dtype).eval()
-        except Exception as exc:
-            logger.warning("AutoencoderKLFlux2.from_single_file fallback to state_dict load (%s): %s", candidate, exc)
-            vae = AutoencoderKLFlux2()
-            state_dict = load_state_dict_from_path(candidate, device="cpu")
-            if not (set(vae.state_dict()) & set(state_dict)):
-                raise ValueError(f"MOSS VAE checkpoint matched 0 parameters: {candidate}") from exc
-            info = vae.load_state_dict(state_dict, strict=False, assign=True)
-            if info.missing_keys:
-                logger.warning("MOSS single-file VAE missing keys: %s", info.missing_keys[:5])
-            if info.unexpected_keys:
-                logger.warning("MOSS single-file VAE unexpected keys: %s", info.unexpected_keys[:5])
-            vae = place_loaded_module(vae, device=device, dtype=dtype).eval()
+        except (ValueError, KeyError, TypeError) as primary_exc:
+            try:
+                vae = AutoencoderKLFlux2()
+                state_dict = load_state_dict_from_path(candidate, device="cpu")
+                if not (set(vae.state_dict()) & set(state_dict)):
+                    raise ValueError(f"MOSS VAE checkpoint matched 0 parameters: {candidate}")
+                validate_loaded_state_dict(vae, state_dict, None, component="MOSS VAE", path=candidate)
+                info = vae.load_state_dict(state_dict, strict=False, assign=True)
+                validate_loaded_state_dict(
+                    vae, state_dict, info, component="MOSS VAE", path=candidate,
+                    allowed_unexpected_fn=is_quant_aux_key,
+                )
+                vae = place_loaded_module(vae, device=device, dtype=dtype).eval()
+            except Exception as fallback_exc:
+                raise ValueError(
+                    f"MOSS VAE single-file load failed: primary={primary_exc}; fallback={fallback_exc}"
+                ) from fallback_exc
     else:
         vae = _load_component(
             AutoencoderKLFlux2, path, "vae", dtype=dtype, device=device

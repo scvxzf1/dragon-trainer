@@ -47,34 +47,49 @@ def _metadata_flag_enabled(
 
 
 def _read_lora_header(path: str) -> tuple[list[str], dict[str, str]]:
-    from safetensors import safe_open
+    suffix = path.lower().rsplit(".", 1)[-1] if "." in path else ""
+    try:
+        if suffix == "safetensors":
+            from safetensors import safe_open
 
-    with safe_open(path, framework="pt") as f:
-        return list(f.keys()), dict(f.metadata() or {})
+            with safe_open(path, framework="pt") as f:
+                return list(f.keys()), dict(f.metadata() or {})
+        if suffix in {"pt", "pth", "bin", "ckpt"}:
+            from library.models.component_loader_utils import load_state_dict_from_path
+
+            state_dict = load_state_dict_from_path(path, device="cpu")
+            return list(state_dict.keys()), {}
+        raise ValueError(f"unsupported adapter file extension: {suffix or '<none>'}")
+    except Exception as error:
+        raise ValueError(f"failed to read adapter header from {path}: {error}") from error
 
 
 def _read_lora_metadata(path: str) -> dict[str, str]:
-    try:
-        _, metadata = _read_lora_header(path)
-    except Exception:
-        return {}
+    _, metadata = _read_lora_header(path)
     return metadata
 
 
 def _classify_adapter_capability(path: str) -> AdapterCapability:
-    try:
-        keys, metadata = _read_lora_header(path)
-    except Exception:
-        return AdapterCapability(
-            path=path,
-            kind="LoRA",
-            supports_static_merge=True,
-            requires_dynamic_hook=False,
-        )
+    keys, metadata = _read_lora_header(path)
 
     lowered_keys = [key.lower() for key in keys]
     spec_name = str(metadata.get("ss_network_spec") or "").strip().lower()
-    if _metadata_flag_enabled(metadata, "ss_turbo_per_step_expert") or spec_name == "step_expert":
+    known_specs = {
+        "", "lora", "dora", "loha", "lokr", "vera", "glora",
+        "step_expert", "hydra", "hydralora", "chimera_hydra",
+        "stacked_experts_global_fei",
+    }
+    if spec_name not in known_specs:
+        raise ValueError(f"unsupported ss_network_spec {spec_name!r} in adapter {path}")
+    has_step_expert_layout = any(
+        marker in key
+        for key in lowered_keys
+        for marker in (".lora_ups.", ".lora_up_weight", ".lora_ups_c.", ".lora_ups_f.")
+    )
+    if (
+        _metadata_flag_enabled(metadata, "ss_turbo_per_step_expert")
+        or spec_name == "step_expert"
+    ) and has_step_expert_layout:
         return AdapterCapability(
             path=path,
             kind="StepExpert LoRA",
@@ -83,9 +98,17 @@ def _classify_adapter_capability(path: str) -> AdapterCapability:
             exclusive=True,
         )
 
-    if any(
-        ".lora_ups." in key or ".lora_ups_c." in key or ".lora_ups_f." in key
+    has_hydra_layout = any(
+        marker in key
         for key in lowered_keys
+        for marker in (
+            ".lora_ups.", ".lora_ups_c.", ".lora_ups_f.",
+            ".lora_up_weight",
+        )
+    )
+    if has_hydra_layout and (
+        spec_name in {"hydra", "hydralora", "chimera_hydra", "stacked_experts_global_fei"}
+        or any(marker in key for key in lowered_keys for marker in (".lora_ups.", ".lora_ups_c.", ".lora_ups_f."))
     ):
         return AdapterCapability(
             path=path,
@@ -96,9 +119,14 @@ def _classify_adapter_capability(path: str) -> AdapterCapability:
 
     from networks import continue_weight_kind_from_plugins
 
-    if spec_name == "dora" or any(
+    has_dora_layout = any(
         key.endswith((".magnitude", ".dora_scale", ".dora_magnitude"))
         for key in lowered_keys
+    )
+    if has_dora_layout or (
+        spec_name == "dora"
+        and any(".lora_down." in key for key in lowered_keys)
+        and any(".lora_up." in key for key in lowered_keys)
     ):
         return AdapterCapability(
             path=path,
@@ -115,6 +143,17 @@ def _classify_adapter_capability(path: str) -> AdapterCapability:
             supports_static_merge=True,
             requires_dynamic_hook=False,
         )
+
+    has_plain_lora_layout = any(
+        key.endswith((".lora_down.weight", ".lora_down_weight")) for key in lowered_keys
+    ) and any(
+        key.endswith((".lora_up.weight", ".lora_up_weight")) for key in lowered_keys
+    )
+    known_lora_layout = has_plain_lora_layout or (
+        bool(lowered_keys) and all(key.startswith("lora_te_") for key in lowered_keys)
+    )
+    if spec_name not in {"", "lora"} or not known_lora_layout:
+        raise ValueError(f"unrecognized adapter layout in {path} (ss_network_spec={spec_name or '<missing>'!r})")
 
     return AdapterCapability(
         path=path,
@@ -159,20 +198,28 @@ def _network_merge_capabilities(
 
 
 def _has_te_keys(path: str) -> bool:
-    """Cheap header peek: does this safetensors LoRA carry any ``lora_te_*`` keys?
+    """Check whether this adapter header contains any ``lora_te_*`` keys.
 
     Lets ``load_text_encoder`` skip a redundant ``load_file`` + empty-dict merge
-    when the LoRA is DiT-only (the common case — turbo, plain LoRA, postfix, …).
-    Returns False on any read error so the caller falls back to the no-LoRA TE
-    load path (a truly broken file would have already tripped the DiT loader).
+    when the LoRA is DiT-only. Header errors propagate to the caller.
     """
-    from safetensors import safe_open
+    keys, _ = _read_lora_header(path)
+    return any(k.startswith("lora_te_") for k in keys)
 
-    try:
-        with safe_open(path, framework="pt") as f:
-            return any(k.startswith("lora_te_") for k in f.keys())
-    except Exception:
-        return False
+
+def _is_te_only_adapter(path: str) -> bool:
+    keys, _ = _read_lora_header(path)
+    return bool(keys) and all(key.startswith("lora_te_") for key in keys)
+
+
+def _raise_state_dict_mismatch(path: str, info, *, context: str) -> None:
+    missing = list(getattr(info, "missing_keys", ()))
+    unexpected = list(getattr(info, "unexpected_keys", ()))
+    if missing or unexpected:
+        raise ValueError(
+            f"{context} adapter state mismatch for {path}: "
+            f"missing_keys={missing}, unexpected_keys={unexpected}"
+        )
 
 
 def _is_chimera_moe(path: str) -> bool:
@@ -184,16 +231,10 @@ def _is_chimera_moe(path: str) -> bool:
     per-Linear router narrowed to K_c outputs. Inference / load paths
     must read this flag to wire the network correctly.
     """
-    from safetensors import safe_open
-
-    try:
-        with safe_open(path, framework="pt") as f:
-            md = f.metadata() or {}
-            return _metadata_flag_enabled(
-                md, "ss_use_chimera_hydra", case_insensitive_true=True
-            )
-    except Exception:
-        return False
+    _, metadata = _read_lora_header(path)
+    return _metadata_flag_enabled(
+        metadata, "ss_use_chimera_hydra", case_insensitive_true=True
+    )
 
 
 def _resolve_lora_multiplier_for_index(
@@ -262,7 +303,12 @@ def _apply_selective_lora_controls(
 def _load_lora_state_dict_for_inference(
     args: argparse.Namespace, path: str
 ) -> Dict[str, torch.Tensor]:
-    lora_sd = load_file(path)
+    if path.lower().endswith(".safetensors"):
+        lora_sd = load_file(path)
+    else:
+        from library.models.component_loader_utils import load_state_dict_from_path
+
+        lora_sd = load_state_dict_from_path(path, device="cpu")
     return _apply_selective_lora_controls(args, lora_sd, path=path)
 
 
@@ -299,11 +345,9 @@ def attach_adapters(
             lora_sd = _load_lora_state_dict_for_inference(args, lora_weight_path)
             lora_sd = {k: v for k, v in lora_sd.items() if k.startswith("lora_unet_")}
             if not lora_sd:
-                logger.warning(
-                    "P-GRAFT: no DiT LoRA tensors left after filtering, skip %s",
-                    lora_weight_path,
-                )
-                continue
+                if _is_te_only_adapter(lora_weight_path):
+                    continue
+                raise ValueError(f"P-GRAFT adapter {lora_weight_path} has no DiT tensors after filtering")
 
             multiplier = _resolve_lora_multiplier_for_index(
                 args.lora_multiplier, index
@@ -321,10 +365,7 @@ def attach_adapters(
             )
             network.apply_to([], model, apply_text_encoder=False, apply_unet=True)
             info = network.load_state_dict(weights_sd, strict=False)
-            if info.unexpected_keys:
-                logger.debug(
-                    f"P-GRAFT: unexpected keys in LoRA state dict: {info.unexpected_keys[:5]}..."
-                )
+            _raise_state_dict_mismatch(lora_weight_path, info, context="P-GRAFT")
             network.to(device, dtype=runtime_dtype)
             network.eval()
             model._pgraft_network = network
@@ -340,7 +381,6 @@ def attach_adapters(
         from networks import lora_anima
 
         logger.info("HydraLoRA: loading moe file as router-live dynamic hooks")
-        from safetensors import safe_open
 
         for index, lora_weight_path in enumerate(args.lora_weight):
             # Read the three-axis routing stamps (and chimera stamps) from
@@ -350,8 +390,7 @@ def attach_adapters(
             # Hydra moe keeps the lora_unet_* filter. Passing ``metadata=``
             # alongside ``weights_sd=`` lets both layouts go through one code
             # path — no more file=path vs weights_sd= fork.
-            with safe_open(lora_weight_path, framework="pt") as f:
-                lora_metadata = dict(f.metadata() or {})
+            lora_metadata = _read_lora_metadata(lora_weight_path)
             is_chimera = _is_chimera_moe(lora_weight_path)
             lora_sd = _load_lora_state_dict_for_inference(args, lora_weight_path)
             if is_chimera:
@@ -360,11 +399,9 @@ def attach_adapters(
                 k: v for k, v in lora_sd.items() if not k.startswith("lora_te_")
             }
             if not lora_sd:
-                logger.warning(
-                    "HydraLoRA: no tensors left after filtering, skip %s",
-                    lora_weight_path,
-                )
-                continue
+                if _is_te_only_adapter(lora_weight_path):
+                    continue
+                raise ValueError(f"HydraLoRA adapter {lora_weight_path} has no DiT tensors after filtering")
 
             multiplier = _resolve_lora_multiplier_for_index(
                 args.lora_multiplier, index
@@ -382,14 +419,7 @@ def attach_adapters(
             )
             network.apply_to([], model, apply_text_encoder=False, apply_unet=True)
             info = network.load_state_dict(weights_sd, strict=False)
-            if info.unexpected_keys:
-                logger.warning(
-                    f"HydraLoRA: unexpected keys in state dict: {info.unexpected_keys[:5]}..."
-                )
-            if info.missing_keys:
-                logger.warning(
-                    f"HydraLoRA: missing keys in state dict: {info.missing_keys[:5]}..."
-                )
+            _raise_state_dict_mismatch(lora_weight_path, info, context="HydraLoRA")
             network.to(device, dtype=runtime_dtype)
             network.eval().requires_grad_(False)
             hydra_networks = list(getattr(model, "_hydra_networks", []))
@@ -409,22 +439,17 @@ def attach_adapters(
     # Per-step-expert turbo: K up-heads cannot be merged into one static DiT
     # weight. Attach it dynamically and let generation.py select head i.
     if step_expert_mode:
-        from safetensors import safe_open
-
         from networks.methods.turbo_dmd import load_step_expert_student
 
         logger.info("step-expert turbo: loading as router-free kept-live hooks")
         for index, lora_weight_path in enumerate(args.lora_weight):
-            with safe_open(lora_weight_path, framework="pt") as f:
-                se_metadata = dict(f.metadata() or {})
+            se_metadata = _read_lora_metadata(lora_weight_path)
             lora_sd = _load_lora_state_dict_for_inference(args, lora_weight_path)
             lora_sd = {k: v for k, v in lora_sd.items() if k.startswith("lora_unet_")}
             if not lora_sd:
-                logger.warning(
-                    "step-expert turbo: no DiT LoRA tensors left after filtering, skip %s",
-                    lora_weight_path,
-                )
-                continue
+                if _is_te_only_adapter(lora_weight_path):
+                    continue
+                raise ValueError(f"step-expert adapter {lora_weight_path} has no DiT tensors after filtering")
             multiplier = _resolve_lora_multiplier_for_index(
                 args.lora_multiplier, index
             )
@@ -464,12 +489,9 @@ def _merge_network_adapters_into_model(
         lora_sd = _load_lora_state_dict_for_inference(args, lora_weight_path)
         lora_sd = {k: v for k, v in lora_sd.items() if k.startswith("lora_unet_")}
         if not lora_sd:
-            logger.warning(
-                "%s: no DiT adapter tensors left after filtering, skip %s",
-                capability.kind,
-                lora_weight_path,
-            )
-            continue
+            if _is_te_only_adapter(lora_weight_path):
+                continue
+            raise ValueError(f"{capability.kind} adapter {lora_weight_path} has no DiT tensors after filtering")
         multiplier = _resolve_lora_multiplier_for_index(args.lora_multiplier, index)
         network, weights_sd = lora_anima.create_network_from_weights(
             multiplier=multiplier,
@@ -541,11 +563,9 @@ def load_dit_model(
                 k: v for k, v in lora_sd.items() if k.startswith("lora_unet_")
             }  # only keep unet lora weights
             if not lora_sd:
-                logger.warning(
-                    "No DiT LoRA tensors left after filtering, skip static merge: %s",
-                    lora_weight,
-                )
-                continue
+                if _is_te_only_adapter(lora_weight):
+                    continue
+                raise ValueError(f"LoRA adapter {lora_weight} has no DiT tensors after filtering")
             lora_weights_list.append(lora_sd)
             lora_multipliers.append(
                 _resolve_lora_multiplier_for_index(args.lora_multiplier, index)

@@ -9,7 +9,7 @@ import { useAppDialog } from "../../components/app-dialog/AppDialogContext";
 import { useGuideActive } from "../onboarding/context";
 import { deleteImages, fetchImages, fetchImageStatus, fetchImageWeights, imageKeys, startImage, stopImage } from "./api";
 import {
-  buildImageTestStartPayload, resolveImageTestConfigDefaults, resolveImageTestFamilyRules, resolveImageTestOptions, resolveImageTestQwenTask,
+  buildImageTestStartPayload, resolveImageTestConfigDefaults, resolveImageTestFamilyRules, resolveImageTestOptions, resolveImageTestQwenTask, validateImageTestDraft,
 } from "./familyRules";
 import {
   IMAGE_TEST_CONFIG_FIELDS, IMAGE_TEST_HISTORY_RANGES, IMAGE_TEST_RUNTIME_DTYPES, readImageTestState, writeImageTestState,
@@ -49,11 +49,14 @@ export function ImageTestPage() {
   }
   const selected = files.find((item) => item.path === filePath);
   const config = useQuery({ queryKey: ["image-test", "config", filePath, preset], queryFn: ({ signal }) => fetchMergedTrainingConfig(selected!, preset, signal), enabled: Boolean(selected), retry: false });
-  const family = config.data?.model_family || "anima";
-  const rules = useMemo(() => resolveImageTestFamilyRules(family, capabilities.data?.items), [family, capabilities.data?.items]);
+  const family = config.data?.model_family ?? "";
+  const capabilityItems = config.data ? capabilities.data?.items : undefined;
+  const rules = useMemo(() => resolveImageTestFamilyRules(family, capabilityItems), [family, capabilityItems]);
   const { normalizedFamily } = rules;
   const effectiveOptions = resolveImageTestOptions(draft, rules);
   const runtimeDtypes = rules.requiresBf16 ? ["bf16"] : IMAGE_TEST_RUNTIME_DTYPES;
+  const draftIssues = validateImageTestDraft(draft, rules);
+  const optionsWithCurrent = (allowed: readonly string[], value: string) => allowed.includes(value) || !value ? allowed : [value, ...allowed];
   const effectiveQwenTask = resolveImageTestQwenTask(draft.qwen_image_2_1_task);
   const isReferenceEdit = rules.supportsReferenceEdit && effectiveQwenTask === "edit";
   const referenceIssue = !isReferenceEdit ? ""
@@ -61,7 +64,7 @@ export function ImageTestPage() {
     : !draft.reference_images.length ? "参考图编辑至少需要一张参考图。"
     : draft.reference_images.length > rules.maxReferences ? `参考图最多 ${rules.maxReferences} 张。` : "";
   useEffect(() => {
-    if (guiding || !config.data) return;
+    if (guiding || !config.data || rules.status !== "ready") return;
     const values = resolveImageTestConfigDefaults(config.data, rules);
     setDraft((current) => {
       const next = { ...current };
@@ -100,7 +103,7 @@ export function ImageTestPage() {
   const stop = useMutation({ mutationFn: stopImage, retry: false, onSuccess: async () => { setNotice("停止请求已发送"); await client.invalidateQueries({ queryKey: imageKeys.status }); } });
   const remove = useMutation({ mutationFn: deleteImages, retry: false, onSuccess: async (result) => { setNotice(`已删除 ${result.deleted_count} 张图片`); await Promise.all([client.invalidateQueries({ queryKey: imageKeys.images(days) }), client.invalidateQueries({ queryKey: imageKeys.status })]); } });
   const startBlocked = !config.data || Boolean(config.error) || Boolean(status.error) || status.data?.running
-    || gpuBlocked || Boolean(referenceIssue) || start.isPending;
+    || rules.status !== "ready" || draftIssues.length > 0 || gpuBlocked || Boolean(referenceIssue) || start.isPending;
   function submit(event: React.FormEvent) {
     event.preventDefault(); setNotice("");
     if (!config.data || !selected || startBlocked || !draft.prompt.trim()) return;
@@ -109,6 +112,8 @@ export function ImageTestPage() {
   return <main className="tool-page">
     <header className="tool-heading"><div><h1>生图测试</h1><p>独立推理任务</p></div><button type="button" onClick={refresh} disabled={status.isFetching || images.isFetching}><RefreshCw size={16} />刷新</button></header>
     <QueryFeedback query={status} label="生图状态" hasData={Boolean(status.data)} />
+    {rules.status === "loading" && <p role="status" className="tool-muted">正在读取模型能力，读取完成前无法启动生图测试。</p>}
+    {capabilities.error && <p role="alert" className="tool-error">模型能力读取失败：{capabilities.error.message}</p>}
     {notice && <p role="status" className="tool-notice">{notice}</p>}
     {[start.error, stop.error, remove.error].filter(Boolean).map((error, index) => <p role="alert" className="tool-error" key={index}>{error!.message}</p>)}
     <section className="tool-section" data-guide="image-status"><div className="tool-section-head"><h2>任务状态</h2><strong>{status.data?.status || "读取中"}</strong></div>
@@ -117,16 +122,17 @@ export function ImageTestPage() {
       {status.data?.logs?.length ? <details><summary>运行日志</summary><pre className="tool-log">{status.data.logs.join("\n")}</pre></details> : null}
     </section>
     <section className="tool-section" data-guide="image-parameters"><h2>生成参数</h2><form onSubmit={submit}>
+      {draftIssues.length > 0 && <div role="alert" className="tool-error">{draftIssues.map((issue) => <p key={issue}>{issue}</p>)}</div>}
       <div className="tool-grid">
         <label className="tool-field">训练配置<select value={filePath} onChange={(event) => changeConfiguration(event.target.value)} required><option value="">选择已保存配置</option>{filePath && !files.some((file) => file.path === filePath) && <option value={filePath}>{filePath}</option>}{files.map((file) => <option key={file.path} value={file.path}>{file.label || file.path}</option>)}</select></label>
         <label className="tool-field">预设<select value={preset} onChange={(event) => changePreset(event.target.value)}>{(presets.data?.length ? presets.data : ["default"]).map((value) => <option key={value}>{value}</option>)}</select></label>
         <label className="tool-field tool-field-wide">正向提示词<textarea rows={3} value={draft.prompt} onChange={(event) => update("prompt", event.target.value)} required /></label>
         <label className="tool-field tool-field-wide">负向提示词<textarea rows={2} value={draft.negative_prompt} onChange={(event) => update("negative_prompt", event.target.value)} /></label>
         {([ ["width", "宽度"], ["height", "高度"], ["infer_steps", "采样步数"], ["guidance_scale", "CFG"], ["seed", "种子"], ["lora_multiplier", "LoRA 强度"] ] as const).map(([key, label]) => <label className="tool-field" key={key}>{label}<input type="number" min={key === "seed" ? undefined : 0} step={["guidance_scale", "lora_multiplier"].includes(key) ? "0.1" : "1"} value={draft[key]} onChange={(event) => update(key, event.target.value)} /></label>)}
-        <label className="tool-field">采样器<select value={effectiveOptions.sampler} disabled={rules.samplers.length <= 1} onChange={(event) => update("sampler", event.target.value)}>{rules.samplers.map((value) => <option key={value}>{value}</option>)}</select></label>
-        <label className="tool-field">注意力后端<select value={effectiveOptions.attn_mode} onChange={(event) => update("attn_mode", event.target.value)}>{rules.attentionModes.map((value) => <option key={value}>{value}</option>)}</select></label>
-        <label className="tool-field">推理精度<select value={effectiveOptions.runtime_dtype} disabled={runtimeDtypes.length <= 1} onChange={(event) => update("runtime_dtype", event.target.value)}>{runtimeDtypes.map((value) => <option key={value}>{value}</option>)}</select></label>
-        <label className="tool-field">文本编码器精度<select value={effectiveOptions.text_encoder_dtype} onChange={(event) => update("text_encoder_dtype", event.target.value)}>{rules.supportedTextEncoderDtypes.map((value) => <option key={value}>{value}</option>)}</select></label>
+        <label className="tool-field">采样器<select value={effectiveOptions.sampler} disabled={rules.status !== "ready" || (rules.samplers.length <= 1 && rules.samplers.includes(effectiveOptions.sampler))} onChange={(event) => update("sampler", event.target.value)}>{optionsWithCurrent(rules.samplers, effectiveOptions.sampler).map((value) => <option key={value}>{value}</option>)}</select></label>
+        <label className="tool-field">注意力后端<select value={effectiveOptions.attn_mode} disabled={rules.status !== "ready"} onChange={(event) => update("attn_mode", event.target.value)}>{optionsWithCurrent(rules.attentionModes, effectiveOptions.attn_mode).map((value) => <option key={value}>{value}</option>)}</select></label>
+        <label className="tool-field">推理精度<select value={effectiveOptions.runtime_dtype} disabled={rules.status !== "ready" || (runtimeDtypes.length <= 1 && runtimeDtypes.includes(effectiveOptions.runtime_dtype))} onChange={(event) => update("runtime_dtype", event.target.value)}>{optionsWithCurrent(runtimeDtypes, effectiveOptions.runtime_dtype).map((value) => <option key={value}>{value}</option>)}</select></label>
+        <label className="tool-field">文本编码器精度<select value={effectiveOptions.text_encoder_dtype} disabled={rules.status !== "ready"} onChange={(event) => update("text_encoder_dtype", event.target.value)}>{optionsWithCurrent(rules.supportedTextEncoderDtypes, effectiveOptions.text_encoder_dtype).map((value) => <option key={value}>{value}</option>)}</select></label>
         {rules.supportsReferenceEdit && <label className="tool-field">Qwen 任务<select value={effectiveQwenTask} onChange={(event) => update("qwen_image_2_1_task", event.target.value)}>
           <option value="t2i">文生图</option><option value="edit">参考图编辑</option>
         </select></label>}
@@ -137,7 +143,7 @@ export function ImageTestPage() {
           {referenceIssue && <p role="alert" className="tool-error">{referenceIssue}</p>}
         </div>}
         {normalizedFamily === "moss_image" && <label className="tool-field">MOSS 文本编码器精度<select value={draft.moss_te_quantization} onChange={(event) => update("moss_te_quantization", event.target.value)}>
-          <option value="nf4">nf4</option><option value="bf16">bf16</option><option value="auto">auto</option>
+          {optionsWithCurrent(["nf4", "bf16", "auto"], draft.moss_te_quantization).map((value) => <option key={value}>{value}</option>)}
         </select></label>}
         <label className="tool-field">GPU<select value={draft.gpu_index} onChange={(event) => update("gpu_index", event.target.value)}><option value="">自动</option>{draft.gpu_index && !selectedGpuExists && <option value={draft.gpu_index}>GPU {draft.gpu_index}（不可用）</option>}{gpus.data?.gpus?.map((gpu, index) => <option key={index} value={String(gpu.index ?? index)}>{String(gpu.name || `GPU ${index}`)}</option>)}</select></label>
         <label className="tool-field tool-field-wide">LoRA 权重路径<input list="image-test-weights" disabled={!rules.supportsLora} value={rules.supportsLora ? draft.weight_path : ""} onChange={(event) => update("weight_path", event.target.value)} placeholder={rules.supportsLora ? "可选；从列表选择或输入路径" : "MOSS-Image 暂不支持加载 LoRA"} /><datalist id="image-test-weights">{weights.data?.weights?.map((weight) => <option value={weight.abs_path || weight.file} key={weight.file}>{weight.name}</option>)}</datalist></label>

@@ -263,9 +263,13 @@ def _ensure_training_dataset_rows(rows: list[dict[str, Any]]) -> None:
 
 def _dataset_rows_from_config(data: dict[str, Any], cfg: dict[str, Any]) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
-    datasets = data.get("datasets") if isinstance(data, dict) else []
+    if not isinstance(data, dict):
+        raise ValueError("外部数据集配置顶层必须是对象")
+    datasets = data.get("datasets")
     if not isinstance(datasets, list):
-        datasets = []
+        raise ValueError("外部数据集配置 datasets 必须是非空列表")
+    if not datasets:
+        raise ValueError("外部数据集配置 datasets 不能为空")
 
     fallback_source = str(cfg.get("source_image_dir") or "")
     fallback_image = str(cfg.get("resized_image_dir") or fallback_source)
@@ -278,15 +282,25 @@ def _dataset_rows_from_config(data: dict[str, Any], cfg: dict[str, Any]) -> list
         else {}
     )
 
-    for dataset in datasets:
+    for dataset_index, dataset in enumerate(datasets):
         if not isinstance(dataset, dict):
-            continue
-        subsets = dataset.get("subsets") or []
+            raise ValueError(
+                f"外部数据集配置 datasets[{dataset_index}] 必须是对象"
+            )
+        subsets = dataset.get("subsets")
         if not isinstance(subsets, list):
-            continue
-        for subset in subsets:
+            raise ValueError(
+                f"外部数据集配置 datasets[{dataset_index}].subsets 必须是列表"
+            )
+        if not subsets:
+            raise ValueError(
+                f"外部数据集配置 datasets[{dataset_index}].subsets 不能为空"
+            )
+        for subset_index, subset in enumerate(subsets):
             if not isinstance(subset, dict):
-                continue
+                raise ValueError(
+                    f"外部数据集配置 datasets[{dataset_index}].subsets[{subset_index}] 必须是对象"
+                )
             attrs = subset.get("custom_attributes")
             if not isinstance(attrs, dict):
                 attrs = {}
@@ -339,27 +353,20 @@ def _dataset_rows_from_config(data: dict[str, Any], cfg: dict[str, Any]) -> list
                 row["sample_ratio"] = normalize_sample_ratio(subset["sample_ratio"])
             rows.append(row)
 
-    if not rows:
-        rows = _normalize_dataset_rows([
-            {
-                "source_dir": fallback_source,
-                "image_dir": fallback_image,
-                "cache_dir": fallback_cache,
-                "num_repeats": 1,
-            }
-        ])
     return rows
 
 def _normalize_dataset_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     clean_rows: list[dict[str, Any]] = []
-    for raw in rows or []:
+    for row_index, raw in enumerate(rows or []):
         if not isinstance(raw, dict):
-            continue
+            raise ValueError(f"数据集行[{row_index}] 必须是对象")
         source = str(raw.get("source_dir") or raw.get("source_image_dir") or "").strip()
         image = str(raw.get("image_dir") or raw.get("resized_image_dir") or "").strip()
         cache = str(raw.get("cache_dir") or raw.get("lora_cache_dir") or "").strip()
         if not source and not image and not cache:
-            continue
+            raise ValueError(
+                f"数据集行[{row_index}] 至少需要填写 source、image 或 cache"
+            )
         if not source:
             source = image
         source_path = _resolve_project_path(source)
@@ -619,13 +626,15 @@ def merge_stage_schedule_from_dataset_config(cfg: dict[str, Any] | None) -> dict
         payload = dict(data)
         if "general" in data and isinstance(data.get("general"), dict):
             payload["general"] = dict(data.get("general") or {})
-    except Exception:
+    except Exception as tomlkit_exc:
         try:
             import toml as _toml
 
             payload = _toml.loads(dataset_path.read_text(encoding="utf-8"))
-        except Exception:
-            return merged
+        except Exception as toml_exc:
+            raise ValueError(
+                f"数据集配置阶段调度解析失败: {dataset_path}"
+            ) from toml_exc
     fields = _stage_schedule_fields_from_dataset_data(payload if isinstance(payload, dict) else {})
     if not fields:
         return merged
