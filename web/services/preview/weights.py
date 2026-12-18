@@ -189,7 +189,15 @@ def _group_weight_scope_label(weight: dict[str, Any], source_task: dict[str, Any
 
 def _weight_meta(path: Path, *, task: dict[str, Any] | None = None) -> dict[str, Any]:
     stat = path.stat()
-    metadata = call("_read_safetensors_metadata", path)
+    metadata_error = ""
+    if path.suffix.lower() == ".safetensors":
+        try:
+            metadata = call("_read_safetensors_metadata", path)
+        except ValueError as exc:
+            metadata = {}
+            metadata_error = str(exc)
+    else:
+        metadata = {}
     epoch = call("_int_or_none", metadata.get("ss_epoch"))
     steps = call("_int_or_none", metadata.get("ss_steps"))
     num_epochs = call("_int_or_none", metadata.get("ss_num_epochs"))
@@ -218,17 +226,25 @@ def _weight_meta(path: Path, *, task: dict[str, Any] | None = None) -> dict[str,
         "mtime_text": datetime.fromtimestamp(stat.st_mtime).strftime("%Y-%m-%d %H:%M:%S"),
         "size_bytes": stat.st_size,
         "output_name": output_name,
+        "metadata_source": (
+            "error" if metadata_error else
+            "safetensors_header" if path.suffix.lower() == ".safetensors" else
+            "unavailable"
+        ),
+        "metadata_error": metadata_error,
     }
 
 
 def _weight_kind(name: str, output_name: str) -> str:
-    if output_name and name == f"{output_name}.safetensors":
+    suffix = Path(name).suffix
+    stem_name = name[: -len(suffix)] if suffix else name
+    if output_name and stem_name == output_name:
         return "final"
-    if output_name and name == f"{output_name}-checkpoint.safetensors":
+    if output_name and stem_name == f"{output_name}-checkpoint":
         return "resume"
-    if re.search(r"-step\d+\.safetensors$", name):
+    if re.search(r"-step\d+\.(?:safetensors|pt|pth|bin|ckpt)$", name):
         return "step"
-    if re.search(r"-\d{6}\.safetensors$", name):
+    if re.search(r"-\d{6}\.(?:safetensors|pt|pth|bin|ckpt)$", name):
         return "epoch"
     return "weight"
 

@@ -22,7 +22,7 @@ CONFIGS_DIR = settings_service.CONFIGS_DIR
 SETTINGS_FILE = settings_service.SETTINGS_FILE
 
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
-WEIGHT_EXTS = {".safetensors"}
+WEIGHT_EXTS = {".safetensors", ".pt", ".pth", ".bin", ".ckpt"}
 DEFAULT_TRAINING_DIR = "output/ckpt/sample"
 DEFAULT_INFERENCE_DIR = "output/tests"
 DEFAULT_OUTPUT_ROOT = settings_service.DEFAULT_OUTPUT_ROOT
@@ -210,7 +210,7 @@ def _resolve_weight_file(value: str, *, task: dict[str, Any] | None = None) -> P
             value,
             root=root,
             allowed_dirs=allowed,
-            require_suffix=".safetensors",
+            require_suffix=get("WEIGHT_EXTS"),
         )
     except ValueError as exc:
         msg = str(exc)
@@ -219,7 +219,7 @@ def _resolve_weight_file(value: str, *, task: dict[str, Any] | None = None) -> P
         if ".." in msg:
             raise ValueError("权重路径不能包含 ..") from exc
         if "只支持" in msg:
-            raise ValueError("只支持 .safetensors 权重文件") from exc
+            raise ValueError("只支持 .safetensors、.pt、.pth、.bin 或 .ckpt 权重文件") from exc
         # Keep legacy user-facing wording for outside/project escapes.
         raise ValueError("权重文件只允许从训练输出目录或全局输出目录下载") from exc
 
@@ -251,8 +251,8 @@ def _allowed_weight_dirs(task: dict[str, Any] | None = None) -> list[Path]:
     # Prefer effective settings so allowlist matches analysis service.
     try:
         settings = call("get_preview_settings")
-    except Exception:
-        settings = call("_load_settings")
+    except Exception as exc:
+        raise RuntimeError(f"读取预览设置失败，无法确定权重目录: {exc}") from exc
     return path_safety.allowed_weight_dirs(
         root=_root(),
         output_root=call("_resolve_global_output_root"),
