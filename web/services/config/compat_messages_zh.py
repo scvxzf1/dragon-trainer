@@ -61,6 +61,33 @@ STATIC_COMPAT_MESSAGES_ZH: dict[str, str] = {
         "ConvRot 覆盖注意力层且配合 attn_mode=flash + torch_compile 时可能产生 float32 Q/K/V"
         "（Flash 入口会自动强转兜底）；若无需量化注意力层，建议改用 convrot_scope=mlp 以省去强转开销。"
     ),
+    "invalid_block_swap_disk_slab_dir": (
+        "block_swap_disk_slab_dir 路径非法（禁止包含 '..' 上级目录段）；请填写合法的本机 NVMe 目录或留空关闭。"
+    ),
+    "invalid_block_swap_disk_ring_size": (
+        "block_swap_disk_ring_size 必须是大于等于 2 的整数（推荐默认 2）。"
+    ),
+    "invalid_block_swap_disk_evict_page_cache": (
+        "block_swap_disk_evict_page_cache 仅支持布尔值（true / false）。"
+    ),
+    "block_swap_disk_slab_dynamic": "硬盘 Slab 卸载不支持动态换块，请将 auto_block_swap_mode 改为 startup。",
+    "block_swap_disk_slab_ignored": (
+        "已填写 block_swap_disk_slab_dir，但当前 blocks_to_swap=0，硬盘 Slab 卸载不会生效。"
+    ),
+    "block_swap_disk_slab_restore_mode": (
+        "硬盘 Slab 卸载要求 block_swap_restore_mode='slab'，且不能与 adaptive_precision='fp16_fp32' 同用。"
+    ),
+    "block_swap_disk_slab_transfer_dtype": (
+        "硬盘 Slab 卸载当前仅支持 block_swap_transfer_dtype='bf16'；请先将传输精度切回 bf16。"
+    ),
+    "block_swap_disk_slab_non_bf16_base": (
+        "当前 base_compute 非 bf16：已打包的 int8 / 量化块会自动回退驻留 CPU 内存，"
+        "仅均匀 BF16 块会落盘到硬盘 Slab。"
+    ),
+    "block_swap_disk_slab_experimental": (
+        "实验功能提示：填写 'source' 可零写入直接 pread 读取原 .safetensors；填写目录路径也会优先直读原文件、"
+        "仅对不匹配块惰性落盘临时 slab（退出时自动删除）。强烈要求高带宽 NVMe（SATA SSD 实测仅约 260 MB/s 会严重拖慢步时）。"
+    ),
     # Audited C1 codes (docs/findings/compat_unverified_audit_20261109.md).
     "qwen_image_2_1_mixed_precision": (
         "Qwen Image 2.1 仅验收过 bf16；该 mixed_precision 在 torch/sdpa 路径会生效，"

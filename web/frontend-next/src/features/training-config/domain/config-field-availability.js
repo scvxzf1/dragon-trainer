@@ -61,6 +61,9 @@ const BLOCK_SWAP_CHILD_KEYS = new Set([
     'block_swap_int8_staging_ring',
     'block_swap_int8_dual_stream',
     'block_swap_int8_restore_chunk_rows',
+    'block_swap_disk_slab_dir',
+    'block_swap_disk_ring_size',
+    'block_swap_disk_evict_page_cache',
     'disable_block_swap_for_eval',
     'block_swap_profile_jsonl',
 ]);
@@ -70,6 +73,11 @@ const BLOCK_SWAP_CHILD_KEYS = new Set([
 const BLOCK_SWAP_INT8_FUSED_KEYS = new Set([
     'block_swap_int8_staging_ring',
     'block_swap_int8_dual_stream',
+]);
+
+const BLOCK_SWAP_DISK_SLAB_CHILD_KEYS = new Set([
+    'block_swap_disk_ring_size',
+    'block_swap_disk_evict_page_cache',
 ]);
 
 const PROBE_PARENT_BY_KEY = new Map([
@@ -462,6 +470,41 @@ export function configFieldAvailability(key, context = {}) {
         }
         if (key === 'block_swap_int8_restore_chunk_rows' && int8RestoreMode !== 'reuse_storage') {
             return unavailable('仅 INT8 恢复模式 = reuse_storage 使用该参数。', 'block-swap-int8-not-reuse');
+        }
+    }
+
+    if (key === 'block_swap_disk_slab_dir' || BLOCK_SWAP_DISK_SLAB_CHILD_KEYS.has(key)) {
+        if (dynamicSwap && toggleEnabled(context, 'auto_block_swap')) {
+            return unavailable('硬盘 Slab 卸载不支持动态换块。', 'block-swap-disk-dynamic');
+        }
+        const transferDtype = String(contextValue(context, 'block_swap_transfer_dtype', 'bf16') ?? 'bf16')
+            .trim()
+            .toLowerCase();
+        if (!['bf16', 'bfloat16'].includes(transferDtype)) {
+            return unavailable(
+                '硬盘 Slab 卸载当前仅支持传输精度 = bf16。',
+                'block-swap-disk-transfer-dtype',
+            );
+        }
+        const restoreMode = String(contextValue(context, 'block_swap_restore_mode', 'slab') ?? 'slab')
+            .trim()
+            .toLowerCase();
+        if (restoreMode !== 'slab') {
+            return unavailable(
+                '硬盘 Slab 卸载要求块交换恢复路径 = slab。',
+                'block-swap-disk-restore-mode',
+            );
+        }
+        if (BLOCK_SWAP_DISK_SLAB_CHILD_KEYS.has(key)) {
+            const diskDir = String(contextValue(context, 'block_swap_disk_slab_dir', '') ?? '')
+                .trim()
+                .toLowerCase();
+            if (['', 'off', 'none', 'false', '0'].includes(diskDir)) {
+                return unavailable(
+                    '请先填写硬盘 Slab 卸载目录（block_swap_disk_slab_dir）。',
+                    'block-swap-disk-disabled',
+                );
+            }
         }
     }
 

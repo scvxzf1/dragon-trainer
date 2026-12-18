@@ -53,12 +53,15 @@ def reconfigure_block_swap(offloader, blocks, count: int) -> bool:
     previous = offloader.blocks_to_swap
     if count == previous:
         return False
+    if getattr(offloader, "_disk_slab_store", None) is not None:
+        raise ValueError("Dynamic swap cannot migrate disk-backed slabs")
     for index in list(offloader.futures):
         offloader._wait_blocks_move(index, phase="reconfigure")
     synchronize_device(offloader.device)
     offloader.flush_profile_events(blocking=True)
     offloader._ensure_cpu_weight_masters(blocks)
     offloader._swap_gpu_slab_cache.clear()
+    getattr(offloader, "_swap_gpu_slab_plan_cache", {}).clear()
     offloader._slot_assignments.clear()
     slots = offloader._mixed_representation_slots
     slots.release_bindings(offloader, blocks)

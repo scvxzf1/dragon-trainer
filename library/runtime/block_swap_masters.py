@@ -283,6 +283,8 @@ def _capture_cpu_master(
 
 
 def _parked_cpu_master_tensor(master: _CpuMaster) -> torch.Tensor:
+    if hasattr(master, "parked_placeholder"):
+        return master.parked_placeholder()
     if isinstance(master, Int8BlockSwapCpuMaster):
         return master.quantized
     if isinstance(master, Params4bitBlockSwapCpuMaster):
@@ -299,6 +301,7 @@ def _bind_captured_cpu_weights(
     *,
     allow_cuda: bool = False,
     use_int8_master: bool = False,
+    park_disk_refs: bool = False,
 ) -> None:
     """Release duplicate CPU payload after a block's native masters are captured.
 
@@ -312,6 +315,10 @@ def _bind_captured_cpu_weights(
         if (type(weight) is not nn.Parameter or weight.requires_grad
                 or weight.device.type not in (("cpu", "cuda") if allow_cuda else ("cpu",))
                 ):
+            continue
+        if hasattr(master, "parked_placeholder"):
+            if allow_cuda or park_disk_refs:
+                weight.data = master.parked_placeholder()
             continue
         if isinstance(master, Int8BlockSwapCpuMaster):
             if (use_int8_master and weight.device.type == "cpu") or (
@@ -332,6 +339,8 @@ def _restore_cpu_master_tensor(
     dtype: torch.dtype,
     non_blocking: bool = True,
 ) -> torch.Tensor:
+    if hasattr(master, "parked_placeholder"):
+        raise RuntimeError("DiskSlabMasterRef must be restored through DiskSlabStore")
     if isinstance(master, Int8BlockSwapCpuMaster):
         return master.to_tensor(device=device, dtype=dtype, non_blocking=non_blocking)
     # Params4bit 分支不在此函数处理 (走 _restore_params4bit_master 整体搬运);

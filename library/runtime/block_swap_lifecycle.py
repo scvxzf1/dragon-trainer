@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import torch
 
+from .block_swap_disk_slab import DiskSlabMasterRef
 from .block_swap_masters import (
     Params4bitBlockSwapCpuMaster,
     _bind_params4bit_master,
@@ -48,6 +49,7 @@ def _drain(offloader):
 def _release_execution_storage(offloader):
     offloader._mixed_representation_slots.clear()
     offloader._swap_gpu_slab_cache.clear()
+    getattr(offloader, "_swap_gpu_slab_plan_cache", {}).clear()
     offloader._swap_gpu_scale_slab_cache.clear()
     offloader._slot_assignments.clear()
     offloader._slab_slot_by_block.clear()
@@ -84,11 +86,17 @@ def _restore(offloader, blocks, state):
     for index, block in enumerate(blocks):
         masters = offloader._cpu_weight_masters[index]
         dtypes = offloader._cpu_weight_master_dtypes[index]
+        disk_slab = None
         for name, master in masters.items():
             module = offloader._get_block_module_map(index, block)[name]
             if index < resident:
                 if isinstance(master, Params4bitBlockSwapCpuMaster):
                     _bind_params4bit_master(module, master, offloader.device)
+                elif isinstance(master, DiskSlabMasterRef):
+                    if disk_slab is None:
+                        disk_slab = offloader._disk_slab_store.read_block_copy(index)
+                    payload = disk_slab.narrow(0, master.offset, master.numel_val).view(master.shape)
+                    module.weight.data = payload.to(device=offloader.device, dtype=dtypes[name])
                 else:
                     module.weight.data = _restore_cpu_master_tensor(
                         master, device=offloader.device, dtype=dtypes[name],

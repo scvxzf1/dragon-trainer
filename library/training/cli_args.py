@@ -1416,6 +1416,43 @@ def add_dit_training_arguments(parser: argparse.ArgumentParser):
         ),
     )
     parser.add_argument(
+        "--block_swap_disk_slab_dir",
+        type=str,
+        default="",
+        help=(
+            "[EXPERIMENTAL] Enable disk-backed block-swap offloading on low-RAM hosts. "
+            "Set to 'source' for zero-write direct pread/preadv straight from the "
+            "source .safetensors weights (no temp file written), or set a directory "
+            "path (direct-preads matching blocks first and only writes a lazy temp "
+            "slab file for non-matching blocks). 'off' disables even with an env override. "
+            "Direct reads require os.pread and immutable files. Dynamic swap is unsupported. Requires "
+            "block_swap_restore_mode=slab, block_swap_transfer_dtype=bf16, and fast "
+            "NVMe storage (SATA SSD bottlenecks step throughput). "
+            "Env fallback: ANIMA_BLOCK_SWAP_DISK_SLAB_DIR."
+        ),
+    )
+    parser.add_argument(
+        "--block_swap_disk_ring_size",
+        type=int,
+        default=None,
+        help=(
+            "[EXPERIMENTAL] Number of pinned-RAM ring slots (>= 2, default 2) used "
+            "to prefetch block slabs from disk when block_swap_disk_slab_dir is "
+            "active. Env fallback: ANIMA_BLOCK_SWAP_DISK_RING_SIZE."
+        ),
+    )
+    parser.add_argument(
+        "--block_swap_disk_evict_page_cache",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "[EXPERIMENTAL] Advise the OS via posix_fadvise(POSIX_FADV_DONTNEED) "
+            "to drop disk-slab file pages after writes/reads so Linux page cache "
+            "stays bounded on small-RAM hosts. Default off. "
+            "Env fallback: ANIMA_BLOCK_SWAP_DISK_EVICT_CACHE."
+        ),
+    )
+    parser.add_argument(
         "--selective_checkpoint",
         type=str,
         default="off",

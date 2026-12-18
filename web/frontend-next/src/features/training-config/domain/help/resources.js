@@ -198,7 +198,7 @@ export const FIELD_HELP_RESOURCES_ZH = {
       { text: '各族上限：Anima 26（40块版 38）、Krea-2 26、Z-Image 28、Qwen 2.1 30、MOSS 40。', families: ['anima', 'krea2_raw', 'z_image', 'qwen_image_2_1', 'moss_image'] },
       { text: 'Qwen 2.1 开启 blocks_to_swap > 0 时须同时开启 gradient_checkpointing。', families: ['qwen_image_2_1'] },
     ],
-    relatedKeys: ['auto_block_swap', 'block_swap_transfer_dtype', 'block_swap_profile_jsonl'],
+    relatedKeys: ['auto_block_swap', 'block_swap_transfer_dtype', 'block_swap_disk_slab_dir', 'block_swap_profile_jsonl'],
   },
   pipeline_parallel: {
     version: 2,
@@ -560,7 +560,7 @@ export const FIELD_HELP_RESOURCES_ZH = {
       { value: 'slab', when: '将槽位内多个权重合并做连续内存传输（默认）。' },
       { value: 'foreach', when: '逐张量独立恢复（自适应精度岛屿模式要求用此项）。' },
     ],
-    relatedKeys: ['block_swap_transfer_dtype'],
+    relatedKeys: ['block_swap_transfer_dtype', 'block_swap_disk_slab_dir'],
   },
   block_swap_int8_restore_mode: {
     version: 2,
@@ -606,6 +606,45 @@ export const FIELD_HELP_RESOURCES_ZH = {
       { value: '256 ~ 512', label: '仅在 reuse_storage 模式下分块降峰值' },
     ],
     relatedKeys: ['block_swap_int8_restore_mode'],
+  },
+  block_swap_disk_slab_dir: {
+    version: 2,
+    summary: '[实验] 把 CPU 侧静态 block-swap 块卸载到磁盘，并用固定大小的锁页内存环形缓冲按步顺向 pread 预取（推荐填 source 零写入直读原 .safetensors）。',
+    recommendation: '仅在主机内存不够常驻整套 DiT 权重且底模位于高带宽 NVMe 时使用：优先填 source（零写入直读原文件，省掉 20+ GB 启动写盘与 SSD 磨损）；或填目录路径作为不匹配块的惰性兜底；内存充足时留空关闭。',
+    examples: [
+      { value: '（留空 / off）', label: '关闭硬盘卸载，保留常规主机内存/锁页内存 slab（默认）' },
+      { value: 'source', label: '零写入直读原 .safetensors（推荐，免 20+ GB 启动写盘与 SSD 磨损）' },
+      { value: '/mnt/nvme/slab_tmp', label: '优先零写入直读原文件，不匹配块惰性落盘到指定 NVMe 目录' },
+    ],
+    cautions: [
+      '仅兼容 block_swap_restore_mode=slab 与 block_swap_transfer_dtype=bf16，不支持动态换块。',
+      '直读需要系统支持 os.pread，启动时逐块比对完整权重。训练期间请勿修改源文件。source 模式下不匹配的块会保留在内存中。',
+      '留空会读取环境变量 ANIMA_BLOCK_SWAP_DISK_SLAB_DIR。显式填 off 可强制关闭。',
+    ],
+    relatedKeys: ['blocks_to_swap', 'block_swap_restore_mode', 'block_swap_disk_ring_size', 'block_swap_disk_evict_page_cache'],
+  },
+  block_swap_disk_ring_size: {
+    version: 2,
+    summary: '[实验] 从硬盘向固定内存预取块权重时使用的环形缓冲槽位数（须 ≥ 2）。',
+    recommendation: '保持默认 2（足够支撑顺向接力预取；以 Krea-2 13B 为例仅占约 1.62 GiB 锁页内存）；仅在 NVMe 抖动明显且内存有余时尝试 3 或 4。',
+    examples: [
+      { value: '2', label: '双槽乒乓预取（默认，最低锁页内存开销）' },
+      { value: '3 ~ 4', label: '增大环形跑道吸收盘读波动，代价是成倍增加锁页缓冲体积' },
+    ],
+    cautions: [
+      '环境变量兜底：ANIMA_BLOCK_SWAP_DISK_RING_SIZE。',
+    ],
+    relatedKeys: ['block_swap_disk_slab_dir', 'block_swap_disk_evict_page_cache'],
+  },
+  block_swap_disk_evict_page_cache: {
+    version: 2,
+    summary: '[实验] 写入或读取块 slab 后调用 posix_fadvise(POSIX_FADV_DONTNEED) 提示内核释放页缓存，避免系统内存被临时文件占满。',
+    recommendation: '主机物理内存较宽裕且希望 OS 帮忙缓存热块时保持关闭（false）；小内存主机必须限制页缓存膨胀时开启（true）。',
+    cautions: [
+      '开启后每次步进都需真实穿过盘读，若目录位于慢盘会进一步放大瓶颈。',
+      '环境变量兜底：ANIMA_BLOCK_SWAP_DISK_EVICT_CACHE。',
+    ],
+    relatedKeys: ['block_swap_disk_slab_dir', 'block_swap_disk_ring_size'],
   },
   selective_checkpoint: {
     version: 2,

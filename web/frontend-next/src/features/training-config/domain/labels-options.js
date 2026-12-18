@@ -31,6 +31,9 @@ export const FIELD_LABEL_ZH = {
     block_swap_int8_staging_ring: 'INT8 Staging 缓冲数（仅 fused）',
     block_swap_int8_dual_stream: 'INT8 双流解耦（仅 fused）',
     block_swap_int8_restore_chunk_rows: 'INT8 分块恢复行数（仅 reuse_storage）',
+    block_swap_disk_slab_dir: '硬盘 Slab 卸载目录（实验）',
+    block_swap_disk_ring_size: '硬盘 Slab 环形缓冲槽数（实验）',
+    block_swap_disk_evict_page_cache: '硬盘 Slab 驱逐页缓存（实验）',
     base_compute: '底模计算路径',
     jetfire_mode: 'Jetfire 前反向模式',
     jetfire_scope: 'Jetfire 量化范围',
@@ -319,6 +322,7 @@ export const FIELD_OPTIONS = {
     // 0 = one buffer per swapped slot (fastest, swap x 48 MiB); 1 = one shared
     // buffer (lowest footprint, makes swap 6/7 fit); 2 = two-buffer ring.
     block_swap_int8_staging_ring: [0, 1, 2],
+    block_swap_disk_ring_size: [2, 3, 4],
     base_compute: ['bf16', 'w8a16_convrot', 'w8a8_convrot', 'nf4', 'w8a8_jetfire', 'w8a8_fp8', 'w8a8_mxfp8'],
     jetfire_mode: ['bidirectional_int8', 'forward_int8_backward_bf16'],
     jetfire_scope: ['main_blocks', 'mlp', 'all'],

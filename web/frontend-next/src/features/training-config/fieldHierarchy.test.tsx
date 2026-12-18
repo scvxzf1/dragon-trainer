@@ -160,6 +160,32 @@ it("collapses inactive dependent children into the secondary drawer and expands 
   const subpanel = residency.querySelector('.training-dependent-panel[data-parent-key="blocks_to_swap"]') as HTMLElement;
   expect(subpanel).not.toBeNull();
   expect(within(subpanel).getByLabelText("块交换传输精度")).toBeEnabled();
+  expect(within(subpanel).queryByLabelText("硬盘 Slab 卸载目录（实验）")).not.toBeInTheDocument();
+
+  // Switch restore_mode to slab + set disk dir -> disk slab parent & grandchildren mount under blocks_to_swap.
+  const diskDraft: TrainingDraft = {
+    ...activeDraft,
+    block_swap_restore_mode: "slab",
+    block_swap_disk_slab_dir: "/mnt/nvme/slabs",
+  };
+  view.rerender(
+    <TrainingStageFields
+      stage="resources"
+      search=""
+      view="applicable"
+      expandedGroups={{ "resources\0\0applicable": { residency: true } }}
+      fields={swapFields}
+      draft={diskDraft}
+      baseline={inactiveDraft}
+      ownKeys={new Set(["blocks_to_swap", "block_swap_disk_slab_dir"])}
+      disabled={false}
+      onChange={vi.fn()}
+    />,
+  );
+  const diskSubpanel = residency.querySelector('.training-dependent-panel[data-parent-key="blocks_to_swap"]') as HTMLElement;
+  expect(within(diskSubpanel).getByLabelText("硬盘 Slab 卸载目录（实验）")).toBeEnabled();
+  expect(within(diskSubpanel).getByLabelText("硬盘 Slab 环形缓冲槽数（实验）")).toBeEnabled();
+  expect(within(diskSubpanel).getByLabelText("硬盘 Slab 驱逐页缓存（实验）")).toBeEnabled();
 });
 
 it("formats model-family and effective training summaries without cross-family bleed", () => {
