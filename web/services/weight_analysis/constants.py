@@ -8,7 +8,7 @@ from pathlib import Path
 import re
 
 ROOT = anima_home()
-WEIGHT_EXTS = {".safetensors"}
+WEIGHT_EXTS = {".safetensors", ".pt", ".pth", ".bin", ".ckpt"}
 MAX_ANALYSIS_WEIGHT_LIMIT = 500
 MAX_METADATA_ITEMS = 80
 MAX_UPLOAD_WEIGHT_BYTES = 512 * 1024 * 1024

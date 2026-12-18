@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 from typing import Any, Mapping
 
+from library.models.component_loader_utils import load_state_dict_from_path
 from web.services import path_safety
 
 CONTINUE_LORA_KINDS = {"LoRA", "DoRA", "LoHa", "LoKr", "GLoRA"}
@@ -50,6 +51,7 @@ CONTINUE_LORA_UNSUPPORTED_KEY_FRAGMENTS = (
     "freq_router.",
     "content_router.",
 )
+WEIGHT_EXTS = (".safetensors", ".pt", ".pth", ".bin", ".ckpt")
 
 
 def inspect_continue_lora_weight(
@@ -80,7 +82,7 @@ def inspect_continue_lora_weight(
             raw_path,
             root=project_root,
             allowed_dirs=allow,
-            require_suffix=".safetensors",
+            require_suffix=WEIGHT_EXTS,
         )
     except ValueError as exc:
         # Preserve prior wording for empty/illegal where possible
@@ -92,7 +94,7 @@ def inspect_continue_lora_weight(
     if not os.access(weight_path, os.R_OK):
         raise ValueError("权重文件不可读取")
 
-    metadata, keys = _read_safetensors_header(weight_path)
+    metadata, keys, metadata_source = _read_continue_weight(weight_path)
     kind = _detect_continue_lora_kind(keys, metadata)
     if kind not in CONTINUE_LORA_KINDS:
         raise ValueError("这个 safetensors 未识别为 LoRA、DoRA、LoHa、LoKr 或 GLoRA 权重")
@@ -111,6 +113,8 @@ def inspect_continue_lora_weight(
         "path": _display_project_path(weight_path, project_root),
         "kind": kind,
         "metadata": _safe_continue_lora_metadata(metadata),
+        "metadata_source": metadata_source,
+        "metadata_available": bool(metadata),
         "compatible": compatible,
         "message": message,
     }
@@ -118,6 +122,19 @@ def inspect_continue_lora_weight(
 
 def _read_safetensors_header(path: Path) -> tuple[dict[str, str], list[str]]:
     return path_safety.read_safetensors_header(path)
+
+
+def _read_continue_weight(path: Path) -> tuple[dict[str, str], list[str], str]:
+    if path.suffix.lower() == ".safetensors":
+        metadata, keys = _read_safetensors_header(path)
+        return metadata, keys, "safetensors_header"
+    try:
+        state_dict = load_state_dict_from_path(path, device="cpu")
+    except Exception as exc:
+        raise ValueError(f"读取继续训练权重失败 ({path}): {exc}") from exc
+    if not isinstance(state_dict, Mapping):
+        raise ValueError(f"继续训练权重必须是 state_dict 映射: {path}")
+    return {}, [str(key) for key in state_dict.keys()], "unavailable"
 
 
 def _detect_continue_lora_kind(keys: list[str], metadata: dict[str, str]) -> str:

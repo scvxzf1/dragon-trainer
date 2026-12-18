@@ -43,6 +43,7 @@ from web.services.settings_service import display_path, resolve_image_test_save_
 
 ROOT = anima_home()
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
+LORA_WEIGHT_EXTS = {".safetensors", ".pt", ".pth", ".bin", ".ckpt"}
 ALLOWED_SAMPLERS = {"euler", "er_sde", "lcm"}
 ALLOWED_ATTN_MODES = {"flash", "torch", "mem_efficient", "sageattn", "flex", "xformers", "sdpa"}
 ALLOWED_RUNTIME_DTYPES = set(RUNTIME_DTYPE_CHOICES)
@@ -112,10 +113,18 @@ class ImageTestService:
             if self.status == "running":
                 raise RuntimeError("已有生图测试任务正在运行")
             training_svc = self.app.get("training_service")
-            try:
-                available_gpus = await training_svc.list_gpus() if training_svc is not None else []
-            except Exception:
+            if training_svc is None:
+                if payload.get("gpu_index") not in (None, "", "auto", "default"):
+                    raise RuntimeError("无法探测 GPU，不能校验 gpu_index：training_service 不可用")
                 available_gpus = []
+            else:
+                try:
+                    available_gpus = await training_svc.list_gpus()
+                except Exception as exc:
+                    requested_gpu = payload.get("gpu_index")
+                    if requested_gpu not in (None, "", "auto", "default"):
+                        raise RuntimeError(f"无法探测 GPU，不能校验 gpu_index: {exc}") from exc
+                    raise RuntimeError(f"无法探测 GPU，无法启动生图测试: {exc}") from exc
 
             normalized = _normalize_image_test_request(
                 payload,
@@ -581,11 +590,8 @@ def _resolve_image_test_model_config_path(value: str) -> Path | None:
         return None
     try:
         return config_service._resolve_project_path(raw)
-    except Exception:
-        path = Path(os.path.expandvars(raw)).expanduser()
-        if path.is_absolute():
-            return path.resolve()
-        return (ROOT / raw.lstrip("/")).resolve()
+    except Exception as exc:
+        raise ValueError(f"模型路径无法解析 ({key}): {raw}: {exc}") from exc
 
 
 def _is_image_test_default_model_path(*, current_raw: str, default_raw: str) -> bool:
@@ -603,9 +609,11 @@ def _is_image_test_default_model_path(*, current_raw: str, default_raw: str) -> 
 def _image_test_global_model_settings() -> dict[str, Any]:
     try:
         payload = settings_service.get_global_settings()
-    except Exception:
-        return {}
-    return payload if isinstance(payload, dict) else {}
+    except Exception as exc:
+        raise RuntimeError(f"读取生图测试全局模型设置失败: {exc}") from exc
+    if not isinstance(payload, dict):
+        raise RuntimeError("生图测试全局模型设置格式无效：必须是对象")
+    return payload
 
 
 def _normalize_image_test_gpu_selection(
@@ -623,7 +631,7 @@ def _normalize_image_test_gpu_selection(
     if index < 0:
         raise ValueError("GPU 选择不合法")
     matched = None
-    if available_gpus:
+    if available_gpus is not None:
         matched = next(
             (
                 item
@@ -646,8 +654,8 @@ def _resolve_image_test_weight_path(
     clean = _normalize_image_test_weight_value(value)
     if not clean:
         raise ValueError("请填写 LoRA 权重路径")
-    if not clean.lower().endswith(".safetensors"):
-        raise ValueError("只支持 .safetensors 权重文件")
+    if Path(clean).suffix.lower() not in LORA_WEIGHT_EXTS:
+        raise ValueError("只支持 .safetensors、.pt、.pth、.bin 或 .ckpt 权重文件")
     if ".." in Path(clean).parts:
         raise ValueError("LoRA 权重路径不允许包含 ..")
     path = Path(clean)
@@ -667,7 +675,7 @@ def _resolve_image_test_weight_path(
                 clean,
                 root=ROOT,
                 allowed_dirs=allowlist,
-                require_suffix=".safetensors",
+                require_suffix=LORA_WEIGHT_EXTS,
             )
         except ValueError as exc:
             msg = str(exc)
@@ -749,7 +757,7 @@ def _collect_image_test_weight_matches(name: str, search_dirs: list[Path]) -> li
         if not search_dir.exists() or not search_dir.is_dir():
             continue
         for candidate in search_dir.rglob(name):
-            if not candidate.is_file() or candidate.suffix.lower() != ".safetensors":
+            if not candidate.is_file() or candidate.suffix.lower() not in LORA_WEIGHT_EXTS:
                 continue
             resolved = candidate.resolve()
             key = str(resolved)

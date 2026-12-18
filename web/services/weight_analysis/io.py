@@ -9,6 +9,8 @@ from pathlib import Path
 import torch
 
 from web.services import path_safety
+from web.services.weight_analysis.constants import WEIGHT_EXTS
+from library.models.component_loader_utils import load_state_dict_from_path
 
 
 def _read_safetensors_header(path: Path) -> tuple[dict[str, str], list[str]]:
@@ -65,4 +67,19 @@ def _load_safetensors_tensors_bytes(data: bytes) -> dict[str, torch.Tensor]:
         return {str(key): tensor.detach().cpu() for key, tensor in load(data).items()}
     except Exception as exc:
         raise ValueError(f"读取 safetensors 上传张量失败: {exc}") from exc
+
+
+def load_weight_tensors(path: Path) -> dict[str, torch.Tensor]:
+    """Load supported weight formats with a single fail loud contract."""
+    if path.suffix.lower() == ".safetensors":
+        return _load_safetensors_tensors(path)
+    if path.suffix.lower() not in WEIGHT_EXTS:
+        raise ValueError(f"不支持的权重格式: {path.suffix}")
+    try:
+        state = load_state_dict_from_path(path, device="cpu")
+    except Exception as exc:
+        raise ValueError(f"读取权重失败 ({path}): {exc}") from exc
+    if not isinstance(state, dict):
+        raise ValueError(f"权重必须是 state_dict 映射: {path}")
+    return state
 

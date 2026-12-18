@@ -9,9 +9,11 @@ from typing import Any, Mapping
 
 from web.services import path_safety, preview_service, settings_service
 from web.services.weight_analysis.constants import MAX_ANALYSIS_WEIGHT_LIMIT
+from web.services.weight_analysis.constants import WEIGHT_EXTS
 from web.services.weight_analysis.context import get
 
 TASK_SCAN_LIMIT = 160
+_LAST_HISTORY_ERROR: str | None = None
 
 
 def _root() -> Path:
@@ -64,6 +66,8 @@ def list_analysis_weights(
     directories: list[str] = []
     errors: list[str] = []
     tasks = _analysis_source_tasks(training_service, include_archived=include_archived)
+    if _LAST_HISTORY_ERROR:
+        errors.append(f"历史任务读取失败: {_LAST_HISTORY_ERROR}")
     scanned = tasks[:TASK_SCAN_LIMIT]
     truncated = len(tasks) >= TASK_SCAN_LIMIT
 
@@ -109,7 +113,8 @@ def list_analysis_weights(
         reverse=True,
     )[:limit]
     return {
-        "ok": True,
+        "ok": not bool(errors),
+        "degraded": bool(errors),
         "directory": " · ".join(directories[:2]) + (" · ..." if len(directories) > 2 else ""),
         "directories": directories,
         "directory_exists": bool(directories),
@@ -137,8 +142,8 @@ def _task_relative_weight(value: str, task_dir: Path, allowed: list[Path]) -> Pa
         resolved = (task_dir / candidate).resolve()
         if not resolved.is_relative_to(task_dir) or not path_safety.is_under_allowed_dirs(resolved, allowed):
             raise ValueError("路径超出允许范围")
-        if resolved.suffix.lower() != ".safetensors":
-            raise ValueError("只支持 .safetensors 文件")
+        if resolved.suffix.lower() not in WEIGHT_EXTS:
+            raise ValueError("只支持 .safetensors、.pt、.pth、.bin 或 .ckpt 文件")
         if resolved.is_file():
             return resolved
     raise FileNotFoundError("权重文件不存在")
@@ -151,8 +156,8 @@ def resolve_analysis_weight(value: str, *, task: dict[str, Any] | None = None, t
         raise ValueError("请填写权重路径")
     if path_safety.contains_parent_ref(value) or path_safety.contains_parent_ref(raw):
         raise ValueError("权重路径不能包含 ..")
-    if Path(raw).suffix.lower() != ".safetensors":
-        raise ValueError("只支持 .safetensors 权重文件")
+    if Path(raw).suffix.lower() not in WEIGHT_EXTS:
+        raise ValueError("只支持 .safetensors、.pt、.pth、.bin 或 .ckpt 权重文件")
     if task or training_service is None:
         allowed = _allowed_weight_dirs(task=task)
     else:
@@ -161,7 +166,7 @@ def resolve_analysis_weight(value: str, *, task: dict[str, Any] | None = None, t
     try:
         try:
             resolved = path_safety.resolve_allowed_file(
-                value, root=_root(), allowed_dirs=allowed, require_suffix=".safetensors",
+                value, root=_root(), allowed_dirs=allowed, require_suffix=WEIGHT_EXTS,
             )
         except ValueError:
             if task_dir is None:
@@ -177,7 +182,7 @@ def resolve_analysis_weight(value: str, *, task: dict[str, Any] | None = None, t
         if ".." in msg:
             raise ValueError("权重路径不能包含 ..") from exc
         if "只支持" in msg:
-            raise ValueError("只支持 .safetensors 权重文件") from exc
+            raise ValueError("只支持 .safetensors、.pt、.pth、.bin 或 .ckpt 权重文件") from exc
         raise ValueError("权重文件只允许从训练输出目录或全局输出目录读取") from exc
     if not resolved.exists() or not resolved.is_file():
         raise FileNotFoundError("权重文件不存在")
@@ -191,6 +196,8 @@ def _normalize_user_path_value(value: str) -> str:
 
 
 def _analysis_source_tasks(training_service: Any | None, *, include_archived: bool) -> list[dict[str, Any]]:
+    global _LAST_HISTORY_ERROR
+    _LAST_HISTORY_ERROR = None
     if training_service is None:
         return []
     tasks: list[dict[str, Any]] = []
@@ -208,8 +215,9 @@ def _analysis_source_tasks(training_service: Any | None, *, include_archived: bo
         )
     try:
         history = training_service.list_history_tasks(include_archived=include_archived, limit=0)
-    except Exception:
+    except Exception as exc:
         history = []
+        _LAST_HISTORY_ERROR = str(exc)
     for item in history or []:
         if not isinstance(item, dict) or item.get("job") != "training":
             continue
@@ -277,8 +285,8 @@ def _task_output_dir(task: Mapping[str, Any]) -> Path | None:
 def _allowed_weight_dirs(task: dict[str, Any] | None = None, *, training_service: Any = None) -> list[Path]:
     try:
         settings = preview_service.get_preview_settings()
-    except Exception:
-        settings = {}
+    except Exception as exc:
+        raise RuntimeError(f"读取预览设置失败，无法校验权重路径: {exc}") from exc
     allowed = path_safety.allowed_weight_dirs(
         root=_root(),
         output_root=settings_service.resolve_output_root(),
