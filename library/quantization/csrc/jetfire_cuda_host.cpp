@@ -68,6 +68,10 @@ enum FnId {
     FN_ALIGNED_LORA,
     FN_ALIGNED_LORA_BIAS,
     FN_ALIGNED_E8_TAIL,
+    FN_ALIGNED_E8_G8,
+    FN_ALIGNED_LORA_G8,
+    FN_ALIGNED_E8_S12,
+    FN_ALIGNED_FP_S12,
     FN_COUNT
 };
 
@@ -123,6 +127,10 @@ static const char* kFnNames[FN_COUNT] = {
     "jf_aligned_lora",
     "jf_aligned_lora_bias",
     "jf_aligned_e8_tail",
+    "jf_aligned_e8_g8",
+    "jf_aligned_lora_g8",
+    "jf_aligned_e8_s12",
+    "jf_aligned_fp_s12",
 };
 
 constexpr int kMaxDevs = 32;
@@ -517,14 +525,28 @@ static torch::Tensor jf_gemm_internal(
         right_scales.scalar_type() == torch::kUInt8 &&
         ((uintptr_t(a_ptr) | uintptr_t(rc_ptr) | uintptr_t(y_ptr)) & 15u) == 0 &&
         (uintptr_t(sa_ptr) & (left_e8m0 ? 1u : 7u)) == 0 && (uintptr_t(rs_ptr) & 1u) == 0) {
+        // Match the original projection shape even when computing dX.
+        const bool tuned = ds.sm86_sms == 82 && !bias_ptr;
+        const auto in_features = transpose_right ? K : N;
+        const auto out_features = transpose_right ? N : K;
+        const bool moss_projection = tuned && M >= 4096 && M <= 4224 &&
+            ((in_features == 3072 && (out_features == 3072 || out_features == 16384)) ||
+             (in_features == 8192 && out_features == 3072));
         if (left_e8m0) {
-            if (fuse_lora_in_kernel) {
+            // Anima's split down projection and its tail both use the G2 order.
+            const bool anima_forward = tuned && transpose_right && M == 4200 && K == 2048 &&
+                (N == 2048 || N == 6144 || N == 8192);
+            if (moss_projection && transpose_right) {
+                fn_id = fuse_lora_in_kernel ? FN_ALIGNED_LORA_G8 : FN_ALIGNED_E8_S12;
+            } else if (anima_forward && !has_lora) {
+                fn_id = FN_ALIGNED_E8_G8;
+            } else if (fuse_lora_in_kernel) {
                 fn_id = bias_ptr ? FN_ALIGNED_LORA_BIAS : FN_ALIGNED_LORA;
             } else {
                 fn_id = bias_ptr ? FN_ALIGNED_BIAS : FN_ALIGNED_E8;
             }
         } else if (!bias_ptr && !fuse_lora_in_kernel) {
-            fn_id = FN_ALIGNED_FP;
+            fn_id = moss_projection && !transpose_right ? FN_ALIGNED_FP_S12 : FN_ALIGNED_FP;
         }
     }
     int m = (int)M, n = (int)N, k = (int)K;

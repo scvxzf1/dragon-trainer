@@ -146,23 +146,26 @@ def test_down_split_matches_full_grid():
     assert torch.equal(actual, full[:4200])
 
 
-@pytest.mark.parametrize("rows,rank,with_bias", [
-    (769, 0, False), (897, 7, True), (940, 0, True),
-    (4097, 16, False), (4160, 16, False), (4180, 16, False), (4192, 0, False),
+@pytest.mark.parametrize("rows,rank,with_bias,k,n", [
+    (769, 0, False, 256, 384), (897, 7, True, 256, 384), (940, 0, True, 256, 384),
+    (4097, 16, False, 256, 384), (4160, 16, False, 256, 384),
+    (4180, 16, False, 256, 384), (4192, 0, False, 256, 384),
+    (4180, 16, False, 3072, 3072), (4160, 0, False, 3072, 16384),
+    (4160, 0, False, 8192, 3072), (4180, 0, False, 8192, 3072),
 ])
-def test_sm86_partial_m_matches_full_tiles(rows, rank, with_bias):
+def test_sm86_partial_m_matches_full_tiles(rows, rank, with_bias, k, n):
     """Exercise 32/64/96-row tails in both odd and even groups, including MOSS lengths."""
     if torch.cuda.get_device_capability() != (8, 6):
         pytest.skip("SM86 tile dispatch")
     assert ensure_jetfire_cuda_loaded() is not None
     torch.manual_seed(731)
     options = dict(device="cuda", dtype=torch.bfloat16)
-    x = torch.randn(rows, 256, **options)
-    weight = quantize(torch.randn(384, 256, **options))
-    bias = torch.randn(384, **options) if with_bias else None
+    x = torch.randn(rows, k, **options)
+    weight = quantize(torch.randn(n, k, **options))
+    bias = torch.randn(n, **options) if with_bias else None
     hidden = torch.randn(rows, rank, **options)
-    up = torch.randn(384, rank, **options)
-    dy = torch.randn(rows, 384, **options)
+    up = torch.randn(n, rank, **options)
+    dy = torch.randn(rows, n, **options)
 
     def project(padding):
         def pad(tensor):
@@ -182,7 +185,8 @@ def test_sm86_partial_m_matches_full_tiles(rows, rank, with_bias):
 
     # Extra zero rows are only in the reference. Quantization blocks are 32 rows.
     actual = project(0)
-    full = project(-rows % 128)
+    # Step outside the MOSS dispatch window to compare against the generic row order.
+    full = project(4352 - rows if k >= 3072 else -rows % 128)
     torch.testing.assert_close(actual, full, rtol=0, atol=0)
 
 

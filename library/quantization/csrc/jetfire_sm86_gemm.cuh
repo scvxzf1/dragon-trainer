@@ -2,8 +2,13 @@
 // Stages hold A0, A1, B0 and (for 128 columns) B1 in 4 KiB pieces. Accumulate in K32 order.
 namespace jf_aligned {
 
+template<bool PREFETCH>
 __device__ __forceinline__ void copy16(uint32_t dst, const int8_t* src) {
-    asm volatile("cp.async.cg.shared.global [%0],[%1],16;" :: "r"(dst), "l"(src));
+    if constexpr (PREFETCH) {
+        asm volatile("cp.async.cg.shared.global.L2::256B [%0],[%1],16;" :: "r"(dst), "l"(src));
+    } else {
+        asm volatile("cp.async.cg.shared.global [%0],[%1],16;" :: "r"(dst), "l"(src));
+    }
 }
 
 __device__ __forceinline__ void load4(uint32_t addr, uint32_t (&frag)[4]) {
@@ -31,7 +36,7 @@ __device__ __forceinline__ uint32_t pack_pair(float lo, float hi) {
     return result;
 }
 
-template<bool LEFT_E8, bool BIAS, bool LORA, int TILE_N>
+template<bool LEFT_E8, bool BIAS, bool LORA, int TILE_N, int GROUP_M>
 __device__ __forceinline__ void gemm(
     const int8_t* __restrict__ A, const int8_t* __restrict__ B,
     const void* __restrict__ SA, const void* __restrict__ SB,
@@ -43,8 +48,9 @@ __device__ __forceinline__ void gemm(
     constexpr int stride = (128 + TILE_N) * 64;
     constexpr int warp_n = TILE_N / 2;
     constexpr int n_blocks = warp_n / 32;
-    // Group eight row tiles to keep the SM86 CTA issue order stable for MOSS.
-    constexpr int group_m = 8;
+    // The 12-row schedule pairs alternating column order with an L2 prefetch hint.
+    constexpr bool snake = GROUP_M == 12;
+    constexpr int group_m = GROUP_M;
     int iters = K_pad / 64;
     int tid = threadIdx.x, lane = tid & 31;
     int wm = tid >> 6, wn = (tid >> 5) & 1;
@@ -64,7 +70,12 @@ __device__ __forceinline__ void gemm(
     // Variable text lengths can leave only 32, 64 or 96 packed rows. Slide the
     // reads back by whole scale blocks so cp.async still loads a full tile.
     int block_m = min(first_owned_row, M_pad - 128);
-    int block_n = inner / rows * 128;
+    // Adjacent groups meet at the same B column, including the last partial group.
+    int column = inner / rows;
+    if constexpr (snake) {
+        if (group & 1) column = grids_n - 1 - column;
+    }
+    int block_n = column * 128;
     if constexpr (TILE_N == 64) {
         block_n += (blockIdx.x & 1) * 64;
     }
@@ -78,11 +89,11 @@ __device__ __forceinline__ void gemm(
     auto copy_tile = [&](int it, int offset) {
         int k = it << 6;
         uint32_t dst = write_base + offset;
-        copy16(dst, src_a + k);
-        copy16(dst + 4096, src_a + k + 64 * K_pad);
-        copy16(dst + 8192, src_b + k);
+        copy16<snake>(dst, src_a + k);
+        copy16<snake>(dst + 4096, src_a + k + 64 * K_pad);
+        copy16<snake>(dst + 8192, src_b + k);
         if constexpr (TILE_N == 128) {
-            copy16(dst + 12288, src_b + k + 64 * K_pad);
+            copy16<snake>(dst + 12288, src_b + k + 64 * K_pad);
         }
     };
     copy_tile(0, 0);
@@ -201,18 +212,22 @@ __device__ __forceinline__ void gemm(
 
 }  // namespace jf_aligned
 
-#define JF_ALIGNED(NAME, LEFT_E8, BIAS, LORA, TILE_N) \
+#define JF_ALIGNED(NAME, LEFT_E8, BIAS, LORA, TILE_N, GROUP_M) \
 extern "C" __global__ __launch_bounds__(256, 2) void NAME( \
     const int8_t* A, const int8_t* B, const void* SA, const void* SB, const uint16_t* bias, uint32_t* out, \
     int M, int N, int K, int Mp, int Np, int Kp, int Mt, int Nt, int Kt, \
     const uint16_t* hidden, const uint16_t* up, int rank) { \
-    jf_aligned::gemm<LEFT_E8, BIAS, LORA, TILE_N>(A, B, SA, SB, bias, out, M, N, Mp, Kp, hidden, up, rank); \
+    jf_aligned::gemm<LEFT_E8, BIAS, LORA, TILE_N, GROUP_M>(A, B, SA, SB, bias, out, M, N, Mp, Kp, hidden, up, rank); \
 }
 
-JF_ALIGNED(jf_aligned_e8, true, false, false, 128)
-JF_ALIGNED(jf_aligned_fp, false, false, false, 128)
-JF_ALIGNED(jf_aligned_bias, true, true, false, 128)
-JF_ALIGNED(jf_aligned_lora, true, false, true, 128)
-JF_ALIGNED(jf_aligned_lora_bias, true, true, true, 128)
-JF_ALIGNED(jf_aligned_e8_tail, true, false, false, 64)
+JF_ALIGNED(jf_aligned_e8, true, false, false, 128, 2)
+JF_ALIGNED(jf_aligned_fp, false, false, false, 128, 2)
+JF_ALIGNED(jf_aligned_bias, true, true, false, 128, 2)
+JF_ALIGNED(jf_aligned_lora, true, false, true, 128, 2)
+JF_ALIGNED(jf_aligned_lora_bias, true, true, true, 128, 2)
+JF_ALIGNED(jf_aligned_e8_tail, true, false, false, 64, 2)
+JF_ALIGNED(jf_aligned_e8_g8, true, false, false, 128, 8)
+JF_ALIGNED(jf_aligned_lora_g8, true, false, true, 128, 8)
+JF_ALIGNED(jf_aligned_e8_s12, true, false, false, 128, 12)
+JF_ALIGNED(jf_aligned_fp_s12, false, false, false, 128, 12)
 #undef JF_ALIGNED
