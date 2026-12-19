@@ -506,10 +506,10 @@ static torch::Tensor jf_gemm_internal(
     const int8_t* a_ptr = lc_c.data_ptr<int8_t>();
     const void* sa_ptr = ls_c.data_ptr();
     void* y_ptr = Y.data_ptr();
-    // The SM86 specialization requires complete input tiles. Only output rows
-    // may end inside a tile. The existing transpose already provides B in [N,K].
+    // The SM86 kernel can slide the final 128-row tile inside the packed rows.
+    // N and K must still be complete tiles. The transpose provides B in [N,K].
     if (ds.sm86_sms && !use_small_m && out_dtype == torch::kBFloat16 && right_e8m0 &&
-        M_pad == ((M + 31) / 32) * 32 && M_pad % 128 == 0 && N == N_pad && N % 128 == 0 &&
+        M_pad >= 128 && N == N_pad && N % 128 == 0 &&
         K == K_pad && K >= 128 && K % 64 == 0 && K <= std::numeric_limits<int>::max() / 64 &&
         right_codes.size(transpose_right ? 1 : 0) == K &&
         ls_c.numel() == (M_pad / 32) * (K / 32) && right_scales.numel() == (N / 32) * (K / 32) &&

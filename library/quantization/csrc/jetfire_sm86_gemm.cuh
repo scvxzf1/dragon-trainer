@@ -1,4 +1,4 @@
-// SM86 specialization for complete input tiles. The final output may omit padded rows.
+// SM86 specialization for full N and K tiles with 32-row packed inputs.
 // Stages hold A0, A1, B0 and (for 128 columns) B1 in 4 KiB pieces. Accumulate in K32 order.
 namespace jf_aligned {
 
@@ -49,16 +49,20 @@ __device__ __forceinline__ void gemm(
     int wm = tid >> 6, wn = (tid >> 5) & 1;
     int pid = blockIdx.x;
     int grids_n = N >> 7;
+    int grids_m = (M_pad + 127) >> 7;
     if constexpr (TILE_N == 64) {
         // The second launch covers the suffix of the same grouped 128x128 grid.
         // Each pair of CTAs owns both halves of one original tile, with the full K range.
-        int tiles = (M_pad >> 7) * grids_n;
+        int tiles = grids_m * grids_n;
         pid = tiles - int(gridDim.x / 2) + (pid >> 1);
     }
     int group = pid / (group_m * grids_n);
-    int rows = min(group_m, (M_pad >> 7) - group * group_m);
+    int rows = min(group_m, grids_m - group * group_m);
     int inner = pid - group * group_m * grids_n;
-    int block_m = (group * group_m + inner % rows) * 128;
+    int first_owned_row = (group * group_m + inner % rows) * 128;
+    // Variable text lengths can leave only 32, 64 or 96 packed rows. Slide the
+    // reads back by whole scale blocks so cp.async still loads a full tile.
+    int block_m = min(first_owned_row, M_pad - 128);
     int block_n = inner / rows * 128;
     if constexpr (TILE_N == 64) {
         block_n += (blockIdx.x & 1) * 64;
@@ -152,6 +156,9 @@ __device__ __forceinline__ void gemm(
     // Each warp reuses 32 x (warp_n / 2 + 4) words of the staging buffer. Padding rotates
     // 4-word lane groups across banks before the aligned 16-byte output stores.
     __syncthreads();
+    // Each warp owns 32 rows. Only the preceding CTA may write overlapping rows.
+    int overlap_rows = (-block_m) & 127;
+    if (wm * 32 < overlap_rows) return;
     constexpr int pitch = warp_n / 2 + 4;
     constexpr int lanes_per_row = warp_n / 8;
     auto output_tile = reinterpret_cast<uint32_t*>(aligned_smem) + (tid >> 5) * 32 * pitch;

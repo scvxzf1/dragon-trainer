@@ -22,6 +22,7 @@ from library.quantization._jetfire_cuda_ops import (
     is_jetfire_cuda_loaded,
 )
 from library.quantization.jetfire_fused_wiring import invoke_jetfire_prequantized
+from library.quantization.jetfire_triton import jetfire_triton_linear_lora
 from networks.lora_modules.lora import LoRAModule
 
 
@@ -143,6 +144,46 @@ def test_down_split_matches_full_grid():
     # The same physical rows with logical M=4224 take the unsplit kernel.
     full = ext.jf_gemm(x.codes, x.scales, w.codes, w.scales, None, 4224, 2048, 8192, True, True, True, 0)
     assert torch.equal(actual, full[:4200])
+
+
+@pytest.mark.parametrize("rows,rank,with_bias", [
+    (769, 0, False), (897, 7, True), (940, 0, True),
+    (4097, 16, False), (4160, 16, False), (4180, 16, False), (4192, 0, False),
+])
+def test_sm86_partial_m_matches_full_tiles(rows, rank, with_bias):
+    """Exercise 32/64/96-row tails in both odd and even groups, including MOSS lengths."""
+    if torch.cuda.get_device_capability() != (8, 6):
+        pytest.skip("SM86 tile dispatch")
+    assert ensure_jetfire_cuda_loaded() is not None
+    torch.manual_seed(731)
+    options = dict(device="cuda", dtype=torch.bfloat16)
+    x = torch.randn(rows, 256, **options)
+    weight = quantize(torch.randn(384, 256, **options))
+    bias = torch.randn(384, **options) if with_bias else None
+    hidden = torch.randn(rows, rank, **options)
+    up = torch.randn(384, rank, **options)
+    dy = torch.randn(rows, 384, **options)
+
+    def project(padding):
+        def pad(tensor):
+            return F.pad(tensor, (0, 0, 0, padding))
+
+        inputs = pad(x).requires_grad_()
+        if rank:
+            y = jetfire_triton_linear_lora(
+                inputs, pad(hidden), up, bias, prequantized_weight=weight, mode="bidirectional_int8",
+            )
+        else:
+            y = jetfire_triton_linear(
+                inputs, None, bias, prequantized_weight=weight, mode="bidirectional_int8",
+            )
+        dx, = torch.autograd.grad(y, inputs, pad(dy))
+        return y[:rows], dx[:rows]
+
+    # Extra zero rows are only in the reference. Quantization blocks are 32 rows.
+    actual = project(0)
+    full = project(-rows % 128)
+    torch.testing.assert_close(actual, full, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("approximate", ["tanh", "none"])
