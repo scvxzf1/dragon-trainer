@@ -143,9 +143,7 @@ def normalize_patch_values(
             warnings.append(f"unknown key: {key}")
             continue
         spec = schema[resolved]
-        if resolved == "base_compute" and isinstance(value, str) and value.strip().lower() == "jetfire":
-            value = "w8a8_jetfire"
-        elif resolved == "dit_triton_fusion":
+        if resolved == "dit_triton_fusion":
             from library.ops.fusion_config import normalize_dit_triton_fusion
 
             try:

@@ -217,6 +217,8 @@ def _block_results(forward, adapter, inputs):
 
 
 def _assert_one_dynamo_graph(forward, inputs):
+    from library.quantization._jetfire_cuda_ops import is_jetfire_cuda_loaded
+
     explanation = torch._dynamo.explain(forward)(inputs.detach().requires_grad_())
     assert explanation.graph_count == 1
     assert explanation.graph_break_count == 0, explanation.break_reasons
@@ -224,7 +226,14 @@ def _assert_one_dynamo_graph(forward, inputs):
         node for module in explanation.graphs[0].modules() if isinstance(module, torch.fx.GraphModule)
         for node in module.graph.nodes if node.target is torch.ops.dragon_jetfire.linear_forward.default
     ]
-    assert len(calls) == 2
+    lora_calls = [
+        node for module in explanation.graphs[0].modules() if isinstance(module, torch.fx.GraphModule)
+        for node in module.graph.nodes if node.target is torch.ops.dragon_jetfire.linear_lora_forward.default
+    ]
+    if inputs.is_cuda and is_jetfire_cuda_loaded():
+        assert len(calls) == 1 and len(lora_calls) == 1
+    else:
+        assert len(calls) == 2 and len(lora_calls) == 0
 
 
 @pytest.mark.parametrize("backend", ["eager", "aot_eager"])
@@ -247,10 +256,11 @@ def test_cpu_block_fullgraph(cpu_matmuls, backend, mode, scale_format, backward_
     compiled = torch.compile(forward, backend=backend, fullgraph=True, dynamic=True)
     actual = _block_results(compiled, lora, inputs)
     torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-7)
-    if recompute and backend == "aot_eager":
-        assert cpu_matmuls.count(True) > 2
-    else:
-        assert cpu_matmuls.count(True) == 2
+    # Eager replays both projections. AOTAutograd only needs the first for SiLU backward.
+    expected_forwards = 2
+    if recompute:
+        expected_forwards += 2 if backend == "eager" else 1
+    assert cpu_matmuls.count(True) == expected_forwards
     assert cpu_matmuls.count(False) == (2 if mode == _INT8 else 0)
 
 

@@ -356,6 +356,8 @@ def update_anima_metadata(metadata: dict[str, Any], args) -> None:
     # Optional ConvRot W8A* training base path (default bf16 → still stamp for clarity).
     base_compute = str(getattr(args, "base_compute", "bf16") or "bf16")
     metadata["ss_base_compute"] = base_compute
+    if base_compute == "w8a8_jetfire" and getattr(args, "_jetfire_backend", None):
+        metadata["ss_jetfire_backend"] = args._jetfire_backend
     if base_compute.strip().lower() in {"w8a16", "w8a8", "w8a16_convrot", "w8a8_convrot"}:
         metadata["ss_convrot_group_size"] = str(
             getattr(args, "convrot_group_size", 256)

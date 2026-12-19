@@ -14,7 +14,15 @@ describe("Jetfire family constraints", () => {
     const baseCompute = field("base_compute");
     expect(availableFieldOptions(baseCompute, family)).toContain("w8a8_jetfire");
     expect(availableFieldOptions(baseCompute, family)).not.toContain("jetfire");
-    expect(baseCompute.optionLabels?.w8a8_jetfire).toBe("W8A8 Jetfire 量化（8-bit 推荐 / 实验）");
+    expect(baseCompute.optionLabels?.w8a8_jetfire).toMatch(/Block INT8.*Jetfire.*CUDA.*Triton/);
+  });
+
+  it.each(["blockint8", "block_int8", "jetfire"])("maps %s to the canonical Block INT8 option", (alias) => {
+    const baseline = draftFromMerged({});
+    const imported = draftFromMerged({ base_compute: alias });
+    expect(baseline.base_compute).toBe("bf16");
+    expect(imported.base_compute).toBe("w8a8_jetfire");
+    expect(trainingPatchValues(imported, baseline)).toEqual({ base_compute: "w8a8_jetfire" });
   });
 
   it.each(["z_image", "qwen_image_2_1", "moss_image"])("offers %s only the shared compute paths", (family) => {

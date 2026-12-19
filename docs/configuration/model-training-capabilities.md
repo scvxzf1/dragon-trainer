@@ -71,9 +71,9 @@ WebUI 预检查、CLI 启动和 `bootstrap` 共用同一份判定。2026-11 起�
 
 ### Jetfire 实验组合
 
-Jetfire 是五族普通训练的实验性基座计算选项，不改变模型任务或 adapter 能力标签。Jetfire 换块使用 `block_swap_transfer_dtype=bf16` 原样搬运打包载荷。`int8` 与 Jetfire 互斥，启用换块时也拒绝 `fp8_e4m3`；这些硬错误不能由 `--compat_unverified_policy` 放行。
+训练默认使用 `base_compute="bf16"`。五族普通训练均可显式选择 Block INT8（Jetfire），此时优先使用原生 CUDA，扩展无法加载时回退 Triton。Jetfire 换块使用 `block_swap_transfer_dtype=bf16` 原样搬运打包载荷。`int8` 与 Jetfire 互斥，启用换块时也拒绝 `fp8_e4m3`；这些硬错误不能由 `--compat_unverified_policy` 放行。
 
-预检仍报 `jetfire_torch_compile` 通用警告，即使 Anima 已通过 GA102 常驻编译短训；其他族不因此获准或视作已验收。`--jetfire_stochastic_rounding` 默认关闭，CLI/TOML 可配，WebUI 暂无独立开关。逐族证据见[多模型支持现状](../multi_model_support.md)，参数与限制见 [Jetfire M2.3](../experimental/jetfire-triton-m23.md)。
+预检仍报 `jetfire_torch_compile` 通用警告，即使 Anima 已通过 GA102 常驻编译短训；其他族不因此获准或视作已验收。`--jetfire_stochastic_rounding` 默认关闭，CLI、TOML 和 WebUI 均可配置。逐族证据见[多模型支持现状](../multi_model_support.md)，参数与限制见 [Jetfire M2.3](../experimental/jetfire-triton-m23.md)。
 
 ### QTIP 1MAD 离线预量化导入
 

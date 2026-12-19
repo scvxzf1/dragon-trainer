@@ -22,6 +22,8 @@ import re
 from dataclasses import dataclass, replace
 from typing import Any, Optional
 
+from library.config.normalize import normalize_block_int8_alias
+
 
 class ConfigSchemaError(ValueError):
     """Raised when strict-mode schema validation rejects a key/value."""
@@ -62,7 +64,7 @@ def _action_type_str(action: argparse.Action) -> str:
         return "int"
     if t is float:
         return "float"
-    if t is str:
+    if t is str or t is normalize_block_int8_alias:
         return "str"
     name = getattr(t, "__name__", str(t))
     if name in ("Path", "PosixPath", "WindowsPath"):
@@ -392,6 +394,8 @@ def is_known_key(key: str) -> bool:
 
 def _coerce_value(spec: ConfigKey, value: Any) -> Any:
     t = spec.type
+    if spec.name == "base_compute" and isinstance(value, str):
+        return normalize_block_int8_alias(value)
     if spec.name == "seed":
         if value is None:
             return None

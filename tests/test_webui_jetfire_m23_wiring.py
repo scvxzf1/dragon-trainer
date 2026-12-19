@@ -99,7 +99,27 @@ def test_jetfire_form_surfaces_match_cli_schema():
             assert metadata.FIELD_HELP[key]["ko"].startswith("[실험적]")
 
 
-@pytest.mark.parametrize("imported_alias", [False, True], ids=["canonical", "imported-alias"])
+def test_web_anima_lora_defaults_to_bf16_and_saves_block_int8(tmp_path, monkeypatch):
+    _write_runtime_config_tree(tmp_path)
+    _patch_runtime_service_paths(monkeypatch, tmp_path)
+    template = "configs/gui-methods/lora.toml"
+    (tmp_path / template).write_bytes((Path(__file__).resolve().parents[1] / template).read_bytes())
+    assert config_service.load_merged_config("lora", "default").get("base_compute", "bf16") == "bf16"
+
+    destination = "configs/imported/lora.toml"
+    ok, message, _ = config_service.save_raw_file(destination, config_service.load_raw_file(template))
+    assert ok, message
+    assert toml.load(tmp_path / destination).get("base_compute", "bf16") == "bf16"
+    ok, message, *_ = config_service.patch_raw_file_values(destination, {"base_compute": "blockint8"})
+    assert ok, message
+    assert training_service._load_config_file_config(destination)["base_compute"] == "w8a8_jetfire"
+    ok, message, *_ = config_service.patch_raw_file_values(destination, {"base_compute": "bf16"})
+    assert ok, message
+    assert config_service.load_merged_config("lora", "default", "imported")["base_compute"] == "bf16"
+    assert training_service._load_config_file_config(destination)["base_compute"] == "bf16"
+
+
+@pytest.mark.parametrize("imported_alias", [None, "jetfire", "blockint8", "block_int8"])
 def test_jetfire_raw_patch_merge_runtime_and_cli_roundtrip(tmp_path, monkeypatch, imported_alias):
     _write_runtime_config_tree(tmp_path)
     _patch_runtime_service_paths(monkeypatch, tmp_path)
@@ -107,7 +127,9 @@ def test_jetfire_raw_patch_merge_runtime_and_cli_roundtrip(tmp_path, monkeypatch
     values = dict(JETFIRE_VALUES)
     if imported_alias:
         with (tmp_path / source_rel).open("a", encoding="utf-8") as source:
-            source.write('\nbase_compute = "jetfire"\n')
+            source.write(f'\nbase_compute = "{imported_alias}"\n')
+        assert config_service.load_merged_config("522", "default", "imported")["base_compute"] == "w8a8_jetfire"
+        assert training_service._load_config_file_config(source_rel)["base_compute"] == "w8a8_jetfire"
         del values["base_compute"]
 
     async def patch_config():
@@ -192,6 +214,8 @@ def _web_preflight(tmp_path, monkeypatch, *, world_size=1, mixed_nf4=False, **ov
         ("anima", "w8a8_jetfire", "bidirectional_int8"),
         ("krea2_raw", "w8a8_jetfire", "bidirectional_int8"),
         ("krea2_raw", "jetfire", "forward_int8_backward_bf16"),
+        ("anima", "blockint8", "bidirectional_int8"),
+        ("krea2_raw", "block_int8", "forward_int8_backward_bf16"),
     ],
 )
 def test_jetfire_web_preflight_accepts_eager_without_swap(tmp_path, monkeypatch, family, base_compute, mode):

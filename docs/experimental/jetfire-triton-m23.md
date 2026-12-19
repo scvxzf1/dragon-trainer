@@ -1,18 +1,20 @@
-# Jetfire Triton M2.3：训练器与 WebUI 接线
+# Block INT8（Jetfire）：训练器与 WebUI 接线
 
 状态：五个模型族的 CLI 和 WebUI 均开放实验选项。GA102 已通过 Krea-2 13B 换块（`bf16` 传输）、Anima 常驻编译与 MOSS-Image 1024 档 Fusion × Jetfire 短训。逐族验收范围见[多模型支持现状](../multi_model_support.md)。
 
-M2.3 将 [M2.2](jetfire-triton-m22.md) 的 32×32 分块 INT8 线性层接入普通训练入口。首轮验收用 plain LoRA，目标硬件为 `sm80+`，不是已验收矩阵。默认 `base_compute=bf16` 不加载或应用 Jetfire。
+CLI 和 WebUI 默认使用 `base_compute="bf16"`。显式选择 Block INT8 后，Jetfire 按 32×32 块量化冻结投影，外层混合精度由 `mixed_precision` 控制。
 
 ## CLI
 
-在模型权重及配套的 latent、文本磁盘缓存就绪后，向原有 LoRA 训练命令追加：
+模型权重及配套的 latent、文本磁盘缓存就绪后，可在训练命令中显式指定计算路径。
 
 ```bash
-python tasks.py lora --base_compute w8a8_jetfire \
+python tasks.py lora --base_compute blockint8 \
   --jetfire_mode bidirectional_int8 --jetfire_scope main_blocks \
   --jetfire_backward_scale fp32
 ```
+
+CLI、TOML 和 WebUI 接受 `blockint8`、`block_int8`、`jetfire` 与 `w8a8_jetfire`，保存和训练元数据中的规范值为 `w8a8_jetfire`。Linux 上的 `sm80+` 设备优先使用原生 CUDA，首次构建需要 NVCC、ptxas、C++ 编译器和 Ninja。构建或加载失败自动使用 Triton。可在启动前设置 `DRAGON_JETFIRE_DISABLE_CUDA_EXT=1` 选择 Triton。检查 `[jetfire]` 日志里的 `backend` 或 LoRA 文件的 `ss_jetfire_backend` 可确认实际后端。
 
 沿用各族原有 LoRA 配置和磁盘缓存。Krea-2、Z-Image、Qwen Image 2.1、MOSS-Image 的 Jetfire 路径先在 CPU 装载未量化底模，再逐层打包；不开块交换时，共享训练流程将剩余参数和打包载荷一并迁移至训练设备。需为装载阶段预留足够主机内存。
 
@@ -34,7 +36,7 @@ python tasks.py lora --base_compute w8a8_jetfire \
 
 ## WebUI
 
-五个模型族均可在「资源 → 精度与计算后端」选用「W8A8 Jetfire 量化（8-bit 推荐 / 实验）」；`base_compute=w8a8_jetfire` 会展开 `jetfire_mode`、`jetfire_scope`、`jetfire_backward_scale` 与 `jetfire_stochastic_rounding`（仅在 `bidirectional_int8` 时可用，默认 `false`），在 Anima / MOSS-Image / Krea-2 上还会展开 `jetfire_fused_nonlinear`（两种模式均可用，默认 `false`）。导入的 `jetfire` 别名也会展开这些字段，保存时统一写为 `w8a8_jetfire`。
+五个模型族均可在「资源 → 精度与计算后端」选用「Block INT8（Jetfire，默认原生 CUDA，自动回退 Triton）」；`base_compute=w8a8_jetfire` 会展开 `jetfire_mode`、`jetfire_scope`、`jetfire_backward_scale` 与 `jetfire_stochastic_rounding`（仅在 `bidirectional_int8` 时可用，默认 `false`），在 Anima / MOSS-Image / Krea-2 上还会展开 `jetfire_fused_nonlinear`（两种模式均可用，默认 `false`）。导入别名时也会展开这些字段。
 
 WebUI 与 CLI 共用[兼容预检](../configuration/model-training-capabilities.md)。Jetfire 编译仍会触发通用 `jetfire_torch_compile` 警告；初次排障可用 `blocks_to_swap=0`、`torch_compile=false` 建立 eager 对照。
 
@@ -49,7 +51,7 @@ WebUI 与 CLI 共用[兼容预检](../configuration/model-training-capabilities.
 
 ## 验证
 
-CPU 单测覆盖 CLI/WebUI 预检、CPU 优先加载、LoRA 挂载、打包范围、dtype 移动和原生 BF16 回载。小型模型用 CPU INT8 参考算子检查前反向接口；真实 Triton 核心和生产权重仍需 GPU 验收。
+CPU 单测覆盖 CLI/WebUI 预检、CPU 优先加载、LoRA 挂载、打包范围、dtype 移动和原生 BF16 回载。原生 CUDA 测试见 `tests/test_jetfire_cuda_ext.py`，覆盖扩展加载与回退、混合精度、融合 LoRA、反向和 SM86 的 Down 拆尾。
 
 ```bash
 CUDA_VISIBLE_DEVICES="" timeout 90 python -m pytest \

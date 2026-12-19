@@ -1,6 +1,6 @@
 import { normalizeBooleanConfigValue } from "./domain/config-field-types.js";
 import { JETFIRE_FIELD_KEYS } from "./domain/config-field-availability.js";
-import { modelFamilyCapability, modelFamilyOptionSupported, normalizeModelFamily } from "./domain/model-family.js";
+import { isJetfireBaseCompute, modelFamilyCapability, modelFamilyOptionSupported, normalizeModelFamily } from "./domain/model-family.js";
 import type { FieldAvailability } from "./fieldCatalog";
 import {
   sameTrainingValue,
@@ -210,7 +210,7 @@ function isChildConditionActive(
   }
   if (key === "diff_output_preservation_class") return Boolean(strVal(draft.diff_output_preservation_trigger));
   if (key === "nf4_dir1") return strVal(draft.base_compute, "bf16") === "nf4" || boolVal(key, draft);
-  if (JETFIRE_FIELD_KEYS.has(key)) return ["w8a8_jetfire", "jetfire"].includes(strVal(draft.base_compute, "bf16"));
+  if (JETFIRE_FIELD_KEYS.has(key)) return isJetfireBaseCompute(draft.base_compute);
   if (key === "krea2_attn_fp16") {
     const attn = strVal(draft.attn_mode, "flash");
     return attn === "torch" || attn === "sdpa" || boolVal(key, draft);

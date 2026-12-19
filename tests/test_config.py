@@ -28,6 +28,7 @@ from library.config.io import (
     load_method_preset,
     load_preset_section,
     list_presets,
+    read_config_from_file,
 )
 from library.config.loader import load_user_config
 from library.config.provenance import explain_key, trace_method_config
@@ -807,6 +808,21 @@ def test_method_configs_clean(populated_parser, method: str, caplog):
             if rec.levelno >= logging.WARNING and rec.name.startswith("library.train_util")
         ]
         assert not offenders, f"{method} × {preset} warnings: {offenders}"
+
+
+@pytest.mark.parametrize("methods_subdir", ["methods", "gui-methods"])
+def test_anima_lora_defaults_to_bf16_and_accepts_block_int8(populated_parser, monkeypatch, methods_subdir):
+    monkeypatch.chdir(project_root())
+    argv = ["--method", "lora", "--methods_subdir", methods_subdir, "--no-config-snapshot"]
+    args = read_config_from_file(populated_parser.parse_args(argv), populated_parser, argv=argv)
+    assert args.model_family == "anima"
+    assert args.mixed_precision == "bf16"
+    assert args.base_compute == "bf16"
+
+    argv += ["--base_compute", "blockint8"]
+    override = read_config_from_file(populated_parser.parse_args(argv), populated_parser, argv=argv)
+    assert override.base_compute == "w8a8_jetfire"
+    assert override.mixed_precision == "bf16"
 
 
 def test_low_vram_blockswap_preset_is_available(populated_parser):

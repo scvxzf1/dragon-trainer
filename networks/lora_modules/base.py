@@ -248,6 +248,21 @@ class BaseLoRAModule(torch.nn.Module):
         seq = int(x.shape[-2]) if x.ndim >= 3 else 0
         chunks = 8 if self.training and seq % 8 == 0 and seq >= 2048 else 1
         if chunks == 1 or not self._uses_fp32_compute():
+            org_ref = getattr(self, "org_module_ref", None)
+            org_module = org_ref[0] if org_ref else None
+            fused_fwd = getattr(org_module, "_jetfire_fused_lora_forward", None) if org_module is not None else None
+            if (
+                fused_fwd is not None
+                and type(self).__name__ == "LoRAModule"
+                and self.org_forward is getattr(org_module, "_jetfire_base_forward", None)
+            ):
+                from library.quantization.jetfire_triton import _autocast_linear_input
+
+                x = _autocast_linear_input(x)
+                if self._can_fuse_epilogue_up(x):
+                    prepared = self._prepare_fused_epilogue_inputs(x)
+                    if prepared is not None:
+                        return fused_fwd(x, *prepared)
             return BaseLoRAModule.forward_with_base(self, x, self.org_forward(x))
         step = seq // chunks
         out = None
@@ -271,6 +286,44 @@ class BaseLoRAModule(torch.nn.Module):
     def _uses_fp32_compute(self) -> bool:
         return bool(self.training and self.fp32_compute)
 
+    def _prepare_bottleneck(self, x: torch.Tensor, work: torch.dtype) -> tuple[torch.Tensor, float]:
+        with self._rank_autocast_context(x, work):
+            lx = _chunked_down(self, x, work)
+            lx = self._gate(lx, work)
+            if self.dropout is not None:
+                lx = torch.nn.functional.dropout(lx, p=self.dropout)
+            lx, scale = self._apply_rank_dropout(lx)
+            return lx.to(work), self.multiplier * scale
+
+    def _can_fuse_epilogue_up(self, x: torch.Tensor, *, target_dtype: torch.dtype = torch.bfloat16) -> bool:
+        up_module = getattr(self, "lora_up", None)
+        down_module = getattr(self, "lora_down", None)
+        return (
+            self.training
+            and self.enabled
+            # Keep the single module-dropout draw in _forward_with_base.
+            and self.module_dropout is None
+            and not getattr(self, "_fused", False)
+            and not self._has_channel_scale
+            and not self._uses_fp32_compute()
+            and x.is_cuda
+            and x.ndim >= 2
+            and x.dtype == target_dtype
+            and target_dtype == torch.bfloat16
+            and 1 <= getattr(self, "lora_dim", 0) <= 64
+            and type(up_module) is torch.nn.Linear
+            and getattr(up_module, "bias", None) is None
+            and type(down_module) is torch.nn.Linear
+            and (not torch.is_autocast_enabled("cuda") or torch.get_autocast_dtype("cuda") == torch.bfloat16)
+        )
+
+    def _prepare_fused_epilogue_inputs(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor] | None:
+        lx, eff_scale = self._prepare_bottleneck(x, torch.bfloat16)
+        if lx.shape[:-1] != x.shape[:-1]:
+            return None
+        with self._rank_autocast_context(x, torch.bfloat16):
+            return lx * eff_scale, self.lora_up.weight.to(torch.bfloat16)
+
     def forward_with_base(self, x: torch.Tensor, org_forwarded: torch.Tensor) -> torch.Tensor:
         """Apply this adapter to a base output computed by a shared projection."""
         return self._forward_with_base(x, org_forwarded)
@@ -289,18 +342,13 @@ class BaseLoRAModule(torch.nn.Module):
         work = self._rank_compute_dtype(org_forwarded)
         up_module = getattr(self, "lora_up", None)
         can_scale_in_bottleneck = getattr(up_module, "bias", None) is None
+        lx, eff_scale = self._prepare_bottleneck(x, work)
         with self._rank_autocast_context(x, work):
-            lx = _chunked_down(self, x, work)
-            lx = self._gate(lx, work)
-            if self.dropout is not None:
-                lx = torch.nn.functional.dropout(lx, p=self.dropout)
-            lx, scale = self._apply_rank_dropout(lx)
-            lx = lx.to(work)
             if can_scale_in_bottleneck:
                 # Scale inside the rank-r bottleneck before expanding to
                 # [B, L, out_features]: avoids two full-output fp16 temporaries
                 # and extra MulBackward0 graph state (~237 MiB saved per MLP).
-                lx = lx * (self.multiplier * scale)
+                lx = lx * eff_scale
                 if up_add is not None and lx.shape[:-1] == org_forwarded.shape[:-1]:
                     return up_add(org_forwarded, lx, up_module.weight.to(work))
             lx = _chunked_up(self, lx, work, org_forwarded.dtype)
@@ -312,7 +360,7 @@ class BaseLoRAModule(torch.nn.Module):
         lx = lx.to(org_forwarded.dtype)
         if can_scale_in_bottleneck:
             return org_forwarded + lx
-        return org_forwarded + (lx * self.multiplier * scale).to(org_forwarded.dtype)
+        return org_forwarded + (lx * eff_scale).to(org_forwarded.dtype)
 
     def compute_delta(
         self,

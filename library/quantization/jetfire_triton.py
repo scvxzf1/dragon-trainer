@@ -14,6 +14,7 @@ from library.runtime.block_swap_payload import BlockSwapManagedTensor
 
 from . import jetfire_block_int8 as reference
 from ._hybrid_spec import ceil_div
+from ._jetfire_cuda_ops import ensure_jetfire_cuda_loaded, is_jetfire_cuda_loaded
 from .jetfire_block_int8 import BlockInt8Tensor, _matrix_shape, _tile_grid
 
 
@@ -158,6 +159,15 @@ def triton_quantize_block_int8_2d(
     device = tensor.device
     if device.type != "cuda":
         raise _RequiresCUDA("Triton quantization requires CUDA")
+    launch_seed = 0
+    if rows and columns:
+        if stochastic_rounding:
+            launch_seed = (next(_STOCHASTIC_SEEDS) if seed is None else seed) & _UINT64_MASK
+        if not check_finite:
+            ext = ensure_jetfire_cuda_loaded()
+            if ext is not None:
+                codes, scales = ext.jf_quantize(tensor, scale_format == "e8m0", stochastic_rounding, launch_seed)
+                return PackedBlockInt8Matrix._from_trusted(shape, codes, scales, scale_format)
     row_tiles, col_tiles = ceil_div(rows, _BLOCK), ceil_div(columns, _BLOCK)
     codes = torch.empty((row_tiles * _BLOCK, col_tiles * _BLOCK), dtype=torch.int8, device=device)
     scales = torch.empty((row_tiles, col_tiles), dtype=scale_dtype, device=device)
@@ -171,9 +181,6 @@ def triton_quantize_block_int8_2d(
             cta_rows, cta_cols = 1, _QUANT_TILES_PER_CTA
         grid = (ceil_div(row_tiles, cta_rows), ceil_div(col_tiles, cta_cols))
         debug_options = {"debug": True} if check_finite else {}
-        launch_seed = 0
-        if stochastic_rounding:
-            launch_seed = (next(_STOCHASTIC_SEEDS) if seed is None else seed) & _UINT64_MASK
         with torch.cuda.device(device):
             quantize[grid](
                 matrix, codes, scales, rows, columns, stride_m, stride_k, col_tiles,
@@ -221,6 +228,18 @@ def triton_block_int8_matmul(
         if bias is not None and not inner:
             return bias.to(dtype).expand(out_shape).clone()
         return torch.zeros(out_shape, dtype=dtype, device=device)
+
+    if not transpose_left:
+        ext = ensure_jetfire_cuda_loaded()
+        if ext is not None:
+            out_code = 0 if dtype == torch.bfloat16 else (1 if dtype == torch.float16 else 2)
+            out = ext.jf_gemm(
+                left.codes, left.scales, right.codes, right.scales, bias,
+                rows, columns, inner,
+                left.scale_format == "e8m0", right.scale_format == "e8m0",
+                transpose_right, out_code,
+            )
+            return out if out.shape == out_shape else out.reshape(out_shape)
 
     _, gemm = _triton_kernels()
     left_codes = left.codes.T if transpose_left else left.codes
@@ -591,6 +610,146 @@ if not hasattr(torch.ops.dragon_jetfire, "prequantized_linear_forward"):
     _prequantized_op.register_autograd(_prequantized_autograd, setup_context=_prequantized_setup_context)
 
 
+def _lora_up_add_any_fallback(base: torch.Tensor, hidden: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    out_features, rank = weight.shape
+    delta = torch.matmul(hidden.reshape(-1, rank).to(base.dtype), weight.to(base.dtype).t())
+    return base + delta.reshape(base.shape)
+
+
+def _lora_up_add_any_setup(ctx, inputs, output):
+    _, hidden, weight = inputs
+    ctx.save_for_backward(
+        hidden if ctx.needs_input_grad[2] else None,
+        weight if ctx.needs_input_grad[1] else None,
+    )
+
+
+def _lora_up_backward(
+    grad_output: torch.Tensor,
+    out_features: int,
+    lora_h: torch.Tensor | None,
+    lora_w: torch.Tensor | None,
+) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    grad2d = grad_output.reshape(-1, out_features)
+    dh = (
+        torch.matmul(grad2d, lora_w.to(grad2d.dtype)).reshape(*grad_output.shape[:-1], lora_w.shape[1])
+        if lora_w is not None
+        else None
+    )
+    dw = (
+        torch.matmul(grad2d.t(), lora_h.reshape(-1, lora_h.shape[-1]).to(grad2d.dtype))
+        if lora_h is not None
+        else None
+    )
+    return dh, dw
+
+
+def _lora_up_add_any_bwd(ctx, grad_output):
+    hidden, weight = ctx.saved_tensors
+    dh, dw = _lora_up_backward(grad_output, grad_output.shape[-1], hidden, weight)
+    return grad_output, dh, dw
+
+
+def _linear_lora_forward_fallback(
+    x: torch.Tensor, w_codes: torch.Tensor, w_scales: torch.Tensor,
+    bias: torch.Tensor | None, weight_bf16_for_backward: torch.Tensor | None,
+    lora_h: torch.Tensor, lora_w: torch.Tensor,
+    out_features: int, in_features: int, scale_format: str, weight_scale_format: str,
+    mode: str, backward_scale_format: str, stochastic_rounding: bool = False,
+) -> torch.Tensor:
+    base = _resident_linear_forward(
+        x, w_codes, w_scales, bias, weight_bf16_for_backward,
+        out_features, in_features, scale_format, weight_scale_format,
+        mode, backward_scale_format, stochastic_rounding,
+    )
+    return _lora_up_add_any_fallback(base, lora_h, lora_w)
+
+
+def _prequantized_lora_forward_fallback(
+    x_carrier: torch.Tensor, x_codes: torch.Tensor, x_scales: torch.Tensor,
+    w_codes: torch.Tensor, w_scales: torch.Tensor, bias: torch.Tensor | None,
+    weight_bf16_for_backward: torch.Tensor | None,
+    lora_h: torch.Tensor, lora_w: torch.Tensor,
+    out_features: int, in_features: int, x_scale_format: str, weight_scale_format: str,
+    mode: str, backward_scale_format: str, stochastic_rounding: bool = False,
+) -> torch.Tensor:
+    base = _prequantized_linear_forward(
+        x_carrier, x_codes, x_scales, w_codes, w_scales, bias, weight_bf16_for_backward,
+        out_features, in_features, x_scale_format, weight_scale_format,
+        mode, backward_scale_format, stochastic_rounding,
+    )
+    return _lora_up_add_any_fallback(base, lora_h, lora_w)
+
+
+def _lora_fused_setup_context(ctx, inputs, output, *, prequantized: bool):
+    if prequantized:
+        _, _, _, w_codes, w_scales, _, dense_weight, lora_h, lora_w, out_features, in_features, _, w_sf, mode, b_sf, sr = inputs
+        need_x, need_lh, need_lw = ctx.needs_input_grad[0], ctx.needs_input_grad[7], ctx.needs_input_grad[8]
+    else:
+        _, w_codes, w_scales, _, dense_weight, lora_h, lora_w, out_features, in_features, _, w_sf, mode, b_sf, sr = inputs
+        need_x, need_lh, need_lw = ctx.needs_input_grad[0], ctx.needs_input_grad[5], ctx.needs_input_grad[6]
+    if mode == _INT8_BACKWARD:
+        dense_weight = None
+    if dense_weight is not None:
+        w_codes = w_scales = None
+    ctx.save_for_backward(
+        w_codes if need_x else None,
+        w_scales if need_x else None,
+        dense_weight if need_x else None,
+        lora_h if need_lw else None,
+        lora_w if need_lh else None,
+    )
+    ctx.lora_meta = (out_features, in_features, w_sf, mode, b_sf, sr, need_x, prequantized)
+
+
+def _lora_fused_autograd(ctx, grad_output):
+    w_codes, w_scales, dense_weight, lora_h, lora_w = ctx.saved_tensors
+    out_features, in_features, w_sf, mode, b_sf, sr, need_x, prequantized = ctx.lora_meta
+    dx = None
+    if need_x:
+        dx = torch.ops.dragon_jetfire.linear_backward.default(
+            grad_output, w_codes, w_scales, dense_weight, out_features, in_features, w_sf, mode, b_sf, sr,
+        )
+    dh, dw = _lora_up_backward(grad_output, out_features, lora_h, lora_w)
+    if prequantized:
+        return dx, None, None, None, None, None, None, dh, dw, None, None, None, None, None, None, None
+    return dx, None, None, None, None, dh, dw, None, None, None, None, None, None, None
+
+
+def _linear_lora_setup_context(ctx, inputs, output):
+    _lora_fused_setup_context(ctx, inputs, output, prequantized=False)
+
+
+def _prequantized_lora_setup_context(ctx, inputs, output):
+    _lora_fused_setup_context(ctx, inputs, output, prequantized=True)
+
+
+if not hasattr(torch.ops.dragon_jetfire, "_lora_up_add_any"):
+    _lora_up_add_any_op = torch.library.custom_op(
+        "dragon_jetfire::_lora_up_add_any", _lora_up_add_any_fallback, mutates_args=(),
+    )
+    _lora_up_add_any_op.register_fake(lambda base, hidden, weight: base.new_empty(base.shape))
+    _lora_up_add_any_op.register_autograd(_lora_up_add_any_bwd, setup_context=_lora_up_add_any_setup)
+
+if not hasattr(torch.ops.dragon_jetfire, "linear_lora_forward"):
+    _linear_lora_op = torch.library.custom_op(
+        "dragon_jetfire::linear_lora_forward", _linear_lora_forward_fallback, mutates_args=(),
+    )
+    _linear_lora_op.register_fake(
+        lambda x, w_codes, w_scales, bias, dense_w, lora_h, lora_w, out_features, in_features, *rest: x.new_empty((*x.shape[:-1], out_features))
+    )
+    _linear_lora_op.register_autograd(_lora_fused_autograd, setup_context=_linear_lora_setup_context)
+
+if not hasattr(torch.ops.dragon_jetfire, "prequantized_lora_forward"):
+    _prequantized_lora_op = torch.library.custom_op(
+        "dragon_jetfire::prequantized_lora_forward", _prequantized_lora_forward_fallback, mutates_args=(),
+    )
+    _prequantized_lora_op.register_fake(
+        lambda xc, x_c, x_s, w_codes, w_scales, bias, dense_w, lora_h, lora_w, out_features, in_features, *rest: xc.new_empty((*xc.shape[:-1], out_features))
+    )
+    _prequantized_lora_op.register_autograd(_lora_fused_autograd, setup_context=_prequantized_lora_setup_context)
+
+
 class _JetfirePreQuantizedBlockSwapFn(torch.autograd.Function):
     """Reacquire the frozen slot after the backward wait, never retain its views."""
 
@@ -637,9 +796,120 @@ def jetfire_triton_prequantized_linear(
         x_carrier, x_codes, x_scales, packed.codes, packed.scales, bias, weight_bf16_for_backward,
         *packed.shape, x_scale_format, packed.scale_format, mode, backward_scale_format, stochastic_rounding,
     )
-    if x_carrier.is_cuda and type(x_carrier) is torch.Tensor and not torch.compiler.is_compiling():
-        return _CudaPrequantizedLinear.apply(*args)
+    if x_carrier.is_cuda and type(x_carrier) is torch.Tensor:
+        ensure_jetfire_cuda_loaded()
+        if not torch.compiler.is_compiling() and not is_jetfire_cuda_loaded():
+            return _CudaPrequantizedLinear.apply(*args)
     return torch.ops.dragon_jetfire.prequantized_linear_forward.default(*args)
+
+
+class _JetfireBlockSwapLoraFn(torch.autograd.Function):
+    """Fused Jetfire+LoRA forward over block-swapped providers without retaining slot views."""
+
+    @staticmethod
+    def forward(
+        ctx, x, x_codes, x_scales, lora_h, lora_w, bias, provider, dense,
+        scale_format, mode, backward_format, stochastic,
+    ):
+        packed = provider()
+        need_x = bool(ctx.needs_input_grad[0])
+        need_lh = bool(ctx.needs_input_grad[3])
+        need_lw = bool(ctx.needs_input_grad[4])
+        ctx.packed_weight_provider = provider if need_x else None
+        ctx.mode, ctx.backward_scale_format = mode, backward_format
+        ctx.stochastic_rounding = stochastic
+        ctx.x_shape, ctx.weight_shape = tuple(x.shape), packed.shape
+        ctx.need_x = need_x
+        ctx.save_for_backward(
+            dense if (need_x and mode == _DENSE_BACKWARD) else None,
+            lora_h if need_lw else None,
+            lora_w if need_lh else None,
+        )
+        if x_codes is None:
+            return torch.ops.dragon_jetfire.linear_lora_forward.default(
+                x, packed.codes, packed.scales, bias, dense, lora_h, lora_w,
+                *packed.shape, scale_format, packed.scale_format, mode, backward_format, stochastic,
+            )
+        return torch.ops.dragon_jetfire.prequantized_lora_forward.default(
+            x, x_codes, x_scales, packed.codes, packed.scales, bias, dense, lora_h, lora_w,
+            *packed.shape, scale_format, packed.scale_format, mode, backward_format, stochastic,
+        )
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_output):
+        dense, lora_h, lora_w = ctx.saved_tensors
+        with torch.autocast(device_type=grad_output.device.type, enabled=False):
+            dx = None
+            if ctx.need_x:
+                dy = grad_output.reshape(_matrix_shape(tuple(grad_output.shape)))
+                dx = _provider_input_gradient(ctx, dy, dense)
+            dh, dw = _lora_up_backward(grad_output, ctx.weight_shape[0], lora_h, lora_w)
+        return (dx, None, None, dh, dw) + (None,) * 7
+
+
+def jetfire_triton_prequantized_lora_linear(
+    x_carrier: torch.Tensor, x_codes: torch.Tensor, x_scales: torch.Tensor,
+    lora_h: torch.Tensor, lora_w: torch.Tensor,
+    bias: torch.Tensor | None = None, *, x_scale_format: str = "e8m0",
+    prequantized_weight: PackedBlockInt8Matrix | Callable[[], PackedBlockInt8Matrix],
+    weight_bf16_for_backward: torch.Tensor | None = None, mode: str = _DENSE_BACKWARD,
+    backward_scale_format: str = "fp32", stochastic_rounding: bool = False,
+) -> torch.Tensor:
+    """Multiply prequantized activations with frozen weight and fuse LoRA up epilogue."""
+    if x_carrier.is_cuda and type(x_carrier) is torch.Tensor:
+        ensure_jetfire_cuda_loaded()
+    if callable(prequantized_weight):
+        return _JetfireBlockSwapLoraFn.apply(
+            x_carrier, x_codes, x_scales, lora_h, lora_w, bias, prequantized_weight,
+            weight_bf16_for_backward, x_scale_format, mode, backward_scale_format, stochastic_rounding,
+        )
+    if not isinstance(prequantized_weight, PackedBlockInt8Matrix) or len(prequantized_weight.shape) != 2:
+        raise ValueError("Prequantized linear requires a frozen packed matrix")
+    return torch.ops.dragon_jetfire.prequantized_lora_forward.default(
+        x_carrier, x_codes, x_scales, prequantized_weight.codes, prequantized_weight.scales, bias,
+        weight_bf16_for_backward, lora_h, lora_w, *prequantized_weight.shape, x_scale_format,
+        prequantized_weight.scale_format, mode, backward_scale_format, stochastic_rounding,
+    )
+
+
+def jetfire_triton_linear_lora(
+    x: torch.Tensor,
+    lora_h: torch.Tensor,
+    lora_w: torch.Tensor,
+    bias: torch.Tensor | None = None,
+    *,
+    scale_format: str = "e8m0",
+    prequantized_weight: PackedBlockInt8Matrix | Callable[[], PackedBlockInt8Matrix],
+    weight_bf16_for_backward: torch.Tensor | None = None,
+    mode: str = _DENSE_BACKWARD,
+    backward_scale_format: str = "fp32",
+    stochastic_rounding: bool = False,
+) -> torch.Tensor:
+    """Quantize activations and multiply frozen weight with fused LoRA up epilogue."""
+    if x.is_cuda and type(x) is torch.Tensor:
+        ensure_jetfire_cuda_loaded()
+    if callable(prequantized_weight):
+        return _JetfireBlockSwapLoraFn.apply(
+            x, None, None, lora_h, lora_w, bias, prequantized_weight,
+            weight_bf16_for_backward, scale_format, mode, backward_scale_format, stochastic_rounding,
+        )
+    if not isinstance(prequantized_weight, PackedBlockInt8Matrix) or len(prequantized_weight.shape) != 2:
+        raise ValueError("Expected x shaped (*, K) and weight shaped (N, K)")
+    return torch.ops.dragon_jetfire.linear_lora_forward.default(
+        x, prequantized_weight.codes, prequantized_weight.scales, bias, weight_bf16_for_backward,
+        lora_h, lora_w, *prequantized_weight.shape, scale_format, prequantized_weight.scale_format,
+        mode, backward_scale_format, stochastic_rounding,
+    )
+
+
+def _autocast_linear_input(x: torch.Tensor) -> torch.Tensor:
+    # CUDA AMP promotes layer_norm to FP32. Match the following nn.Linear's
+    # BF16 input policy before quantization and before choosing the LoRA path.
+    if (x.is_cuda and x.dtype == torch.float32 and torch.is_autocast_enabled("cuda")
+            and torch.get_autocast_dtype("cuda") == torch.bfloat16):
+        return x.bfloat16()
+    return x
 
 
 def jetfire_triton_linear(
@@ -661,9 +931,13 @@ def jetfire_triton_linear(
     called again after the backward wait instead of saving views of that slot.
     Stochastic rounding only applies when quantizing the INT8 backward input.
     """
-    if weight is None and not callable(prequantized_weight) and isinstance(prequantized_weight, PackedBlockInt8Matrix):
+    if weight is None:
+        x = _autocast_linear_input(x)
+    if weight is None and isinstance(prequantized_weight, PackedBlockInt8Matrix):
         if len(prequantized_weight.shape) != 2:
             raise ValueError("Expected x shaped (*, K) and weight shaped (N, K)")
+        if x.is_cuda and type(x) is torch.Tensor:
+            ensure_jetfire_cuda_loaded()
         return torch.ops.dragon_jetfire.linear_forward.default(
             x, prequantized_weight.codes, prequantized_weight.scales, bias, weight_bf16_for_backward,
             *prequantized_weight.shape, scale_format, prequantized_weight.scale_format, mode, backward_scale_format,
@@ -753,6 +1027,20 @@ class JetfireTritonLinear(torch.nn.Module):
         bias, dense = self.bias, self.weight_bf16_for_backward
         return jetfire_triton_prequantized_linear(
             x_carrier, x_codes, x_scales, bias.to(device) if bias is not None and bias.device != device else bias,
+            x_scale_format=x_scale_format, prequantized_weight=_packed_for_input(self, self._pack, device),
+            weight_bf16_for_backward=dense.to(device) if dense is not None and dense.device != device else dense,
+            mode=self.mode, backward_scale_format=self.backward_scale_format,
+            stochastic_rounding=self.stochastic_rounding,
+        )
+
+    def forward_prequantized_lora(self, x_carrier, x_codes, x_scales, x_scale_format, lora_h, lora_w):
+        if self.weight is not None:
+            raise ValueError("Prequantized linear requires a frozen packed weight")
+        device = x_carrier.device
+        bias, dense = self.bias, self.weight_bf16_for_backward
+        return jetfire_triton_prequantized_lora_linear(
+            x_carrier, x_codes, x_scales, lora_h, lora_w,
+            bias.to(device) if bias is not None and bias.device != device else bias,
             x_scale_format=x_scale_format, prequantized_weight=_packed_for_input(self, self._pack, device),
             weight_bf16_for_backward=dense.to(device) if dense is not None and dense.device != device else dense,
             mode=self.mode, backward_scale_format=self.backward_scale_format,

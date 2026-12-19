@@ -2,7 +2,7 @@ import {
     LOKR_SCOPED_FIELD_KEYS,
     VERA_SCOPED_FIELD_KEYS,
 } from './defaults.js';
-import { modelFamilyCapability, normalizeModelFamily } from './model-family.js';
+import { isJetfireBaseCompute, modelFamilyCapability, normalizeModelFamily } from './model-family.js';
 import {
     JETFIRE_FIELD_KEYS,
     jetfireFieldFamilySupported,
@@ -221,8 +221,8 @@ export function configFieldDisclosure(key, context = {}) {
         return hidden(catalog, 'ConvRot 参数仅在 W8A16/W8A8 ConvRot 计算模式下显示。', 'feature-disabled');
     }
     if (JETFIRE_FIELD_KEYS.has(key)) {
-        if (!['w8a8_jetfire', 'jetfire'].includes(baseCompute)) {
-            return hidden(catalog, 'Jetfire 参数仅在 W8A8 Jetfire 底模计算模式下显示。', 'feature-disabled');
+        if (!isJetfireBaseCompute(baseCompute)) {
+            return hidden(catalog, 'Jetfire 参数仅在 Block INT8 底模计算模式下显示。', 'feature-disabled');
         }
         if (!jetfireFieldModeSupported(key, context.values)) {
             return hidden(catalog, '仅在 Jetfire 双向 INT8（bidirectional_int8）模式下显示。', 'jetfire-backward-mode');

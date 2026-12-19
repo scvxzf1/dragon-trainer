@@ -54,9 +54,16 @@ def is_flag_enabled(value: Any) -> bool:
     return str(value).strip().lower() not in _DISABLED_STRINGS
 
 
+def normalize_block_int8_alias(value: str) -> str:
+    """Map Block INT8 input spellings to the persisted Jetfire recipe only."""
+    if value.strip().lower() in {"blockint8", "block_int8", "jetfire", "w8a8_jetfire"}:
+        return "w8a8_jetfire"
+    return value
+
+
 def normalize_base_compute(value: Any) -> str:
     """Canonical frozen DiT compute mode, independent of mixed precision."""
-    text = str(value or "bf16").strip().lower()
+    text = normalize_block_int8_alias(str(value or "bf16").strip().lower())
     aliases = {
         "bf16": "bf16",
         "fp16": "bf16",
@@ -68,7 +75,6 @@ def normalize_base_compute(value: Any) -> str:
         "w8a8_convrot": "w8a8_convrot",
         "nf4": "nf4",
         "w8a8_jetfire": "w8a8_jetfire",
-        "jetfire": "w8a8_jetfire",
         "w8a8_fp8": "w8a8_fp8",
         "fp8": "w8a8_fp8",
         "w8a8_mxfp8": "w8a8_mxfp8",
@@ -77,7 +83,7 @@ def normalize_base_compute(value: Any) -> str:
     if text not in aliases:
         raise ValueError(
             f"unknown base_compute={value!r}; expected bf16 | "
-            "w8a16_convrot | w8a8_convrot | nf4 | w8a8_jetfire | "
+            "w8a16_convrot | w8a8_convrot | nf4 | w8a8_jetfire (blockint8, block_int8, jetfire) | "
             "w8a8_fp8 (fp8) | w8a8_mxfp8 (mxfp8)"
         )
     return aliases[text]

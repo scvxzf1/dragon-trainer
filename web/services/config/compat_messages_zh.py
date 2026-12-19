@@ -15,7 +15,8 @@ STATIC_COMPAT_MESSAGES_ZH: dict[str, str] = {
     ),
     "invalid_base_compute": (
         "base_compute 取值不受支持；允许取值：bf16、fp16、none、off、"
-        "w8a16_convrot、w8a8_convrot、w8a16、w8a8、nf4、w8a8_jetfire、jetfire。"
+        "w8a16_convrot、w8a8_convrot、w8a16、w8a8、nf4、w8a8_jetfire、jetfire、"
+        "blockint8、block_int8、w8a8_fp8、fp8、w8a8_mxfp8、mxfp8。"
     ),
     "invalid_jetfire_mode": (
         "jetfire_mode 仅支持 bidirectional_int8 或 forward_int8_backward_bf16。"

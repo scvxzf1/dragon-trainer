@@ -1,0 +1,210 @@
+// SM86 specialization for complete input tiles. The final output may omit padded rows.
+// Stages hold A0, A1, B0 and (for 128 columns) B1 in 4 KiB pieces. Accumulate in K32 order.
+namespace jf_aligned {
+
+__device__ __forceinline__ void copy16(uint32_t dst, const int8_t* src) {
+    asm volatile("cp.async.cg.shared.global [%0],[%1],16;" :: "r"(dst), "l"(src));
+}
+
+__device__ __forceinline__ void load4(uint32_t addr, uint32_t (&frag)[4]) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+        : "=r"(frag[0]), "=r"(frag[1]), "=r"(frag[2]), "=r"(frag[3]) : "r"(addr));
+}
+
+__device__ __forceinline__ void dot32(
+    const uint32_t (&a)[4], const uint32_t* b, float scale, float (&acc)[4]
+) {
+    int dot[4];
+    asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+        "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%10,%10,%10,%10};"
+        : "=r"(dot[0]), "=r"(dot[1]), "=r"(dot[2]), "=r"(dot[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]), "r"(0));
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        acc[i] = fmaf(float(dot[i]), scale, acc[i]);
+    }
+}
+
+__device__ __forceinline__ uint32_t pack_pair(float lo, float hi) {
+    uint32_t result;
+    asm("cvt.rn.bf16x2.f32 %0, %2, %1;" : "=r"(result) : "f"(lo), "f"(hi));
+    return result;
+}
+
+template<bool LEFT_E8, bool BIAS, bool LORA, int TILE_N>
+__device__ __forceinline__ void gemm(
+    const int8_t* __restrict__ A, const int8_t* __restrict__ B,
+    const void* __restrict__ SA, const void* __restrict__ SB,
+    const uint16_t* __restrict__ bias, uint32_t* __restrict__ out,
+    int M, int N, int M_pad, int K_pad,
+    const uint16_t* __restrict__ hidden, const uint16_t* __restrict__ up, int rank
+) {
+    static_assert(TILE_N == 128 || (TILE_N == 64 && LEFT_E8 && !BIAS && !LORA));
+    constexpr int stride = (128 + TILE_N) * 64;
+    constexpr int warp_n = TILE_N / 2;
+    constexpr int n_blocks = warp_n / 32;
+    constexpr int group_m = 2;
+    int iters = K_pad / 64;
+    int tid = threadIdx.x, lane = tid & 31;
+    int wm = tid >> 6, wn = (tid >> 5) & 1;
+    int pid = blockIdx.x;
+    int grids_n = N >> 7;
+    if constexpr (TILE_N == 64) {
+        // The second launch covers the suffix of the same grouped 128x128 grid.
+        // Each pair of CTAs owns both halves of one original tile, with the full K range.
+        int tiles = (M_pad >> 7) * grids_n;
+        pid = tiles - int(gridDim.x / 2) + (pid >> 1);
+    }
+    int group = pid / (group_m * grids_n);
+    int rows = min(group_m, (M_pad >> 7) - group * group_m);
+    int inner = pid - group * group_m * grids_n;
+    int block_m = (group * group_m + inner % rows) * 128;
+    int block_n = inner / rows * 128;
+    if constexpr (TILE_N == 64) {
+        block_n += (blockIdx.x & 1) * 64;
+    }
+
+    int row = tid >> 2, col = (tid & 3) << 4;
+    const int8_t* src_a = A + int64_t(block_m + row) * K_pad + col;
+    const int8_t* src_b = B + int64_t(block_n + row) * K_pad + col;
+    extern __shared__ __align__(64) int8_t aligned_smem[];
+    uint32_t base = cvta_smem(aligned_smem);
+    uint32_t write_base = base + swiz_64b_off(row, col);
+    auto copy_tile = [&](int it, int offset) {
+        int k = it << 6;
+        uint32_t dst = write_base + offset;
+        copy16(dst, src_a + k);
+        copy16(dst + 4096, src_a + k + 64 * K_pad);
+        copy16(dst + 8192, src_b + k);
+        if constexpr (TILE_N == 128) {
+            copy16(dst + 12288, src_b + k + 64 * K_pad);
+        }
+    };
+    copy_tile(0, 0);
+    cp_async_commit();
+    copy_tile(1, stride);
+    cp_async_commit();
+
+    // B's 8x16-byte quadrants use column-major order so each IMMA consumes adjacent registers.
+    uint32_t a_base = base + swiz_64b_off(wm * 32 + (lane & 15), lane & 16);
+    uint32_t b_base = base + 8192 + swiz_64b_off(
+        wn * warp_n + (lane & 7) + ((lane & 16) >> 1), (lane & 8) * 2);
+    int64_t scale_row = int64_t((block_m >> 5) + wm) * iters;
+    auto sb = static_cast<const uint16_t*>(SB) + int64_t((block_n >> 5) + n_blocks * wn) * iters;
+    float acc[2][n_blocks][4][4] = {};
+    int stage = 0;
+    #pragma unroll 1
+    for (int it = 0; it < iters; ++it) {
+        cp_async_wait<1>();
+        __syncthreads();
+        if (it + 2 < iters) {
+            copy_tile(it + 2, stage ? stage - stride : 2 * stride);
+        }
+        // Commit empty groups during drain so wait_group 1 covers the last tile.
+        cp_async_commit();
+        uint32_t qa;
+        float2 scales;
+        if constexpr (LEFT_E8) {
+            qa = static_cast<const uint16_t*>(SA)[scale_row + it];
+        } else {
+            scales = static_cast<const float2*>(SA)[scale_row + it];
+        }
+        uint32_t qb[n_blocks];
+        #pragma unroll
+        for (int nb = 0; nb < n_blocks; ++nb) {
+            qb[nb] = sb[it + nb * iters];
+        }
+        #pragma unroll
+        for (int sub = 0; sub < 2; ++sub) {
+            uint32_t a[2][4];
+            uint32_t addr_a = (a_base ^ (sub << 5)) + stage;
+            uint32_t addr_b = (b_base ^ (sub << 5)) + stage;
+            load4(addr_a, a[0]);
+            load4(addr_a + 1024, a[1]);
+            float scale_a;
+            if constexpr (LEFT_E8) {
+                scale_a = decode_e8m0(uint8_t(qa >> (sub * 8)));
+            } else {
+                scale_a = sub ? scales.y : scales.x;
+            }
+            #pragma unroll
+            for (int nb = 0; nb < n_blocks; ++nb) {
+                float scale_b = decode_e8m0(uint8_t(qb[nb] >> (sub * 8)));
+                float prod = scale_a * scale_b;
+                uint32_t b[2][4];
+                load4(addr_b + nb * 2048, b[0]);
+                load4(addr_b + nb * 2048 + 1024, b[1]);
+                #pragma unroll
+                for (int nj = 0; nj < 4; ++nj) {
+                    #pragma unroll
+                    for (int mi = 0; mi < 2; ++mi) {
+                        dot32(a[mi], b[nj / 2] + (nj % 2) * 2, prod, acc[mi][nb][nj]);
+                    }
+                }
+            }
+        }
+        stage = stage == 2 * stride ? 0 : stage + stride;
+    }
+    if constexpr (LORA) {
+        apply_lora_epilogue_bf16<128, 128, 256>(
+            aligned_smem, acc, hidden, up, block_m, block_n, M, N, rank, tid, wm, wn, lane);
+    }
+    // Each warp reuses 32 x (warp_n / 2 + 4) words of the staging buffer. Padding rotates
+    // 4-word lane groups across banks before the aligned 16-byte output stores.
+    __syncthreads();
+    constexpr int pitch = warp_n / 2 + 4;
+    constexpr int lanes_per_row = warp_n / 8;
+    auto output_tile = reinterpret_cast<uint32_t*>(aligned_smem) + (tid >> 5) * 32 * pitch;
+    #pragma unroll
+    for (int mi = 0; mi < 2; ++mi) {
+        #pragma unroll
+        for (int nb = 0; nb < n_blocks; ++nb) {
+            #pragma unroll
+            for (int nj = 0; nj < 4; ++nj) {
+                float* v = acc[mi][nb][nj];
+                if constexpr (BIAS) {
+                    int c = block_n + wn * warp_n + nb * 32 + nj * 8 + (lane & 3) * 2;
+                    float b0 = bf16_to_float(bias[c]);
+                    float b1 = bf16_to_float(bias[c + 1]);
+                    v[0] += b0;
+                    v[1] += b1;
+                    v[2] += b0;
+                    v[3] += b1;
+                }
+                int index = (mi * 16 + (lane >> 2)) * pitch + nb * 16 + nj * 4 + (lane & 3);
+                output_tile[index] = pack_pair(v[0], v[1]);
+                output_tile[index + 8 * pitch] = pack_pair(v[2], v[3]);
+            }
+        }
+    }
+    __syncwarp();
+    #pragma unroll
+    for (int j = 0; j < lanes_per_row; ++j) {
+        int r = (32 / lanes_per_row) * j + lane / lanes_per_row;
+        int col_out = (lane % lanes_per_row) * 4;
+        int row_out = block_m + wm * 32 + r;
+        auto result = *reinterpret_cast<uint4*>(output_tile + r * pitch + col_out);
+        if (row_out < M) {
+            int64_t offset = int64_t(row_out) * (N / 2) + (block_n / 2) + wn * (warp_n / 2) + col_out;
+            *reinterpret_cast<uint4*>(out + offset) = result;
+        }
+    }
+}
+
+}  // namespace jf_aligned
+
+#define JF_ALIGNED(NAME, LEFT_E8, BIAS, LORA, TILE_N) \
+extern "C" __global__ __launch_bounds__(256, 2) void NAME( \
+    const int8_t* A, const int8_t* B, const void* SA, const void* SB, const uint16_t* bias, uint32_t* out, \
+    int M, int N, int K, int Mp, int Np, int Kp, int Mt, int Nt, int Kt, \
+    const uint16_t* hidden, const uint16_t* up, int rank) { \
+    jf_aligned::gemm<LEFT_E8, BIAS, LORA, TILE_N>(A, B, SA, SB, bias, out, M, N, Mp, Kp, hidden, up, rank); \
+}
+
+JF_ALIGNED(jf_aligned_e8, true, false, false, 128)
+JF_ALIGNED(jf_aligned_fp, false, false, false, 128)
+JF_ALIGNED(jf_aligned_bias, true, true, false, 128)
+JF_ALIGNED(jf_aligned_lora, true, false, true, 128)
+JF_ALIGNED(jf_aligned_lora_bias, true, true, true, 128)
+JF_ALIGNED(jf_aligned_e8_tail, true, false, false, 64)
+#undef JF_ALIGNED

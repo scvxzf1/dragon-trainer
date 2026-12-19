@@ -12,6 +12,7 @@ from library.quantization import (
     fused_situ_glu_quantize_block_int8_2d as situ,
     triton_quantize_block_int8_2d as quantize,
 )
+from library.quantization._jetfire_cuda_ops import is_jetfire_cuda_loaded
 from library.quantization.jetfire_fused_wiring import invoke_jetfire_prequantized
 from networks.lora_modules.lora import LoRAModule
 
@@ -184,10 +185,22 @@ def test_autocast_stacked_lora_and_timestep_mask(monkeypatch):
         return original(*args)
 
     monkeypatch.setattr(operation, "default", record)
+    fused_calls = []
+    fused_op = torch.ops.dragon_jetfire.prequantized_lora_forward
+    orig_fused = fused_op.default
+
+    def record_fused(*args):
+        fused_calls.append(args[0].shape)
+        return orig_fused(*args)
+
+    monkeypatch.setattr(fused_op, "default", record_fused)
     with torch.autocast("cuda", dtype=torch.bfloat16):
         expected = layer(source)
         actual = invoke_jetfire_prequantized(layer, source, packed.codes, packed.scales, "e8m0")
-    assert len(calls) == 2
+    if is_jetfire_cuda_loaded():
+        assert len(fused_calls) == 1 and len(calls) == 1
+    else:
+        assert len(fused_calls) == 0 and len(calls) == 2
     assert torch.equal(actual, expected)
     dy = torch.randn_like(actual)
     targets = (source, *network.parameters())

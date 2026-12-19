@@ -31,8 +31,11 @@ from .jetfire_triton import (
     _packed_for_input,
     _scale_dtype,
     jetfire_triton_linear,
+    jetfire_triton_linear_lora,
     jetfire_triton_prequantized_linear,
+    jetfire_triton_prequantized_lora_linear,
 )
+from ._jetfire_cuda_ops import ensure_jetfire_cuda_loaded, is_jetfire_cuda_loaded
 
 
 _Z_IMAGE_TIMESTEP_DTYPE_PROJECTION = "t_embedder.mlp.0"
@@ -103,8 +106,26 @@ def _make_base_forward(
             mode=mode, backward_scale_format=backward_scale_format, stochastic_rounding=stochastic_rounding,
         )
 
+    def forward_lora(inputs: torch.Tensor, lora_h: torch.Tensor, lora_w: torch.Tensor) -> torch.Tensor:
+        packed, bias = payload(inputs)
+        return jetfire_triton_linear_lora(
+            inputs, lora_h, lora_w, bias, scale_format=scale_format, prequantized_weight=packed,
+            mode=mode, backward_scale_format=backward_scale_format, stochastic_rounding=stochastic_rounding,
+        )
+
+    def prequantized_lora(carrier, codes, scales, x_scale_format, lora_h, lora_w):
+        packed, bias = payload(carrier)
+        return jetfire_triton_prequantized_lora_linear(
+            carrier, codes, scales, lora_h, lora_w, bias, x_scale_format=x_scale_format,
+            prequantized_weight=packed, mode=mode, backward_scale_format=backward_scale_format,
+            stochastic_rounding=stochastic_rounding,
+        )
+
     layer._jetfire_prequant_base_forward = prequantized
     layer._jetfire_base_forward = forward
+    if is_jetfire_cuda_loaded():
+        layer._jetfire_fused_lora_forward = forward_lora
+        layer._jetfire_prequant_fused_lora_forward = prequantized_lora
     layer._jetfire_scale_format = scale_format
     return forward
 
@@ -156,6 +177,7 @@ def apply_jetfire_to_training_model(
         raise ValueError(f"scope must be main_blocks, mlp or all, got {scope!r}")
     raise_if_compiled(unet, context="Jetfire")
     raise_if_compiled(network, context="Jetfire")
+    ensure_jetfire_cuda_loaded()
     block_swap = _uses_block_swap(unet)
     loras_by_linear = _loras_by_linear(network)
     if fused_nonlinear:

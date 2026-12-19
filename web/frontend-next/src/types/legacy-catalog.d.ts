@@ -77,6 +77,7 @@ declare module "*domain/model-family.js" {
   }[];
   export function configureModelFamilyCapabilities(payload: unknown): unknown[];
   export function normalizeModelFamily(value: unknown): string;
+  export function isJetfireBaseCompute(value: unknown): boolean;
   export function isKrea2ModelFamily(value: unknown): boolean;
   export function modelFamilyCapability(value: unknown): {
     name: string;

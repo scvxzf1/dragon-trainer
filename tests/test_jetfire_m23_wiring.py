@@ -112,6 +112,28 @@ def test_cli_defaults_and_opt_in():
     assert convrot_mode_from_base_compute(args.base_compute) is None
 
 
+@pytest.mark.parametrize("alias", ["blockint8", "block_int8", "jetfire"])
+def test_block_int8_cli_and_strict_toml(tmp_path, monkeypatch, alias):
+    from library.config import schema
+    from library.config.io import read_config_from_file
+    from library.training.cli_args import setup_parser
+
+    parser = setup_parser()
+    monkeypatch.setattr(schema, "CONFIG_SCHEMA", {})
+    monkeypatch.setattr(schema, "ALIAS_MAP", {})
+    schema.populate_schema(parser)
+    assert schema.get_schema()["base_compute"].type == "str"
+    assert parser.parse_args(["--base_compute", alias]).base_compute == "w8a8_jetfire"
+    assert normalize_base_compute(alias) == "w8a8_jetfire"
+    path = tmp_path / "block-int8.toml"
+    path.write_text(f'base_compute = "{alias}"\n', encoding="utf-8")
+    argv = ["--config_file", str(path), "--config-strict", "--no-config-snapshot"]
+    loaded = read_config_from_file(parser.parse_args(argv), parser, argv=argv)
+    assert loaded.base_compute == "w8a8_jetfire"
+    argv += ["--base_compute", "bf16"]
+    assert read_config_from_file(parser.parse_args(argv), parser, argv=argv).base_compute == "bf16"
+
+
 @pytest.mark.parametrize("family", list(MODEL_FAMILY_REGISTRY))
 @pytest.mark.parametrize("compute", ["w8a8_jetfire", "jetfire"])
 def test_jetfire_compat_allows_eager_swap_and_warns_for_compile(family, compute):

@@ -504,6 +504,7 @@ class TrainingBootstrap:
             raise ValueError("Jetfire requires the DiT module to pack frozen base weights.")
 
         from library.quantization import apply_jetfire_to_training_model
+        from library.quantization._jetfire_cuda_ops import is_jetfire_cuda_loaded
 
         unet.requires_grad_(False)
         summary = apply_jetfire_to_training_model(
@@ -515,16 +516,19 @@ class TrainingBootstrap:
             fused_nonlinear=bool(getattr(args, "jetfire_fused_nonlinear", False)),
             pack_device=getattr(accelerator, "device", None),
         )
+        args._jetfire_backend = "cuda" if is_jetfire_cuda_loaded() else "triton"
         logger.info(
             "[jetfire] mode=%s scope=%s scale_format=%s backward_scale_format=%s "
             "lora_patched=%d module_replaced=%d skipped=%d freed_base_bytes=%d packed_bytes=%d "
-            "stochastic_rounding=%s fused_nonlinear=%s fused_modules=%d fused_producers=%d fused_write_fp=%d",
+            "stochastic_rounding=%s fused_nonlinear=%s fused_modules=%d fused_producers=%d fused_write_fp=%d "
+            "backend=%s",
             summary.mode, summary.scope, summary.scale_format, summary.backward_scale_format,
             summary.lora_patched, summary.module_replaced, summary.skipped,
             summary.freed_base_bytes, summary.packed_bytes,
             bool(getattr(args, "jetfire_stochastic_rounding", False)),
             bool(getattr(args, "jetfire_fused_nonlinear", False)),
             summary.fused_nonlinear_modules, summary.fused_nonlinear_producers, summary.fused_nonlinear_write_fp,
+            args._jetfire_backend,
         )
         return True
 

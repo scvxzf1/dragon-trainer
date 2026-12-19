@@ -8,6 +8,7 @@ from torch import Tensor
 from torch.nn import functional as F
 
 from . import jetfire_block_int8 as reference
+from ._jetfire_cuda_ops import ensure_jetfire_cuda_loaded
 from .jetfire_triton import _FLOAT_DTYPES, _check_float, _scale_dtype, pack_reference_to_triton
 
 
@@ -51,6 +52,11 @@ def _check_swiglu(gate, up):
 
 
 def _elementwise_cuda(kind, inputs, shape, out_dtype, scale_format, write_fp, **options):
+    if kind == "gelu" and type(inputs[0]) is Tensor:
+        ext = ensure_jetfire_cuda_loaded()
+        if ext is not None:
+            approx = "tanh" if options.get("APPROX_TANH", False) else "none"
+            return ext.jf_fused_gelu_quant(inputs[0], approx, out_dtype, scale_format, write_fp)
     from . import _jetfire_fused_nonlinear_kernels as kernels
 
     outputs = _outputs(inputs[0], shape, out_dtype, scale_format)
@@ -264,6 +270,13 @@ def _norm_impl(
     if x.device.type == "cpu":
         value, rstd, mean = _cpu_norm(x, weight, bias, scale, shift, sample_ids, eps, is_layernorm, rounding)
         return (*_cpu_outputs(value, out_dtype, scale_format, write_fp), rstd, mean)
+    if type(x) is Tensor:
+        ext = ensure_jetfire_cuda_loaded()
+        if ext is not None:
+            return ext.jf_norm_mod_fwd(
+                x, weight, bias, scale, shift, sample_ids, eps, is_layernorm,
+                out_dtype, scale_format, write_fp, rounding,
+            )
     from ._jetfire_fused_nonlinear_kernels import _fused_norm_mod_quantize_block_int8_2d_kernel
 
     outputs = _outputs(x, x.shape, out_dtype, scale_format)
@@ -405,6 +418,10 @@ def _norm_backward(
         raise ValueError("Cannot request a gradient for an absent norm parameter")
     if x.device.type == "cpu":
         return _cpu_norm_backward(dy, x, weight, bias, scale, rstd, mean, sample_ids, mask, rounding)
+    if type(x) is Tensor:
+        ext = ensure_jetfire_cuda_loaded()
+        if ext is not None:
+            return ext.jf_norm_mod_bwd(dy, x, weight, bias, scale, rstd, mean, sample_ids, mask, rounding)
     grads = _cuda_norm_gradients(dy, x, weight, bias, scale, rstd, mean, sample_ids, mask, rounding)
     return tuple(grad if grad is not None else x.new_empty(0) for grad in grads)
 
@@ -554,12 +571,14 @@ class _CudaNorm(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, dy, *unused):
-        grads = _cuda_norm_gradients(dy, *ctx.saved_tensors, ctx.mask, ctx.rounding)
+        grads = _norm_backward(dy, *ctx.saved_tensors, ctx.mask, ctx.rounding)
         return _norm_gradients(ctx, grads)
 
 
 def fused_gelu_quantize_block_int8_2d(x, *, approximate="none", out_dtype=None, scale_format="e8m0", write_fp=True):
     args = (x, approximate, out_dtype or x.dtype, scale_format, write_fp)
+    if x.is_cuda and type(x) is Tensor:
+        ensure_jetfire_cuda_loaded()
     if x.is_cuda and type(x) is Tensor and args[2] == x.dtype:
         return _CudaGelu.apply(*args)
     return torch.ops.dragon_jetfire.fused_gelu_quant_fwd.default(*args)
@@ -589,7 +608,11 @@ def fused_norm_mod_quantize_block_int8_2d(
     args = (x, weight, bias, scale, shift, sample_ids, eps, is_layernorm, out_dtype or x.dtype,
             scale_format, write_fp, rounding)
     if torch.is_grad_enabled() and any(value is not None and value.requires_grad for value in args[:5]):
+        if x.is_cuda and type(x) is Tensor:
+            ensure_jetfire_cuda_loaded()
         if x.is_cuda and type(x) is Tensor and not torch.compiler.is_compiling():
             return _CudaNorm.apply(*args)[:3]
         return torch.ops.dragon_jetfire._norm_mod_with_stats.default(*args)[:3]
+    if x.is_cuda and type(x) is Tensor:
+        ensure_jetfire_cuda_loaded()
     return torch.ops.dragon_jetfire.fused_norm_mod_quant_fwd.default(*args)

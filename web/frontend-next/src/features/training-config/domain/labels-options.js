@@ -479,7 +479,7 @@ export const FIELD_OPTION_LABELS = {
         nf4: 'NF4 4-bit 量化底模',
         w8a16_convrot: 'W8A16 ConvRot 量化',
         w8a8_convrot: 'W8A8 ConvRot 量化',
-        w8a8_jetfire: 'W8A8 Jetfire 量化（8-bit 推荐 / 实验）',
+        w8a8_jetfire: 'Block INT8（Jetfire，默认原生 CUDA，自动回退 Triton）',
         w8a8_fp8: 'W8A8 FP8 RowWise（实验）',
         w8a8_mxfp8: 'W8A8 MXFP8 32×32（Blackwell 实验）',
     },

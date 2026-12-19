@@ -10,6 +10,7 @@ from torch.utils.checkpoint import checkpoint
 
 from library.runtime.convrot.checks import is_dora_module, raise_if_compiled
 
+from ._jetfire_cuda_ops import ensure_jetfire_cuda_loaded, is_jetfire_cuda_loaded
 from .jetfire_fused_nonlinear import (
     fused_gelu_quantize_block_int8_2d,
     fused_norm_mod_quantize_block_int8_2d,
@@ -96,17 +97,44 @@ def invoke_jetfire_prequantized(module, x_fp, x_codes, x_scales, x_scale_format)
     if chain and x_fp.ndim >= 3 and x_fp.shape[-2] >= 2048 and x_fp.shape[-2] % 8 == 0:
         if any(adapter._uses_fp32_compute() for adapter in chain):
             return module(x_fp)
-    if isinstance(module, JetfireTritonLinear):
+    cuda_ext_active = x_fp.is_cuda and is_jetfire_cuda_loaded()
+    rest_chain = chain
+    fused_first = None
+    if cuda_ext_active and chain:
+        first = chain[0]
+        can_prequant_lora = isinstance(module, JetfireTritonLinear) or hasattr(
+            module, "_jetfire_prequant_fused_lora_forward"
+        )
+        if can_prequant_lora and type(first).__name__ == "LoRAModule" and first._can_fuse_epilogue_up(x_fp):
+            fused_first = first._prepare_fused_epilogue_inputs(x_fp)
+
+    if fused_first is not None:
+        if isinstance(module, JetfireTritonLinear):
+            result = module.forward_prequantized_lora(x_fp, x_codes, x_scales, x_scale_format, *fused_first)
+        else:
+            result = module._jetfire_prequant_fused_lora_forward(
+                x_fp, x_codes, x_scales, x_scale_format, *fused_first
+            )
+        rest_chain = chain[1:]
+    elif isinstance(module, JetfireTritonLinear):
         result = module.forward_prequantized(x_fp, x_codes, x_scales, x_scale_format)
     else:
         result = module._jetfire_prequant_base_forward(x_fp, x_codes, x_scales, x_scale_format)
-    for adapter in chain:
-        if (result.is_cuda and result.ndim >= 2 and result.dtype == torch.bfloat16 and adapter.lora_dim == 16
+
+    for adapter in rest_chain:
+        if (result.is_cuda and result.ndim >= 2 and result.dtype == torch.bfloat16
                 and type(adapter.lora_up) is nn.Linear and not adapter._uses_fp32_compute()
+                and getattr(adapter.lora_up, "bias", None) is None
                 and (not torch.is_autocast_enabled("cuda") or torch.get_autocast_dtype("cuda") == torch.bfloat16)):
-            result = adapter._forward_with_base(x_fp, result, up_add=torch.ops.dragon_jetfire._lora_up_add.default)
-        else:
-            result = adapter.forward_with_base(x_fp, result)
+            if adapter.lora_dim == 16:
+                result = adapter._forward_with_base(x_fp, result, up_add=torch.ops.dragon_jetfire._lora_up_add.default)
+                continue
+            if cuda_ext_active and 1 <= adapter.lora_dim <= 64:
+                result = adapter._forward_with_base(
+                    x_fp, result, up_add=torch.ops.dragon_jetfire._lora_up_add_any.default,
+                )
+                continue
+        result = adapter.forward_with_base(x_fp, result)
     return result
 
 
@@ -156,6 +184,7 @@ def apply_jetfire_fused_nonlinear(unet, *, scale_format="e8m0") -> JetfireFusedN
     """Resolve all chains once. No activation or swap-slot view survives a forward."""
     _scale_dtype(scale_format)
     raise_if_compiled(unet, context="Jetfire fused nonlinear")
+    ensure_jetfire_cuda_loaded()
     enabled = producers = floating = 0
     for module in unet.modules():
         groups = tuple(_producer_groups(module))

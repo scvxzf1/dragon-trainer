@@ -14,6 +14,7 @@ import argparse
 import logging
 import os
 
+from library.config.normalize import normalize_block_int8_alias
 from library.datasets import base as _datasets_base
 from library.env import KNOWN_MODEL_FAMILIES
 from library.log import setup_logging
@@ -1190,12 +1191,13 @@ def add_dit_training_arguments(parser: argparse.ArgumentParser):
     )
     parser.add_argument(
         "--base_compute",
-        type=str,
+        type=normalize_block_int8_alias,
         default="bf16",
         choices=["bf16", "w8a16_convrot", "w8a8_convrot", "nf4", "w8a8_jetfire", "w8a8_fp8", "w8a8_mxfp8"],
         help=(
             "[EXPERIMENTAL] Frozen DiT base Linear compute path. "
-            "bf16 is the default high-precision path. "
+            "The default is bf16. Select blockint8 to use Jetfire. "
+            "Set --base_compute bf16 for PP v0, DoRA or pre-quantized mixed-NF4 weights. "
             "w8a16_convrot applies group Regular Hadamard (ConvRot) + int8 "
             "weights with bf16/fp16 activations on selected scope (default mlp). "
             "w8a8_convrot additionally fake-quants activations (Anima/Krea-2 only for both ConvRot modes). "
@@ -1203,8 +1205,10 @@ def add_dit_training_arguments(parser: argparse.ArgumentParser):
             "nf4 (Krea-2 only) quantizes frozen base to 4-bit NormalFloat via bnb, "
             "13B->6.6GB, enables 24GB training; verified with block_swap (offloader "
             "NF4 path via Params4bit integral transport). Mutually exclusive with "
-            "ConvRot. w8a8_jetfire uses experimental 32x32 INT8 Triton training "
-            "for all five model families; see --jetfire_mode and --jetfire_scope. "
+            "ConvRot. w8a8_jetfire (aliases: blockint8, block_int8, jetfire) uses "
+            "32x32 Block INT8 training for all five model families. On Linux SM80+ "
+            "it defaults to native CUDA when the build toolchain is available and "
+            "falls back to Triton if the extension cannot load. See --jetfire_mode and --jetfire_scope. "
             "w8a8_fp8 (rowwise) and w8a8_mxfp8 (2D MXFP8) require bf16 eager training "
             "and hardware support for both forward and backward scaled_mm."
         ),

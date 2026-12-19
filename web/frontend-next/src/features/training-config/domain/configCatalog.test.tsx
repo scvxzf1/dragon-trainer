@@ -104,6 +104,8 @@ it.each([
   ["w8a8_convrot", false],
   ["w8a8_jetfire", true],
   ["jetfire", true],
+  ["blockint8", true],
+  ["block_int8", true],
 ] as const)("gates Jetfire disclosure and availability for %s", (baseCompute, active) => {
   const values = { model_family: "krea2_raw", base_compute: baseCompute };
   const context = { values, modelFamily: values.model_family, baseCompute, method: "lora" };
@@ -112,11 +114,11 @@ it.each([
     expect(configFieldDisclosure(key, context)).toMatchObject({
       visible: active,
       controlledBy: jetfireBackwardFields.has(key) ? ["base_compute", "jetfire_mode"] : ["base_compute"],
-      reason: active ? "" : expect.stringContaining("W8A8 Jetfire"),
+      reason: active ? "" : expect.stringContaining("Block INT8"),
     });
     expect(configFieldAvailability(key, context)).toMatchObject({
       enabled: active,
-      reason: active ? "" : expect.stringContaining("W8A8 Jetfire"),
+      reason: active ? "" : expect.stringContaining("Block INT8"),
     });
     expect(fieldAvailability(key, values, "lora")).toMatchObject({ visible: active, enabled: active });
   }

@@ -278,10 +278,10 @@ export const FIELD_HELP_RESOURCES_ZH = {
   },
   base_compute: {
     version: 2,
-    summary: '选择冻结 DiT 的计算路径（含实验性 FP8 / MXFP8），不改变 LoRA 与优化器精度。',
-    recommendation: '常规基线首选 bf16；sm80+ 设备 8-bit 省显存与提速主推 w8a8_jetfire（兼容五个模型族）；Krea-2 低显存极限场景可选 nf4。ConvRot 仅作 Anima / Krea-2 兼容对照保留。',
+    summary: '底模计算默认使用 BF16。选择 Block INT8（Jetfire）后优先使用原生 CUDA，加载失败时自动回退 Triton。',
+    recommendation: '五个模型族在 sm80+ 上都可使用 Block INT8。使用 PP v0、DoRA 或预量化 mixed-NF4 权重时，请显式选择 bf16。Krea-2 低显存场景可选 nf4，Anima 和 Krea-2 也可用 ConvRot 做对照。底模计算路径独立于 LoRA 与优化器精度。',
     options: [
-      { value: 'bf16', when: '标准非量化底模路径（默认，出图基线最稳）。' },
+      { value: 'bf16', when: '默认使用 BF16 非量化底模。' },
       { value: 'w8a16_convrot', when: 'Anima / Krea-2 兼容对照方案：8-bit 权重 + 16-bit 激活旋转量化。' },
       {
         value: 'w8a8_convrot',
@@ -291,8 +291,8 @@ export const FIELD_HELP_RESOURCES_ZH = {
       { value: 'nf4', when: 'Krea-2 加载 4-bit NF4 量化底模以大幅压低权重显存。', detail: '外层 compute 需保持 BF16（不能改用 FP16）。' },
       {
         value: 'w8a8_jetfire',
-        when: '五个模型族主推 8-bit 路径：32×32 分块 INT8 训练，兼顾省显存与提速。',
-        detail: '默认双向 INT8；Anima / MOSS-Image / Krea-2 可叠加融合非线性与反向随机舍入。',
+        when: 'Block INT8（Jetfire）按 32×32 分块量化，默认前向与输入梯度均使用 INT8。',
+        detail: 'Linux 上的 sm80+ 设备在编译工具链可用时默认加载原生 CUDA 扩展。扩展无法加载时自动回退到 Triton。',
       },
       {
         value: 'w8a8_fp8',
@@ -307,9 +307,10 @@ export const FIELD_HELP_RESOURCES_ZH = {
     ],
     guidance: [
       {
-        title: 'Jetfire 推荐起步组合',
+        title: 'Block INT8 配置',
         paragraphs: [
-          '默认组合（bidirectional_int8 + main_blocks + fp32）可直接开箱试用；长程微调建议开启反向随机舍入，Anima / MOSS-Image / Krea-2 可再开启融合非线性获取更高吞吐。',
+          'CLI 和 TOML 接受 blockint8、block_int8、jetfire 三种别名，保存时统一使用 w8a8_jetfire。',
+          '默认使用 bidirectional_int8、main_blocks 和 fp32 反向缩放。长程微调可开启反向随机舍入，Anima、MOSS-Image 和 Krea-2 还可开启融合非线性。',
         ],
       },
     ],
@@ -326,7 +327,7 @@ export const FIELD_HELP_RESOURCES_ZH = {
     ],
     advanced: [
       {
-        title: 'GA102 实测收益与方案对比',
+        title: 'GA102 上的历史 Triton 版本实测',
         paragraphs: [
           'Anima 2B（400 步长训质量对照，torch_compile=true）：Jetfire 融合非线性 + 反向随机舍入稳态 0.963 s/step、峰值 3.92 GiB、留出 MSE 0.097567（五臂最低），相对 BF16（1.178s / 5.09 GiB）提速 18.3% 且峰值降 23.0%；相对同口径最新版 w8a8_convrot（1.418s / 4.17 GiB / MSE 0.097603）提速 47.3%（1.473×）且显存更低。',
           'MOSS-Image 42 层（1024×1024）：叠加热路径融合后稳态 2.113 s/step（累计较纯 BF16 提速 1.61×），峰值显存由 11.90 GB 降至 6.95 GB（-41.6%）。',
@@ -347,7 +348,7 @@ export const FIELD_HELP_RESOURCES_ZH = {
     cautions: [
       'BF16 反向仍使用量化载荷恢复的权重，不等同于原始 BF16 底模。',
     ],
-    constraints: ['仅在 W8A8 Jetfire 底模计算路径下生效。'],
+    constraints: ['仅在 Block INT8（Jetfire）底模计算路径下生效。'],
     relatedKeys: ['base_compute', 'jetfire_backward_scale', 'jetfire_stochastic_rounding', 'jetfire_fused_nonlinear'],
   },
   jetfire_scope: {
@@ -362,7 +363,7 @@ export const FIELD_HELP_RESOURCES_ZH = {
     cautions: [
       '前向直接读取稠密权重的路径不宜使用 all，例如 Anima 的 FP32 residual 输出投影。',
     ],
-    constraints: ['仅在 W8A8 Jetfire 下生效；目标必须为冻结线性层，输入和输出维度均至少为 32。'],
+    constraints: ['仅在 Block INT8（Jetfire）下生效。目标必须为冻结线性层，输入和输出维度均至少为 32。'],
     relatedKeys: ['base_compute', 'jetfire_mode'],
   },
   jetfire_backward_scale: {

@@ -112,6 +112,15 @@ describe("training config form domain", () => {
     ]);
   });
 
+  it("opens Anima LoRA in BF16 and saves Block INT8 only when selected", () => {
+    const template = readConfig("../../../../../configs/gui-methods/lora.toml");
+    const baseline = draftFromMerged(template);
+    expect(baseline.base_compute).toBe("bf16");
+    expect(trainingPatchValues({ ...baseline, base_compute: "blockint8" }, baseline)).toEqual({
+      base_compute: "w8a8_jetfire",
+    });
+  });
+
   it("restores only known defaults for supplied editable fields and keeps unrelated draft keys", () => {
     const draft = {
       max_train_steps: 1600,

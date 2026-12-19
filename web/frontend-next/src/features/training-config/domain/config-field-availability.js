@@ -13,6 +13,7 @@ import { parseBooleanNetworkArg, parseNetworkArgEntry } from './network-args.js'
 import {
     fp8RequiredValue,
     isFp8BaseCompute,
+    isJetfireBaseCompute,
     modelFamilyCapability,
     modelFamilyOptionSupported,
     modelFamilyPipelineCapability,
@@ -525,11 +526,11 @@ export function configFieldAvailability(key, context = {}) {
         );
     }
     if (JETFIRE_FIELD_KEYS.has(key)) {
-        if (!['w8a8_jetfire', 'jetfire'].includes(baseCompute)) {
-            return unavailable('请先将底模计算路径切换为 W8A8 Jetfire。', 'jetfire-base-compute');
+        if (!isJetfireBaseCompute(baseCompute)) {
+            return unavailable('请先将底模计算路径切换为 Block INT8（Jetfire）。', 'jetfire-base-compute');
         }
         if (!modelFamilyOptionSupported('base_compute', modelFamily, 'w8a8_jetfire')) {
-            return unavailable('当前模型族未声明 W8A8 Jetfire 支持。', 'jetfire-model-family');
+            return unavailable('当前模型族未声明 Block INT8（Jetfire）支持。', 'jetfire-model-family');
         }
         if (!jetfireFieldModeSupported(key, context.values)) {
             return unavailable('仅在 Jetfire 双向 INT8（bidirectional_int8）模式下生效。', 'jetfire-backward-mode');

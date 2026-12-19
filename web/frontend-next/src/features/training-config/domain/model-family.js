@@ -275,6 +275,10 @@ function qwenSupportedNetworkSpecs(capability) {
     return ['lora', 'loha', 'lokr'];
 }
 
+export function isJetfireBaseCompute(value) {
+    return ['w8a8_jetfire', 'jetfire', 'blockint8', 'block_int8'].includes(String(value).trim().toLowerCase());
+}
+
 export function isFp8BaseCompute(value) {
     return ['w8a8_fp8', 'w8a8_mxfp8', 'fp8', 'mxfp8'].includes(String(value).trim().toLowerCase());
 }

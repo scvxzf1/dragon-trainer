@@ -21,6 +21,7 @@ from typing import Any, Optional, Sequence
 import toml
 
 from library.config import schema as _config_schema
+from library.config.normalize import normalize_block_int8_alias
 from library.env import anima_home, resolve_under_home
 from library.runtime.proc import no_window_kwargs
 
@@ -81,6 +82,9 @@ def _flatten_toml(
     )
 
     def _visit(key: str, value: Any) -> None:
+        # WebUI imports can merge a config before the CLI schema has been built.
+        if key == "base_compute" and isinstance(value, str) and not _config_schema.get_schema():
+            value = normalize_block_int8_alias(value)
         line = _config_schema.find_line(src_text, key)
         resolved, coerced = _config_schema.validate_entry(
             key,

@@ -183,24 +183,24 @@ FIELD_HELP: dict[str, dict[str, str]] = {
         "ko": "V100 Flash 진단 모드. off는 전체 Flash, hybrid는 크로스 어텐션을 Torch SDPA로 라우팅, safe는 유한성 검사를 즉시 수행합니다.",
     },
     "base_compute": {
-        "en": "Frozen base model compute: bf16 or experimental w8a8_jetfire for all five families; nf4 only for Krea-2, ConvRot only for Anima/Krea-2.",
-        "ko": "동결된 베이스 모델 연산 방식입니다. 5개 모델 계열 모두 bf16과 실험적 w8a8_jetfire를 지원합니다. nf4는 Krea-2, ConvRot은 Anima/Krea-2 전용입니다.",
+        "en": "Frozen base model compute defaults to bf16. Select Block INT8 (Jetfire, w8a8_jetfire) to quantize frozen projections. Select bf16 for PP v0, DoRA or pre-quantized mixed-NF4 weights. All five families support Block INT8. On Linux SM80+ with a build toolchain, it uses native CUDA by default and falls back to Triton if the extension cannot load. NF4 is specific to Krea-2 and ConvRot to Anima/Krea-2.",
+        "ko": "기본값은 bf16입니다. 동결된 선형 레이어를 양자화하려면 Block INT8(Jetfire, w8a8_jetfire)을 선택하세요. PP v0, DoRA 또는 사전 양자화된 mixed-NF4 가중치를 사용할 때는 bf16을 선택하세요. 5개 모델 계열 모두 Block INT8을 지원합니다. 빌드 도구가 있는 Linux SM80+에서는 기본적으로 네이티브 CUDA를 사용하고 확장을 불러올 수 없으면 Triton으로 자동 전환합니다. NF4는 Krea-2, ConvRot은 Anima/Krea-2 전용입니다.",
     },
     "jetfire_mode": {
-        "en": "[Experimental] With W8A8 Jetfire, use INT8 for both passes (bidirectional_int8) or BF16 for input gradients (forward_int8_backward_bf16).",
-        "ko": "[실험적] W8A8 Jetfire에서 순전파와 역전파를 모두 INT8로 실행하거나(bidirectional_int8), 입력 기울기만 BF16으로 계산합니다(forward_int8_backward_bf16).",
+        "en": "[Experimental] With Block INT8 (Jetfire), use INT8 for both passes (bidirectional_int8) or BF16 for input gradients (forward_int8_backward_bf16).",
+        "ko": "[실험적] Block INT8(Jetfire)에서 순전파와 역전파를 모두 INT8로 실행하거나(bidirectional_int8), 입력 기울기만 BF16으로 계산합니다(forward_int8_backward_bf16).",
     },
     "jetfire_scope": {
-        "en": "[Experimental] W8A8 Jetfire target layers: eligible frozen Linear layers in main blocks, only their MLP projections, or all eligible layers.",
-        "ko": "[실험적] W8A8 Jetfire의 적용 범위입니다. 주요 블록의 적용 가능한 동결 Linear(main_blocks), 해당 MLP 투영만(mlp), 또는 적용 가능한 전체 레이어(all)를 선택합니다.",
+        "en": "[Experimental] Block INT8 (Jetfire) target layers: eligible frozen Linear layers in main blocks, only their MLP projections, or all eligible layers.",
+        "ko": "[실험적] Block INT8(Jetfire)의 적용 범위입니다. 주요 블록의 적용 가능한 동결 Linear(main_blocks), 해당 MLP 투영만(mlp), 또는 적용 가능한 전체 레이어(all)를 선택합니다.",
     },
     "jetfire_backward_scale": {
-        "en": "[Experimental] Scale format for gradients in bidirectional INT8 Jetfire: fp32 (default) or power-of-two e8m0.",
-        "ko": "[실험적] 양방향 INT8 Jetfire의 기울기 스케일 형식입니다. fp32(기본값) 또는 2의 거듭제곱인 e8m0를 선택합니다.",
+        "en": "[Experimental] Scale format for gradients in bidirectional Block INT8: fp32 (default) or power-of-two e8m0.",
+        "ko": "[실험적] 양방향 Block INT8의 기울기 스케일 형식입니다. fp32(기본값) 또는 2의 거듭제곱인 e8m0를 선택합니다.",
     },
     "jetfire_stochastic_rounding": {
-        "en": "[Experimental] Use stateless Philox stochastic rounding for dY quantization in bidirectional INT8 Jetfire only. Default off; forward activations and static weights still use round-to-nearest.",
-        "ko": "[실험적] 양방향 INT8 Jetfire의 dY 양자화에만 상태 없는 Philox 확률적 반올림을 사용합니다. 기본값은 꺼짐이며, 순전파 활성값과 정적 가중치는 최근접 반올림을 유지합니다.",
+        "en": "[Experimental] Use stateless Philox stochastic rounding for dY quantization in bidirectional Block INT8 only. Default off; forward activations and static weights still use round-to-nearest.",
+        "ko": "[실험적] 양방향 Block INT8의 dY 양자화에만 상태 없는 Philox 확률적 반올림을 사용합니다. 기본값은 꺼짐이며, 순전파 활성값과 정적 가중치는 최근접 반올림을 유지합니다.",
     },
     "jetfire_fused_nonlinear": {
         "en": "[Experimental] Fuse supported normalization/modulation and MLP activations directly into 32x32 block-INT8 inputs on Anima, MOSS-Image, and Krea-2 (default off; unsupported families keep the linear path).",

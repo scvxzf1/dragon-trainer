@@ -2126,7 +2126,7 @@ def check_training_compat(  # guard-ok: preserve established validation ordering
             "base_compute",
             f"unknown base_compute={unknown_base_compute!r}; expected bf16 | fp16 | "
             "none | off | w8a16_convrot | w8a8_convrot | w8a16 | w8a8 | nf4 | w8a8_jetfire | jetfire | "
-            "w8a8_fp8 | fp8 | w8a8_mxfp8 | mxfp8",
+            "blockint8 | block_int8 | w8a8_fp8 | fp8 | w8a8_mxfp8 | mxfp8",
         )
 
     # ConvRot on attention linears + flash + torch.compile can materialize
