@@ -43,7 +43,8 @@ __device__ __forceinline__ void gemm(
     constexpr int stride = (128 + TILE_N) * 64;
     constexpr int warp_n = TILE_N / 2;
     constexpr int n_blocks = warp_n / 32;
-    constexpr int group_m = 2;
+    // Group eight row tiles to keep the SM86 CTA issue order stable for MOSS.
+    constexpr int group_m = 8;
     int iters = K_pad / 64;
     int tid = threadIdx.x, lane = tid & 31;
     int wm = tid >> 6, wn = (tid >> 5) & 1;
