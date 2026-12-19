@@ -541,6 +541,15 @@ def preflight_training_config(
                         return
                 except (OSError, SafetensorError):
                     pass
+            if component == "text_encoder":
+                from library.models.moss_image.cache_policy import is_comfy_w4a8
+
+                try:
+                    if is_comfy_w4a8(root):
+                        label = f"{label} ComfyUI Qwen3.5 W4A8"
+                except (OSError, ValueError) as exc:
+                    add("error", key, str(exc), root)
+                    return
             add("ok", key, f"{label} 单文件存在", root)
             path = root
         elif root.is_dir():
@@ -556,26 +565,12 @@ def preflight_training_config(
 
         if component != "text_encoder":
             return
-        if root.is_file():
-            tokenizer_candidates = [
-                root.parent / "tokenizer",
-                root.parent,
-                root.parent.parent / "tokenizer",
-            ]
-        else:
-            tokenizer_candidates = [
-                root / "tokenizer",
-                root,
-                (path.parent if path != root else root.parent) / "tokenizer",
-            ]
-        tokenizer = next(
-            (
-                candidate
-                for candidate in tokenizer_candidates
-                if (candidate / "tokenizer_config.json").is_file()
-            ),
-            tokenizer_candidates[0],
-        )
+        from library.models.moss_image.cache_policy import resolve_tokenizer_path
+
+        try:
+            tokenizer = Path(resolve_tokenizer_path(str(root)))
+        except FileNotFoundError:
+            tokenizer = (root.parent if root.is_file() else root) / "tokenizer"
         has_config = (tokenizer / "tokenizer_config.json").is_file()
         has_vocab = (tokenizer / "tokenizer.json").is_file() or (
             (tokenizer / "vocab.json").is_file()
@@ -585,7 +580,7 @@ def preflight_training_config(
             add(
                 "error",
                 "moss_image_tokenizer",
-                "MOSS Qwen3 缺少 tokenizer 资源",
+                "MOSS Qwen3.5 缺少分词器，请检查相邻 tokenizer 目录或 ComfyUI/comfy/text_encoders/qwen35_tokenizer",
                 tokenizer,
             )
         else:

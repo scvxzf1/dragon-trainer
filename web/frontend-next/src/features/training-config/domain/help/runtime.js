@@ -316,7 +316,10 @@ export const FIELD_HELP_RUNTIME_ZH = {
   qwen3: {
     version: 2,
     summary: '文本编码器权重路径（注意不同模型族对应的是不同编码器，不能互换）。',
-    recommendation: '按当前模型族填写对应的文本编码器：Anima / Z-Image 用 Qwen3，Qwen 2.1 用 Qwen3-VL，MOSS 用其对应模型；换模型后重建文本缓存。',
+    recommendation: 'Anima / Z-Image 用 Qwen3，Qwen 2.1 用 Qwen3-VL，MOSS 用 Qwen3.5 9B，支持 ComfyUI W4A8 单文件。换模型后重建文本缓存。',
+    constraints: [
+      { text: '使用 ComfyUI W4A8 时，请保留 ComfyUI/comfy/text_encoders/qwen35_tokenizer，或把配套分词器放入权重旁的 tokenizer 目录。', families: ['moss_image'] },
+    ],
     relatedKeys: ['model_family', 'use_text_cache'],
   },
   vae: {

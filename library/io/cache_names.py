@@ -136,10 +136,12 @@ def text_cache_suffix(model_family: str, strategy=None, *, moss_te_quantization=
 
     family = normalize_registered_family(model_family, allow_aliases=True)
     if family == "moss_image":
+        from library.models.moss_image.cache_policy import MOSS_CACHE_QUANTIZATIONS
+
         if strategy is not None and getattr(strategy, "MODEL_FAMILY", None) == family:
             return strategy.cache_suffix
-        if moss_te_quantization not in {"nf4", "bf16", "auto"}:
-            raise ValueError("moss_te_quantization must be 'nf4', 'bf16', or 'auto'")
+        if moss_te_quantization not in MOSS_CACHE_QUANTIZATIONS:
+            raise ValueError("moss_te_quantization must be 'nf4', 'bf16', 'auto', or 'w4a8'")
         return f"_moss_image_te_{moss_te_quantization}.safetensors"
     return family_cache_suffixes(family)[1]
 

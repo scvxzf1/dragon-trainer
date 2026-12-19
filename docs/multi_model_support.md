@@ -80,7 +80,7 @@
 | `krea2_raw` | 5D `(B, 16, 1, H/8, W/8)` | `_anima.npz`（共用 Qwen VAE 空间） | `_krea2_te.safetensors` (`krea2_te_v1`, width=2560) |
 | `z_image` | 5D `(B, 16, 1, H/8, W/8)` | `_z_image.npz`（Flux 仿射 `(x-0.1159)*0.3611`） | `_z_image_te.safetensors` (`z_image_te_v1`, 512 tokens) |
 | `qwen_image_2_1` | 4D `[B, 64, H/16, W/16]` | `_qwen_image_2_1.npz`（64ch RGBA VAE 逐通道归一化） | `_qwen_image_2_1_te.safetensors` (`qwen_image_2_1_te_v1`, width=4096) |
-| `moss_image` | 4D `[B, 128, H/16, W/16]` | `_moss_image.npz`（stride 16 packed BN） | `_moss_image_te_nf4.safetensors` / `_bf16.safetensors` (`moss_image_te_v2`，含 `max_text_tokens` 真实长度) |
+| `moss_image` | 4D `[B, 128, H/16, W/16]` | `_moss_image.npz`（stride 16 packed BN） | `_moss_image_te_{nf4,bf16,auto,w4a8}.safetensors` (`moss_image_te_v2`，含 `max_text_tokens` 真实长度) |
 
 LoRA checkpoint 通过 `ss_model_family` metadata stamp（未标记旧权重视为 `anima`）由 `networks/lora_anima/factory.py::require_adapter_family` 在加载张量前严格校验，防止跨族“零模块命中却静默放行”。
 

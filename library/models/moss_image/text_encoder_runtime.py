@@ -1,4 +1,4 @@
-"""Lazy, frozen Qwen3.5 runtime with explicit NF4/BF16 placement."""
+"""Lazy, frozen Qwen3.5 runtime for local HF and ComfyUI text encoders."""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ from library.models.component_loader_utils import (
     read_hf_config,
     validate_loaded_state_dict,
 )
-from .cache_policy import resolve_text_encoder_path, validate_quantization
+from .cache_policy import COMFY_W4A8, effective_quantization, resolve_text_encoder_path
 from library.models.component_loader_utils import is_quantized_hf_model
 
 logger = logging.getLogger(__name__)
@@ -34,8 +34,10 @@ class MossTextEncoderRuntime(torch.nn.Module):
     def __init__(self, path: str, *, dtype: torch.dtype, device, quantization: str):
         super().__init__()
         self.path = resolve_text_encoder_path(path)
-        self.quantization = validate_quantization(quantization)
-        self._prequantized = not Path(self.path).is_file() and is_prequantized_hf_dir(self.path)
+        self.quantization = effective_quantization(self.path, quantization)
+        self._prequantized = self.quantization == COMFY_W4A8 or (
+            not Path(self.path).is_file() and is_prequantized_hf_dir(self.path)
+        )
         if dtype != torch.bfloat16:
             if self._prequantized or self.quantization == "auto":
                 logger.warning(
@@ -124,13 +126,13 @@ class MossTextEncoderRuntime(torch.nn.Module):
 
             with safe_open(str(file_path), framework="pt", device="cpu") as handle:
                 header_keys = handle.keys()
-                if any(k.endswith((".comfy_quant", ".weight_s_rel")) for k in header_keys):
-                    raise ValueError(
-                        f"Unsupported ComfyUI comfy_quant single-file MOSS text encoder on this branch: {file_path}"
-                    )
                 if any(k.endswith((".qweight", ".qzeros")) for k in header_keys):
                     raise ValueError(
                         f"Unsupported AutoGPTQ single-file MOSS text encoder: {file_path}"
+                    )
+                if any(k.endswith((".comfy_quant", ".weight_s_rel")) for k in header_keys):
+                    raise ValueError(
+                        f"Unsupported ComfyUI comfy_quant layout in MOSS text encoder: {file_path}"
                     )
         cfg = read_hf_config(file_path.parent) or {}
         model_cls = self._resolve_model_cls(cfg)
@@ -170,6 +172,12 @@ class MossTextEncoderRuntime(torch.nn.Module):
 
     def _load(self):
         if self._encoder is not None:
+            return self._encoder
+        if self.quantization == COMFY_W4A8:
+            from .comfy_w4a8 import load_comfy_w4a8
+
+            logger.info("Loading ComfyUI Qwen3.5 9B W4A8 text tower from %s", self.path)
+            self._encoder = load_comfy_w4a8(self.path, self.device)
             return self._encoder
         if Path(self.path).is_file():
             return self._load_single_file()

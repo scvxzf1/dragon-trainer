@@ -5,7 +5,7 @@ import logging
 import torch
 
 from library.strategies.text import TextEncodingStrategy, TokenizeStrategy
-from .cache_policy import MOSS_HIDDEN_SIZE, MOSS_MAX_LENGTH, resolve_tokenizer_path
+from .cache_policy import MOSS_HIDDEN_SIZE, MOSS_MAX_LENGTH, is_comfy_w4a8, resolve_tokenizer_path
 
 logger = logging.getLogger(__name__)
 
@@ -26,7 +26,9 @@ class MossImageTokenizeStrategy(TokenizeStrategy):
             else:
                 raise ValueError("MOSS tokenizer requires a pad token or eos token")
         self._has_chat_template = bool(getattr(self.tokenizer, "chat_template", None))
+        self._comfy_template = False
         if not self._has_chat_template:
+            self._comfy_template = is_comfy_w4a8(qwen_path)
             logger.warning("MOSS tokenizer missing chat_template; falling back to Qwen3.5 ChatML template")
 
     def tokenize(self, text):
@@ -40,6 +42,8 @@ class MossImageTokenizeStrategy(TokenizeStrategy):
                     [{"role": "user", "content": caption}], tokenize=False,
                     add_generation_prompt=True, enable_thinking=True,
                 )
+            elif self._comfy_template:
+                formatted = f"<|im_start|>user\n{caption.strip()}<|im_end|>\n<|im_start|>assistant\n<think>\n"
             else:
                 formatted = (
                     f"<|im_start|>user\n{caption}<|im_end|>\n"

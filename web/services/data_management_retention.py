@@ -165,7 +165,7 @@ def _is_analysis_dir(name: str) -> bool:
 
 
 def _is_encoder_cache_file(name: str) -> bool:
-    return bool(re.search(r"_(?:te|pe)(?:_(?:nf4|bf16|auto))?\.safetensors$", name))
+    return bool(re.search(r"_(?:te|pe)(?:_(?:nf4|bf16|auto|w4a8))?\.safetensors$", name))
 
 
 def _is_cache_path(name: str, directory_parts: tuple[str, ...]) -> bool:

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Cache frozen MOSS Qwen3.5 text states with explicit NF4/BF16 identity."""
+"""Cache frozen MOSS Qwen3.5 text states with the effective quantization identity."""
 
 from __future__ import annotations
 
@@ -103,7 +103,7 @@ def main() -> None:
 
     token_cap = resolve_text_token_cap(args.max_token_length)
     caching = MossImageTextCache(True, 1, False, quantization=args.moss_te_quantization,
-                                 max_text_tokens=token_cap)
+                                 max_text_tokens=token_cap, encoder_path=args.qwen3)
     tokenizer = MossImageTokenizeStrategy(args.qwen3, max_length=token_cap)
     encoder = load_moss_text_encoder(
         args.qwen3, dtype=torch.bfloat16, device="cpu", quantization=args.moss_te_quantization,

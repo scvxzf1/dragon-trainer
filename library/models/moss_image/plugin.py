@@ -126,6 +126,7 @@ class MossImagePlugin:
             args.text_encoder_batch_size,
             args.skip_cache_check,
             quantization=getattr(args, "moss_te_quantization", "nf4"),
+            encoder_path=getattr(args, "qwen3", None),
             max_text_tokens=int(getattr(args, "max_token_length", None) or 4096),
             use_shuffled_caption_variants=getattr(
                 args, "use_shuffled_caption_variants", False

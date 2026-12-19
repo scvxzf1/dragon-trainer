@@ -193,7 +193,7 @@ def test_moss_single_file_allows_visual_quant_aux_tied_head_and_rotary(monkeypat
 @pytest.mark.parametrize(
     ("key", "match"),
     [
-        ("model.language_model.layers.0.mlp.up_proj.comfy_quant", "comfy_quant"),
+        ("model.language_model.layers.0.mlp.up_proj.comfy_quant", "Unsupported MOSS ComfyUI text encoder"),
         ("model.language_model.layers.0.mlp.up_proj.qweight", "AutoGPTQ"),
     ],
 )
@@ -208,6 +208,6 @@ def test_moss_single_file_fast_rejects_unsupported_quant_headers(monkeypatch, tm
     monkeypatch.setattr(runtime.MossTextEncoderRuntime, "_resolve_model_cls", _boom)
     path = tmp_path / "unsupported_quant.safetensors"
     save_file({key: torch.ones(1, dtype=torch.uint8)}, str(path))
-    encoder = runtime.MossTextEncoderRuntime(str(path), dtype=torch.bfloat16, device="cpu", quantization="auto")
     with pytest.raises(ValueError, match=match):
+        encoder = runtime.MossTextEncoderRuntime(str(path), dtype=torch.bfloat16, device="cpu", quantization="auto")
         encoder._load_single_file()

@@ -12,6 +12,7 @@ from typing import Any
 import zipfile
 
 from library.models.family_registry import normalize_registered_family
+from library.models.moss_image.cache_policy import MOSS_CACHE_QUANTIZATIONS
 
 IMAGE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff", ".avif"})
 CLEANABLE_STATUSES = frozenset({"schema_drifted", "foreign_family", "orphan_no_image"})
@@ -26,7 +27,7 @@ _TEXT_PATTERNS: tuple[tuple[re.Pattern[str], str, tuple[str, ...], str | None], 
     (re.compile(r"^(?P<stem>.+)_krea2_te\.safetensors$"), "krea2_raw", ("krea2_raw",), None),
     (re.compile(r"^(?P<stem>.+)_z_image_te\.safetensors$"), "z_image", ("z_image",), None),
     (re.compile(r"^(?P<stem>.+)_qwen_image_2_1_te\.safetensors$"), "qwen_image_2_1", ("qwen_image_2_1",), None),
-    (re.compile(r"^(?P<stem>.+)_moss_image_te_(?P<quant>nf4|bf16|auto)\.safetensors$"), "moss_image", ("moss_image",), None),
+    (re.compile(r"^(?P<stem>.+)_moss_image_te_(?P<quant>nf4|bf16|auto|w4a8)\.safetensors$"), "moss_image", ("moss_image",), None),
 )
 _PE_PATTERN = re.compile(r"^(?P<stem>.+)_anima_pe(?:_[a-zA-Z0-9_-]+)?\.safetensors$")
 _UNCOND_TE_FILENAME = "_anima_uncond_te.safetensors"
@@ -206,8 +207,8 @@ def _scan_records(
     canonical_family = normalize_registered_family(
         active_family, source="cache_governance model_family", allow_aliases=True
     )
-    if moss_te_quantization not in {"nf4", "bf16", "auto"}:
-        raise ValueError(f"moss_te_quantization must be 'nf4', 'bf16', or 'auto'; got {moss_te_quantization!r}")
+    if moss_te_quantization not in MOSS_CACHE_QUANTIZATIONS:
+        raise ValueError(f"moss_te_quantization must be 'nf4', 'bf16', 'auto', or 'w4a8'; got {moss_te_quantization!r}")
     if moss_max_token_length is not None and (
         isinstance(moss_max_token_length, bool) or int(moss_max_token_length) <= 0
     ):
