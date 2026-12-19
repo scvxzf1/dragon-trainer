@@ -3,7 +3,8 @@ from __future__ import annotations
 import pytest
 import torch
 
-from library.quantization.jetfire_fixed_point import certify_fixed_point_pair
+from library.quantization import triton_block_int8_matmul, triton_quantize_block_int8_2d
+from library.quantization.jetfire_fixed_point import certify_fixed_point_pair, fixed_point_probe
 
 
 def test_certificate_accepts_normal_two_exponent_pair():
@@ -34,3 +35,17 @@ def test_certificate_rejects_large_span_and_shape_mismatch():
     assert cert.span.item() == 10
     with pytest.raises(ValueError, match="same K tile count"):
         certify_fixed_point_pair(left, torch.ones((2, 3), dtype=torch.uint8))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA probe")
+def test_fixed_point_probe_matches_packed_gemm():
+    torch.manual_seed(731)
+    x = torch.randn((64, 128), dtype=torch.bfloat16, device="cuda")
+    w = torch.randn((64, 128), dtype=torch.bfloat16, device="cuda")
+    left = triton_quantize_block_int8_2d(x, scale_format="e8m0")
+    right = triton_quantize_block_int8_2d(w, scale_format="e8m0")
+    cert = certify_fixed_point_pair(left.scales, right.scales, segment_k32=4)
+    assert cert.all_valid
+    actual = triton_block_int8_matmul(left, right, transpose_right=True, dtype=torch.bfloat16)
+    probe = fixed_point_probe(left, right, cert)
+    torch.testing.assert_close(probe, actual, rtol=2e-2, atol=2e-2)

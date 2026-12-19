@@ -77,3 +77,37 @@ def certify_fixed_point_pair(
         valid=valid,
         segment_k32=segment_k32,
     )
+
+
+def fixed_point_probe(left, right, certificate: FixedPointCertificate) -> torch.Tensor:
+    """Reference fixed-point accumulation for a small CUDA correctness probe."""
+    if not certificate.all_valid:
+        raise ValueError("fixed-point probe requires an all-valid certificate")
+    if left.scale_format != "e8m0" or right.scale_format != "e8m0":
+        raise ValueError("fixed-point probe requires E8M0 packed matrices")
+    if left.codes.device.type != "cuda" or right.codes.device != left.codes.device:
+        raise ValueError("fixed-point probe requires packed CUDA matrices on one device")
+    rows, k = left.shape
+    columns, right_k = right.shape
+    if k != right_k or k % 32:
+        raise ValueError("probe matrices require matching K dimensions in 32-wide tiles")
+    if certificate.minimum_exponent.shape != (left.scales.shape[0], right.scales.shape[0]):
+        raise ValueError("certificate does not match packed matrix tile grids")
+    accumulator = torch.zeros((rows, columns), dtype=torch.int64, device=left.codes.device)
+    for kt in range(k // 32):
+        dots = torch._int_mm(left.codes[:rows, kt * 32 : (kt + 1) * 32], right.codes[:columns, kt * 32 : (kt + 1) * 32].T).to(torch.int64)
+        exponents = left.scales[:, kt].to(torch.int32)[:, None] + right.scales[:, kt].to(torch.int32)[None, :] - E8M0_BIAS_SUM
+        shifts = exponents - certificate.minimum_exponent.to(torch.int32)
+        for row_tile in range(left.scales.shape[0]):
+            row_start, row_end = row_tile * 32, min(rows, (row_tile + 1) * 32)
+            for col_tile in range(right.scales.shape[0]):
+                col_start, col_end = col_tile * 32, min(columns, (col_tile + 1) * 32)
+                accumulator[row_start:row_end, col_start:col_end] += dots[row_start:row_end, col_start:col_end] << shifts[row_tile, col_tile]
+    scale = torch.exp2(certificate.minimum_exponent.to(torch.float32))
+    output = torch.empty((rows, columns), dtype=torch.float32, device=left.codes.device)
+    for row_tile in range(left.scales.shape[0]):
+        row_start, row_end = row_tile * 32, min(rows, (row_tile + 1) * 32)
+        for col_tile in range(right.scales.shape[0]):
+            col_start, col_end = col_tile * 32, min(columns, (col_tile + 1) * 32)
+            output[row_start:row_end, col_start:col_end] = accumulator[row_start:row_end, col_start:col_end].float() * scale[row_tile, col_tile]
+    return output.to(torch.bfloat16)
