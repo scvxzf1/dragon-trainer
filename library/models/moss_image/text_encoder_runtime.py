@@ -119,6 +119,19 @@ class MossTextEncoderRuntime(torch.nn.Module):
         import transformers
 
         file_path = Path(self.path)
+        if file_path.suffix.lower() == ".safetensors":
+            from safetensors import safe_open
+
+            with safe_open(str(file_path), framework="pt", device="cpu") as handle:
+                header_keys = handle.keys()
+                if any(k.endswith((".comfy_quant", ".weight_s_rel")) for k in header_keys):
+                    raise ValueError(
+                        f"Unsupported ComfyUI comfy_quant single-file MOSS text encoder on this branch: {file_path}"
+                    )
+                if any(k.endswith((".qweight", ".qzeros")) for k in header_keys):
+                    raise ValueError(
+                        f"Unsupported AutoGPTQ single-file MOSS text encoder: {file_path}"
+                    )
         cfg = read_hf_config(file_path.parent) or {}
         model_cls = self._resolve_model_cls(cfg)
         if (file_path.parent / "config.json").is_file():

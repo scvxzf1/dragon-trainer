@@ -188,3 +188,26 @@ def test_moss_single_file_allows_visual_quant_aux_tied_head_and_rotary(monkeypat
     encoder = runtime(_save_pt(tmp_path / "moss.pt", state), dtype=torch.bfloat16, device="cpu", quantization="bf16")
     loaded = encoder._load_single_file()
     assert loaded.layers[0].weight.shape == (2, 2)
+
+
+@pytest.mark.parametrize(
+    ("key", "match"),
+    [
+        ("model.language_model.layers.0.mlp.up_proj.comfy_quant", "comfy_quant"),
+        ("model.language_model.layers.0.mlp.up_proj.qweight", "AutoGPTQ"),
+    ],
+)
+def test_moss_single_file_fast_rejects_unsupported_quant_headers(monkeypatch, tmp_path, key, match):
+    from safetensors.torch import save_file
+
+    from library.models.moss_image import text_encoder_runtime as runtime
+
+    def _boom(*_args, **_kwargs):
+        raise AssertionError("model_cls must not be instantiated for unsupported quant headers")
+
+    monkeypatch.setattr(runtime.MossTextEncoderRuntime, "_resolve_model_cls", _boom)
+    path = tmp_path / "unsupported_quant.safetensors"
+    save_file({key: torch.ones(1, dtype=torch.uint8)}, str(path))
+    encoder = runtime.MossTextEncoderRuntime(str(path), dtype=torch.bfloat16, device="cpu", quantization="auto")
+    with pytest.raises(ValueError, match=match):
+        encoder._load_single_file()

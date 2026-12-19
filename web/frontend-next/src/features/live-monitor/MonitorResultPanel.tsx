@@ -16,7 +16,7 @@ function formatFinishedTime(retention: TaskResultRetention): string | undefined 
   if (retention.finishedAtText?.trim()) return retention.finishedAtText;
   if (typeof retention.finishedAt === "number" && Number.isFinite(retention.finishedAt)
     && Math.abs(retention.finishedAt) < 8.64e12) {
-    return new Date(retention.finishedAt * 1000).toLocaleString();
+    return new Date(retention.finishedAt * 1000).toLocaleString("zh-CN");
   }
   return undefined;
 }
