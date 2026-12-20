@@ -456,6 +456,13 @@ def _available_image_meta(
         )
     except OSError:
         return None
+    except ValueError as exc:
+        return {
+            "file": call("_display_path", path),
+            "name": path.name,
+            "metadata_error": str(exc),
+            "sample": {"metadata_error": str(exc)},
+        }
 
 
 def _candidate_match_meta(path: Path, stat_result: os.stat_result) -> dict[str, Any]:
@@ -525,6 +532,9 @@ def _image_meta(
         prompt_entries=prompt_entries or [],
         step_index=step_index or {},
     )
+    weight_metadata_error = (step_index or {}).get("_metadata_error")
+    if weight_metadata_error:
+        sample_meta["metadata_error"] = str(weight_metadata_error)
     return {
         "file": rel_path,
         "name": path.name,
@@ -546,17 +556,28 @@ def _sample_image_meta(
     step_index: dict[int, int],
 ) -> dict[str, Any]:
     parsed = _parse_sample_image_name(path)
-    png_meta = _read_png_metadata(path)
+    png_meta, metadata_error = _read_png_metadata(path)
+    prompt_error = next((str(entry.get("metadata_error")) for entry in prompt_entries if entry.get("metadata_error")), "")
+    metadata_error = metadata_error or prompt_error
     if "qwen_preview" in png_meta:
         from web.services.preview.edit_metadata import merge_edit_preview_metadata
 
         base = _sample_meta_from_filename(parsed, sample_config, prompt_entries, step_index) if parsed else {}
-        return merge_edit_preview_metadata(base, png_meta)
+        result = merge_edit_preview_metadata(base, png_meta)
+        if metadata_error:
+            result["metadata_error"] = metadata_error
+        return result
     if parsed:
-        return _sample_meta_from_filename(parsed, sample_config, prompt_entries, step_index)
+        result = _sample_meta_from_filename(parsed, sample_config, prompt_entries, step_index)
+        if metadata_error:
+            result["metadata_error"] = metadata_error
+        return result
     if png_meta:
-        return _sample_meta_from_png(png_meta, path)
-    return {}
+        result = _sample_meta_from_png(png_meta, path)
+        if metadata_error:
+            result["metadata_error"] = metadata_error
+        return result
+    return {"metadata_error": metadata_error} if metadata_error else {}
 
 
 def _sample_meta_from_filename(
@@ -604,19 +625,19 @@ def _sample_meta_from_filename(
     }
 
 
-def _read_png_metadata(path: Path) -> dict[str, str]:
+def _read_png_metadata(path: Path) -> tuple[dict[str, str], str]:
     """Read PNG tEXt chunks written by ``library.inference.output._build_png_info``.
     Only PNG is supported (the inference output format); other exts return {}.
     Uses ``Image.open`` which reads tEXt from the header without decoding pixels.
     """
     if path.suffix.lower() != ".png":
-        return {}
+        return {}, ""
     try:
         with Image.open(path) as img:
             raw = dict(getattr(img, "text", None) or img.info or {})
-    except Exception:
-        return {}
-    return {str(k): str(v) for k, v in raw.items() if v not in (None, "")}
+    except Exception as exc:
+        return {}, f"读取图片元数据失败 ({path}): {exc}"
+    return {str(k): str(v) for k, v in raw.items() if v not in (None, "")}, ""
 
 
 def _sample_meta_from_png(png_meta: dict[str, str], path: Path) -> dict[str, Any]:
@@ -697,14 +718,19 @@ def _load_sample_prompt_entries(sample_config: dict[str, Any] | None) -> list[di
     if not prompt_file:
         return []
     path = call("_resolve_display_path", prompt_file)
-    if path is None or not path.exists() or not path.is_file():
-        return []
+    if path is None:
+        return [{"metadata_error": f"样张提示词路径无法解析: {prompt_file}"}]
+    if not path.exists() or not path.is_file():
+        return [{"metadata_error": f"样张提示词文件不存在: {path}"}]
     try:
         raw_text = path.read_text(encoding="utf-8")
-    except Exception:
-        return []
+    except OSError as exc:
+        return [{"metadata_error": f"读取样张提示词文件失败 ({path}): {exc}"}]
     if path.suffix.lower() == ".toml":
-        return _parse_prompt_toml(raw_text)
+        try:
+            return _parse_prompt_toml(raw_text, path=path)
+        except ValueError as exc:
+            return [{"metadata_error": str(exc)}]
     entries: list[dict[str, Any]] = []
     for line in raw_text.splitlines():
         stripped = line.strip()
@@ -757,11 +783,12 @@ def _parse_prompt_line(line: str) -> dict[str, Any]:
     return out
 
 
-def _parse_prompt_toml(text: str) -> list[dict[str, Any]]:
+def _parse_prompt_toml(text: str, *, path: Path | None = None) -> list[dict[str, Any]]:
     try:
         data = toml.loads(text)
-    except toml.TomlDecodeError:
-        return []
+    except toml.TomlDecodeError as exc:
+        location = path or "样张提示词"
+        raise ValueError(f"样张提示词 TOML 无效 ({location}): {exc}") from exc
     base = data.get("prompt", {}) if isinstance(data, dict) else {}
     subsets = base.get("subset") if isinstance(base, dict) else []
     if not isinstance(subsets, list):
@@ -853,9 +880,15 @@ def _training_step_index(task: dict[str, Any] | None) -> dict[int, int]:
         )
     )
 
-    index: dict[int, int] = {}
+    index: dict[Any, Any] = {}
     for path in candidates:
-        metadata = call("_read_safetensors_metadata", path)
+        if path.suffix.lower() != ".safetensors":
+            continue
+        try:
+            metadata = call("_read_safetensors_metadata", path)
+        except ValueError as exc:
+            index["_metadata_error"] = str(exc)
+            continue
         epoch = call("_int_or_none", metadata.get("ss_epoch"))
         steps = call("_int_or_none", metadata.get("ss_steps"))
         if epoch is None or steps is None:

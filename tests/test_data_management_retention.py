@@ -69,6 +69,7 @@ def test_named_checkpoint_roles_and_encoder_cache_files_are_classified():
     for name in (
         "img_anima_te.safetensors", "img_anima_pe.safetensors",
         "img_moss_image_te_nf4.safetensors", "img_moss_image_te_bf16.safetensors",
+        "img_moss_image_te_w4a8.safetensors",
     ):
         assert classify_file(name)[0] == "data_cache"
 

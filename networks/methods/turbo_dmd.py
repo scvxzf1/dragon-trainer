@@ -76,15 +76,10 @@ def load_step_expert_student(
     )
     network.apply_to([], unet, apply_text_encoder=False, apply_unet=True)
     info = network.load_state_dict(weights_sd, strict=False)
-    if info.unexpected_keys:
-        logger.warning(
-            f"step-expert turbo: unexpected keys in state dict: "
-            f"{info.unexpected_keys[:5]}..."
-        )
-    if info.missing_keys:
-        logger.warning(
-            f"step-expert turbo: {len(info.missing_keys)} missing keys "
-            f"(first: {info.missing_keys[:5]})"
+    if info.missing_keys or info.unexpected_keys:
+        raise ValueError(
+            "step-expert turbo: state dict mismatch; "
+            f"missing keys={info.missing_keys}, unexpected keys={info.unexpected_keys}"
         )
     network.set_step_index(0)
     logger.info(

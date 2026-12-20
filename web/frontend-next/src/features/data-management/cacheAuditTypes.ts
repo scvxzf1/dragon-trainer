@@ -23,7 +23,7 @@ export type CacheAuditRequest = {
   model_family: CacheFamily;
   image_root_id?: string;
   image_path?: string;
-  moss_te_quantization?: "nf4" | "bf16" | "auto";
+  moss_te_quantization?: "nf4" | "bf16" | "auto" | "w4a8";
   moss_max_token_length?: number;
 };
 

@@ -234,12 +234,13 @@ def test_stage_failure_releases_model_and_cleans_device(batch, stage):
 def test_failed_group_and_failed_decode_do_not_stop_batch(batch, caplog):
     batch.fail_denoise = "broken"
     batch.fail_decode = 2
-    _run(
-        batch,
-        {"prompt": "broken", "seed": 1},
-        {"prompt": "good", "seed": 2},
-        {"prompt": "good", "seed": 3},
-    )
+    with pytest.raises(RuntimeError, match=r"Anima batch inference failed for 2 prompt operation\(s\)"):
+        _run(
+            batch,
+            {"prompt": "broken", "seed": 1},
+            {"prompt": "good", "seed": 2},
+            {"prompt": "good", "seed": 3},
+        )
 
     assert batch.generated == [("broken", (1,)), ("good", (2, 3))]
     assert batch.decoded == [3]

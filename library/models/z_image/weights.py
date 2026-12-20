@@ -11,8 +11,10 @@ import torch
 from library.models.component_loader_utils import (
     hf_pretrained_load_kwargs,
     is_prequantized_hf_dir,
+    is_quant_aux_key,
     load_state_dict_from_path,
     place_loaded_module,
+    validate_loaded_state_dict,
 )
 from library.models.latent_space import Z_IMAGE_F8C16_P2
 
@@ -204,10 +206,7 @@ def validate_z_image_single_file(path: str, component: str) -> None:
 
 
 def _from_single_file(model_cls, path: Path, component: str, dtype: torch.dtype):
-    try:
-        validate_z_image_single_file(str(path), component)
-    except ZImageCheckpointError as exc:
-        logger.warning("Z-Image %s single-file marker mismatch (continuing): %s", component, exc)
+    validate_z_image_single_file(str(path), component)
     try:
         return model_cls.from_single_file(
             str(path),
@@ -217,19 +216,27 @@ def _from_single_file(model_cls, path: Path, component: str, dtype: torch.dtype)
             low_cpu_mem_usage=True,
             local_files_only=True,
         )
-    except Exception as exc:
-        logger.warning(
-            "Z-Image %s from_single_file failed (%s); falling back to config + state_dict load",
-            component,
-            exc,
-        )
-        config = model_cls.load_config(str(CONFIG_ROOT / component))
-        model = model_cls.from_config(config)
-        state_dict = load_state_dict_from_path(path, device="cpu")
-        if not (set(model.state_dict()) & set(state_dict)):
-            raise ZImageCheckpointError(f"Z-Image {component} checkpoint matched 0 parameters: {path}") from exc
-        model.load_state_dict(state_dict, strict=False, assign=True)
-        return model.to(dtype=dtype)
+    except Exception as primary_exc:
+        try:
+            config = model_cls.load_config(str(CONFIG_ROOT / component))
+            model = model_cls.from_config(config)
+            state_dict = load_state_dict_from_path(path, device="cpu")
+            if not (set(model.state_dict()) & set(state_dict)):
+                raise ZImageCheckpointError(f"Z-Image {component} checkpoint matched 0 parameters: {path}")
+            validate_loaded_state_dict(model, state_dict, None, component=f"Z-Image {component}", path=path)
+            info = model.load_state_dict(state_dict, strict=False, assign=True)
+            validate_loaded_state_dict(
+                model, state_dict, info, component=f"Z-Image {component}", path=path,
+                allowed_missing_fn=lambda key: key.endswith((
+                    "rotary_emb.inv_freq", "original_inv_freq", "rope", "rope.bands",
+                )),
+                allowed_unexpected_fn=is_quant_aux_key,
+            )
+            return model.to(dtype=dtype)
+        except Exception as fallback_exc:
+            raise ZImageCheckpointError(
+                f"Z-Image {component} single-file load failed: primary={primary_exc}; fallback={fallback_exc}"
+            ) from fallback_exc
 
 
 def load_z_image_text_encoder(path: str, *, dtype: torch.dtype, device="cpu"):
@@ -242,10 +249,7 @@ def load_z_image_text_encoder(path: str, *, dtype: torch.dtype, device="cpu"):
         except (ValueError, KeyError):
             model = _from_pretrained(AutoModel, path, "text_encoder", dtype, device=device)
     else:
-        try:
-            validate_z_image_single_file(str(checkpoint), "text_encoder")
-        except ZImageCheckpointError as exc:
-            logger.warning("Z-Image text_encoder single-file marker mismatch (continuing): %s", exc)
+        validate_z_image_single_file(str(checkpoint), "text_encoder")
         state_dict = load_state_dict_from_path(checkpoint, device="cpu")
         config = Qwen3Config.from_pretrained(
             str(CONFIG_ROOT / "text_encoder"), local_files_only=True
@@ -259,13 +263,25 @@ def load_z_image_text_encoder(path: str, *, dtype: torch.dtype, device="cpu"):
                 low_cpu_mem_usage=True,
                 local_files_only=True,
             )
-        except Exception as exc:
-            logger.warning("Qwen3Model.from_pretrained(state_dict=...) failed (%s); using strict=False load", exc)
-            model = Qwen3Model(config)
-            if not (set(model.state_dict()) & set(state_dict)):
-                raise ZImageCheckpointError(f"Z-Image text_encoder matched 0 parameters: {checkpoint}") from exc
-            model.load_state_dict(state_dict, strict=False, assign=True)
-            model = model.to(dtype=dtype)
+        except Exception as primary_exc:
+            try:
+                model = Qwen3Model(config)
+                if not (set(model.state_dict()) & set(state_dict)):
+                    raise ZImageCheckpointError(f"Z-Image text_encoder matched 0 parameters: {checkpoint}")
+                validate_loaded_state_dict(model, state_dict, None, component="Z-Image text encoder", path=checkpoint)
+                info = model.load_state_dict(state_dict, strict=False, assign=True)
+                validate_loaded_state_dict(
+                    model, state_dict, info, component="Z-Image text encoder", path=checkpoint,
+                    allowed_missing_fn=lambda key: key.endswith((
+                        "rotary_emb.inv_freq", "original_inv_freq", "rope",
+                    )),
+                    allowed_unexpected_fn=is_quant_aux_key,
+                )
+                model = model.to(dtype=dtype)
+            except Exception as fallback_exc:
+                raise ZImageCheckpointError(
+                    f"Z-Image text encoder load failed: primary={primary_exc}; fallback={fallback_exc}"
+                ) from fallback_exc
     validate_z_image_component_config(model, "text_encoder")
     model.config.use_cache = False
     return place_loaded_module(model, device=device, dtype=None).eval().requires_grad_(False)

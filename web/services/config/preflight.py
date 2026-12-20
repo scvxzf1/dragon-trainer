@@ -18,6 +18,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+import toml
+
 from library.config.normalize import parse_bool
 from library.models.family_registry import normalize_registered_family
 from web.services.config.preflight_tasks import task_check_config, training_task_summary
@@ -37,7 +39,10 @@ from web.services.config.preflight_compat import (
 )
 from web.services.config.preflight_nf4 import check_mixed_nf4
 from web.services.config.preflight_stage_schedule import check_stage_schedule
-from web.services.config.dataset_rows import merge_stage_schedule_from_dataset_config
+from web.services.config.dataset_rows import (
+    _dataset_path_value,
+    merge_stage_schedule_from_dataset_config,
+)
 from web.services.config.schema_gate import validate_config_mapping
 from web.services.config.preflight_dataset_checks import (
     _check_cache_sidecar_pattern,
@@ -160,7 +165,71 @@ def _validate_lokr_config(cfg: dict) -> list[str]:
     return errors
 
 
-def _check_dataset_image_dirs(cfg: dict, add) -> None:
+def _preflight_subset_image_dir(
+    subset: dict[str, Any], cfg: dict, *, runtime_config: bool
+) -> str:
+    attrs = subset.get("custom_attributes")
+    source_dir = attrs.get("source_dir") if isinstance(attrs, dict) else None
+    if source_dir:
+        return _dataset_path_value(source_dir, cfg)
+
+    image_dir = subset.get("image_dir")
+    if not image_dir:
+        return ""
+    if (
+        str(image_dir).strip() == "{resized_image_dir}"
+        and not runtime_config
+        and cfg.get("source_image_dir")
+    ):
+        return _dataset_path_value(cfg["source_image_dir"], cfg)
+    return _dataset_path_value(image_dir, cfg)
+
+
+def _validate_external_dataset_config(path: Path, add) -> bool:
+    """Validate the external dataset TOML before it suppresses inline checks."""
+    try:
+        data = toml.loads(path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        add("error", "dataset_config", f"数据集配置无法解析: {exc}", path)
+        return False
+    if not isinstance(data, dict):
+        add("error", "dataset_config", "数据集配置顶层必须是对象", path)
+        return False
+    datasets = data.get("datasets")
+    if not isinstance(datasets, list) or not datasets:
+        add("error", "dataset_config", "数据集配置 datasets 必须是非空列表", path)
+        return False
+    for dataset_index, dataset in enumerate(datasets):
+        if not isinstance(dataset, dict):
+            add(
+                "error",
+                "dataset_config",
+                f"数据集配置 datasets[{dataset_index}] 必须是对象",
+                path,
+            )
+            return False
+        subsets = dataset.get("subsets")
+        if not isinstance(subsets, list) or not subsets:
+            add(
+                "error",
+                "dataset_config",
+                f"数据集配置 datasets[{dataset_index}].subsets 必须是非空列表",
+                path,
+            )
+            return False
+        for subset_index, subset in enumerate(subsets):
+            if not isinstance(subset, dict):
+                add(
+                    "error",
+                    "dataset_config",
+                    f"数据集配置 datasets[{dataset_index}].subsets[{subset_index}] 必须是对象",
+                    path,
+                )
+                return False
+    return True
+
+
+def _check_dataset_image_dirs(cfg: dict, add, *, runtime_config: bool = False) -> None:
     """确认训练/预处理图片目录存在且非空。
 
     WebUI 用 ``config_file`` 覆盖启动时，覆盖文件里通常没有数据目录，会静默
@@ -180,6 +249,17 @@ def _check_dataset_image_dirs(cfg: dict, add) -> None:
     # 只读配置里声明的**原始**数据集目录。不要用 dataset_rows：那里已经过
     # apply_auto_data_dirs 派生（例如 source=.../resized 会派生出
     # .../resized_resized），预检阶段该派生目录必然还不存在，会全部误报。
+    # An existing external dataset config is authoritative; inline datasets may
+    # be stale leftovers from a merged training config.
+    dataset_config = str(cfg.get("dataset_config") or "").strip()
+    if dataset_config:
+        resolved_dataset_config = _resolve_project_path(
+            _dataset_path_value(dataset_config, cfg)
+        )
+        if resolved_dataset_config.exists():
+            _validate_external_dataset_config(resolved_dataset_config, add)
+            return
+
     raw_dirs: list[str] = []
     for dataset in cfg.get("datasets") or []:
         if not isinstance(dataset, dict):
@@ -187,12 +267,17 @@ def _check_dataset_image_dirs(cfg: dict, add) -> None:
         subsets = dataset.get("subsets") or []
         if subsets:
             for subset in subsets:
-                if isinstance(subset, dict) and subset.get("image_dir"):
-                    raw_dirs.append(str(subset["image_dir"]))
+                if not isinstance(subset, dict):
+                    continue
+                resolved = _preflight_subset_image_dir(
+                    subset, cfg, runtime_config=runtime_config
+                )
+                if resolved:
+                    raw_dirs.append(resolved)
         elif dataset.get("image_dir"):
-            raw_dirs.append(str(dataset["image_dir"]))
+            raw_dirs.append(_dataset_path_value(dataset["image_dir"], cfg))
     if not raw_dirs and cfg.get("source_image_dir"):
-        raw_dirs.append(str(cfg["source_image_dir"]))
+        raw_dirs.append(_dataset_path_value(cfg["source_image_dir"], cfg))
 
     for raw_in in raw_dirs:
         raw = raw_in.strip()
@@ -252,7 +337,11 @@ def preflight_training_config(
     from web.services.training.extra_args import merge_training_extra_args
 
     cfg = merge_training_extra_args(cfg, extra_args)
-    cfg = merge_stage_schedule_from_dataset_config(cfg)
+    dataset_stage_merge_error: ValueError | None = None
+    try:
+        cfg = merge_stage_schedule_from_dataset_config(cfg)
+    except ValueError as exc:
+        dataset_stage_merge_error = exc
     checks: list[dict[str, str]] = []
     errors: list[dict[str, str]] = []
     warnings: list[dict[str, str]] = []
@@ -452,6 +541,15 @@ def preflight_training_config(
                         return
                 except (OSError, SafetensorError):
                     pass
+            if component == "text_encoder":
+                from library.models.moss_image.cache_policy import is_comfy_w4a8
+
+                try:
+                    if is_comfy_w4a8(root):
+                        label = f"{label} ComfyUI Qwen3.5 W4A8"
+                except (OSError, ValueError) as exc:
+                    add("error", key, str(exc), root)
+                    return
             add("ok", key, f"{label} 单文件存在", root)
             path = root
         elif root.is_dir():
@@ -467,26 +565,12 @@ def preflight_training_config(
 
         if component != "text_encoder":
             return
-        if root.is_file():
-            tokenizer_candidates = [
-                root.parent / "tokenizer",
-                root.parent,
-                root.parent.parent / "tokenizer",
-            ]
-        else:
-            tokenizer_candidates = [
-                root / "tokenizer",
-                root,
-                (path.parent if path != root else root.parent) / "tokenizer",
-            ]
-        tokenizer = next(
-            (
-                candidate
-                for candidate in tokenizer_candidates
-                if (candidate / "tokenizer_config.json").is_file()
-            ),
-            tokenizer_candidates[0],
-        )
+        from library.models.moss_image.cache_policy import resolve_tokenizer_path
+
+        try:
+            tokenizer = Path(resolve_tokenizer_path(str(root)))
+        except FileNotFoundError:
+            tokenizer = (root.parent if root.is_file() else root) / "tokenizer"
         has_config = (tokenizer / "tokenizer_config.json").is_file()
         has_vocab = (tokenizer / "tokenizer.json").is_file() or (
             (tokenizer / "vocab.json").is_file()
@@ -496,7 +580,7 @@ def preflight_training_config(
             add(
                 "error",
                 "moss_image_tokenizer",
-                "MOSS Qwen3 缺少 tokenizer 资源",
+                "MOSS Qwen3.5 缺少分词器，请检查相邻 tokenizer 目录或 ComfyUI/comfy/text_encoders/qwen35_tokenizer",
                 tokenizer,
             )
         else:
@@ -522,7 +606,17 @@ def preflight_training_config(
 
     if "output_name" in cfg and _is_blank_output_name(cfg.get("output_name")):
         add("error", "output_name", "输出名称未填写")
-    dataset_rows = _dataset_rows_for_estimate(cfg)
+    if dataset_stage_merge_error is not None:
+        add(
+            "error",
+            "dataset_config",
+            str(dataset_stage_merge_error),
+        )
+    try:
+        dataset_rows = _dataset_rows_for_estimate(cfg)
+    except (ValueError, OSError) as exc:
+        dataset_rows = []
+        add("error", "dataset_config", f"数据集配置校验失败: {exc}")
     _check_core_training_semantics(cfg, add, dataset_rows=dataset_rows)
     task_cfg = task_check_config(cfg, _dataset_config_path_from_cfg(cfg), add)
     _check_checkpointing_config(
@@ -568,7 +662,7 @@ def preflight_training_config(
             add,
             skip_experiment_policy_errors=True,
         )
-    _check_dataset_image_dirs(cfg, add)
+    _check_dataset_image_dirs(cfg, add, runtime_config=runtime_config)
     _check_network_weights(cfg, add, variant, preset, methods_subdir, config_file)
     dataset_config_path = _dataset_config_path_from_cfg(cfg)
     if cfg.get("dataset_config") and (

@@ -445,6 +445,12 @@ class BlueprintGenerator:
             optname_map.get(optname, optname): value
             for optname, value in vars(sanitized_argparse_namespace).items()
         }
+        if argparse_config.get("model_family") in ("moss_image", "moss", "moss-image"):
+            from library.models.moss_image.cache_policy import effective_quantization
+
+            argparse_config["moss_te_quantization"] = effective_quantization(
+                argparse_config.get("qwen3"), argparse_config.get("moss_te_quantization") or "nf4",
+            )
 
         general_config = sanitized_user_config.get("general", {})
 

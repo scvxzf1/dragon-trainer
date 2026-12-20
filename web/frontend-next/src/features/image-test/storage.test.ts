@@ -16,7 +16,7 @@ it("falls back safely for malformed, unsupported, and invalid storage", () => {
   const state = readImageTestState();
   expect(state.history_range).toBe("7");
   expect(state.draft.prompt).toBe("restored");
-  expect(state.draft.sampler).toBe("euler");
-  expect(state.draft.attn_mode).toBe("flash");
+  expect(state.draft.sampler).toBe("unknown");
+  expect(state.draft.attn_mode).toBe("not-a-backend");
   expect(state.draft.gpu_index).toBe("");
 });

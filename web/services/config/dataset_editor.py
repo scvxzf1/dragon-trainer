@@ -238,8 +238,10 @@ def save_dataset_editor(
             existing_stage = _stage_schedule_fields_from_dataset_data(
                 _toml.loads(dataset_path.read_text(encoding="utf-8"))
             )
-        except Exception:
-            existing_stage = {}
+        except Exception as exc:
+            raise ValueError(
+                f"无法读取已有数据集配置 {dataset_path}，已拒绝覆盖: {exc}"
+            ) from exc
         if "stage_schedule_enabled" in existing_stage:
             doc_cfg["stage_schedule_enabled"] = existing_stage["stage_schedule_enabled"]
         if "stage_schedule" in existing_stage:

@@ -43,7 +43,7 @@ function renderWorkspace() {
   };
 }
 
-function createFetchMock(includeSecondConfig = false) {
+function createFetchMock(includeSecondConfig = false, locateKey?: string) {
   let content = 'output_name = "dragon-run"\nmax_train_steps = 1600\n';
   let merged = {
     output_name: "dragon-run",
@@ -190,6 +190,7 @@ function createFetchMock(includeSecondConfig = false) {
               message: "源图像目录 存在",
               path: "image_dataset",
             },
+            ...(locateKey ? [{ level: "error", key: locateKey, message: `${locateKey} 无效` }] : []),
           ],
           errors: [
             {
@@ -342,6 +343,21 @@ describe("TrainingWorkspace", () => {
     expect(screen.getByText("Qwen3 文本编码器 不存在")).toBeInTheDocument();
     expect(screen.getByText("源图像目录 存在")).toBeInTheDocument();
   }, 15_000);
+
+  it.each(["source_image_dir", "datasets", "dataset_1_source_dir"])("locates %s preflight results at dataset_config", async (key) => {
+    vi.stubGlobal("fetch", createFetchMock(false, key));
+    const user = userEvent.setup();
+    renderWorkspace();
+    await user.click(screen.getByRole("tab", { name: "训练计划" }));
+    await screen.findByLabelText("输出名称");
+    await user.click(screen.getByRole("button", { name: "预检" }));
+    const locate = await screen.findByRole("button", { name: `定位 ${key}` });
+    await user.click(locate);
+
+    expect(await screen.findByLabelText("数据集配置")).toBeInTheDocument();
+    expect(screen.getByLabelText("搜索参数")).toHaveValue("dataset_config");
+    expect(screen.getByLabelText("参数视图")).toHaveValue("applicable");
+  });
 
   it("saves boolean field edits as JSON booleans through the workspace handler", async () => {
     const fetchMock = createFetchMock();

@@ -10,8 +10,8 @@ from library.strategies.text import TextEncoderOutputsCachingStrategy
 from library.io.cache import resolve_cache_path
 from library.strategies.latent_cache import FamilyLatentCacheStrategy
 from .cache_policy import (
-    MOSS_HIDDEN_SIZE, MOSS_MAX_LENGTH, resolve_text_token_cap, text_cache_metadata,
-    validate_cache_metadata, validate_quantization,
+    MOSS_HIDDEN_SIZE, MOSS_MAX_LENGTH, effective_quantization,
+    resolve_text_token_cap, text_cache_metadata, validate_cache_metadata,
 )
 from .text import MossImageTextEncodingStrategy, MossImageTokenizeStrategy
 
@@ -26,13 +26,13 @@ class MossImageTextCache(TextEncoderOutputsCachingStrategy):
 
     def __init__(self, cache_to_disk, batch_size, skip_disk_cache_validity_check,
                  *, quantization="nf4", max_text_tokens=MOSS_MAX_LENGTH,
-                 use_shuffled_caption_variants=False):
+                 use_shuffled_caption_variants=False, encoder_path=None):
         if use_shuffled_caption_variants:
             raise ValueError("MOSS shuffled caption variants are unsupported")
         if batch_size == "auto":
             batch_size = 1  # Qwen GDN always executes one unpadded caption at a time.
         super().__init__(cache_to_disk, batch_size, skip_disk_cache_validity_check)
-        self.quantization = validate_quantization(quantization)
+        self.quantization = effective_quantization(encoder_path, quantization)
         self.max_text_tokens = resolve_text_token_cap(max_text_tokens)
         self.use_shuffled_caption_variants = False
 

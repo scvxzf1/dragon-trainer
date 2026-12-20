@@ -135,23 +135,25 @@ def parse_sm_capability(sm: tuple[int, int] | list[int] | str | None) -> tuple[i
 
 def detect_local_gpu_budget(device_index: int = 0) -> dict[str, Any] | None:
     """Safely inspect local CUDA device memory and SM capability when available."""
-    try:
-        import torch
+    import torch
 
-        if not torch.cuda.is_available():
-            return None
-        count = torch.cuda.device_count()
-        if device_index < 0 or device_index >= count:
-            return None
-        props = torch.cuda.get_device_properties(device_index)
-        return {
-            "device_index": device_index,
-            "name": str(props.name),
-            "vram_gib": round(float(props.total_memory) / float(1024**3), 2),
-            "sm": (int(props.major), int(props.minor)),
-        }
-    except Exception:
+    if not torch.cuda.is_available():
         return None
+    count = torch.cuda.device_count()
+    if device_index < 0 or device_index >= count:
+        return None
+    try:
+        props = torch.cuda.get_device_properties(device_index)
+    except Exception as exc:
+        raise RuntimeError(
+            f"Unable to probe CUDA device {device_index} for VRAM/SM capability"
+        ) from exc
+    return {
+        "device_index": device_index,
+        "name": str(props.name),
+        "vram_gib": round(float(props.total_memory) / float(1024**3), 2),
+        "sm": (int(props.major), int(props.minor)),
+    }
 
 
 def resolve_family_block_count(canonical_family: str, num_blocks: int | None) -> int:

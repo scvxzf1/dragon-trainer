@@ -326,6 +326,13 @@ def create_network_from_weights(
             metadata.get("ss_insert_block", kwargs.get("insert_block", 0))
         ),
     )
-    network.load_state_dict(weights_sd, strict=False)
+    info = network.load_state_dict(weights_sd, strict=False)
+    missing = list(info.missing_keys)
+    unexpected = list(info.unexpected_keys)
+    if missing or unexpected:
+        raise ValueError(
+            f"Register adapter state mismatch for {file}: "
+            f"missing_keys={missing}, unexpected_keys={unexpected}"
+        )
     network.set_multiplier(float(multiplier))
     return network, weights_sd

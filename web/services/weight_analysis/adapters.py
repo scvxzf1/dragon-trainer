@@ -80,6 +80,8 @@ def _dora(state: State, metadata: Mapping[str, str]) -> Row:
     count = 0
     mean = squared = 0.0
     minimum, maximum = math.inf, -math.inf
+    failed_layer_count = 0
+    failure_reasons = []
     for name in sorted(names):
         scale = next((state[name + suffix] for suffix in _SCALES if name + suffix in state), None)
         scale_mean = None
@@ -98,10 +100,16 @@ def _dora(state: State, metadata: Mapping[str, str]) -> Row:
             parsed = parse_layer_name(name, topology)
             rows.append({"name": name, "block": parsed["block"], "component": parsed["component"],
                          "direction_fro_norm": result[0], "scale_mean": scale_mean})
+        else:
+            failed_layer_count += 1
+            failure_reasons.append({"layer": name, "reason": "DoRA direction factors are missing, non-finite, or shape-incompatible"})
     rows.sort(key=lambda row: row["direction_fro_norm"], reverse=True)
     total = math.fsum(row["direction_fro_norm"] for row in rows)
     return {
         "kind": "dora", "layer_count": len(names),
+        "failed_layer_count": failed_layer_count,
+        "failure_reasons": failure_reasons[:TOP_LAYER_LIMIT],
+        "failure_level": "warning" if failed_layer_count else "ok",
         "scale_stats": {"count": count, "mean": mean if count else None,
                         "std": math.sqrt(squared / count) if count else None,
                         "min": minimum if count else None, "max": maximum if count else None},
@@ -162,10 +170,20 @@ def _moe(state: State) -> Row:
         elif key.endswith((".lora_up_weight", ".lora_down_weight")):
             groups.setdefault(key.rsplit(".", 1)[0], defaultdict(dict))
     experts = {}
+    rejected_expert_count = 0
+    rejected_experts = []
     cosine_total = 0.0
     cosine_count = 0
     for name, indexed in groups.items():
         factors = list(_expert_factors(state, name, indexed))
+        expected_indices = set(indexed)
+        for tensor in (state.get(f"{name}.lora_up_weight"), state.get(f"{name}.lora_down_weight")):
+            if tensor is not None and tensor.ndim == 3:
+                expected_indices.update(range(len(tensor)))
+        valid_indices = {factor[0] for factor in factors}
+        invalid_indices = sorted(expected_indices - valid_indices)
+        rejected_expert_count += len(invalid_indices)
+        rejected_experts.extend({"layer": name, "expert_index": index, "reason": "expert factors are missing, non-finite, or shape-incompatible"} for index in invalid_indices)
         for index, _, _, norm, _ in factors:
             expert = experts.setdefault(index, {"index": index, "fro_norm": 0.0, "layer_count": 0})
             expert["fro_norm"] = math.hypot(expert["fro_norm"], norm)
@@ -181,6 +199,9 @@ def _moe(state: State) -> Row:
                 cosine_count += 1
     return {
         "kind": "moe", "layer_count": len(groups), "expert_count": len(experts),
+        "rejected_expert_count": rejected_expert_count,
+        "rejected_experts": rejected_experts[:TOP_LAYER_LIMIT],
+        "failure_level": "warning" if rejected_expert_count else "ok",
         "experts": [experts[index] for index in sorted(experts)],
         "mean_expert_cosine": cosine_total / cosine_count if cosine_count else None,
         "router_summary": {"key_count": len(routers), "router_keys_sample": routers[:TOP_LAYER_LIMIT]},
@@ -190,11 +211,11 @@ def _moe(state: State) -> Row:
 def adapter_diagnostics(adapter_type: str, state: State, metadata: Mapping[str, str]) -> tuple[str, Row]:
     if adapter_type == "DoRA":
         details = _dora(state, metadata)
-        partial = details["scale_stats"]["count"] or details["direction_norm_summary"]["top_layers"]
+        partial = details["scale_stats"]["count"] or details["direction_norm_summary"]["top_layers"] or details["failed_layer_count"]
     elif adapter_type == "VeRA":
         details = _vera(state)
         partial = details["lambda_b_count"] or details["lambda_d_count"]
     else:
         details = _moe(state)
-        partial = details["expert_count"] or details["router_summary"]["key_count"]
+        partial = details["expert_count"] or details["router_summary"]["key_count"] or details["rejected_expert_count"]
     return ("partial" if partial else "metadata_only"), {details["kind"]: details}

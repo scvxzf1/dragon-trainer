@@ -32,20 +32,37 @@ it("inspects a selected safetensors file through the analysis API", async () => 
   expect(fetcher).toHaveBeenCalledWith("/api/analysis/inspect", expect.objectContaining({ method: "POST" }));
 });
 
-it("accepts a local safetensors file without exposing the native file input", async () => {
+it.each(["safetensors", "pt", "pth", "bin", "ckpt"])("accepts a local .%s weight file without exposing the native file input", async (extension) => {
   const fetcher = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     if (String(input) === "/api/analysis/weights") return jsonResponse({ weights: [], count: 0 });
-    if (String(input) === "/api/analysis/inspect-upload" && init?.body instanceof FormData) return jsonResponse({ ok: true, file: { name: "local.safetensors", path: "uploaded://local.safetensors" }, adapter_type: "lora", summary: { layer_count: 1 }, layers: [], component_summary: [], block_summary: [], style_top20: [], character_top20: [], heatmap: { blocks: [], components: [], matrix: [], max_value: 0, cells: [] } });
+    if (String(input) === "/api/analysis/inspect-upload" && init?.body instanceof FormData) {
+      const name = (init.body.get("file") as File).name;
+      return jsonResponse({ ok: true, file: { name, path: `uploaded://${name}` }, adapter_type: "lora", summary: { layer_count: 1 }, layers: [], component_summary: [], block_summary: [], style_top20: [], character_top20: [], heatmap: { blocks: [], components: [], matrix: [], max_value: 0, cells: [] } });
+    }
     throw new Error(`Unexpected ${input}`);
   });
   vi.stubGlobal("fetch", fetcher);
   renderInApp(<WeightAnalysisPage />);
   const user = userEvent.setup();
-  await user.upload(screen.getByLabelText("上传权重 A文件"), new File(["test"], "local.safetensors"));
-  expect(screen.getByRole("textbox", { name: "权重 A路径" })).toHaveValue("local.safetensors");
+  const name = `local.${extension}`;
+  const input = screen.getByLabelText("上传权重 A文件");
+  expect(input).toHaveAttribute("accept", ".safetensors,.pt,.pth,.bin,.ckpt");
+  await user.upload(input, new File(["test"], name));
+  expect(screen.getByRole("textbox", { name: "权重 A路径" })).toHaveValue(name);
   await user.click(screen.getByRole("button", { name: "开始分析" }));
   await waitFor(() => expect(fetcher).toHaveBeenCalledWith("/api/analysis/inspect-upload", expect.objectContaining({ method: "POST" })));
   expect(await screen.findByText(/没有识别到带编号的 Block/)).toBeInTheDocument();
+});
+
+it("reports unsupported local weight extensions before sending", async () => {
+  const fetcher = vi.fn(async (input: RequestInfo | URL) => String(input) === "/api/analysis/weights" ? jsonResponse({ weights: [], count: 0 }) : jsonResponse(resultPayload()));
+  vi.stubGlobal("fetch", fetcher);
+  renderInApp(<WeightAnalysisPage />);
+  await userEvent.setup({ applyAccept: false }).upload(screen.getByLabelText("上传权重 A文件"), new File(["test"], "unsupported.gguf"));
+  expect(screen.getByRole("alert")).toHaveTextContent("不支持扩展名 .gguf");
+  expect(screen.getByRole("alert")).toHaveTextContent(".safetensors、.pt、.pth、.bin、.ckpt");
+  expect(screen.getByRole("textbox", { name: "权重 A路径" })).toHaveValue("");
+  expect(fetcher).not.toHaveBeenCalledWith("/api/analysis/inspect-upload", expect.anything());
 });
 
 it("uses a shared color scale for both weights in comparison mode", async () => {

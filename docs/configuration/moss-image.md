@@ -21,6 +21,23 @@ WebUI 显示为 MOSS-Image。组件路径相对项目根目录：
 使用 BF16 compute。量化或依赖失败直接报错，不会自动切换 BF16。
 保留 `moss_te_quantization="bf16"` 作为未量化对照。该字段已进入 CLI 和配置 schema。
 
+### ComfyUI Qwen3.5 9B W4A8 单文件
+
+在 WebUI 的「Qwen3 文本编码器」直接选 [Comfy-Org/MOSS-Image](https://huggingface.co/Comfy-Org/MOSS-Image) 的单文件，或在方法配置中填写：
+
+```toml
+qwen3 = "ComfyUI/models/text_encoders/qwen3.5_9b_w4a8_gptq.safetensors"
+moss_te_quantization = "auto"
+```
+
+- 路径按实际安装位置修改。保留 `ComfyUI/comfy/text_encoders/qwen35_tokenizer`，或将配套分词器放在权重文件旁的 `tokenizer/`。只复制权重不包含分词器。
+- 加载器按文件内容识别 ComfyUI 的 `asym_w4a8_int8` 和 `int8_tensorwise`，只加载冻结文本塔。这不是通用 AutoGPTQ 格式。即使选择 `nf4` 或 `bf16` 也保留文件原生量化，不二次量化或恢复原精度。
+- 换用该文件后重新预处理文本缓存。预处理和训练使用 `_moss_image_te_w4a8.safetensors`。独立缓存巡检不读训练配置，需选「ComfyUI W4A8」或运行 `python tasks.py cache-audit -- --model_family moss_image --moss_te_quantization w4a8 --cache_dir <目录>`。`w4a8` 是巡检用的缓存标识，不是训练可选值。
+
+**验证范围（2026-12-19，SM 8.6 / PyTorch 2.12.0+CUDA 13.0）**：已使用真实 [Comfy-Org/MOSS-Image](https://huggingface.co/Comfy-Org/MOSS-Image) `qwen3.5_9b_w4a8_gptq.safetensors` 完成 GPU 编码与 `512×512` 8 步出图对比（对比本地 `MOSS-Image-TextEncoder-NF4`：`cos_mean=0.975494, cos_min=0.899768, mae=0.3135`，峰值显存 `5557 MiB`，冷启动编码 `6.16s`，`latent_std=0.8435` vs `0.8351`，像素 `mean_abs_diff=16.48`）；完整长训与 `qwen35_tokenizer` 端到端预处理仍建议按需复核。
+
+### DiT 与缓存隔离
+
 DiT 支持 `mixed_precision="bf16"`、`"fp16"` 或 `"no"`（FP32）。使用 FP16 + AMP 时设置：
 
 ```toml
@@ -82,7 +99,7 @@ runtime 并接线专用训练会话（仅限 `PP=2` / `1F1B` / `FP16` / plain Lo
 | `model_family` | `moss_image`（别名 `moss`） |
 | `mixed_precision` | `bf16` / `fp16` / `no` |
 | `base_compute` | `bf16` 或实验性 `w8a8_jetfire`（见 [Jetfire M2.3](../experimental/jetfire-triton-m23.md)）；`nf4` 不代表文本编码器量化，会被拒绝 |
-| `moss_te_quantization` | `nf4`（默认，BF16 compute）/ `bf16`；失败即报错，不静默回退 |
+| `moss_te_quantization` | `nf4`（默认，BF16 compute）/ `bf16` / `auto`；ComfyUI W4A8 单文件自动识别 |
 | `attn_mode` | `torch` / `sdpa` |
 | `blocks_to_swap` | 整数 `0..40`（`0 <= n <= len(layers) - 2`，当前 42 层即上界 40）；`> 0` 时训练及所有 dataset 的 `batch_size` 必须为 1 |
 | `block_swap_transfer_dtype` | 推荐 `bf16`；`int8` 会打印实验性 WARNING 且存在逐 step 数值偏移，不建议作为正式训练默认 |

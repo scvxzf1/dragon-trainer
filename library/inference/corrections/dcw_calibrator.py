@@ -233,7 +233,15 @@ class OnlineDCWCalibrator:
         )
         # sigma_mlp keys are stripped at save time (σ̂² path is gone), so
         # load with strict=False to tolerate their absence.
-        head.load_state_dict(head_sd, strict=False)
+        info = head.load_state_dict(head_sd, strict=False)
+        invalid_missing = [
+            key for key in info.missing_keys if not key.startswith("sigma_mlp.")
+        ]
+        if invalid_missing or info.unexpected_keys:
+            raise ValueError(
+                f"{path}: fusion head state dict mismatch; "
+                f"missing keys={invalid_missing}, unexpected keys={info.unexpected_keys}"
+            )
 
         c_pool_norm = meta.get("c_pool_norm", "none")
         if c_pool_norm not in ("none", "l2", "standardize", "l2_then_standardize"):

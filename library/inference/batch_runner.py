@@ -65,7 +65,13 @@ def _denoise_group(anima, group_args, contexts, gen_settings, pending_decodes):
             pending_decodes.append((decode_args, single_latent, height, width))
 
 
-def _denoise_batch(anima, prompt_args, prompt_keys, prepared_contexts, gen_settings, batch_size):
+def _denoise_batch(
+    anima, prompt_args, prompt_keys, prepared_contexts, gen_settings, batch_size,
+    failures=None,
+):
+    owns_failures = failures is None
+    if failures is None:
+        failures = []
     groups = []
     for index, item in enumerate(prompt_args):
         flow_shift = getattr(item, "flow_shift", None)
@@ -99,15 +105,23 @@ def _denoise_batch(anima, prompt_args, prompt_keys, prepared_contexts, gen_setti
                 )
             except Exception as error:
                 traceback.clear_frames(error.__traceback__)
+                if failures is not None:
+                    failures.append((group_args[0].prompt, f"denoise: {error!r}"))
                 logger.error(
                     "Error generating batch for prompt: %s\n%s",
                     group_args[0].prompt,
                     traceback.format_exc().rstrip(),
                 )
+    if owns_failures and failures:
+        details = "; ".join(f"{prompt!r}: {error}" for prompt, error in failures)
+        raise RuntimeError(f"Anima batch denoise failed: {details}")
     return pending_decodes
 
 
-def _decode_batch(vae, pending_decodes, gen_settings):
+def _decode_batch(vae, pending_decodes, gen_settings, failures=None):
+    owns_failures = failures is None
+    if failures is None:
+        failures = []
     device = gen_settings.device
     vae.to(device, dtype=gen_settings.runtime_dtype).eval()
     for decode_args, latent, height, width in pending_decodes:
@@ -115,6 +129,8 @@ def _decode_batch(vae, pending_decodes, gen_settings):
             output.save_output(decode_args, vae, latent, device)
         except Exception as error:
             traceback.clear_frames(error.__traceback__)
+            if failures is not None:
+                failures.append((decode_args.prompt, f"decode seed {decode_args.seed}: {error!r}"))
             logger.error(
                 "Error decoding %dx%d batch output for seed %s\n%s",
                 height,
@@ -122,6 +138,9 @@ def _decode_batch(vae, pending_decodes, gen_settings):
                 decode_args.seed,
                 traceback.format_exc().rstrip(),
             )
+    if owns_failures and failures:
+        details = "; ".join(f"{prompt!r}: {error}" for prompt, error in failures)
+        raise RuntimeError(f"Anima batch decode failed: {details}")
 
 
 def run_anima_batch_prompts(
@@ -184,13 +203,16 @@ def run_anima_batch_prompts(
         else:
             anima.reset_mod_guidance()
 
-        return _denoise_batch(
+        failures = []
+        pending = _denoise_batch(
             anima, all_prompt_args_list, prompt_keys, prepared_contexts, gen_settings,
             max(1, int(getattr(args, "infer_batch_size", 1))),
+            failures=failures,
         )
+        return pending, failures
 
     runtime = FamilyInferenceRunner("anima", device, cleanup=clean_memory_on_device)
-    pending_decodes = runtime.run_stage(
+    pending_decodes, failures = runtime.run_stage(
         "dit", lambda: models.load_dit_model(all_prompt_args_list[0], device, runtime_dtype), denoise,
     )
     del raw_embeddings
@@ -207,5 +229,10 @@ def run_anima_batch_prompts(
                 spatial_chunk_size=args.vae_chunk_size,
                 disable_cache=args.vae_disable_cache,
             ),
-            lambda vae: _decode_batch(vae, pending_decodes, gen_settings),
+            lambda vae: _decode_batch(vae, pending_decodes, gen_settings, failures),
+        )
+    if failures:
+        details = "; ".join(f"{prompt!r}: {error}" for prompt, error in failures)
+        raise RuntimeError(
+            f"Anima batch inference failed for {len(failures)} prompt operation(s): {details}"
         )

@@ -204,12 +204,18 @@ def _legacy_model_configs(
 
 
 def _load_base_settings(path: Path) -> dict[str, Any]:
-    if not path.exists():
-        return {}
     try:
-        raw = toml.loads(path.read_text(encoding="utf-8"))
-    except (OSError, toml.TomlDecodeError):
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
         return {}
+    except OSError as exc:
+        raise ModelConfigFileError(f"无法读取模型基础配置 {path}: {exc}") from exc
+    try:
+        raw = toml.loads(text)
+    except toml.TomlDecodeError as exc:
+        raise ModelConfigFileError(f"模型基础配置 TOML 已损坏: {path}") from exc
+    if not isinstance(raw, dict):
+        raise ModelConfigFileError(f"模型基础配置顶层必须是对象: {path}")
     return raw if isinstance(raw, dict) else {}
 
 

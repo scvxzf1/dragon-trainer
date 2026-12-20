@@ -70,13 +70,15 @@ def load_dit(trainer, args, weight_dtype, accelerator, text_encoders):
 
 def encoding_profile(args):
     from library.training.sample_prompt_cache import _path_fingerprint
-    from .cache_policy import resolve_tokenizer_path, text_cache_metadata
+    from .cache_policy import effective_quantization, resolve_tokenizer_path, text_cache_metadata
 
+    cap = int(getattr(args, "max_token_length", None) or 4096)
+    quantization = effective_quantization(args.qwen3, getattr(args, "moss_te_quantization", "nf4"))
     return dict(
-        max_length=int(getattr(args, "max_token_length", None) or 4096),
+        max_length=cap,
         hidden_layer="last",
         tokenizer=_path_fingerprint(resolve_tokenizer_path(args.qwen3)),
-        **text_cache_metadata(getattr(args, "moss_te_quantization", "nf4")),
+        **text_cache_metadata(quantization, cap),
     )
 
 

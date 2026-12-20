@@ -368,7 +368,7 @@ def test_refuse_unfused_attn_lora_keys_fuses_split_dora_magnitudes() -> None:
     assert f"{shared}v_proj.magnitude" not in out
 
 
-def test_refuse_unfused_attn_lora_keys_partial_scaling_metadata_is_dropped() -> None:
+def test_refuse_unfused_attn_lora_keys_partial_scaling_metadata_is_rejected() -> None:
     shared = "lora_unet_blocks_0_self_attn_"
     rank = 2
     in_dim = 8
@@ -386,15 +386,8 @@ def test_refuse_unfused_attn_lora_keys_partial_scaling_metadata_is_dropped() -> 
     state_dict[f"{shared}q_proj.inv_scale"] = torch.full((in_dim,), 20.0)
     state_dict[f"{shared}k_proj.magnitude"] = torch.full((out_dim,), 30.0)
 
-    out = _refuse_unfused_attn_lora_keys(state_dict)
-    fused = "lora_unet_blocks_0_self_attn_qkv_proj"
-
-    assert f"{fused}.inv_scale" not in out
-    assert f"{fused}.magnitude" not in out
-    assert f"{shared}q_proj.inv_scale" not in out
-    assert f"{shared}k_proj.magnitude" not in out
-    assert out[f"{fused}.lora_down.weight"].shape == (rank * 3, in_dim)
-    assert out[f"{fused}.lora_up.weight"].shape == (out_dim * 3, rank * 3)
+    with pytest.raises(ValueError, match="partial inv_scale"):
+        _refuse_unfused_attn_lora_keys(state_dict)
 
 
 def test_refuse_unfused_attn_lora_keys_split_components_block_diag_and_alpha_scales() -> None:

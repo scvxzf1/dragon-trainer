@@ -99,12 +99,13 @@ def resolve_vae_dtype(
     probe = get_capability or _default_get_capability
     try:
         major, minor = probe()
-    except Exception:
+    except Exception as exc:
         logger.warning(
-            "could not read GPU compute capability; keeping VAE dtype at "
-            f"{weight_dtype} (fp16 decode artifacts possible on pre-Ampere)."
+            "could not read GPU compute capability while selecting the VAE dtype "
+            "(%s); falling back to float32 for safe fp16 decoding.",
+            exc,
         )
-        return weight_dtype
+        return torch.float32
 
     if major < 8:
         logger.info(

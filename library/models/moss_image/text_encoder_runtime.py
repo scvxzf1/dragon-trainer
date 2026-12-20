@@ -1,4 +1,4 @@
-"""Lazy, frozen Qwen3.5 runtime with explicit NF4/BF16 placement."""
+"""Lazy, frozen Qwen3.5 runtime for local HF and ComfyUI text encoders."""
 
 from __future__ import annotations
 
@@ -10,12 +10,14 @@ from types import SimpleNamespace
 import torch
 
 from library.models.component_loader_utils import (
+    is_quant_aux_key,
     is_prequantized_hf_dir,
     load_state_dict_from_path,
     place_loaded_module,
     read_hf_config,
+    validate_loaded_state_dict,
 )
-from .cache_policy import resolve_text_encoder_path, validate_quantization
+from .cache_policy import COMFY_W4A8, effective_quantization, resolve_text_encoder_path
 from library.models.component_loader_utils import is_quantized_hf_model
 
 logger = logging.getLogger(__name__)
@@ -32,8 +34,10 @@ class MossTextEncoderRuntime(torch.nn.Module):
     def __init__(self, path: str, *, dtype: torch.dtype, device, quantization: str):
         super().__init__()
         self.path = resolve_text_encoder_path(path)
-        self.quantization = validate_quantization(quantization)
-        self._prequantized = not Path(self.path).is_file() and is_prequantized_hf_dir(self.path)
+        self.quantization = effective_quantization(self.path, quantization)
+        self._prequantized = self.quantization == COMFY_W4A8 or (
+            not Path(self.path).is_file() and is_prequantized_hf_dir(self.path)
+        )
         if dtype != torch.bfloat16:
             if self._prequantized or self.quantization == "auto":
                 logger.warning(
@@ -117,6 +121,19 @@ class MossTextEncoderRuntime(torch.nn.Module):
         import transformers
 
         file_path = Path(self.path)
+        if file_path.suffix.lower() == ".safetensors":
+            from safetensors import safe_open
+
+            with safe_open(str(file_path), framework="pt", device="cpu") as handle:
+                header_keys = handle.keys()
+                if any(k.endswith((".qweight", ".qzeros")) for k in header_keys):
+                    raise ValueError(
+                        f"Unsupported AutoGPTQ single-file MOSS text encoder: {file_path}"
+                    )
+                if any(k.endswith((".comfy_quant", ".weight_s_rel")) for k in header_keys):
+                    raise ValueError(
+                        f"Unsupported ComfyUI comfy_quant layout in MOSS text encoder: {file_path}"
+                    )
         cfg = read_hf_config(file_path.parent) or {}
         model_cls = self._resolve_model_cls(cfg)
         if (file_path.parent / "config.json").is_file():
@@ -134,17 +151,33 @@ class MossTextEncoderRuntime(torch.nn.Module):
                 state_dict = stripped
         if not (set(model.state_dict()) & set(state_dict)):
             raise ValueError(f"MOSS text encoder checkpoint matched 0 parameters: {file_path}")
+        allowed_missing = lambda key: key == "lm_head.weight" or key.endswith((
+            "rotary_emb.inv_freq", "original_inv_freq", "inv_freq",
+        ))
+        allowed_unexpected = lambda key: key.startswith(("visual.", "model.visual.")) or is_quant_aux_key(key)
+        validate_loaded_state_dict(
+            model, state_dict, None, component="MOSS text encoder", path=file_path,
+            allowed_missing_fn=allowed_missing,
+            allowed_unexpected_fn=allowed_unexpected,
+        )
         info = model.load_state_dict(state_dict, strict=False, assign=True)
-        if info.missing_keys:
-            logger.warning("MOSS single-file text encoder missing keys: %s", info.missing_keys[:5])
-        if info.unexpected_keys:
-            logger.warning("MOSS single-file text encoder unexpected keys: %s", info.unexpected_keys[:5])
+        validate_loaded_state_dict(
+            model, state_dict, info, component="MOSS text encoder", path=file_path,
+            allowed_missing_fn=allowed_missing,
+            allowed_unexpected_fn=allowed_unexpected,
+        )
         model.config.use_cache = False
         self._encoder = place_loaded_module(model, device=self.device, dtype=torch.bfloat16).eval().requires_grad_(False)
         return self._encoder
 
     def _load(self):
         if self._encoder is not None:
+            return self._encoder
+        if self.quantization == COMFY_W4A8:
+            from .comfy_w4a8 import load_comfy_w4a8
+
+            logger.info("Loading ComfyUI Qwen3.5 9B W4A8 text tower from %s", self.path)
+            self._encoder = load_comfy_w4a8(self.path, self.device)
             return self._encoder
         if Path(self.path).is_file():
             return self._load_single_file()

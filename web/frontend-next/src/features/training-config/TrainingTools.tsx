@@ -93,14 +93,30 @@ export function TrainingTools({
                 pending={preflight.isPending}
                 error={preflight.error?.message}
                 onLocate={(key) => {
-                  const target = state.fields.find((field) => field.key === key);
-                  if (target) state.setActiveStage(target.group);
+                  const directTarget = state.fields.find((field) => field.key === key);
+                  const datasetSourceKey = key === "source_image_dir"
+                    || key === "datasets"
+                    || /^dataset_\d+_(source_dir|image_dir)$/.test(key);
+                  const target = state.fields.find((field) => field.key === "dataset_config");
+                  const locateKey = datasetSourceKey && target && (!directTarget || key === "source_image_dir" || key === "datasets")
+                    ? "dataset_config"
+                    : key;
+                  const locateField = locateKey === "dataset_config" && datasetSourceKey
+                    ? target
+                    : directTarget;
+                  if (locateField) state.setActiveStage(locateField.group);
                   setOpen(null);
-                  state.setFieldView("all");
-                  state.setFieldSearch(key);
+                  if (locateKey === "dataset_config" && datasetSourceKey) {
+                    state.setFieldView("applicable");
+                  } else {
+                    state.setFieldView("all");
+                  }
+                  state.setFieldSearch(locateKey);
                   requestAnimationFrame(() => {
-                    const field = document.getElementById(`training-field-${key}`);
-                    field?.scrollIntoView({ block: "center" });
+                    const field = document.getElementById(`training-field-${locateKey}`);
+                    if (field && typeof field.scrollIntoView === "function") {
+                      field.scrollIntoView({ block: "center" });
+                    }
                     const control = field?.querySelector<HTMLElement>("input, select, textarea");
                     if (control && !control.matches(":disabled")) control.focus({ preventScroll: true });
                     else field?.focus({ preventScroll: true });

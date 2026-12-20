@@ -21,6 +21,7 @@
 # - arXiv: https://arxiv.org/abs/2503.20314
 
 import json
+import os
 from typing import Dict, List, Optional, Tuple, Union
 
 import torch
@@ -1901,10 +1902,14 @@ def load_vae(
         disable_cache=disable_cache,
     )
 
-    logger.info(f"Loading VAE from {vae_path}")
-    if os.path.isdir(vae_path):
-        from library.models.component_loader_utils import load_state_dict_from_path
+    from library.models.component_loader_utils import (
+        is_quant_aux_key,
+        load_state_dict_from_path,
+        validate_loaded_state_dict,
+    )
 
+    logger.info(f"Loading VAE from {vae_path}")
+    if os.path.isdir(vae_path) or os.path.splitext(str(vae_path))[1].lower() != ".safetensors":
         state_dict = load_state_dict_from_path(vae_path, component="vae", device=device)
     else:
         state_dict = load_safetensors(vae_path, device=device, disable_mmap=disable_mmap)
@@ -1914,11 +1919,16 @@ def load_vae(
 
     if not (set(vae.state_dict()) & set(state_dict)):
         raise ValueError(f"VAE checkpoint matched 0 parameters: {vae_path}")
+    validate_loaded_state_dict(vae, state_dict, None, component="Qwen Image VAE", path=vae_path)
     info = vae.load_state_dict(state_dict, strict=False, assign=True)
-    if info.missing_keys:
-        logger.warning(f"VAE missing keys (ignored): {info.missing_keys[:5]}")
-    if info.unexpected_keys:
-        logger.warning(f"VAE unexpected keys (ignored): {info.unexpected_keys[:5]}")
+    validate_loaded_state_dict(
+        vae,
+        state_dict,
+        info,
+        component="Qwen Image VAE",
+        path=vae_path,
+        allowed_unexpected_fn=is_quant_aux_key,
+    )
     logger.info(f"Loaded VAE: {info}")
 
     vae.to(device)

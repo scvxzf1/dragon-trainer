@@ -99,6 +99,7 @@ def audit_dataset_row_caches(
     ):
         text_strategy = _text_strategy(
             family, skip_check, moss_te_quantization=cfg.get("moss_te_quantization", "nf4"),
+            moss_encoder_path=_optional_path(cfg.get("qwen3"), resolve_path) if family == "moss_image" else None,
             moss_max_token_length=int(cfg.get("max_token_length", 4096) or 4096),
         )
         if _is_qwen_edit(cfg, family):
@@ -248,7 +249,7 @@ def _latent_strategy(family: str, skip_check: bool):
 
 
 def _text_strategy(family: str, skip_check: bool, *, moss_te_quantization="nf4",
-                   moss_max_token_length=4096):
+                   moss_max_token_length=4096, moss_encoder_path=None):
     if family == "anima":
         from library.anima.strategy import AnimaTextEncoderOutputsCachingStrategy
 
@@ -269,7 +270,7 @@ def _text_strategy(family: str, skip_check: bool, *, moss_te_quantization="nf4",
         from library.models.moss_image.strategy import MossImageTextCache
 
         return MossImageTextCache(True, 1, skip_check, quantization=moss_te_quantization,
-                                  max_text_tokens=moss_max_token_length)
+                                  max_text_tokens=moss_max_token_length, encoder_path=moss_encoder_path)
     raise ValueError(f"Unsupported cache audit family: {family}")
 
 

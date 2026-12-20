@@ -395,9 +395,15 @@ class BaseQuantizeService:
                 self.status, self.error = "failed", f"基座量化异常退出 (code={code})"
             elif action == "plan":
                 self.plan_report = self._read_json(self._report_path)
-                self.status = "completed"
+                if self.plan_report is None:
+                    self.status, self.error = "failed", "量化计划完成但缺少有效 plan_report JSON"
+                else:
+                    self.status = "completed"
             else:
                 self.result = self._last_json_log()
+                if self.result is None:
+                    self.status, self.error = "failed", "量化进程完成但未输出有效 result JSON"
+                    return
                 if action == "verify":
                     self.verify_result = self.result
                 if action == "convert" and auto_verify:
@@ -423,6 +429,8 @@ class BaseQuantizeService:
                             self.status = "stopped"
                         elif verify_code != 0:
                             self.status, self.error = "failed", f"量化结果校验异常退出 (code={verify_code})"
+                        elif self.verify_result is None:
+                            self.status, self.error = "failed", "量化结果校验完成但未输出有效 result JSON"
                         else:
                             self.status = "completed"
                 else:

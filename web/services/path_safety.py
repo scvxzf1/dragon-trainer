@@ -161,8 +161,8 @@ def read_safetensors_metadata(path: Path) -> dict[str, str]:
     try:
         metadata, _keys = read_safetensors_header(path)
         return metadata
-    except Exception:
-        return {}
+    except Exception as exc:
+        raise ValueError(f"读取 safetensors 元数据失败 ({path}): {exc}") from exc
 
 
 def contains_parent_ref(value: str | Path) -> bool:
@@ -178,7 +178,7 @@ def resolve_allowed_file(
     *,
     root: Path,
     allowed_dirs: Iterable[Path],
-    require_suffix: str | None = ".safetensors",
+    require_suffix: str | Iterable[str] | None = ".safetensors",
 ) -> Path:
     """Resolve a user path and require it to live under ``allowed_dirs``.
 
@@ -199,8 +199,16 @@ def resolve_allowed_file(
             resolved.relative_to(Path(root).resolve())
         except ValueError as exc:
             raise ValueError("路径超出允许范围") from exc
-    if require_suffix and resolved.suffix.lower() != require_suffix.lower():
-        raise ValueError(f"只支持 {require_suffix} 文件")
+    if require_suffix:
+        suffix = resolved.suffix.lower()
+        allowed_suffixes = (
+            (require_suffix.lower(),)
+            if isinstance(require_suffix, str)
+            else tuple(str(item).lower() for item in require_suffix)
+        )
+        if suffix not in allowed_suffixes:
+            labels = "、".join(allowed_suffixes)
+            raise ValueError(f"只支持 {labels} 文件")
     if not is_under_allowed_dirs(resolved, allowed_dirs):
         raise ValueError("路径超出允许范围")
     return resolved

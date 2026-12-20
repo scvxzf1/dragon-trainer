@@ -19,6 +19,8 @@ from library.models.component_loader_utils import (
     hf_pretrained_load_kwargs,
     load_state_dict_from_path,
     place_loaded_module,
+    is_quant_aux_key,
+    validate_loaded_state_dict,
     resolve_hf_component_dir,
     resolve_weight_files_in_dir,
 )
@@ -274,33 +276,29 @@ def load_anima_model(
                 dit_weight_dtype=dit_weight_dtype,
                 target_device=loading_device if loading_device == device else torch.device("cpu"),
             )
-        missing, unexpected = model.load_state_dict(sd, strict=False, assign=True)
-    if missing:
-        # Filter out expected missing buffers (initialized in __init__, not saved in checkpoint)
-        unexpected_missing = [
-            k
-            for k in missing
-            if not any(
-                buf_name in k
-                for buf_name in (
-                    "seq",
-                    "dim_spatial_range",
-                    "dim_temporal_range",
+        validate_loaded_state_dict(model, sd, None, component="Anima DiT", path=dit_path)
+        info = model.load_state_dict(sd, strict=False, assign=True)
+        validate_loaded_state_dict(
+            model, sd, info, component="Anima DiT", path=dit_path,
+            allowed_missing_fn=lambda key: (
+                key.startswith("pooled_text_proj.")
+                or key.endswith((
+                    "seq", "dim_spatial_range", "dim_temporal_range",
                     "inv_freq",
-                    "pooled_text_proj",
-                )
-            )
-        ]
-        if unexpected_missing:
-            # Raise error to avoid silent failures
-            raise RuntimeError(
-                f"Missing keys in checkpoint: {unexpected_missing[:10]}{'...' if len(unexpected_missing) > 10 else ''}"
-            )
-        missing = {}  # all missing keys were expected
-    if unexpected:
-        logger.warning(
-            f"Unexpected keys in Anima DiT checkpoint (ignored): {unexpected[:5]}{'...' if len(unexpected) > 5 else ''}"
+                ))
+            ),
+            allowed_unexpected_fn=lambda key: (
+                is_quant_aux_key(key)
+                or key.startswith(("llm_adapter.", "text_encoder.", "vae.", "conditioner."))
+            ),
         )
+        if isinstance(info, (tuple, list)):
+            missing, unexpected = info
+        else:
+            missing, unexpected = info.missing_keys, info.unexpected_keys
+    if mixed_nf4:
+        # The mixed-NF4 loader validates its packed manifest internally.
+        missing, unexpected = missing or [], unexpected or []
     logger.info(
         f"Loaded DiT model from {dit_path}, unexpected missing keys: {len(missing)}, unexpected keys: {len(unexpected)}"
     )
@@ -377,14 +375,9 @@ def load_llm_adapter(
     weight_path = llm_adapter_path or dit_path
     if weight_path is None:
         raise ValueError("Either dit_path or llm_adapter_path must be provided")
-    if os.path.splitext(weight_path)[1].lower() != ".safetensors":
-        raise ValueError(
-            f"LLM adapter weights must be a .safetensors file, got: {weight_path}"
-        )
-
     # Detect prefix style
-    with safe_open(weight_path, framework="pt", device="cpu") as f:
-        keys = list(f.keys())
+    raw_state = load_state_dict_from_path(weight_path, device="cpu")
+    keys = list(raw_state)
 
     if any(k.startswith("llm_adapter.") for k in keys):
         prefix = "llm_adapter."
@@ -408,28 +401,26 @@ def load_llm_adapter(
     adapter_keys = adapter.state_dict().keys()
     state_dict: Dict[str, torch.Tensor] = {}
     unexpected = []
-    with safe_open(weight_path, framework="pt", device="cpu") as f:
-        for key in keys:
-            if prefix is not None and not key.startswith(prefix):
-                continue
-            stripped = key[len(prefix) :] if prefix is not None else key
-            if stripped in adapter_keys:
-                state_dict[stripped] = f.get_tensor(key)
-            else:
-                unexpected.append(stripped)
+    for key in keys:
+        if prefix is not None and not key.startswith(prefix):
+            continue
+        stripped = key[len(prefix) :] if prefix is not None else key
+        if stripped in adapter_keys:
+            state_dict[stripped] = raw_state[key]
+        else:
+            unexpected.append(stripped)
 
     if not state_dict:
         raise ValueError(f"No LLM adapter parameters matched in {weight_path}")
 
-    missing, _ = adapter.load_state_dict(state_dict, strict=False)
+    validate_loaded_state_dict(adapter, state_dict, None, component="Anima LLM adapter", path=weight_path)
+    info = adapter.load_state_dict(state_dict, strict=False)
+    validate_loaded_state_dict(
+        adapter, state_dict, info, component="Anima LLM adapter", path=weight_path,
+        allowed_unexpected_fn=lambda _key: False,
+    )
     if unexpected:
-        logger.warning(
-            f"Unexpected keys in LLM adapter weights: {unexpected[:10]}{'...' if len(unexpected) > 10 else ''}"
-        )
-    if missing:
-        logger.warning(
-            f"Missing keys in LLM adapter weights: {missing[:10]}{'...' if len(missing) > 10 else ''}"
-        )
+        raise ValueError(f"Unexpected keys in LLM adapter weights: {unexpected[:10]}")
 
     adapter.to(device=device, dtype=dtype)
     adapter.eval()
@@ -570,9 +561,9 @@ def load_qwen3_text_encoder(
             model = transformers.Qwen3ForCausalLM(qwen_config).model
 
         # Load weights
-        if qwen3_path.endswith(".safetensors"):
-            if lora_weights is None:
-                state_dict = load_file(qwen3_path, device="cpu")
+        if lora_weights is not None:
+            if not qwen3_path.endswith(".safetensors"):
+                raise ValueError("LoRA weights merging is only supported for safetensors checkpoints")
             else:
                 state_dict = load_safetensors_with_lora(
                     model_files=qwen3_path,
@@ -583,10 +574,7 @@ def load_qwen3_text_encoder(
                     dit_weight_dtype=None,
                 )
         else:
-            assert lora_weights is None, (
-                "LoRA weights merging is only supported for safetensors checkpoints"
-            )
-            state_dict = torch.load(qwen3_path, map_location="cpu", weights_only=True)
+            state_dict = load_state_dict_from_path(qwen3_path, device="cpu")
 
         # Remove 'model.' prefix if present
         new_sd = {}
@@ -596,7 +584,20 @@ def load_qwen3_text_encoder(
             else:
                 new_sd[k] = v
 
+        allowed_missing = lambda key: key == "lm_head.weight" or key.endswith((
+            "rotary_emb.inv_freq", "original_inv_freq", "inv_freq",
+        ))
+        validate_loaded_state_dict(
+            model, new_sd, None, component=f"{model_label} text encoder", path=qwen3_path,
+            allowed_missing_fn=allowed_missing,
+            allowed_unexpected_fn=is_quant_aux_key,
+        )
         info = model.load_state_dict(new_sd, strict=False)
+        validate_loaded_state_dict(
+            model, new_sd, info, component=f"{model_label} text encoder", path=qwen3_path,
+            allowed_missing_fn=allowed_missing,
+            allowed_unexpected_fn=is_quant_aux_key,
+        )
         logger.info(f"Loaded {model_label} state dict: {info}")
 
     if tokenizer.pad_token is None:

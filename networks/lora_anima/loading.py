@@ -535,27 +535,29 @@ def _refuse_unfused_attn_lora_keys(
         state_dict[f"{fused_prefix}.lora_up.weight"] = up_fused
         state_dict[f"{fused_prefix}.alpha"] = alpha_fused
 
-        # per_channel_scaling inv_scale: q/k/v all see the same Linear input
-        # so save cloned the [in_dim] vector across components. Picking the
-        # first is correct; warn if a partial set is present (likely a mix
-        # of channel-scaled and non-channel-scaled per-component training,
-        # which the fused-runtime path can't reconcile).
+        # q/k/v share one fused runtime module, so dropping a partially
+        # present scaling or DoRA tensor would silently change adapter math.
+        # Refuse the checkpoint instead.
+        if any(s is not None for s in inv_scales) and not all(
+            s is not None for s in inv_scales
+        ):
+            raise ValueError(
+                f"attn LoRA fuse: partial inv_scale at {shared_prefix}*; "
+                "all split projections must provide inv_scale"
+            )
+        if any(s is not None for s in dora_scales) and not all(
+            s is not None for s in dora_scales
+        ):
+            raise ValueError(
+                f"attn LoRA fuse: partial DoRA magnitude at {shared_prefix}*; "
+                "all split projections must provide magnitude"
+            )
         if all(s is not None for s in inv_scales):
             state_dict[f"{fused_prefix}.inv_scale"] = inv_scales[0]
-        elif any(s is not None for s in inv_scales):
-            logger.warning(
-                f"attn LoRA fuse: partial inv_scale at {shared_prefix}*, "
-                "dropping channel scaling on fused module"
-            )
         if all(s is not None for s in dora_scales):
             state_dict[f"{fused_prefix}.magnitude"] = torch.cat(
                 [s for s in dora_scales if s is not None], dim=0
             ).contiguous()
-        elif any(s is not None for s in dora_scales):
-            logger.warning(
-                f"attn LoRA fuse: partial DoRA magnitude at {shared_prefix}*, "
-                "dropping DoRA magnitude on fused module"
-            )
 
         for suf in suffixes:
             for subk in (

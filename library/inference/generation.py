@@ -628,10 +628,9 @@ def generate_body(
                 artifact_path, device=device
             )
         except Exception as e:
-            logger.warning(
-                "DCW calibrator: failed to load %s: %s — disabling", artifact_path, e
-            )
-            dcw_calibrator = None
+            raise RuntimeError(
+                f"DCW calibrator requested but failed to load {artifact_path}: {e}"
+            ) from e
         if dcw_calibrator is not None:
             calib_embed_mask = (
                 context["embed"][3].to(device)

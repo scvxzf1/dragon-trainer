@@ -588,8 +588,11 @@ def _load_anima_dit(trainer, args, weight_dtype, accelerator, text_encoders):
         is_v100_fork = flash_attn_v100_provider or doc_reports_v100
         try:
             major, minor = torch.cuda.get_device_capability(accelerator.device)
-        except Exception:
-            major, minor = -1, -1
+        except Exception as exc:
+            raise RuntimeError(
+                "Unable to determine CUDA compute capability while configuring "
+                "attn_mode='flash'; refusing to skip the Volta/V100 safety check."
+            ) from exc
         logger.info(
             "Using Flash Attention 2 (flash_attn %s), gpu_sm=%s.%s, "
             "v100_fork=%s, v100_flash_stability=%s, debug_finite_checks=%s%s",

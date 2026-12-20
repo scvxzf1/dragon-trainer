@@ -30,7 +30,7 @@ export function RecentTrainingSidebar({ selectedTaskId, onSelect, onClose }: {
         <button type="button" className="monitor-recent-task" disabled={!task.id}
           aria-pressed={Boolean(task.id) && selectedTaskId === task.id} onClick={() => task.id && onSelect(task.id)}>
           <strong>{historyTaskName(task)}</strong>
-          <span>{task.started_at_text || (task.started_at ? new Date(task.started_at * 1000).toLocaleString() : "未记录开始时间")}</span>
+          <span>{task.started_at_text || (task.started_at ? new Date(task.started_at * 1000).toLocaleString("zh-CN") : "未记录开始时间")}</span>
           <span className="monitor-recent-meta"><span>{historyStateLabel(task.state)}</span>
             <span>{task.job === "preprocess" ? "预处理" : "训练"}</span></span>
         </button>

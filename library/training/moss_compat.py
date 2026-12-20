@@ -2,6 +2,7 @@
 
 from collections.abc import Mapping
 import logging
+import math
 
 from library.config.normalize import is_flag_enabled, normalize_base_compute
 from library.models.family_registry import get_model_family_spec
@@ -129,8 +130,23 @@ def check_moss_training_contract(out, config):
     if weighting_scheme == "p2":
         reject("p2_gamma", _number(_get(config, "p2_gamma")) != 0,
                "does not support p2_gamma; set it to 0.")
-    reject("step_expert_K", _number(_get(config, "step_expert_K"), 0) > 1,
-           "supports a single plain LoRA expert only.")
+    raw_step_expert_k = _get(config, "step_expert_K")
+    if raw_step_expert_k in (None, ""):
+        invalid_step_expert_k = False
+    else:
+        step_expert_k = _number(raw_step_expert_k)
+        # 0 is the historical disabled sentinel. Any configured value
+        # otherwise has to be a finite integer in the single-expert range.
+        invalid_step_expert_k = (
+            not math.isfinite(step_expert_k)
+            or isinstance(raw_step_expert_k, bool)
+            or not step_expert_k.is_integer()
+            or (step_expert_k != 0 and step_expert_k < 1)
+            or step_expert_k > 1
+        )
+    reject("step_expert_K", invalid_step_expert_k,
+           "requires a finite integer sentinel 0 or single expert value 1; "
+           f"got {raw_step_expert_k!r}.")
     for key in ("layer_start", "layer_end", "nf4_prequantized_path"):
         reject(key, _get(config, key) not in (None, ""), f"does not support {key}.")
     raw_t_min = _get(config, "t_min")
