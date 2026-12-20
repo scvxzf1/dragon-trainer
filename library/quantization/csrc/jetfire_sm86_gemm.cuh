@@ -50,6 +50,7 @@ __device__ __forceinline__ void gemm(
     constexpr int n_blocks = warp_n / 32;
     // The 12-row schedule pairs alternating column order with an L2 prefetch hint.
     constexpr bool snake = GROUP_M == 12;
+    constexpr bool wait_after_loads = snake && LEFT_E8;
     constexpr int group_m = GROUP_M;
     int iters = K_pad / 64;
     int tid = threadIdx.x, lane = tid & 31;
@@ -109,10 +110,16 @@ __device__ __forceinline__ void gemm(
     auto sb = static_cast<const uint16_t*>(SB) + int64_t((block_n >> 5) + n_blocks * wn) * iters;
     float acc[2][n_blocks][4][4] = {};
     int stage = 0;
-    #pragma unroll 1
-    for (int it = 0; it < iters; ++it) {
+    if constexpr (wait_after_loads) {
         cp_async_wait<1>();
         __syncthreads();
+    }
+    #pragma unroll 1
+    for (int it = 0; it < iters; ++it) {
+        if constexpr (!wait_after_loads) {
+            cp_async_wait<1>();
+            __syncthreads();
+        }
         if (it + 2 < iters) {
             copy_tile(it + 2, stage ? stage - stride : 2 * stride);
         }
@@ -150,6 +157,12 @@ __device__ __forceinline__ void gemm(
                 uint32_t b[2][4];
                 load4(addr_b + nb * 2048, b[0]);
                 load4(addr_b + nb * 2048 + 1024, b[1]);
+                // Once the last fragments are in registers, release this stage
+                // and wait for the next tile before the final eight IMMA ops.
+                if (wait_after_loads && sub == 1 && nb == n_blocks - 1) {
+                    cp_async_wait<1>();
+                    __syncthreads();
+                }
                 #pragma unroll
                 for (int nj = 0; nj < 4; ++nj) {
                     #pragma unroll
