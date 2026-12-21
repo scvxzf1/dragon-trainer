@@ -16,6 +16,7 @@ export function TrainingViewSwitch({
       >
         <option value="groups">分组视图</option>
         <option value="stream">积木流视图</option>
+        <option value="memory">显存优化</option>
       </select>
     </label>
   );

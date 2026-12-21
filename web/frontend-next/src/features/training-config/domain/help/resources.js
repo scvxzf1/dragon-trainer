@@ -82,7 +82,7 @@ export const FIELD_HELP_RESOURCES_ZH = {
     summary: '启动时自动在显存/内存预算内试探最佳块交换数并覆盖 blocks_to_swap。',
     recommendation: '一般保持关闭、直接手填预设的 blocks_to_swap 最省时间；不想手动调交换数时再开启。',
     cautions: [
-      '要求单进程普通 LoRA、workers=0 且完整缓存，并会覆盖本次运行中的手动 blocks_to_swap（不回写预设）。',
+      '要求单进程普通 LoRA、完整磁盘缓存、BF16 或 NF4 底模与 BF16 传输。校准进程使用 workers=0，选出的块数仅覆盖本次运行的手动值。',
     ],
     constraints: [
       { text: 'Qwen-Image 2.1 与 MOSS-Image 暂不支持 AUTO 块交换。', families: ['qwen_image_2_1', 'moss_image'] },
@@ -269,12 +269,14 @@ export const FIELD_HELP_RESOURCES_ZH = {
     ],
     cautions: [
       '只作用于交换出去的冻结底模权重，不影响 LoRA 与优化器精度。',
+      '先用 BF16 确认交换块数足够，再观察传输是否拖慢每步。INT8 或 FP8 压缩会引入量化误差和还原开销，吞吐提升取决于带宽与算力。',
+      'Jetfire 和 ConvRot 与 INT8 传输互斥，即使手动交换块数为 0 也要改回 BF16。',
     ],
     constraints: [
       'Jetfire、FP8 和 MXFP8 启用块交换时必须使用 bf16，以原样搬运打包权重；不支持 int8 或 fp8_e4m3 压缩传输。',
       { text: 'MOSS-Image 目前仅支持 bf16 与 int8（int8 会对每步 loss 带来轻微量化偏移）。', families: ['moss_image'] },
     ],
-    relatedKeys: ['base_compute', 'block_swap_restore_mode', 'mixed_precision'],
+    relatedKeys: ['blocks_to_swap', 'base_compute', 'block_swap_restore_mode', 'block_swap_int8_restore_mode', 'mixed_precision'],
   },
   base_compute: {
     version: 2,
@@ -307,6 +309,21 @@ export const FIELD_HELP_RESOURCES_ZH = {
     ],
     guidance: [
       {
+        title: '3-bit、4-bit 和 AQLoRA 怎么选',
+        paragraphs: [
+          '在基座量化工具中导出 QTIP 2 / 3 / 4-bit 权重。相同覆盖范围下，3-bit 比 4-bit 更省权重空间，量化误差风险更高。激活、优化器状态和未量化层仍占显存。',
+          'AQLoRA 按量化误差与保留比例，把敏感层留在 BF16。保留越多，压缩收益越小。训练加载器通过权重清单识别格式，导出位数在转换时确定。',
+          'QTIP 和混合 NF4 文件建议从普通 LoRA、底模与混合精度 BF16、完整重算开始。关闭选择性重算、激活卸载、自适应精度、OOM 重试和编译，交换精度保持 BF16。QTIP 还需关闭流水线并行。',
+        ],
+      },
+      {
+        title: 'W8A16 与 Block INT8',
+        paragraphs: [
+          'W 表示权重，A 表示激活。W8A16 ConvRot 将权重压到 8 位，激活保留 16 位。Jetfire 默认将权重和激活都分块量化为 8 位。两条路径在底模计算中任选其一。',
+          '完整重算主要节省激活，块交换主要减少 GPU 常驻权重。可先开重算，再逐步加交换块。Jetfire 叠加块交换时用 BF16 原样搬运，避免重复压缩。',
+        ],
+      },
+      {
         title: 'Block INT8 配置',
         paragraphs: [
           'CLI 和 TOML 接受 blockint8、block_int8、jetfire 三种别名，保存时统一使用 w8a8_jetfire。',
@@ -335,7 +352,7 @@ export const FIELD_HELP_RESOURCES_ZH = {
         ],
       },
     ],
-    relatedKeys: ['mixed_precision', 'convrot_scope', 'jetfire_mode', 'jetfire_scope', 'jetfire_backward_scale', 'jetfire_stochastic_rounding', 'jetfire_fused_nonlinear', 'block_swap_transfer_dtype', 'torch_compile'],
+    relatedKeys: ['gradient_checkpointing', 'blocks_to_swap', 'mixed_precision', 'convrot_scope', 'jetfire_mode', 'jetfire_scope', 'jetfire_backward_scale', 'jetfire_stochastic_rounding', 'jetfire_fused_nonlinear', 'block_swap_transfer_dtype', 'torch_compile'],
   },
   jetfire_mode: {
     version: 2,

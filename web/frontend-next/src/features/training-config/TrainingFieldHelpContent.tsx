@@ -18,12 +18,14 @@ export function displayHelpValue(value: unknown, labels?: Record<string, string>
   return labels?.[String(value)] || String(value);
 }
 
-export function TrainingFieldHelpContent({ help, value, options, optionLabels, modelFamily }: {
+export function TrainingFieldHelpContent({ help, value, options, optionLabels, modelFamily, fieldLinks, onClose }: {
   help: FieldHelpV2;
   value: unknown;
   options?: string[];
   optionLabels?: Record<string, string>;
   modelFamily?: string;
+  onClose?: () => void;
+  fieldLinks?: ReadonlyMap<string, () => void>;
 }) {
   const choices = help.options?.filter((option) => !options || options.includes(option.value));
   const hasDetails = choices?.some((option) => option.detail);
@@ -85,7 +87,14 @@ export function TrainingFieldHelpContent({ help, value, options, optionLabels, m
       </details>}
       {!!help.relatedKeys?.length && <section className="training-field-help-related">
         <h3>相关参数</h3>
-        <ul>{help.relatedKeys.map((key) => <li key={key}>{FIELD_LABEL_ZH[key] || key} <code>{key}</code></li>)}</ul>
+        <ul>{help.relatedKeys.map((key) => <li key={key}>
+          {fieldLinks?.has(key) ? (
+            <button type="button" onClick={() => {
+              onClose?.();
+              fieldLinks.get(key)?.();
+            }}>{FIELD_LABEL_ZH[key] || key} <code>{key}</code></button>
+          ) : <>{FIELD_LABEL_ZH[key] || key} <code>{key}</code></>}
+        </li>)}</ul>
       </section>}
     </>
   );

@@ -19,11 +19,12 @@ type Props = {
   modelFamily: string;
   draft: TrainingDraft;
   unavailableReason?: string;
+  fieldLinks?: ReadonlyMap<string, () => void>;
   onClose: () => void;
 };
 
 export function TrainingFieldHelpDialog({
-  label, fieldKey, value, defaultValue, kind, options, optionLabels, modelFamily, draft, unavailableReason, onClose,
+  label, fieldKey, value, defaultValue, kind, options, optionLabels, modelFamily, draft, unavailableReason, fieldLinks, onClose,
 }: Props) {
   const help = resolveFieldHelp(fieldKey);
   const differsFromDefault = defaultValue !== undefined && !sameTrainingValue(
@@ -50,7 +51,7 @@ export function TrainingFieldHelpDialog({
         {unavailableReason && <dl className="training-field-help-unavailable"><dt>不可用原因</dt><dd>{unavailableReason}</dd></dl>}
         {help ? (
           <div className="training-field-help-content">
-            <TrainingFieldHelpContent help={help} value={value} options={options} optionLabels={optionLabels} modelFamily={modelFamily} />
+            <TrainingFieldHelpContent help={help} value={value} options={options} optionLabels={optionLabels} modelFamily={modelFamily} fieldLinks={fieldLinks} onClose={onClose} />
             {fieldKey === "blocks_to_swap" && <section className="training-field-help-section">
               <h3>实际模型结构</h3>
               <TrainingBlockInventory draft={draft} />

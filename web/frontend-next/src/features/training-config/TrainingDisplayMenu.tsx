@@ -13,6 +13,7 @@ const options = [
 const layoutOptions = [
   ["groups", "分组"],
   ["stream", "积木流"],
+  ["memory", "显存优化"],
 ] as const satisfies ReadonlyArray<readonly [TrainingEditorView, string]>;
 
 function useDisplayMenu() {
@@ -107,9 +108,7 @@ export function TrainingDisplayMenu({
         <LayoutGrid size={16} />
         <span>
           {view
-            ? view === "stream"
-              ? "积木流"
-              : "分组"
+            ? layoutOptions.find(([id]) => id === view)?.[1]
             : "说明显示"}
         </span>
         <ChevronDown size={14} />
