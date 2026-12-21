@@ -24,6 +24,7 @@ type Props = {
   onChange: (key: string, value: string | number | boolean) => void;
   method?: string;
   onEditPrompts?: () => void;
+  fieldLinks?: ReadonlyMap<string, () => void>;
   renderAfterField?: (field: TrainingFieldSpec, onHelp: (target: TrainingFieldSpec) => void) => ReactNode;
   subgrid?: boolean;
 };
@@ -38,6 +39,7 @@ export function TrainingFieldEditor({
   onChange,
   method = "lora",
   onEditPrompts,
+  fieldLinks,
   renderAfterField,
   subgrid = false,
 }: Props) {
@@ -166,7 +168,7 @@ export function TrainingFieldEditor({
       })}
     </div>
     {helpField && <Suspense fallback={<p role="status">正在加载字段说明</p>}>
-      <TrainingFieldHelpDialog label={helpField.label} fieldKey={helpField.key} value={draft[helpField.key]} defaultValue={helpField.defaultValue ?? (FORM_UI_DEFAULTS as Record<string, unknown>)[helpField.key]} kind={helpField.kind} options={availableFieldOptions(helpField, modelFamily, draft)} optionLabels={helpField.optionLabels} modelFamily={modelFamily} draft={draft} unavailableReason={fieldAvailability(helpField.key, draft, method).enabled ? undefined : fieldAvailability(helpField.key, draft, method).reason} onClose={() => setHelpField(null)} />
+      <TrainingFieldHelpDialog label={helpField.label} fieldKey={helpField.key} value={draft[helpField.key]} defaultValue={helpField.defaultValue ?? (FORM_UI_DEFAULTS as Record<string, unknown>)[helpField.key]} kind={helpField.kind} options={availableFieldOptions(helpField, modelFamily, draft)} optionLabels={helpField.optionLabels} modelFamily={modelFamily} draft={draft} unavailableReason={fieldAvailability(helpField.key, draft, method).enabled ? undefined : fieldAvailability(helpField.key, draft, method).reason} fieldLinks={fieldLinks} onClose={() => setHelpField(null)} />
     </Suspense>}
     </>
   );

@@ -1,12 +1,11 @@
 import { useLayoutEffect, useRef, useState } from "react";
 
-export type TrainingEditorView = "groups" | "stream";
+export type TrainingEditorView = "groups" | "stream" | "memory";
 export const TRAINING_EDITOR_VIEW_KEY = "dragon-next.training-editor-view.v1";
 export function readTrainingEditorView(): TrainingEditorView {
   try {
-    return localStorage.getItem(TRAINING_EDITOR_VIEW_KEY) === "stream"
-      ? "stream"
-      : "groups";
+    const saved = localStorage.getItem(TRAINING_EDITOR_VIEW_KEY);
+    return saved === "stream" || saved === "memory" ? saved : "groups";
   } catch {
     return "groups";
   }
@@ -45,7 +44,7 @@ export function useTrainingEditorView(
     const stage = field?.closest<HTMLElement>("[data-training-stage]")?.dataset
       .trainingStage;
     if (stage) setActiveStage(stage);
-    anchor.current = field
+    anchor.current = field && next !== "memory" && view !== "memory"
       ? {
           id: field.id,
           focused: editing ? (focused ?? undefined) : undefined,
@@ -54,6 +53,7 @@ export function useTrainingEditorView(
       : null;
     // Commit blur-only controls before any stage can unmount.
     focused?.blur();
+    if (root && (next === "memory" || view === "memory")) root.scrollTop = 0;
     setView(next);
     try {
       localStorage.setItem(TRAINING_EDITOR_VIEW_KEY, next);
