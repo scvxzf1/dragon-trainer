@@ -1238,27 +1238,17 @@ def _check_block_swap_disk_slab_compat(
         resolve_block_swap_disk_slab_dir,
     )
 
-    ring_raw = _get(config, "block_swap_disk_ring_size", None)
-    if ring_raw is not None and not (isinstance(ring_raw, str) and not str(ring_raw).strip()):
+    for key, normalize in (
+        ("block_swap_disk_ring_size", normalize_block_swap_disk_ring_size),
+        ("block_swap_disk_evict_page_cache", normalize_block_swap_disk_evict_page_cache),
+    ):
+        value = _get(config, key, None)
+        if value is None or (isinstance(value, str) and not value.strip()):
+            continue
         try:
-            normalize_block_swap_disk_ring_size(ring_raw)
+            normalize(value)
         except ValueError as exc:
-            out.error(
-                "invalid_block_swap_disk_ring_size",
-                "block_swap_disk_ring_size",
-                str(exc),
-            )
-
-    evict_raw = _get(config, "block_swap_disk_evict_page_cache", None)
-    if evict_raw is not None and not (isinstance(evict_raw, str) and not str(evict_raw).strip()):
-        try:
-            normalize_block_swap_disk_evict_page_cache(evict_raw)
-        except ValueError as exc:
-            out.error(
-                "invalid_block_swap_disk_evict_page_cache",
-                "block_swap_disk_evict_page_cache",
-                str(exc),
-            )
+            out.error(f"invalid_{key}", key, str(exc))
 
     try:
         disk_slab_dir = resolve_block_swap_disk_slab_dir(
@@ -1308,6 +1298,10 @@ def _check_block_swap_disk_slab_compat(
             "packed non-BF16 / int8 blocks automatically fall back to CPU RAM while uniform BF16 slabs offload to disk.",
         )
 
+    _warn_disk_slab_storage(out, config, disk_slab_dir)
+
+
+def _warn_disk_slab_storage(out: _CompatBuilder, config: Mapping[str, Any] | object, disk_slab_dir: str) -> None:
     if disk_slab_dir == "source":
         src_path = str(_get(config, "pretrained_model_name_or_path", "") or "").strip()
         if not src_path:

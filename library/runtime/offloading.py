@@ -1007,6 +1007,15 @@ class Offloader:
         target_dtypes = {dtype for _, (_, _, _, dtype) in slab_entries}
         if len(target_dtypes) != 1:
             return None
+        if not self._restore_slab_matches_jobs(cpu_slab, cpu_slab_plan, weight_swap_jobs):
+            return None
+        return self._cache_restore_views(
+            slot_id, cpu_slab, cpu_slab_plan, slab_entries, slab_numel, next(iter(target_dtypes))
+        )
+
+    @staticmethod
+    def _restore_slab_matches_jobs(cpu_slab, cpu_slab_plan, weight_swap_jobs) -> bool:
+        packed_int8 = isinstance(cpu_slab, Int8BlockSwapCpuSlab)
         if packed_int8:
             target_names = {
                 name
@@ -1015,7 +1024,7 @@ class Offloader:
                 and isinstance(target_master, Int8BlockSwapCpuMaster)
             }
             if target_names != set(cpu_slab.plan):
-                return None
+                return False
             for module_name, (_q_offset, numel, shape, _scale_offset, _rows) in cpu_slab.plan.items():
                 target_master = next(
                     (entry[2] for entry in weight_swap_jobs if entry[0] == module_name),
@@ -1026,15 +1035,15 @@ class Offloader:
                     or target_master.numel != numel
                     or target_master.shape != shape
                 ):
-                    return None
+                    return False
         else:
             job_names = {entry[0] for entry in weight_swap_jobs}
             if job_names != set(cpu_slab_plan):
-                return None
+                return False
             for module_name, _source_master, target_master, _source_dtype, target_dtype in weight_swap_jobs:
                 cpu_view = cpu_slab_plan.get(module_name)
                 if cpu_view is None:
-                    return None
+                    return False
                 _cpu_offset, cpu_numel, cpu_shape, cpu_dtype = cpu_view
                 expected_numel = (
                     target_master.numel
@@ -1046,9 +1055,12 @@ class Offloader:
                     or cpu_shape != tuple(int(dim) for dim in target_master.shape)
                     or cpu_dtype != target_dtype
                 ):
-                    return None
+                    return False
+        return True
+
+    def _cache_restore_views(self, slot_id, cpu_slab, cpu_slab_plan, slab_entries, slab_numel, slab_dtype):
+        packed_int8 = isinstance(cpu_slab, Int8BlockSwapCpuSlab)
         cached = self._swap_gpu_slab_cache.get(slot_id)
-        slab_dtype = next(iter(target_dtypes))
         plan_items = (
             tuple((name, (off, n, sh, dt)) for name, (off, n, sh, dt) in cpu_slab_plan.items())
             if not packed_int8
@@ -2327,7 +2339,7 @@ class ModelOffloader(Offloader):
             if getattr(self, "_disk_slab_store", None) is not None:
                 self._disk_slab_store.close()
         except Exception:
-            pass
+            logger.warning("Failed to close disk slabs while finalizing offloader", exc_info=True)
         if getattr(self, "supports_backward", False):
             for handle in self.remove_handles:
                 handle.remove()

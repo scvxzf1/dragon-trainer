@@ -398,40 +398,45 @@ class DiskSlabStore:
             self._closed = True
             cb = getattr(self, "_atexit_cb", None)
             self._atexit_cb = None
-            futures = list(self._inflight.values())
+            futures = list(self._inflight.items())
             self._inflight.clear()
         if cb is not None:
             try:
                 atexit.unregister(cb)
             except Exception:
-                pass
-        for fut in futures:
+                logger.warning("Failed to unregister disk slab cleanup", exc_info=True)
+        for block_idx, fut in futures:
             try:
                 fut.result()
             except Exception:
-                pass
-        self._executor.shutdown(wait=True)
-        for event in self._slot_events:
+                logger.warning("Disk slab prefetch failed for block %d during shutdown", block_idx, exc_info=True)
+        self._executor.shutdown(wait=False)
+        for slot, event in enumerate(self._slot_events):
             if event is not None:
-                event.synchronize()
+                try:
+                    event.synchronize()
+                except Exception:
+                    logger.warning("Could not synchronize disk slab slot %d during shutdown", slot, exc_info=True)
         if self._source is not None:
             try:
                 self._source.close()
             except Exception:
-                pass
+                logger.warning("Failed to close disk slab source %s", self._source.source_path, exc_info=True)
         if self._file is not None:
             try:
                 self._file.close()
             except Exception:
-                pass
+                logger.warning("Failed to close temporary slab %s", self.file_path, exc_info=True)
         self._ring_buffers.clear()
         self._slot_for_block.clear()
 
     def __del__(self) -> None:
+        if not hasattr(self, "_lock"):
+            return
         try:
             self.close()
         except Exception:
-            pass
+            logger.warning("Failed to finalize disk slab store", exc_info=True)
 
 
 def maybe_create_disk_slab_store(
