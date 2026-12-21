@@ -142,14 +142,14 @@ export const FIELD_HELP_PLAN_ZH = {
       '训练期只会读取预处理写好盘的多个变体；若预处理时没开启多变体或标注已修改，开启也不会自动重新打乱。',
     ],
     constraints: [
-      { text: 'MOSS-Image 不支持多变体缓存，需保持关闭。', families: ['moss_image'] },
+      { text: 'MOSS-Image 支持 Qwen3.5 预编码变体，启用后需重新预处理文本缓存。', families: ['moss_image'] },
     ],
     relatedKeys: ['keep_tokens', 'keep_tokens_separator', 'caption_source_mode'],
   },
   caption_tag_dropout_rate: {
     version: 2,
     summary: '预处理多变体中，每个非固定标签独立丢弃的概率（0–1；0.1 = 10%）。',
-    recommendation: '常用 0.1；想轻量正则用 0.05，强化标签顺序扰动可试 0.15–0.2。',
+    recommendation: 'MOSS-Image 开启多变体缓存后，可设置标签丢弃率。每种标签组合都会单独经过 Qwen3.5 编码。',
     examples: [
       { value: '0.1', label: '每个普通标签有 10% 概率从对应变体中移除' },
       { value: '0', label: '只打乱标签、不逐项丢弃' },
@@ -159,7 +159,8 @@ export const FIELD_HELP_PLAN_ZH = {
       'keep_tokens 和 keep_tokens_separator 固定的触发词不会被逐标签丢弃。',
     ],
     constraints: [
-      { text: '当前支持 Anima、Krea-2 与 Z-Image；Qwen Image 2.1 和 MOSS-Image 不支持非零值。', families: ['anima', 'krea2_raw', 'z_image', 'qwen_image_2_1', 'moss_image'] },
+      { text: 'MOSS-Image 非零标签丢弃率要求 use_shuffled_caption_variants=true。', families: ['moss_image'] },
+      { text: '当前支持 Anima、Krea-2、Z-Image 与 MOSS-Image；Qwen Image 2.1 不支持非零值。', families: ['anima', 'krea2_raw', 'z_image', 'qwen_image_2_1', 'moss_image'] },
     ],
     relatedKeys: ['use_shuffled_caption_variants', 'keep_tokens', 'keep_tokens_separator'],
   },

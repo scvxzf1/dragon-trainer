@@ -307,7 +307,7 @@ export function configFieldAvailability(key, context = {}) {
             torch_compile: false, compile_dynamic_seq: false, compile_seq_bands: false,
             gradient_checkpointing: true, use_vae_cache: true, use_text_cache: true,
             network_train_unet_only: true, weighted_captions: false, masked_loss: false,
-            use_shuffled_caption_variants: false, cache_llm_adapter_outputs: false,
+            cache_llm_adapter_outputs: false,
             auto_block_swap: false, selective_checkpoint: 'off',
         };
         if (Object.prototype.hasOwnProperty.call(fixed, key)) {

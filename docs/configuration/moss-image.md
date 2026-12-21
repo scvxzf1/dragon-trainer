@@ -36,6 +36,8 @@ moss_te_quantization = "auto"
 
 **验证范围（2026-12-19，SM 8.6 / PyTorch 2.12.0+CUDA 13.0）**：已使用真实 [Comfy-Org/MOSS-Image](https://huggingface.co/Comfy-Org/MOSS-Image) `qwen3.5_9b_w4a8_gptq.safetensors` 完成 GPU 编码与 `512×512` 8 步出图对比（对比本地 `MOSS-Image-TextEncoder-NF4`：`cos_mean=0.975494, cos_min=0.899768, mae=0.3135`，峰值显存 `5557 MiB`，冷启动编码 `6.16s`，`latent_std=0.8435` vs `0.8351`，像素 `mean_abs_diff=16.48`）；完整长训与 `qwen35_tokenizer` 端到端预处理仍建议按需复核。
 
+**验证范围（2026-12-18，L1）**：在 SM 8.6、PyTorch 2.12.0 + CUDA 13.0 上，使用全尺寸合成文本塔和 ComfyUI 分词器运行 `scripts.moss_image.preprocess_te_cache`（BF16，长度上限 128）。多变体缓存写入成功，三份状态长度为 `[14, 14, 12]`；训练缓存策略成功读回选中的变体，第二次预处理复用缓存。修正嵌入逆旋转的矩阵布局后，长度 1、13、32、129、512 的随机输入在嵌入与线性层上均与 Comfy Kitchen 0.2.43 eager 逐元素一致。该检查不代表已验证完整官方权重或出图质量。
+
 ### DiT 与缓存隔离
 
 DiT 支持 `mixed_precision="bf16"`、`"fp16"` 或 `"no"`（FP32）。使用 FP16 + AMP 时设置：
@@ -82,7 +84,7 @@ MOSS 的 WebUI `image-test` 在线交互尚未完成端到端正式验收。
 配置预检（`library/training/moss_compat.py`）明确拒绝 compile、DiT NF4、其他 adapter、
 选择性/卸载 checkpoint、自适应精度、AUTO block swap、weighted caption、TE 训练和高级损失。
 训练只接受 L2 flow loss、`timestep_sampling="uniform"`、`weighting_scheme="none"`。
-caption dropout 在顶层、general、dataset 和 subset 都必须为 0。
+整条 caption 随机丢弃率 `caption_dropout_rate` 在顶层、general、dataset 和 subset 都必须为 0。MOSS 支持预编码多变体，每种标签组合分别通过 Qwen3.5 编码，并保留各自真实长度。默认关闭多变体和标签丢弃。启用 `use_shuffled_caption_variants=true` 后，预处理默认生成 4 种 caption 组合；可将 `caption_tag_dropout_rate` 设为 0..1，且可用 `CAPTION_SHUFFLE_VARIANTS` 调整变体总数。训练按共享策略以 20% 概率保留原始 caption，以 80% 概率抽取其余变体。启用、修改变体数或丢弃率后重新运行文本缓存预处理。
 对于流水线并行（`pipeline_parallel`）：MOSS 已发布实验性双卡 1F1B `pipeline_parallel`
 runtime 并接线专用训练会话（仅限 `PP=2` / `1F1B` / `FP16` / plain LoRA / 完整磁盘缓存，
 且与 `blocks_to_swap > 0`、compile 等互斥；其余未接线形状仍由门禁具名拒绝），详见
@@ -107,7 +109,7 @@ runtime 并接线专用训练会话（仅限 `PP=2` / `1F1B` / `FP16` / plain Lo
 | 缓存开关 | `use_text_cache = true` 且 `use_vae_cache = true`（完整磁盘缓存） |
 | 损失与采样 | `loss_type = "l2"`、`timestep_sampling = "uniform"`、`weighting_scheme = "none"`、`discrete_flow_shift = 1`、`p2_gamma = 0` |
 | Adapter | 仅 `networks.lora_anima` plain LoRA；`network_train_unet_only = true`、`router_source = "none"` |
-| Caption | `caption_dropout_rate` / `caption_tag_dropout_rate` 在顶层、general、dataset、subset 全为 `0`；不支持 weighted captions 或 caption shuffle |
+| Caption | `caption_dropout_rate` 全配置层为 `0`；weighted captions 不支持。可选预编码标签变体需启用 `use_shuffled_caption_variants` |
 | `pipeline_parallel` | 实验性放行 `PP=2` / `1F1B` / `FP16` / plain LoRA / 完整缓存（与 `blocks_to_swap > 0` 互斥） |
 
 通用 CLI 执行序列模板：
@@ -127,10 +129,8 @@ runtime 并接线专用训练会话（仅限 `PP=2` / `1F1B` / `FP16` / plain Lo
 
 ## 独立 CLI 推理的文本编码器放置
 
-独立 CLI 使用 `--moss_te_quantization {nf4,bf16}`（默认 `nf4`）选择文本编码器量化。
-NF4 模式会把 TE stage 放到当前 CUDA 推理设备，并在文本编码结束后释放，再加载 DiT；
-`--text_encoder_cpu` 或 `--device cpu` 与 NF4 组合会在启动前 fail-closed。CPU 推理必须
-显式同时使用 `--moss_te_quantization bf16` 与 BF16 文本编码器精度：
+独立 CLI 使用 `--moss_te_quantization {nf4,bf16,auto}`（默认 `nf4`），ComfyUI W4A8 单文件填入 `--text_encoder`，推荐用 CUDA。在线 NF4 量化要求 CUDA，在文本编码结束后释放，再加载 DiT；
+`--text_encoder_cpu` 或 `--device cpu` 与在线 NF4 组合会在启动前报错。使用原始 BF16 权重进行 CPU 推理时可这样指定精度：
 
 ```bash
 python inference.py --model_family moss_image \
@@ -143,7 +143,7 @@ python inference.py --model_family moss_image \
     --save_path output/tests
 ```
 
-该路径不会把 NF4 静默降级为 BF16；需要 CPU 推理时必须显式选择 BF16。
+该路径不会把 NF4 静默降级为 BF16。
 
 ## 分辨率 / token 预算档位
 

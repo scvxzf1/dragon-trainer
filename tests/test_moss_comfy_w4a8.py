@@ -24,6 +24,8 @@ from library.models.moss_image.comfy_w4a8 import (
 from library.models.moss_image.plugin import PLUGIN
 from library.models.moss_image.strategy import MossImageTextCache
 from library.models.moss_image.text_encoder_runtime import load_moss_text_encoder
+from library.preprocess.caption_cache_settings import resolve_caption_cache_settings
+from library.training.compat_matrix import check_training_compat
 from web.services.config.cache_audit import audit_dataset_row_caches
 
 
@@ -164,3 +166,176 @@ def test_comfy_cache_shared_by_preprocess_training_and_audit(tmp_path):
         tmp_path, active_family="moss_image", moss_te_quantization="w4a8"
     )
     assert audit["by_status"]["valid_active"]["count"] == 1
+
+
+def test_moss_no_implicit_caption_variants_or_tag_dropout():
+    config = {"model_family": "moss_image"}
+    assert resolve_caption_cache_settings(config, {}) == (0, 0.0)
+    assert resolve_caption_cache_settings(
+        {**config, "use_shuffled_caption_variants": True}, {}
+    ) == (4, 0.0)
+    assert resolve_caption_cache_settings({"model_family": "anima"}, {}) == (4, 0.1)
+    assert resolve_caption_cache_settings(
+        config, {"CAPTION_TAG_DROPOUT_RATE": "0.2"}
+    ) == (0, 0.2)
+    report = check_training_compat(
+        {
+            **config,
+            "use_shuffled_caption_variants": True,
+            "caption_tag_dropout_rate": 0.1,
+        }
+    )
+    assert not any(
+        issue.code == "moss_image_caption_tag_dropout_rate" for issue in report.errors
+    )
+    report = check_training_compat({**config, "caption_tag_dropout_rate": 0.1})
+    assert any(
+        issue.code == "moss_image_caption_tag_dropout_variants"
+        for issue in report.errors
+    )
+    report = check_training_compat(
+        {
+            **config,
+            "datasets": [
+                {
+                    "subsets": [
+                        {"caption_tag_dropout_rate": 0.1},
+                    ]
+                }
+            ],
+        }
+    )
+    assert any(
+        issue.code == "moss_image_caption_tag_dropout_variants"
+        for issue in report.errors
+    )
+
+
+def test_moss_variants_encode_and_cache_each_real_sequence_length(
+    tmp_path, monkeypatch
+):
+    cache = MossImageTextCache(True, 1, False, use_shuffled_caption_variants=True)
+    info = SimpleNamespace(
+        caption="pristine",
+        caption_variants=["pristine", "short", "medium"],
+        cache_caption_variants=True,
+        caption_shuffle_variants=3,
+        caption_tag_dropout_rate=0.25,
+        caption_dropout_rate=0,
+        text_encoder_outputs_npz=str(tmp_path / "variant.safetensors"),
+        keep_tokens_separator="",
+    )
+
+    class Tokenizer:
+        def tokenize(self, captions):
+            lengths = [len(caption) for caption in captions]
+            tokens = torch.zeros((len(captions), max(lengths)), dtype=torch.long)
+            mask = torch.zeros_like(tokens, dtype=torch.bool)
+            for row, length in enumerate(lengths):
+                tokens[row, :length] = row + 1
+                mask[row, :length] = True
+            return [tokens, mask]
+
+    class Encoder:
+        def encode_tokens(self, _tokenizer, _models, tokens):
+            ids, mask = tokens
+            hidden = ids[..., None].expand(-1, -1, 4096).to(torch.bfloat16)
+            return hidden, mask
+
+    monkeypatch.setattr(cache, "_select_variant_index", lambda count, **_kwargs: 1)
+    cache.cache_batch_outputs(
+        Tokenizer(), [SimpleNamespace(quantization="nf4")], Encoder(), [info]
+    )
+    with safe_open(info.text_encoder_outputs_npz, framework="pt") as handle:
+        assert int(handle.get_tensor("num_variants")) == 3
+        assert handle.get_slice("hiddens_v0").get_shape() == [8, 4096]
+        assert handle.get_slice("hiddens_v1").get_shape() == [5, 4096]
+        assert handle.get_slice("hiddens_v2").get_shape() == [6, 4096]
+    assert cache.is_disk_cached_outputs_expected(
+        info.text_encoder_outputs_npz,
+        expected_num_variants=3,
+        expected_caption_shuffle_variants=3,
+        expected_caption_tag_dropout_rate=0.25,
+    )
+    assert not cache.is_disk_cached_outputs_expected(
+        info.text_encoder_outputs_npz,
+        expected_num_variants=4,
+    )
+    assert cache.load_outputs_npz(info.text_encoder_outputs_npz)[0].shape == (5, 4096)
+
+
+def test_moss_compat_zh_messages_match_error_codes():
+    from web.services.config.compat_messages_zh import STATIC_COMPAT_MESSAGES_ZH
+
+    assert "0" in STATIC_COMPAT_MESSAGES_ZH["moss_image_caption_tag_dropout_rate"]
+    assert "1" in STATIC_COMPAT_MESSAGES_ZH["moss_image_caption_tag_dropout_rate"]
+    assert (
+        "use_shuffled_caption_variants"
+        not in STATIC_COMPAT_MESSAGES_ZH["moss_image_caption_tag_dropout_rate"]
+    )
+    assert (
+        "use_shuffled_caption_variants"
+        in STATIC_COMPAT_MESSAGES_ZH["moss_image_caption_tag_dropout_variants"]
+    )
+
+
+def test_moss_run_task_preserves_explicit_zero_overrides(monkeypatch):
+    from scripts.moss_image import preprocess_te_cache
+    from scripts.tasks import preprocess as tasks
+
+    captured = []
+    monkeypatch.setenv("CAPTION_SHUFFLE_VARIANTS", "4")
+    monkeypatch.setenv("CAPTION_TAG_DROPOUT_RATE", "0.2")
+    monkeypatch.setattr(tasks, "_path_overrides_value", lambda: {})
+    monkeypatch.setattr(tasks, "_resolve_lowres_filter", lambda extra: ([], extra))
+    monkeypatch.setattr(tasks, "_text_cache_dir_for_row", lambda _row: "/tmp/cache")
+    monkeypatch.setattr(tasks, "_keep_tokens_args_for_row", lambda _row: [])
+    monkeypatch.setattr(tasks, "_caption_source_args", lambda *_args: [])
+    monkeypatch.setattr(tasks, "_caption_extension_args_for_row", lambda _row: [])
+    monkeypatch.setattr(tasks, "_recursive_args", lambda _row: [])
+    monkeypatch.setattr(tasks, "_path_pattern_args", lambda _row: [])
+    monkeypatch.setattr(tasks, "_reuse_overwrite_args", lambda _row, kind=None: [])
+    monkeypatch.setattr(tasks, "run", captured.append)
+
+    preprocess_te_cache.run_task({}, [], shuffle_variants=0, tag_dropout_rate=0.0)
+    cmd = captured[0]
+    assert cmd[cmd.index("--caption_shuffle_variants") + 1] == "0"
+    assert cmd[cmd.index("--caption_tag_dropout_rate") + 1] == "0.0"
+
+
+def test_moss_single_variant_cache_checks_variant_expectations(tmp_path):
+    cache = MossImageTextCache(True, 1, False)
+    path = tmp_path / "single.safetensors"
+    save_file(
+        {
+            "hiddens": torch.ones(2, 4096, dtype=torch.bfloat16),
+            "mask": torch.ones(2, dtype=torch.bool),
+            "caption_dropout_rate": torch.tensor(0.0),
+        },
+        path,
+        metadata=text_cache_metadata("nf4"),
+    )
+    assert cache.is_disk_cached_outputs_expected(
+        path,
+        expected_num_variants=0,
+        expected_caption_shuffle_variants=0,
+        expected_caption_tag_dropout_rate=0.1,
+    )
+    assert cache.is_disk_cached_outputs_expected(
+        path,
+        expected_caption_shuffle_variants=0,
+        expected_caption_tag_dropout_rate=0.0,
+        expected_multi_source=False,
+    )
+    assert not cache.is_disk_cached_outputs_expected(
+        path,
+        expected_caption_shuffle_variants=4,
+    )
+    assert not cache.is_disk_cached_outputs_expected(
+        path,
+        expected_caption_tag_dropout_rate=0.1,
+    )
+    assert not cache.is_disk_cached_outputs_expected(
+        path,
+        expected_multi_source=True,
+    )

@@ -6,13 +6,18 @@ from __future__ import annotations
 import argparse
 import logging
 import os
+import sys
 from pathlib import Path
 
 import torch
 
-from library.log import setup_logging
-from library.preprocess.adaptive_batch import batch_size_arg
-from scripts.krea2.preprocess_te_cache import _cache_items, _iter_caption_sources
+_REPO_ROOT = str(Path(__file__).resolve().parents[2])
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+from library.log import setup_logging  # noqa: E402
+from library.preprocess.adaptive_batch import batch_size_arg  # noqa: E402
+from scripts.krea2.preprocess_te_cache import _cache_items, _iter_caption_sources  # noqa: E402
 
 logger = logging.getLogger(__name__)
 
@@ -22,10 +27,16 @@ def run_task(row, extra, shuffle_variants=None, tag_dropout_rate=None):
     from scripts.tasks import preprocess as tasks
     from library.models.moss_image.cache_policy import validate_quantization
 
-    shuffle = shuffle_variants or os.environ.get("CAPTION_SHUFFLE_VARIANTS", "0")
-    dropout = tag_dropout_rate or os.environ.get("CAPTION_TAG_DROPOUT_RATE", "0")
-    if int(shuffle) or float(dropout):
-        raise ValueError("MOSS caption variants and tag dropout are unsupported")
+    shuffle = str(
+        os.environ.get("CAPTION_SHUFFLE_VARIANTS", "0")
+        if shuffle_variants is None
+        else shuffle_variants
+    )
+    dropout = str(
+        os.environ.get("CAPTION_TAG_DROPOUT_RATE", "0")
+        if tag_dropout_rate is None
+        else tag_dropout_rate
+    )
     quantization = validate_quantization(
         tasks._path_overrides_value().get("moss_te_quantization", "nf4")
     )
@@ -83,8 +94,10 @@ def main() -> None:
         parser.error("MOSS text caching requires --batch_size 1 (auto resolves to 1)")
     if args.keep_tokens < 0:
         parser.error("--keep_tokens must be >= 0")
-    if args.caption_shuffle_variants or args.caption_tag_dropout_rate:
-        parser.error("MOSS caption variants and tag dropout are unsupported")
+    if args.caption_shuffle_variants < 0:
+        parser.error("--caption_shuffle_variants must be >= 0")
+    if not 0 <= args.caption_tag_dropout_rate <= 1:
+        parser.error("--caption_tag_dropout_rate must be between 0 and 1")
 
     from library.models.moss_image.strategy import (
         MossImageTextCache, MossImageTextEncodingStrategy, MossImageTokenizeStrategy,
@@ -97,8 +110,6 @@ def main() -> None:
         min_pixels=max(0, args.min_pixels), prefer_json_caption=args.prefer_json_caption,
         caption_source_mode=args.caption_source_mode, caption_extension=args.caption_extension,
     ))
-    if any(len(source.caption_texts()) > 1 for _, source in items):
-        parser.error("MOSS multiple-caption variants are unsupported")
     from library.models.moss_image.cache_policy import resolve_text_token_cap
 
     token_cap = resolve_text_token_cap(args.max_token_length)
@@ -113,7 +124,8 @@ def main() -> None:
     try:
         written, skipped = _cache_items(
             items, data_dir=data_dir, cache_dir=cache_dir, batch_size=1,
-            caption_shuffle_variants=0, caption_tag_dropout_rate=0,
+            caption_shuffle_variants=args.caption_shuffle_variants,
+            caption_tag_dropout_rate=args.caption_tag_dropout_rate,
             overwrite=args.overwrite, keep_tokens=args.keep_tokens,
             keep_tokens_separator=args.keep_tokens_separator, caching_strategy=caching,
             tokenize_strategy=tokenizer, encoding_strategy=MossImageTextEncodingStrategy(),

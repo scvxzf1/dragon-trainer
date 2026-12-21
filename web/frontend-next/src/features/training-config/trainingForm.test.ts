@@ -70,6 +70,16 @@ function diffFieldManifests(
 }
 
 describe("training config form domain", () => {
+  it("defaults MOSS tag dropout to zero without hiding an explicit value", () => {
+    const key = "caption_tag_dropout_rate";
+    const draft = { model_family: "moss_image", [key]: 0.2 };
+    expect(displayConfigValue(key, draft)).toBe(0.2);
+    expect(displayConfigValue(key, { model_family: "moss" })).toBe(0);
+    expect(displayConfigValue(key, { model_family: "anima" })).toBe(0.1);
+    const fields = fieldsForConfig(draft).filter((field) => field.key === key);
+    expect(restoreKnownFormDefaults(draft, fields, new Set([key]))[key]).toBe(0);
+  });
+
   it("constrains AUTO block swap VRAM reserve to the supported percentage range", () => {
     expect(
       TRAINING_FIELDS.find(

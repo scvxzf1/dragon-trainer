@@ -10,6 +10,10 @@ function networkArgMap(config) {
 }
 
 export function displayConfigValue(key, config) {
+    if (key === 'caption_tag_dropout_rate' && ['moss', 'moss_image', 'moss-image'].includes(config?.model_family)
+        && !normalizeBooleanConfigValue('use_shuffled_caption_variants', config?.use_shuffled_caption_variants)) {
+        return config[key] ?? 0;
+    }
     if (key === 'sample_vae_decode') return config?.sample_vae_decode ?? config?.qwen_sample_vae_decode ?? FORM_UI_DEFAULTS.sample_vae_decode;
     if (key === 'lora_adapter_kind') return loraAdapterKindFromConfig(config);
     if (key === 'precision_preference') return precisionPreferenceFromConfig(config);

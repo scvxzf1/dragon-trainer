@@ -271,6 +271,13 @@ STATIC_COMPAT_MESSAGES_ZH: dict[str, str] = {
         "Z-Image 暂不支持 caption_dropout_rate > 0（含子集配置），请设为 0。"
     ),
     # MOSS-Image codes
+    "moss_image_caption_tag_dropout_rate": (
+        "MOSS-Image 的 caption_tag_dropout_rate（含数据集与子集配置）必须在 0 到 1 之间。"
+    ),
+    "moss_image_caption_tag_dropout_variants": (
+        "MOSS-Image 非零标签丢弃率要求启用 use_shuffled_caption_variants，"
+        "以便为每种标签组合预编码文本缓存。"
+    ),
     "moss_image_base_compute": (
         "MOSS-Image 的底模计算仅支持 bf16 和实验性 w8a8_jetfire，不支持 DiT NF4 或 ConvRot。"
         "文本编码器量化由 moss_te_quantization 单独控制。"

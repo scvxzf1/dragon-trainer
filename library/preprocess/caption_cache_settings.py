@@ -17,18 +17,24 @@ def resolve_caption_cache_settings(
     """Resolve env > config > historical defaults for TE variant generation."""
     config = config or {}
     environ = os.environ if environ is None else environ
+    moss = str(config.get("model_family", "")).strip().lower().replace("-", "_") in {"moss", "moss_image"}
+    default_variants = (
+        DEFAULT_CAPTION_SHUFFLE_VARIANTS
+        if not moss or config.get("use_shuffled_caption_variants", False)
+        else 0
+    )
 
     variants_raw = environ.get("CAPTION_SHUFFLE_VARIANTS")
     if variants_raw is None or not str(variants_raw).strip():
         variants_raw = config.get(
             "caption_shuffle_variants",
-            DEFAULT_CAPTION_SHUFFLE_VARIANTS,
+            default_variants,
         )
     tag_rate_raw = environ.get("CAPTION_TAG_DROPOUT_RATE")
     if tag_rate_raw is None or not str(tag_rate_raw).strip():
         tag_rate_raw = config.get(
             "caption_tag_dropout_rate",
-            DEFAULT_CAPTION_TAG_DROPOUT_RATE,
+            0.0 if moss else DEFAULT_CAPTION_TAG_DROPOUT_RATE,
         )
 
     try:

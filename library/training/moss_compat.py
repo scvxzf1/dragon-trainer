@@ -97,7 +97,7 @@ def check_moss_training_contract(out, config):
         "torch_compile", "compile_dynamic_seq", "compile_seq_bands",
         "cpu_offload_checkpointing", "unsloth_offload_checkpointing", "auto_block_swap",
         "network_train_text_encoder_only", "train_llm_adapter", "weighted_captions",
-        "use_shuffled_caption_variants", "cache_llm_adapter_outputs", "xformers", "mem_eff_attn",
+        "cache_llm_adapter_outputs", "xformers", "mem_eff_attn",
         "use_ip_adapter", "use_easycontrol", "use_byg", "use_lokr", "use_loha", "use_glora",
         "use_vera", "use_ortho", "use_chimera_hydra", "use_timestep_mask", "add_reft",
         "use_moe_style", "route_per_layer", "dora_wd", "train_adaln", "masked_loss",
@@ -167,8 +167,15 @@ def check_moss_training_contract(out, config):
     reject("gradient_checkpointing", swap > 0 and not _enabled(_get(config, "gradient_checkpointing", True)),
            "requires gradient_checkpointing=true when blocks_to_swap is enabled.")
     rows = list(_dataset_rows(config))
-    for key in ("caption_dropout_rate", "caption_tag_dropout_rate", "caption_dropout_every_n_epochs"):
+    for key in ("caption_dropout_rate", "caption_dropout_every_n_epochs"):
         reject(key, _number(_get(config, key)) != 0 or
                any(_number(row.get(key)) != 0 for row in rows), f"requires {key}=0 at every dataset level.")
+    tag_dropouts = [_number(_get(config, "caption_tag_dropout_rate"))]
+    tag_dropouts.extend(_number(row.get("caption_tag_dropout_rate")) for row in rows)
+    reject("caption_tag_dropout_rate", any(not 0 <= rate <= 1 for rate in tag_dropouts),
+           "requires caption_tag_dropout_rate between 0 and 1 at every dataset level.")
+    reject("caption_tag_dropout_variants", any(rate > 0 for rate in tag_dropouts)
+           and not _enabled(_get(config, "use_shuffled_caption_variants")),
+           "requires use_shuffled_caption_variants=true when tag dropout is nonzero.")
     for key in ("weighted_captions", "shuffle_caption"):
         reject(key, any(_enabled(row.get(key)) for row in rows), f"does not support dataset {key}.")

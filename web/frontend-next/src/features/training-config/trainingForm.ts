@@ -439,7 +439,9 @@ export function restoreKnownFormDefaults(
     fields
       .filter((field) => editableKeys.has(field.key) && Object.hasOwn(defaults, field.key))
       .map((field) => {
-        const value = defaults[field.key];
+        const value = field.key === "caption_tag_dropout_rate"
+          ? displayConfigValue(field.key, { model_family: draft.model_family })
+          : defaults[field.key];
         return [
           field.key,
           field.kind === "json" ? JSON.stringify(value, null, 2) : value,

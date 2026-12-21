@@ -33,6 +33,7 @@ use_text_cache = true
 cache_llm_adapter_outputs = false
 max_token_length = 4096
 caption_dropout_rate = 0.0
+caption_tag_dropout_rate = 0.0
 use_shuffled_caption_variants = false
 weighted_captions = false
 masked_loss = false
