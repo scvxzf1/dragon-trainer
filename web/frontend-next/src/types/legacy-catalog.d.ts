@@ -82,10 +82,12 @@ declare module "*domain/model-family.js" {
   export function isKrea2ModelFamily(value: unknown): boolean;
   export function modelFamilyCapability(value: unknown): {
     name: string;
+    display_name?: string;
     plain_lora_only?: boolean;
     supports_method_adapters?: boolean;
     supported_network_specs?: string[] | null;
     ui_constraints?: {
+      torch_compile?: boolean;
       compile_dynamic_seq?: boolean;
       [key: string]: unknown;
     };

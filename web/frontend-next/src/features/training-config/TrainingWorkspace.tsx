@@ -180,7 +180,12 @@ export function TrainingWorkspace() {
                   });
                 }}
               />
-              <TrainingEditor state={state} view={editorView.view} onViewChange={editorView.changeView} />
+              <TrainingEditor
+                state={state}
+                view={editorView.view}
+                onViewChange={editorView.changeView}
+                onOpenVramPlanner={() => setToolModal("vram")}
+              />
             </TrainingWorkspaceLayout>
           </>
         )}

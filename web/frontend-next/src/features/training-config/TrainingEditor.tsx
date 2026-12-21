@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Search, X } from "lucide-react";
+import { ArrowLeft, Search, X, Zap } from "lucide-react";
 import { TrainingDisplayMenu } from "./TrainingDisplayMenu";
 import { TrainingStageNav } from "./TrainingStageNav";
 import { TrainingModelPicker } from "./TrainingExtras";
@@ -20,12 +20,15 @@ export function TrainingEditor({
   state,
   view = "groups",
   onViewChange,
+  onOpenVramPlanner,
 }: {
   state: ReturnType<typeof useTrainingWorkspace>;
   view?: TrainingEditorView;
   onViewChange?: (next: TrainingEditorView) => void;
+  onOpenVramPlanner?: () => void;
 }) {
   const [presetUndo, setPresetUndo] = useState<PresetUndo | null>(null);
+  const [memoryJump, setMemoryJump] = useState<{ groupId: string; seq: number } | null>(null);
   const {
     context,
     selectedFile,
@@ -65,22 +68,53 @@ export function TrainingEditor({
       <div className="training-editor-topbar" data-guide="training-stages">
         {view === "memory" ? (
           <nav className="training-stage-nav" aria-label="显存优化导航">
-            <button type="button" onClick={() => onViewChange?.("groups")}>返回分组</button>
-            <button type="button" onClick={() => document.getElementById("memory-presets")?.scrollIntoView({ block: "start" })}>组合预设</button>
-            <select aria-label="定位优化分组" value="" onChange={(event) => {
-              document.getElementById(event.target.value)?.scrollIntoView({ block: "start" });
-            }}>
-              <option value="" disabled>跳转分组</option>
-              {memoryGroups(displayed).map(({ id, title }) => <option key={id} value={"memory-" + id}>{title}</option>)}
-            </select>
+            <button
+              type="button"
+              className="training-memory-nav-return"
+              onClick={() => onViewChange?.("groups")}
+            >
+              <ArrowLeft size={13} aria-hidden="true" />
+              <span>返回常规配置</span>
+            </button>
+            <span className="training-memory-nav-divider" aria-hidden="true" />
+            <button
+              type="button"
+              onClick={() => document.getElementById("memory-presets")?.scrollIntoView({ block: "start", behavior: "smooth" })}
+            >
+              组合方案
+            </button>
+            {memoryGroups(displayed)
+              .filter((group) => group.tier === "core")
+              .map(({ id, title }) => (
+                <button
+                  type="button"
+                  key={id}
+                  onClick={() => setMemoryJump((prev) => ({ groupId: id, seq: (prev?.seq ?? 0) + 1 }))}
+                >
+                  {title}
+                </button>
+              ))}
           </nav>
-        ) : <TrainingStageNav
-          view={view}
-          activeStage={activeStage}
-          onSelect={selectStage}
-          filtered={Boolean(fieldSearch || fieldView !== "applicable")}
-          fields={visibleFields}
-        />}
+        ) : (
+          <TrainingStageNav
+            view={view}
+            activeStage={activeStage}
+            onSelect={selectStage}
+            filtered={Boolean(fieldSearch || fieldView !== "applicable")}
+            fields={visibleFields}
+            extra={onViewChange ? (
+              <button
+                type="button"
+                className="training-memory-entry-tab"
+                title="集中调整底模量化、重算、块交换与组合方案"
+                onClick={() => onViewChange("memory")}
+              >
+                <Zap size={13} aria-hidden="true" />
+                <span>显存优化</span>
+              </button>
+            ) : undefined}
+          />
+        )}
         <div className="training-field-search">
           <div className="training-search-input-wrap">
             <Search size={14} aria-hidden="true" />
@@ -124,7 +158,9 @@ export function TrainingEditor({
             state={state}
             fields={displayed}
             defaults={defaults}
-            maxSwap={inventory?.max_swap}
+            inventory={inventory}
+            jumpRequest={memoryJump}
+            onOpenVramPlanner={onOpenVramPlanner}
             undo={presetUndo?.baseline === baseline && presetUndo.before.model_family === draft.model_family
               && presetUndo.before.pretrained_model_name_or_path === draft.pretrained_model_name_or_path ? presetUndo : null}
             onUndoChange={setPresetUndo}
