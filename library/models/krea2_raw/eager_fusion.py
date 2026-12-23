@@ -21,19 +21,24 @@ def _plain(module, expected):
 
 
 def _eligible_activations(block):
-    attn, mlp = block.attn, block.mlp
     return (
         not getattr(block, "fp32_residual", False)
         and not hasattr(block, "_krea_compile_base_forward")
-        and not any(getattr(owner, "_jetfire_fused_enabled", False) for owner in (block, attn, mlp))
+    )
+
+
+def _any_jetfire(modules):
+    return any(
+        getattr(target, "_jetfire_fused_enabled", False)
+        or hasattr(target, "_jetfire_base_forward")
+        for target in modules
     )
 
 
 def _eligible_pack(owner, names):
     layers = tuple(getattr(owner, name) for name in names)
     return (
-        not any(hasattr(target, marker) for target in (owner, *layers)
-                for marker in ("_jetfire_fused_enabled", "_jetfire_base_forward"))
+        not _any_jetfire((owner, *layers))
         and all(type(layer) is nn.Linear and not layer.weight.requires_grad
                 and (layer.bias is None or not layer.bias.requires_grad) for layer in layers)
     )
@@ -79,7 +84,14 @@ class _Fusion:
         )
 
     def mlp_chunk(self, mlp, hidden):
-        gate, up = self.gate_up(hidden) if self.gate_up is not None else (mlp.gate(hidden), mlp.up(hidden))
+        if self.gate_up is not None:
+            gate, up = self.gate_up(hidden)
+        elif _any_jetfire((mlp.gate, mlp.up)):
+            from library.quantization.jetfire_fused_wiring import project_shared_input
+
+            gate, up = project_shared_input((mlp.gate, mlp.up), hidden)
+        else:
+            gate, up = mlp.gate(hidden), mlp.up(hidden)
         return mlp.down(ops.fused_swiglu(gate, up) if self.act else F.silu(gate) * up)
 
 

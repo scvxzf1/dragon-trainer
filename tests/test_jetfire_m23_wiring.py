@@ -307,6 +307,21 @@ def test_bootstrap_default_remains_noop():
     assert model.blocks[0].attn.weight is weight and weight.requires_grad
 
 
+def test_bootstrap_rejects_unsupported_family_loudly(monkeypatch):
+    from library.models import family_registry
+
+    spec = MODEL_FAMILY_REGISTRY["anima"]
+    fake_quant = SimpleNamespace(runtime_base_compute=frozenset({"bf16"}))
+    fake_spec = SimpleNamespace(name="fake_no_jetfire", quantization=fake_quant)
+    monkeypatch.setattr(family_registry, "get_model_family_spec", lambda _name: fake_spec)
+    with pytest.raises(ValueError, match="w8a8_jetfire is not supported"):
+        TrainingBootstrap.maybe_apply_jetfire_base(
+            SimpleNamespace(base_compute="w8a8_jetfire", model_family="anima"),
+            nn.Module(),
+            unet=ToyDiT(),
+        )
+
+
 @pytest.mark.parametrize("family", list(MODEL_FAMILY_REGISTRY))
 def test_bootstrap_applies_jetfire_on_cpu(caplog, family):
     model = ToyDiT()

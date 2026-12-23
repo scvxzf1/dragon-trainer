@@ -31,6 +31,13 @@ def _module_dtype(module):
     return getattr(module, "compute_dtype", None) or module.weight.dtype
 
 
+def _has_jetfire_projection(modules) -> bool:
+    return any(
+        hasattr(module, "_jetfire_base_forward") or hasattr(module, "forward_prequantized")
+        for module in modules
+    )
+
+
 class _RMSNorm(nn.Module):
     def __init__(self, dim):
         super().__init__()
@@ -163,7 +170,13 @@ class _TextBlock(nn.Module):
         k = self.k_norm(k.unflatten(-1, (self.heads, -1))).flatten(2)
         x = x + self.proj(_attention(q, k, v, rope, self.heads))
         y = self.norm2(x)
-        return x + self.ffn_down(_situ(self.ffn_up(y), self.ffn_gate(y)))
+        ffn_pair = (self.ffn_up, self.ffn_gate)
+        if _has_jetfire_projection(ffn_pair):
+            from library.quantization.jetfire_fused_wiring import project_shared_input
+            up, gate = project_shared_input(ffn_pair, y)
+        else:
+            up, gate = self.ffn_up(y), self.ffn_gate(y)
+        return x + self.ffn_down(_situ(up, gate))
 
 
 class _TextProjection(nn.Module):
@@ -202,6 +215,7 @@ class _Block(nn.Module):
         """Share frozen packed storage with the original, state-dict-visible projections."""
         linears = tuple(self.proj[name] for name in ("q", "k", "v"))
         if any(type(layer) is not nn.Linear or layer.bias is not None or layer.weight.requires_grad
+               or layer.weight.is_meta or hasattr(layer, "_jetfire_base_forward")
                for layer in linears):
             return None
         try:
@@ -253,21 +267,26 @@ class _Block(nn.Module):
         return self(x, rope, modulation, spans=spans)
 
     def _qkv(self, y):
-        if isinstance(y, tuple):
-            from library.quantization.jetfire_fused_wiring import project
-            q, k, v = (project(self.proj[name], y) for name in ("q", "k", "v"))
+        projections = (self.proj["q"], self.proj["k"], self.proj["v"])
+        if isinstance(y, tuple) or _has_jetfire_projection(projections):
+            from library.quantization.jetfire_fused_wiring import project_shared_input
+            q, k, v = project_shared_input(projections, y)
         else:
             packed = None
             if self._allow_qkv_pack and not getattr(self, "_jetfire_fused_enabled", False) and pack_fusion_enabled():
                 packed = self._packed_qkv()
-            q, k, v = packed(y) if packed is not None else (self.proj[name](y) for name in ("q", "k", "v"))
+            q, k, v = packed(y) if packed is not None else (layer(y) for layer in projections)
         q = self.q_norm(q.unflatten(-1, (self.heads, -1))).flatten(2)
         k = self.k_norm(k.unflatten(-1, (self.heads, -1))).flatten(2)
         return q, k, v
 
     def _ffn_input(self, x, out, gate, scale, shift, dtype, use_norm, spans=None, sample_ids=None):
+        jetfire_mlp_fused = (
+            getattr(self, "_jetfire_fused_enabled", False)
+            and getattr(self, "_jetfire_mlp_ok", True)
+        )
         if (use_norm and x.dtype == out.dtype == gate.dtype and _plain_norm(self.norm2)
-                and not getattr(self, "_jetfire_fused_enabled", False)
+                and not jetfire_mlp_fused
                 and not torch.compiler.is_compiling() and not torch.distributed.is_initialized()):
             return fused_residual_gate_norm_mod(
                 x.contiguous(), out.contiguous(), gate.contiguous(),
@@ -281,44 +300,47 @@ class _Block(nn.Module):
         shift_a, scale_a, gate_a, shift_f, scale_f, gate_f = modulation.unbind(1)
         dtype = _module_dtype(self.proj['q'])
         fused = getattr(self, "_jetfire_fused_enabled", False)
-        use_norm = not fused and norm_fusion_enabled()
+        use_norm = norm_fusion_enabled()
         use_situ = situ_fusion_enabled()
-        if fused:
-            from library.quantization.jetfire_fused_wiring import moss_ffn, moss_norm
+        if fused and getattr(self, "_jetfire_qkv_ok", False):
+            from library.quantization.jetfire_fused_wiring import moss_norm
             y = moss_norm(self, x, self.norm1, scale_a, shift_a, dtype, None, "qkv")
         else:
             y = _modulate(self.norm1, x, scale_a, shift_a, dtype, use_norm, None, None)
         q, k, v = self._qkv(y)
         attn_out = self.proj['o'](_attention(q, k, v, rope, self.heads))
-        if fused:
+        if fused and (getattr(self, "_jetfire_mlp_ok", False) or getattr(self, "_jetfire_down_ok", False)):
+            from library.quantization.jetfire_fused_wiring import moss_ffn
             x = _residual(x, attn_out, gate_a, use_norm)
             del y, q, k, v, attn_out
-            return x + moss_ffn(self, x, scale_f, shift_f, dtype, None) * gate_f[:, None]
-        x, y = self._ffn_input(x, attn_out, gate_a, scale_f, shift_f, dtype, use_norm)
-        if use_situ:
-            ffn_in = fused_situ_glu(self.proj['ffn_up_gate'](y))
+            ffn_out = moss_ffn(self, x, scale_f, shift_f, dtype, None)
         else:
-            hidden, gate = self.proj['ffn_up_gate'](y).chunk(2, -1)
-            ffn_in = _situ(hidden, gate)
-        ffn_out = self.proj['ffn_down'](ffn_in)
+            x, y = self._ffn_input(x, attn_out, gate_a, scale_f, shift_f, dtype, use_norm)
+            if use_situ:
+                ffn_in = fused_situ_glu(self.proj['ffn_up_gate'](y))
+            else:
+                hidden, gate = self.proj['ffn_up_gate'](y).chunk(2, -1)
+                ffn_in = _situ(hidden, gate)
+            ffn_out = self.proj['ffn_down'](ffn_in)
         return _residual(x, ffn_out, gate_f, use_norm)
 
     def _forward_packed(self, x, rope, modulation, spans):
         shift_a, scale_a, gate_a, shift_f, scale_f, gate_f = modulation.unbind(1)
         dtype = _module_dtype(self.proj['q'])
         fused = getattr(self, "_jetfire_fused_enabled", False)
-        use_norm = not fused and norm_fusion_enabled()
+        use_norm = norm_fusion_enabled()
         use_situ = situ_fusion_enabled()
         sample_ids = build_span_sample_ids(spans, x.device) if use_norm or fused else None
-        if fused:
-            from library.quantization.jetfire_fused_wiring import moss_ffn, moss_norm
+        if fused and getattr(self, "_jetfire_qkv_ok", False):
+            from library.quantization.jetfire_fused_wiring import moss_norm
             y = moss_norm(self, x, self.norm1, scale_a, shift_a, dtype, sample_ids, "qkv")
         else:
             y = _modulate(self.norm1, x, scale_a, shift_a, dtype, use_norm, spans, sample_ids)
         q, k, v = self._qkv(y)
         attn_out = _attention_packed(q, k, v, rope, self.heads, spans)
         proj_o = self.proj['o'](attn_out)
-        if fused:
+        if fused and (getattr(self, "_jetfire_mlp_ok", False) or getattr(self, "_jetfire_down_ok", False)):
+            from library.quantization.jetfire_fused_wiring import moss_ffn
             x = _residual(x, proj_o, gate_a, use_norm, spans, sample_ids)
             del y, q, k, v, attn_out, proj_o
             ffn_out = moss_ffn(self, x, scale_f, shift_f, dtype, sample_ids)

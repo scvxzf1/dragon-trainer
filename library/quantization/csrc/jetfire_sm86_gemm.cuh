@@ -44,13 +44,14 @@ __device__ __forceinline__ void gemm(
     int M, int N, int M_pad, int K_pad,
     const uint16_t* __restrict__ hidden, const uint16_t* __restrict__ up, int rank
 ) {
-    static_assert(TILE_N == 128 || (TILE_N == 64 && LEFT_E8 && !BIAS && !LORA));
+    static_assert(TILE_N == 128 || (TILE_N == 64 && !BIAS && !LORA));
     constexpr int stride = (128 + TILE_N) * 64;
     constexpr int warp_n = TILE_N / 2;
     constexpr int n_blocks = warp_n / 32;
-    // The 12-row schedule pairs alternating column order with an L2 prefetch hint.
+    // The 12-row schedule pairs alternating column order, L2 prefetch hints,
+    // and early wait-after-loads across all E8, FP, bias, LoRA, and tail variants.
     constexpr bool snake = GROUP_M == 12;
-    constexpr bool wait_after_loads = snake && LEFT_E8;
+    constexpr bool wait_after_loads = snake;
     constexpr int group_m = GROUP_M;
     int iters = K_pad / 64;
     int tid = threadIdx.x, lane = tid & 31;
@@ -174,15 +175,15 @@ __device__ __forceinline__ void gemm(
         }
         stage = stage == 2 * stride ? 0 : stage + stride;
     }
+    // Each warp owns 32 rows. Only the preceding CTA may write overlapping rows.
+    int overlap_rows = (-block_m) & 127;
     if constexpr (LORA) {
         apply_lora_epilogue_bf16<128, 128, 256>(
-            aligned_smem, acc, hidden, up, block_m, block_n, M, N, rank, tid, wm, wn, lane);
+            aligned_smem, acc, hidden, up, block_m, block_n, M, N, rank, tid, wm, wn, lane, overlap_rows);
     }
     // Each warp reuses 32 x (warp_n / 2 + 4) words of the staging buffer. Padding rotates
     // 4-word lane groups across banks before the aligned 16-byte output stores.
     __syncthreads();
-    // Each warp owns 32 rows. Only the preceding CTA may write overlapping rows.
-    int overlap_rows = (-block_m) & 127;
     if (wm * 32 < overlap_rows) return;
     constexpr int pitch = warp_n / 2 + 4;
     constexpr int lanes_per_row = warp_n / 8;
@@ -243,4 +244,9 @@ JF_ALIGNED(jf_aligned_e8_g8, true, false, false, 128, 8)
 JF_ALIGNED(jf_aligned_lora_g8, true, false, true, 128, 8)
 JF_ALIGNED(jf_aligned_e8_s12, true, false, false, 128, 12)
 JF_ALIGNED(jf_aligned_fp_s12, false, false, false, 128, 12)
+JF_ALIGNED(jf_aligned_bias_s12, true, true, false, 128, 12)
+JF_ALIGNED(jf_aligned_lora_s12, true, false, true, 128, 12)
+JF_ALIGNED(jf_aligned_lora_bias_s12, true, true, true, 128, 12)
+JF_ALIGNED(jf_aligned_e8_s12_tail, true, false, false, 64, 12)
+JF_ALIGNED(jf_aligned_fp_s12_tail, false, false, false, 64, 12)
 #undef JF_ALIGNED

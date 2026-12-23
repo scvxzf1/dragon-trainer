@@ -500,7 +500,10 @@ class TrainingBootstrap:
 
         family = get_model_family_spec(resolve_model_family(args))
         if "w8a8_jetfire" not in family.quantization.runtime_base_compute:
-            return False
+            raise ValueError(
+                f"w8a8_jetfire is not supported for model_family={family.name!r} "
+                f"(supported: {sorted(family.quantization.runtime_base_compute)})."
+            )
         if unet is None:
             raise ValueError("Jetfire requires the DiT module to pack frozen base weights.")
 

@@ -16,6 +16,7 @@ from .frozen_linear_wiring import (
     is_in_quant_scope,
 )
 from .jetfire_runtime import (
+    _check_jetfire_uncompiled,
     _is_frozen_linear,
     _linear_aliases,
     _pack_frozen_weight,
@@ -35,7 +36,7 @@ from .jetfire_triton import (
     jetfire_triton_prequantized_linear,
     jetfire_triton_prequantized_lora_linear,
 )
-from ._jetfire_cuda_ops import ensure_jetfire_cuda_loaded, is_jetfire_cuda_loaded
+from ._jetfire_cuda_ops import ensure_jetfire_cuda_loaded
 
 
 _Z_IMAGE_TIMESTEP_DTYPE_PROJECTION = "t_embedder.mlp.0"
@@ -123,9 +124,8 @@ def _make_base_forward(
 
     layer._jetfire_prequant_base_forward = prequantized
     layer._jetfire_base_forward = forward
-    if is_jetfire_cuda_loaded():
-        layer._jetfire_fused_lora_forward = forward_lora
-        layer._jetfire_prequant_fused_lora_forward = prequantized_lora
+    layer._jetfire_fused_lora_forward = forward_lora
+    layer._jetfire_prequant_fused_lora_forward = prequantized_lora
     layer._jetfire_scale_format = scale_format
     return forward
 
@@ -175,15 +175,19 @@ def apply_jetfire_to_training_model(
     _scale_dtype(scale_format)
     if scope not in {"main_blocks", "mlp", "all"}:
         raise ValueError(f"scope must be main_blocks, mlp or all, got {scope!r}")
-    raise_if_compiled(unet, context="Jetfire")
+    _check_jetfire_uncompiled(unet)
     raise_if_compiled(network, context="Jetfire")
     ensure_jetfire_cuda_loaded()
     block_swap = _uses_block_swap(unet)
     loras_by_linear = _loras_by_linear(network)
-    if fused_nonlinear:
-        from .jetfire_fused_wiring import apply_jetfire_fused_nonlinear, include_inner_adapters
+    from .jetfire_fused_wiring import (
+        apply_jetfire_fused_nonlinear,
+        bind_jetfire_consumers,
+        include_inner_adapters,
+        install_jetfire_projection_hooks,
+    )
 
-        include_inner_adapters(loras_by_linear)
+    include_inner_adapters(loras_by_linear)
 
     aliases = tuple(_linear_aliases(unet))
     replacement_names: set[str] = set()
@@ -213,7 +217,12 @@ def apply_jetfire_to_training_model(
         backward_scale_format=backward_scale_format, min_features=min_features, pack_device=pack_device,
         stochastic_rounding=stochastic_rounding,
     )
-    fused_summary = apply_jetfire_fused_nonlinear(unet, scale_format=scale_format) if fused_nonlinear else None
+    if fused_nonlinear:
+        fused_summary = apply_jetfire_fused_nonlinear(unet, scale_format=scale_format)
+    else:
+        bind_jetfire_consumers(unet, scale_format=scale_format)
+        install_jetfire_projection_hooks(unet)
+        fused_summary = None
     return JetfireApplySummary(
         lora_patched=lora_patched,
         module_replaced=replaced.converted,

@@ -1015,7 +1015,7 @@ def _add_jetfire_training_arguments(parser: argparse.ArgumentParser) -> None:
         "--jetfire_fused_nonlinear",
         action=argparse.BooleanOptionalAction,
         default=False,
-        help="[EXPERIMENTAL] Fuse normalization and MLP activations into Jetfire block INT8 on Anima, MOSS and Krea-2.",
+        help="[EXPERIMENTAL] Fuse normalization and MLP activations into Jetfire block INT8 on all five model families.",
     )
 
 

@@ -279,7 +279,7 @@ export const FIELD_HELP_RESOURCES_ZH = {
     relatedKeys: ['blocks_to_swap', 'base_compute', 'block_swap_restore_mode', 'block_swap_int8_restore_mode', 'mixed_precision'],
   },
   base_compute: {
-    version: 2,
+    version: 3,
     summary: '底模计算默认使用 BF16。选择 Block INT8（Jetfire）后优先使用原生 CUDA，加载失败时自动回退 Triton。',
     recommendation: '五个模型族在 sm80+ 上都可使用 Block INT8。使用 PP v0、DoRA 或预量化 mixed-NF4 权重时，请显式选择 bf16。Krea-2 低显存场景可选 nf4，Anima 和 Krea-2 也可用 ConvRot 做对照。底模计算路径独立于 LoRA 与优化器精度。',
     options: [
@@ -327,7 +327,7 @@ export const FIELD_HELP_RESOURCES_ZH = {
         title: 'Block INT8 配置',
         paragraphs: [
           'CLI 和 TOML 接受 blockint8、block_int8、jetfire 三种别名，保存时统一使用 w8a8_jetfire。',
-          '默认使用 bidirectional_int8、main_blocks 和 fp32 反向缩放。长程微调可开启反向随机舍入，Anima、MOSS-Image 和 Krea-2 还可开启融合非线性。',
+          '默认使用 bidirectional_int8、main_blocks 和 fp32 反向缩放。长程微调可开启反向随机舍入。五个模型族均可开启融合非线性。',
         ],
       },
     ],
@@ -413,12 +413,12 @@ export const FIELD_HELP_RESOURCES_ZH = {
     relatedKeys: ['base_compute', 'jetfire_mode', 'jetfire_backward_scale', 'jetfire_fused_nonlinear'],
   },
   jetfire_fused_nonlinear: {
-    version: 2,
-    summary: '在 Anima、MOSS-Image 与 Krea-2 中将归一化/调制与 MLP 激活直接融合产出 32×32 Block-INT8，省略中间 BF16 往返（默认关闭）。',
-    recommendation: '使用 Anima、MOSS-Image 或 Krea-2 启用 Jetfire 时推荐开启，进一步提升端到端吞吐并降低激活峰值显存（Anima 长训建议同时开启反向随机舍入）。',
+    version: 3,
+    summary: '五个模型族均可将归一化、调制和 MLP 激活直接量化为 32×32 Block-INT8，减少中间张量读写。默认关闭。',
+    recommendation: '可在训练日志中查看 fused_producers，确认当前量化范围内实际启用的融合算子数量。',
     constraints: [
-      '仅对 Anima、MOSS-Image 与 Krea-2 生效；Z-Image 与 Qwen-Image 2.1 保持线性层路径。',
-      '两种 jetfire_mode（bidirectional_int8 与 forward_int8_backward_bf16）均可用；rank-16 BF16 LoRA 同步启用融合上投影累加。',
+      'Z-Image 支持按噪声掩码调制，Qwen Image 2.1 支持按目标 token 掩码调制。',
+      '两种 jetfire_mode 均可用。需要浮点激活的 LoRA 分支会保留相应输入。',
     ],
     advanced: [
       {

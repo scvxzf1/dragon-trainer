@@ -1,6 +1,7 @@
 """Opt-in Jetfire producer/consumer binding after adapters and before compilation."""
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 import torch
@@ -8,7 +9,7 @@ from torch import nn
 from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
 
-from library.runtime.convrot.checks import is_dora_module, raise_if_compiled
+from library.runtime.convrot.checks import is_dora_module
 
 from ._jetfire_cuda_ops import ensure_jetfire_cuda_loaded, is_jetfire_cuda_loaded
 from .jetfire_fused_nonlinear import (
@@ -17,7 +18,13 @@ from .jetfire_fused_nonlinear import (
     fused_situ_glu_quantize_block_int8_2d,
     fused_swiglu_quantize_block_int8_2d,
 )
-from .jetfire_triton import JetfireTritonLinear, _scale_dtype
+from .jetfire_runtime import _check_jetfire_uncompiled, _has_hooks
+from .jetfire_triton import (
+    JetfireTritonLinear,
+    _autocast_linear_input,
+    _linear_quantize,
+    _scale_dtype,
+)
 
 
 @dataclass(frozen=True)
@@ -26,11 +33,6 @@ class JetfireFusedNonlinearSummary:
     fused_producers: int
     write_fp_producers: int
     scale_format: str
-
-
-def _has_hooks(module):
-    return bool(module._forward_hooks or module._forward_pre_hooks
-                or module._backward_hooks or module._backward_pre_hooks)
 
 
 def include_inner_adapters(loras_by_linear):
@@ -81,22 +83,66 @@ def _resolve_adapters(module):
     return tuple(reversed(chain)) if base is not None else None
 
 
+def bind_jetfire_consumers(unet, *, scale_format: str = "e8m0") -> int:
+    """Cache adapter chains on all Jetfire-patched projections for shared-input dispatch."""
+    _scale_dtype(scale_format)
+    bound = 0
+    for module in unet.modules():
+        standalone = type(module) is JetfireTritonLinear
+        if not standalone and not callable(getattr(module, "_jetfire_prequant_base_forward", None)):
+            continue
+        chain = _resolve_adapters(module)
+        module._jetfire_adapters = chain
+        module._jetfire_bound_forward = vars(module).get("forward")
+        module._jetfire_input_format = getattr(module, "_jetfire_scale_format", None) or getattr(
+            module, "scale_format", scale_format,
+        )
+        if chain is not None:
+            bound += 1
+    return bound
+
+
 def consumer_mode(module) -> tuple[bool, bool]:
     """Report whether the projection accepts a payload and whether it needs real FP values."""
     chain = _resolve_adapters(module)
     return chain is not None, chain is None or bool(chain)
 
 
+def _bound_chain(module):
+    if hasattr(module, "_jetfire_adapters"):
+        if module._jetfire_adapters is None:
+            return None
+        if hasattr(module, "_jetfire_bound_forward"):
+            if module.__dict__.get("forward") is not module._jetfire_bound_forward or _has_hooks(module):
+                raise RuntimeError("Projection changed after Jetfire binding. Reapply apply_jetfire_fused_nonlinear.")
+        return module._jetfire_adapters
+    return _resolve_adapters(module)
+
+
+def _consumer_scale_format(module) -> str:
+    return (
+        getattr(module, "_jetfire_input_format", None)
+        or getattr(module, "_jetfire_scale_format", None)
+        or getattr(module, "scale_format", "e8m0")
+    )
+
+
+def _use_chunked_fp32_adapter(chain, x_fp: torch.Tensor) -> bool:
+    return bool(
+        chain
+        and x_fp.ndim >= 3
+        and x_fp.shape[-2] >= 2048
+        and x_fp.shape[-2] % 8 == 0
+        and any(adapter._uses_fp32_compute() for adapter in chain)
+    )
+
+
 def invoke_jetfire_prequantized(module, x_fp, x_codes, x_scales, x_scale_format):
-    chain = module._jetfire_adapters if hasattr(module, "_jetfire_adapters") else _resolve_adapters(module)
+    chain = _bound_chain(module)
     if chain is None:
         return module(x_fp)
-    if hasattr(module, "_jetfire_bound_forward"):
-        if module.__dict__.get("forward") is not module._jetfire_bound_forward or _has_hooks(module):
-            raise RuntimeError("Projection changed after Jetfire binding. Reapply apply_jetfire_fused_nonlinear.")
-    if chain and x_fp.ndim >= 3 and x_fp.shape[-2] >= 2048 and x_fp.shape[-2] % 8 == 0:
-        if any(adapter._uses_fp32_compute() for adapter in chain):
-            return module(x_fp)
+    if _use_chunked_fp32_adapter(chain, x_fp):
+        return module(x_fp)
     cuda_ext_active = x_fp.is_cuda and is_jetfire_cuda_loaded()
     rest_chain = chain
     fused_first = None
@@ -105,7 +151,7 @@ def invoke_jetfire_prequantized(module, x_fp, x_codes, x_scales, x_scale_format)
         can_prequant_lora = isinstance(module, JetfireTritonLinear) or hasattr(
             module, "_jetfire_prequant_fused_lora_forward"
         )
-        if can_prequant_lora and type(first).__name__ == "LoRAModule" and first._can_fuse_epilogue_up(x_fp):
+        if can_prequant_lora and first._can_fuse_epilogue_up(x_fp):
             fused_first = first._prepare_fused_epilogue_inputs(x_fp)
 
     if fused_first is not None:
@@ -126,13 +172,13 @@ def invoke_jetfire_prequantized(module, x_fp, x_codes, x_scales, x_scale_format)
                 and type(adapter.lora_up) is nn.Linear and not adapter._uses_fp32_compute()
                 and getattr(adapter.lora_up, "bias", None) is None
                 and (not torch.is_autocast_enabled("cuda") or torch.get_autocast_dtype("cuda") == torch.bfloat16)):
-            if adapter.lora_dim == 16:
-                result = adapter._forward_with_base(x_fp, result, up_add=torch.ops.dragon_jetfire._lora_up_add.default)
-                continue
             if cuda_ext_active and 1 <= adapter.lora_dim <= 64:
                 result = adapter._forward_with_base(
                     x_fp, result, up_add=torch.ops.dragon_jetfire._lora_up_add_any.default,
                 )
+                continue
+            if adapter.lora_dim == 16:
+                result = adapter._forward_with_base(x_fp, result, up_add=torch.ops.dragon_jetfire._lora_up_add.default)
                 continue
         result = adapter.forward_with_base(x_fp, result)
     return result
@@ -140,8 +186,47 @@ def invoke_jetfire_prequantized(module, x_fp, x_codes, x_scales, x_scale_format)
 
 def project(module, value):
     if isinstance(value, tuple):
-        return invoke_jetfire_prequantized(module, *value, module._jetfire_input_format)
+        # A replaced layer cannot consume a metadata-only carrier as a dense input.
+        if not hasattr(module, "_jetfire_adapters"):
+            raise RuntimeError("Projection changed after Jetfire binding. Reapply apply_jetfire_fused_nonlinear.")
+        return invoke_jetfire_prequantized(module, *value, _consumer_scale_format(module))
     return module(value)
+
+
+def project_shared_input(modules: Sequence[nn.Module], x: torch.Tensor | tuple) -> tuple[torch.Tensor, ...]:
+    """Quantize a shared activation once across multiple Jetfire projections.
+
+    Accepts either a prequantized 3-tuple ``(x_fp, x_codes, x_scales)`` or a
+    normal Tensor. When at least two consumers are Jetfire-eligible with a
+    matching scale format, ``x`` is quantized once and reused across every
+    eligible consumer while preserving autograd gradients through ``x``.
+    """
+    if isinstance(x, tuple):
+        return tuple(project(module, x) for module in modules)
+    chains = tuple(_bound_chain(module) for module in modules)
+    eligible = [
+        index
+        for index, (module, chain) in enumerate(zip(modules, chains))
+        if chain is not None and not _use_chunked_fp32_adapter(chain, x)
+    ]
+    if len(eligible) < 2:
+        return tuple(module(x) for module in modules)
+    formats = {_consumer_scale_format(modules[index]) for index in eligible}
+    if len(formats) != 1:
+        return tuple(module(x) for module in modules)
+    scale_format = next(iter(formats))
+    x_q = _autocast_linear_input(x)
+    if torch.compiler.is_compiling():
+        codes, scales = torch.ops.dragon_jetfire.quantize_shared.default(x_q.detach(), scale_format)
+    else:
+        packed = _linear_quantize(x_q, scale_format=scale_format)
+        codes, scales = packed.codes, packed.scales
+    return tuple(
+        invoke_jetfire_prequantized(module, x_q, codes, scales, scale_format)
+        if index in eligible
+        else module(x)
+        for index, module in enumerate(modules)
+    )
 
 
 def _bind_group(owner, name, consumers, scale_format):
@@ -159,7 +244,13 @@ def _bind_group(owner, name, consumers, scale_format):
     return supported, write_fp
 
 
-def _producer_groups(module):
+def _can_bind_block(block, swap, eager_forward, fused_forward):
+    index = swap.block_indices.get(id(block)) if swap is not None else None
+    forward = block.forward if index is None else swap.inner_forwards[index]
+    return getattr(forward, "__func__", None) in (type(block).forward, eager_forward, fused_forward)
+
+
+def _producer_groups(module, unet):
     match type(module).__module__, type(module).__name__:
         case "library.anima.models", "GPT2FeedForward":
             compatible = type(module.activation) is nn.GELU and not _has_hooks(module.activation)
@@ -174,20 +265,42 @@ def _producer_groups(module):
             yield "down", (module.proj["ffn_down"],)
         case "library.models.krea2_raw.dit", "SwiGLU":
             yield "down", (module.down,)
-        case "library.models.krea2_raw.dit", "SingleStreamBlock":
+        case "library.models.krea2_raw.dit", "SingleStreamBlock" | "TextFusionBlock":
             qkv = (module.attn.wq, module.attn.wk, module.attn.wv, module.attn.gate)
             yield "qkv", () if _has_hooks(module.prenorm) else qkv
             yield "mlp", () if _has_hooks(module.postnorm) else (module.mlp.gate, module.mlp.up)
+        case "diffusers.models.transformers.transformer_z_image", "ZImageTransformerBlock" | "FeedForward":
+            from library.models.z_image.jetfire_hooks import producer_groups
+
+            yield from producer_groups(module, getattr(unet, "_z_image_block_swap_adapter", None))
+        case "diffusers.models.transformers.transformer_qwenimage21", "QwenImage21TransformerBlock" | "QwenImage21SwiGLUFeedForward":
+            from library.models.qwen_image_2_1.jetfire_hooks import producer_groups
+
+            yield from producer_groups(module, getattr(unet, "_qwen_image_2_1_block_swap_adapter", None))
+
+
+def install_jetfire_projection_hooks(unet):
+    """Load only the Diffusers integrations present in this model."""
+    module_paths = {type(module).__module__ for module in unet.modules()}
+    if "diffusers.models.transformers.transformer_z_image" in module_paths:
+        from library.models.z_image.jetfire_hooks import install_z_image_jetfire_hooks
+
+        install_z_image_jetfire_hooks(unet)
+    if "diffusers.models.transformers.transformer_qwenimage21" in module_paths:
+        from library.models.qwen_image_2_1.jetfire_hooks import install_qwen_image_2_1_jetfire_hooks
+
+        install_qwen_image_2_1_jetfire_hooks(unet)
 
 
 def apply_jetfire_fused_nonlinear(unet, *, scale_format="e8m0") -> JetfireFusedNonlinearSummary:
     """Resolve all chains once. No activation or swap-slot view survives a forward."""
     _scale_dtype(scale_format)
-    raise_if_compiled(unet, context="Jetfire fused nonlinear")
+    _check_jetfire_uncompiled(unet)
     ensure_jetfire_cuda_loaded()
+    bind_jetfire_consumers(unet, scale_format=scale_format)
     enabled = producers = floating = 0
     for module in unet.modules():
-        groups = tuple(_producer_groups(module))
+        groups = tuple(_producer_groups(module, unet))
         if not groups:
             continue
         modes = [_bind_group(module, name, consumers, scale_format) for name, consumers in groups]
@@ -196,6 +309,7 @@ def apply_jetfire_fused_nonlinear(unet, *, scale_format="e8m0") -> JetfireFusedN
         enabled += int(module._jetfire_fused_enabled)
         producers += sum(supported for supported, _ in modes)
         floating += sum(supported and write for supported, write in modes)
+    install_jetfire_projection_hooks(unet)
     return JetfireFusedNonlinearSummary(enabled, producers, floating, scale_format)
 
 
@@ -250,7 +364,7 @@ def moss_ffn(block, x, scale, shift, dtype, sample_ids):
         hidden = fused_situ_glu_quantize_block_int8_2d(
             combined, scale_format=block._jetfire_scale_format, write_fp=block._jetfire_down_fp,
         )
-    elif combined.is_cuda and situ_fusion_enabled():
+    elif situ_fusion_enabled():
         hidden = fused_situ_glu(combined)
     else:
         hidden = _situ(*combined.chunk(2, -1))
@@ -275,7 +389,7 @@ def krea_norm_chunk(hidden, args, consumers, dtype):
 def krea_mlp_chunk(module, hidden, norm_args, dtype):
     if norm_args is None:
         hidden = hidden.to(dtype)
-        gate, up = module.gate(hidden), module.up(hidden)
+        gate, up = project_shared_input((module.gate, module.up), hidden)
     else:
         gate, up = krea_norm_chunk(hidden, norm_args, (module.gate, module.up), dtype)
     if not getattr(module, "_jetfire_down_ok", False):

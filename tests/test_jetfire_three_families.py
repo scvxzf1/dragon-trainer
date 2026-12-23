@@ -298,3 +298,95 @@ def test_pipeline_parallel_rejects_jetfire(tmp_path, monkeypatch, family, code):
     result = check_training_compat(config, world_size=2)
     assert any(issue.code == code and issue.key == "pipeline_parallel" for issue in result.errors)
     assert not web["ok"] and any(item["key"] == "pipeline_parallel" for item in web["errors"])
+
+
+@pytest.mark.parametrize("family", ["z_image", "qwen_image_2_1"])
+@pytest.mark.parametrize("scope", ["mlp", "main_blocks", "all"])
+@pytest.mark.parametrize("fused", [False, True])
+def test_diffusers_shared_projection_training(family, scope, fused):
+    torch.manual_seed(59)
+    model = _tiny_dit(family).bfloat16().requires_grad_(False)
+    if family == "z_image":
+        block = model.layers[0]
+        projections = (block.attention.to_q, block.feed_forward.w1, block.feed_forward.w2)
+    else:
+        block = model.transformer_blocks[0]
+        projections = (block.attn.to_q, block.img_mlp.gate_layer, block.img_mlp.out)
+    network = nn.Module()
+    network.unet_loras = nn.ModuleList()
+    for index, layer in enumerate(projections):
+        adapter = LoRAModule(f"lora_{index}", layer, lora_dim=4, alpha=4).bfloat16()
+        adapter.apply_to()
+        nn.init.normal_(adapter.lora_up.weight, std=0.05)
+        network.unet_loras.append(adapter)
+    summary = apply_jetfire_to_training_model(model, network, scope=scope, fused_nonlinear=fused)
+    expected = 2 if scope == "mlp" else 3
+    assert summary.fused_nonlinear_write_fp == (expected if fused else 0)
+    if family == "z_image" and scope == "all":
+        expected += 6  # Both the text and noise refiners have three producers.
+    assert summary.fused_nonlinear_producers == (expected if fused else 0)
+    latent, prediction = _run_forward(model, family)
+    _assert_backprop(prediction, latent)
+    for param in network.parameters():
+        assert param.grad is not None and param.grad.isfinite().all() and param.grad.count_nonzero()
+
+
+@pytest.mark.parametrize("fused", [False, True])
+def test_qwen_jetfire_dynamic_fullgraph_with_mask(fused):
+    model = _tiny_dit("qwen_image_2_1").bfloat16().requires_grad_(False)
+    apply_jetfire_to_training_model(model, nn.Module(), fused_nonlinear=fused)
+    block = model.transformer_blocks[0]
+    compiled = torch.compile(block.forward, backend="eager", dynamic=True, fullgraph=True)
+    for length in (15, 33):
+        x = torch.randn(2, length, 32, dtype=torch.bfloat16, requires_grad=True)
+        mod = torch.randn(3, 128, dtype=torch.bfloat16, requires_grad=True)
+        mask = torch.arange(length) > 4
+        expected = block(x, mod, target_token_mask=mask)
+        actual = compiled(x, mod, target_token_mask=mask)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        dy = torch.randn_like(actual)
+        grads = torch.autograd.grad(actual, (x, mod), dy)
+        torch.testing.assert_close(grads, torch.autograd.grad(expected, (x, mod), dy), rtol=0, atol=0)
+
+
+def test_qwen_compiled_swap_rejected_before_jetfire_packing():
+    model = _tiny_dit("qwen_image_2_1").requires_grad_(False)
+    model._qwen_image_2_1_blocks_compiled = True
+    with pytest.raises(RuntimeError, match="before Qwen Image 2.1 block compilation"):
+        apply_jetfire_to_training_model(model, nn.Module(), fused_nonlinear=True)
+    assert type(model.transformer_blocks[0].attn.to_q) is nn.Linear
+
+
+@pytest.mark.parametrize("family", ["z_image", "qwen_image_2_1"])
+@pytest.mark.parametrize("custom", ["block", "attention", "norm", "late_hooks"])
+def test_diffusers_jetfire_preserves_custom_forwards_and_dense_hook_inputs(family, custom):
+    model = _tiny_dit(family).bfloat16().requires_grad_(False)
+    if family == "z_image":
+        block = model.layers[0]
+        attn, mlp, norm = block.attention, block.feed_forward, block.attention_norm1
+    else:
+        block = model.transformer_blocks[0]
+        attn, mlp, norm = block.attn, block.img_mlp, block.img_norm1
+    calls = []
+
+    def record(module, args, kwargs):
+        value = args[0] if args else kwargs["hidden_states"]
+        assert isinstance(value, torch.Tensor) and value.isfinite().all()
+        calls.append(module)
+
+    if custom != "late_hooks":
+        target = {"block": block, "attention": attn, "norm": norm}[custom]
+        original = target.forward
+
+        def wrapped(*args, **kwargs):
+            record(target, args, kwargs)
+            return original(*args, **kwargs)
+
+        target.forward = wrapped
+    apply_jetfire_to_training_model(model, nn.Module(), fused_nonlinear=True)
+    if custom == "late_hooks":
+        attn.register_forward_pre_hook(record, with_kwargs=True)
+        mlp.register_forward_pre_hook(record, with_kwargs=True)
+    latent, prediction = _run_forward(model, family)
+    _assert_backprop(prediction, latent)
+    assert calls == ([attn, mlp] if custom == "late_hooks" else [target])

@@ -1592,7 +1592,7 @@ class Block(nn.Module):
         fuse = getattr(self, "_jetfire_fused_enabled", False) and not bypass
 
         def _adaln_fn(_x, _norm_layer, _scale, _shift, group):
-            if fuse:
+            if fuse and getattr(self, f"_jetfire_{group}_ok", False):
                 from library.quantization.jetfire_fused_wiring import anima_norm
                 return anima_norm(self, _x, _norm_layer, _scale, _shift, group)
             from library.anima.eager_fusion import layernorm_mod

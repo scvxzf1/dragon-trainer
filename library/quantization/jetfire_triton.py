@@ -5,6 +5,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from functools import cache
 from itertools import count
+from math import prod
 from os import urandom
 
 import torch
@@ -269,6 +270,26 @@ def _linear_quantize(tensor, *, scale_format, **options):
         if tensor.device.type != "cpu":
             raise
         return pack_reference_to_triton(reference.quantize_block_int8_2d(tensor, scale_format=scale_format, **options))
+
+
+def _quantize_shared(x: torch.Tensor, scale_format: str) -> tuple[torch.Tensor, torch.Tensor]:
+    # The original floating input carries dX for every consumer, including FP32 scales.
+    packed = _linear_quantize(x, scale_format=scale_format)
+    return packed.codes, packed.scales
+
+
+def _quantize_shared_fake(x, scale_format):
+    rows = ceil_div(prod(x.shape[:-1]), _BLOCK)
+    cols = ceil_div(x.shape[-1], _BLOCK)
+    return (
+        x.new_empty((rows * _BLOCK, cols * _BLOCK), dtype=torch.int8),
+        x.new_empty((rows, cols), dtype=_scale_dtype(scale_format)),
+    )
+
+
+if not hasattr(torch.ops.dragon_jetfire, "quantize_shared"):
+    _shared_op = torch.library.custom_op("dragon_jetfire::quantize_shared", _quantize_shared, mutates_args=())
+    _shared_op.register_fake(_quantize_shared_fake)
 
 
 def _linear_product(left, right, *, dtype, bias=None, **transpose):
@@ -952,6 +973,8 @@ def jetfire_triton_linear(
 class JetfireTritonLinear(torch.nn.Module):
     """Wrap a linear weight or a frozen packed payload for additive LoRA."""
 
+    _is_jetfire_triton_linear: bool = True
+
     def __init__(
         self,
         weight: torch.Tensor | PackedBlockInt8Matrix,
@@ -1019,6 +1042,30 @@ class JetfireTritonLinear(torch.nn.Module):
     @property
     def packed_weight(self) -> PackedBlockInt8Matrix | None:
         return self._pack() if self.weight is None else None
+
+    def _jetfire_base_forward(self, x: torch.Tensor) -> torch.Tensor:
+        return JetfireTritonLinear.forward(self, x)
+
+    def _jetfire_prequant_base_forward(self, x_carrier, x_codes, x_scales, x_scale_format):
+        return self.forward_prequantized(x_carrier, x_codes, x_scales, x_scale_format)
+
+    def _jetfire_fused_lora_forward(self, x: torch.Tensor, lora_h: torch.Tensor, lora_w: torch.Tensor) -> torch.Tensor:
+        if self.weight is not None:
+            raise ValueError("Fused LoRA linear requires a frozen packed weight")
+        device = x.device
+        bias, dense = self.bias, self.weight_bf16_for_backward
+        return jetfire_triton_linear_lora(
+            x, lora_h, lora_w, bias.to(device) if bias is not None and bias.device != device else bias,
+            scale_format=self.scale_format, prequantized_weight=_packed_for_input(self, self._pack, device),
+            weight_bf16_for_backward=dense.to(device) if dense is not None and dense.device != device else dense,
+            mode=self.mode, backward_scale_format=self.backward_scale_format,
+            stochastic_rounding=self.stochastic_rounding,
+        )
+
+    def _jetfire_prequant_fused_lora_forward(
+        self, x_carrier, x_codes, x_scales, x_scale_format, lora_h, lora_w,
+    ):
+        return self.forward_prequantized_lora(x_carrier, x_codes, x_scales, x_scale_format, lora_h, lora_w)
 
     def forward_prequantized(self, x_carrier, x_codes, x_scales, x_scale_format):
         if self.weight is not None:

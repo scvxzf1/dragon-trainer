@@ -40,8 +40,21 @@ def try_fused_qk_rope(attn, query, key, value, rotary_emb):
     )
 
 
+def _is_jetfire_module(module) -> bool:
+    return (
+        getattr(module, "_jetfire_fused_enabled", False)
+        or hasattr(module, "_jetfire_base_forward")
+    )
+
+
 def _prepare_split_qkv(attn, hidden_states, rotary_emb, layer_cache, kv_cache_mode, cache_write_slice):
-    projected = attn.to_q(hidden_states), attn.to_k(hidden_states), attn.to_v(hidden_states)
+    projections = (attn.to_q, attn.to_k, attn.to_v)
+    if isinstance(hidden_states, tuple) or any(_is_jetfire_module(layer) for layer in projections):
+        from library.quantization.jetfire_fused_wiring import project_shared_input
+
+        projected = project_shared_input(projections, hidden_states)
+    else:
+        projected = tuple(layer(hidden_states) for layer in projections)
     return prepare_projected_qkv(attn, projected, rotary_emb, layer_cache, kv_cache_mode, cache_write_slice)
 
 
@@ -60,9 +73,29 @@ def _install_rope(attn):
 
 
 def _swiglu_forward(self, hidden_states):
-    if not torch.compiler.is_compiling() and ops.act_fusion_enabled() and _plain(self.activation_fn, nn.SiLU):
-        return self.out(ops.fused_swiglu(self.gate_layer(hidden_states), self.proj(hidden_states)))
-    return type(self).forward(self, hidden_states)
+    projections = (self.gate_layer, self.proj)
+    if isinstance(hidden_states, tuple) or any(_is_jetfire_module(layer) for layer in projections):
+        from library.quantization.jetfire_fused_wiring import project_shared_input
+
+        gate, up = project_shared_input(projections, hidden_states)
+    else:
+        gate, up = self.gate_layer(hidden_states), self.proj(hidden_states)
+    if getattr(self, "_jetfire_out_ok", False) and _plain(self.activation_fn, nn.SiLU):
+        from library.quantization.jetfire_fused_nonlinear import fused_swiglu_quantize_block_int8_2d
+        from library.quantization.jetfire_fused_wiring import project
+
+        payload = fused_swiglu_quantize_block_int8_2d(
+            gate, up, scale_format=self._jetfire_scale_format, write_fp=self._jetfire_out_fp,
+        )
+        return project(self.out, payload)
+    if (
+        not torch.compiler.is_compiling()
+        and not getattr(self, "_disable_eager_fusion", False)
+        and ops.act_fusion_enabled()
+        and _plain(self.activation_fn, nn.SiLU)
+    ):
+        return self.out(ops.fused_swiglu(gate, up))
+    return self.out(self.activation_fn(gate) * up)
 
 
 def _install_mlp(block, pack_linears):
@@ -73,11 +106,12 @@ def _install_mlp(block, pack_linears):
         return
     projections = mlp.gate_layer, mlp.proj, mlp.out
     if pack_linears is None:
-        pack_linears = ops.pack_fusion_enabled() and not any(layer.weight.requires_grad for layer in projections)
+        pack_linears = ops.pack_fusion_enabled() and not any(
+            getattr(layer, "weight", None) is None or layer.weight.requires_grad
+            for layer in projections
+        )
     if pack_linears and all(
-        _plain(layer, nn.Linear) and layer.weight.dtype == torch.bfloat16
-        and not getattr(layer, "_jetfire_fused_enabled", False)
-        and not hasattr(layer, "_jetfire_base_forward")
+        _plain(layer, nn.Linear) and layer.weight.dtype == torch.bfloat16 and not _is_jetfire_module(layer)
         for layer in projections
     ):
         block.img_mlp = fuse_qwen_image_2_1_mlp(mlp, freeze=True)
@@ -210,7 +244,7 @@ def install_qwen_image_2_1_eager_fusion(model, *, pack_linears=None, network=Non
         getattr(model, "_mixed_nf4_family", None) or getattr(model, "_qtip_family", None)
     )
     if pack and any(
-        getattr(owner, "_jetfire_fused_enabled", False) or hasattr(owner, "_jetfire_base_forward")
+        _is_jetfire_module(owner)
         for block in blocks
         for owner in (block, block.attn, block.img_mlp, *block.attn.modules(), *block.img_mlp.modules())
     ):

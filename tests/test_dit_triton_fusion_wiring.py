@@ -140,7 +140,7 @@ def test_krea2_inference_installs_pack_and_logs_after_lora(monkeypatch, caplog, 
     network = SimpleNamespace(
         cfg=SimpleNamespace(model_family="krea2_raw"),
         apply_to=lambda *args, **kwargs: events.append("apply"),
-        load_state_dict=lambda *args, **kwargs: SimpleNamespace(unexpected_keys=[]),
+        load_state_dict=lambda *args, **kwargs: SimpleNamespace(missing_keys=[], unexpected_keys=[]),
         to=lambda *args, **kwargs: network,
         eval=lambda: network,
     )

@@ -184,6 +184,7 @@ def _fused_norm_mod_quantize_block_int8_2d_kernel(
     BLOCK_K: tl.constexpr, IS_LAYERNORM: tl.constexpr, HAS_WEIGHT: tl.constexpr, HAS_BIAS: tl.constexpr,
     HAS_MOD: tl.constexpr, HAS_SAMPLE_IDS: tl.constexpr, IS_E8M0: tl.constexpr, WRITE_FP: tl.constexpr,
     CHECK_FINITE: tl.constexpr = False, ROUND_INPUT: tl.constexpr = False, ROUND_AFFINE: tl.constexpr = False,
+    HAS_SHIFT: tl.constexpr = True,
 ):
     rows = tl.program_id(0).to(tl.int64) * 32 + tl.arange(0, 32)
     mean, rstd = _row_stats(X, rows, M, D, EPS, IS_LAYERNORM, BLOCK_K)
@@ -202,8 +203,9 @@ def _fused_norm_mod_quantize_block_int8_2d_kernel(
         if HAS_MOD:
             indices = mod_rows[:, None] * D + cols[None, :]
             factor = _mod_factor(SCALE, indices, mask, ROUND_INPUT or ROUND_AFFINE)
-            shift = tl.load(SHIFT + indices, mask, other=0).to(tl.float32)
-            result = _round_product(result * factor, X, WEIGHT, SCALE, HAS_WEIGHT, ROUND_INPUT, ROUND_AFFINE) + shift
+            result = _round_product(result * factor, X, WEIGHT, SCALE, HAS_WEIGHT, ROUND_INPUT, ROUND_AFFINE)
+            if HAS_SHIFT:
+                result = result + tl.load(SHIFT + indices, mask, other=0).to(tl.float32)
         _emit(result, Y, Q, S, M, D, rows, cols, mask, start // 32, 1, BLOCK_K // 32, IS_E8M0, WRITE_FP, CHECK_FINITE)
 
 

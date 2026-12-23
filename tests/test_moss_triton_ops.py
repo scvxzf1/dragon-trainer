@@ -218,6 +218,11 @@ def test_moss_quantized_qkv_and_jetfire_norm_fallback(mode, monkeypatch):
     fused_jetfire._jetfire_fused_enabled = True
     assert_ffn_input(fused_jetfire, 2)
 
+    fused_qkv_only = _Block(32, 64, 2).requires_grad_(False)
+    fused_qkv_only._jetfire_fused_enabled = True
+    fused_qkv_only._jetfire_mlp_ok = False
+    assert_ffn_input(fused_qkv_only, 3)
+
 
 def test_fused_situ_glu_fp32_and_bf16_fwd_bwd():
     _require_cuda()
