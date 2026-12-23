@@ -492,7 +492,8 @@ class TrainingBootstrap:
         The accelerator device is temporary packing workspace. Packed weights
         return to the source device until accelerator preparation places blocks.
         """
-        if normalize_base_compute(getattr(args, "base_compute", "bf16")) != "w8a8_jetfire":
+        base_compute = normalize_base_compute(getattr(args, "base_compute", "bf16"))
+        if base_compute != "w8a8_jetfire":
             return False
 
         from library.env import resolve_model_family
@@ -524,6 +525,7 @@ class TrainingBootstrap:
             _k128_names=k128_names,
             pack_device=getattr(accelerator, "device", None),
         )
+        args.base_compute = base_compute
         args._jetfire_k128_names = sorted(k128_names)
         if k128_names:
             logger.info("[jetfire] K128 forward, K32 dY, projections=%d names=%s",

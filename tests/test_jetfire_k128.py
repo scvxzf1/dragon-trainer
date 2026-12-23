@@ -80,13 +80,14 @@ def test_k128_preflight_is_atomic_for_invalid_or_shared_layers():
         assert model.head is model.blocks[0].mlp.layer2 and model.head.weight.numel() == 128**2
 
 
-def test_k128_selection_and_metadata_only_include_requested_down(monkeypatch):
+@pytest.mark.parametrize("base_compute", ["w8a8_jetfire", "jetfire"])
+def test_k128_selection_and_metadata_only_include_requested_down(monkeypatch, base_compute):
     model = nn.ModuleDict({"blocks": nn.ModuleList([
         nn.ModuleDict({"mlp": nn.ModuleDict({"gate": nn.Linear(128, 128), "down": nn.Linear(128, 128)})})
         for _ in range(2)
     ])})
     args = SimpleNamespace(
-        base_compute="w8a8_jetfire", model_family="krea2_raw", jetfire_backward_scale="e8m0",
+        base_compute=base_compute, model_family="krea2_raw", jetfire_backward_scale="e8m0",
         weighting_scheme="none", logit_mean=0, logit_std=1, mode_scale=1, timestep_sampling="uniform",
         sigmoid_scale=1, discrete_flow_shift=1,
     )
@@ -98,6 +99,7 @@ def test_k128_selection_and_metadata_only_include_requested_down(monkeypatch):
     assert down.scale_format == _K128 and down.backward_scale_format == "e8m0"
     metadata = {}
     update_anima_metadata(metadata, args)
+    assert metadata["ss_base_compute"] == "w8a8_jetfire"
     assert metadata["ss_jetfire_k128_projections"] == "blocks.1.mlp.down"
 
 
@@ -164,6 +166,40 @@ def test_k128_bootstrap_fused_down(monkeypatch, device, family, adapted):
         before = [p.detach().clone() for p in net.parameters()]
         torch.optim.AdamW(net.parameters(), lr=1e-4, weight_decay=0.).step()
         assert all(p.isfinite().all() and not torch.equal(p, old) for p, old in zip(net.parameters(), before))
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("fused", [False, True])
+def test_z_image_w2_row_balance_respects_selected_k128_and_k32_dy(monkeypatch, device, fused):
+    blocks = nn.ModuleList([_family_block("z_image")[0] for _ in range(2)])
+    model = nn.ModuleDict({"layers": blocks}).to(device, torch.bfloat16).requires_grad_(False)
+    for block in blocks:
+        ffn = block.feed_forward
+        for layer in (ffn.w1, ffn.w2, ffn.w3):
+            nn.init.eye_(layer.weight)
+    args = SimpleNamespace(base_compute="w8a8_jetfire", model_family="z_image", jetfire_scope="mlp",
+                           jetfire_fused_nonlinear=fused)
+    monkeypatch.setenv("DRAGON_JETFIRE_K128_BLOCKS", "1")
+    assert TrainingBootstrap.maybe_apply_jetfire_base(args, nn.Module(), unet=model)
+
+    # Both formats store uint8 scales. Distinguish them by the effect of a
+    # large value on a different K32 stripe in the same row, then check that
+    # the next token is protected from that value by W2 row balancing.
+    x = torch.zeros(1, 33, 384, device=device, dtype=torch.bfloat16)
+    x[0, 0, 0] = 64
+    x[0, 0, 96] = x[0, 1, 0] = 1
+    k32, k128 = (block.feed_forward(x) for block in blocks)
+    assert k32[0, 0, 96] > 0 and k128[0, 0, 96] == 0
+    assert k32[0, 1, 0] > 0 and k128[0, 1, 0] == k32[0, 1, 0]
+    assert k128[0, 0, 0] == 4096
+
+    w2 = blocks[1].feed_forward.w2
+    hidden = x.new_zeros(2, w2.in_features, requires_grad=True)
+    dy = x.new_zeros(2, w2.out_features)
+    dy[0, 0] = 65536
+    dy[0, 96] = dy[1, 0] = 1 / 32
+    w2(hidden).backward(dy)
+    torch.testing.assert_close(hidden.grad[:, :w2.out_features], dy, rtol=0, atol=0)
 
 
 def test_rebinding_norm_preserves_requested_activation_format():
