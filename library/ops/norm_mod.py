@@ -307,15 +307,17 @@ class _ResidualGate(torch.autograd.Function):
         y = torch.empty(x.shape, device=x.device, dtype=x.dtype)
         out2 = out.contiguous()
         gate2 = gate.contiguous() if token_gate else gate.reshape(-1, args["D"]).contiguous()
-        ids = _contiguous(sample_ids) if sample_ids is not None else out2
+        ids = _contiguous(sample_ids)
         _residual_fwd[(rows,)](x.contiguous().view(rows, args["D"]), out2.view(rows, args["D"]),
-            None, gate2.view(-1, args["D"]), _contiguous(sample_ids), y.view(rows, args["D"]), None,
+            None, gate2.view(-1, args["D"]), ids, y.view(rows, args["D"]), None,
             args["D"], args["BLOCK_D"], args["TOKENS"], token_gate, tanh_gate, 1e-6,
             num_warps=args["num_warps"])
-        ctx.save_for_backward(out2, gate2, ids)
+        # Only dgate reads the branch. Frozen gates need just its output metadata.
+        ctx.save_for_backward(out2 if ctx.needs_input_grad[2] else None, gate2, ids)
         ctx.rows, ctx.dim, ctx.tokens = rows, args["D"], args["TOKENS"]
-        ctx.has_ids, ctx.tanh_gate, ctx.token_gate = sample_ids is not None, tanh_gate, token_gate
-        ctx.x_shape, ctx.x_dtype = x.shape, x.dtype
+        ctx.tanh_gate, ctx.token_gate = tanh_gate, token_gate
+        ctx.x_dtype = x.dtype
+        ctx.out_shape, ctx.out_dtype = out.shape, out.dtype
         ctx.gate_shape, ctx.gate_dtype = gate.shape, gate.dtype
         return y
 
@@ -325,16 +327,16 @@ class _ResidualGate(torch.autograd.Function):
         rows, dim = ctx.rows, ctx.dim
         dx = grad_out if ctx.needs_input_grad[0] and grad_out.dtype == ctx.x_dtype else (
             grad_out.to(ctx.x_dtype) if ctx.needs_input_grad[0] else None)
-        dout = torch.empty(out.shape, device=out.device, dtype=out.dtype) if ctx.needs_input_grad[1] else None
+        dout = grad_out.new_empty(ctx.out_shape, dtype=ctx.out_dtype) if ctx.needs_input_grad[1] else None
         dg_local = _partial(out, ctx.needs_input_grad[2] and not ctx.token_gate)
         dg = torch.empty(ctx.gate_shape, device=out.device, dtype=ctx.gate_dtype) if ctx.needs_input_grad[2] and ctx.token_gate else None
-        _residual_bwd[(rows,)](grad_out.contiguous().view(rows, dim), out.view(rows, dim),
-            None, gate, ids if ctx.has_ids else None, None, dout.view(rows, dim) if dout is not None else None,
+        _residual_bwd[(rows,)](grad_out.contiguous().view(rows, dim), out.view(rows, dim) if out is not None else None,
+            None, gate, ids, None, dout.view(rows, dim) if dout is not None else None,
             None, dg_local if dg_local is not None else dg, dim,
             triton.next_power_of_2(dim), ctx.tokens, ctx.token_gate, ctx.tanh_gate,
             num_warps=8 if dim >= 2048 else 4)
         if dg_local is not None:
-            dg = _sum_mod(dg_local, ctx.gate_shape, ctx.gate_dtype, ids if ctx.has_ids else None)
+            dg = _sum_mod(dg_local, ctx.gate_shape, ctx.gate_dtype, ids)
         return dx, dout, dg, None, None, None
 
 

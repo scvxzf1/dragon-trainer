@@ -1514,7 +1514,7 @@ class Block(nn.Module):
             return residual + gate * branch
         return residual.float() + gate.float() * branch.float()
 
-    def _forward(
+    def _forward_to_mlp(  # guard-ok: preserve the existing attention and probe order in the checkpoint prefix
         self,
         x_B_T_H_W_D: torch.Tensor,
         emb_B_T_D: torch.Tensor,
@@ -1523,7 +1523,8 @@ class Block(nn.Module):
         rope_cos_sin: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
         adaln_lora_B_T_3D: Optional[torch.Tensor] = None,
         use_fp32: bool = False,
-    ) -> torch.Tensor:
+    ):
+        """Compute both attention branches and the modulated input to the MLP."""
         peak_probe = self._peak_probe
         record_ops = bool(getattr(peak_probe, "record_block_ops", False))
         if record_ops:
@@ -1719,6 +1720,22 @@ class Block(nn.Module):
             normalized_x = _adaln_fn(
                 x_B_T_H_W_D, self.layer_norm_mlp, scale_mlp_B_T_1_1_D, shift_mlp_B_T_1_1_D, "mlp"
             )
+        return x_B_T_H_W_D, gate_mlp_B_T_1_1_D, normalized_x, bypass, record_ops
+
+    def _forward(
+        self,
+        x_B_T_H_W_D: torch.Tensor,
+        emb_B_T_D: torch.Tensor,
+        crossattn_emb: torch.Tensor,
+        attn_params: attention_dispatch.AttentionParams,
+        rope_cos_sin: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
+        adaln_lora_B_T_3D: Optional[torch.Tensor] = None,
+        use_fp32: bool = False,
+    ) -> torch.Tensor:
+        x_B_T_H_W_D, gate_mlp_B_T_1_1_D, normalized_x, bypass, record_ops = self._forward_to_mlp(
+            x_B_T_H_W_D, emb_B_T_D, crossattn_emb, attn_params, rope_cos_sin, adaln_lora_B_T_3D, use_fp32
+        )
+        peak_probe = self._peak_probe
         mlp_options = {"fuse": False} if bypass and getattr(self.mlp, "_jetfire_fused_enabled", False) else {}
         if self.training and self.mlp_checkpointing:
             result = torch_checkpoint(
