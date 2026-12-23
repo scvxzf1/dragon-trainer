@@ -20,8 +20,9 @@ export function trainingScrollRoot(): HTMLElement | null {
 export function useTrainingEditorView(
   activeStage: string,
   setActiveStage: (stage: string) => void,
+  initialView?: TrainingEditorView,
 ) {
-  const [view, setView] = useState<TrainingEditorView>(readTrainingEditorView);
+  const [view, setView] = useState<TrainingEditorView>(initialView ?? readTrainingEditorView);
   const anchor = useRef<{
     id: string;
     focused?: HTMLElement;

@@ -3,6 +3,7 @@ import {
   displayConfigValue,
   prepareConfigPatch,
 } from "./domain/config-values.js";
+import { configFieldAvailability } from "./domain/config-field-availability.js";
 import { normalizeBooleanConfigValue } from "./domain/config-field-types.js";
 import { FORM_UI_DEFAULTS } from "./domain/defaults.js";
 import { FIELD_OPTIONS } from "./domain/labels-options.js";
@@ -386,6 +387,24 @@ export const TRAINING_FIELDS: TrainingFieldSpec[] = [
 ];
 
 export type TrainingDraft = Record<string, string | number | boolean>;
+
+export function jetfireFusionDefault(modelFamily: unknown, baseCompute: unknown) {
+  return Boolean(modelFamily) && configFieldAvailability("jetfire_fused_nonlinear", {
+    modelFamily, baseCompute,
+  }).enabled;
+}
+
+// Only link edits to the parent controls. Hydration and preset undo restore exact values.
+export function linkedTrainingPatch(draft: TrainingDraft, patch: TrainingDraft, baseline?: TrainingDraft): TrainingDraft {
+  if (!("base_compute" in patch || "model_family" in patch)) return patch;
+  const family = patch.model_family ?? draft.model_family;
+  const compute = patch.base_compute ?? draft.base_compute;
+  const eligible = jetfireFusionDefault(family, compute);
+  if (eligible === jetfireFusionDefault(draft.model_family, draft.base_compute)) return patch;
+  const restored = baseline && family === baseline.model_family && compute === baseline.base_compute;
+  const fusion = restored ? baseline.jetfire_fused_nonlinear ?? false : eligible;
+  return fusion === draft.jetfire_fused_nonlinear ? patch : { ...patch, jetfire_fused_nonlinear: fusion };
+}
 
 export function sameTrainingValue(
   a: TrainingDraft[string],

@@ -7,27 +7,43 @@
   display: flex;
   align-items: flex-end;
   justify-content: space-between;
-  gap: 24px;
-  padding-bottom: 18px;
+  flex-wrap: wrap;
+  gap: 14px 24px;
+  padding-bottom: 16px;
   border-bottom: 1px solid var(--line);
 }
 
 .queue-header h1 {
   margin: 3px 0 0;
-  font-size: 28px;
+  font-size: 26px;
+  line-height: 1.2;
 }
 
 .queue-header p:not(.eyebrow) {
   margin: 5px 0 0;
   color: var(--muted);
-  font-size: 13px;
+  font-size: 12.5px;
+  line-height: 1.55;
 }
 
 .queue-header-actions {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
+  gap: 10px 12px;
+}
+
+.queue-action-group,
+.queue-danger-zone {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
   gap: 8px;
+}
+
+.queue-danger-zone {
+  padding-left: 12px;
+  border-left: 1px solid var(--line-strong);
 }
 
 .queue-header-actions button,
@@ -42,6 +58,31 @@
   border: 1px solid var(--button-border);
   border-radius: 6px;
   font-size: 13px;
+}
+
+.queue-header-actions .primary-command {
+  color: #fff;
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
+.queue-header-actions .queue-caution-button {
+  color: var(--warning);
+  border-color: var(--warning-line);
+  background: var(--warning-soft);
+}
+
+.queue-header-actions .queue-danger-solid {
+  color: var(--danger);
+  border-color: var(--danger-line);
+  background: var(--danger-soft);
+  font-weight: 600;
+}
+
+.queue-header-actions .queue-danger-solid:hover:not(:disabled) {
+  color: #fff;
+  background: var(--danger);
+  border-color: var(--danger);
 }
 
 .queue-header-actions button:disabled,
@@ -176,12 +217,19 @@
   z-index: 40;
   top: calc(100% + 4px);
   right: 0;
-  width: min(184px, calc(100vw - 32px));
+  width: min(220px, calc(100vw - 48px));
   padding: 4px;
   border: 1px solid var(--line);
   border-radius: 8px;
   background: var(--surface);
   box-shadow: var(--shadow-md);
+}
+.queue-worklist header .queue-bulk-note {
+  margin: 0 0 4px;
+  padding: 6px 10px 9px;
+  border-bottom: 1px solid var(--line);
+  line-height: 1.5;
+  white-space: normal;
 }
 .queue-bulk-panel button {
   display: flex;
@@ -247,6 +295,12 @@
   flex-wrap: wrap;
 }
 
+.queue-card-heading h3,
+.queue-card-message,
+.queue-card-meta {
+  overflow-wrap: anywhere;
+}
+
 .queue-card-heading h3 {
   margin: 0;
   font-size: 15px;
@@ -283,6 +337,47 @@
   border: 1px solid var(--line);
   border-radius: 999px;
   font-size: 11px;
+}
+
+.queue-order-badge,
+.queue-model-badge {
+  padding: 2px 7px;
+  border-radius: var(--radius-sm);
+  color: var(--accent);
+  background: var(--accent-soft);
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.queue-meta-pill,
+.queue-chip,
+.queue-history-link {
+  display: inline-flex;
+  gap: 5px;
+  align-items: center;
+  min-width: 0;
+}
+
+.queue-card-history-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  margin-top: 10px;
+}
+
+.queue-history-link {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  font-size: 12px;
+  color: var(--accent);
+  text-underline-offset: 3px;
+}
+
+.queue-card-next-hint {
+  margin: 8px 0 0;
+  font-size: 12px;
+  color: var(--muted);
 }
 
 .queue-card-meta {
@@ -417,7 +512,23 @@
 .queue-policy .queue-policy-restore { background: transparent; }
 .queue-policy-status { flex: none; align-self: flex-start; justify-self: start; padding: 3px 9px; color: var(--success); background: var(--success-soft); border-radius: 999px; font-size: 11px; }
 .queue-policy-status[data-dirty='true'] { color: var(--warning); background: var(--warning-soft); }
-.queue-policy-hint { margin: -6px 0 0; color: var(--muted); font-size: 11px; }
+.queue-policy-section {
+  display: grid;
+  gap: 9px;
+  min-width: 0;
+}
+.queue-policy-section + .queue-policy-section {
+  border-top: 1px solid var(--line);
+  padding-top: 14px;
+}
+.queue-policy-hint,
+.queue-policy-explain {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.55;
+}
+.queue-policy-explain[data-tone='caution'] { color: var(--warning); }
 .queue-policy-grid[data-inactive='true'] { opacity: .58; }
 .queue-switch-input { appearance: none; position: relative; flex: none; width: 38px; height: 22px; margin: 1px 0 0; border: 1px solid var(--line-strong); border-radius: 999px; background: var(--surface-subtle); cursor: pointer; transition: background .16s ease, border-color .16s ease; }
 .queue-switch-input::after { content: ''; position: absolute; top: 2px; left: 2px; width: 16px; height: 16px; border-radius: 50%; background: var(--muted); transition: transform .16s ease, background .16s ease; }

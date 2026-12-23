@@ -3,7 +3,7 @@ import { createPortal } from "react-dom";
 import { X } from "lucide-react";
 import { resolveFieldHelp } from "./domain/resolveFieldHelp";
 import { useDialogLifecycle } from "../dataset-editor/useDialogLifecycle";
-import { sameTrainingValue, type TrainingDraft, type TrainingFieldKind } from "./trainingForm";
+import { jetfireFusionDefault, sameTrainingValue, type TrainingDraft, type TrainingFieldKind } from "./trainingForm";
 import { TrainingBlockInventory } from "./TrainingBlockInventory";
 import { TrainingFieldHelpContent, displayHelpValue } from "./TrainingFieldHelpContent";
 import "./TrainingFieldHelpDialog.css";
@@ -27,6 +27,7 @@ export function TrainingFieldHelpDialog({
   label, fieldKey, value, defaultValue, kind, options, optionLabels, modelFamily, draft, unavailableReason, fieldLinks, onClose,
 }: Props) {
   const help = resolveFieldHelp(fieldKey);
+  const autoFusion = fieldKey === "jetfire_fused_nonlinear" && jetfireFusionDefault(modelFamily, draft.base_compute);
   const differsFromDefault = defaultValue !== undefined && !sameTrainingValue(
     value as TrainingDraft[string], defaultValue as TrainingDraft[string], kind,
   );
@@ -45,7 +46,11 @@ export function TrainingFieldHelpDialog({
         </header>
         <div className="training-field-help-context">
           <dl><div><dt>当前值</dt><dd>{displayHelpValue(value, optionLabels)}</dd></div></dl>
-          {differsFromDefault && <span className="training-field-help-default">与默认值不同 · 默认 {displayHelpValue(defaultValue, optionLabels)}</span>}
+          {autoFusion ? (
+            <span className="training-field-help-default">切换到 Jetfire 时自动开启</span>
+          ) : differsFromDefault && (
+            <span className="training-field-help-default">与默认值不同 · 默认 {displayHelpValue(defaultValue, optionLabels)}</span>
+          )}
           {fieldKey !== "model_family" && <span className="training-field-help-family" aria-label={`模型族 ${modelFamily || "未指定"}`}>{modelFamily || "未指定"}</span>}
         </div>
         {unavailableReason && <dl className="training-field-help-unavailable"><dt>不可用原因</dt><dd>{unavailableReason}</dd></dl>}

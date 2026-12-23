@@ -1,20 +1,21 @@
 import { useEffect, useState } from "react";
-import { ClipboardCheck, Gpu } from "lucide-react";
+import { ClipboardCheck } from "lucide-react";
 import { CommandDialog } from "../../components/CommandDialog";
 import { TrainingEstimate } from "./TrainingEstimate";
 import { TrainingPatchPreview } from "./TrainingPatchPreview";
 import { TrainingPreflightPanel } from "./TrainingPreflightPanel";
-import { TrainingVramPlanner } from "./TrainingVramPlanner";
 import type { useTrainingWorkspace } from "./useTrainingWorkspace";
 
-export type TrainingToolModal = "estimate" | "validation" | "vram" | null;
+export type TrainingToolModal = "estimate" | "validation" | null;
 
 export function TrainingTools({
   state,
+  preflightLinks,
   open: controlledOpen,
   onOpenChange,
 }: {
   state: ReturnType<typeof useTrainingWorkspace>;
+  preflightLinks: ReadonlyMap<string, () => void>;
   open?: TrainingToolModal;
   onOpenChange?: (next: TrainingToolModal) => void;
 }) {
@@ -34,17 +35,6 @@ export function TrainingTools({
     <>
       <button
         type="button"
-        className="compact-tool training-vram-command"
-        title="显存规划"
-        aria-label="显存规划"
-        disabled={!state.selectedFile || state.busy}
-        onClick={() => setOpen("vram")}
-      >
-        <Gpu size={16} />
-        <span>显存规划</span>
-      </button>
-      <button
-        type="button"
         className="compact-tool training-validation-command"
         title="查看变更对比与兼容预检结果"
         aria-label="预览与预检"
@@ -53,8 +43,7 @@ export function TrainingTools({
         <ClipboardCheck size={16} />
         <span>变更与预检</span>
       </button>
-      {open === "vram" && <TrainingVramPlanner state={state} onClose={() => setOpen(null)} />}
-      {open && open !== "vram" && (
+      {open && (
         <CommandDialog
           title={open === "estimate" ? "训练量估算" : "预览与预检"}
           onClose={() => setOpen(null)}
@@ -92,36 +81,8 @@ export function TrainingTools({
                 result={preflight.data}
                 pending={preflight.isPending}
                 error={preflight.error?.message}
-                onLocate={(key) => {
-                  const directTarget = state.fields.find((field) => field.key === key);
-                  const datasetSourceKey = key === "source_image_dir"
-                    || key === "datasets"
-                    || /^dataset_\d+_(source_dir|image_dir)$/.test(key);
-                  const target = state.fields.find((field) => field.key === "dataset_config");
-                  const locateKey = datasetSourceKey && target && (!directTarget || key === "source_image_dir" || key === "datasets")
-                    ? "dataset_config"
-                    : key;
-                  const locateField = locateKey === "dataset_config" && datasetSourceKey
-                    ? target
-                    : directTarget;
-                  if (locateField) state.setActiveStage(locateField.group);
-                  setOpen(null);
-                  if (locateKey === "dataset_config" && datasetSourceKey) {
-                    state.setFieldView("applicable");
-                  } else {
-                    state.setFieldView("all");
-                  }
-                  state.setFieldSearch(locateKey);
-                  requestAnimationFrame(() => {
-                    const field = document.getElementById(`training-field-${locateKey}`);
-                    if (field && typeof field.scrollIntoView === "function") {
-                      field.scrollIntoView({ block: "center" });
-                    }
-                    const control = field?.querySelector<HTMLElement>("input, select, textarea");
-                    if (control && !control.matches(":disabled")) control.focus({ preventScroll: true });
-                    else field?.focus({ preventScroll: true });
-                  });
-                }}
+                locations={preflightLinks}
+                onLocated={() => setOpen(null)}
               />
             </>
           )}

@@ -294,7 +294,7 @@ export const FIELD_HELP_RESOURCES_ZH = {
       {
         value: 'w8a8_jetfire',
         when: 'Block INT8（Jetfire）按 32×32 分块量化，默认前向与输入梯度均使用 INT8。',
-        detail: 'Linux 上的 sm80+ 设备在编译工具链可用时默认加载原生 CUDA 扩展。扩展无法加载时自动回退到 Triton。',
+        detail: '在 Anima、MOSS-Image 和 Krea-2 上选择此项时，WebUI 会自动开启融合非线性。Linux 上的 sm80+ 设备在编译工具链可用时默认加载原生 CUDA 扩展。扩展无法加载时自动回退到 Triton。',
       },
       {
         value: 'w8a8_fp8',
@@ -414,8 +414,8 @@ export const FIELD_HELP_RESOURCES_ZH = {
   },
   jetfire_fused_nonlinear: {
     version: 2,
-    summary: '在 Anima、MOSS-Image 与 Krea-2 中将归一化/调制与 MLP 激活直接融合产出 32×32 Block-INT8，省略中间 BF16 往返（默认关闭）。',
-    recommendation: '使用 Anima、MOSS-Image 或 Krea-2 启用 Jetfire 时推荐开启，进一步提升端到端吞吐并降低激活峰值显存（Anima 长训建议同时开启反向随机舍入）。',
+    summary: '将归一化、调制与 MLP 激活直接融合为 32×32 Block-INT8，省去中间 BF16 读写。',
+    recommendation: '在 Anima、MOSS-Image 或 Krea-2 上选择 Jetfire，或在使用 Jetfire 时切换到支持融合的模型族，WebUI 会自动开启此项。可手动关闭。重新打开配置时沿用已保存的值。Anima 长训建议同时开启反向随机舍入。',
     constraints: [
       '仅对 Anima、MOSS-Image 与 Krea-2 生效；Z-Image 与 Qwen-Image 2.1 保持线性层路径。',
       '两种 jetfire_mode（bidirectional_int8 与 forward_int8_backward_bf16）均可用；rank-16 BF16 LoRA 同步启用融合上投影累加。',

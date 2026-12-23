@@ -3,10 +3,10 @@ import { useEffect, useId, useRef, useState } from 'react';
 import type { QueueSnapshot } from './api';
 
 const commands = [
-  ['clear-error', 'error', '清理异常记录'],
-  ['cancel-waiting', 'queued', '取消全部等待'],
-  ['clear-completed', 'done', '清理已完成'],
-  ['clear-canceled', 'canceled', '清理已取消'],
+  ['clear-error', 'error', '清理异常记录', true, '仅移出队列异常条目，保留历史与权重'],
+  ['cancel-waiting', 'queued', '取消全部等待', true, '中止未开始排队项，不影响正在运行任务'],
+  ['clear-completed', 'done', '清理已完成', false, '仅移出已完成条目，保留训练历史'],
+  ['clear-canceled', 'canceled', '清理已取消', false, '仅移出已取消条目，释放列表视图'],
 ] as const;
 
 type Props = {
@@ -58,8 +58,9 @@ export function QueueBulkMenu({ counts, disabled, onSelectAction }: Props) {
         event.preventDefault();
         items[(next + items.length) % items.length]?.focus();
       }}>
-      {commands.map(([action, state, label]) => <button key={action} type="button" role="menuitem" tabIndex={-1}
-        disabled={!counts[state]} data-danger={state === 'error' || undefined}
+      <p className="queue-bulk-note">批量操作作用于全队列快照（含当前筛选隐藏项），点击后需二次确认。</p>
+      {commands.map(([action, state, label, danger, hint]) => <button key={action} type="button" role="menuitem" tabIndex={-1}
+        disabled={!counts[state]} data-danger={danger || undefined} title={hint}
         onClick={() => { close(); onSelectAction(action); }}>
         {label}<span>{counts[state] ?? 0}</span>
       </button>)}

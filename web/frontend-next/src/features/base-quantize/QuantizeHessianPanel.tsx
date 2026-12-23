@@ -1,4 +1,4 @@
-import { ChevronDown, ChevronRight, Sparkles } from "lucide-react";
+import { AlertTriangle, ChevronDown, ChevronRight, Sparkles } from "lucide-react";
 import { useEffect, useState } from "react";
 import type { CollectHessianRequest, CpuPriority, SuggestHessianResponse } from "./api";
 import { BaseQuantFieldHelp, QuantizeField } from "./BaseQuantFieldHelp";
@@ -108,10 +108,19 @@ export function QuantizeHessianPanel({
 
   return (
     <div className="tool-field tool-field-wide bq-hessian-box" data-missing={!hessianDir.trim() ? "true" : undefined}>
-      <div className="bq-field-label">
-        <label htmlFor="bq-hessian_dir">Hessian 目录（必填）</label>
-        <BaseQuantFieldHelp field="hessian_dir" label="Hessian 目录（必填）" />
+      <div className="bq-hessian-head">
+        <div className="bq-field-label">
+          <label htmlFor="bq-hessian_dir">Hessian 目录（必填）</label>
+          <BaseQuantFieldHelp field="hessian_dir" label="Hessian 目录（必填）" />
+        </div>
+        <span className="tool-pill" data-tone={hessianDir.trim() ? "success" : "warning"}>
+          {hessianDir.trim() ? `已填 · ${encoderMode}` : `待提供 · ${encoderMode}`}
+        </span>
       </div>
+
+      <p className="bq-field-inline-hint">
+        当前模式 <code className="tool-code-chip">{encoderMode}</code> 需要激活 Hessian 侧车；已有目录直接填入，首次使用可点「自动建议目录」并展开在线采集。
+      </p>
 
       <div className="bq-output">
         <input
@@ -261,9 +270,15 @@ export function QuantizeHessianPanel({
           </div>
 
           {encoderMode === "block_ldlq" && (
-            <p className="bq-hessian-warn">
-              block_ldlq 会为每层保存完整 FP64 旋转矩阵，磁盘与内存需求显著大于 diag_h；建议设置每轮模块上限（如 4–8）并先点击「自动建议目录」确认剩余空间。
-            </p>
+            <div className="tool-callout" data-tone="warning">
+              <span className="tool-callout-title">
+                <AlertTriangle size={14} aria-hidden="true" />
+                磁盘与内存占用提醒
+              </span>
+              <p className="tool-callout-body">
+                block_ldlq 会为每层保存完整 FP64 旋转矩阵，磁盘与内存需求显著大于 diag_h；建议设置每轮模块上限（如 4–8）并先点击「自动建议目录」确认剩余空间。
+              </p>
+            </div>
           )}
 
           <div className="tool-row bq-hessian-actions">

@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import { GROUPS } from "./useTrainingWorkspace";
 import type { TrainingFieldSpec } from "./trainingForm";
 import type { TrainingEditorView } from "./useTrainingEditorView";
@@ -7,12 +8,14 @@ export function TrainingStageNav({
   onSelect,
   filtered,
   fields,
+  extra,
 }: {
   view: TrainingEditorView;
   activeStage: string;
   onSelect: (stage: string) => void;
   filtered: boolean;
   fields: TrainingFieldSpec[];
+  extra?: ReactNode;
 }) {
   const stream = view === "stream";
   return (
@@ -64,6 +67,7 @@ export function TrainingStageNav({
           )}
         </button>
       ))}
+      {extra}
     </nav>
   );
 }

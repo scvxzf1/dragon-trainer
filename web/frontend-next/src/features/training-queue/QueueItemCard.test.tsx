@@ -1,9 +1,11 @@
-import { render, screen } from '@testing-library/react';
+import { cleanup, render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { QueueItemCard, queueItemTitle } from './QueueItemCard';
 import type { QueueItem, QueueSnapshot } from './api';
+
+afterEach(cleanup);
 
 function snapshot(): QueueSnapshot {
   return {
@@ -28,6 +30,15 @@ describe('queueItemTitle', () => {
 });
 
 describe('QueueItemCard', () => {
+  it('only labels the model family when provided by the queue', () => {
+    const props = { snapshot: snapshot(), queuedPosition: 0, queuedTotal: 1, onAction: vi.fn() };
+    const item = { id: 'q1', state: 'queued', source_config_file: 'animal.toml' };
+    const { rerender } = render(<QueueItemCard {...props} item={item} />);
+    expect(screen.queryByTitle(/模型族/)).toBeNull();
+    rerender(<QueueItemCard {...props} item={{ ...item, model_family: 'krea2_raw' }} />);
+    expect(screen.getByTitle('模型族：krea2_raw')).toBeInTheDocument();
+  });
+
   it('renders move actions for queued items and reports clicks', async () => {
     const user = userEvent.setup();
     const onAction = vi.fn();

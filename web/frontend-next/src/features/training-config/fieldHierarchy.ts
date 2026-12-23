@@ -280,13 +280,15 @@ export function partitionClusterFields(
     }
   }
 
+  // A modified child still needs its parent when that parent would normally be folded away.
+  const folded = drawerFields.filter((field) => !childBuckets.has(field.key));
   const items = fields
-    .filter((field) => !consumed.has(field.key))
+    .filter((field) => !consumed.has(field.key) || childBuckets.has(field.key))
     .map((field) => ({ field, children: childBuckets.get(field.key) || [] }));
 
   return {
     items,
-    drawerFields,
-    drawerOwnCount: drawerFields.filter((field) => ownKeys.has(field.key)).length,
+    drawerFields: folded,
+    drawerOwnCount: folded.filter((field) => ownKeys.has(field.key)).length,
   };
 }

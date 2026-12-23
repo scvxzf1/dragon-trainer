@@ -6,14 +6,16 @@ type Props = {
   result?: TrainingPreflightResponse;
   pending: boolean;
   error?: string;
-  onLocate?: (key: string) => void;
+  locations?: ReadonlyMap<string, () => void>;
+  onLocated?: () => void;
 };
 
 export function TrainingPreflightPanel({
   result,
   pending,
   error,
-  onLocate,
+  locations,
+  onLocated,
 }: Props) {
   const tone = result
     ? result.summary.errors > 0
@@ -93,8 +95,11 @@ export function TrainingPreflightPanel({
                 <div>
                   <strong>{check.message}</strong>
                   {check.path ? <code>{check.path}</code> : null}
-                  {onLocate && check.level !== "ok" && check.key && (
-                    <button type="button" onClick={() => onLocate(check.key)}>
+                  {check.level !== "ok" && locations?.has(check.key) && (
+                    <button type="button" onClick={() => {
+                      locations.get(check.key)?.();
+                      onLocated?.();
+                    }}>
                       定位 {check.key}
                     </button>
                   )}

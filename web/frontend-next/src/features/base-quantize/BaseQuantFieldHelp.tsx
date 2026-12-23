@@ -42,13 +42,16 @@ export function BaseQuantFieldHelp({ field, label }: HelpProps) {
             <section
               ref={popoverRef}
               id={contentId}
-              className="dataset-field-help-popover"
+              className="dataset-field-help-popover bq-help-popover"
               role="note"
               aria-label={`${accessibleLabel}说明`}
               style={position}
             >
-              <header>
-                <strong>{accessibleLabel}</strong>
+              <header className="bq-help-popover-head">
+                <div className="bq-help-popover-title">
+                  <strong>{accessibleLabel}</strong>
+                  {help.technicalKey && <code className="tool-code-chip">{help.technicalKey}</code>}
+                </div>
                 <button
                   type="button"
                   className="dataset-field-help-close"
@@ -61,13 +64,13 @@ export function BaseQuantFieldHelp({ field, label }: HelpProps) {
                   <X size={16} aria-hidden="true" />
                 </button>
               </header>
-              <p>{help.summary}</p>
-              <div className="dataset-field-help-recommendation">
-                <strong>建议</strong>
+              <p className="bq-help-summary">{help.summary}</p>
+              <div className="dataset-field-help-recommendation bq-help-block" data-tone="info">
+                <strong>推荐做法</strong>
                 <p>{help.recommendation}</p>
               </div>
               {help.options?.length ? (
-                <table>
+                <table className="bq-help-options">
                   <thead>
                     <tr>
                       <th>选项</th>
@@ -79,7 +82,7 @@ export function BaseQuantFieldHelp({ field, label }: HelpProps) {
                       <tr key={option.value}>
                         <td>
                           <strong>{option.label}</strong>
-                          <code>{option.value}</code>
+                          <code className="tool-code-chip">{option.value}</code>
                         </td>
                         <td>{option.when}</td>
                       </tr>
@@ -88,9 +91,15 @@ export function BaseQuantFieldHelp({ field, label }: HelpProps) {
                 </table>
               ) : null}
               {help.note ? (
-                <div className="dataset-field-help-note">
-                  <strong>注意</strong>
+                <div className="dataset-field-help-note bq-help-block" data-tone="warning">
+                  <strong>约束提醒</strong>
                   <p>{help.note}</p>
+                </div>
+              ) : null}
+              {help.nextStep ? (
+                <div className="bq-help-block" data-tone="success">
+                  <strong>训练联动</strong>
+                  <p>{help.nextStep}</p>
                 </div>
               ) : null}
             </section>,
@@ -105,11 +114,12 @@ type FieldProps = {
   id: string;
   label: string;
   helpKey?: BaseQuantHelpKey;
+  hint?: string;
   className?: string;
   children: ReactNode;
 };
 
-export function QuantizeField({ id, label, helpKey, className = "tool-field", children }: FieldProps) {
+export function QuantizeField({ id, label, helpKey, hint, className = "tool-field", children }: FieldProps) {
   return (
     <div className={className}>
       <div className="bq-field-label">
@@ -117,6 +127,7 @@ export function QuantizeField({ id, label, helpKey, className = "tool-field", ch
         {helpKey && <BaseQuantFieldHelp field={helpKey} label={label} />}
       </div>
       {children}
+      {hint && <p className="bq-field-inline-hint">{hint}</p>}
     </div>
   );
 }

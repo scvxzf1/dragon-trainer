@@ -9,7 +9,7 @@ test("training command menus preserve core actions and dismiss accessibly", asyn
   const commandBar = page.getByRole("group", { name: "训练配置操作" });
   await expect(commandBar.getByRole("button", { name: "加入队列" })).toBeVisible();
   await expect(commandBar.getByRole("button", { name: "立即启动" })).toBeVisible();
-  await expect(commandBar.getByRole("button", { name: "预检" })).toBeVisible();
+  await expect(commandBar.getByRole("button", { name: "预检", exact: true })).toBeVisible();
   await expect(commandBar.getByRole("button", { name: "保存配置" })).toBeVisible();
   await expect(commandBar.getByRole("button", { name: "采样" })).toBeVisible();
   await expect(commandBar.getByRole("button", { name: "预览与预检" })).toBeVisible();

@@ -7,12 +7,15 @@ export type QueueItem = {
   state?: string;
   kind?: string;
   requires_preprocess?: boolean;
+  model_family?: string;
   variant?: string;
   preset?: string;
   methods_subdir?: string;
+  distributed_mode?: string;
   runtime_config_file?: string;
   source_config_file?: string;
   gpu_whitelist?: string[];
+  runtime_info?: Record<string, unknown>;
   resume_info?: { checkpoint?: string; checkpoint_name?: string } & Record<string, unknown>;
   retry_of?: string;
   attempt?: number;

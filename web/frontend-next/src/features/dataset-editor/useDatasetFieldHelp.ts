@@ -8,7 +8,7 @@ function placePopover(trigger: HTMLElement, popover: HTMLElement) {
   const below = window.innerHeight - anchor.bottom - margin - gap;
   const above = anchor.top - margin - gap;
   const availableHeight = Math.max(0, window.innerHeight - margin * 2);
-  const maxHeight = Math.min(availableHeight, Math.max(120, below, above));
+  const maxHeight = Math.min(520, window.innerHeight * 0.72, availableHeight, Math.max(120, below, above));
   const height = Math.min(popover.scrollHeight, maxHeight);
   const top = height <= below || below >= above ? anchor.bottom + gap : anchor.top - gap - height;
   return {

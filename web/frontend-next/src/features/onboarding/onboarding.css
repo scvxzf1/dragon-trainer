@@ -90,6 +90,8 @@
   margin: 4px 0 12px;
 }
 .guide-welcome .guide-row:last-child button { flex: 1; }
+body:has(.training-editor-column:focus-within, .dataset-field-help-popover) .guide-welcome,
+body:has(.queue-policy:is(:focus-within, [data-dirty="true"])) .guide-welcome,
 body:has([role="dialog"], [role="alertdialog"], [role="menu"], dialog[open], [data-guide="app-nav"][data-expanded="true"]) .guide-welcome,
 body:has([aria-modal="true"]:not(.guide-dialog), dialog[open]) :is(.guide-layer, .guide-menu) {
   display: none;

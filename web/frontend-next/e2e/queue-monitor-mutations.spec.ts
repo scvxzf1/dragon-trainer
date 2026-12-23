@@ -109,6 +109,27 @@ for (const status of [409, 503] as const) {
   });
 }
 
+test("queue cancel cannot stop a task that started during confirmation", async ({ page }) => {
+  const mocks = await mockWorkspace(page);
+  let running = false;
+  await page.route((url) => url.pathname === "/api/training/queue", (route) => route.fulfill({
+    json: {
+      ok: true, paused: false, status: running ? "running" : "idle",
+      summary: { total: 1, queued: running ? 0 : 1, running: running ? 1 : 0 },
+      items: [{ id: "moving", state: running ? "running" : "queued", variant: "Race fixture" }],
+    },
+  }));
+  await page.goto("/next/queue");
+  const card = page.locator('.queue-card[data-item-id="moving"]');
+  await card.getByRole("button", { name: "取消", exact: true }).click();
+  running = true;
+  await page.getByRole("dialog").getByRole("button", { name: "确认取消" }).click();
+  await expect(page.getByRole("alert")).toContainText("任务状态已变化");
+  await expect(card).toHaveAttribute("data-state", "running");
+  expect(mocks.writes).toEqual([]);
+  expect(mocks.unhandled).toEqual([]);
+});
+
 test("queue cancel reconciles a stale item after a 404 without retrying", async ({ page }) => {
   const mocks = await mockWorkspace(page);
   let serverHasItem = true;
@@ -162,7 +183,7 @@ test("queue cancel reconciles a stale item after a 404 without retrying", async 
   expect(deleteCalls).toHaveLength(1);
 
   await page.getByRole("button", { name: "刷新", exact: true }).click();
-  await expect(page.getByText("当前筛选下没有队列任务。", { exact: true })).toBeVisible();
+  await expect(page.getByText("当前没有排队的训练任务", { exact: true })).toBeVisible();
   await expect(card).toHaveCount(0);
   await expect(page.getByRole("alert")).toHaveCount(0);
   await expect(page.getByRole("status")).toContainText("当前快照已核对");
@@ -378,7 +399,7 @@ test("queue stop is scoped to the running item and never requests runtime deleti
   });
 
   releaseStop();
-  await expect(page.getByText("当前筛选下没有队列任务。", { exact: true })).toBeVisible();
+  await expect(page.getByText("当前筛选下没有任务", { exact: true })).toBeVisible();
   await page.getByRole("button", { name: "取消 1", exact: true }).click();
   await expect(card).toHaveAttribute("data-state", "canceled");
   await expect(card.getByRole("button", { name: "移出列表", exact: true })).toBeEnabled();
@@ -433,7 +454,7 @@ test("queue stop keeps the old snapshot after a lost response and reconciles on 
   }]);
 
   await page.getByRole("button", { name: "刷新", exact: true }).click();
-  await expect(page.getByText("当前筛选下没有队列任务。", { exact: true })).toBeVisible();
+  await expect(page.getByText("当前筛选下没有任务", { exact: true })).toBeVisible();
   await expect(page.getByRole("alert")).toHaveCount(0);
   await expect(page.getByRole("status")).toContainText("当前快照已核对");
   await page.getByRole("button", { name: "取消 1", exact: true }).click();
@@ -482,7 +503,7 @@ test("queue remove deletes only a completed list entry after explicit confirmati
   await expect(dialog).toContainText("只从队列列表移除这条已结束记录吗？");
   await dialog.getByRole("button", { name: /^确认/ }).click();
 
-  await expect(page.getByText("当前筛选下没有队列任务。", { exact: true })).toBeVisible();
+  await expect(page.getByText("当前没有排队的训练任务", { exact: true })).toBeVisible();
 
   expect(removeCalls).toEqual([{
     method: "DELETE",
@@ -539,7 +560,7 @@ test("queue remove keeps the old snapshot after a lost response and reconciles o
   }]);
 
   await page.getByRole("button", { name: "刷新", exact: true }).click();
-  await expect(page.getByText("当前筛选下没有队列任务。", { exact: true })).toBeVisible();
+  await expect(page.getByText("当前没有排队的训练任务", { exact: true })).toBeVisible();
   await expect(card).toHaveCount(0);
   await expect(page.getByRole("alert")).toHaveCount(0);
   await expect(page.getByRole("status")).toContainText("当前快照已核对");
@@ -691,10 +712,14 @@ test("monitor distinguishes no task and unknown status without enabling stop", a
   expect(metricReads).toBe(0);
   expect(logReads).toBe(0);
 
+  await page.route("**/api/training/history/task-unknown", (route) =>
+    route.fulfill({ json: { ok: true, task: { id: "task-unknown", state: "future-state" } } }),
+  );
   status = { task_id: "task-unknown", status: "future-state" };
   await expect(page.getByRole("link", { name: "task-unknown", exact: true })).toBeVisible({ timeout: 5000 });
-  await expect(page.locator(".monitor-state")).toHaveText("未知");
-  await expect(page.getByRole("button", { name: "停止训练", exact: true })).toBeDisabled();
+  await expect(page.locator(".monitor-state")).toHaveText("已结束");
+  await expect(page.getByRole("button", { name: "停止训练", exact: true })).toHaveCount(0);
+  await expect(page.getByRole("status", { name: "任务结果保留" })).toHaveCount(0);
   expect(mocks.writes).toEqual([]);
   expect(mocks.unhandled).toEqual([]);
 });
@@ -714,20 +739,25 @@ test("monitor recovers GPU details after a 503 without losing task status", asyn
   await expect(page.getByLabel("GPU读取状态")).toContainText("GPU probe unavailable");
   await expect(page.getByRole("button", { name: "重试GPU", exact: true })).toBeEnabled();
   await expect(page.locator(".monitor-state")).toHaveText("运行中");
-  await expect(page.getByRole("log")).toContainText("step 840");
+  await expect(page.getByRole("region", { name: "实时日志" })).toContainText("step 840");
   await expect(page.getByText("未检测到 GPU 信息", { exact: true })).toHaveCount(0);
 
   unavailable = false;
   await page.getByRole("button", { name: "重试GPU", exact: true }).click();
   await expect(page.locator(".monitor-gpu-card")).toContainText("Recovered fixture GPU");
-  await expect(page.getByLabel("GPU读取状态")).not.toContainText("unavailable");
+  await expect(page.getByLabel("GPU读取状态")).toHaveCount(0);
   expect(gpuReads).toBeGreaterThanOrEqual(2);
+  await page.getByRole("button", { name: "展开实时日志" }).click();
+  await expect(page.getByRole("log")).toContainText("step 840");
   expect(mocks.writes).toEqual([]);
   expect(mocks.unhandled).toEqual([]);
 });
 
 test("monitor stop locks while pending and reflects the confirmed idle state", async ({ page }) => {
   const mocks = await mockWorkspace(page);
+  await page.route("**/api/training/history/run-success", (route) =>
+    route.fulfill({ json: { ok: true, task: { id: "run-success", state: "idle", message: "训练已停止" } } }),
+  );
   let status: Record<string, unknown> = { task_id: "run-success", status: "running", job: "training" };
   let releaseStop: () => void = () => {};
   const stopGate = new Promise<void>((resolve) => { releaseStop = resolve; });
@@ -754,8 +784,9 @@ test("monitor stop locks while pending and reflects the confirmed idle state", a
   expect(stopCalls[0]).toEqual({ task_id: "run-success" });
 
   releaseStop();
-  await expect(page.locator(".monitor-state")).toHaveText("空闲");
-  await expect(stop).toBeDisabled();
+  await expect(page.locator(".monitor-state")).toHaveText("已结束");
+  await expect(stop).toHaveCount(0);
+  await expect(page.getByRole("status", { name: "任务结果保留" })).toContainText("已停止");
   await expect(page.getByRole("alert")).toHaveCount(0);
   expect(mocks.writes).toEqual([]);
   expect(mocks.unhandled).toEqual([]);
@@ -763,6 +794,9 @@ test("monitor stop locks while pending and reflects the confirmed idle state", a
 
 test("monitor reports an unknown stop result and reconciles status without retrying", async ({ page }) => {
   const mocks = await mockWorkspace(page);
+  await page.route("**/api/training/history/run-unknown", (route) =>
+    route.fulfill({ json: { ok: true, task: { id: "run-unknown", state: "idle", message: "训练已停止" } } }),
+  );
   let status: Record<string, unknown> = { task_id: "run-unknown", status: "running", job: "training" };
   const stopCalls: unknown[] = [];
   await page.route((url) => url.pathname === "/api/training/status", (route) =>
@@ -781,8 +815,9 @@ test("monitor reports an unknown stop result and reconciles status without retry
   await page.getByRole("dialog", { name: "停止训练" }).getByRole("button", { name: "停止训练" }).click();
 
   await expect(page.getByRole("alert")).toContainText("操作结果尚未确认");
-  await expect(page.locator(".monitor-state")).toHaveText("空闲");
-  await expect(stop).toBeDisabled();
+  await expect(page.locator(".monitor-state")).toHaveText("已结束");
+  await expect(stop).toHaveCount(0);
+  await expect(page.getByRole("status", { name: "任务结果保留" })).toContainText("已停止");
   expect(stopCalls).toEqual([{ task_id: "run-unknown" }]);
   expect(mocks.writes).toEqual([]);
   expect(mocks.unhandled).toEqual([]);

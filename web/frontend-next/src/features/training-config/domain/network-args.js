@@ -19,6 +19,20 @@ export function parseNetworkArgEntry(raw) {
     };
 }
 
+export function networkArgOptions(raw) {
+    let options = raw;
+    if (typeof raw === 'string' && raw) {
+        try {
+            options = JSON.parse(raw);
+        } catch {
+            return undefined;
+        }
+    }
+    if (!Array.isArray(options)) return options || {};
+    return Object.fromEntries(options.map(parseNetworkArgEntry).filter(Boolean)
+        .map(({ arg, value }) => [arg.toLowerCase(), value]));
+}
+
 export function parseBooleanNetworkArg(value, fallback = false) {
     if (typeof value === 'boolean') return value;
     if (value === 1 || value === 0) return Boolean(value);

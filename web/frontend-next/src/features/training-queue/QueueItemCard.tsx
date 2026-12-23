@@ -4,8 +4,13 @@ import {
   ArrowDownToLine,
   ArrowUp,
   ArrowUpToLine,
+  Cpu,
+  History,
+  Layers,
+  RotateCcw,
 } from "lucide-react";
 import { Link } from "react-router-dom";
+import { formatModelFamilyBadge } from "../training-history/historyDisplay";
 
 const STATE_LABELS: Record<string, string> = {
   queued: "等待",
@@ -13,6 +18,14 @@ const STATE_LABELS: Record<string, string> = {
   done: "已完成",
   error: "异常",
   canceled: "已取消",
+};
+
+const STATE_NEXT_ACTION_HINT: Record<string, string> = {
+  running: "正在执行；可点“停止”终止当前任务",
+  queued: "排队等待中；可调整顺序或取消",
+  error: "执行异常；可核对日志后点“重试”或“移出列表”",
+  done: "已完成；可查看历史记录、重试或移出列表",
+  canceled: "已取消；可点“重试”重新排队或移出列表",
 };
 
 function basename(path: string) {
@@ -45,6 +58,12 @@ function queueItemTime(item: QueueItem) {
   return item.created_at_text || "";
 }
 
+function queueItemTimeLabel(item: QueueItem) {
+  if (item.state === "running") return "开始";
+  if (["done", "error", "canceled"].includes(String(item.state))) return "结束";
+  return "入队";
+}
+
 type Props = {
   disabled?: boolean;
   item: QueueItem;
@@ -73,9 +92,18 @@ export function QueueItemCard({
   const gpu = item.gpu_whitelist?.length
     ? `GPU ${item.gpu_whitelist.join(", ")}`
     : "自动选择 GPU";
+  const modelFamily = String(item.model_family || item.runtime_info?.model_family || "").trim();
+  const modelBadge = formatModelFamilyBadge(modelFamily);
+  const presetLabel = String(item.preset || "").trim();
   const message = String(item.message || "").trim();
+  const historyIds = item.history_task_ids ?? [];
   const finished = ["done", "error", "canceled"].includes(state);
   const actionable = state === "queued" || state === "running";
+  const timeText = queueItemTime(item);
+  const nextHint =
+    state === "queued" && snapshot.paused
+      ? "队列已暂停；恢复队列后按顺位执行，当前可调序或取消"
+      : STATE_NEXT_ACTION_HINT[state];
 
   return (
     <article
@@ -89,44 +117,93 @@ export function QueueItemCard({
           <span className="queue-state" data-state={state}>
             {STATE_LABELS[state] || state}
           </span>
+          {state === "queued" && queuedPosition >= 0 ? (
+            <span className="queue-order-badge" title={`当前等待队列第 ${queuedPosition + 1} 位`}>
+              #{queuedPosition + 1}
+            </span>
+          ) : null}
+          {modelBadge ? (
+            <span
+              className="queue-model-badge"
+              data-family={modelFamily}
+              title={`模型族：${modelFamily}`}
+            >
+              {modelBadge}
+            </span>
+          ) : null}
           <h3>{queueItemTitle(item)}</h3>
           {item.requires_preprocess ? (
-            <span className="queue-chip">含预处理</span>
+            <span className="queue-chip" data-kind="preprocess">含预处理</span>
           ) : null}
-          {item.retry_of ? <span className="queue-chip">重试任务</span> : null}
-          <time>{queueItemTime(item)}</time>
+          {item.retry_of ? (
+            <span className="queue-chip" data-kind="retry">
+              <RotateCcw size={11} aria-hidden="true" />
+              重试任务
+            </span>
+          ) : null}
+          {timeText ? (
+            <time title={`${queueItemTimeLabel(item)}时间：${timeText}`}>
+              {queueItemTimeLabel(item)} {timeText}
+            </time>
+          ) : null}
         </div>
         <div className="queue-card-meta">
-          <span>{item.kind === "resume" ? "续训" : "训练"}</span>
-          <span>{item.methods_subdir || "gui-methods"}</span>
-          <span>{gpu}</span>
-          <span>
+          <span className="queue-meta-pill">
+            <Layers size={12} aria-hidden="true" />
+            {item.kind === "resume" ? "续训" : "训练"}
+            {presetLabel ? ` · 预设 ${presetLabel}` : ""}
+          </span>
+          <span className="queue-meta-pill" data-kind="gpu">
+            <Cpu size={12} aria-hidden="true" />
+            {gpu}
+          </span>
+          <span className="queue-meta-pill" data-kind="attempt">
             尝试 {attempt} / {maxAttempts}
           </span>
+          <span className="queue-meta-secondary" title="配置目录分组">
+            {item.methods_subdir || "gui-methods"}
+          </span>
         </div>
-        {message ? <p className="queue-card-message">{message}</p> : null}
-        <dl className="queue-card-paths">
-          {item.runtime_config_file ? (
-            <div>
-              <dt>运行配置</dt>
-              <dd title={item.runtime_config_file}>
-                {item.runtime_config_file}
-              </dd>
-            </div>
-          ) : null}
-          {item.source_config_file &&
-          item.source_config_file !== item.runtime_config_file ? (
-            <div>
-              <dt>源配置</dt>
-              <dd title={item.source_config_file}>{item.source_config_file}</dd>
-            </div>
-          ) : null}
-        </dl>
-        {!!item.history_task_ids?.length && (
-          <div className="toolbar">
-            {item.history_task_ids.map((taskId) => (
-              <Link key={taskId} to={`/history/${encodeURIComponent(taskId)}`}>
-                历史记录
+        {message ? (
+          <p className="queue-card-message" data-state={state}>
+            {message}
+          </p>
+        ) : null}
+        {nextHint ? (
+          <p className="queue-card-next-hint">{nextHint}</p>
+        ) : null}
+        {(item.runtime_config_file ||
+          (item.source_config_file &&
+            item.source_config_file !== item.runtime_config_file)) ? (
+          <dl className="queue-card-paths">
+            {item.runtime_config_file ? (
+              <div>
+                <dt>运行配置</dt>
+                <dd title={item.runtime_config_file}>
+                  {item.runtime_config_file}
+                </dd>
+              </div>
+            ) : null}
+            {item.source_config_file &&
+            item.source_config_file !== item.runtime_config_file ? (
+              <div>
+                <dt>源配置</dt>
+                <dd title={item.source_config_file}>{item.source_config_file}</dd>
+              </div>
+            ) : null}
+          </dl>
+        ) : null}
+        {historyIds.length > 0 && (
+          <div className="queue-card-history-links">
+            {historyIds.map((taskId) => (
+              <Link
+                key={taskId}
+                className="queue-history-link"
+                title={taskId}
+                to={`/history/${encodeURIComponent(taskId)}`}
+              >
+                <History size={12} aria-hidden="true" />
+                历史记录{historyIds.length > 1 ? " · " + taskId : ""}
               </Link>
             ))}
           </div>
@@ -137,7 +214,7 @@ export function QueueItemCard({
         disabled={disabled}
       >
         {state === "queued" ? (
-          <div className="queue-move-group">
+          <div className="queue-move-group" aria-label="调整排队顺序">
             <button
               type="button"
               title="置顶"
@@ -145,7 +222,7 @@ export function QueueItemCard({
               disabled={queuedPosition === 0}
               onClick={() => onAction("move", item, "top")}
             >
-              <ArrowUpToLine size={16} />
+              <ArrowUpToLine size={15} />
             </button>
             <button
               type="button"
@@ -154,7 +231,7 @@ export function QueueItemCard({
               disabled={queuedPosition === 0}
               onClick={() => onAction("move", item, "up")}
             >
-              <ArrowUp size={16} />
+              <ArrowUp size={15} />
             </button>
             <button
               type="button"
@@ -163,7 +240,7 @@ export function QueueItemCard({
               disabled={queuedPosition === queuedTotal - 1}
               onClick={() => onAction("move", item, "down")}
             >
-              <ArrowDown size={16} />
+              <ArrowDown size={15} />
             </button>
             <button
               type="button"
@@ -172,30 +249,40 @@ export function QueueItemCard({
               disabled={queuedPosition === queuedTotal - 1}
               onClick={() => onAction("move", item, "bottom")}
             >
-              <ArrowDownToLine size={16} />
+              <ArrowDownToLine size={15} />
             </button>
           </div>
         ) : null}
         {finished ? (
-          <button type="button" onClick={() => onAction("retry", item)}>
+          <button
+            type="button"
+            className="queue-action-retry"
+            onClick={() => onAction("retry", item)}
+          >
             重试
           </button>
         ) : null}
-        {actionable ? (
-          <button
-            type="button"
-            className="queue-danger"
-            onClick={() =>
-              onAction(state === "running" ? "stop" : "cancel", item)
-            }
-          >
-            {state === "running" ? "停止" : "取消"}
-          </button>
-        ) : (
-          <button type="button" onClick={() => onAction("remove", item)}>
-            移出列表
-          </button>
-        )}
+        <div className="queue-card-danger-slot">
+          {actionable ? (
+            <button
+              type="button"
+              className="queue-danger"
+              onClick={() =>
+                onAction(state === "running" ? "stop" : "cancel", item)
+              }
+            >
+              {state === "running" ? "停止" : "取消"}
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="queue-action-remove"
+              onClick={() => onAction("remove", item)}
+            >
+              移出列表
+            </button>
+          )}
+        </div>
       </fieldset>
     </article>
   );

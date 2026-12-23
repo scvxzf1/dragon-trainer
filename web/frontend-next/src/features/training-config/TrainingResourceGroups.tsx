@@ -12,6 +12,8 @@ type Props = ComponentProps<typeof TrainingFieldEditor> & {
   view: string;
   expandedGroups?: Expansion;
   onExpandedGroupsChange?: (value: Expansion) => void;
+  drawerOpen?: Record<string, boolean>;
+  onDrawerOpenChange?: (value: Record<string, boolean>) => void;
   groupToolbar?: (groupId: string) => ReactNode;
 };
 
@@ -25,13 +27,20 @@ export function TrainingStageFields({
   view,
   expandedGroups,
   onExpandedGroupsChange,
+  drawerOpen: controlledDrawerOpen,
+  onDrawerOpenChange,
   groupToolbar,
   ...editor
 }: Props & { stage: string }) {
   const [localExpanded, setLocalExpanded] = useState<Expansion>({});
-  const [drawerOpen, setDrawerOpen] = useState<Record<string, boolean>>({});
+  const [localDrawerOpen, setLocalDrawerOpen] = useState<Record<string, boolean>>({});
   const expanded = expandedGroups ?? localExpanded;
   const setExpanded = onExpandedGroupsChange ?? setLocalExpanded;
+  const drawerOpen = controlledDrawerOpen ?? localDrawerOpen;
+  const setDrawerOpen = (updater: (prev: Record<string, boolean>) => Record<string, boolean>) => {
+    if (onDrawerOpenChange) onDrawerOpenChange(updater(drawerOpen));
+    else setLocalDrawerOpen(updater);
+  };
   const hasSearch = Boolean(search.trim());
   const filtered = hasSearch || view === "changed";
   const flattenAll = hasSearch || view !== "applicable";
@@ -61,6 +70,8 @@ export function TrainingStageFields({
         const drawerFields = promoteDrawer ? [] : partition.drawerFields;
         const drawerKey = `${stage}:${id}`;
         const isDrawerOpen = Boolean(drawerOpen[drawerKey]);
+        const drawerPreviewLabels = drawerFields.slice(0, 3).map((field) => field.label).join("、");
+        const drawerMoreSuffix = drawerFields.length > 3 ? ` 等 ${drawerFields.length} 项` : "";
         const compactGroup = !hasSearch && defaultOpen && fields.length <= 2 && drawerFields.length === 0;
         const Icon = open ? ChevronDown : ChevronRight;
         const DrawerIcon = isDrawerOpen ? ChevronDown : ChevronRight;
@@ -115,6 +126,7 @@ export function TrainingStageFields({
                       <div className="training-dependent-heading">
                         <CornerDownRight size={13} aria-hidden="true" />
                         <span>{parentField.label} · 关联配置</span>
+                        <span className="training-dependent-count">{children.length} 项</span>
                       </div>
                       <TrainingFieldEditor {...editor} fields={children} subgrid />
                     </div>
@@ -122,7 +134,7 @@ export function TrainingStageFields({
                 }}
               />
               {drawerFields.length > 0 && (
-                <div className="training-advanced-drawer" data-open={isDrawerOpen || undefined}>
+                <div className="training-advanced-drawer" data-open={isDrawerOpen || undefined} data-has-own={partition.drawerOwnCount > 0 || undefined}>
                   <button
                     type="button"
                     className="training-advanced-drawer-toggle"
@@ -130,7 +142,14 @@ export function TrainingStageFields({
                     onClick={() => setDrawerOpen((prev) => ({ ...prev, [drawerKey]: !isDrawerOpen }))}
                   >
                     <DrawerIcon size={14} aria-hidden="true" />
-                    <span>按需与高级选项（{drawerFields.length} 项未激活或保持默认）</span>
+                    <span className="training-advanced-drawer-title">
+                      按需与高级选项（{drawerFields.length} 项未激活或保持默认）
+                    </span>
+                    {!isDrawerOpen && drawerPreviewLabels && (
+                      <span className="training-advanced-drawer-preview">
+                        含 {drawerPreviewLabels}{drawerMoreSuffix}
+                      </span>
+                    )}
                     {partition.drawerOwnCount > 0 && (
                       <span className="resource-own-count resource-chip">
                         当前文件 {partition.drawerOwnCount} 项

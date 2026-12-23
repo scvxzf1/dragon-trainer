@@ -7,6 +7,9 @@ test("REST recovery replays the latest snapshot and isolates logs by task", asyn
   let recoveredStatus = false;
   let recoveredLogs = false;
   const metricsTaskIds: string[] = [];
+  await page.route((url) => url.pathname === "/api/training/gpus", (route) => route.fulfill({
+    json: { gpus: [{ index: 0, name: "Fixture GPU", memory_used_gb: recoveredStatus ? 11.5 : 4, memory_total_gb: 24 }] },
+  }));
 
   await page.route((url) => url.pathname === "/api/training/status", (route) => {
     if (failNextStatus) {
@@ -43,10 +46,10 @@ test("REST recovery replays the latest snapshot and isolates logs by task", asyn
 
   await page.goto("/next/monitor");
   await expect(page.getByRole("link", { name: "run-A", exact: true })).toBeVisible();
-  await expect(page.getByRole("log")).toContainText("run-A old task log");
+  await expect(page.getByRole("region", { name: "实时日志" })).toContainText("run-A old task log");
   await expect(page.getByRole("progressbar", { name: "任务进度" })).toHaveAttribute("aria-valuenow", "12");
   await expect(page.getByLabel("实时指标")).toContainText("0.81");
-  await expect(page.getByLabel("实时指标")).toContainText("4.0 GB / 24.0 GB");
+  await expect(page.locator(".monitor-gpu-card")).toContainText("4.0 GB / 24.0 GB");
   await expect(page.getByLabel("实时指标")).toContainText("55°C");
   await expect(page.getByText("最新 Loss: 0.8300")).toBeVisible();
 
@@ -55,7 +58,7 @@ test("REST recovery replays the latest snapshot and isolates logs by task", asyn
   await expect(page.locator(".monitor-stale")).toBeVisible();
   await expect(page.getByRole("progressbar", { name: "任务进度" })).toHaveAttribute("aria-valuenow", "12");
   await expect(page.getByLabel("实时指标")).toContainText("0.81");
-  await expect(page.getByLabel("实时指标")).toContainText("4.0 GB / 24.0 GB");
+  await expect(page.locator(".monitor-gpu-card")).toContainText("4.0 GB / 24.0 GB");
   await expect(page.getByLabel("实时指标")).toContainText("55°C");
   await expect(page.getByRole("button", { name: "停止训练", exact: true })).toBeDisabled();
   recoveredStatus = true;
@@ -68,8 +71,9 @@ test("REST recovery replays the latest snapshot and isolates logs by task", asyn
   await expect(page.getByLabel("实时指标")).toContainText("0.31");
   await expect(page.getByLabel("实时指标")).not.toContainText("0.42");
   await expect(page.getByLabel("实时指标")).not.toContainText("0.53");
-  await expect(page.getByLabel("实时指标")).toContainText("11.5 GB / 24.0 GB");
+  await expect(page.locator(".monitor-gpu-card")).toContainText("11.5 GB / 24.0 GB");
   await expect(page.getByLabel("实时指标")).toContainText("72°C");
+  await page.getByRole("button", { name: "展开实时日志" }).click();
   await expect(page.getByLabel("日志读取状态")).toContainText("logs temporarily offline");
   await expect(page.locator(".monitor-log-panel")).not.toContainText("run-A old task log");
 
@@ -77,6 +81,7 @@ test("REST recovery replays the latest snapshot and isolates logs by task", asyn
   await page.getByRole("button", { name: "重试日志" }).click();
   await expect(page.getByRole("log")).toContainText("run-B recovered task log");
   await expect(page.getByRole("log")).not.toContainText("run-A old task log");
+  await page.getByRole("tab", { name: "总览" }).click();
   await expect(page.getByRole("group", { name: /Loss 与学习率趋势，\d+ 个点/ })).toBeVisible();
   await expect(page.getByText("最新 Loss: 0.5300")).toBeVisible();
   await expect(page.getByText("最新 Loss: 0.8300")).toHaveCount(0);
@@ -96,7 +101,7 @@ test("confirmed idle status does not present the previous run snapshot as curren
 
   await page.route((url) => url.pathname === "/api/training/status", (route) => route.fulfill({ json: idle ? {
     status: "idle",
-    task_id: "old-run",
+    task_id: "",
     job: "training",
     variant: "lora",
     preset: "default",
@@ -127,8 +132,8 @@ test("confirmed idle status does not present the previous run snapshot as curren
 
   await page.goto("/next/monitor");
   await expect(page.getByRole("link", { name: "old-run", exact: true })).toBeVisible();
-  await expect(page.getByRole("log")).toContainText("old-run task log");
-  await expect(page.getByLabel("实时指标")).toContainText("4.0 GB / 24.0 GB");
+  await expect(page.getByRole("region", { name: "实时日志" })).toContainText("old-run task log");
+  await expect(page.getByLabel("实时指标")).toContainText("55°C");
 
   idle = true;
   await expect(page.getByRole("heading", { name: "暂无当前任务。" })).toBeVisible({ timeout: 7000 });
@@ -254,7 +259,7 @@ test("switching tasks cancels stale metrics and logs without replacing the curre
     await expect(page.getByRole("progressbar", { name: "任务进度" })).toHaveAttribute("aria-valuenow", "76");
     await expect(page.getByLabel("实时指标")).toContainText("0.31");
     await expect(page.getByText("最新 Loss: 0.2700")).toBeVisible();
-    await expect(page.getByRole("log")).toContainText("run-B current log");
+    await expect(page.getByRole("region", { name: "实时日志" })).toContainText("run-B current log");
 
     releaseA();
     await waitForARequests(
@@ -276,8 +281,8 @@ test("switching tasks cancels stale metrics and logs without replacing the curre
     await expect(page.getByLabel("实时指标")).not.toContainText("0.81");
     await expect(page.getByText("最新 Loss: 0.2700")).toBeVisible();
     await expect(page.getByText("最新 Loss: 0.9100")).toHaveCount(0);
-    await expect(page.getByRole("log")).toContainText("run-B current log");
-    await expect(page.getByRole("log")).not.toContainText("run-A delayed log");
+    await expect(page.getByRole("region", { name: "实时日志" })).toContainText("run-B current log");
+    await expect(page.getByRole("region", { name: "实时日志" })).not.toContainText("run-A delayed log");
     expect(mocks.writes).toEqual([]);
     expect(mocks.unhandled).toEqual([]);
   } finally {

@@ -1,7 +1,16 @@
+import { ArrowRight, CheckCircle2, SlidersHorizontal } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import type { BaseQuantStatusResponse } from "./api";
 import { extractSummaryMetrics, formatBytes, formatDuration } from "./quantizeHelpers";
+
+const STATUS_LABELS: Record<string, string> = {
+  idle: "空闲",
+  running: "运行中",
+  completed: "已完成",
+  failed: "失败",
+  stopped: "已停止",
+};
 
 function Metric({ label, value }: { label: string; value: string }) {
   return (
@@ -42,22 +51,62 @@ export function QuantizeStatusPanel({ status }: { status?: BaseQuantStatusRespon
           ? "Hessian 采集结果"
           : "转换结果";
   const currentStatus = status?.status || "idle";
+  const statusText = status?.status
+    ? `${STATUS_LABELS[status.status] || status.status} (${status.status})`
+    : "读取中";
+  const completedOutput =
+    status?.status === "completed" && !isHessianSummary && status?.action !== "plan"
+      ? String(status.result?.output || status.history[0]?.output || "")
+      : "";
 
   return (
     <section className="bq-card bq-status-card bq-status" data-tour="base-quantize-status">
       <div className="bq-card-head">
         <h2>任务状态</h2>
         <span className="bq-status-pill" data-status={currentStatus}>
-          {status?.status || "读取中"}
+          {statusText}
           {status?.running && ` · ${formatDuration(status.elapsed_sec)}`}
         </span>
       </div>
 
       <div className="bq-card-body">
         {status?.error && (
-          <p role="alert" className="tool-error">
+          <p role="alert" className="tool-error bq-status-alert">
             {status.error}
           </p>
+        )}
+
+        {completedOutput && (
+          <div className="tool-callout bq-next-step-card" data-tone="success">
+            <div className="tool-callout-head">
+              <span className="tool-callout-title">
+                <CheckCircle2 size={14} aria-hidden="true" />
+                量化产物已就绪，可直接用于训练
+              </span>
+            </div>
+            <p className="tool-callout-body">
+              产物路径：<code className="tool-code-chip">{completedOutput}</code>
+            </p>
+            <p className="tool-callout-body">
+              回到「训练配置 → 显存优化」套用 <strong>离线量化权重适配</strong> 预设，即可自动匹配 BF16 + 完整重算并关闭冲突编译。
+            </p>
+            <div className="tool-row bq-next-step-actions">
+              <button
+                type="button"
+                onClick={() => void handleCopy("latest-output", completedOutput)}
+              >
+                {copiedId === "latest-output" ? "已复制路径" : "复制本次产物路径"}
+              </button>
+              <Link to="/training" className="bq-next-step-link">
+                <SlidersHorizontal size={13} aria-hidden="true" />
+                前往训练配置
+                <ArrowRight size={13} aria-hidden="true" />
+              </Link>
+              <Link to="/models" className="bq-inline-link">
+                前往模型配置
+              </Link>
+            </div>
+          </div>
         )}
 
         {isHessianSummary && summary ? (
@@ -122,7 +171,10 @@ export function QuantizeStatusPanel({ status }: { status?: BaseQuantStatusRespon
         <div className="bq-panel-block">
           <div className="bq-history-head">
             <h3>最近任务</h3>
-            <Link to="/models">前往模型配置</Link>
+            <div className="bq-history-links">
+              <Link to="/training">前往训练配置</Link>
+              <Link to="/models">前往模型配置</Link>
+            </div>
           </div>
 
           {!status?.history.length && <p className="tool-muted">暂无历史记录</p>}

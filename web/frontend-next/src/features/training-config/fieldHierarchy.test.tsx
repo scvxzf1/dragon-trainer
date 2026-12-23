@@ -1,13 +1,27 @@
 import { cleanup, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, it, vi } from "vitest";
-import { fieldsForConfig, filterTrainingFields, resolveEffectiveTrainingMethod } from "./fieldCatalog";
+import { partitionClusterFields } from "./fieldHierarchy";
+import { fieldAvailability, fieldsForConfig, filterTrainingFields, resolveEffectiveTrainingMethod } from "./fieldCatalog";
 import { groupStageFields, stageSummary } from "./stageGroups";
 import { resourceSummary } from "./resourceGroups";
 import { TrainingStageFields } from "./TrainingResourceGroups";
 import { draftFromMerged, type TrainingDraft } from "./trainingForm";
 
 afterEach(cleanup);
+
+it("keeps edited Qwen sample swap counts visible when preview returns to inherit", () => {
+  const fields = fieldsForConfig({}).filter(({ key }) => ["qwen_sample_swap_mode", "qwen_sample_blocks_to_swap"].includes(key));
+  const baseline = { model_family: "qwen_image_2_1", qwen_sample_swap_mode: "inherit", qwen_sample_blocks_to_swap: 0 };
+  const draft = { ...baseline, qwen_sample_blocks_to_swap: 4 };
+  const group = partitionClusterFields(fields, {
+    draft, baseline, ownKeys: new Set(), getAvailability: (key) => fieldAvailability(key, draft, "lora"),
+  });
+  expect(group.items).toMatchObject([{
+    field: { key: "qwen_sample_swap_mode" }, children: [{ key: "qwen_sample_blocks_to_swap" }],
+  }]);
+  expect(group.drawerFields).toEqual([]);
+});
 
 it.each(["anima", "krea2_raw", "z_image", "qwen_image_2_1", "moss_image"])("nests Jetfire fields under base compute only when Jetfire is active for %s", (model_family) => {
   const fusedSupported = ["anima", "krea2_raw", "moss_image"].includes(model_family);
