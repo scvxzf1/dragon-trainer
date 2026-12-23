@@ -30,10 +30,20 @@ def _standard_ffn(mlp):
     return type(mlp) is FeedForward and getattr(mlp.forward, "__func__", None) in (FeedForward.forward, _feed_forward)
 
 
+def _balance_w2(layer):
+    return (
+        hasattr(layer, "_jetfire_base_forward")
+        and layer.bias is None
+        and not hasattr(layer, "_jetfire_bias_payload")
+        and getattr(layer, "weight_bf16_for_backward", None) is None
+        and (not getattr(layer, "_is_jetfire_triton_linear", False) or layer.weight is None)
+    )
+
+
 def producer_groups(module, swap):
     """Only send metadata-only carriers to entry points that understand them."""
     if type(module) is FeedForward:
-        yield "w2", (module.w2,) if _standard_ffn(module) else ()
+        yield "w2", (module.w2,) if _standard_ffn(module) and _balance_w2(module.w2) else ()
         return
     attn, mlp = module.attention, module.feed_forward
     standard = _can_bind_block(module, swap, _block_forward, _jetfire_block_forward)
@@ -145,6 +155,11 @@ def install_z_image_jetfire_hooks(model) -> None:
         if type(block) is not ZImageTransformerBlock:
             continue
         ffn, attn = block.feed_forward, block.attention
+        if type(ffn) is FeedForward and _balance_w2(ffn.w2):
+            ffn.w2._jetfire_rowwise = True
+            # Keep adapters outside the balanced base GEMM, including custom
+            # routers which must see the original activation magnitude.
+            ffn.w2._jetfire_fused_lora_forward = None
         if _standard_ffn(ffn) and any(_is_jetfire_module(layer) for layer in (ffn.w1, ffn.w3, ffn.w2)):
             ffn._z_model_ref = model_ref
             ffn._z_act = ops.act_fusion_enabled()

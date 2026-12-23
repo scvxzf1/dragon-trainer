@@ -151,7 +151,7 @@ def invoke_jetfire_prequantized(module, x_fp, x_codes, x_scales, x_scale_format)
         can_prequant_lora = isinstance(module, JetfireTritonLinear) or hasattr(
             module, "_jetfire_prequant_fused_lora_forward"
         )
-        if can_prequant_lora and first._can_fuse_epilogue_up(x_fp):
+        if can_prequant_lora and not getattr(module, "_jetfire_rowwise", False) and first._can_fuse_epilogue_up(x_fp):
             fused_first = first._prepare_fused_epilogue_inputs(x_fp)
 
     if fused_first is not None:

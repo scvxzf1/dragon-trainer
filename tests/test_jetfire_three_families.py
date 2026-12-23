@@ -332,6 +332,74 @@ def test_diffusers_shared_projection_training(family, scope, fused):
 
 
 @pytest.mark.parametrize("fused", [False, True])
+@pytest.mark.parametrize("with_lora", [False, True])
+def test_z_image_jetfire_w2_preserves_small_swiglu_rows(fused, with_lora):
+    model = _tiny_dit("z_image").bfloat16().requires_grad_(False)
+    ffn = model.layers[0].feed_forward
+    for layer in (ffn.w1, ffn.w3, ffn.w2):
+        nn.init.eye_(layer.weight)
+    network = nn.Module()
+    if with_lora:
+        adapter = LoRAModule("lora_w2", ffn.w2, lora_dim=4, alpha=4).bfloat16()
+        nn.init.eye_(adapter.lora_down.weight)
+        nn.init.eye_(adapter.lora_up.weight)
+        adapter.apply_to()
+        network.unet_loras = nn.ModuleList([adapter])
+    apply_jetfire_to_training_model(model, network, scope="mlp", fused_nonlinear=fused)
+    assert getattr(ffn, "_jetfire_w2_ok", False) == fused
+    if fused:
+        assert ffn._jetfire_w2_fp == with_lora
+
+    # W1/W3 can represent both inputs exactly. After SwiGLU the first row
+    # exceeds the second by >5000x and used to wipe it out in the same tile.
+    x = torch.zeros(1, 33, 32, dtype=torch.bfloat16)
+    x[0, :2, 0] = torch.tensor([64.0, 1.0])
+    x.requires_grad_()
+    actual = ffn(x)
+    expected = torch.nn.functional.silu(x.detach().float()) * x.detach().float()
+    if with_lora:
+        expected *= 2
+    torch.testing.assert_close(actual.float(), expected, rtol=0.01, atol=0)
+    actual.sum().backward()
+    assert x.grad.isfinite().all() and x.grad[0, 1, 0] > 0
+    for parameter in network.parameters():
+        assert parameter.grad.isfinite().all() and parameter.grad.count_nonzero()
+
+
+@pytest.mark.parametrize("dtype, peak", [(torch.float16, 256.0), (torch.bfloat16, 2.0**121)])
+def test_z_image_jetfire_w2_closed_gate_keeps_scaled_up_finite(dtype, peak):
+    from library.quantization.jetfire_rowwise import swiglu_row_scale
+
+    # The closed channel contributes nothing to the row peak, but its up
+    # value must still fit when scaled before the fused SwiGLU operation.
+    gate = torch.tensor([[-100.0, 0.001]], dtype=dtype)
+    up = torch.tensor([[peak, 1.0]], dtype=dtype)
+    scale = swiglu_row_scale(gate, up)
+    assert (up / scale).isfinite().all()
+
+
+@pytest.mark.parametrize("mode", ["bidirectional_int8", "forward_int8_backward_bf16"])
+def test_z_image_jetfire_w2_separate_input_weight_and_gradient_scales(mode):
+    from library.quantization.jetfire_fused_wiring import apply_jetfire_fused_nonlinear
+
+    model = _tiny_dit("z_image").bfloat16().requires_grad_(False)
+    ffn = model.layers[0].feed_forward
+    for layer in (ffn.w1, ffn.w2, ffn.w3):
+        nn.init.eye_(layer.weight)
+    apply_jetfire_to_training_model(model, nn.Module(), mode=mode, scope="mlp", scale_format="fp32")
+    apply_jetfire_fused_nonlinear(model, scale_format="e8m0")
+    assert ffn.w2.scale_format == "fp32" and ffn._jetfire_w2_ok
+    x = torch.ones(1, 2, 32, dtype=torch.bfloat16)
+    torch.testing.assert_close(ffn(x).float(), torch.nn.functional.silu(x.float()), rtol=0.01, atol=0)
+
+    hidden = torch.zeros(3, ffn.w2.in_features, dtype=torch.bfloat16, requires_grad=True)
+    dy = torch.zeros(3, 32, dtype=hidden.dtype)
+    dy[:2, 0] = torch.tensor([65536.0, 1 / 32])
+    ffn.w2(hidden).backward(dy)
+    torch.testing.assert_close(hidden.grad[:, :32], dy, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("fused", [False, True])
 def test_qwen_jetfire_dynamic_fullgraph_with_mask(fused):
     model = _tiny_dit("qwen_image_2_1").bfloat16().requires_grad_(False)
     apply_jetfire_to_training_model(model, nn.Module(), fused_nonlinear=fused)

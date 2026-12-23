@@ -89,11 +89,15 @@ def _feed_forward(self, x):
         if getattr(self, "_jetfire_w2_ok", False):
             from library.quantization.jetfire_fused_nonlinear import fused_swiglu_quantize_block_int8_2d
             from library.quantization.jetfire_fused_wiring import project
+            from library.quantization.jetfire_rowwise import swiglu_row_scale
 
+            # SwiGLU is linear in the up projection. Balance before packing,
+            # since a frozen consumer may receive only a metadata carrier.
+            scale = swiglu_row_scale(x1, x3)
             payload = fused_swiglu_quantize_block_int8_2d(
-                x1, x3, scale_format=self._jetfire_scale_format, write_fp=self._jetfire_w2_fp,
+                x1, x3 / scale, scale_format=self._jetfire_scale_format, write_fp=self._jetfire_w2_fp,
             )
-            return project(self.w2, payload)
+            return project(self.w2, payload) * scale
         hidden = ops.fused_swiglu(x1, x3) if self._z_act else self._forward_silu_gating(x1, x3)
     elif self._z_act:
         if any(packed._lora_chains):

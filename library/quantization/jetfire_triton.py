@@ -1070,6 +1070,13 @@ class JetfireTritonLinear(torch.nn.Module):
     def forward_prequantized(self, x_carrier, x_codes, x_scales, x_scale_format):
         if self.weight is not None:
             raise ValueError("Prequantized linear requires a frozen packed weight")
+        if getattr(self, "_jetfire_rowwise", False):
+            from .jetfire_rowwise import rowwise_linear
+
+            return rowwise_linear(
+                x_carrier, self._pack, self.mode, self.backward_scale_format, self.stochastic_rounding,
+                codes=x_codes, scales=x_scales, x_format=x_scale_format,
+            )
         device = x_carrier.device
         bias, dense = self.bias, self.weight_bf16_for_backward
         return jetfire_triton_prequantized_linear(
@@ -1095,6 +1102,10 @@ class JetfireTritonLinear(torch.nn.Module):
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if getattr(self, "_jetfire_rowwise", False):
+            from .jetfire_rowwise import rowwise_linear
+
+            return rowwise_linear(x, self._pack, self.mode, self.backward_scale_format, self.stochastic_rounding)
         weight, bias, backward_weight = self.weight, self.bias, self.weight_bf16_for_backward
         device = x.device
         packed = None if weight is not None else _packed_for_input(self, self._pack, device)

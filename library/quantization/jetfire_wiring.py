@@ -93,6 +93,10 @@ def _make_base_forward(
         return packed, bias
 
     def forward(inputs: torch.Tensor) -> torch.Tensor:
+        if getattr(layer, "_jetfire_rowwise", False):
+            from .jetfire_rowwise import rowwise_linear
+
+            return rowwise_linear(inputs, pack, mode, backward_scale_format, stochastic_rounding)
         packed, bias = payload(inputs)
         return jetfire_triton_linear(
             inputs, None, bias,
@@ -101,6 +105,13 @@ def _make_base_forward(
         )
 
     def prequantized(carrier, codes, scales, x_scale_format):
+        if getattr(layer, "_jetfire_rowwise", False):
+            from .jetfire_rowwise import rowwise_linear
+
+            return rowwise_linear(
+                carrier, pack, mode, backward_scale_format, stochastic_rounding,
+                codes=codes, scales=scales, x_format=x_scale_format,
+            )
         packed, bias = payload(carrier)
         return jetfire_triton_prequantized_linear(
             carrier, codes, scales, bias, x_scale_format=x_scale_format, prequantized_weight=packed,
