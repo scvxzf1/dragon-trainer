@@ -49,10 +49,11 @@ function LiveMonitorContent() {
   const disconnected = Boolean(statusQuery.error);
   // A confirmed task identity must come from a successful status read.
   const confirmedTaskId = !statusQuery.error && status?.task_id ? status.task_id : undefined;
-  const running = !disconnected && RUNNING_STATES.has(status?.status || "");
-  // Finished snapshots keep the last task's identity, so the workspace stays
-  // mounted read-only instead of collapsing to the empty state.
-  const workspaceTaskId = confirmedTaskId;
+  const wasRunning = RUNNING_STATES.has(status?.status || "");
+  const running = !disconnected && wasRunning;
+  // Keep the last successful snapshot on screen during a failed status refresh.
+  // Only a confirmed identity may poll task data or issue a stop command.
+  const workspaceTaskId = status?.task_id;
   const metricsQuery = useQuery({
     queryKey: [...liveMonitorKeys.metrics, workspaceTaskId || "none"],
     queryFn: ({ signal }) => fetchTrainingMetrics(workspaceTaskId, signal),
@@ -95,9 +96,9 @@ function LiveMonitorContent() {
       </div>
       <div className="monitor-header-actions">
         <span className="monitor-state" role="status" aria-label="当前任务状态" data-state={state.dataState}>{state.label}</span>
-        {workspaceTaskId && running ? <button type="button" className="monitor-stop" disabled={disconnected || stop.isPending}
+        {workspaceTaskId && wasRunning ? <button type="button" className="monitor-stop" disabled={disconnected || stop.isPending}
           onClick={() => setStopTarget(workspaceTaskId)}><Square size={14} />{stop.isPending ? "正在停止" : "停止训练"}</button> : null}
-        {!running ? <Link className="monitor-recent-toggle" to="/monitor?preview=running"><Eye size={15} aria-hidden="true" />运行态预览</Link> : null}
+        {!wasRunning ? <Link className="monitor-recent-toggle" to="/monitor?preview=running"><Eye size={15} aria-hidden="true" />运行态预览</Link> : null}
         {recentToggle}
       </div>
     </header>
@@ -197,18 +198,18 @@ function MonitorWorkspace({ taskId, status, statusConfirmed, running, phase, ter
       <div className="monitor-workspace" data-guide="monitor-views" data-has-charts={Boolean(isTrainingJob)}>
         {isTrainingJob ? <section className="monitor-chart-panel" aria-label="训练趋势">
           <header className="monitor-panel-header"><div className="monitor-panel-title"><Activity size={15} className="monitor-panel-icon" /><h2>训练趋势</h2></div></header>
-          <QueryFeedback query={metricsQuery} label="指标" hasData={metricsQuery.data !== undefined} />
+          {statusConfirmed && <QueryFeedback query={metricsQuery} label="指标" hasData={metricsQuery.data !== undefined} />}
           {metricsQuery.data ? <TrainingMetricsCharts key={taskId} points={metricsQuery.data} total={status?.metric_count} /> : null}
         </section> : <div />}
         <div className="monitor-side-column">
           <GpuPanel query={gpusQuery} status={status} confirmed={statusConfirmed} />
-          <MonitorSamplePreview taskId={taskId} active={running && statusConfirmed} />
+          <MonitorSamplePreview key={taskId} taskId={taskId} active={running} confirmed={statusConfirmed} />
         </div>
       </div>
     </> : <section className="monitor-log-panel monitor-log-full" data-guide="monitor-views" aria-label="实时日志">
       <header className="monitor-panel-header"><div className="monitor-panel-title"><Terminal size={16} className="monitor-panel-icon" /><h2>{finished ? "本次日志" : "实时日志"}</h2></div>
         <Link className="monitor-log-history-link" to={`/history/${encodeURIComponent(taskId)}?view=logs`}>完整历史日志</Link></header>
-      <QueryFeedback query={logsQuery} label="日志" hasData={Boolean(logsQuery.data)} />
+      {statusConfirmed && <QueryFeedback query={logsQuery} label="日志" hasData={Boolean(logsQuery.data)} />}
       {logsQuery.data ? <LogViewer key={taskId} lines={logsQuery.data.records} total={status?.log_count} /> : null}
     </section>}
   </>;

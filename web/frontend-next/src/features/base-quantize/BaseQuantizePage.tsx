@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { RefreshCw } from "lucide-react";
+import { ArrowRight, RefreshCw, SlidersHorizontal } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
+import { Link } from "react-router-dom";
 import { QueryFeedback } from "../../components/QueryFeedback";
 import {
   baseQuantizeKeys,
@@ -16,8 +17,6 @@ import {
   suggestQuantizeOutput,
   verifyQuantization,
   type BaseQuantStatusResponse,
-  type SuggestHessianResponse,
-  type SuggestOutputResponse,
 } from "./api";
 import { QuantizeForm, type QuantizeDraft } from "./QuantizeForm";
 import { QuantizeStatusPanel } from "./QuantizeStatusPanel";
@@ -39,8 +38,6 @@ function readSavedGpuIndex(): number | null {
 
 export function BaseQuantizePage() {
   const queryClient = useQueryClient();
-  const [suggestion, setSuggestion] = useState<SuggestOutputResponse | null>(null);
-  const [hessianSuggestion, setHessianSuggestion] = useState<SuggestHessianResponse | null>(null);
   const [selectedGpuIndex, setSelectedGpuIndex] = useState<number | null>(readSavedGpuIndex);
   const forceGpuRefresh = useRef(false);
 
@@ -135,19 +132,10 @@ export function BaseQuantizePage() {
     onSuccess: applyStatusSnapshot,
   });
 
-  const suggest = useMutation({
-    mutationFn: suggestQuantizeOutput,
-    onSuccess: (data) => {
-      setSuggestion(data);
-    },
-  });
-
-  const suggestHessian = useMutation({
-    mutationFn: suggestHessianDir,
-    onSuccess: (data) => {
-      setHessianSuggestion(data);
-    },
-  });
+  const suggest = useMutation({ mutationFn: suggestQuantizeOutput, retry: false });
+  const suggestHessian = useMutation({ mutationFn: suggestHessianDir, retry: false });
+  const suggestion = suggest.data ?? null;
+  const hessianSuggestion = suggestHessian.data ?? null;
 
   const collectHessianJob = useMutation({
     mutationFn: collectHessian,
@@ -185,21 +173,28 @@ export function BaseQuantizePage() {
       <header className="tool-heading" data-tour="base-quantize-header">
         <div>
           <h1>基座量化</h1>
-          <p>生成并校验模型量化权重</p>
+          <p>离线压缩原始 BF16 底模并做完整性校验，导出后回到「训练配置 → 显存优化」配合离线量化预设使用</p>
         </div>
-        <button
-          type="button"
-          className="bq-refresh-btn"
-          onClick={() => {
-            void catalog.refetch();
-            void status.refetch();
-            void configs.refetch();
-            refreshGpus();
-          }}
-        >
-          <RefreshCw size={15} aria-hidden="true" />
-          刷新
-        </button>
+        <div className="tool-row">
+          <Link to="/training" state={{ trainingView: "memory" }} className="bq-header-link">
+            <SlidersHorizontal size={14} aria-hidden="true" />
+            <span>显存优化配置</span>
+            <ArrowRight size={13} aria-hidden="true" />
+          </Link>
+          <button
+            type="button"
+            className="bq-refresh-btn"
+            onClick={() => {
+              void catalog.refetch();
+              void status.refetch();
+              void configs.refetch();
+              refreshGpus();
+            }}
+          >
+            <RefreshCw size={15} aria-hidden="true" />
+            刷新
+          </button>
+        </div>
       </header>
 
       <QueryFeedback query={catalog} label="量化目录" hasData={Boolean(catalog.data)} />
@@ -234,9 +229,9 @@ export function BaseQuantizePage() {
             suggestion={suggestion}
             hessianSuggestPending={suggestHessian.isPending}
             hessianSuggestion={hessianSuggestion}
-            onClearSuggestion={() => {
-              setSuggestion(null);
-              setHessianSuggestion(null);
+            onClearSuggestion={(target) => {
+              if (target !== "hessian") suggest.reset();
+              if (target !== "output") suggestHessian.reset();
             }}
             onSuggest={(draft) =>
               suggest.mutate({

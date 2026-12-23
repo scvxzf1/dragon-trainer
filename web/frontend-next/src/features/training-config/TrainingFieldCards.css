@@ -9,13 +9,16 @@
   display: grid;
   grid-column: 1;
   grid-row: 1;
-  gap: 2px;
+  gap: 1px;
   min-width: 0;
 }
 .training-field-name {
   min-width: 0;
-  font-size: 13px;
-  line-height: 1.4;
+  color: var(--ink);
+  font-size: 13.5px;
+  font-weight: 600;
+  line-height: 1.38;
+  letter-spacing: -0.01em;
   overflow-wrap: break-word;
 }
 .training-field-metadata {
@@ -25,18 +28,33 @@
   min-width: 0;
 }
 .training-config-page .training-field-tag {
+  display: inline-block;
   min-width: 0;
-  flex: 1 1 auto;
+  max-width: 100%;
+  flex: 0 1 auto;
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
+  color: var(--ink-light);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 10.5px;
+  font-weight: 450;
+  line-height: 1.35;
+  letter-spacing: 0.01em;
+  opacity: 0.86;
+  transition: opacity 140ms ease, color 140ms ease;
+}
+.training-field-card:is(:hover, :focus-within) .training-field-tag,
+.training-dataset-field:is(:hover, :focus-within) .training-field-tag {
+  color: var(--muted);
+  opacity: 1;
 }
 .training-config-page .training-field-header .training-field-actions {
   display: flex;
   align-items: center;
   flex: 0 0 auto;
   min-width: 0;
-  gap: 3px;
+  gap: 4px;
   grid-column: 2;
   grid-row: 1;
 }
@@ -46,59 +64,90 @@
   align-items: center;
   flex: 0 1 auto;
   min-width: 0;
-  gap: 6px;
+  gap: 4px;
 }
 .training-field-state > span {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.45;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.training-field-override { font-size: 10px; color: var(--accent); }
-/* The file source and unsaved draft are distinct from inherited-value differences. */
-.training-config-page .training-edit-fields > :is(.training-field-card, .training-dataset-field) {
-  border: 1px solid rgb(226 232 240 / 90%);
-  border-radius: 8px;
-  background: #fff;
-  box-shadow: 0 1px 2px rgb(0 0 0 / 3%);
-}
-.training-config-page .training-edit-fields > :is([data-own="true"], [data-dirty="true"]) {
-  border-color: #c8dcf8;
-  background: #f8fbff;
-}
+/* Distinct semantic pills: file-owned (blue) / unsaved dirty (amber) / inherited override (indigo-violet or amber if dirty) */
 .training-field-own {
-  padding: 1px 5px;
-  border-radius: 4px;
   background: #eff6ff;
-  color: #2563eb;
-  font-size: 10px;
-  line-height: 1.5;
+  border-color: #bfdbfe;
+  color: #1d4ed8;
 }
-:root[data-theme="dark"] .training-config-page .training-edit-fields > :is(.training-field-card, .training-dataset-field) {
-  border-color: var(--line);
+.training-field-override {
+  background: #f5f3ff;
+  border-color: #ddd6fe;
+  color: #6d28d9;
+}
+.training-field-override[data-dirty="true"],
+.training-config-page .training-field-dirty {
+  background: #fffbeb;
+  border-color: #fcd34d;
+  color: #b45309;
+}
+
+/* Field cards: clear baseline, subtle elevation for file-owned / dirty / disabled */
+.training-config-page .training-edit-fields > :is(.training-field-card, .training-dataset-field) {
+  border: 1px solid rgb(226 232 240 / 92%);
+  border-radius: 9px;
   background: var(--surface);
-  box-shadow: 0 1px 2px rgb(0 0 0 / 12%);
+  box-shadow: 0 1px 2px rgb(15 23 42 / 3%);
+  transition: border-color 150ms ease, background-color 150ms ease, box-shadow 150ms ease;
 }
-:root[data-theme="dark"] .training-config-page .training-edit-fields > :is([data-own="true"], [data-dirty="true"]) {
-  border-color: color-mix(in srgb, var(--accent) 30%, var(--line));
-  background: color-mix(in srgb, var(--accent) 5%, var(--surface));
+.training-config-page .training-edit-fields > :is(.training-field-card, .training-dataset-field):hover {
+  border-color: var(--line-strong);
+  background: var(--surface);
 }
-:root[data-theme="dark"] .training-field-own {
-  color: var(--accent);
-  background: var(--accent-soft);
+.training-config-page .training-edit-fields > :is(.training-field-card, .training-dataset-field):focus-within {
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--line));
+  background: var(--surface);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 12%, transparent);
 }
+.training-config-page .training-edit-fields > [data-own="true"] {
+  border-color: #bfd7f8;
+  background: color-mix(in srgb, #eff6ff 42%, var(--surface));
+}
+.training-config-page .training-edit-fields > [data-dirty="true"] {
+  border-color: #f59e0b;
+  background: color-mix(in srgb, #fffbeb 50%, var(--surface));
+}
+.training-config-page .training-edit-fields > .training-field-card[data-available="false"] {
+  background: color-mix(in srgb, var(--surface-subtle) 84%, var(--surface));
+  border-color: color-mix(in srgb, var(--line) 85%, transparent);
+}
+.training-config-page .training-edit-fields > .training-field-card[data-available="false"] .training-field-name {
+  color: var(--muted);
+}
+
+/* Inline help text: comfortable reading rhythm */
 .training-config-page .training-field-card .training-field-help[data-help-display] {
   display: block;
   margin-top: auto;
+  padding-top: 3px;
   min-width: 0;
   max-width: 100%;
   color: var(--muted);
-  font-size: 11px;
-  line-height: 1.4;
+  font-size: 11.5px;
+  line-height: 1.5;
+  text-align: left;
+  border: 0;
+  background: transparent;
 }
 .training-config-page .training-field-card .training-field-help[data-help-display="single"] {
-  height: 1.4em;
-  min-height: 1.4em;
-  max-height: 1.4em;
+  height: calc(1.5em + 3px);
+  min-height: calc(1.5em + 3px);
+  max-height: calc(1.5em + 3px);
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
@@ -109,12 +158,105 @@
   white-space: normal;
   overflow-wrap: anywhere;
 }
-.training-config-page .training-field-card .field-availability-reason {
+
+/* Availability reason callout strip: soft amber left-bar so users immediately see why disabled & what prerequisite to flip */
+.training-config-page .training-field-card small.field-availability-reason {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin-top: 2px;
+  padding: 6px 8px;
+  min-width: 0;
+  width: 100%;
+  border: 1px solid color-mix(in srgb, var(--warning) 30%, var(--line));
+  border-left: 3px solid var(--warning);
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--warning-soft) 82%, var(--surface));
+  color: #92400e;
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1.48;
+  text-align: left;
   white-space: normal;
   overflow: visible;
   overflow-wrap: anywhere;
-  font-size: 11px;
 }
+.training-config-page .training-field-card small.field-availability-reason .field-availability-icon {
+  flex-shrink: 0;
+  margin-top: 2px;
+  color: #d97706;
+}
+.training-config-page .training-field-card small.field-availability-reason[data-reason-state="note"] {
+  border-color: color-mix(in srgb, var(--accent) 26%, var(--line));
+  border-left-color: var(--accent);
+  background: color-mix(in srgb, var(--accent-soft) 68%, var(--surface));
+  color: var(--ink);
+}
+.training-config-page .training-field-card small.field-availability-reason[data-reason-state="note"] .field-availability-icon {
+  color: var(--accent);
+}
+
+/* Target highlight pulse when jumping from related field links or preflight */
+.training-config-page :is(.training-field-card, .training-dataset-field)[data-locate-pulse="true"] {
+  animation: training-field-locate-pulse 1.5s ease-out;
+  border-color: var(--accent) !important;
+}
+@keyframes training-field-locate-pulse {
+  0% {
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--accent) 48%, transparent);
+    background: color-mix(in srgb, var(--accent-soft) 92%, var(--surface));
+  }
+  45% {
+    box-shadow: 0 0 0 5px color-mix(in srgb, var(--accent) 18%, transparent);
+  }
+  100% {
+    box-shadow: 0 0 0 0 transparent;
+  }
+}
+
+/* Dark theme harmonization */
+:root[data-theme="dark"] .training-config-page .training-edit-fields > :is(.training-field-card, .training-dataset-field) {
+  border-color: var(--line);
+  background: var(--surface);
+  box-shadow: 0 1px 2px rgb(0 0 0 / 16%);
+}
+:root[data-theme="dark"] .training-config-page .training-edit-fields > [data-own="true"] {
+  border-color: color-mix(in srgb, var(--accent) 36%, var(--line));
+  background: color-mix(in srgb, var(--accent) 7%, var(--surface));
+}
+:root[data-theme="dark"] .training-config-page .training-edit-fields > [data-dirty="true"] {
+  border-color: color-mix(in srgb, var(--warning) 55%, var(--line));
+  background: color-mix(in srgb, var(--warning) 8%, var(--surface));
+}
+:root[data-theme="dark"] .training-config-page .training-edit-fields > .training-field-card[data-available="false"] {
+  background: color-mix(in srgb, var(--surface-subtle) 65%, var(--surface));
+}
+:root[data-theme="dark"] .training-field-own {
+  color: #93c5fd;
+  background: rgb(30 58 138 / 42%);
+  border-color: rgb(96 165 250 / 34%);
+}
+:root[data-theme="dark"] .training-field-override {
+  color: #c4b5fd;
+  background: rgb(76 29 149 / 36%);
+  border-color: rgb(167 139 250 / 32%);
+}
+:root[data-theme="dark"] .training-field-override[data-dirty="true"],
+:root[data-theme="dark"] .training-config-page .training-field-dirty {
+  color: #fcd34d;
+  background: rgb(120 53 15 / 42%);
+  border-color: rgb(251 191 36 / 38%);
+}
+:root[data-theme="dark"] .training-config-page .training-field-card small.field-availability-reason {
+  background: color-mix(in srgb, var(--warning-soft) 62%, var(--surface));
+  border-color: color-mix(in srgb, var(--warning) 34%, var(--line));
+  border-left-color: var(--warning);
+  color: #fde68a;
+}
+:root[data-theme="dark"] .training-config-page .training-field-card small.field-availability-reason .field-availability-icon {
+  color: var(--warning);
+}
+
 @container field-card (max-width: 270px) {
   .training-config-page .training-field-header {
     grid-template-columns: minmax(0, 1fr);
@@ -132,4 +274,7 @@
 }
 @media (prefers-reduced-motion: reduce) {
   .training-field-switch-thumb { transition: none; }
+  .training-config-page :is(.training-field-card, .training-dataset-field)[data-locate-pulse="true"] {
+    animation: none;
+  }
 }

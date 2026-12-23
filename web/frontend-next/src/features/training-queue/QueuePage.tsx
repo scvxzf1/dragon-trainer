@@ -22,6 +22,7 @@ import {
 } from "./api";
 import { createPortal } from "react-dom";
 import { InlineConfirmDialog } from "../../components/InlineConfirmDialog";
+import { QueueHeader } from "./QueueHeader";
 import { QueueBulkMenu } from "./QueueBulkMenu";
 import { QueueItemCard } from "./QueueItemCard";
 import { QueuePolicyForm } from "./QueuePolicyForm";
@@ -52,7 +53,11 @@ function filterItems(items: QueueItem[], filter: string) {
 }
 
 type ConfirmCopy = { title: string; confirmLabel: string; message: string };
-type PendingQueueConfirm = ConfirmCopy & { danger: boolean; submit: () => void };
+type PendingQueueConfirm = ConfirmCopy & { danger: boolean; submit: () => void; item?: QueueItem };
+
+function matchesQueueItem(snapshot: QueueSnapshot | undefined, item: QueueItem) {
+  return snapshot?.items?.some((entry) => entry.id === item.id && entry.state === item.state) ?? false;
+}
 
 const bulkCommands = {
   "cancel-all": { title: "取消全部队列任务", confirmLabel: "确认取消", message: "确定取消全部队列任务吗？等待任务会转为已取消，当前运行任务会停止。", states: ["queued", "running"] },
@@ -89,7 +94,8 @@ export function QueuePage() {
   const snapshot = query.data;
   const snapshotReady = Boolean(snapshot) && !query.error;
 
-  function applySnapshot(next: QueueSnapshot) {
+  async function applySnapshot(next: QueueSnapshot) {
+    await queryClient.cancelQueries({ queryKey: queueKeys.snapshot, exact: true });
     queryClient.setQueryData(queueKeys.snapshot, next);
     setNotice(next.message || "队列状态已更新。");
     setError("");
@@ -132,11 +138,13 @@ export function QueuePage() {
         case "retry":
           return retryQueueItem(id);
         case "cancel":
-          return cancelQueueItem(id, false);
         case "stop":
+        case "remove": {
+          // DELETE dispatches by the item's current state. Recheck the user's intent before sending it.
+          const latest = await query.refetch({ throwOnError: true });
+          if (!matchesQueueItem(latest.data, item)) throw new Error("任务状态已变化，请核对后重新选择操作。");
           return cancelQueueItem(id, false);
-        case "remove":
-          return cancelQueueItem(id, false);
+        }
         case "cancel-all":
           return cancelAllQueueItems(revision || "");
         case "abort-after-current":
@@ -164,6 +172,11 @@ export function QueuePage() {
   });
 
   const summary = snapshot?.summary || {};
+  const counts = {
+    ...summary,
+    all: summary.total,
+    active: (summary.queued ?? 0) + (summary.running ?? 0) + (summary.error ?? 0),
+  };
   const visible = useMemo(
     () => filterItems(snapshot?.items || [], filter),
     [snapshot?.items, filter],
@@ -201,7 +214,7 @@ export function QueuePage() {
     if (commandLock.current || !snapshotReady || pendingConfirm || !item.id) return;
     const submit = () => actionMutation.mutate({ action, item, direction });
     if (action === "move") submitCommand(submit);
-    else if (itemCommands[action]) setPendingConfirm({ ...itemCommands[action], danger: action !== "retry", submit });
+    else if (itemCommands[action]) setPendingConfirm({ ...itemCommands[action], danger: action !== "retry", item, submit });
   }
 
   function savePolicy(payload: QueueSettingsPayload) {
@@ -223,67 +236,30 @@ export function QueuePage() {
   }
 
   const busy = actionMutation.isPending || policyMutation.isPending;
+  const itemChanged = pendingConfirm?.item && !matchesQueueItem(snapshot, pendingConfirm.item);
 
   return (
     <div className="queue-shell">
       {pendingConfirm && createPortal(
-        <InlineConfirmDialog title={pendingConfirm.title} message={pendingConfirm.message}
+        <InlineConfirmDialog title={pendingConfirm.title}
+          message={itemChanged ? "任务状态已变化，请关闭弹窗并重新选择操作。" : pendingConfirm.message}
           confirmLabel={pendingConfirm.confirmLabel} danger={pendingConfirm.danger} busy={busy}
-          confirmDisabled={!snapshotReady} onCancel={() => setPendingConfirm(null)}
-          onConfirm={() => submitCommand(pendingConfirm.submit)} />,
+          confirmDisabled={!snapshotReady || itemChanged} onCancel={() => setPendingConfirm(null)}
+          onConfirm={() => { if (!itemChanged) submitCommand(pendingConfirm.submit); }} />,
         document.body,
       )}
       <main className="queue-page" inert={Boolean(pendingConfirm)}>
-        <header className="queue-header" data-guide="queue-header">
-          <div>
-            <p className="eyebrow">TRAINING QUEUE</p>
-            <h1>训练队列</h1>
-          </div>
-          <div className="queue-header-actions">
-            <span
-              className="queue-badge"
-              data-state={!snapshotReady ? "unknown" : snapshot?.paused ? "paused" : snapshot?.status}
-            >
-              {!snapshotReady ? (query.error ? "状态待确认" : "读取中") : snapshot?.paused
-                ? "队列已暂停"
-                : running
-                  ? "正在执行"
-                  : (summary.queued || 0) > 0
-                    ? "等待调度"
-                    : "队列空闲"}
-            </span>
-            <button
-              type="button"
-              disabled={busy || !snapshotReady}
-              className={snapshot?.paused ? "primary-command" : ""}
-              onClick={() => savePolicy({ paused: !snapshot?.paused })}
-            >
-              {snapshot?.paused ? "继续队列" : "暂停队列"}
-            </button>
-            <button
-              type="button"
-              disabled={query.isFetching}
-              onClick={refreshQueue}
-            >
-              刷新
-            </button>
-            <button
-              type="button"
-              disabled={busy || !snapshotReady || !(summary.queued! > 0)}
-              onClick={() => runAction("abort-after-current")}
-            >
-              中止后续队列
-            </button>
-            <button
-              type="button"
-              disabled={busy || !snapshotReady || (!running && !(summary.queued! > 0))}
-              className="danger"
-              onClick={() => runAction("force-abort")}
-            >
-              强制中止
-            </button>
-          </div>
-        </header>
+        <QueueHeader
+          snapshot={snapshot}
+          snapshotReady={snapshotReady}
+          hasError={Boolean(query.error)}
+          running={running}
+          busy={busy}
+          refreshing={query.isFetching}
+          onTogglePause={() => savePolicy({ paused: !snapshot?.paused })}
+          refreshQueue={refreshQueue}
+          runAction={runAction}
+        />
 
         <QueryFeedback query={query} label="队列状态" hasData={Boolean(snapshot)} />
         {error ? (
@@ -294,56 +270,20 @@ export function QueuePage() {
         ) : null}
         {snapshot ? <>
         <section className="queue-stats" data-guide="queue-stats" aria-label="队列统计">
-          <StatButton
-            label="待处理"
-            value={(summary.queued || 0) + (summary.running || 0) + (summary.error || 0)}
-            filter={filter}
-            target="active"
-            onFilter={setFilter}
-            tone="active"
-          />
-          <StatButton
-            label="全部"
-            value={summary.total}
-            filter={filter}
-            target="all"
-            onFilter={setFilter}
-          />
-          <StatButton
-            label="等待"
-            value={summary.queued}
-            filter={filter}
-            target="queued"
-            onFilter={setFilter}
-          />
-          <StatButton
-            label="运行"
-            value={summary.running}
-            filter={filter}
-            target="running"
-            onFilter={setFilter}
-          />
-          <StatButton
-            label="异常"
-            value={summary.error}
-            filter={filter}
-            target="error"
-            onFilter={setFilter}
-          />
-          <StatButton
-            label="完成"
-            value={summary.done}
-            filter={filter}
-            target="done"
-            onFilter={setFilter}
-          />
-          <StatButton
-            label="取消"
-            value={summary.canceled}
-            filter={filter}
-            target="canceled"
-            onFilter={setFilter}
-          />
+          {FILTERS.map(([target, label]) => (
+            <button
+              key={target}
+              type="button"
+              className="queue-stat"
+              data-active={filter === target}
+              data-tone={target}
+              aria-pressed={filter === target}
+              onClick={() => setFilter(target)}
+            >
+              <span>{target === "canceled" ? "取消" : label}</span>
+              <strong>{counts[target] ?? 0}</strong>
+            </button>
+          ))}
         </section>
 
         <div className="queue-layout">
@@ -405,35 +345,5 @@ export function QueuePage() {
         ) : null}
       </main>
     </div>
-  );
-}
-
-function StatButton({
-  label,
-  value,
-  filter,
-  target,
-  onFilter,
-  tone,
-}: {
-  label: string;
-  value?: number;
-  filter: string;
-  target: string;
-  onFilter: (filter: string) => void;
-  tone?: string;
-}) {
-  return (
-    <button
-      type="button"
-      className="queue-stat"
-      data-active={filter === target}
-      data-tone={tone || target}
-      aria-pressed={filter === target}
-      onClick={() => onFilter(target)}
-    >
-      <span>{label}</span>
-      <strong>{Number(value) || 0}</strong>
-    </button>
   );
 }

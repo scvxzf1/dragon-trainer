@@ -48,6 +48,8 @@
 }
 
 .dataset-workspace > :is(.dataset-library, .dataset-detail) {
+  /* Keep absolutely positioned helper inputs inside their scrolling pane. */
+  position: relative;
   min-height: 0;
   overflow-x: hidden;
   overflow-y: auto;

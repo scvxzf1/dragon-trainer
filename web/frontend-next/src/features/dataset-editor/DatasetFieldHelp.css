@@ -78,18 +78,18 @@
 .dataset-field-help-popover {
   position: fixed;
   z-index: 1250;
-  width: min(390px, calc(100vw - 24px));
-  padding: 14px;
+  width: min(410px, calc(100vw - 24px));
+  padding: 14px 15px;
   overflow: auto;
   overscroll-behavior: contain;
   color: var(--ink);
-  background: var(--surface);
+  background: var(--surface-elevated, var(--surface));
   border: 1px solid var(--line-strong);
-  border-radius: 6px;
-  box-shadow: 0 8px 28px rgb(0 0 0 / 16%);
+  border-radius: var(--radius, 8px);
+  box-shadow: var(--shadow-lg, 0 10px 28px rgb(0 0 0 / 18%));
   font-size: 13px;
   font-weight: 400;
-  line-height: 1.65;
+  line-height: 1.62;
   text-align: left;
   white-space: normal;
   overflow-wrap: anywhere;
@@ -97,63 +97,182 @@
 
 .dataset-field-help-popover > header {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   justify-content: space-between;
-  gap: 12px;
+  gap: 10px;
+  padding-bottom: 9px;
+  border-bottom: 1px solid var(--line);
+}
+
+.dataset-field-help-title {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  min-width: 0;
+}
+
+.dataset-field-help-title > strong {
+  color: var(--ink);
+  font-size: 14px;
+  font-weight: 700;
+  line-height: 1.35;
+}
+
+.dataset-field-help-popover .dataset-field-help-key {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 4px;
+  border: 1px solid var(--line);
+  background: var(--surface-subtle);
+  color: var(--muted);
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 11px;
+  line-height: 1.4;
 }
 
 .dataset-field-help-popover[role="note"] p {
-  margin: 7px 0 0;
+  margin: 8px 0 0;
   color: var(--ink);
   font-size: inherit;
 }
 
+.dataset-field-help-popover[role="note"] .dataset-field-help-summary {
+  margin-top: 10px;
+  color: var(--ink);
+  font-size: 13px;
+  line-height: 1.62;
+}
+
 .dataset-field-help-recommendation {
-  margin-top: 12px;
-  padding: 10px 12px;
+  margin-top: 11px;
+  padding: 9px 11px;
   background: var(--accent-soft);
+  border: 1px solid color-mix(in srgb, var(--accent) 26%, transparent);
   border-left: 3px solid var(--accent);
-  border-radius: 4px;
+  border-radius: 6px;
 }
 
 .dataset-field-help-recommendation > strong {
+  display: inline-block;
   color: var(--accent);
+  font-size: 11.5px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
 }
 
-.dataset-field-help-note,
+.dataset-field-help-popover[role="note"] .dataset-field-help-recommendation > p {
+  margin-top: 4px;
+  font-size: 12.5px;
+  line-height: 1.6;
+}
+
+.dataset-field-help-note {
+  margin-top: 10px;
+  padding: 8px 11px;
+  background: var(--warning-soft);
+  border: 1px solid var(--warning-line);
+  border-left: 3px solid var(--warning);
+  border-radius: 6px;
+}
+
+.dataset-field-help-note > strong {
+  display: inline-block;
+  color: var(--warning);
+  font-size: 11.5px;
+  font-weight: 700;
+}
+
+.dataset-field-help-popover[role="note"] .dataset-field-help-note > p {
+  margin-top: 4px;
+  font-size: 12.5px;
+  line-height: 1.58;
+}
+
 .dataset-field-help-popover details {
-  margin-top: 12px;
+  margin-top: 10px;
+  padding: 7px 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface-subtle);
 }
 
 .dataset-field-help-popover table {
   width: 100%;
-  margin-top: 12px;
+  margin-top: 11px;
   border-collapse: collapse;
   table-layout: fixed;
   font-size: 12px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  overflow: hidden;
 }
 
 .dataset-field-help-popover th,
 .dataset-field-help-popover td {
-  padding: 7px;
+  padding: 7px 8px;
   border-bottom: 1px solid var(--line);
   text-align: left;
   vertical-align: top;
 }
 
+.dataset-field-help-popover thead th {
+  background: var(--surface-subtle);
+  color: var(--muted);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.dataset-field-help-popover tbody tr:last-child td {
+  border-bottom: 0;
+}
+
 .dataset-field-help-popover th:first-child {
-  width: 36%;
+  width: 38%;
+}
+
+.dataset-field-help-popover td > strong {
+  display: block;
+  color: var(--ink);
+  font-weight: 600;
 }
 
 .dataset-field-help-popover code {
   display: block;
+  margin-top: 2px;
   color: var(--muted);
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
   font-size: 11px;
 }
 
 .dataset-field-help-popover summary {
   color: var(--muted);
+  font-size: 12px;
+  font-weight: 600;
   cursor: pointer;
+}
+
+.dataset-field-help-popover details[open] > summary {
+  color: var(--ink);
+}
+
+.dataset-field-help-popover[role="note"] .dataset-field-help-advanced-body p {
+  margin-top: 6px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.58;
+}
+
+:root[data-theme="dark"] .dataset-field-help-popover {
+  box-shadow: var(--shadow-xl, 0 14px 36px rgb(0 0 0 / 55%));
+}
+
+:root[data-theme="dark"] .dataset-field-help-recommendation {
+  background: color-mix(in srgb, var(--accent-soft) 72%, var(--surface));
+}
+
+:root[data-theme="dark"] .dataset-field-help-note {
+  background: color-mix(in srgb, var(--warning-soft) 72%, var(--surface));
 }
 
 .stage-schedule-toggle-control {

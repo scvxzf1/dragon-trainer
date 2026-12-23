@@ -809,6 +809,9 @@
   .training-config-page .training-command-bar {
     flex-wrap: nowrap;
     gap: 3px;
+    overflow-x: auto;
+    scrollbar-width: none;
+    scroll-padding-right: 148px;
   }
   .training-config-page .training-command-bar > :is(.compact-tool, .icon-button),
   .training-config-page .training-display-menu > .compact-tool {
@@ -850,12 +853,14 @@
     display: none;
   }
   .training-launch-actions {
-    flex: 0 1 auto;
-    min-width: 0;
+    position: sticky;
+    right: 0;
+    z-index: 1;
+    flex: none;
     gap: 3px;
     margin-left: auto;
-    padding-left: 0;
-    border-left: 0;
+    padding-left: 6px;
+    background: var(--surface);
   }
   .training-config-page .training-command-bar .training-launch-actions button {
     flex: 0 0 44px;

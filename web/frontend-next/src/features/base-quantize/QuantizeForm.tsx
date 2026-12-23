@@ -7,16 +7,15 @@ import type {
   SuggestHessianResponse,
   SuggestOutputResponse,
 } from "./api";
-import { BaseQuantFieldHelp, QuantizeField } from "./BaseQuantFieldHelp";
-import type { BaseQuantHelpKey } from "./baseQuantHelp";
+import { QuantizeField } from "./BaseQuantFieldHelp";
+import { QuantizeFormatSection } from "./QuantizeFormatSection";
 import { QuantizeDeviceSection } from "./QuantizeDeviceSection";
 import { QuantizeHessianPanel } from "./QuantizeHessianPanel";
+import { QuantizeOutputSection } from "./QuantizeOutputSection";
 import {
-  ADVANCED_PARAM_LABELS,
   ALLOWED_PARAM_KEYS,
   coerceParams,
   describeSourceKinds,
-  isPresetActive,
   type QuantizeGpuDevice,
 } from "./quantizeHelpers";
 
@@ -59,7 +58,7 @@ type Props = {
   suggestion: SuggestOutputResponse | null;
   hessianSuggestPending: boolean;
   hessianSuggestion: SuggestHessianResponse | null;
-  onClearSuggestion: () => void;
+  onClearSuggestion: (target?: "output" | "hessian") => void;
   onSuggest: (draft: QuantizeDraft) => void;
   onSuggestHessian: (payload: { family: string; source: string; mode: "diag_h" | "block_ldlq"; module_filter?: string }) => void;
   onCollectHessian: (payload: CollectHessianRequest) => void;
@@ -67,27 +66,6 @@ type Props = {
   onStart: (draft: QuantizeDraft) => void;
   onVerify: (draft: QuantizeDraft) => void;
   onStop: () => void;
-};
-
-const L_OPTIONS = ["auto", ...Array.from({ length: 11 }, (_, index) => index + 2)];
-const QTIP_ADVANCED_KEYS = [
-  "aqlora_scope",
-  "aqlora_metric",
-  "aqlora_budget_mode",
-  "alpha_attn",
-  "score_quant_format",
-  "seq_len",
-  "seed",
-  "scale_refit_iters",
-  "hessian_damp",
-  "cache_dir",
-] as const;
-
-const OPTION_KEYS: Record<string, string> = {
-  aqlora_scope: "aqlora_scopes",
-  aqlora_metric: "aqlora_metrics",
-  aqlora_budget_mode: "aqlora_budget_modes",
-  score_quant_format: "score_quant_formats",
 };
 
 export function QuantizeForm(props: Props) {
@@ -111,9 +89,12 @@ export function QuantizeForm(props: Props) {
 
   const capabilities = spec?.family_capabilities[family];
   const policies = useMemo(() => capabilities?.policies ?? [], [capabilities]);
-  const presets = (spec?.presets || []).filter(
-    (preset) => !preset.supported_families || preset.supported_families.includes(family),
-  );
+  const defaultScope = capabilities?.default_aqlora_scope;
+  const scopes = useMemo(() => {
+    // The catalog lists scopes for the whole format. Anima only supports the MLP subset.
+    if (family === "anima") return [defaultScope || "main-mlp"];
+    return spec?.options.aqlora_scopes ?? [];
+  }, [family, defaultScope, spec]);
   const usingGpu = params.score_device === "cuda" || params.quantize_device === "cuda";
   const draft = useMemo<QuantizeDraft>(
     () => ({
@@ -147,12 +128,15 @@ export function QuantizeForm(props: Props) {
       if (format === "mixed_nf4" && policies.length && !policies.includes(String(next.policy ?? ""))) {
         next.policy = policies[0];
       }
+      if (scopes.length && !scopes.includes(next.aqlora_scope)) {
+        next.aqlora_scope = defaultScope ?? scopes[0];
+      }
       const same =
         Object.keys(current).length === Object.keys(next).length &&
         Object.keys(next).every((key) => Object.is(current[key], next[key]));
       return same ? current : next;
     });
-  }, [format, spec, policies]);
+  }, [format, spec, policies, defaultScope, scopes]);
 
   useEffect(() => {
     if (suggestion?.output) setOutput(suggestion.output);
@@ -160,6 +144,7 @@ export function QuantizeForm(props: Props) {
 
   const updateParam = (key: string, value: unknown) => {
     setParams((current) => ({ ...current, [key]: value }));
+    if (key === "hessian_dir" && value !== hessianSuggestion?.output_dir) onClearSuggestion("hessian");
   };
 
   const applySavedModel = (configId: string) => {
@@ -174,43 +159,13 @@ export function QuantizeForm(props: Props) {
     onClearSuggestion();
   };
 
-  const renderField = (key: string, label: string, options?: unknown[]) => {
-    const fieldId = `bq-${key}`;
-    return (
-      <QuantizeField id={fieldId} label={label} helpKey={key as BaseQuantHelpKey} key={key}>
-        {options ? (
-          <select
-            id={fieldId}
-            value={key === "L" && params[key] == null ? "auto" : String(params[key] ?? "")}
-            onChange={(event) => updateParam(key, event.target.value)}
-          >
-            {options.map((option) => (
-              <option key={String(option)} value={String(option)}>
-                {String(option)}
-              </option>
-            ))}
-          </select>
-        ) : (
-          <input
-            id={fieldId}
-            value={String(params[key] ?? "")}
-            onChange={(event) => updateParam(key, event.target.value)}
-          />
-        )}
-      </QuantizeField>
-    );
-  };
-
   const encoderMode = String(params.encoder_mode || "base");
   const needsHessian =
     format === "qtip_1mad" && (encoderMode === "diag_h" || encoderMode === "block_ldlq");
-  const mixedPolicy = String(params.policy || "main-mlp");
-  const advancedKeys =
+  const hessianStatusNote =
     format === "qtip_1mad"
-      ? QTIP_ADVANCED_KEYS
-      : mixedPolicy === "aqlora"
-        ? (["aqlora_scope", "aqlora_metric", "aqlora_budget_mode"] as const)
-        : ([] as const);
+      ? `当前编码模式为 ${encoderMode}，无需 Hessian 校准；切到 diag_h 或 block_ldlq 时将在此展开校准目录与在线采集。`
+      : undefined;
 
   return (
     <form
@@ -227,13 +182,32 @@ export function QuantizeForm(props: Props) {
       </div>
 
       <div className="bq-card-body">
-        <section className="bq-group">
+        <section className="bq-group bq-step" aria-label="步骤一：选择模型族与源权重">
+          <div className="tool-step-head">
+            <div className="tool-step-title-group">
+              <span className="tool-step-index" aria-hidden="true">1</span>
+              <div className="tool-step-copy">
+                <h3>选择模型族与源权重</h3>
+                <p>从已保存模型配置一键回填，或直接指定未量化的原始 BF16 / FP32 DiT 权重</p>
+              </div>
+            </div>
+            <span className="tool-pill" data-tone={source.trim() ? "success" : undefined}>
+              {source.trim() ? "源权重已填" : "待选源权重"}
+            </span>
+          </div>
+
           <div className="bq-form-grid">
-            <QuantizeField id="bq-saved-model" label="已保存模型快速填入" helpKey="saved_model" className="tool-field tool-field-wide">
+            <QuantizeField
+              id="bq-saved-model"
+              label="已保存模型快速填入"
+              helpKey="saved_model"
+              className="tool-field tool-field-wide"
+            >
               <select id="bq-saved-model" value="" onChange={(event) => applySavedModel(event.target.value)}>
                 <option value="">选择模型配置</option>
                 {configs
-                  .filter((item) => item.pretrained_model_name_or_path)
+                  .filter((item) => item.pretrained_model_name_or_path &&
+                    formats.some((entry) => entry.supported_families.includes(item.model_family)))
                   .map((item) => (
                     <option key={item.id} value={item.id}>
                       {item.name} · {item.model_family}
@@ -242,24 +216,12 @@ export function QuantizeForm(props: Props) {
               </select>
             </QuantizeField>
 
-            <QuantizeField id="bq-format" label="量化格式" helpKey="format">
-              <select
-                id="bq-format"
-                value={format}
-                onChange={(event) => {
-                  setFormat(event.target.value as QuantizeFormat);
-                  onClearSuggestion();
-                }}
-              >
-                {formats.map((item) => (
-                  <option key={item.id} value={item.id}>
-                    {item.label}
-                  </option>
-                ))}
-              </select>
-            </QuantizeField>
-
-            <QuantizeField id="bq-family" label="模型族" helpKey="family">
+            <QuantizeField
+              id="bq-family"
+              label="模型族"
+              helpKey="family"
+              hint="仅列出当前量化格式支持的架构族；如需 Anima 请在步骤 ② 切 Mixed NF4。"
+            >
               <select
                 id="bq-family"
                 value={family}
@@ -277,10 +239,16 @@ export function QuantizeForm(props: Props) {
               </select>
             </QuantizeField>
 
-            <QuantizeField id="bq-source" label="DiT 源路径" helpKey="source" className="tool-field tool-field-wide">
+            <QuantizeField
+              id="bq-source"
+              label="DiT 源路径"
+              helpKey="source"
+              className="tool-field tool-field-wide"
+            >
               <input
                 id="bq-source"
                 value={source}
+                placeholder="输入原始 BF16 / FP32 模型路径"
                 onChange={(event) => {
                   setSource(event.target.value);
                   onClearSuggestion();
@@ -292,81 +260,22 @@ export function QuantizeForm(props: Props) {
           <p className="bq-hint">{describeSourceKinds(capabilities?.source_kinds)}</p>
         </section>
 
-        <section className="bq-group">
-          {presets.length > 0 && (
-            <div className="bq-presets-wrap">
-              <div className="bq-field-label">
-                <span className="bq-section-label">快捷预设</span>
-                <BaseQuantFieldHelp field="presets" label="快捷预设" />
-              </div>
-              <div className="bq-presets" aria-label="量化预设">
-                {presets.map((preset) => (
-                  <button
-                    type="button"
-                    key={preset.id}
-                    title={preset.description}
-                    aria-pressed={isPresetActive(preset.params, params)}
-                    onClick={() => setParams((current) => ({ ...current, ...preset.params }))}
-                  >
-                    {preset.label}
-                  </button>
-                ))}
-              </div>
-            </div>
-          )}
-
-          <div className="bq-form-grid">
-            {format === "qtip_1mad" ? (
-              <>
-                {renderField("bits", "位宽", spec?.options.bits || [4, 3, 2])}
-                {renderField("L", "分层 L", L_OPTIONS)}
-                {renderField(
-                  "encoder_mode",
-                  "编码模式",
-                  spec?.options.encoder_modes || ["base", "scale_refit", "diag_h", "block_ldlq"],
-                )}
-                {renderField("keep_bf16_ratio", "保留 BF16 比例")}
-                {needsHessian && (
-                  <QuantizeHessianPanel
-                    family={family}
-                    source={source}
-                    encoderMode={encoderMode as "diag_h" | "block_ldlq"}
-                    params={params}
-                    updateParam={updateParam}
-                    hasGpu={gpus.length > 0}
-                    selectedGpuIndex={selectedGpuIndex}
-                    cpuPriority={cpuPriority}
-                    busy={busy}
-                    suggestPending={hessianSuggestPending}
-                    suggestion={hessianSuggestion}
-                    onSuggestDir={onSuggestHessian}
-                    onCollect={onCollectHessian}
-                  />
-                )}
-              </>
-            ) : (
-              <>
-                {renderField("policy", "量化策略", policies)}
-                {mixedPolicy === "aqlora" && renderField("keep_bf16_ratio", "保留 BF16 比例")}
-              </>
-            )}
-          </div>
-
-          <details className="bq-advanced">
-            <summary>高级参数</summary>
-            {advancedKeys.length > 0 ? (
-              <div className="bq-form-grid">
-                {advancedKeys.map((key) =>
-                  renderField(key, ADVANCED_PARAM_LABELS[key] || key, spec?.options[OPTION_KEYS[key]]),
-                )}
-              </div>
-            ) : (
-              <p className="bq-resource-note">
-                当前策略暂无额外高级参数；CPU 线程与算子间线程可在下方「CPU 量化资源」调节。
-              </p>
-            )}
-          </details>
-        </section>
+        <QuantizeFormatSection
+          format={format}
+          formats={formats}
+          spec={spec}
+          family={family}
+          params={params}
+          scopes={scopes}
+          onFormat={(value) => {
+            setFormat(value);
+            onClearSuggestion();
+          }}
+          onPatch={(patch) => {
+            setParams((current) => ({ ...current, ...patch }));
+            onClearSuggestion();
+          }}
+        />
 
         <QuantizeDeviceSection
           devices={spec?.options.devices || ["cpu", "cuda"]}
@@ -384,8 +293,36 @@ export function QuantizeForm(props: Props) {
           logicalCores={logicalCores}
           cpuPriority={cpuPriority}
           onChangeCpuPriority={setCpuPriority}
+          busy={busy}
+          needsHessian={needsHessian}
+          hessianStatusNote={hessianStatusNote}
+          hessianSlot={
+            needsHessian ? (
+              <QuantizeHessianPanel
+                family={family}
+                source={source}
+                encoderMode={encoderMode as "diag_h" | "block_ldlq"}
+                params={params}
+                updateParam={updateParam}
+                hasGpu={gpus.length > 0}
+                selectedGpuIndex={selectedGpuIndex}
+                cpuPriority={cpuPriority}
+                busy={busy}
+                suggestPending={hessianSuggestPending}
+                suggestion={hessianSuggestion}
+                onSuggestDir={onSuggestHessian}
+                onCollect={onCollectHessian}
+              />
+            ) : null
+          }
+        />
+
+        <QuantizeOutputSection
           output={output}
-          onChangeOutput={setOutput}
+          onChangeOutput={(value) => {
+            setOutput(value);
+            onClearSuggestion("output");
+          }}
           autoVerify={autoVerify}
           onChangeAutoVerify={setAutoVerify}
           sourceEmpty={!source.trim()}

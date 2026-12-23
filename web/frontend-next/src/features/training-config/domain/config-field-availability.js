@@ -9,7 +9,7 @@ import {
     VERA_SCOPED_FIELD_KEYS,
 } from './defaults.js';
 import { normalizeBooleanConfigValue } from './config-field-types.js';
-import { parseBooleanNetworkArg, parseNetworkArgEntry } from './network-args.js';
+import { parseBooleanNetworkArg, networkArgOptions } from './network-args.js';
 import {
     fp8RequiredValue,
     isFp8BaseCompute,
@@ -140,18 +140,8 @@ function choiceEnabled(value) {
 }
 
 function fp8NetworkConflicts(raw) {
-    let options = raw;
-    if (typeof raw === 'string' && raw) {
-        try {
-            options = JSON.parse(raw);
-        } catch {
-            return ['network_args'];
-        }
-    }
-    if (Array.isArray(options)) {
-        options = Object.fromEntries(options.map(parseNetworkArgEntry).filter(Boolean)
-            .map(({ arg, value }) => [arg.toLowerCase(), value]));
-    }
+    const options = networkArgOptions(raw);
+    if (options === undefined) return ['network_args'];
     return ['dora', 'dora_wd', 'use_dora', 'train_base', 'unfreeze_base', 'unfrozen']
         .filter((flag) => parseBooleanNetworkArg(options?.[flag]))
         .map((flag) => `network_args.${flag}`);

@@ -1,9 +1,9 @@
 import { Cpu, RefreshCw } from "lucide-react";
-import type { CpuPriority, SuggestOutputResponse } from "./api";
+import type { ReactNode } from "react";
+import type { CpuPriority } from "./api";
 import { BaseQuantFieldHelp, QuantizeField } from "./BaseQuantFieldHelp";
 import {
   buildCpuResourcePresets,
-  formatBytes,
   isCpuResourcePresetActive,
   type QuantizeGpuDevice,
 } from "./quantizeHelpers";
@@ -24,22 +24,10 @@ type Props = {
   logicalCores: number;
   cpuPriority: CpuPriority;
   onChangeCpuPriority: (priority: CpuPriority) => void;
-  output: string;
-  onChangeOutput: (value: string) => void;
-  autoVerify: boolean;
-  onChangeAutoVerify: (checked: boolean) => void;
-  sourceEmpty: boolean;
-  outputEmpty: boolean;
-  hessianMissing: boolean;
-  running: boolean;
   busy: boolean;
-  stopPending: boolean;
-  suggestPending: boolean;
-  suggestion: SuggestOutputResponse | null;
-  onSuggest: () => void;
-  onPlan: () => void;
-  onVerify: () => void;
-  onStop: () => void;
+  needsHessian: boolean;
+  hessianSlot?: ReactNode;
+  hessianStatusNote?: string;
 };
 
 export function QuantizeDeviceSection({
@@ -58,34 +46,48 @@ export function QuantizeDeviceSection({
   logicalCores,
   cpuPriority,
   onChangeCpuPriority,
-  output,
-  onChangeOutput,
-  autoVerify,
-  onChangeAutoVerify,
-  sourceEmpty,
-  outputEmpty,
-  hessianMissing,
-  running,
   busy,
-  stopPending,
-  suggestPending,
-  suggestion,
-  onSuggest,
-  onPlan,
-  onVerify,
-  onStop,
+  needsHessian,
+  hessianSlot,
+  hessianStatusNote,
 }: Props) {
   const usingGpu = params.score_device === "cuda" || params.quantize_device === "cuda";
   const cpuPresets = buildCpuResourcePresets(logicalCores);
 
   return (
-    <section className="bq-group">
-      <div className="bq-group-head">
-        <h3>设备、资源与输出</h3>
+    <section className="bq-group bq-step" aria-label="步骤三：设备资源与 Hessian 校准">
+      <div className="tool-step-head">
+        <div className="tool-step-title-group">
+          <span className="tool-step-index" aria-hidden="true">3</span>
+          <div className="tool-step-copy">
+            <h3>设备资源与 Hessian 校准</h3>
+            <p>按主机空闲情况分配 CPU / GPU；仅在 diag_h 或 block_ldlq 模式下需配置 Hessian 校准目录</p>
+          </div>
+        </div>
+        <span className="tool-pill" data-tone={usingGpu ? "info" : undefined}>
+          {usingGpu
+            ? selectedGpuIndex != null
+              ? `GPU ${selectedGpuIndex} 加速`
+              : "CUDA 加速"
+            : "评分与量化使用 CPU"}
+        </span>
       </div>
 
+      {needsHessian ? (
+        hessianSlot
+      ) : hessianStatusNote ? (
+        <div className="tool-callout" data-tone="info">
+          <p className="tool-callout-body">{hessianStatusNote}</p>
+        </div>
+      ) : null}
+
       <div className="bq-form-grid">
-        <QuantizeField id="bq-score_device" label="评分设备" helpKey="score_device">
+        <QuantizeField
+          id="bq-score_device"
+          label="评分设备"
+          helpKey="score_device"
+          hint="内存充足选 cpu 不抢显存；空闲独显选 cuda 提速。"
+        >
           <select
             id="bq-score_device"
             value={String(params.score_device ?? "cpu")}
@@ -99,7 +101,12 @@ export function QuantizeDeviceSection({
           </select>
         </QuantizeField>
 
-        <QuantizeField id="bq-quantize_device" label="量化设备" helpKey="quantize_device">
+        <QuantizeField
+          id="bq-quantize_device"
+          label="量化设备"
+          helpKey="quantize_device"
+          hint="单层大权重在空闲 GPU 上打包明显更快。"
+        >
           <select
             id="bq-quantize_device"
             value={String(params.quantize_device ?? "cpu")}
@@ -122,7 +129,7 @@ export function QuantizeDeviceSection({
             <BaseQuantFieldHelp field="gpu_selector" label="执行 GPU 选择" />
           </div>
           <div className="bq-resource-meta">
-            {!usingGpu && gpus.length > 0 && <span className="bq-pill-muted">当前为纯 CPU 模式</span>}
+            {!usingGpu && gpus.length > 0 && <span className="bq-pill-muted">{needsHessian ? "采集设备单独设置" : "评分与量化未使用 GPU"}</span>}
             <button
               type="button"
               className="icon-button"
@@ -172,7 +179,7 @@ export function QuantizeDeviceSection({
         )}
       </div>
 
-      {gpuBusy && usingGpu && (
+      {gpuBusy && (usingGpu || needsHessian) && (
         <p className="bq-warning" role="alert">
           GPU 正忙：{busyReason || "其他任务正在使用 GPU"}
         </p>
@@ -249,65 +256,6 @@ export function QuantizeDeviceSection({
             </select>
           </QuantizeField>
         </div>
-      </div>
-
-      <QuantizeField id="bq-output" label="输出路径" helpKey="output" className="tool-field tool-field-wide">
-        <div className="bq-output">
-          <input
-            id="bq-output"
-            value={output}
-            onChange={(event) => onChangeOutput(event.target.value)}
-            required
-          />
-          <button
-            type="button"
-            disabled={sourceEmpty || busy || suggestPending}
-            onClick={onSuggest}
-          >
-            自动建议路径
-          </button>
-        </div>
-      </QuantizeField>
-
-      {suggestion && (
-        <p className="bq-disk-hint">
-          预计 {formatBytes(suggestion.estimated_bytes)} / 可用 {formatBytes(suggestion.free_bytes)}
-          {suggestion.enough_space ? " · 空间充足" : " · 空间不足"}
-          {suggestion.exists && <strong className="bq-overwrite">目标已存在</strong>}
-        </p>
-      )}
-
-      <div className="bq-check-row">
-        <label className="bq-check">
-          <input
-            type="checkbox"
-            checked={autoVerify}
-            onChange={(event) => onChangeAutoVerify(event.target.checked)}
-          />
-          转换完成后自动校验
-        </label>
-        <BaseQuantFieldHelp field="auto_verify" label="转换完成后自动校验" />
-      </div>
-
-      <div className="tool-row bq-actions">
-        <button type="button" disabled={sourceEmpty || busy} onClick={onPlan}>
-          预估分层 (Plan)
-        </button>
-        <button
-          type="submit"
-          className="bq-btn-primary"
-          disabled={sourceEmpty || outputEmpty || busy || hessianMissing}
-        >
-          开始量化
-        </button>
-        <button type="button" disabled={outputEmpty || busy} onClick={onVerify}>
-          仅校验输出 (Verify)
-        </button>
-        {running && (
-          <button type="button" className="bq-btn-danger" disabled={stopPending} onClick={onStop}>
-            停止任务
-          </button>
-        )}
       </div>
     </section>
   );

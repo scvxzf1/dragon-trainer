@@ -58,7 +58,7 @@ export function useDistributedCard({ state, open }: Props) {
       mode,
       config_overrides: configOverrides,
     }, signal),
-    enabled: !guiding && open && Boolean(file),
+    enabled: !guiding && open && Boolean(file) && !device.query.isPending && !state.rawQuery.isPending,
   });
 
   const settingsSave = useMutation({
@@ -147,7 +147,7 @@ export function useDistributedCard({ state, open }: Props) {
     busy: state.busy,
     settings,
     diagnosis: diagnosisQuery.data,
-    diagnosisPending: diagnosisQuery.isPending || diagnosisQuery.isFetching,
+    diagnosisPending: diagnosisQuery.isFetching,
     diagnosisError: diagnosisQuery.error instanceof Error ? diagnosisQuery.error.message : "",
     ppAvailable,
     ppBlockedReason,

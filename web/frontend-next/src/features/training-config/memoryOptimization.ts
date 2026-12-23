@@ -8,7 +8,8 @@ import {
   modelFamilyOptionSupported,
   normalizeModelFamily,
 } from "./domain/model-family.js";
-import { fieldAvailability } from "./fieldCatalog";
+import { networkArgOptions, parseBooleanNetworkArg } from "./domain/network-args.js";
+import { fieldAvailability, resolveEffectiveTrainingMethod } from "./fieldCatalog";
 import { groupResourceFields, resourceSummary } from "./resourceGroups";
 import { stageSummary } from "./stageGroups";
 import { sameTrainingValue, type TrainingDraft, type TrainingFieldSpec } from "./trainingForm";
@@ -173,9 +174,8 @@ export function memoryGroupSummary(id: string, draft: TrainingDraft): string {
       return `VAE ${formatMemoryFieldValue("sample_vae_decode", draft.sample_vae_decode || "tiled")}`;
     case "qwen": {
       const parts: string[] = [];
-      if (normalizeBooleanConfigValue("qwen_fused_projections", draft.qwen_fused_projections)) {
-        parts.push("融合投影");
-      }
+      const projections = String(draft.qwen_fused_projections || "off").toLowerCase();
+      if (projections !== "off") parts.push("融合投影 " + projections.toUpperCase());
       if (normalizeBooleanConfigValue("qwen_segmented_training", draft.qwen_segmented_training)) {
         parts.push("分段训练");
       }
@@ -509,6 +509,45 @@ function buildPresetDiffs(draft: TrainingDraft, applied: TrainingDraft): MemoryP
   }));
 }
 
+// Imported files can carry audit-only options. Presets may only clear existing conflicts.
+function quantizationResets(draft: TrainingDraft, family: string) {
+  const resets: TrainingDraft = {};
+  if (draft.precision_preference) resets.precision_preference = "bf16";
+  if (normalizeBooleanConfigValue("full_fp16", draft.full_fp16)) resets.full_fp16 = false;
+  if (normalizeBooleanConfigValue("adaptive_oom_retry_resume", draft.adaptive_oom_retry_resume)) {
+    resets.adaptive_oom_retry_resume = false;
+  }
+  if (family === "qwen_image_2_1") {
+    if (draft.qwen_fused_projections && draft.qwen_fused_projections !== "off") {
+      resets.qwen_fused_projections = "off";
+    }
+    for (const key of ["qwen_saved_projection_blocks", "qwen_projection_budget_mib"]) {
+      if (Number(draft[key]) > 0) resets[key] = 0;
+    }
+    for (const key of ["qwen_segmented_training", "qwen_nf4_compile_experiment"]) {
+      if (normalizeBooleanConfigValue(key, draft[key])) resets[key] = false;
+    }
+  }
+  return resets;
+}
+
+function offlineQuantizationIssue(draft: TrainingDraft) {
+  if (draft.nf4_prequantized_path) return "请先清除独立的 nf4_prequantized_path，改用底模路径加载离线权重";
+  const args = networkArgOptions(draft.network_args);
+  if (!args) return "请先修正 network_args 的 JSON 格式";
+  // The runtime merges network_args over top-level options before checking plain LoRA.
+  const values = { ...draft, ...args };
+  const nonPlain = resolveEffectiveTrainingMethod(values) !== "lora"
+    || (values.network_module && values.network_module !== "networks.lora_anima")
+    || (draft.lora_adapter_kind && draft.lora_adapter_kind !== "lora")
+    || ["use_ip_adapter", "use_easycontrol", "use_byg", "dora_wd", "train_adaln", "train_llm_adapter"]
+      .some((key) => parseBooleanNetworkArg(values[key]))
+    || ["use_lokr", "use_loha", "use_glora", "use_vera"].some((key) => parseBooleanNetworkArg(args[key]))
+    || (values.router_source && values.router_source !== "none")
+    || Number(args.step_expert_k ?? draft.step_expert_K) > 1;
+  if (nonPlain) return "离线量化训练仅支持普通 LoRA，请先检查适配器和路由设置";
+}
+
 export function memoryPresets(draft: TrainingDraft, method: string, maxSwap?: number): MemoryPresetItem[] {
   const family = normalizeModelFamily(draft.model_family || "anima");
   const suggested = ["moss_image", "qwen_image_2_1"].includes(family) ? 20 : 8;
@@ -518,26 +557,30 @@ export function memoryPresets(draft: TrainingDraft, method: string, maxSwap?: nu
   const supportsFusedNonlinear = ["anima", "moss_image", "krea2_raw"].includes(family);
   const doraActive = normalizeBooleanConfigValue("dora_wd", draft.dora_wd);
 
-  const jetfireValues: TrainingDraft = {
-    mixed_precision: "bf16",
-    base_compute: "w8a8_jetfire",
-    block_swap_transfer_dtype: "bf16",
+  const resets = quantizationResets(draft, family);
+  const quantizationDefaults = {
+    ...resets,
     ...fullCheckpoint,
+    mixed_precision: "bf16",
+    block_swap_transfer_dtype: "bf16",
+    adaptive_precision: "off",
+    adaptive_oom_retry: false,
+  };
+  const offlineFormat = family === "anima" ? "混合 NF4" : family === "moss_image" ? "QTIP" : "QTIP / 混合 NF4";
+  const jetfireValues: TrainingDraft = {
+    ...quantizationDefaults,
+    auto_block_swap: false,
+    jetfire_mode: "bidirectional_int8",
+    base_compute: "w8a8_jetfire",
     ...(supportsFusedNonlinear ? { jetfire_fused_nonlinear: true } : {}),
   };
 
   const offlineQuantValues: TrainingDraft = {
-    mixed_precision: "bf16",
+    ...quantizationDefaults,
     base_compute: "bf16",
-    ...fullCheckpoint,
-    block_swap_transfer_dtype: "bf16",
     torch_compile: false,
-    adaptive_precision: "off",
-    adaptive_oom_retry: false,
     ...(pipeline ? { pipeline_parallel: false } : {}),
-    ...(family === "qwen_image_2_1"
-      ? { qwen_fused_projections: false, qwen_segmented_training: false }
-      : {}),
+    ...(draft.adaptive_fp32_modules ? { adaptive_fp32_modules: "[]" } : {}),
   };
 
   const rawPresets: {
@@ -585,8 +628,8 @@ export function memoryPresets(draft: TrainingDraft, method: string, maxSwap?: nu
       badge: "运行期量化",
       vramLevel: "quant",
       detail: supportsFusedNonlinear
-        ? "切换 Jetfire 双向 INT8 + 融合非线性 + 完整重算，锁定 BF16 传输，适合 sm80+ 降显存并提速。"
-        : "切换 Jetfire 双向 INT8 + 完整重算，锁定 BF16 传输，适合 sm80+ 压低权重与激活显存。",
+        ? "启用双向 INT8、融合非线性和完整重算，关闭 AUTO 和自适应精度，使用 BF16 传输。"
+        : "启用双向 INT8 和完整重算，关闭 AUTO 和自适应精度，使用 BF16 传输。",
       values: jetfireValues,
       reason: !supportsJetfire
         ? "当前模型族未开放 Block INT8"
@@ -599,10 +642,11 @@ export function memoryPresets(draft: TrainingDraft, method: string, maxSwap?: nu
     {
       id: "offline-quant-safe",
       label: "离线量化权重适配",
-      badge: "QTIP / 混合 NF4",
+      badge: offlineFormat,
       vramLevel: "quant",
-      detail: "加载离线 QTIP 1MAD 或混合 NF4 文件时的安全组合：BF16 底模与传输、完整重算、关闭编译与重试。",
+      detail: "选择离线权重后使用。切换到 BF16 计算和传输，开启完整重算，关闭编译和自动重试。",
       values: offlineQuantValues,
+      reason: offlineQuantizationIssue(draft),
     },
   ];
 
@@ -618,6 +662,9 @@ export function memoryPresets(draft: TrainingDraft, method: string, maxSwap?: nu
     const next = { ...draft, ...applied };
     for (const key of Object.keys(applied)) {
       const availability = fieldAvailability(key, { ...next, [key]: draft[key] }, method);
+      if (availability.code === "audit-only" && Object.hasOwn(resets, key)) continue;
+      if (availability.code === "block-swap-disabled" && key === "block_swap_transfer_dtype"
+        && applied[key] === "bf16") continue;
       if (!availability.enabled) reason ||= availability.reason || "当前配置不支持该组合";
     }
     const diffs = buildPresetDiffs(draft, applied);

@@ -1,7 +1,9 @@
+import { useTrainingFieldNavigation } from "./useTrainingFieldNavigation";
 import { useTrainingEditorView } from "./useTrainingEditorView";
 import { TrainingFieldHelpProvider } from "./TrainingFieldHelpPreference";
 import "./TrainingBrickStream.css";
 import { useState } from "react";
+import { useLocation } from "react-router-dom";
 import { TrainingEditor } from "./TrainingEditor";
 import { TrainingCommands } from "./TrainingCommands";
 import { trainingContextKeys } from "../../api/trainingContext";
@@ -35,7 +37,13 @@ import "./TrainingCompactHeader.css";
 
 export function TrainingWorkspace() {
   const state = useTrainingWorkspace();
-  const editorView = useTrainingEditorView(state.activeStage, state.setActiveStage);
+  const location = useLocation();
+  const editorView = useTrainingEditorView(
+    state.activeStage,
+    state.setActiveStage,
+    location.state?.trainingView === "memory" ? "memory" : undefined,
+  );
+  const fieldNavigation = useTrainingFieldNavigation(state, editorView);
   const [libraryExpanded, setLibraryExpanded] = useState(() => {
     try {
       const saved = localStorage.getItem("dragon-next.training-library-expanded");
@@ -158,7 +166,7 @@ export function TrainingWorkspace() {
             </section>
 
             <TrainingCommands editorView={editorView} state={state} libraryExpanded={libraryExpanded} onToggleLibrary={toggleLibrary}>
-              <TrainingTools state={state} open={toolModal} onOpenChange={setToolModal} />
+              <TrainingTools state={state} preflightLinks={fieldNavigation.preflightLinks} open={toolModal} onOpenChange={setToolModal} />
             </TrainingCommands>
             <TrainingWorkspaceLayout>
               <TrainingConfigLibrary
@@ -181,6 +189,7 @@ export function TrainingWorkspace() {
                 }}
               />
               <TrainingEditor
+                groupProps={fieldNavigation.groupProps}
                 state={state}
                 view={editorView.view}
                 onViewChange={editorView.changeView}

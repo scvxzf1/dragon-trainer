@@ -67,7 +67,7 @@ const mixed = {
   family_capabilities: {
     qwen_image_2_1: { source_kinds: ["file"], policies: ["main-mlp", "all-linear", "aqlora"] },
     krea2_raw: { source_kinds: ["file"], policies: ["main-mlp", "aqlora"] },
-    anima: { source_kinds: ["file"], policies: ["main-mlp", "aqlora"] },
+    anima: { source_kinds: ["file"], policies: ["main-mlp", "aqlora"], default_aqlora_scope: "main-mlp" },
   },
   presets: [
     { id: "nf4_main_mlp", label: "Main-MLP", description: "Main MLP", params: { policy: "main-mlp" } },
@@ -327,6 +327,15 @@ it("filters families, policies, and hides unused AQLoRA controls in mixed_nf4", 
   await user.selectOptions(screen.getByRole("combobox", { name: "已保存模型快速填入" }), "saved-anima");
   expect(screen.getByLabelText("量化格式")).toHaveValue("mixed_nf4");
   expect(screen.getByLabelText("模型族")).toHaveValue("anima");
+  await user.click(screen.getByRole("button", { name: "AQLoRA" }));
+  const scope = screen.getByLabelText("AQLoRA 候选范围");
+  expect(scope).toHaveValue("main-mlp");
+  expect(within(scope).queryByRole("option", { name: "main-blocks" })).toBeNull();
+  await user.click(screen.getByRole("button", { name: "预估分层 (Plan)" }));
+  await waitFor(() => expect(calls.filter(({ url }) => url.endsWith("/plan"))).toHaveLength(2));
+  expect(calls.filter(({ url }) => url.endsWith("/plan")).at(-1)?.body).toMatchObject({
+    family: "anima", format: "mixed_nf4", params: { policy: "aqlora", aqlora_scope: "main-mlp" },
+  });
 });
 
 it("updates UI from running to completed via status polling and renders real QTIP schemas", async () => {

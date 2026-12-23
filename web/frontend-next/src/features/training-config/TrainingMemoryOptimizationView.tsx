@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { ChevronDown, ChevronRight, CornerDownRight } from "lucide-react";
 import type { useTrainingWorkspace } from "./useTrainingWorkspace";
 import type { TrainingDraft, TrainingFieldSpec } from "./trainingForm";
@@ -20,6 +20,7 @@ import {
   type MemoryWarningItem,
   type PresetUndo,
 } from "./memoryOptimization";
+import { useTrainingFieldFocus } from "./useTrainingFieldNavigation";
 import { TrainingFieldEditor } from "./TrainingFieldEditor";
 import { TrainingDistributedCard } from "./TrainingDistributedCard";
 import {
@@ -59,16 +60,27 @@ export function TrainingMemoryOptimizationView({
   const family = normalizeModelFamily(draft.model_family || "anima");
   const familyLabel = modelFamilyCapability(family)?.display_name || family;
 
-  const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
+  const [groups, setGroups] = useState<Record<string, boolean>>({});
   const [drawerOpen, setDrawerOpen] = useState<Record<string, boolean>>({});
-  const [showExtended, setShowExtended] = useState(false);
   const [activeGroupId, setActiveGroupId] = useState<string | null>("compute");
-  const [pendingFocusKey, setPendingFocusKey] = useState<string | null>(null);
-  const pulseTimerRef = useRef<number | null>(null);
+  const focusField = useTrainingFieldFocus();
 
   const hasSearch = Boolean(fieldSearch.trim());
   const filtered = hasSearch || fieldView === "changed";
-  const flattenAll = hasSearch || viewIsAll(fieldView);
+  const flattenAll = hasSearch || fieldView !== "applicable";
+  const filter = filtered ? fieldView + ":" + fieldSearch : "";
+  const [filteredGroups, setFilteredGroups] = useState({ filter, values: {} as Record<string, boolean> });
+  const expandedGroups = filtered ? (filteredGroups.filter === filter ? filteredGroups.values : {}) : groups;
+  function setGroupOpen(id: string, open: boolean, scope = filter) {
+    if (scope) {
+      setFilteredGroups((prev) => ({
+        filter: scope,
+        values: { ...(prev.filter === scope ? prev.values : {}), [id]: open },
+      }));
+    } else {
+      setGroups((prev) => ({ ...prev, [id]: open }));
+    }
+  }
 
   const warnings = useMemo(() => memoryWarningDetails(draft), [draft]);
   const relationHints = useMemo(() => memoryRelationHints(draft), [draft]);
@@ -100,62 +112,32 @@ export function TrainingMemoryOptimizationView({
 
   const locateField = (key: string) => {
     const group = groupByFieldKey.get(key);
-    if (group) {
-      setActiveGroupId(group.id);
-      if (group.tier === "extended") setShowExtended(true);
-      setExpandedGroups((prev) => ({ ...prev, [group.id]: true }));
-      setDrawerOpen((prev) => ({ ...prev, [group.id]: true }));
-    }
-    if (!fields.some((field) => field.key === key)) {
+    if (!group) return;
+    const clearFilter = !fields.some((field) => field.key === key);
+    const scope = clearFilter ? "" : filter;
+    if (clearFilter) {
       state.setFieldSearch("");
       state.setFieldView("all");
     }
-    setPendingFocusKey(key);
+    setActiveGroupId(group.id);
+    if (group.tier === "extended") setGroupOpen("extended", true, scope);
+    setGroupOpen(group.id, true, scope);
+    setDrawerOpen((prev) => ({ ...prev, [group.id]: true }));
+    focusField(key);
   };
 
-  const fieldLinks = useMemo(
-    () => new Map(allMemoryFields.map(({ key }) => [key, () => locateField(key)])),
-    [allMemoryFields, fields, groupByFieldKey],
-  );
-
-  useEffect(() => {
-    if (!pendingFocusKey) return;
-    let raf2 = 0;
-    const raf1 = requestAnimationFrame(() => {
-      raf2 = requestAnimationFrame(() => {
-        const target = document.getElementById(`training-field-${pendingFocusKey}`);
-        if (target) {
-          target.scrollIntoView({ block: "center", behavior: "smooth" });
-          target.focus({ preventScroll: true });
-          target.setAttribute("data-memory-pulse", "true");
-          if (pulseTimerRef.current) window.clearTimeout(pulseTimerRef.current);
-          pulseTimerRef.current = window.setTimeout(() => {
-            target.removeAttribute("data-memory-pulse");
-          }, 1500);
-        }
-        setPendingFocusKey(null);
-      });
-    });
-    return () => {
-      cancelAnimationFrame(raf1);
-      cancelAnimationFrame(raf2);
-    };
-  }, [pendingFocusKey, fields, expandedGroups, drawerOpen, showExtended]);
+  const fieldLinks = new Map(allMemoryFields.map(({ key }) => [key, () => locateField(key)]));
 
   useEffect(() => {
     if (!jumpRequest) return;
     const { groupId } = jumpRequest;
     setActiveGroupId(groupId);
-    setExpandedGroups((prev) => ({ ...prev, [groupId]: true }));
+    setGroupOpen(groupId, true);
     const raf = requestAnimationFrame(() => {
       document.getElementById(`memory-${groupId}`)?.scrollIntoView({ block: "start", behavior: "smooth" });
     });
     return () => cancelAnimationFrame(raf);
   }, [jumpRequest]);
-
-  useEffect(() => () => {
-    if (pulseTimerRef.current) window.clearTimeout(pulseTimerRef.current);
-  }, []);
 
   const applyDraft = (next: TrainingDraft, snapshot: PresetUndo | null) => {
     state.setDraft(next);
@@ -179,7 +161,7 @@ export function TrainingMemoryOptimizationView({
       locateField(node.key);
       return;
     }
-    setExpandedGroups((prev) => ({ ...prev, [node.groupId]: true }));
+    setGroupOpen(node.groupId, true);
     requestAnimationFrame(() => {
       document.getElementById(`memory-${node.groupId}`)?.scrollIntoView({ block: "start", behavior: "smooth" });
     });
@@ -187,14 +169,12 @@ export function TrainingMemoryOptimizationView({
 
   const coreGroups = displayedGroups.filter((group) => group.tier === "core");
   const extendedGroups = displayedGroups.filter((group) => group.tier === "extended");
-  const extendedHasActivity =
-    filtered ||
-    extendedGroups.some(
-      (group) =>
-        (warningCountByGroup.get(group.id) || 0) > 0 ||
-        group.fields.some((field) => state.ownKeys.has(field.key)),
-    );
-  const extendedVisible = showExtended || filtered;
+  const extendedHasActivity = extendedGroups.some(
+    (group) =>
+      (warningCountByGroup.get(group.id) || 0) > 0 ||
+      group.fields.some((field) => state.ownKeys.has(field.key)),
+  );
+  const extendedVisible = expandedGroups.extended ?? filtered;
   const extendedFieldCount = extendedGroups.reduce((sum, group) => sum + group.fields.length, 0);
   const blockSummary = inventory
     ? `${inventory.block_count} 块 · 上限交换 ${inventory.max_swap}`
@@ -254,7 +234,7 @@ export function TrainingMemoryOptimizationView({
         open={open}
         onToggle={() => {
           setActiveGroupId(group.id);
-          setExpandedGroups((prev) => ({ ...prev, [group.id]: !open }));
+          setGroupOpen(group.id, !open);
         }}
       >
         <MemoryRelationStrip hints={relationHints[group.id]} fieldLinks={fieldLinks} />
@@ -354,7 +334,7 @@ export function TrainingMemoryOptimizationView({
             type="button"
             className="training-memory-extended-toggle"
             aria-expanded={extendedVisible}
-            onClick={() => setShowExtended((prev) => !prev)}
+            onClick={() => setGroupOpen("extended", !extendedVisible)}
           >
             {extendedVisible ? <ChevronDown size={15} aria-hidden="true" /> : <ChevronRight size={15} aria-hidden="true" />}
             <strong>扩展与工程调优</strong>
@@ -374,8 +354,4 @@ export function TrainingMemoryOptimizationView({
       )}
     </div>
   );
-}
-
-function viewIsAll(view: string) {
-  return view !== "applicable";
 }

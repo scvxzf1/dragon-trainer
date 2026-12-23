@@ -221,6 +221,8 @@ export async function mockWorkspace(page: Page) {
         });
       if (path === "/api/settings/model-path-status")
         return reply({ ok: true, kind: "file", size_bytes: 4096 });
+      if (path === "/api/settings/distributed")
+        return reply({ mode: "single", gpu_whitelist: [] });
       if (path === "/api/settings/global")
         return reply({
           output_root: "output/runs",
@@ -335,6 +337,7 @@ export async function mockWorkspace(page: Page) {
         return reply({
           gpus: [{ index: 0, name: "Fixture GPU", memory_total_gb: 24 }],
         });
+      if (path === "/api/gpu/leases") return reply({ ok: true, leases: [] });
       if (path === "/api/training/queue")
         return reply({
           ok: true,

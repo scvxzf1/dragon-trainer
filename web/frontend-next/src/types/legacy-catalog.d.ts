@@ -39,6 +39,10 @@ declare module "*domain/config-field-catalog.js" {
     siblingOrder?: number;
   };
 }
+declare module "*domain/network-args.js" {
+  export function networkArgOptions(raw: unknown): Record<string, unknown> | undefined;
+  export function parseBooleanNetworkArg(value: unknown, fallback?: boolean): boolean;
+}
 declare module "*domain/config-values.js" {
   export function displayConfigValue(
     key: string,

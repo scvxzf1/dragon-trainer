@@ -1,10 +1,11 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { ArrowLeft, Search, X, Zap } from "lucide-react";
 import { TrainingDisplayMenu } from "./TrainingDisplayMenu";
 import { TrainingStageNav } from "./TrainingStageNav";
 import { TrainingModelPicker } from "./TrainingExtras";
 import { useTrainingStageNavigation } from "./useTrainingStageNavigation";
 import type { TrainingEditorView } from "./useTrainingEditorView";
+import type { useTrainingFieldNavigation } from "./useTrainingFieldNavigation";
 import type { useTrainingWorkspace } from "./useTrainingWorkspace";
 import { TrainingStageFields } from "./TrainingResourceGroups";
 import { GROUPS } from "./useTrainingWorkspace";
@@ -18,17 +19,22 @@ import { TrainingMemoryOptimizationView } from "./TrainingMemoryOptimizationView
 
 export function TrainingEditor({
   state,
+  groupProps,
   view = "groups",
   onViewChange,
   onOpenVramPlanner,
 }: {
   state: ReturnType<typeof useTrainingWorkspace>;
+  groupProps: ReturnType<typeof useTrainingFieldNavigation>["groupProps"];
   view?: TrainingEditorView;
   onViewChange?: (next: TrainingEditorView) => void;
   onOpenVramPlanner?: () => void;
 }) {
   const [presetUndo, setPresetUndo] = useState<PresetUndo | null>(null);
   const [memoryJump, setMemoryJump] = useState<{ groupId: string; seq: number } | null>(null);
+  useEffect(() => {
+    if (view !== "memory") setMemoryJump(null);
+  }, [view]);
   const {
     context,
     selectedFile,
@@ -49,7 +55,6 @@ export function TrainingEditor({
     busy,
     visibleFields,
   } = state;
-  const [expandedGroups, setExpandedGroups] = useState<Record<string, Record<string, boolean>>>({});
   const defaults = useTrainingInheritedDefaults(selectedFile, context.selectedPreset, fields);
   const selectStage = useTrainingStageNavigation(view, activeStage, setActiveStage);
   // Keep the shared model header query alive when its field is outside the current stage.
@@ -106,6 +111,7 @@ export function TrainingEditor({
               <button
                 type="button"
                 className="training-memory-entry-tab"
+                aria-label="显存优化"
                 title="集中调整底模量化、重算、块交换与组合方案"
                 onClick={() => onViewChange("memory")}
               >
@@ -191,8 +197,7 @@ export function TrainingEditor({
             )}
             <TrainingStageFields
               onEditPrompts={() => state.beforeAction("prompts")}
-              expandedGroups={expandedGroups}
-              onExpandedGroupsChange={setExpandedGroups}
+              {...groupProps}
               stage={group}
               search={fieldSearch}
               view={fieldView}

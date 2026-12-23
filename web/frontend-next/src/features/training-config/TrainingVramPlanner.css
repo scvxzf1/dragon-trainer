@@ -1,5 +1,7 @@
-.training-config-page .training-command-bar:has(> .training-vram-command) {
-  flex-wrap: wrap;
+@media (min-width: 801px) {
+  .training-config-page .training-command-bar:has(> .training-vram-command) {
+    flex-wrap: wrap;
+  }
 }
 
 .vram-backdrop .command-dialog {

@@ -23,13 +23,13 @@ const PAGE_SIZE = 12;
  * The strip pages through the fetched window 12 samples at a time, with the
  * same compact pager and arrow-key paging as the history gallery.
  */
-export function MonitorSamplePreview({ taskId, active }: { taskId: string; active: boolean }) {
+export function MonitorSamplePreview({ taskId, active, confirmed = true }: { taskId: string; active: boolean; confirmed?: boolean }) {
   const [selectedFile, setSelectedFile] = useState<string>();
   const [pageOffset, setPageOffset] = useState(0);
   const query = useQuery({
     queryKey: monitorResultKeys.images(taskId),
     queryFn: ({ signal }) => fetchResultSampleImages(taskId, signal),
-    enabled: Boolean(taskId),
+    enabled: confirmed && Boolean(taskId),
     refetchInterval: active ? 5000 : false,
     retry: false,
   });

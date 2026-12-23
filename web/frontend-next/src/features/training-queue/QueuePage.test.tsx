@@ -1,5 +1,6 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
+  cleanup,
   fireEvent,
   render,
   screen,
@@ -9,7 +10,10 @@ import {
 import { afterEach, expect, it, vi } from "vitest";
 import { QueuePage } from "./QueuePage";
 
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+});
 
 it("keeps the last queue snapshot readable after a failed refresh", async () => {
   const snapshot = {
@@ -136,6 +140,28 @@ function renderSnapshot(snapshot: object) {
   return { fetchMock, dispose: () => { view.unmount(); client.clear(); } };
 }
 
+it('cancels a pending queue refresh before applying a confirmed pause', async () => {
+  const snapshot = { revision: 'queue-1', paused: false, summary: {}, items: [] };
+  const view = renderSnapshot(snapshot);
+  const pause = await screen.findByRole('button', { name: '暂停队列' });
+  await waitFor(() => expect(pause).toBeEnabled());
+  let finishRead: (response: Response) => void;
+  const staleRead = new Promise<Response>((resolve) => { finishRead = resolve; });
+  view.fetchMock.mockReturnValueOnce(staleRead).mockResolvedValueOnce(
+    new Response(JSON.stringify({ ...snapshot, revision: 'queue-2', paused: true })),
+  );
+  fireEvent.click(screen.getByRole('button', { name: '刷新' }));
+  await waitFor(() => expect(view.fetchMock).toHaveBeenCalledTimes(2));
+  const signal = view.fetchMock.mock.calls[1][1].signal as AbortSignal;
+  fireEvent.click(pause);
+  expect(await screen.findByRole('button', { name: '继续队列' })).toBeEnabled();
+  expect(signal.aborted).toBe(true);
+  finishRead!(new Response(JSON.stringify(snapshot)));
+  await staleRead;
+  expect(screen.getByText('队列已暂停')).toBeVisible();
+  view.dispose();
+});
+
 it('lets users return to the active filter and recover from an empty filter', async () => {
   const view = renderSnapshot({
     revision: 'queue-filter', paused: true,
@@ -182,6 +208,14 @@ it('links retry fields to the switch and restores the local policy draft without
   fireEvent.click(retry);
   expect(attempts).toBeEnabled();
   expect(backoff).toBeEnabled();
+  fireEvent.change(attempts, { target: { value: '' } });
+  fireEvent.change(backoff, { target: { value: '0.5' } });
+  expect(attempts).toBeInvalid();
+  expect(backoff).toBeValid();
+  fireEvent.click(retry);
+  expect(attempts).toHaveValue(3);
+  expect(backoff).toHaveValue(0.5);
+  fireEvent.click(retry);
   fireEvent.change(attempts, { target: { value: '5' } });
   fireEvent.change(backoff, { target: { value: '90' } });
   fireEvent.change(screen.getByLabelText('任务失败后'), { target: { value: 'continue' } });

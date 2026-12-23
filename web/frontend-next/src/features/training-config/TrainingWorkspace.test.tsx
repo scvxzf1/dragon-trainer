@@ -350,11 +350,15 @@ describe("TrainingWorkspace", () => {
     renderWorkspace();
     await user.click(screen.getByRole("tab", { name: "训练计划" }));
     await screen.findByLabelText("输出名称");
+    if (key === "datasets") {
+      await user.click(screen.getByRole("button", { name: "显存优化" }));
+      expect(screen.getByRole("region", { name: "当前显存优化链路" })).toBeVisible();
+    }
     await user.click(screen.getByRole("button", { name: "预检" }));
     const locate = await screen.findByRole("button", { name: `定位 ${key}` });
     await user.click(locate);
 
-    expect(await screen.findByLabelText("数据集配置")).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByLabelText("数据集配置")).toHaveFocus());
     expect(screen.getByLabelText("搜索参数")).toHaveValue("dataset_config");
     expect(screen.getByLabelText("参数视图")).toHaveValue("applicable");
   });

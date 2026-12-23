@@ -17,6 +17,26 @@
   height: 15px;
 }
 
+.bq-header-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 36px;
+  padding: 0 12px;
+  border: 1px solid color-mix(in srgb, var(--accent) 36%, var(--line));
+  border-radius: var(--radius-sm);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 12.5px;
+  font-weight: 600;
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.bq-header-link:hover {
+  border-color: var(--accent);
+}
+
 .bq-refresh-btn {
   display: inline-flex;
   align-items: center;
@@ -107,18 +127,28 @@
   align-items: center;
   gap: 4px;
   min-width: 0;
-  color: var(--muted);
-  font-size: 12px;
+  color: var(--ink);
+  font-size: 12.5px;
+  font-weight: 500;
 }
 
 .bq-field-label > label {
   display: inline;
   color: inherit;
   font-size: inherit;
+  font-weight: inherit;
+}
+
+.bq-field-inline-hint {
+  margin: 2px 0 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--muted);
 }
 
 .bq-section-label {
-  font-weight: 500;
+  font-weight: 600;
+  color: var(--ink);
 }
 
 .bq-field-label .bq-help-trigger,
@@ -134,9 +164,101 @@
 }
 
 .bq-hint {
-  margin: -4px 0 0;
+  margin: -2px 0 0;
   font-size: 12px;
+  line-height: 1.5;
   color: var(--muted);
+}
+
+/* 增强帮助浮层：一句话结论 + 建议色条 + 约束提醒 + 训练联动 */
+.bq-help-popover {
+  width: min(420px, calc(100vw - 24px));
+  padding: 15px 16px;
+}
+
+.bq-help-popover-head {
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--line);
+}
+
+.bq-help-popover-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.bq-help-popover-title > strong {
+  font-size: 14px;
+  color: var(--ink);
+}
+
+.bq-help-summary {
+  margin: 10px 0 0;
+  color: var(--ink);
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.bq-help-block {
+  margin-top: 10px;
+  padding: 9px 12px;
+  border-radius: var(--radius-sm);
+  border-left: 3px solid var(--accent);
+  background: var(--accent-soft);
+}
+
+.bq-help-block > strong {
+  display: block;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--accent);
+}
+
+.bq-help-block > p {
+  margin: 4px 0 0 !important;
+  font-size: 12.5px !important;
+  line-height: 1.58;
+  color: var(--ink) !important;
+}
+
+.bq-help-block[data-tone="warning"] {
+  border-left-color: var(--warning);
+  background: color-mix(in srgb, var(--warning-soft) 85%, var(--surface));
+}
+
+.bq-help-block[data-tone="warning"] > strong {
+  color: color-mix(in srgb, var(--warning) 82%, var(--ink));
+}
+
+.bq-help-block[data-tone="success"] {
+  border-left-color: var(--success);
+  background: color-mix(in srgb, var(--success-soft) 80%, var(--surface));
+}
+
+.bq-help-block[data-tone="success"] > strong {
+  color: var(--success);
+}
+
+.bq-help-options td > .tool-code-chip {
+  margin-top: 3px;
+}
+
+:root[data-theme="dark"] .bq-help-block[data-tone="warning"] > strong {
+  color: var(--warning);
+}
+
+:root[data-theme="dark"] .bq-help-block[data-tone="info"] {
+  background: color-mix(in srgb, var(--accent-soft) 62%, var(--surface));
+}
+
+:root[data-theme="dark"] .bq-help-block[data-tone="warning"] {
+  background: color-mix(in srgb, var(--warning-soft) 60%, var(--surface));
+}
+
+:root[data-theme="dark"] .bq-help-block[data-tone="success"] {
+  background: color-mix(in srgb, var(--success-soft) 55%, var(--surface));
 }
 
 .bq-presets-wrap {
@@ -186,6 +308,14 @@
   border: 1px solid var(--line);
   border-radius: var(--radius);
   background: var(--surface-subtle);
+}
+
+.bq-hessian-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
 }
 
 .bq-hessian-box[data-missing="true"] {
@@ -253,16 +383,6 @@
 .bq-hessian-actions {
   justify-content: flex-start;
   gap: 10px 14px;
-}
-
-.bq-hessian-warn {
-  margin: 0;
-  padding: 8px 10px;
-  font-size: 12px;
-  color: var(--warning);
-  background: var(--warning-soft);
-  border: 1px solid var(--warning-line);
-  border-radius: var(--radius-sm);
 }
 
 .bq-advanced {
@@ -379,10 +499,14 @@
   white-space: nowrap;
 }
 
+.bq-disk-callout {
+  padding: 8px 12px;
+}
+
 .bq-disk-hint {
-  margin: -4px 0 0;
+  margin: 0;
   font-size: 12px;
-  color: var(--muted);
+  color: var(--ink);
 }
 
 .bq-warning {
@@ -409,12 +533,25 @@
 .bq-check {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
+  gap: 7px;
   font-size: 13px;
+  color: var(--ink);
+}
+
+.bq-check-icon {
+  color: var(--success);
+  flex: none;
+}
+
+.bq-action-note {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--muted);
 }
 
 .bq-actions {
-  padding-top: 4px;
+  padding-top: 2px;
 }
 
 .bq-btn-primary {
@@ -432,6 +569,67 @@
   color: var(--danger);
   border-color: var(--danger-line);
   background: var(--danger-soft);
+}
+
+.bq-inline-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--accent);
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.bq-inline-link:hover {
+  text-decoration: underline;
+}
+
+.bq-training-handoff {
+  margin-top: 2px;
+}
+
+.bq-training-handoff .tool-callout-body a {
+  margin: 0 2px;
+  font-weight: 600;
+}
+
+.bq-next-step-card {
+  gap: 8px;
+}
+
+.bq-next-step-actions {
+  gap: 8px 12px;
+  margin-top: 2px;
+}
+
+.bq-next-step-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 30px;
+  padding: 0 11px;
+  border-radius: var(--radius-sm);
+  background: var(--accent);
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 600;
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.bq-next-step-link:hover {
+  background: var(--accent-hover);
+}
+
+.bq-status-alert {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--danger-line);
+  background: var(--danger-soft);
+  font-size: 12.5px;
 }
 
 .bq-status-pill {
@@ -506,6 +704,13 @@
   justify-content: space-between;
   align-items: center;
   gap: 10px;
+  flex-wrap: wrap;
+}
+
+.bq-history-links {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
 }
 
 .bq-history-head a {

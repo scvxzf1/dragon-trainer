@@ -1,5 +1,5 @@
 import { sameTrainingValue, type TrainingDraft, type TrainingFieldSpec } from "./trainingForm";
-import { FilePenLine } from "lucide-react";
+import { AlertCircle, FilePenLine } from "lucide-react";
 import { Fragment, lazy, Suspense, useState, type ReactNode } from "react";
 import { SettingSwitch } from "../../components/SettingSwitch";
 import { TrainingFieldHeader } from "./TrainingFieldHeader";
@@ -152,13 +152,18 @@ export function TrainingFieldEditor({
               />
             )}
             {helpDisplay !== "hidden" && (field.help || FIELD_HELP_SUMMARY_ZH[field.key]) && (
-              <small className="training-field-help" data-help-display={helpDisplay}>
+              <small
+                className="training-field-help"
+                data-help-display={helpDisplay}
+                title={helpDisplay === "single" ? (field.help || FIELD_HELP_SUMMARY_ZH[field.key]) : undefined}
+              >
                 {field.help || FIELD_HELP_SUMMARY_ZH[field.key]}
               </small>
             )}
             {availability.reason && (
-              <small className="field-availability-reason">
-                {availability.reason}
+              <small className="field-availability-reason" data-reason-state={availability.enabled ? "note" : "blocked"}>
+                <AlertCircle size={13} aria-hidden="true" className="field-availability-icon" />
+                <span>{availability.reason}</span>
               </small>
             )}
           </div>

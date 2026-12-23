@@ -426,7 +426,7 @@
   box-shadow: none;
 }
 .training-memory-preset-apply:enabled:hover {
-  background: var(--accent);
+  background: #2563eb;
   color: #fff;
 }
 .training-memory-preset-apply:disabled {
@@ -668,23 +668,6 @@
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
-.training-memory-view .training-field-card[data-memory-pulse="true"] {
-  animation: memory-field-pulse 1.5s ease-out;
-  border-color: var(--accent) !important;
-}
-@keyframes memory-field-pulse {
-  0% {
-    box-shadow: 0 0 0 0 color-mix(in srgb, var(--accent) 48%, transparent);
-    background: color-mix(in srgb, var(--accent-soft) 90%, var(--surface));
-  }
-  50% {
-    box-shadow: 0 0 0 5px color-mix(in srgb, var(--accent) 18%, transparent);
-  }
-  100% {
-    box-shadow: 0 0 0 0 transparent;
-  }
-}
-
 /* Editor Topbar Memory Quick Entry & Nav */
 .training-editor-topbar > .training-stage-nav button.training-memory-nav-return {
   color: var(--ink);
@@ -719,7 +702,7 @@
   color: var(--success);
 }
 :root[data-theme="dark"] .training-memory-node[data-status="active"] .training-memory-node-value,
-:root[data-theme="dark"] .training-memory-preset-apply,
+:root[data-theme="dark"] .training-memory-preset-apply:enabled:not(:hover),
 :root[data-theme="dark"] .training-memory-preview-diffs strong,
 :root[data-theme="dark"] .training-memory-relation-tag,
 :root[data-theme="dark"] .training-memory-relation-jump,
@@ -733,9 +716,6 @@
 
 /* Responsive Breakpoints */
 @container editor-column (max-width: 920px) {
-  .training-memory-chain {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
   .training-memory-chain-slot {
     grid-template-columns: minmax(0, 1fr);
   }
@@ -746,20 +726,20 @@
     display: none;
   }
 }
-@container editor-column (max-width: 560px) {
+@container editor-column (max-width: 760px) {
   .training-memory-chain {
-    grid-template-columns: 1fr;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
+  .training-memory-chain-slot:last-child {
+    grid-column: 1 / -1;
+  }
+}
+@container editor-column (max-width: 560px) {
   .training-memory-presets-grid {
     grid-template-columns: 1fr;
   }
   .training-editor-column[data-editor-view="memory"] .training-stage-nav {
     display: flex;
     flex-wrap: wrap;
-  }
-}
-@media (prefers-reduced-motion: reduce) {
-  .training-memory-view .training-field-card[data-memory-pulse="true"] {
-    animation: none;
   }
 }

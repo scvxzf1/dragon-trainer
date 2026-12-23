@@ -32,8 +32,11 @@ test("monitor isolates failures, confirms WS hints and binds stop to the clicked
     taskId = "run-B";
     return route.fulfill({ status: 409, json: { error: "当前训练任务已发生变化" } });
   });
+  await page.route("**/api/training/history/run-A", (route) => route.fulfill({
+    json: { ok: true, task: { id: "run-A", state: "idle" } },
+  }));
   await page.goto("/next/monitor");
-  await expect(page.getByRole("log")).toContainText("confirmed log run-A");
+  await expect(page.getByRole("region", { name: "实时日志" })).toContainText("confirmed log run-A");
   await expect(page.locator(".monitor-metrics")).toContainText("2.00e-7");
   await expect(page.getByRole("link", { name: "run-A", exact: true })).toHaveAttribute("href", "/next/history/run-A");
   await expect.poll(() => sockets.length).toBeGreaterThan(0);
@@ -41,7 +44,7 @@ test("monitor isolates failures, confirms WS hints and binds stop to the clicked
   await expect(taskStatus).toHaveText("运行中");
   await expect(page.getByRole("status", { name: "实时连接状态" })).toHaveText("实时连接已建立");
   taskState = "idle";
-  await expect(taskStatus).toHaveText("空闲");
+  await expect(taskStatus).toHaveText("已结束");
   taskState = "running";
   await expect(taskStatus).toHaveText("运行中");
   for (const event of [
@@ -51,13 +54,13 @@ test("monitor isolates failures, confirms WS hints and binds stop to the clicked
   ]) sockets.at(-1)!.send(JSON.stringify(event));
   await page.waitForTimeout(1000);
   await expect(page.locator(".monitor-progress-copy")).not.toContainText("999999");
-  await expect(page.getByRole("log")).not.toContainText("stale injected log");
+  await expect(page.getByRole("region", { name: "实时日志" })).not.toContainText("stale injected log");
 
   statusFails = true;
   await expect(page.getByLabel("任务状态读取状态")).toContainText("status offline");
   await expect(page.locator(".monitor-stale")).toContainText("上次成功读取的任务快照");
-  await expect(page.getByRole("log")).toContainText("confirmed log run-A");
-  await expect(page.getByRole("img", { name: /Loss 趋势/ })).toBeVisible();
+  await expect(page.getByRole("region", { name: "实时日志" })).toContainText("confirmed log run-A");
+  await expect(page.getByRole("group", { name: /Loss 与学习率趋势/ })).toBeVisible();
   await expect(page.getByRole("button", { name: "停止训练", exact: true })).toBeDisabled();
   statusFails = false;
   await page.getByRole("button", { name: "重试任务状态", exact: true }).click();
@@ -67,24 +70,29 @@ test("monitor isolates failures, confirms WS hints and binds stop to the clicked
   metricsFail = true;
   sockets.at(-1)!.send(JSON.stringify({ type: "metrics", task_id: taskId }));
   await expect(page.getByLabel("指标读取状态")).toContainText("metrics offline");
-  await expect(page.getByRole("log")).toContainText("confirmed log run-A");
+  await expect(page.getByRole("region", { name: "实时日志" })).toContainText("confirmed log run-A");
   await expect(page.getByLabel("指标读取状态")).toContainText("保留上次数据");
   metricsFail = false;
   await page.getByRole("button", { name: "重试指标", exact: true }).click();
   await expect(page.getByLabel("指标读取状态")).not.toContainText("offline");
+  await page.getByRole("button", { name: "展开实时日志" }).click();
+  await expect(page.getByRole("log")).toContainText("confirmed log run-A");
   logsFail = true;
   await expect(page.getByLabel("日志读取状态")).toContainText("logs offline");
-  await expect(page.getByRole("img", { name: /Loss 趋势/ })).toBeVisible();
+  await expect(page.getByRole("log")).toContainText("confirmed log run-A");
   logsFail = false;
   await page.getByRole("button", { name: "重试日志", exact: true }).click();
+  await expect(page.getByLabel("日志读取状态")).not.toContainText("offline");
+  await page.getByRole("tab", { name: "总览" }).click();
+  await expect(page.getByRole("group", { name: /Loss 与学习率趋势/ })).toBeVisible();
 
   await page.getByRole("button", { name: "停止训练", exact: true }).click();
   await page.getByRole("dialog", { name: "停止训练" }).getByRole("button", { name: "停止训练" }).click();
   await expect(page.getByRole("heading", { name: "停止训练失败" })).toBeVisible();
   expect(stopTarget).toBe("run-A");
   await expect(page.getByRole("link", { name: "run-B", exact: true })).toBeVisible();
-  await expect(page.getByRole("log")).toContainText("confirmed log run-B");
-  await expect(page.getByRole("log")).not.toContainText("run-A");
+  await expect(page.getByRole("region", { name: "实时日志" })).toContainText("confirmed log run-B");
+  await expect(page.getByRole("region", { name: "实时日志" })).not.toContainText("run-A");
   sockets.at(-1)!.send(JSON.stringify({ type: "status", task_id: "run-A", state: "idle" }));
   await page.waitForTimeout(1000);
   await expect(page.getByRole("link", { name: "run-B", exact: true })).toBeVisible();
@@ -92,7 +100,7 @@ test("monitor isolates failures, confirms WS hints and binds stop to the clicked
   await sockets.at(-1)!.close();
   taskId = "run-C";
   await expect(page.getByRole("link", { name: "run-C", exact: true })).toBeVisible();
-  await expect(page.getByRole("log")).toContainText("confirmed log run-C");
+  await expect(page.getByRole("region", { name: "实时日志" })).toContainText("confirmed log run-C");
   expect(mocks.writes).toEqual([]);
   expect(mocks.unhandled).toEqual([]);
 });
@@ -113,7 +121,7 @@ test("queue distinguishes loading, failure, cached snapshot and confirmed empty"
   await page.goto("/next/queue");
   await expect(page.getByLabel("队列状态读取状态")).toContainText("正在读取");
   await expect(page.getByLabel("队列统计")).toHaveCount(0);
-  await expect(page.getByText("当前筛选下没有队列任务。")).toHaveCount(0);
+  await expect(page.getByText("当前没有排队的训练任务")).toHaveCount(0);
   await expect(page.getByRole("button", { name: "暂停队列", exact: true })).toBeDisabled();
   phase = "error"; release();
   await expect(page.getByLabel("队列状态读取状态")).toContainText("queue offline");
@@ -132,7 +140,7 @@ test("queue distinguishes loading, failure, cached snapshot and confirmed empty"
   await expect(page.getByRole("button", { name: "继续队列", exact: true })).toBeDisabled();
   phase = "empty";
   await page.getByRole("button", { name: "重试队列状态" }).click();
-  await expect(page.getByText("当前筛选下没有队列任务。")).toBeVisible();
+  await expect(page.getByText("当前没有排队的训练任务")).toBeVisible();
   expect(mocks.writes).toEqual([]);
   expect(mocks.unhandled).toEqual([]);
 });
@@ -590,7 +598,7 @@ for (const viewport of [{ width: 1440, height: 900 }, { width: 1280, height: 720
         else await expect(page.getByLabel("队列状态读取状态")).toContainText("最近成功读取");
         if (route === "monitor") {
           await expect(page.locator("canvas")).toHaveCount(1);
-          const chart = page.getByRole("img", { name: /Loss 趋势/ });
+          const chart = page.getByRole("group", { name: /Loss 与学习率趋势，/ });
           await expect(chart).toBeVisible();
           const bounds = await chart.evaluate((node) => {
             const chartRect = node.getBoundingClientRect();
