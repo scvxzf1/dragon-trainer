@@ -2,7 +2,7 @@ import { useMutation } from "@tanstack/react-query";
 import { useEffect, type FormEvent } from "react";
 import { createPortal } from "react-dom";
 import { CommandDialog } from "../../components/CommandDialog";
-import { sameTrainingValue, type TrainingDraft } from "./trainingForm";
+import { linkedTrainingPatch, sameTrainingValue, type TrainingDraft } from "./trainingForm";
 import type { useTrainingWorkspace } from "./useTrainingWorkspace";
 import { plannerWorkload, planVram, type VramPlanResponse, type VramRecommendation } from "./vramPlannerApi";
 import "./TrainingVramPlanner.css";
@@ -125,7 +125,8 @@ export function TrainingVramPlanner({ state, onClose }: { state: PlannerState; o
           {data.recommendations.length === 0 && <p role="status">没有通过兼容检查的方案。</p>}
           <div className="vram-cards">
             {data.recommendations.map((profile) => (
-              <VramCard key={profile.id} profile={profile} current={current}
+              <VramCard key={profile.id} current={current}
+                profile={{ ...profile, config_patch: linkedTrainingPatch(draft, profile.config_patch) }}
                 disabled={locked || busy || Boolean(patch.error)} onApply={apply} />
             ))}
           </div>

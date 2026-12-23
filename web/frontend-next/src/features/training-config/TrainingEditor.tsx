@@ -3,6 +3,7 @@ import { ArrowLeft, Search, X, Zap } from "lucide-react";
 import { TrainingDisplayMenu } from "./TrainingDisplayMenu";
 import { TrainingStageNav } from "./TrainingStageNav";
 import { TrainingModelPicker } from "./TrainingExtras";
+import { linkedTrainingPatch, type TrainingDraft } from "./trainingForm";
 import { useTrainingStageNavigation } from "./useTrainingStageNavigation";
 import type { TrainingEditorView } from "./useTrainingEditorView";
 import type { useTrainingFieldNavigation } from "./useTrainingFieldNavigation";
@@ -67,6 +68,12 @@ export function TrainingEditor({
   const displayed = view === "memory" ? matched.filter(isMemoryField) : matched;
   const total = view === "memory" ? fields.filter(isMemoryField).length : fields.length;
   const showModelPicker = !context.error && !rawQuery.error;
+
+  function editDraft(patch: TrainingDraft) {
+    setDraft((current) => ({ ...current, ...linkedTrainingPatch(current, patch, baseline) }));
+    preview.reset();
+    preflight.reset();
+  }
 
   return (
     <div className="training-editor-column" data-editor-view={view}>
@@ -215,27 +222,18 @@ export function TrainingEditor({
                         <div className="training-models-quickbar">
                           <TrainingModelPicker
                             disabled={busy || context.isPending}
-                            onSelect={(item) => {
-                              setDraft((current) => ({
-                                ...current,
-                                model_family: item.model_family,
-                                pretrained_model_name_or_path: item.pretrained_model_name_or_path,
-                                qwen3: item.qwen3,
-                                vae: item.vae,
-                              }));
-                              preview.reset();
-                              preflight.reset();
-                            }}
+                            onSelect={(item) => editDraft({
+                              model_family: item.model_family,
+                              pretrained_model_name_or_path: item.pretrained_model_name_or_path,
+                              qwen3: item.qwen3,
+                              vae: item.vae,
+                            })}
                           />
                         </div>
                       ) : null
                   : undefined
               }
-              onChange={(key, value) => {
-                setDraft((current) => ({ ...current, [key]: value }));
-                preview.reset();
-                preflight.reset();
-              }}
+              onChange={(key, value) => editDraft({ [key]: value })}
             />
           </section>
         ))}

@@ -81,6 +81,18 @@ it("plans from unsaved values, shows hardware, differences and rejections, and m
   expect(fetch).toHaveBeenCalledOnce();
 });
 
+it("omits unsupported Jetfire fusion from both the Qwen plan preview and the applied patch", async () => {
+  const jetfire = { ...profile, config_patch: { base_compute: "w8a8_jetfire", jetfire_fused_nonlinear: true } };
+  vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonResponse({ ...plan, recommendations: [jetfire] })));
+  const { state, user } = openPlanner();
+  await user.click(screen.getByRole("button", { name: "生成推荐方案" }));
+  const card = await screen.findByRole("article");
+  expect(card).toHaveTextContent("w8a8_jetfire");
+  expect(card).not.toHaveTextContent("jetfire_fused_nonlinear");
+  await user.click(within(card).getByRole("button", { name: "应用到草稿" }));
+  expect(state.setDraft.mock.calls[0][0](state.draft)).toEqual({ ...state.draft, base_compute: "w8a8_jetfire" });
+});
+
 it("surfaces the backend 400 without retry and accepts manual VRAM and both switches", async () => {
   const error = "vram_gib 未提供且当前无可用本地 GPU 探测结果";
   const fetch = vi.fn<typeof globalThis.fetch>()

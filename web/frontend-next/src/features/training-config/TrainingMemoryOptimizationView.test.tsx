@@ -114,6 +114,21 @@ it("renders linked 5-stage pipeline, nests active children, folds inactive optio
   expect(screen.getByRole("region", { name: "组合冲突提醒" })).toBeInTheDocument();
 });
 
+it("enables fusion when selecting Jetfire but respects manual changes in both modes", async () => {
+  const user = userEvent.setup();
+  renderMemoryView({ model_family: "krea2_raw", base_compute: "bf16" });
+  await user.selectOptions(screen.getByLabelText("底模计算路径"), "w8a8_jetfire");
+  const fusion = screen.getByRole("switch", { name: /Jetfire 融合非线性/ });
+  expect(fusion).toBeChecked();
+  await user.click(fusion);
+  await user.selectOptions(screen.getByLabelText("Jetfire 前反向模式"), "forward_int8_backward_bf16");
+  expect(fusion).not.toBeChecked();
+  await user.click(screen.getByRole("button", { name: /查看Jetfire 融合非线性/ }));
+  const help = await screen.findByRole("dialog");
+  expect(help).toHaveTextContent("切换到 Jetfire 时自动开启");
+  expect(within(help).getByText("当前值").parentElement).toHaveTextContent("关闭");
+});
+
 it("previews preset field diffs before applying and updates draft reversibly", async () => {
   const user = userEvent.setup();
   renderMemoryView({

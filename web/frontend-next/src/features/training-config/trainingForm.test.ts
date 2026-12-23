@@ -6,6 +6,7 @@ import { readFileSync } from "node:fs";
 import {
   draftFromMerged,
   importedTrainingPath,
+  linkedTrainingPatch,
   rawConfigOwnKeys,
   TRAINING_FIELDS,
   trainingPatchValues,
@@ -129,6 +130,35 @@ describe("training config form domain", () => {
     expect(trainingPatchValues({ ...baseline, base_compute: "blockint8" }, baseline)).toEqual({
       base_compute: "w8a8_jetfire",
     });
+  });
+
+  it.each(["anima", "moss_image", "krea2_raw"])("links Jetfire fusion to the compute path for %s", (model_family) => {
+    const source = { model_family, base_compute: "bf16", jetfire_mode: "forward_int8_backward_bf16" };
+    const fields = fieldsForConfig(source);
+    const baseline = draftFromMerged(source, fields);
+    const selected = { ...baseline, ...linkedTrainingPatch(baseline, { base_compute: "block_int8" }, baseline) };
+    expect(trainingPatchValues(selected, baseline, fields, source)).toEqual({
+      base_compute: "w8a8_jetfire", jetfire_fused_nonlinear: true,
+    });
+    const reverted = { ...selected, ...linkedTrainingPatch(selected, { base_compute: "bf16" }, baseline) };
+    expect(trainingPatchValues(reverted, baseline, fields, source)).toEqual({});
+  });
+
+  it.each(["z_image", "qwen_image_2_1", "unknown", ""])("keeps Jetfire linear for %s until a supported family is picked", (model_family) => {
+    const source = { model_family, base_compute: "bf16", jetfire_fused_nonlinear: false };
+    const patch = linkedTrainingPatch(source, { base_compute: "w8a8_jetfire" });
+    expect(patch).not.toHaveProperty("jetfire_fused_nonlinear");
+    const picker = { model_family: "krea2_raw", pretrained_model_name_or_path: "krea.safetensors" };
+    expect(linkedTrainingPatch({ ...source, ...patch }, picker)).toEqual({ ...picker, jetfire_fused_nonlinear: true });
+  });
+
+  it("respects a saved Jetfire opt-out on load, model edits and undo", () => {
+    const source = { model_family: "anima", base_compute: "jetfire", jetfire_fused_nonlinear: false };
+    const baseline = draftFromMerged(source, fieldsForConfig(source));
+    expect(baseline.jetfire_fused_nonlinear).toBe(false);
+    expect(linkedTrainingPatch(baseline, { model_family: "moss_image" })).toEqual({ model_family: "moss_image" });
+    const away = { ...baseline, base_compute: "bf16" };
+    expect({ ...away, ...linkedTrainingPatch(away, { base_compute: baseline.base_compute }, baseline) }).toEqual(baseline);
   });
 
   it("restores only known defaults for supplied editable fields and keeps unrelated draft keys", () => {

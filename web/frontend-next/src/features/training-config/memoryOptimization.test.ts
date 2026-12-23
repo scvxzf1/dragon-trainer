@@ -49,6 +49,14 @@ it("offers Jetfire and offline-quant presets with accurate family-specific diffs
   expect(jetfireAnima.reason).toBeUndefined();
   expect(jetfireAnima.applied).toMatchObject({ base_compute: "w8a8_jetfire", jetfire_fused_nonlinear: true });
 
+  const fused = { ...animaDraft, ...jetfireAnima.applied };
+  const offline = memoryPresets(fused, "lora").find((item) => item.id === "offline-quant-safe")!;
+  expect(offline.reason).toBeUndefined();
+  expect(offline.applied).toMatchObject({ base_compute: "bf16", jetfire_fused_nonlinear: false });
+  expect(restorePreset({ ...fused, ...offline.applied }, {
+    label: offline.label, before: fused, baseline: animaDraft, applied: offline.applied,
+  })).toEqual(fused);
+
   const auto = { ...animaDraft, auto_block_swap: true, jetfire_mode: "forward_int8_backward_bf16" };
   const switched = memoryPresets(auto, "lora").find((item) => item.id === "jetfire-int8")!;
   expect(switched.reason).toBeUndefined();

@@ -12,7 +12,7 @@ import { networkArgOptions, parseBooleanNetworkArg } from "./domain/network-args
 import { fieldAvailability, resolveEffectiveTrainingMethod } from "./fieldCatalog";
 import { groupResourceFields, resourceSummary } from "./resourceGroups";
 import { stageSummary } from "./stageGroups";
-import { sameTrainingValue, type TrainingDraft, type TrainingFieldSpec } from "./trainingForm";
+import { jetfireFusionDefault, linkedTrainingPatch, sameTrainingValue, type TrainingDraft, type TrainingFieldSpec } from "./trainingForm";
 
 export type MemoryGroupId =
   | "compute"
@@ -367,7 +367,7 @@ export function memoryRelationHints(draft: TrainingDraft): Record<string, Memory
       relation: "requires",
       text: "Block INT8（Jetfire）叠加块交换时须保持 BF16 原样搬运，避免与 INT8/FP8 传输二次压缩冲突。",
     });
-    if (["anima", "moss_image", "krea2_raw"].includes(family) && !enabled("jetfire_fused_nonlinear")) {
+    if (jetfireFusionDefault(draft.model_family, compute) && !enabled("jetfire_fused_nonlinear")) {
       add("compute", {
         parentKey: "base_compute",
         targetKey: "jetfire_fused_nonlinear",
@@ -554,7 +554,7 @@ export function memoryPresets(draft: TrainingDraft, method: string, maxSwap?: nu
   const blocks = Math.min(suggested, maxSwap ?? suggested);
   const pipeline = normalizeBooleanConfigValue("pipeline_parallel", draft.pipeline_parallel);
   const supportsJetfire = modelFamilyOptionSupported("base_compute", family, "w8a8_jetfire");
-  const supportsFusedNonlinear = ["anima", "moss_image", "krea2_raw"].includes(family);
+  const supportsFusedNonlinear = jetfireFusionDefault(draft.model_family, "w8a8_jetfire");
   const doraActive = normalizeBooleanConfigValue("dora_wd", draft.dora_wd);
 
   const resets = quantizationResets(draft, family);
@@ -575,13 +575,13 @@ export function memoryPresets(draft: TrainingDraft, method: string, maxSwap?: nu
     ...(supportsFusedNonlinear ? { jetfire_fused_nonlinear: true } : {}),
   };
 
-  const offlineQuantValues: TrainingDraft = {
+  const offlineQuantValues = linkedTrainingPatch(draft, {
     ...quantizationDefaults,
     base_compute: "bf16",
     torch_compile: false,
     ...(pipeline ? { pipeline_parallel: false } : {}),
     ...(draft.adaptive_fp32_modules ? { adaptive_fp32_modules: "[]" } : {}),
-  };
+  });
 
   const rawPresets: {
     id: string;
@@ -662,6 +662,7 @@ export function memoryPresets(draft: TrainingDraft, method: string, maxSwap?: nu
     const next = { ...draft, ...applied };
     for (const key of Object.keys(applied)) {
       const availability = fieldAvailability(key, { ...next, [key]: draft[key] }, method);
+      if (key === "jetfire_fused_nonlinear" && applied[key] === false) continue;
       if (availability.code === "audit-only" && Object.hasOwn(resets, key)) continue;
       if (availability.code === "block-swap-disabled" && key === "block_swap_transfer_dtype"
         && applied[key] === "bf16") continue;

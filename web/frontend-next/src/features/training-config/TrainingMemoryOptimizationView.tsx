@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { ChevronDown, ChevronRight, CornerDownRight } from "lucide-react";
 import type { useTrainingWorkspace } from "./useTrainingWorkspace";
-import type { TrainingDraft, TrainingFieldSpec } from "./trainingForm";
+import { linkedTrainingPatch, type TrainingDraft, type TrainingFieldSpec } from "./trainingForm";
 import type { ModelBlockInventory } from "./useTrainingBlockInventory";
 import { modelFamilyCapability, normalizeModelFamily } from "./domain/model-family.js";
 import { fieldAvailability, filterTrainingFields } from "./fieldCatalog";
@@ -148,7 +148,7 @@ export function TrainingMemoryOptimizationView({
 
   const applyWarningFix = (item: MemoryWarningItem) => {
     if (!item.fix) return;
-    const patch = item.fix.patch;
+    const patch = linkedTrainingPatch(draft, item.fix.patch);
     applyDraft(
       { ...draft, ...patch },
       { label: `修正：${item.fix.label}`, baseline, before: draft, applied: patch },
@@ -215,7 +215,7 @@ export function TrainingMemoryOptimizationView({
       method,
       fieldLinks,
       onChange: (key: string, value: string | number | boolean) => {
-        state.setDraft((current) => ({ ...current, [key]: value }));
+        state.setDraft((current) => ({ ...current, ...linkedTrainingPatch(current, { [key]: value }, baseline) }));
         state.preview.reset();
         state.preflight.reset();
       },
