@@ -204,6 +204,43 @@ def _count_flash_calls(monkeypatch):
     return calls
 
 
+def _z_image_case(seed):
+    from diffusers.models.transformers.transformer_z_image import ZImageTransformerBlock
+    from library.models.z_image import attention_backend
+
+    device, dtype = torch.device("cuda"), torch.bfloat16
+    with torch.random.fork_rng(devices=[torch.cuda.current_device()]):
+        torch.random.default_generator.manual_seed(seed)
+        torch.cuda.manual_seed(seed)
+        block = ZImageTransformerBlock(0, 128, 2, 2, 1e-6, qk_norm=True).to(device=device, dtype=dtype).train()
+        attention_backend.prepare_z_image_attention(block, "flash", dtype=dtype)
+        adapter = _attach_lora(block.attention.to_q, "to_q")
+        hidden = torch.randn(1, 4, 128, device=device, dtype=dtype, requires_grad=True)
+        freqs = torch.polar(torch.ones(1, 4, 32, device=device), torch.randn(1, 4, 32, device=device))
+        condition = torch.randn(1, 128, device=device, dtype=dtype)
+    return block, adapter, hidden, freqs, condition
+
+
+@pytest.mark.parametrize("seed", [3, 9])
+def test_z_image_dense_matches_all_valid_varlen_at_fixed_fusion(seed, monkeypatch):
+    _cuda_ready()
+    from library.models.z_image.eager_fusion import install_z_image_eager_fusion
+
+    calls = _count_flash_calls(monkeypatch)
+    block, adapter, hidden, freqs, condition = _z_image_case(seed)
+    valid = torch.ones(hidden.shape[:2], device=hidden.device, dtype=torch.bool)
+    for mode in ("off", "auto"):
+        ops.set_dit_triton_fusion_mode(mode)
+        install_z_image_eager_fusion(block)
+        assert block.attention.processor.rope == (mode == "auto")
+        results = []
+        for mask, kernel in ((None, "flash_attn_func"), (valid, "flash_attn_varlen_func")):
+            calls.clear()
+            results.append(_run_checkpointed(block, (hidden, mask, freqs, condition), [adapter]))
+            assert len(calls) >= 2 and set(calls) == {kernel}
+        torch.testing.assert_close(results[0], results[1], rtol=0, atol=0)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize(
     ("family", "fusion"),
@@ -243,17 +280,10 @@ def test_cuda_flash_eager_fusion_forward_backward(family, fusion, monkeypatch):
         inputs = (hidden, vec, freqs)
         invoke = block
     elif family in {"z_image", "z_image_dense"}:
-        from diffusers.models.transformers.transformer_z_image import ZImageTransformerBlock
-        from library.models.z_image import attention_backend
-
-        block = ZImageTransformerBlock(0, 128, 2, 2, 1e-6, qk_norm=True).to(device=device, dtype=dtype).train()
-        attention_backend.prepare_z_image_attention(block, "flash", dtype=dtype)
-        adapter = _attach_lora(block.attention.to_q, "to_q")
+        # Match the Z-Image eager fusion fixture across both dispatch paths.
+        block, adapter, hidden, freqs, condition = _z_image_case(seed=319)
         adapters = [adapter]
-        hidden = torch.randn(1, 4, 128, device=device, dtype=dtype, requires_grad=True)
         mask = None if family == "z_image_dense" else torch.ones(1, 4, device=device, dtype=torch.bool)
-        freqs = torch.polar(torch.ones(1, 4, 32, device=device), torch.randn(1, 4, 32, device=device))
-        condition = torch.randn(1, 128, device=device, dtype=dtype)
         inputs = (hidden, mask, freqs, condition)
         invoke = block
     else:
