@@ -82,6 +82,27 @@ def test_split_reproduces_the_monolith_bit_exactly() -> None:
     assert torch.equal(full, split), (full - split).abs().max().item()
 
 
+def test_flash_inference_packs_text_and_joint_masks_on_both_stages():
+    from networks import attention_dispatch
+
+    if not attention_dispatch.flash_attn_available_for_dtype(torch.float16):
+        pytest.skip("FlashAttention GPU required")
+    model = _tiny_model().to("cuda", torch.float16)
+    model.set_attention_mode("flash")
+    img, context, t, pos, mask = (item.cuda() for item in _inputs(model))
+    img, context = img.half(), context.half()
+    mask[0, :2] = False
+    mask[1, 3:5] = False
+    with torch.inference_mode():
+        full = model(img, context, t, pos, mask)
+        state = krea2_forward_first(
+            model, model.blocks[:2], img, timesteps=t, context=context, pos=pos, mask=mask
+        )
+        split = krea2_forward_last(model, model.blocks[2:], state)
+    assert torch.isfinite(full).all()
+    torch.testing.assert_close(full, split, rtol=0, atol=0)
+
+
 def test_split_is_independent_of_the_cut_point() -> None:
     model = _tiny_model()
     img, context, t, pos, mask = _inputs(model)

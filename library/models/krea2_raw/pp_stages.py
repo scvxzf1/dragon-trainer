@@ -79,10 +79,10 @@ def _run_block_range(
     hidden: Tensor,
     tvec: Tensor,
     freqs: Tensor,
-    mask4d: Tensor,
+    attention_mask: Tensor,
 ) -> Tensor:
     for block in blocks:
-        hidden = block(hidden, tvec, freqs, mask4d)
+        hidden = block(hidden, tvec, freqs, attention_mask)
     return hidden
 
 
@@ -121,7 +121,8 @@ def krea2_forward_first(
     ).to(compute_dtype)
     tvec = model.tproj(t).to(compute_dtype)
 
-    txtmask = _mask(mask[:, : context.shape[1]])
+    attn_mode = getattr(model, "attn_mode", "torch")
+    txtmask = _mask(mask[:, : context.shape[1]], attn_mode)
     # txtfusion is the biggest first-stage-only module (0.64 GiB) and its input is
     # the full (B, 256, 12, 2560) text tensor, i.e. a 30720-wide sequence.  Measured
     # on the real 12.82B weights, its *internals* pin ~890 MiB until every block
@@ -140,7 +141,7 @@ def krea2_forward_first(
     combined = torch.cat((context, img), dim=1).to(compute_dtype)
 
     # Same 256-multiple padding the monolith applies; mask and pos are padded in
-    # lockstep so the trailing half can rebuild the 4D mask without the caller
+    # lockstep so the trailing half can rebuild the attention mask without the caller
     # having to know the padded length.
     fold = (-combined.shape[1]) % 256
     if fold > 0:
@@ -149,10 +150,10 @@ def krea2_forward_first(
         if freqs is None:
             pos = F.pad(pos, (0, 0, 0, fold))
 
-    mask4d = _mask(mask)
+    attention_mask = _mask(mask, attn_mode)
     if freqs is None:
         freqs = model.posemb(pos)
-    hidden = _run_block_range(blocks, combined, tvec, freqs, mask4d)
+    hidden = _run_block_range(blocks, combined, tvec, freqs, attention_mask)
     return Krea2StageState(
         hidden=hidden,
         tvec=tvec,
@@ -172,8 +173,8 @@ def krea2_forward_last(
     """Run the trailing block range, the final layer and the image text-slice."""
 
     compute_dtype = state.hidden.dtype
-    mask4d = _mask(state.mask)
-    hidden = _run_block_range(blocks, state.hidden, state.tvec, state.freqs, mask4d)
+    attention_mask = _mask(state.mask, getattr(model, "attn_mode", "torch"))
+    hidden = _run_block_range(blocks, state.hidden, state.tvec, state.freqs, attention_mask)
     final = model.last(hidden, state.tembed).to(compute_dtype)
     # .contiguous(): the text-slice is a *view* of the padded joint sequence, so
     # its stride still carries token_cap and [[torch pipelining]] rejects it

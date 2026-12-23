@@ -82,16 +82,11 @@ class QwenImage21FlashAttnProcessor:
         start, end, is_text = segment
         segment_mask = None
         if is_text:
-            segment_len = end - start
-            segment_mask = torch.cat(
-                [
-                    torch.ones(segment_len, start, dtype=torch.bool, device=query.device),
-                    torch.tril(
-                        torch.ones(segment_len, segment_len, dtype=torch.bool, device=query.device)
-                    ),
-                ],
-                dim=1,
-            )[None, None]
+            # Local row i can attend through global key start+i, including all
+            # earlier image segments. Build the rectangle in one allocation.
+            segment_mask = torch.ones(
+                end - start, end, dtype=torch.bool, device=query.device
+            ).tril_(diagonal=start)[None, None]
         if key_valid is not None:
             valid_mask = key_valid[:, None, None, :end]
             segment_mask = valid_mask if segment_mask is None else (segment_mask & valid_mask)

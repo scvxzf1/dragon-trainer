@@ -6,6 +6,7 @@ import weakref
 from types import MethodType
 
 import torch
+from diffusers.models import AttentionBackendName
 from diffusers.models.attention_dispatch import dispatch_attention_fn
 from diffusers.models.embeddings import apply_rotary_emb
 from diffusers.models.transformers.transformer_z_image import (
@@ -87,10 +88,19 @@ def _feed_forward(self, x):
 
 
 class _EagerProcessor(ZSingleStreamAttnProcessor):
+    pack = False
+    rope = False
+
     def __call__(self, attn, hidden_states, encoder_hidden_states=None, attention_mask=None, freqs_cis=None):
         projections = (attn.to_q, attn.to_k, attn.to_v)
         packed = _packed_projection(projections, self._z_model_ref) if self.pack else None
-        if packed is None and (not self.rope or freqs_cis is None):
+        # Diffusers supplies None for equal lengths. Avoid varlen's per-row
+        # CUDA length reads and K/V concatenations without changing global state.
+        dense_flash = (
+            self._attention_backend == AttentionBackendName.FLASH_VARLEN
+            and attention_mask is None and self._parallel_config is None
+        )
+        if not dense_flash and packed is None and (not self.rope or freqs_cis is None):
             return super().__call__(attn, hidden_states, encoder_hidden_states, attention_mask, freqs_cis)
         outputs = (
             packed(hidden_states)
@@ -118,11 +128,28 @@ class _EagerProcessor(ZSingleStreamAttnProcessor):
             attention_mask = attention_mask[:, None, None, :]
         attended = dispatch_attention_fn(
             query, key.to(query.dtype), value, attn_mask=attention_mask,
-            dropout_p=0.0, is_causal=False, backend=self._attention_backend,
+            dropout_p=0.0, is_causal=False,
+            backend=AttentionBackendName.FLASH if dense_flash else self._attention_backend,
             parallel_config=self._parallel_config,
         )
         output = attn.to_out[0](attended.flatten(2, 3).to(query.dtype))
         return attn.to_out[1](output) if len(attn.to_out) > 1 else output
+
+
+def _install_processor(attention):
+    processor = attention.processor
+    if type(processor) is ZSingleStreamAttnProcessor:
+        fused = _EagerProcessor()
+        fused._attention_backend = processor._attention_backend
+        fused._parallel_config = processor._parallel_config
+        attention.set_processor(fused)
+    return attention.processor
+
+
+def install_z_image_flash_processors(dit):
+    for block in dit.modules():
+        if isinstance(block, ZImageTransformerBlock):
+            _install_processor(block.attention)
 
 
 def _modulate(hidden, norm, scale):
@@ -180,14 +207,10 @@ def install_z_image_eager_fusion(dit, *, pack_linears: bool | None = None) -> in
                 ffn.forward = MethodType(_feed_forward, ffn)
                 changed = True
             ffn._z_act, ffn._z_pack = act, pack
-        processor = block.attention.processor
         if rope or pack:
-            if type(processor) is ZSingleStreamAttnProcessor:
-                fused = _EagerProcessor()
-                fused._attention_backend = processor._attention_backend
-                fused._parallel_config = processor._parallel_config
-                block.attention.set_processor(fused)
-                processor = fused
+            previous = block.attention.processor
+            processor = _install_processor(block.attention)
+            if processor is not previous:
                 changed = True
             if isinstance(processor, _EagerProcessor):
                 processor.rope, processor.pack = rope, pack

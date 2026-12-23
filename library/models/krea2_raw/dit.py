@@ -109,8 +109,10 @@ def ropeapply(xq: Tensor, xk: Tensor, freqs: Tensor) -> tuple[Tensor, Tensor]:
     return _apply(xq), _apply(xk)
 
 
-def _mask(mask: Tensor) -> Tensor:
-    """Expand a (B, L) key-padding mask into a (B, 1, L, L) attention mask."""
+def _mask(mask: Tensor, mode: str = "torch") -> Tensor:
+    """Flash packs Q/K/V together. SDPA needs the outer product to zero padded queries."""
+    if mode == "flash":
+        return mask
     return mask.unsqueeze(1).unsqueeze(2) * mask.unsqueeze(1).unsqueeze(3)
 
 
@@ -924,7 +926,8 @@ class SingleStreamDiT(ExplicitBlockSwapMixin, nn.Module):
         ).to(compute_dtype)
         tvec = self.tproj(t).to(compute_dtype)
 
-        txtmask = _mask(mask[:, : context.shape[1]])
+        attn_mode = getattr(self, "attn_mode", "torch")
+        txtmask = _mask(mask[:, : context.shape[1]], attn_mode)
 
         context = self.txtfusion(context.to(compute_dtype), mask=txtmask).to(
             compute_dtype
@@ -942,7 +945,7 @@ class SingleStreamDiT(ExplicitBlockSwapMixin, nn.Module):
             mask = F.pad(mask, (0, _padlen), value=False)
             pos = F.pad(pos, (0, 0, 0, _padlen))
 
-        mask = _mask(mask)
+        mask = _mask(mask, attn_mode)
 
         freqs = self.posemb(pos)
 

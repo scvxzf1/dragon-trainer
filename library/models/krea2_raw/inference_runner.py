@@ -291,6 +291,7 @@ def load_krea2_dit_for_inference(
         getattr(args, "attn_mode", None),
         dtype=runtime_dtype,
         compile_enabled=compile_enabled,
+        device=device,
     )
 
     dit = load_krea2_dit(args.dit, device="cpu", dtype=runtime_dtype, eval=True)
@@ -299,6 +300,7 @@ def load_krea2_dit_for_inference(
         requested_attn_mode,
         dtype=runtime_dtype,
         compile_enabled=compile_enabled,
+        device=device,
     )
     logger.info("Krea-2 inference attention mode: %s", attn_mode)
     dit = dit.to(device).eval()

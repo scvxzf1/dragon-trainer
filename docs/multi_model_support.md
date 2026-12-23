@@ -14,7 +14,7 @@
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | `anima` | `anima` | 默认生产模型族（T2I） | 完整 LoRA 家族 + Method Adapters | 支持（T2I） | `single` / `batch` / `interactive`；`euler` / `er_sde` / `lcm` | `flash` / `torch` / `mem_efficient` / `sageattn` / `flex` / `xformers` / `sdpa` | **已接线**（28/40 `blocks` 均分） |
 | `krea2_raw` | `krea2`, `krea2_raw` | 第二生产模型族（T2I） | 开放网络变体选择（禁用 Method Adapters） | 支持（T2I） | `single` / `batch` + `euler` | `flash` / `torch` / `sdpa`（含 `cudnn` 别名） | **已接线**（28 `blocks` 13/15 切分，支持 `pipeline_parallel_blocks_to_swap`） |
-| `z_image` | `zimage`, `z_image` | 训练与训练预览 v1（T2I） | 开放网络变体选择（禁用 Method Adapters；真机证据以 plain LoRA 为主） | 支持（T2I） | `single` / `batch` + `euler`（最多 1 个 plain LoRA） | `flash` (`flash_varlen`) / `torch` / `sdpa`（BF16） | 仅拓扑规划（`runtime_available=False`，入口拒绝） |
+| `z_image` | `zimage`, `z_image` | 训练与训练预览 v1（T2I） | 开放网络变体选择（禁用 Method Adapters；真机证据以 plain LoRA 为主） | 支持（T2I） | `single` / `batch` + `euler`（最多 1 个 plain LoRA） | `flash`（无掩码且未配置并行时走稠密核，其余走 `flash_varlen`）/ `torch` / `sdpa`（BF16） | 仅拓扑规划（`runtime_available=False`，入口拒绝） |
 | `qwen_image_2_1` | `qwen_image_2_1`, `qwen_image_21`, `qwen21` | T2I / Edit 训练与预览（Edit 支持 1–4 张参考图） | `plain_lora_only=True`：T2I 允许 `lora`/`lokr`/`loha`；Edit 与独立推理仅 `lora` | 支持（T2I / Edit，最多 4 图） | `single`（T2I / Edit）/ `batch`（仅 T2I）+ `euler`（最多 1 个 plain LoRA） | `torch` / `sdpa` / `flash`（BF16，默认 `torch`） | 未声明（`None`，入口拒绝） |
 | `moss_image` | `moss`, `moss_image` | 文生图 plain LoRA 首版（T2I） | `plain_lora_only=True`：仅 `lora` | 支持（T2I，Euler shift=5） | `single` / `batch` + `euler`（最多 1 个 plain LoRA） | `torch` / `sdpa` | **已接线**（42 `layers` 21/21 均分） |
 

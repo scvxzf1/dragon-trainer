@@ -8,6 +8,8 @@ import torch
 from torch.nn.attention import SDPBackend, sdpa_kernel
 from typing import Optional, Union
 
+from networks._flash_packing import flash_packing
+
 try:
     import flash_attn
     from flash_attn.flash_attn_interface import flash_attn_func, flash_attn_varlen_func
@@ -346,13 +348,43 @@ def flash_varlen_with_bool_mask(
 ) -> torch.Tensor:
     """Run Flash varlen attention for padded BLHD tensors.
 
-    ``q``, ``k`` and ``v`` use the BLHD layout. Queries are always dense;
-    ``mask`` may be a key-valid mask shaped ``(B,K)`` or ``(B,1,1,K)``, or a
-    Krea-style boolean outer-product mask shaped ``(B,1,Q,K)``. The latter is
-    reduced to its diagonal after validating its dimensions. The output keeps
-    the padded ``(B,Q,H,D)`` shape and invalid K/V positions receive no
-    gradient.
+    Key padding keeps queries dense. Krea's legacy square outer product
+    selects the same tokens on both sides. The output retains the padded
+    query shape, with invalid queries and their gradients zeroed.
     """
+    if q.ndim != 4 or k.ndim != 4:
+        raise ValueError("Flash varlen expects Q/K in (B,L,H,D)")
+    batch, query_length = q.shape[:2]
+    key_length = k.shape[1]
+    query_valid = None
+    if mask is None:
+        valid = None
+    elif not isinstance(mask, torch.Tensor) or mask.dtype != torch.bool:
+        raise ValueError("Flash varlen requires a boolean key-valid mask")
+    elif mask.ndim == 1 and batch == 1 and mask.shape[0] == key_length:
+        valid = mask[None, :]
+    elif mask.ndim == 2 and tuple(mask.shape) == (batch, key_length):
+        valid = mask
+    elif mask.ndim == 4 and tuple(mask.shape) == (batch, 1, 1, key_length):
+        valid = mask[:, 0, 0]
+    elif query_length == key_length and tuple(mask.shape) == (batch, 1, query_length, key_length):
+        outer = mask[:, 0]
+        valid = outer.diagonal(dim1=-2, dim2=-1)
+        query_valid = valid
+    else:
+        raise ValueError(
+            "Flash varlen supports boolean masks shaped (B,K), (B,1,1,K), "
+            "or an outer-product (B,1,Q,K); "
+            f"got shape={tuple(mask.shape)}"
+        )
+
+    return _flash_varlen_with_masks(
+        q, k, v, query_valid=query_valid, key_valid=valid,
+        softmax_scale=softmax_scale, max_seqlen=max_seqlen,
+    )
+
+
+def _flash_varlen_with_masks(q, k, v, *, query_valid, key_valid, softmax_scale, max_seqlen):
     tensors = {"q": q, "k": k, "v": v}
     for name, tensor in tensors.items():
         if tensor.ndim != 4:
@@ -372,36 +404,12 @@ def flash_varlen_with_bool_mask(
         raise ValueError("Flash varlen requires matching Q/K/V head dimensions")
     if k.shape[1] != v.shape[1]:
         raise ValueError("Flash varlen requires matching K/V sequence lengths")
-    if k.shape[2] == 0 or q.shape[2] % k.shape[2] != 0:
+    if k.shape[2] != v.shape[2] or not k.shape[2] or not q.shape[2] or q.shape[2] % k.shape[2]:
         raise ValueError(
-            "Flash varlen GQA requires non-empty K/V heads and Q heads divisible by K/V heads"
+            "Flash varlen GQA requires equal non-empty K/V heads and positive Q heads divisible by K/V heads"
         )
     batch, query_length = q.shape[:2]
     key_length = k.shape[1]
-    query_valid = torch.ones(batch, query_length, device=q.device, dtype=torch.bool)
-    if mask is None:
-        valid = torch.ones(batch, key_length, device=q.device, dtype=torch.bool)
-    elif not isinstance(mask, torch.Tensor) or mask.dtype != torch.bool:
-        raise ValueError("Flash varlen requires a boolean key-valid mask")
-    elif mask.ndim == 1 and batch == 1 and mask.shape[0] == key_length:
-        valid = mask[None, :]
-    elif mask.ndim == 2 and tuple(mask.shape) == (batch, key_length):
-        valid = mask
-    elif mask.ndim == 4 and tuple(mask.shape) == (batch, 1, 1, key_length):
-        valid = mask[:, 0, 0]
-    elif mask.ndim == 4 and tuple(mask.shape) == (
-        batch, 1, query_length, key_length
-    ):
-        outer = mask[:, 0]
-        valid = outer.diagonal(dim1=-2, dim2=-1)
-        query_valid = valid
-    else:
-        raise ValueError(
-            "Flash varlen supports boolean masks shaped (B,K), (B,1,1,K), "
-            "or an outer-product (B,1,Q,K); "
-            f"got shape={tuple(mask.shape)}"
-        )
-
     outer_dtype = q.dtype
     v100_outer_bf16 = flash_attn_v100_provider and outer_dtype == torch.bfloat16
     available = (
@@ -417,43 +425,22 @@ def flash_varlen_with_bool_mask(
     if flash_attn_varlen_func is None:
         raise RuntimeError("FlashAttention varlen provider is unavailable")
 
-    lengths = valid.sum(dim=1, dtype=torch.int32)
-    min_length = int(lengths.min())
-    if min_length == 0:
-        raise ValueError("Flash varlen does not accept empty key sequences")
-    cu_k = torch.zeros(batch + 1, device=q.device, dtype=torch.int32)
-    cu_k[1:] = lengths.cumsum(dim=0)
-    max_key_length = int(lengths.max())
-    valid_indices = None
-    if min_length != key_length or max_key_length != key_length:
-        valid_indices = valid.reshape(-1).nonzero(as_tuple=False).flatten()
-
-    query_lengths = query_valid.sum(dim=1, dtype=torch.int32)
-    if int(query_lengths.min()) == 0:
-        raise ValueError("Flash varlen does not accept empty query sequences")
-    cu_q = torch.zeros(batch + 1, device=q.device, dtype=torch.int32)
-    cu_q[1:] = query_lengths.cumsum(dim=0)
-    max_query_length = int(query_lengths.max())
+    keys = flash_packing(k, key_valid)
+    if query_valid is key_valid and query_length == key_length:
+        queries = keys
+    else:
+        queries = flash_packing(q, query_valid)
+    cu_q, cu_k = queries.cumulative, keys.cumulative
+    max_query_length, max_key_length = queries.maximum, keys.maximum
     if max_seqlen is not None:
         if type(max_seqlen) is not int or max_seqlen < max_query_length or max_seqlen < max_key_length:
             raise ValueError(
                 f"max_seqlen must be an int covering packed lengths; got {max_seqlen!r}"
             )
         max_query_length = max_key_length = max_seqlen
-    q_indices = query_valid.reshape(-1).nonzero(as_tuple=False).flatten()
-    q_packed = q.reshape(batch * query_length, q.shape[2], q.shape[3]).index_select(
-        0, q_indices
-    )
-    if valid_indices is None:
-        k_packed = k.reshape(batch * key_length, k.shape[2], k.shape[3]).contiguous()
-        v_packed = v.reshape(batch * key_length, v.shape[2], v.shape[3]).contiguous()
-    else:
-        k_packed = k.reshape(batch * key_length, k.shape[2], k.shape[3]).index_select(
-            0, valid_indices
-        )
-        v_packed = v.reshape(batch * key_length, v.shape[2], v.shape[3]).index_select(
-            0, valid_indices
-        )
+    q_packed = queries.pack(q)
+    k_packed = keys.pack(k)
+    v_packed = keys.pack(v)
     if v100_outer_bf16:
         output_packed = _V100Bf16VarlenBridge.apply(
             q_packed,
@@ -476,18 +463,7 @@ def flash_varlen_with_bool_mask(
             max_key_length,
             softmax_scale=softmax_scale,
         )
-    output = torch.zeros(
-        batch,
-        query_length,
-        q.shape[2],
-        q.shape[3],
-        device=q.device,
-        dtype=q.dtype,
-    )
-    output.reshape(batch * query_length, q.shape[2], q.shape[3]).index_copy_(
-        0, q_indices, output_packed
-    )
-    return output
+    return queries.unpack(output_packed, batch, query_length)
 
 
 _FLASH_HALF_DTYPES = (torch.float16, torch.bfloat16)

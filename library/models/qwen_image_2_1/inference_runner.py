@@ -330,7 +330,7 @@ def load_qwen_image_2_1_dit_for_inference(
 
     log_qtip_inference_summary(dit, family="qwen_image_2_1")
     try:
-        prepare_qwen_image_2_1_attention(dit, mode, dtype=dtype)
+        prepare_qwen_image_2_1_attention(dit, mode, dtype=dtype, device=device)
         dit.eval().requires_grad_(False)
         network = _load_plain_lora(args, dit, device, dtype)
         if dit_triton_fusion_mode() != "off":

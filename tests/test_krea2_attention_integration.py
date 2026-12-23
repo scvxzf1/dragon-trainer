@@ -22,7 +22,8 @@ def test_training_validates_attention_before_loading_dit(monkeypatch) -> None:
     order = []
     model = _FakeModel()
 
-    def fake_validate(mode, *, dtype, compile_enabled):
+    def fake_validate(mode, *, dtype, compile_enabled, device):
+        assert device == torch.device("cpu")
         order.append(("validate", mode, dtype, compile_enabled))
         return "flash"
 
@@ -30,7 +31,8 @@ def test_training_validates_attention_before_loading_dit(monkeypatch) -> None:
         order.append(("load", args, kwargs))
         return model
 
-    def fake_prepare(target, mode, *, dtype, compile_enabled):
+    def fake_prepare(target, mode, *, dtype, compile_enabled, device):
+        assert device == torch.device("cpu")
         order.append(("prepare", mode, dtype, compile_enabled))
         target.set_attention_mode(mode)
         return mode
@@ -72,7 +74,8 @@ def test_inference_validates_attention_before_loading_dit(monkeypatch) -> None:
     order = []
     model = _FakeModel()
 
-    def fake_validate(mode, *, dtype, compile_enabled):
+    def fake_validate(mode, *, dtype, compile_enabled, device):
+        assert device == torch.device("cpu")
         order.append(("validate", mode, dtype, compile_enabled))
         return "flash"
 
@@ -80,7 +83,8 @@ def test_inference_validates_attention_before_loading_dit(monkeypatch) -> None:
         order.append(("load", args, kwargs))
         return model
 
-    def fake_prepare(target, mode, *, dtype, compile_enabled):
+    def fake_prepare(target, mode, *, dtype, compile_enabled, device):
+        assert device == torch.device("cpu")
         order.append(("prepare", mode, dtype, compile_enabled))
         target.set_attention_mode(mode)
         return mode

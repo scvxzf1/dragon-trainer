@@ -69,3 +69,67 @@ def test_dispatch_flash_fails_closed_when_provider_is_missing(monkeypatch):
             [q, q, q],
             attn_params=attention_dispatch.AttentionParams.create_attention_params("flash"),
         )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA mask caching")
+def test_packing_cache_tracks_edit_prefixes_offsets_and_in_place_changes():
+    from networks._flash_packing import flash_packing
+
+    keys = torch.zeros(2, 24, 2, 16, device="cuda")
+    mask = torch.ones(2, 24, dtype=torch.bool, device="cuda")
+    mask[:, 0] = False
+    lengths = (4, 8, 12, 16, 24)
+    plans = [flash_packing(keys[:, :end], mask[:, :end]) for end in lengths]
+    for end, plan in zip(lengths, plans, strict=True):
+        assert flash_packing(keys[:, :end], mask[:, :end]) is plan
+        assert plan.cumulative.tolist() == [0, end - 1, 2 * (end - 1)]
+    shifted = flash_packing(keys[:, :4], mask[:, 1:5])
+    assert shifted.indices is None
+    mask[:, 0] = True
+    assert flash_packing(keys, mask).indices is None
+    mask[0] = False
+    with pytest.raises(ValueError, match="empty key sequences"):
+        flash_packing(keys, mask)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA mask caching")
+def test_inference_masks_repack_after_mutation_without_version_counters():
+    from networks._flash_packing import flash_packing
+
+    with torch.inference_mode():
+        keys = torch.zeros(1, 4, 2, 16, device="cuda")
+        mask = torch.ones(1, 4, dtype=torch.bool, device="cuda")
+        assert flash_packing(keys, mask).indices is None
+        mask[0, 1] = False
+        assert flash_packing(keys, mask).indices.tolist() == [0, 2, 3]
+
+
+@pytest.mark.parametrize("q_heads, v_heads", [(0, 2), (4, 1)])
+def test_flash_rejects_mismatched_and_empty_heads_before_dispatch(q_heads, v_heads):
+    q = torch.randn(2, 5, q_heads, 8)
+    k = torch.randn(2, 5, 2, 8)
+    v = torch.randn(2, 5, v_heads, 8)
+    with pytest.raises(ValueError, match="GQA"):
+        attention_dispatch.flash_varlen_with_bool_mask(q, k, v)
+
+
+@pytest.mark.parametrize("masked_side", ["query", "key", "both"])
+def test_anima_adapter_packing_preserves_independent_masks_and_gradients(masked_side):
+    from networks._flash_packing import flash_packing
+
+    for side, length in (("query", 3), ("key", 5)):
+        values = torch.randn(2, length, 2, 8, requires_grad=True)
+        valid = torch.ones(2, length, dtype=torch.bool)
+        valid[0, 1] = False
+        if side == "key":
+            valid[1] = False  # Whole-caption dropout remains valid for the adapter.
+        mask = valid if masked_side in {side, "both"} else None
+        packing = flash_packing(values, mask, adapter=True)
+        assert packing.maximum == length
+        packed = packing.pack(values)
+        expected = values[mask] if mask is not None else values.flatten(0, 1)
+        torch.testing.assert_close(packed, expected)
+        restored = packing.unpack(packed, 2, length)
+        grad, = torch.autograd.grad(restored.sum(), values)
+        keep = torch.ones_like(valid) if mask is None else valid
+        torch.testing.assert_close(grad, keep[:, :, None, None].expand_as(grad).float())

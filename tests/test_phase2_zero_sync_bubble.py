@@ -304,7 +304,7 @@ def test_qwen_flash_varlen_caches_mask_metadata_across_60_layers(monkeypatch) ->
     monkeypatch.setattr(
         attention_dispatch,
         "flash_attn_varlen_func",
-        lambda q, k, v, cu_q, cu_k, max_q, max_k, dropout_p=0.0: q.clone(),
+        lambda q, k, v, cu_q, cu_k, max_q, max_k, *, softmax_scale=None: q.clone(),
     )
 
     q = torch.randn(2, 16, 4, 32, device=device, dtype=torch.bfloat16)

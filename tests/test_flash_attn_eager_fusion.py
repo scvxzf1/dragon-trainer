@@ -189,13 +189,16 @@ def _count_flash_calls(monkeypatch):
     try:
         from diffusers.models import attention_dispatch as diffusers_dispatch
 
-        original_varlen = diffusers_dispatch.flash_attn_varlen_func
-        if original_varlen is not None:
-            def counted_varlen(*args, **kwargs):
-                calls.append(True)
-                return original_varlen(*args, **kwargs)
+        for name in ("flash_attn_func", "flash_attn_varlen_func"):
+            original = getattr(diffusers_dispatch, name, None)
+            if original is None:
+                continue
 
-            monkeypatch.setattr(diffusers_dispatch, "flash_attn_varlen_func", counted_varlen)
+            def counted_diffusers(*args, _original=original, _name=name, **kwargs):
+                calls.append(_name)
+                return _original(*args, **kwargs)
+
+            monkeypatch.setattr(diffusers_dispatch, name, counted_diffusers)
     except (ImportError, AttributeError):
         pass
     return calls
@@ -204,7 +207,7 @@ def _count_flash_calls(monkeypatch):
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize(
     ("family", "fusion"),
-    [("anima", "auto"), ("krea2", "auto"), ("z_image", "auto"), ("qwen21", "auto"), ("qwen21", "all")],
+    [("anima", "auto"), ("krea2", "auto"), ("z_image", "auto"), ("z_image_dense", "auto"), ("qwen21", "auto"), ("qwen21", "all")],
 )
 def test_cuda_flash_eager_fusion_forward_backward(family, fusion, monkeypatch):
     _cuda_ready()
@@ -239,7 +242,7 @@ def test_cuda_flash_eager_fusion_forward_backward(family, fusion, monkeypatch):
         freqs = dit.PositionalEncoding(128, [8, 12, 12], theta=1e3)(positions)
         inputs = (hidden, vec, freqs)
         invoke = block
-    elif family == "z_image":
+    elif family in {"z_image", "z_image_dense"}:
         from diffusers.models.transformers.transformer_z_image import ZImageTransformerBlock
         from library.models.z_image import attention_backend
 
@@ -248,7 +251,7 @@ def test_cuda_flash_eager_fusion_forward_backward(family, fusion, monkeypatch):
         adapter = _attach_lora(block.attention.to_q, "to_q")
         adapters = [adapter]
         hidden = torch.randn(1, 4, 128, device=device, dtype=dtype, requires_grad=True)
-        mask = torch.ones(1, 4, device=device, dtype=torch.bool)
+        mask = None if family == "z_image_dense" else torch.ones(1, 4, device=device, dtype=torch.bool)
         freqs = torch.polar(torch.ones(1, 4, 32, device=device), torch.randn(1, 4, 32, device=device))
         condition = torch.randn(1, 128, device=device, dtype=dtype)
         inputs = (hidden, mask, freqs, condition)
@@ -279,12 +282,15 @@ def test_cuda_flash_eager_fusion_forward_backward(family, fusion, monkeypatch):
         if family == "qwen21":
             from library.models.qwen_image_2_1.eager_fusion import install_qwen_image_2_1_eager_fusion
             install_qwen_image_2_1_eager_fusion(model, network=network)
-        elif family == "z_image":
+        elif family in {"z_image", "z_image_dense"}:
             from library.models.z_image.eager_fusion import install_z_image_eager_fusion
             install_z_image_eager_fusion(block)
         calls.clear()
         current = _run_checkpointed(invoke, inputs, adapters)
         assert calls, f"{family} did not invoke FlashAttention with fusion={mode}"
+        if family in {"z_image", "z_image_dense"}:
+            expected_kernel = "flash_attn_func" if mask is None else "flash_attn_varlen_func"
+            assert set(calls) == {expected_kernel}
         if reference is None:
             reference = current
         else:

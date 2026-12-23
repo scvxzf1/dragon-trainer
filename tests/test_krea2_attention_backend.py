@@ -158,7 +158,8 @@ def test_flash_varlen_packs_batch_gqa_and_zeros_padding(monkeypatch) -> None:
         assert torch.count_nonzero(grad_by_token[valid]) > 0
 
 
-def test_flash_varlen_stays_eager_inside_compiled_checkpoint(monkeypatch) -> None:
+@pytest.mark.parametrize("compact", [False, True])
+def test_flash_varlen_stays_eager_inside_compiled_checkpoint(monkeypatch, compact) -> None:
     compiling_states = []
 
     def fake_flash(q, k, v, *_args, **_kwargs):
@@ -176,7 +177,7 @@ def test_flash_varlen_stays_eager_inside_compiled_checkpoint(monkeypatch) -> Non
     monkeypatch.setattr(attention_dispatch, "flash_attn_varlen_func", fake_flash)
 
     valid = torch.tensor([[True, True, False, True, False]])
-    mask = valid[:, None, :, None] & valid[:, None, None, :]
+    mask = valid if compact else valid[:, None, :, None] & valid[:, None, None, :]
 
     def run(q, k, v, attention_mask):
         return run_krea2_attention(
@@ -321,3 +322,32 @@ def test_fp16_attention_sdpa_survives_bf16_autocast() -> None:
         f"SDPA 输出被 autocast(bf16) 转成了 {out_dtype}；"
         "必须包在 torch.autocast(device_type='cuda', enabled=False) 里"
     )
+
+
+def test_compact_flash_mask_matches_outer_product_with_gqa_and_checkpoint():
+    from library.models.krea2_raw.dit import _mask
+
+    if not attention_dispatch.flash_attn_available_for_dtype(torch.float16):
+        pytest.skip("FlashAttention GPU required")
+    device, dtype = "cuda", torch.float16
+    torch.manual_seed(23)
+    valid = torch.tensor([[False, True, False, True], [True, True, True, False]], device=device)
+    compact = _mask(valid, "flash")
+    assert compact is valid
+    outer = _mask(valid, "torch")
+    inputs = tuple(torch.randn(2, heads, 4, 32, device=device, dtype=dtype, requires_grad=True)
+                   for heads in (4, 2, 2))
+    upstream = torch.randn(2, 4, 128, device=device, dtype=dtype)
+
+    def run(mask):
+        out = torch_checkpoint(
+            run_krea2_attention, *inputs, mask=mask, mode="flash", gqa=True, use_reentrant=False
+        )
+        assert torch.count_nonzero(out[~valid]) == 0
+        grads = torch.autograd.grad(out, inputs, upstream)
+        for grad in grads:
+            assert torch.count_nonzero(grad.transpose(1, 2)[~valid]) == 0
+        return out, *grads
+
+    for actual, expected in zip(run(compact), run(outer), strict=True):
+        torch.testing.assert_close(actual, expected, rtol=2e-3, atol=2e-3)
