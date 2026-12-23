@@ -2,6 +2,8 @@
 
 状态：部分通过。SM86 五族整模短训已完成对照，四族使用 Jetfire，Z-Image 使用 BF16。Z-Image 的 Jetfire `main_blocks` 在两个版本上均因非有限梯度跳步。
 
+> **2026-12-23 补测** · `409d26d2` 修复 W2 量化后，Z-Image 原 Jetfire 配置完成 5 次有效更新。见文末「Z-Image W2 双向逐行缩放」。原 A/B 步时对应修复前的版本。
+
 ## 范围和结论
 
 本轮接续[五族 Eager Triton 对照](eager_triton_fusion_five_families_ga102_20261214.md)，单独测量注意力路径。历史报告的训练步时适用于其原版本和配置。模型族可选后端见[多模型支持表](../multi_model_support.md)。
@@ -155,3 +157,40 @@
 CPU 汇总脚本 `python final_audit.py` 读取全部 12 对标准训练目录，包含被剔除的 MOSS 首轮和 Krea-2 的 `_repeat`。在证据副本中运行该脚本会重建 `full_summary.json`。仅复跑表中 10 对时，逐组调用 `final_audit.compare(family, suffix)`，例如 `compare("moss_image", "_clean")`。W2 诊断用 `compare("z_image", "_bfw2_diagnostic")`。回归记录在 `fusion_cpu.log`、`auto_merge_cpu.log`、`vendor_check.log`、`cuda_integrated.log`、`zmatrix.log` 和 `cuda_recheck.log`。
 
 本轮 24 个成功的标准训练进程共 120 次有效更新，其中两对共 20 次因干扰移出性能统计。另有 W2 诊断 10 次有效更新、原始 Jetfire 失败 2 臂、单批诊断 9 次。37 个进程累计墙钟约 68.8 分钟，含装载和保存，未计排队及单测，运行目录约 1.3 GiB。以上数据只覆盖指定的单卡版本、缓存和短窗口。多卡、SM70 与后续 Jetfire 内核版本留待独立验收。
+
+## Z-Image W2 双向逐行缩放（2026-12-23）
+
+状态：L3 单卡整模短训通过。基线为 `c941b334`，修复为 `codex/five-family-attention-int8@409d26d2`。原失败配置的量化范围、权重精度和训练参数均沿用，30 个主干 W2 均保留 W8A8。各次训练在提交前执行，已逐份核对运行时保存的 `library.patch` 和 `jetfire_rowwise.py` 与提交源码一致。
+
+### 首批定位
+
+[实测] `trace_original` 的 30 层各有 4288 个 token，19 层的 SwiGLU 量化码出现整行全零，按层累加 342 行。这些行在量化前的绝对峰值范围为 0.046875–66，全部行的最大峰值达 481280。W2 输出也有 342 行全零，后续 RMSNorm 的逆均方根最高为 316.23。本次反向首次捕获到非有限值时，MLP 投影的输入梯度含 224 个 Inf，探针退出码 1。
+
+[代码事实] 32×32 分块共享尺度，较大行可以把同块小行的全部元素舍入为零。[W2 逐行缩放](../../library/quantization/jetfire_rowwise.py)在打包前按 token 峰值选取二的幂次尺度，线性投影后恢复幅度。融合路径先缩放 SwiGLU 的 up 分支，并限制预除法幅度。双向 INT8 反向按收到的梯度重新计算逐行尺度。块交换的反向从当前槽位重新获取权重。
+
+[实测] 仅前向缩放的 `trace_grad` 和双向缩放的 `trace_bidir` 均消除了量化码和 W2 输出全零行。最小输出 RMS 为 0.06642，最大逆均方根为 15.04。两次均有 88 行上游梯度已全零。另计上游非零而 W2 输入梯度全零的行数，分别为 29 和 0。双向探针挂接 2304 个反向节点，完整反向通过有限值检查。探针在首批反向后主动退出，计 0 次更新。
+
+### 真实训练与复核
+
+[实测] 沿用本页 SM86、UUID、软件版本及合并后五族训练的计时方法。8 张图及 Z-Image 专属缓存，896×1200，seed 42，batch 1，BF16 eager、完整梯度检查点、Flash、LoRA 16/16、AdamW、学习率 1e-4。原配置为 `main_blocks`、双向 INT8、E8M0 前向与 FP32 反向尺度，融合非线性开启，随机舍入关闭，换块 0。与原失败臂 `z_image_B` 逐项比对，除运行路径外配置相同。首步均命中 68 次稠密 Flash。原配置有 120 个量化 LoRA 基座和 90 个普通量化投影。
+
+每组一次独立进程，限时 600 秒。通过条件为训练进程退出码 0、连续提交 5 次更新、零跳步、loss 和保存的权重均有限、全部 LoRA up 权重非零。四组均通过。下表按运行目录 `z_image_B_` 后缀索引，步时单位为秒，峰值取训练进度的 PyTorch allocated / reserved。
+
+| 目录后缀 | 相对原配置的改动 | 第 3–5 步 | 中位数 | 峰值 GiB | checkpoint SHA-256 前 12 位 |
+| --- | --- | --- | ---: | ---: | --- |
+| `fused` | 原配置 | 1.63158 / 1.63808 / 1.61383 | 1.63158 | 8.532 / 8.627 | `8a881bb34f8f` |
+| `unfused` | 关闭 Jetfire 融合非线性 | 1.59744 / 1.59950 / 1.59661 | 1.59744 | 8.449 / 8.686 | `b8d93ec57598` |
+| `swap_clean` | 换出 3 块，传输配置 BF16 | 1.63065 / 1.62924 / 1.62862 | 1.62924 | 8.015 / 8.117 | `a617df281b48` |
+| `mlp_bfback` | 仅 MLP，BF16 反向 | 2.00337 / 2.00616 / 1.98878 | 2.00337 | 10.172 / 10.363 | `1223a39bf2b4` |
+
+四组启动前整卡占用 2011–2053 MiB，含桌面和空闲 Blender。窗口内采样为 PCIe Gen3 ×16、1590–1920 MHz、40–55 °C、335.05–349.29 W。首次 `swap` 遇到另一进程占用 9.49 GiB，申请 84 MiB 时 OOM，退出码 1，0 次更新。`swap_retry` 完成 5 次更新，但计时期间另有 Python 进程占用 4832–6884 MiB，中位 2.72648 秒，移出性能统计。表中采用同配置再次实测的 `swap_clean`。
+
+五个成功进程共 25 次有效更新，保存的每份 checkpoint 均有 408 个有限张量、136 个非零 `lora_up.weight`，元数据 `ss_steps=5`。4 次单批探针与 6 次训练进程合计约 399 秒，含装载与保存，另计排队与单测，证据约 161 MiB。单次短窗口仅用于功能验收。多种子长训质量、K128 及修复前后同配置的速度变化仍待验证。
+
+### 证据与复现
+
+证据根为 `output/runs/z-image-jetfire-w2-20261223/`。设备见 `env_snapshot.json`，逐行记录见各探针的 `rows.jsonl`、`grads.jsonl` 与失败样本的 `trace.jsonl`。各训练目录保存 `case.toml`、`dataset.toml`、`run.json`、`updates.jsonl`、`progress.jsonl`、`gpu.jsonl`、`dispatch.json`、`train.log` 和 `model/probe.safetensors`。CPU 复核脚本 `audit.py` 汇总至 `audit_complete.json`。
+
+复跑时从修复提交检出，使用相同权重和缓存。将所需训练目录内两份 TOML 复制到新目录，更新 `dataset_config`、`output_dir`、`logging_dir` 和 `progress_jsonl` 后执行 `python train.py --config_file <新目录>/case.toml`。采集逐步提交状态与首步分派时使用证据根内的 `observed_train.py` 代替命令中的 `train.py`，该脚本在同一进程调用训练入口。
+
+CPU 定向测试共 184 项通过，日志为 `tiny_cpu.log`、`rest_cpu.log` 和 `floor_cpu.log`。CUDA 组 18 项通过，覆盖 W2 普通 LoRA、混合尺度、极端门控、钩子、随机舍入、预量化载体及换块，见 `cuda_checks.py`、`test_w2_cuda.py` 和 `cuda.log`。`python tasks.py vendor-sync --check` 通过。
