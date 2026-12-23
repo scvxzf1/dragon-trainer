@@ -1,13 +1,12 @@
-import { useEffect, useMemo, useState } from "react";
+import { useMemo } from "react";
 import { ChevronDown, ChevronRight, CornerDownRight } from "lucide-react";
 import type { useTrainingWorkspace } from "./useTrainingWorkspace";
 import { linkedTrainingPatch, type TrainingDraft, type TrainingFieldSpec } from "./trainingForm";
 import type { ModelBlockInventory } from "./useTrainingBlockInventory";
 import { modelFamilyCapability, normalizeModelFamily } from "./domain/model-family.js";
-import { fieldAvailability, filterTrainingFields } from "./fieldCatalog";
+import { fieldAvailability } from "./fieldCatalog";
 import { partitionClusterFields } from "./fieldHierarchy";
 import {
-  isMemoryField,
   memoryFieldSearch,
   memoryGroupDefaultOpen,
   memoryGroups,
@@ -16,18 +15,17 @@ import {
   memoryRelationHints,
   memoryWarningDetails,
   type MemoryGroupSpec,
-  type MemoryPipelineNode,
   type MemoryWarningItem,
   type PresetUndo,
 } from "./memoryOptimization";
-import { useTrainingFieldFocus } from "./useTrainingFieldNavigation";
+import { useMemoryFieldNavigation, type MemoryJumpRequest } from "./useMemoryFieldNavigation";
+import { MemoryPresetsBar } from "./TrainingMemoryPresetsBar";
 import { TrainingFieldEditor } from "./TrainingFieldEditor";
 import { TrainingDistributedCard } from "./TrainingDistributedCard";
 import {
   MemoryCollapsibleGroup,
   MemoryGuideDrawer,
   MemoryOverviewDeck,
-  MemoryPresetsBar,
   MemoryRelationStrip,
   MemoryWarningsBanner,
 } from "./TrainingMemorySections";
@@ -39,7 +37,7 @@ type Props = {
   fields: TrainingFieldSpec[];
   defaults?: TrainingDraft;
   inventory?: ModelBlockInventory;
-  jumpRequest?: { groupId: string; seq: number } | null;
+  jumpRequest?: MemoryJumpRequest | null;
   undo: PresetUndo | null;
   onUndoChange: (undo: PresetUndo | null) => void;
 };
@@ -58,47 +56,14 @@ export function TrainingMemoryOptimizationView({
   const family = normalizeModelFamily(draft.model_family || "anima");
   const familyLabel = modelFamilyCapability(family)?.display_name || family;
 
-  const [groups, setGroups] = useState<Record<string, boolean>>({});
-  const [drawerOpen, setDrawerOpen] = useState<Record<string, boolean>>({});
-  const [activeGroupId, setActiveGroupId] = useState<string | null>("compute");
-  const focusField = useTrainingFieldFocus();
-
-  const hasSearch = Boolean(fieldSearch.trim());
-  const filtered = hasSearch || fieldView === "changed";
-  const flattenAll = hasSearch || fieldView !== "applicable";
-  const filter = filtered ? fieldView + ":" + fieldSearch : "";
-  const [filteredGroups, setFilteredGroups] = useState({ filter, values: {} as Record<string, boolean> });
-  const expandedGroups = filtered ? (filteredGroups.filter === filter ? filteredGroups.values : {}) : groups;
-  function setGroupOpen(id: string, open: boolean, scope = filter) {
-    if (scope) {
-      setFilteredGroups((prev) => ({
-        filter: scope,
-        values: { ...(prev.filter === scope ? prev.values : {}), [id]: open },
-      }));
-    } else {
-      setGroups((prev) => ({ ...prev, [id]: open }));
-    }
-  }
+  const navigation = useMemoryFieldNavigation(state, fields, jumpRequest);
+  const { fieldLinks, groupByFieldKey } = navigation;
 
   const warnings = useMemo(() => memoryWarningDetails(draft), [draft]);
   const relationHints = useMemo(() => memoryRelationHints(draft), [draft]);
   const pipelineNodes = useMemo(() => memoryPipelineNodes(draft, warnings), [draft, warnings]);
 
-  const allMemoryFields = useMemo(
-    () => filterTrainingFields(state.fields.filter(isMemoryField), draft, baseline, "", "all", method),
-    [state.fields, draft, baseline, method],
-  );
-  const allGroups = useMemo(() => memoryGroups(allMemoryFields), [allMemoryFields]);
   const displayedGroups = useMemo(() => memoryGroups(fields), [fields]);
-
-  const groupByFieldKey = useMemo(() => {
-    const map = new Map<string, MemoryGroupSpec>();
-    for (const group of allGroups) {
-      for (const field of group.fields) map.set(field.key, group);
-    }
-    return map;
-  }, [allGroups]);
-
   const warningCountByGroup = useMemo(() => {
     const counts = new Map<string, number>();
     for (const item of warnings) {
@@ -107,35 +72,6 @@ export function TrainingMemoryOptimizationView({
     }
     return counts;
   }, [warnings, groupByFieldKey]);
-
-  const locateField = (key: string) => {
-    const group = groupByFieldKey.get(key);
-    if (!group) return;
-    const clearFilter = !fields.some((field) => field.key === key);
-    const scope = clearFilter ? "" : filter;
-    if (clearFilter) {
-      state.setFieldSearch("");
-      state.setFieldView("all");
-    }
-    setActiveGroupId(group.id);
-    if (group.tier === "extended") setGroupOpen("extended", true, scope);
-    setGroupOpen(group.id, true, scope);
-    setDrawerOpen((prev) => ({ ...prev, [group.id]: true }));
-    focusField(key);
-  };
-
-  const fieldLinks = new Map(allMemoryFields.map(({ key }) => [key, () => locateField(key)]));
-
-  useEffect(() => {
-    if (!jumpRequest) return;
-    const { groupId } = jumpRequest;
-    setActiveGroupId(groupId);
-    setGroupOpen(groupId, true);
-    const raf = requestAnimationFrame(() => {
-      document.getElementById(`memory-${groupId}`)?.scrollIntoView({ block: "start", behavior: "smooth" });
-    });
-    return () => cancelAnimationFrame(raf);
-  }, [jumpRequest]);
 
   const applyDraft = (next: TrainingDraft, snapshot: PresetUndo | null) => {
     state.setDraft(next);
@@ -153,18 +89,6 @@ export function TrainingMemoryOptimizationView({
     );
   };
 
-  const handleSelectNode = (node: MemoryPipelineNode) => {
-    setActiveGroupId(node.groupId);
-    if (fieldLinks.has(node.key)) {
-      locateField(node.key);
-      return;
-    }
-    setGroupOpen(node.groupId, true);
-    requestAnimationFrame(() => {
-      document.getElementById(`memory-${node.groupId}`)?.scrollIntoView({ block: "start", behavior: "smooth" });
-    });
-  };
-
   const coreGroups = displayedGroups.filter((group) => group.tier === "core");
   const extendedGroups = displayedGroups.filter((group) => group.tier === "extended");
   const extendedHasActivity = extendedGroups.some(
@@ -172,7 +96,7 @@ export function TrainingMemoryOptimizationView({
       (warningCountByGroup.get(group.id) || 0) > 0 ||
       group.fields.some((field) => state.ownKeys.has(field.key)),
   );
-  const extendedVisible = expandedGroups.extended ?? filtered;
+  const extendedVisible = navigation.isGroupOpen("extended");
   const extendedFieldCount = extendedGroups.reduce((sum, group) => sum + group.fields.length, 0);
   const blockSummary = inventory
     ? `${inventory.block_count} 块 · 上限交换 ${inventory.max_swap}`
@@ -183,7 +107,7 @@ export function TrainingMemoryOptimizationView({
   const renderGroup = (group: MemoryGroupSpec) => {
     const groupWarnings = warningCountByGroup.get(group.id) || 0;
     const defaultOpen = memoryGroupDefaultOpen(group.id) || groupWarnings > 0;
-    const open = expandedGroups[group.id] ?? (filtered || defaultOpen);
+    const open = navigation.isGroupOpen(group.id, defaultOpen);
     const ownCount = group.fields.filter((field) => state.ownKeys.has(field.key)).length;
     const summary = memoryGroupSummary(group.id, draft);
 
@@ -193,7 +117,7 @@ export function TrainingMemoryOptimizationView({
       defaults,
       ownKeys: state.ownKeys,
       getAvailability: (key) => fieldAvailability(key, draft, method),
-      flattenAll,
+      flattenAll: navigation.flattenAll,
     });
     const promoteDrawer = partition.items.length === 0 && partition.drawerFields.length > 0;
     const mainFields = promoteDrawer ? partition.drawerFields : partition.items.map((item) => item.field);
@@ -201,7 +125,7 @@ export function TrainingMemoryOptimizationView({
       partition.items.filter((item) => item.children.length > 0).map((item) => [item.field.key, item.children]),
     );
     const drawerFields = promoteDrawer ? [] : partition.drawerFields;
-    const isDrawerOpen = Boolean(drawerOpen[group.id]);
+    const isDrawerOpen = Boolean(navigation.drawerOpen[group.id]);
     const DrawerIcon = isDrawerOpen ? ChevronDown : ChevronRight;
 
     const editorProps = {
@@ -230,10 +154,7 @@ export function TrainingMemoryOptimizationView({
         ownCount={ownCount}
         warningCount={groupWarnings}
         open={open}
-        onToggle={() => {
-          setActiveGroupId(group.id);
-          setGroupOpen(group.id, !open);
-        }}
+        onToggle={() => navigation.toggleGroup(group.id, open)}
       >
         <MemoryRelationStrip hints={relationHints[group.id]} fieldLinks={fieldLinks} />
         <TrainingFieldEditor
@@ -259,7 +180,7 @@ export function TrainingMemoryOptimizationView({
               type="button"
               className="training-advanced-drawer-toggle"
               aria-expanded={isDrawerOpen}
-              onClick={() => setDrawerOpen((prev) => ({ ...prev, [group.id]: !isDrawerOpen }))}
+              onClick={() => navigation.toggleDrawer(group.id)}
             >
               <DrawerIcon size={14} aria-hidden="true" />
               <span>按需与未激活子选项（{drawerFields.length} 项）</span>
@@ -287,8 +208,8 @@ export function TrainingMemoryOptimizationView({
         familyLabel={familyLabel}
         blockSummary={blockSummary}
         warningCount={warnings.length}
-        activeGroupId={activeGroupId}
-        onSelectNode={handleSelectNode}
+        activeGroupId={navigation.activeGroupId}
+        onSelectNode={navigation.handleSelectNode}
       />
 
       <MemoryWarningsBanner
@@ -303,7 +224,6 @@ export function TrainingMemoryOptimizationView({
         maxSwap={inventory?.max_swap}
         undo={undo}
         onApplyDraft={applyDraft}
-        onUndoChange={onUndoChange}
       />
 
       <MemoryGuideDrawer
@@ -330,7 +250,7 @@ export function TrainingMemoryOptimizationView({
             type="button"
             className="training-memory-extended-toggle"
             aria-expanded={extendedVisible}
-            onClick={() => setGroupOpen("extended", !extendedVisible)}
+            onClick={() => navigation.toggleGroup("extended", extendedVisible)}
           >
             {extendedVisible ? <ChevronDown size={15} aria-hidden="true" /> : <ChevronRight size={15} aria-hidden="true" />}
             <strong>扩展与工程调优</strong>
