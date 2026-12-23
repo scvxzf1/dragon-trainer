@@ -400,12 +400,6 @@ export function linkedTrainingPatch(draft: TrainingDraft, patch: TrainingDraft, 
   const family = patch.model_family ?? draft.model_family;
   const compute = patch.base_compute ?? draft.base_compute;
   const eligible = jetfireFusionDefault(family, compute);
-  // Some planner versions include fusion for every Jetfire family.
-  if ("jetfire_fused_nonlinear" in patch) {
-    if (eligible || !patch.jetfire_fused_nonlinear) return patch;
-    patch = { ...patch };
-    delete patch.jetfire_fused_nonlinear;
-  }
   if (eligible === jetfireFusionDefault(draft.model_family, draft.base_compute)) return patch;
   const restored = baseline && family === baseline.model_family && compute === baseline.base_compute;
   const fusion = restored ? baseline.jetfire_fused_nonlinear ?? false : eligible;

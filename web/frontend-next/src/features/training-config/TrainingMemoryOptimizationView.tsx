@@ -40,7 +40,6 @@ type Props = {
   defaults?: TrainingDraft;
   inventory?: ModelBlockInventory;
   jumpRequest?: { groupId: string; seq: number } | null;
-  onOpenVramPlanner?: () => void;
   undo: PresetUndo | null;
   onUndoChange: (undo: PresetUndo | null) => void;
 };
@@ -51,7 +50,6 @@ export function TrainingMemoryOptimizationView({
   defaults,
   inventory,
   jumpRequest,
-  onOpenVramPlanner,
   undo,
   onUndoChange,
 }: Props) {
@@ -290,8 +288,6 @@ export function TrainingMemoryOptimizationView({
         blockSummary={blockSummary}
         warningCount={warnings.length}
         activeGroupId={activeGroupId}
-        onOpenVramPlanner={onOpenVramPlanner}
-        plannerDisabled={!selectedFile || busy}
         onSelectNode={handleSelectNode}
       />
 

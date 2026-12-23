@@ -15,7 +15,7 @@ vi.mock("./TrainingDistributedCard", () => ({
 
 afterEach(cleanup);
 
-function renderMemoryView(initial: TrainingDraft, options?: { onOpenVramPlanner?: () => void }) {
+function renderMemoryView(initial: TrainingDraft) {
   const allFields = fieldsForConfig(initial);
   const baseline = draftFromMerged(initial, allFields);
 
@@ -55,7 +55,6 @@ function renderMemoryView(initial: TrainingDraft, options?: { onOpenVramPlanner?
             fields={visible}
             defaults={baseline}
             inventory={{ block_count: 28, max_swap: 26 }}
-            onOpenVramPlanner={options?.onOpenVramPlanner}
             undo={undo}
             onUndoChange={setUndo}
           />
@@ -69,26 +68,20 @@ function renderMemoryView(initial: TrainingDraft, options?: { onOpenVramPlanner?
 
 it("renders linked 5-stage pipeline, nests active children, folds inactive options, and applies one-click fixes with undo", async () => {
   const user = userEvent.setup();
-  const onOpenVramPlanner = vi.fn();
-  renderMemoryView(
-    {
-      model_family: "anima",
-      mixed_precision: "bf16",
-      base_compute: "w8a8_jetfire",
-      blocks_to_swap: 0,
-      block_swap_transfer_dtype: "int8",
-      gradient_checkpointing: true,
-    },
-    { onOpenVramPlanner },
-  );
+  renderMemoryView({
+    model_family: "anima",
+    mixed_precision: "bf16",
+    base_compute: "w8a8_jetfire",
+    blocks_to_swap: 0,
+    block_swap_transfer_dtype: "int8",
+    gradient_checkpointing: true,
+  });
 
-  // Overview deck shows model family, block inventory, conflict badge, and planner trigger
   const deck = screen.getByRole("region", { name: "当前显存优化链路" });
   expect(within(deck).getByText("Anima")).toBeInTheDocument();
   expect(within(deck).getByText("28 块 · 上限交换 26")).toBeInTheDocument();
   expect(within(deck).getByText("1 处冲突待处理")).toBeInTheDocument();
-  await user.click(within(deck).getByRole("button", { name: "显存规划测算" }));
-  expect(onOpenVramPlanner).toHaveBeenCalledOnce();
+  expect(within(deck).getByRole("link", { name: "离线基座量化" })).toHaveAttribute("href", "/base-quantize");
 
   // Jetfire child controls are nested under base_compute instead of scattered flat
   const computeSection = document.getElementById("memory-compute")!;
@@ -124,7 +117,7 @@ it("enables fusion when selecting Jetfire but respects manual changes in both mo
   await user.selectOptions(screen.getByLabelText("Jetfire 前反向模式"), "forward_int8_backward_bf16");
   expect(fusion).not.toBeChecked();
   await user.click(screen.getByRole("button", { name: /查看Jetfire 融合非线性/ }));
-  const help = await screen.findByRole("dialog");
+  const help = await screen.findByRole("dialog", { name: /Jetfire 融合非线性/ }, { timeout: 5000 });
   expect(help).toHaveTextContent("切换到 Jetfire 时自动开启");
   expect(within(help).getByText("当前值").parentElement).toHaveTextContent("关闭");
 });

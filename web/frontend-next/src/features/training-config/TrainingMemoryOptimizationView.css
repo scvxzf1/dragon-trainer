@@ -93,8 +93,7 @@
   background: var(--danger-soft);
   border: 1px solid var(--danger-line);
 }
-.training-memory-tool-link,
-.training-memory-planner-btn {
+.training-memory-tool-link {
   display: inline-flex;
   align-items: center;
   gap: 5px;
@@ -109,20 +108,10 @@
   box-shadow: none;
   transition: border-color 140ms ease, background-color 140ms ease;
 }
-.training-memory-planner-btn {
-  color: var(--ink);
-  border-color: color-mix(in srgb, var(--accent) 32%, var(--line));
-  background: color-mix(in srgb, var(--accent-soft) 55%, var(--surface));
-}
-.training-memory-tool-link:hover,
-.training-memory-planner-btn:enabled:hover {
+.training-memory-tool-link:hover {
   border-color: var(--accent);
   background: var(--accent-soft);
   color: var(--accent-hover);
-}
-.training-memory-planner-btn:disabled {
-  opacity: 0.55;
-  color: var(--muted);
 }
 
 /* 5-stage linked chain */

@@ -1,13 +1,12 @@
 import { useEffect, useState } from "react";
-import { ClipboardCheck, Gpu } from "lucide-react";
+import { ClipboardCheck } from "lucide-react";
 import { CommandDialog } from "../../components/CommandDialog";
 import { TrainingEstimate } from "./TrainingEstimate";
 import { TrainingPatchPreview } from "./TrainingPatchPreview";
 import { TrainingPreflightPanel } from "./TrainingPreflightPanel";
-import { TrainingVramPlanner } from "./TrainingVramPlanner";
 import type { useTrainingWorkspace } from "./useTrainingWorkspace";
 
-export type TrainingToolModal = "estimate" | "validation" | "vram" | null;
+export type TrainingToolModal = "estimate" | "validation" | null;
 
 export function TrainingTools({
   state,
@@ -36,17 +35,6 @@ export function TrainingTools({
     <>
       <button
         type="button"
-        className="compact-tool training-vram-command"
-        title="显存规划"
-        aria-label="显存规划"
-        disabled={!state.selectedFile || state.busy}
-        onClick={() => setOpen("vram")}
-      >
-        <Gpu size={16} />
-        <span>显存规划</span>
-      </button>
-      <button
-        type="button"
         className="compact-tool training-validation-command"
         title="查看变更对比与兼容预检结果"
         aria-label="预览与预检"
@@ -55,8 +43,7 @@ export function TrainingTools({
         <ClipboardCheck size={16} />
         <span>变更与预检</span>
       </button>
-      {open === "vram" && <TrainingVramPlanner state={state} onClose={() => setOpen(null)} />}
-      {open && open !== "vram" && (
+      {open && (
         <CommandDialog
           title={open === "estimate" ? "训练量估算" : "预览与预检"}
           onClose={() => setOpen(null)}

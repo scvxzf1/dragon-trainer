@@ -6,7 +6,6 @@ import {
   ChevronDown,
   ChevronRight,
   ExternalLink,
-  Gpu,
   Layers,
   Link2,
   SlidersHorizontal,
@@ -41,8 +40,6 @@ export function MemoryOverviewDeck({
   blockSummary,
   warningCount,
   activeGroupId,
-  onOpenVramPlanner,
-  plannerDisabled,
   onSelectNode,
 }: {
   nodes: MemoryPipelineNode[];
@@ -50,8 +47,6 @@ export function MemoryOverviewDeck({
   blockSummary: string | null;
   warningCount: number;
   activeGroupId: string | null;
-  onOpenVramPlanner?: () => void;
-  plannerDisabled?: boolean;
   onSelectNode: (node: MemoryPipelineNode) => void;
 }) {
   return (
@@ -71,17 +66,6 @@ export function MemoryOverviewDeck({
           >
             {warningCount > 0 ? `${warningCount} 处冲突待处理` : "组合无明显冲突"}
           </span>
-          {onOpenVramPlanner && (
-            <button
-              type="button"
-              className="training-memory-planner-btn"
-              disabled={plannerDisabled}
-              onClick={onOpenVramPlanner}
-            >
-              <Gpu size={13} aria-hidden="true" />
-              <span>显存规划测算</span>
-            </button>
-          )}
           <Link
             to="/base-quantize"
             target="_blank"

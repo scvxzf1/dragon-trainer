@@ -23,13 +23,11 @@ export function TrainingEditor({
   groupProps,
   view = "groups",
   onViewChange,
-  onOpenVramPlanner,
 }: {
   state: ReturnType<typeof useTrainingWorkspace>;
   groupProps: ReturnType<typeof useTrainingFieldNavigation>["groupProps"];
   view?: TrainingEditorView;
   onViewChange?: (next: TrainingEditorView) => void;
-  onOpenVramPlanner?: () => void;
 }) {
   const [presetUndo, setPresetUndo] = useState<PresetUndo | null>(null);
   const [memoryJump, setMemoryJump] = useState<{ groupId: string; seq: number } | null>(null);
@@ -173,7 +171,6 @@ export function TrainingEditor({
             defaults={defaults}
             inventory={inventory}
             jumpRequest={memoryJump}
-            onOpenVramPlanner={onOpenVramPlanner}
             undo={presetUndo?.baseline === baseline && presetUndo.before.model_family === draft.model_family
               && presetUndo.before.pretrained_model_name_or_path === draft.pretrained_model_name_or_path ? presetUndo : null}
             onUndoChange={setPresetUndo}

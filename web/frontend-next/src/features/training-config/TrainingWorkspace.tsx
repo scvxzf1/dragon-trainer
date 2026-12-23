@@ -193,7 +193,6 @@ export function TrainingWorkspace() {
                 state={state}
                 view={editorView.view}
                 onViewChange={editorView.changeView}
-                onOpenVramPlanner={() => setToolModal("vram")}
               />
             </TrainingWorkspaceLayout>
           </>
