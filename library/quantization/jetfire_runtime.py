@@ -15,14 +15,14 @@ from .frozen_linear_wiring import (
     iter_unique_linear_aliases as _linear_aliases,
     uses_block_swap_for_packed_base,
 )
-from .jetfire_block_int8 import quantize_block_int8_2d
+from .jetfire_block_int8 import _K128
 from .jetfire_triton import (
     JetfireTritonLinear,
     PackedBlockInt8Matrix,
     _check_backward_options,
     _check_float,
+    _quantize_reference,
     _scale_dtype,
-    pack_reference_to_triton,
     triton_quantize_block_int8_2d,
 )
 
@@ -71,7 +71,7 @@ def _pack_frozen_weight(
     _check_float(weight, "weight")
     source = weight.detach().to(device=pack_device or weight.device)
     if source.device.type == "cpu":
-        payload = pack_reference_to_triton(quantize_block_int8_2d(source, scale_format=scale_format))
+        payload = _quantize_reference(source, scale_format)
     else:
         payload = triton_quantize_block_int8_2d(source, scale_format=scale_format)
     return payload.to(weight.device)
@@ -102,6 +102,7 @@ def replace_linear_with_jetfire_triton(
     min_features: int = 32,
     pack_device: torch.device | str | None = None,
     stochastic_rounding: bool = False,
+    _k128_names: frozenset[str] = frozenset(),
 ) -> JetfireReplaceSummary:
     """Replace plain frozen child linears in place; attach LoRA after converting.
 
@@ -111,6 +112,8 @@ def replace_linear_with_jetfire_triton(
     ``pack_device`` overrides where quantization runs, not layer residency.
     """
     _scale_dtype(scale_format)
+    if scale_format == _K128:
+        raise ValueError("Use an explicit FFN down allowlist for Jetfire K128")
     _check_backward_options(mode, backward_scale_format)
     block_swap = _uses_block_swap(root_module)
     include, exclude = _patterns(include_patterns), _patterns(exclude_patterns)
@@ -127,7 +130,8 @@ def replace_linear_with_jetfire_triton(
             skipped += 1
             continue
         replacement = _replace_layer(
-            layer, scale_format, mode, backward_scale_format, pack_device, block_swap=block_swap,
+            layer, _K128 if paths[0] in _k128_names else scale_format, mode, backward_scale_format,
+            pack_device, block_swap=block_swap,
             stochastic_rounding=stochastic_rounding,
         )
         for name in paths:

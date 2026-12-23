@@ -838,6 +838,8 @@ def assemble():
             **(types or {}),
         }
         constexprs = {**constants, **dict.fromkeys(absent)}
+        if "K128" in kernel.arg_names:
+            constexprs.setdefault("K128", False)
         if "ROUND_INPUT" in kernel.arg_names:
             constexprs.setdefault("ROUND_INPUT", False)
             constexprs.setdefault("ROUND_AFFINE", False)
@@ -886,6 +888,8 @@ def test_sm86_elementwise(assemble, kind):
             flags = dict(options, ROW_TILES=1, COL_TILES=4, IS_E8M0=e8m0, WRITE_FP=write, CHECK_FINITE=False)
             assemble(forward, flags, warps=8)
             assemble(forward, flags, warps=8, aligned=("K",))
+            if e8m0:
+                assemble(forward, dict(flags, K128=True), warps=8, aligned=("K",))
 
 
 def test_sm86_rank16_up_add(assemble):

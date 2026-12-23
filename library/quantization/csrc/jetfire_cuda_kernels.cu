@@ -605,7 +605,15 @@ __device__ __forceinline__ void philox4x32_sr(uint32_t c0, uint32_t c1, uint32_t
     u[3] = (float)c3 * INV_2_32 - 0.5f;
 }
 
-template <int IN_TYPE, bool IS_E8M0, bool STOCHASTIC>
+// K128 launches always have four live warps per CTA, one per 32-column stripe.
+__device__ __forceinline__ float quant_group_max(float warp_max) {
+    __shared__ float maxima[4];
+    if ((threadIdx.x & 31) == 0) maxima[threadIdx.x >> 5] = warp_max;
+    __syncthreads();
+    return fmaxf(fmaxf(maxima[0], maxima[1]), fmaxf(maxima[2], maxima[3]));
+}
+
+template <int IN_TYPE, bool IS_E8M0, bool STOCHASTIC, bool K128 = false>
 __device__ void jf_quant_warp_impl(
     const void* __restrict__ X_ptr, int8_t* __restrict__ Q, void* __restrict__ S,
     int M, int N, int64_t stride_m, int64_t stride_k, int M_tiles, int N_tiles, uint64_t seed
@@ -677,6 +685,7 @@ __device__ void jf_quant_warp_impl(
     #pragma unroll
     for (int off = 16; off >= 1; off >>= 1) local_max = fmaxf(local_max, __shfl_xor_sync(0xFFFFFFFFu, local_max, off));
 
+    if constexpr (K128) local_max = quant_group_max(local_max);
     float inv_scale = 0.0f;
     float fp32_denom = 1.0f;
     if constexpr (IS_E8M0) {
@@ -727,6 +736,16 @@ __device__ void jf_quant_warp_impl(
         *(uint2*)(Q + (int64_t)r * N_pad + g_col) = *(const uint2*)q8;
     }
 }
+
+#define JF_QUANT_K128(NAME, TYPE) \
+extern "C" __global__ void NAME(const void* X, int8_t* Q, void* S, int M, int N, \
+    int64_t sm, int64_t sk, int Mt, int Nt, uint64_t sd) { \
+    jf_quant_warp_impl<TYPE, true, false, true>(X, Q, S, M, N, sm, sk, Mt, Nt, sd); \
+}
+JF_QUANT_K128(jf_q_bf16_k128, 0)
+JF_QUANT_K128(jf_q_fp16_k128, 1)
+JF_QUANT_K128(jf_q_fp32_k128, 2)
+#undef JF_QUANT_K128
 
 extern "C" __global__ void jf_q_bf16_e8(const void* X, int8_t* Q, void* S, int M, int N, int64_t sm, int64_t sk, int Mt, int Nt, uint64_t sd) { jf_quant_warp_impl<0,true,false>(X,Q,S,M,N,sm,sk,Mt,Nt,sd); }
 extern "C" __global__ void jf_q_bf16_e8_sr(const void* X, int8_t* Q, void* S, int M, int N, int64_t sm, int64_t sk, int Mt, int Nt, uint64_t sd) { jf_quant_warp_impl<0,true,true>(X,Q,S,M,N,sm,sk,Mt,Nt,sd); }
@@ -832,11 +851,12 @@ __device__ __forceinline__ float round_bf16_f(float v) {
 __device__ __forceinline__ void emit_quant_tile32_warp(
     const float vals[4][8], float local_max,
     int8_t* Q, void* S, int row_base, int g_col, int M, int N, int mt, int nt, int N_tiles,
-    bool is_e8m0, int lane, int r_in_tile
+    bool is_e8m0, int lane, int r_in_tile, bool k128 = false
 ) {
     #pragma unroll
     for (int off = 16; off >= 1; off >>= 1) local_max = fmaxf(local_max, __shfl_xor_sync(0xFFFFFFFFu, local_max, off));
 
+    if (k128) local_max = quant_group_max(local_max);
     float inv_scale = 0.0f;
     float fp32_denom = 1.0f;
     if (is_e8m0) {
@@ -934,7 +954,7 @@ extern "C" __global__ void jf_fused_gelu_quant_bf16(
         }
     }
 
-    emit_quant_tile32_warp(vals, local_max, Q, S, row_base, g_col, M, K, mt, nt, K_tiles, is_e8m0, lane, r_in_tile);
+    emit_quant_tile32_warp(vals, local_max, Q, S, row_base, g_col, M, K, mt, nt, K_tiles, is_e8m0, lane, r_in_tile, flags & 8);
 }
 
 extern "C" __global__ void jf_fused_gelu_bwd_bf16(
@@ -1055,7 +1075,7 @@ extern "C" __global__ void jf_fused_swiglu_quant_bf16(
         }
     }
 
-    emit_quant_tile32_warp(vals, local_max, Q, S, row_base, g_col, M, K, mt, nt, K_tiles, is_e8m0, lane, r_in_tile);
+    emit_quant_tile32_warp(vals, local_max, Q, S, row_base, g_col, M, K, mt, nt, K_tiles, is_e8m0, lane, r_in_tile, flags & 8);
 }
 
 extern "C" __global__ void jf_fused_swiglu_bwd_bf16(
@@ -1172,7 +1192,7 @@ extern "C" __global__ void jf_fused_situ_glu_quant_bf16(
         }
     }
 
-    emit_quant_tile32_warp(vals, local_max, Q, S, row_base, g_col, M, K, mt, nt, K_tiles, is_e8m0, lane, r_in_tile);
+    emit_quant_tile32_warp(vals, local_max, Q, S, row_base, g_col, M, K, mt, nt, K_tiles, is_e8m0, lane, r_in_tile, flags & 8);
 }
 
 extern "C" __global__ void jf_fused_situ_glu_bwd_bf16(

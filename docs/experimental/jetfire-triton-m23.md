@@ -26,6 +26,12 @@ CLI、TOML 和 WebUI 接受 `blockint8`、`block_int8`、`jetfire` 与 `w8a8_jet
 | `--jetfire_stochastic_rounding` | `false` | 仅对 `bidirectional_int8` 反向 `dY` 量化启用 Philox 随机舍入；前向 `X` 和静态 `W` 保持 RTN。TOML 用 `jetfire_stochastic_rounding = true` 启用。 |
 | `--jetfire_fused_nonlinear` | `false` | 在五个模型族的受支持投影前融合非线性与 32×32 INT8 量化。可用 `--no-jetfire_fused_nonlinear` 显式关闭。 |
 
+### 逐层启用前向 K128、反向 dY K32 实验
+
+Jetfire 默认在所有投影使用 K32。仅做对照时，可在上面的双向 INT8 命令前加 `DRAGON_JETFIRE_K128_BLOCKS=0,3`，选中主干第 0、3 块的 FFN 下投影，层号从 0 开始。取消该环境变量即可恢复默认策略。层号不存在、只命中共享层的部分别名、输入或输出宽度无法被 128 整除时，打包前会报错。启动日志和 LoRA 元数据 `ss_jetfire_k128_projections` 列出实际选中的路径。
+
+选中层的激活和冻结权重按 32×128 共享 E8M0 尺度。反向 dY 仍按 32×32 量化，可开启随机舍入。dX 复用前向打包的权重，因此也会受近似影响。SM86 对齐的 BF16 前向支持四次整数点积后统一缩放，其他路径按原 32 列网格读取重复尺度。SM86 两次对照中，4180 和 4200 行的在线前向耗时增加 13%–17%，详见 [Wave 1–2 与融合实测](../findings/jetfire_wave12_ga102_20261212.md) §15。
+
 ### 融合非线性
 
 使用 `--base_compute w8a8_jetfire --jetfire_fused_nonlinear` 启用。模型先挂载适配器、打包冻结投影，再绑定融合路径并按原门禁编译。Anima 融合 LayerNorm、AdaLN 与 GELU，MOSS-Image 融合 RMSNorm、调制与 SiTU-GLU，Krea-2 融合 RMSNorm、调制与 SwiGLU。Krea-2 在每个原始序列切片内重新划分量化块，MOSS 打包序列按样本 ID 选取调制参数。Z-Image 的 RMSNorm 与 Qwen Image 2.1 的 LayerNorm 支持仅缩放的调制，两族均融合 SwiGLU。Z-Image 按噪声掩码选择调制行，Qwen 按目标 token 掩码选择样本或共享行。

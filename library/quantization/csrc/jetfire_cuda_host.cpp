@@ -55,6 +55,9 @@ enum FnId {
     FN_Q_FP32_E8_SR,
     FN_Q_FP32_FP,
     FN_Q_FP32_SR,
+    FN_Q_BF16_K128,
+    FN_Q_FP16_K128,
+    FN_Q_FP32_K128,
     FN_LORA_UP_ADD_BF16,
     FN_FUSED_GELU_Q_BF16,
     FN_FUSED_GELU_BWD_BF16,
@@ -82,6 +85,10 @@ enum FnId {
     FN_ALIGNED_LORA_BIAS_S12,
     FN_ALIGNED_E8_S12_TAIL,
     FN_ALIGNED_FP_S12_TAIL,
+    FN_ALIGNED_K128,
+    FN_ALIGNED_K128_BIAS,
+    FN_ALIGNED_K128_LORA,
+    FN_ALIGNED_K128_LORA_BIAS,
     FN_COUNT
 };
 
@@ -124,6 +131,9 @@ static const char* kFnNames[FN_COUNT] = {
     "jf_q_fp32_e8_sr",
     "jf_q_fp32_fp",
     "jf_q_fp32_sr",
+    "jf_q_bf16_k128",
+    "jf_q_fp16_k128",
+    "jf_q_fp32_k128",
     "jf_lora_up_add_bf16",
     "jf_fused_gelu_quant_bf16",
     "jf_fused_gelu_bwd_bf16",
@@ -151,9 +161,14 @@ static const char* kFnNames[FN_COUNT] = {
     "jf_aligned_lora_bias_s12",
     "jf_aligned_e8_s12_tail",
     "jf_aligned_fp_s12_tail",
+    "jf_aligned_k128",
+    "jf_aligned_k128_bias",
+    "jf_aligned_k128_lora",
+    "jf_aligned_k128_lora_bias",
 };
 
 constexpr int kMaxDevs = 32;
+constexpr int kSmemK128 = 2 * 2 * 128 * 128;  // Two complete A/B groups.
 constexpr int kSmem128 = 3 * (128 * 64 + 128 * 64); // 49152
 constexpr int kSmem64  = 3 * (64 * 64 + 128 * 64);  // 36864
 
@@ -202,7 +217,9 @@ static void load_device(DeviceState& ds, int dev) {
         for (int i = 0; i < FN_COUNT; ++i) {
             res = cuModuleGetFunction(&ds.fns[i], ds.mod, kFnNames[i]);
             TORCH_CHECK(res == CUDA_SUCCESS, "cuModuleGetFunction(", kFnNames[i], ") failed: ", (int)res);
-            if (i == FN_ALIGNED_E8_TAIL || i == FN_ALIGNED_E8_S12_TAIL || i == FN_ALIGNED_FP_S12_TAIL) {
+            if (i >= FN_ALIGNED_K128) {
+                res = cuFuncSetAttribute(ds.fns[i], CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, kSmemK128);
+            } else if (i == FN_ALIGNED_E8_TAIL || i == FN_ALIGNED_E8_S12_TAIL || i == FN_ALIGNED_FP_S12_TAIL) {
                 res = cuFuncSetAttribute(ds.fns[i], CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, kSmem64);
             } else if (i <= FN_128_FP_FP_FP32 || i >= FN_ALIGNED_E8) {
                 res = cuFuncSetAttribute(ds.fns[i], CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, kSmem128);
@@ -229,6 +246,17 @@ static DeviceState& ensure_device_loaded(int dev) {
 
 static inline void check_scale_format(c10::string_view fmt) {
     TORCH_CHECK_VALUE(fmt == "e8m0" || fmt == "fp32", "scale_format must be e8m0 or fp32");
+}
+
+// K128 uses the same physical E8M0 grid as K32. Only explicit, matching
+// forward tags allow integer accumulation across four logical K32 stripes.
+static inline bool check_forward_format(c10::string_view fmt, int64_t width) {
+    if (fmt != "e8m0_k128") {
+        check_scale_format(fmt);
+        return false;
+    }
+    TORCH_CHECK_VALUE(width % 128 == 0, "Jetfire K128 requires a multiple of 128 columns");
+    return true;
 }
 
 static inline void check_linear_mode(c10::string_view mode, c10::string_view b_sf) {
@@ -303,13 +331,16 @@ static std::tuple<torch::Tensor, torch::Tensor> jf_quantize_internal(
     const torch::Tensor& x,
     bool is_e8m0,
     bool stochastic,
-    uint64_t seed
+    uint64_t seed,
+    bool k128 = false
 ) {
     TORCH_CHECK(x.is_cuda(), "jf_quantize requires CUDA tensor");
     c10::cuda::CUDAGuard guard(x.device());
     DeviceState& ds = ensure_device_loaded(x.get_device());
 
     int64_t K = x.size(-1);
+    TORCH_CHECK_VALUE(!k128 || (K % 128 == 0 && is_e8m0 && !stochastic),
+                      "Jetfire K128 requires aligned E8M0 forward quantization");
     int64_t M = matrix_rows(x);
     if (K == 0 || M == 0) {
         auto mt = (M + 31) / 32;
@@ -335,7 +366,8 @@ static std::tuple<torch::Tensor, torch::Tensor> jf_quantize_internal(
     else TORCH_CHECK_VALUE(false, "Unsupported Jetfire quantize dtype");
 
     int mode_off = (is_e8m0 ? 0 : 2) + (stochastic ? 1 : 0);
-    CUfunction fn = ds.fns[FN_Q_BF16_E8 + dtype_off + mode_off];
+    CUfunction fn = k128 ? ds.fns[FN_Q_BF16_K128 + dtype_off / 4]
+                         : ds.fns[FN_Q_BF16_E8 + dtype_off + mode_off];
 
     const void* x_ptr = mat.data_ptr();
     void* q_ptr = codes.data_ptr();
@@ -404,7 +436,8 @@ static torch::Tensor jf_gemm_internal(
     bool transpose_right,
     torch::ScalarType out_dtype,
     const c10::optional<torch::Tensor>& lora_h_opt = c10::nullopt,
-    const c10::optional<torch::Tensor>& lora_w_opt = c10::nullopt
+    const c10::optional<torch::Tensor>& lora_w_opt = c10::nullopt,
+    bool k128 = false
 ) {
     check_packed_layout(left_codes, left_scales, M, K, left_e8m0 ? "e8m0" : "fp32");
     check_packed_layout(right_codes, right_scales, transpose_right ? N : K, transpose_right ? K : N,
@@ -552,7 +585,15 @@ static torch::Tensor jf_gemm_internal(
         }
     }
 
-    if (aligned_eligible) {
+    const bool use_k128 = aligned_eligible && k128 && transpose_right && left_e8m0 && K % 128 == 0;
+    if (use_k128) {
+        smem = kSmemK128;
+        if (fuse_lora_in_kernel) {
+            fn_id = bias_ptr ? FN_ALIGNED_K128_LORA_BIAS : FN_ALIGNED_K128_LORA;
+        } else {
+            fn_id = bias_ptr ? FN_ALIGNED_K128_BIAS : FN_ALIGNED_K128;
+        }
+    } else if (aligned_eligible) {
         // S12 traverses alternate groups in reverse order for reuse across CTA groups.
         if (left_e8m0) {
             if (fuse_lora_in_kernel) {
@@ -624,18 +665,19 @@ torch::Tensor cuda_linear_forward(
 ) {
     (void)weight_bf16_for_backward;
     (void)stochastic_rounding;
-    check_scale_format(scale_format);
-    check_scale_format(weight_scale_format);
+    bool k128 = check_forward_format(scale_format, in_features);
+    bool weight_k128 = check_forward_format(weight_scale_format, in_features);
     check_linear_mode(mode, backward_scale_format);
     TORCH_CHECK_VALUE(x.dim() >= 1 && x.size(-1) == in_features, "Expected x shaped (*, K) matching in_features");
     int64_t M = matrix_rows(x);
-    bool left_e8 = (scale_format == "e8m0");
-    bool right_e8 = (weight_scale_format == "e8m0");
-    auto [xc, xs] = jf_quantize_internal(x, left_e8, false, 0ULL);
+    bool left_e8 = (scale_format != "fp32");
+    bool right_e8 = (weight_scale_format != "fp32");
+    auto [xc, xs] = jf_quantize_internal(x, left_e8, false, 0ULL, k128);
     auto y = jf_gemm_internal(
         xc, xs, w_codes, w_scales, bias,
         M, out_features, in_features,
-        left_e8, right_e8, true, x.scalar_type()
+        left_e8, right_e8, true, x.scalar_type(),
+        c10::nullopt, c10::nullopt, k128 && weight_k128
     );
     return reshape_linear_out(y, x, out_features);
 }
@@ -658,18 +700,19 @@ torch::Tensor cuda_prequantized_linear_forward(
 ) {
     (void)weight_bf16_for_backward;
     (void)stochastic_rounding;
-    check_scale_format(scale_format);
-    check_scale_format(weight_scale_format);
+    bool k128 = check_forward_format(scale_format, in_features);
+    bool weight_k128 = check_forward_format(weight_scale_format, in_features);
     check_linear_mode(mode, backward_scale_format);
     TORCH_CHECK_VALUE(x_carrier.dim() >= 1 && x_carrier.size(-1) == in_features, "Expected x_carrier matching in_features");
     int64_t M = matrix_rows(x_carrier);
     TORCH_CHECK_VALUE(x_codes.device() == x_carrier.device(), "Payload and carrier must be on the same device");
-    bool left_e8 = (scale_format == "e8m0");
-    bool right_e8 = (weight_scale_format == "e8m0");
+    bool left_e8 = (scale_format != "fp32");
+    bool right_e8 = (weight_scale_format != "fp32");
     auto y = jf_gemm_internal(
         x_codes, x_scales, w_codes, w_scales, bias,
         M, out_features, in_features,
-        left_e8, right_e8, true, x_carrier.scalar_type()
+        left_e8, right_e8, true, x_carrier.scalar_type(),
+        c10::nullopt, c10::nullopt, k128 && weight_k128
     );
     return reshape_linear_out(y, x_carrier, out_features);
 }
@@ -686,7 +729,7 @@ torch::Tensor cuda_linear_backward(
     c10::string_view backward_scale_format,
     bool stochastic_rounding
 ) {
-    check_scale_format(weight_scale_format);
+    if (check_forward_format(weight_scale_format, in_features)) weight_scale_format = "e8m0";
     check_linear_mode(mode, backward_scale_format);
     TORCH_CHECK_VALUE(grad_output.dim() >= 1 && grad_output.size(-1) == out_features, "Expected grad_output matching out_features");
     int64_t M = matrix_rows(grad_output);
@@ -749,19 +792,19 @@ torch::Tensor cuda_linear_lora_forward(
 ) {
     (void)weight_bf16_for_backward;
     (void)stochastic_rounding;
-    check_scale_format(scale_format);
-    check_scale_format(weight_scale_format);
+    bool k128 = check_forward_format(scale_format, in_features);
+    bool weight_k128 = check_forward_format(weight_scale_format, in_features);
     check_linear_mode(mode, backward_scale_format);
     TORCH_CHECK_VALUE(x.dim() >= 1 && x.size(-1) == in_features, "Expected x matching in_features");
     int64_t M = matrix_rows(x);
-    bool left_e8 = (scale_format == "e8m0");
-    bool right_e8 = (weight_scale_format == "e8m0");
-    auto [xc, xs] = jf_quantize_internal(x, left_e8, false, 0ULL);
+    bool left_e8 = (scale_format != "fp32");
+    bool right_e8 = (weight_scale_format != "fp32");
+    auto [xc, xs] = jf_quantize_internal(x, left_e8, false, 0ULL, k128);
     auto y = jf_gemm_internal(
         xc, xs, w_codes, w_scales, bias,
         M, out_features, in_features,
         left_e8, right_e8, true, x.scalar_type(),
-        lora_h, lora_w
+        lora_h, lora_w, k128 && weight_k128
     );
     return reshape_linear_out(y, x, out_features);
 }
@@ -786,19 +829,19 @@ torch::Tensor cuda_prequantized_lora_forward(
 ) {
     (void)weight_bf16_for_backward;
     (void)stochastic_rounding;
-    check_scale_format(scale_format);
-    check_scale_format(weight_scale_format);
+    bool k128 = check_forward_format(scale_format, in_features);
+    bool weight_k128 = check_forward_format(weight_scale_format, in_features);
     check_linear_mode(mode, backward_scale_format);
     TORCH_CHECK_VALUE(x_carrier.dim() >= 1 && x_carrier.size(-1) == in_features, "Expected x_carrier matching in_features");
     int64_t M = matrix_rows(x_carrier);
     TORCH_CHECK_VALUE(x_codes.device() == x_carrier.device(), "Payload and carrier must be on the same device");
-    bool left_e8 = (scale_format == "e8m0");
-    bool right_e8 = (weight_scale_format == "e8m0");
+    bool left_e8 = (scale_format != "fp32");
+    bool right_e8 = (weight_scale_format != "fp32");
     auto y = jf_gemm_internal(
         x_codes, x_scales, w_codes, w_scales, bias,
         M, out_features, in_features,
         left_e8, right_e8, true, x_carrier.scalar_type(),
-        lora_h, lora_w
+        lora_h, lora_w, k128 && weight_k128
     );
     return reshape_linear_out(y, x_carrier, out_features);
 }
@@ -828,12 +871,12 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> cuda_fused_gelu_quant_fw
 ) {
     TORCH_CHECK_VALUE(supported_type(out_dtype), "Expected a BF16, FP16 or FP32 output");
     TORCH_CHECK_VALUE(approximate == "none" || approximate == "tanh", "approximate must be none or tanh");
-    check_scale_format(scale_format);
     int64_t K = x.size(-1);
     int64_t M = matrix_rows(x);
     int64_t Mt = (M + 31) / 32;
     int64_t Kt = (K + 31) / 32;
-    bool is_e8 = (scale_format == "e8m0");
+    bool k128 = check_forward_format(scale_format, K);
+    bool is_e8 = (scale_format != "fp32");
     auto Y = torch::empty(x.sizes(), x.options().dtype(out_dtype));
 
     if (M == 0 || K == 0) {
@@ -853,7 +896,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> cuda_fused_gelu_quant_fw
         void* qp = Q.data_ptr();
         void* sp = S.data_ptr();
         int m = (int)M, k = (int)K, mt = (int)Mt, kt = (int)Kt;
-        int flags = ((approximate == "tanh") ? 1 : 0) | (is_e8 ? 2 : 0) | (write_fp ? 4 : 0);
+        int flags = ((approximate == "tanh") ? 1 : 0) | (is_e8 ? 2 : 0) | (write_fp ? 4 : 0) | (k128 ? 8 : 0);
         void* params[] = { &xp, &yp, &qp, &sp, &m, &k, &mt, &kt, &flags };
         CUstream stream = (CUstream)at::cuda::getCurrentCUDAStream().stream();
         auto grid = quant_grid(Mt, Kt);
@@ -866,7 +909,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> cuda_fused_gelu_quant_fw
 
     auto val = at::gelu(x.to(torch::kFloat32), approximate).to(out_dtype);
     if (write_fp) Y.copy_(val);
-    auto [Q, S] = jf_quantize_internal(val, is_e8, false, 0ULL);
+    auto [Q, S] = jf_quantize_internal(val, is_e8, false, 0ULL, k128);
     return {Y, Q, S};
 }
 
@@ -910,7 +953,6 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> cuda_fused_swiglu_quant_
     bool write_fp
 ) {
     TORCH_CHECK_VALUE(supported_type(out_dtype), "Expected a BF16, FP16 or FP32 output");
-    check_scale_format(scale_format);
     int64_t K = gate.size(-1);
     int64_t M = matrix_rows(gate);
     TORCH_CHECK_VALUE(up.is_cuda() && up.device() == gate.device() && up.sizes() == gate.sizes() &&
@@ -918,7 +960,8 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> cuda_fused_swiglu_quant_
                       "SwiGLU gate and up must have identical shape, dtype and device");
     int64_t Mt = (M + 31) / 32;
     int64_t Kt = (K + 31) / 32;
-    bool is_e8 = (scale_format == "e8m0");
+    bool k128 = check_forward_format(scale_format, K);
+    bool is_e8 = (scale_format != "fp32");
     auto Y = torch::empty(gate.sizes(), gate.options().dtype(out_dtype));
 
     if (M == 0 || K == 0) {
@@ -940,7 +983,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> cuda_fused_swiglu_quant_
         void* qp = Q.data_ptr();
         void* sp = S.data_ptr();
         int m = (int)M, k = (int)K, mt = (int)Mt, kt = (int)Kt;
-        int flags = (is_e8 ? 2 : 0) | (write_fp ? 4 : 0);
+        int flags = (is_e8 ? 2 : 0) | (write_fp ? 4 : 0) | (k128 ? 8 : 0);
         void* params[] = { &gp, &up_p, &yp, &qp, &sp, &m, &k, &mt, &kt, &flags };
         CUstream stream = (CUstream)at::cuda::getCurrentCUDAStream().stream();
         auto grid = quant_grid(Mt, Kt);
@@ -953,7 +996,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> cuda_fused_swiglu_quant_
 
     auto val = (at::silu(gate.to(torch::kFloat32)) * up.to(torch::kFloat32)).to(out_dtype);
     if (write_fp) Y.copy_(val);
-    auto [Q, S] = jf_quantize_internal(val, is_e8, false, 0ULL);
+    auto [Q, S] = jf_quantize_internal(val, is_e8, false, 0ULL, k128);
     return {Y, Q, S};
 }
 
@@ -1009,7 +1052,6 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> cuda_fused_situ_glu_quan
     bool write_fp
 ) {
     TORCH_CHECK_VALUE(supported_type(out_dtype), "Expected a BF16, FP16 or FP32 output");
-    check_scale_format(scale_format);
     int64_t full_k = x.size(-1);
     TORCH_CHECK_VALUE((full_k & 1) == 0, "Expected even last dimension for [hidden, gate]");
     int64_t K = full_k / 2;
@@ -1018,7 +1060,8 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> cuda_fused_situ_glu_quan
     out_sizes.back() = K;
     int64_t Mt = (M + 31) / 32;
     int64_t Kt = (K + 31) / 32;
-    bool is_e8 = (scale_format == "e8m0");
+    bool k128 = check_forward_format(scale_format, K);
+    bool is_e8 = (scale_format != "fp32");
     auto Y = torch::empty(out_sizes, x.options().dtype(out_dtype));
 
     if (M == 0 || K == 0) {
@@ -1038,7 +1081,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> cuda_fused_situ_glu_quan
         void* qp = Q.data_ptr();
         void* sp = S.data_ptr();
         int m = (int)M, k = (int)K, mt = (int)Mt, kt = (int)Kt;
-        int flags = (is_e8 ? 2 : 0) | (write_fp ? 4 : 0);
+        int flags = (is_e8 ? 2 : 0) | (write_fp ? 4 : 0) | (k128 ? 8 : 0);
         void* params[] = { &xp, &yp, &qp, &sp, &m, &k, &mt, &kt, &flags };
         CUstream stream = (CUstream)at::cuda::getCurrentCUDAStream().stream();
         auto grid = quant_grid(Mt, Kt);
@@ -1053,7 +1096,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> cuda_fused_situ_glu_quan
     auto hidden = parts[0], gate = parts[1];
     auto val = ((4.0f * at::tanh(gate / 4.0f) * at::sigmoid(gate)) * (25.0f * at::tanh(hidden / 25.0f))).to(out_dtype);
     if (write_fp) Y.copy_(val);
-    auto [Q, S] = jf_quantize_internal(val, is_e8, false, 0ULL);
+    auto [Q, S] = jf_quantize_internal(val, is_e8, false, 0ULL, k128);
     return {Y, Q, S};
 }
 
@@ -1525,14 +1568,15 @@ torch::Tensor jf_gemm(
     bool transpose_right,
     int64_t out_dtype_code,
     c10::optional<torch::Tensor> lora_h_opt,
-    c10::optional<torch::Tensor> lora_w_opt
+    c10::optional<torch::Tensor> lora_w_opt,
+    bool k128
 ) {
     TORCH_CHECK_VALUE(out_dtype_code >= 0 && out_dtype_code <= 2, "Unsupported output dtype code");
     torch::ScalarType out_dtype = (out_dtype_code == 0) ? torch::kBFloat16 : ((out_dtype_code == 1) ? torch::kHalf : torch::kFloat32);
     return jf_gemm_internal(
         left_codes.contiguous(), left_scales.contiguous(), right_codes.contiguous(), right_scales.contiguous(), bias_opt,
         M, N, K, left_e8m0, right_e8m0, transpose_right, out_dtype,
-        lora_h_opt, lora_w_opt
+        lora_h_opt, lora_w_opt, k128
     );
 }
 
@@ -1609,11 +1653,14 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("init_cubin", &init_cubin, "Initialize Jetfire CUDA cubin path");
     m.def("jf_quantize", &jf_quantize, "Fast 128-bit warp-32 block INT8 quantizer");
+    m.def("jf_quantize_k128", [](torch::Tensor x) {
+        return jf_quantize_internal(x, true, false, 0ULL, true);
+    });
     m.def("jf_gemm", &jf_gemm, "Fast CUDA 32x32 block INT8 GEMM (with optional fused LoRA epilogue)",
           py::arg("left_codes"), py::arg("left_scales"), py::arg("right_codes"), py::arg("right_scales"),
           py::arg("bias_opt"), py::arg("M"), py::arg("N"), py::arg("K"),
           py::arg("left_e8m0"), py::arg("right_e8m0"), py::arg("transpose_right"), py::arg("out_dtype_code"),
-          py::arg("lora_h_opt") = py::none(), py::arg("lora_w_opt") = py::none());
+          py::arg("lora_h_opt") = py::none(), py::arg("lora_w_opt") = py::none(), py::arg("k128") = false);
     m.def("jf_lora_up_add", &jf_lora_up_add, "Fused BF16 Tensor Core LoRA up + add");
     m.def("jf_fused_gelu_quant", &jf_fused_gelu_quant, "Fused GeLU + 32x32 block INT8 quantizer");
     m.def("jf_fused_gelu_bwd", &jf_fused_gelu_bwd, "Fused GeLU backward");

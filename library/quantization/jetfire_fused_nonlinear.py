@@ -52,6 +52,9 @@ def _check_swiglu(gate, up):
 
 
 def _elementwise_cuda(kind, inputs, shape, out_dtype, scale_format, write_fp, **options):
+    k128 = scale_format == reference._K128
+    if k128 and shape[-1] % 128:
+        raise ValueError("Jetfire K128 requires a multiple of 128 columns")
     if type(inputs[0]) is Tensor:
         ext = ensure_jetfire_cuda_loaded()
         if ext is not None:
@@ -71,7 +74,7 @@ def _elementwise_cuda(kind, inputs, shape, out_dtype, scale_format, write_fp, **
         with torch.cuda.device(inputs[0].device):
             kernel[((rows + 31) // 32, (width + 127) // 128)](
                 *(value.contiguous() for value in inputs), *outputs, rows, width, ROW_TILES=1, COL_TILES=4,
-                IS_E8M0=scale_format == "e8m0", WRITE_FP=write_fp, num_warps=8, **options,
+                IS_E8M0=scale_format != "fp32", K128=k128, WRITE_FP=write_fp, num_warps=8, **options,
             )
     return outputs
 
@@ -287,6 +290,8 @@ def _norm_impl(
     sample_ids: Tensor | None, eps: float, is_layernorm: bool, out_dtype: torch.dtype, scale_format: str,
     write_fp: bool, rounding: str,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
+    if scale_format == reference._K128:
+        raise ValueError("K128 is only supported by Jetfire elementwise producers")
     _validate(x, out_dtype, scale_format)
     rows, seq_len = _norm_layout(x, weight, bias, scale, shift, sample_ids)
     if rounding not in ("float", "input", "affine") or eps <= 0:

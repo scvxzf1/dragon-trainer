@@ -85,7 +85,7 @@ def _swiglu_forward(self, hidden_states):
         from library.quantization.jetfire_fused_wiring import project
 
         payload = fused_swiglu_quantize_block_int8_2d(
-            gate, up, scale_format=self._jetfire_scale_format, write_fp=self._jetfire_out_fp,
+            gate, up, scale_format=self._jetfire_out_format, write_fp=self._jetfire_out_fp,
         )
         return project(self.out, payload)
     if (

@@ -15,8 +15,10 @@ from .frozen_linear_wiring import (
     install_lora_base_forward,
     is_in_quant_scope,
 )
+from .jetfire_block_int8 import _K128
 from .jetfire_runtime import (
     _check_jetfire_uncompiled,
+    _has_hooks,
     _is_frozen_linear,
     _linear_aliases,
     _pack_frozen_weight,
@@ -58,10 +60,59 @@ class JetfireApplySummary:
     fused_nonlinear_modules: int = 0
     fused_nonlinear_producers: int = 0
     fused_nonlinear_write_fp: int = 0
+    k128_projections: int = 0
 
 
 def _in_scope(name: str, scope: str) -> bool:
     return is_in_quant_scope(name, scope, excluded_names=(_Z_IMAGE_TIMESTEP_DTYPE_PROJECTION,))
+
+
+def _k128_down_names(family: str, blocks: str) -> frozenset[str]:
+    """Opt into explicit main-stack FFN down projections only, never a text/refiner stack."""
+    if not blocks.strip():
+        return frozenset()
+    from library.models.family_registry import get_model_family_spec
+
+    from .policy import static_mlp_spec
+
+    indices = [item.strip() for item in blocks.split(",")]
+    if not all(item.isascii() and item.isdecimal() for item in indices):
+        raise ValueError("DRAGON_JETFIRE_K128_BLOCKS must contain comma-separated nonnegative block indices")
+    root = get_model_family_spec(family).topology.block_container
+    down = {
+        "anima": "layer2", "krea2_raw": "down", "z_image": "w2",
+        "qwen_image_2_1": "out", "moss_image": "ffn_down",
+    }.get(family)
+    spec = static_mlp_spec(family)
+    if spec is None or down not in spec[1]:
+        raise ValueError(f"Unsupported Jetfire K128 family: {family!r}")
+    return frozenset(f"{root}.{int(index)}.{spec[0]}.{down}" for index in indices)
+
+
+def _validate_k128(unet, aliases, loras, names, mode, scale_format, min_features, scope):
+    if scale_format == _K128:
+        raise ValueError("Use an explicit FFN down allowlist for Jetfire K128")
+    if not names:
+        return 0
+    if mode != "bidirectional_int8" or scale_format != "e8m0":
+        raise ValueError("Jetfire K128 requires bidirectional_int8 with E8M0 forward scales")
+    # Validate the whole selection before releasing any dense weight storage.
+    matched = set()
+    count = 0
+    for paths in aliases:
+        if names.isdisjoint(paths):
+            continue
+        layer = unet.get_submodule(paths[0])
+        custom_forward = id(layer) not in loras and ("forward" in vars(layer) or _has_hooks(layer))
+        if (not names.issuperset(paths) or not all(_in_scope(path, scope) for path in paths)
+                or not _is_frozen_linear(layer, min_features) or layer.in_features % 128
+                or layer.out_features % 128 or custom_forward):
+            raise ValueError(f"Ineligible or partially selected Jetfire K128 projection: {paths}")
+        matched.update(paths)
+        count += 1
+    if names - matched:
+        raise ValueError(f"Missing Jetfire K128 projections: {sorted(names - matched)}")
+    return count
 
 
 def _loras_by_linear(network: nn.Module) -> dict[int, list[nn.Module]]:
@@ -175,6 +226,7 @@ def apply_jetfire_to_training_model(
     pack_device: torch.device | str | None = None,
     stochastic_rounding: bool = False,
     fused_nonlinear: bool = False,
+    _k128_names: frozenset[str] = frozenset(),
 ) -> JetfireApplySummary:
     """Pack frozen DiT linears after ``network.apply_to`` and before compile.
 
@@ -201,6 +253,9 @@ def apply_jetfire_to_training_model(
     include_inner_adapters(loras_by_linear)
 
     aliases = tuple(_linear_aliases(unet))
+    k128_count = _validate_k128(
+        unet, aliases, loras_by_linear, _k128_names, mode, scale_format, min_features, scope,
+    )
     replacement_names: set[str] = set()
     lora_patched = patched_bases = freed_base_bytes = packed_bytes = 0
     for paths in aliases:
@@ -214,7 +269,7 @@ def apply_jetfire_to_training_model(
             replacement_names.update(paths)
             continue
         freed, packed = _patch_lora_base(
-            layer, loras, mode=mode, scale_format=scale_format,
+            layer, loras, mode=mode, scale_format=_K128 if paths[0] in _k128_names else scale_format,
             backward_scale_format=backward_scale_format, pack_device=pack_device, block_swap=block_swap,
             stochastic_rounding=stochastic_rounding,
         )
@@ -226,7 +281,7 @@ def apply_jetfire_to_training_model(
     replaced = replace_linear_with_jetfire_triton(
         unet, include_names=replacement_names, mode=mode, scale_format=scale_format,
         backward_scale_format=backward_scale_format, min_features=min_features, pack_device=pack_device,
-        stochastic_rounding=stochastic_rounding,
+        stochastic_rounding=stochastic_rounding, _k128_names=_k128_names,
     )
     if fused_nonlinear:
         fused_summary = apply_jetfire_fused_nonlinear(unet, scale_format=scale_format)
@@ -236,6 +291,7 @@ def apply_jetfire_to_training_model(
         fused_summary = None
     return JetfireApplySummary(
         lora_patched=lora_patched,
+        k128_projections=k128_count,
         module_replaced=replaced.converted,
         skipped=len(aliases) - patched_bases - replaced.converted,
         freed_base_bytes=freed_base_bytes + replaced.original_weight_bytes,

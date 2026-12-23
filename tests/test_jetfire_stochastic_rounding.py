@@ -107,7 +107,7 @@ def test_sm86_sr_quantizer_has_no_spills(scale_format, layout, tmp_path, monkeyp
         for name in ("X", "Q", "S", *(("STRIDE_K", "M") if transposed else ("STRIDE_M", "K")))
     }
     for stochastic in (True, False):
-        constexprs = dict(constants, STOCHASTIC=stochastic)
+        constexprs = dict(constants, STOCHASTIC=stochastic, K128=False)
         signature = {
             name: argument_types.get(name, "constexpr" if name in constexprs else "i32")
             for name in quantize.arg_names
