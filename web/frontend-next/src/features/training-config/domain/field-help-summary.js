@@ -166,7 +166,7 @@ export const FIELD_HELP_SUMMARY_ZH = Object.freeze({
     "jetfire_scope": "选择参与 Jetfire 量化的冻结线性层范围。",
     "jetfire_backward_scale": "设置 Jetfire INT8 反向的梯度缩放格式。",
     "jetfire_stochastic_rounding": "仅在 Jetfire 双向 INT8 反向量化 dY 时启用无状态 Philox 随机舍入（默认关闭）。",
-    "jetfire_fused_nonlinear": "在 Anima、MOSS-Image 与 Krea-2 中将归一化/调制与 MLP 激活直接融合产出 32×32 Block-INT8，省略中间 BF16 往返（默认关闭）。",
+    "jetfire_fused_nonlinear": "五个模型族均可将归一化、调制和 MLP 激活直接量化为 32×32 Block-INT8，减少中间张量读写。默认关闭。",
     "dit_triton_fusion": "在五个模型族的 Eager 训练和推理中融合支持的 DiT 算子，主要用于未开启 torch_compile 的路径（默认关闭）。",
     "moss_triton_fusion": "开启 MOSS-Image 专用 Triton 逐元素融合算子（SiTU-GLU 与 RMSNorm/AdaLN），降低激活读写与峰值显存（默认关闭）。",
     "convrot_group_size": "ConvRot 旋转量化的每组元素数量，需能整除输入维度（默认 256）。",

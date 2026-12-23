@@ -28,7 +28,11 @@ from library.quantization import (
     jetfire_triton_prequantized_linear,
     pack_reference_to_triton,
 )
-from library.quantization.jetfire_fused_wiring import consumer_mode, invoke_jetfire_prequantized
+from library.quantization.jetfire_fused_wiring import (
+    consumer_mode,
+    invoke_jetfire_prequantized,
+    project_shared_input,
+)
 from networks.lora_modules.lora import LoRAModule
 
 
@@ -482,6 +486,8 @@ def test_qkv_single_quantization_and_partial_fanout(monkeypatch):
     assert calls == [source.shape]
     torch.testing.assert_close(actual, baseline, rtol=0, atol=0)
     block.proj["k"] = nn.Linear(32, 32)
+    with pytest.raises(RuntimeError, match="changed after Jetfire"):
+        project(block.proj["k"], payload)
     apply_jetfire_fused_nonlinear(block)
     payload = moss_norm(block, source, block.norm1, scale, shift, source.dtype, None, "qkv")
     assert block._jetfire_qkv_fp
@@ -527,13 +533,14 @@ def test_rebind_after_lora_installation():
     assert all(grad.count_nonzero() for grad in gradients)
 
 
-def test_partial_adapter_registry_preserves_predecessor():
+@pytest.mark.parametrize("fused", _BOOL)
+def test_partial_adapter_registry_preserves_predecessor(fused):
     from library.anima.models import GPT2FeedForward
 
     model = GPT2FeedForward(32, 64).requires_grad_(False)
     first = _attach([model.layer2])
     second = _attach([model.layer2])
-    summary = apply_jetfire_to_training_model(model, second, scope="all", fused_nonlinear=True)
+    summary = apply_jetfire_to_training_model(model, second, scope="all", fused_nonlinear=fused)
     assert summary.lora_patched == 2 and model.layer2._jetfire_adapters == (
         first.unet_loras[0], second.unet_loras[0],
     )
@@ -576,8 +583,8 @@ def test_invalid_producer_and_backward_inputs():
         situ(source)
     with pytest.raises(ValueError, match="identical"):
         swiglu(source, source[:, :-1])
-    with pytest.raises(ValueError, match="paired"):
-        norm(source, scale=source)
+    with pytest.raises(ValueError, match="shift requires scale"):
+        norm(source, shift=source)
     with pytest.raises(ValueError, match="sample ID"):
         norm(source, scale=source, shift=source, sample_ids=torch.zeros(32, dtype=torch.int32))
     with pytest.raises(RuntimeError, match="Invalid modulation"):
@@ -601,6 +608,140 @@ def test_invalid_producer_and_backward_inputs():
         )
     with pytest.raises(ValueError, match="32-bit"):
         linear._check_gemm_offsets(source, source, 65537, 32768)
+
+
+@pytest.mark.parametrize("layernorm", _BOOL)
+@pytest.mark.parametrize("rounding", ["float", "input", "affine"])
+def test_norm_scale_only_without_shift(layernorm, rounding):
+    torch.random.default_generator.manual_seed(412)
+    source = torch.randn(2, 37, 65, requires_grad=True)
+    weight = torch.randn(65, requires_grad=True)
+    bias = torch.randn(65, requires_grad=True) if layernorm else None
+    scale = torch.randn(2, 1, 65, requires_grad=True)
+    carrier, codes, scales = norm(
+        source, weight, bias, scale=scale, shift=None, is_layernorm=layernorm, rounding=rounding,
+    )
+    if layernorm:
+        normalized = F.layer_norm(source.float(), (65,), eps=1e-6)
+    else:
+        normalized = source.float() * torch.rsqrt(source.float().square().mean(-1, keepdim=True) + 1e-6)
+    if rounding == "input":
+        normalized = normalized.to(source.dtype)
+    normalized = normalized * weight
+    if bias is not None:
+        normalized = normalized + bias
+    if rounding == "affine":
+        normalized = normalized.to(source.dtype)
+    expected = normalized * (1 + scale)
+    torch.testing.assert_close(carrier, expected, atol=0, rtol=0)
+    packed_ref = pack_reference_to_triton(reference.quantize_block_int8_2d(expected, scale_format="e8m0"))
+    assert torch.equal(codes, packed_ref.codes) and torch.equal(scales, packed_ref.scales)
+    targets = (source, weight, scale) + ((bias,) if bias is not None else ())
+    dy = torch.randn_like(expected)
+    _assert_grads(torch.autograd.grad(carrier, targets, dy), torch.autograd.grad(expected, targets, dy))
+
+
+def test_project_shared_input_quantizes_once_and_matches_outputs(monkeypatch):
+    torch.random.default_generator.manual_seed(512)
+    model = nn.ModuleDict({
+        "q": nn.Linear(64, 64, bias=False),
+        "k": nn.Linear(64, 64, bias=True),
+        "v": nn.Linear(64, 64, bias=False),
+    }).requires_grad_(False)
+    network = _attach([model["q"], model["k"]])
+    apply_jetfire_to_training_model(model, network, scope="all", pack_device="cpu")
+    assert isinstance(model["v"], JetfireTritonLinear)
+    source = torch.randn(2, 37, 64, requires_grad=True)
+    modules = (model["q"], model["k"], model["v"])
+    expected = tuple(module(source) for module in modules)
+    targets = (source, *network.parameters())
+    expected_grads = torch.autograd.grad(sum(out.square().mean() for out in expected), targets)
+
+    quant_calls = []
+    orig_quantize = reference.quantize_block_int8_2d
+
+    def count_quantize(tensor, *args, **kwargs):
+        quant_calls.append(tuple(tensor.shape))
+        return orig_quantize(tensor, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(reference, "quantize_block_int8_2d", count_quantize)
+        actual = project_shared_input(modules, source)
+    assert len(quant_calls) == 1
+    for got, ref in zip(actual, expected, strict=True):
+        torch.testing.assert_close(got, ref, atol=0, rtol=0)
+    actual_grads = torch.autograd.grad(sum(out.square().mean() for out in actual), targets)
+    _assert_grads(actual_grads, expected_grads, atol=0, rtol=0)
+
+
+def test_shared_input_preserves_preexisting_projection_hooks():
+    layers = nn.ModuleList(nn.Linear(32, 32) for _ in range(4)).requires_grad_(False)
+    x = torch.randn(17, 32)
+    with layers[0].register_forward_hook(lambda _module, _args, result: result + 3):
+        summary = apply_jetfire_to_training_model(layers, nn.Module(), scope="all")
+        assert summary.module_replaced == 3 and type(layers[0]) is nn.Linear
+        expected = tuple(layer(x) for layer in layers)
+        torch.testing.assert_close(project_shared_input(layers, x), expected, atol=0, rtol=0)
+        with layers[1].register_forward_hook(lambda _module, _args, result: -result):
+            with pytest.raises(RuntimeError, match="changed after Jetfire"):
+                project_shared_input(layers, x)
+            apply_jetfire_fused_nonlinear(layers)
+            expected = tuple(layer(x) for layer in layers)
+            torch.testing.assert_close(project_shared_input(layers, x), expected, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("scale_format", ["e8m0", "fp32"])
+def test_shared_input_dynamic_fullgraph(scale_format):
+    layers = nn.ModuleList(nn.Linear(32, 64) for _ in range(3)).requires_grad_(False)
+    apply_jetfire_to_training_model(layers, nn.Module(), scope="all", scale_format=scale_format)
+    graphs = []
+
+    def capture(graph, _inputs):
+        graphs.append(graph)
+        return graph.forward
+
+    compiled = torch.compile(project_shared_input, backend=capture, fullgraph=True, dynamic=True)
+    for length in (37, 65):
+        x = torch.randn(2, length, 32, requires_grad=True)
+        expected = tuple(layer(x) for layer in layers)
+        actual = compiled(layers, x)
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+        dy = tuple(torch.randn_like(y) for y in expected)
+        torch.testing.assert_close(torch.autograd.grad(actual, x, dy), torch.autograd.grad(expected, x, dy))
+    for graph in graphs:
+        targets = [node.target for node in graph.graph.nodes]
+        assert targets.count(torch.ops.dragon_jetfire.quantize_shared.default) == 1
+        assert targets.count(torch.ops.dragon_jetfire.prequantized_linear_forward.default) == 3
+
+
+def test_jetfire_triton_linear_lora_fast_path_hooks():
+    torch.random.default_generator.manual_seed(613)
+    base = JetfireTritonLinear(torch.randn(64, 64), bias=torch.randn(64), scale_format="e8m0")
+    adapter = LoRAModule("direct_jf", base, lora_dim=8, alpha=8, multiplier=0.5)
+    adapter.apply_to()
+    with torch.no_grad():
+        adapter.lora_up.weight.normal_(std=0.05)
+    assert consumer_mode(base) == (True, True)
+    assert callable(getattr(base, "_jetfire_fused_lora_forward", None))
+    assert callable(getattr(base, "_jetfire_prequant_fused_lora_forward", None))
+    source = torch.randn(2, 19, 64, requires_grad=True)
+    expected = base(source)
+    payload = gelu(source, write_fp=True)
+    actual = invoke_jetfire_prequantized(base, *payload, "e8m0")
+    torch.testing.assert_close(actual, base(F.gelu(source)), atol=0, rtol=0)
+    assert expected.shape == (2, 19, 64)
+
+
+def test_channel_scale_lora_allows_epilogue_fusion():
+    base = nn.Linear(64, 64, bias=False)
+    cal = torch.rand(64) + 0.5
+    adapter = LoRAModule("cs_lora", base, lora_dim=8, alpha=8, channel_scale=cal)
+    assert adapter._has_channel_scale
+    x = torch.randn(2, 16, 64, dtype=torch.bfloat16)
+    prepared = adapter._prepare_fused_epilogue_inputs(x)
+    assert prepared is not None
+    lx, up_w = prepared
+    assert lx.shape == (2, 16, 8) and up_w.dtype == torch.bfloat16
 
 
 @pytest.mark.parametrize("rounding", ["input", "affine"])
@@ -809,6 +950,11 @@ def test_sm86_actual_norm_signatures(assemble, family):
         assemble(kernels._fused_norm_mod_quantize_block_int8_2d_kernel,
                  dict(flags, BLOCK_K=128, HAS_BIAS=False, IS_E8M0=True, WRITE_FP=write, CHECK_FINITE=False),
                  absent=absent + ["BIAS"], types=types, aligned=("D",), warps=8)
+    if family == "krea2":
+        assemble(kernels._fused_norm_mod_quantize_block_int8_2d_kernel,
+                 dict(flags, BLOCK_K=128, HAS_BIAS=False, HAS_SHIFT=False, IS_E8M0=True, WRITE_FP=True,
+                      CHECK_FINITE=False),
+                 absent=absent + ["BIAS", "SHIFT"], types=types, aligned=("D",), warps=8)
     absent += [] if layernorm else ["MEAN"]
     if family == "krea2":
         assemble(kernels._fused_norm_mod_bwd_dx_kernel, dict(flags, BLOCK_K=128), absent=absent, types=types)

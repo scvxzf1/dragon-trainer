@@ -10,6 +10,7 @@ from library.quantization import (
     apply_jetfire_to_training_model,
     fused_norm_mod_quantize_block_int8_2d as norm,
     fused_situ_glu_quantize_block_int8_2d as situ,
+    fused_swiglu_quantize_block_int8_2d as swiglu,
     triton_quantize_block_int8_2d as quantize,
 )
 from library.quantization._jetfire_cuda_ops import is_jetfire_cuda_loaded
@@ -26,6 +27,23 @@ pytestmark = pytest.mark.skipif(
 
 def _relative_error(actual, expected):
     return (actual.float() - expected.float()).norm() / expected.float().norm().clamp_min(1e-12)
+
+
+@pytest.mark.parametrize("fused", [False, True])
+def test_krea_attention_closure_fullgraph(fused):
+    from library.models.krea2_raw.dit import SingleStreamBlock
+
+    torch.manual_seed(941)
+    block = SingleStreamBlock(64, 2, 2).cuda().bfloat16().requires_grad_(False)
+    apply_jetfire_to_training_model(block, torch.nn.Module(), scope="all", fused_nonlinear=fused)
+    x = torch.randn(2, 37, 64, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    vec = torch.randn(2, 1, 384, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    compiled = torch.compile(block._forward, backend="eager", fullgraph=True, dynamic=True)
+    expected = block(x, vec, None)
+    actual = compiled(x, vec, None)
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    dy = torch.randn_like(actual)
+    torch.testing.assert_close(torch.autograd.grad(actual, (x, vec), dy), torch.autograd.grad(expected, (x, vec), dy))
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
@@ -185,6 +203,15 @@ def test_autocast_stacked_lora_and_timestep_mask(monkeypatch):
         return original(*args)
 
     monkeypatch.setattr(operation, "default", record)
+    any_calls = []
+    any_op = torch.ops.dragon_jetfire._lora_up_add_any
+    orig_any = any_op.default
+
+    def record_any(*args):
+        any_calls.append(args[0].shape)
+        return orig_any(*args)
+
+    monkeypatch.setattr(any_op, "default", record_any)
     fused_calls = []
     fused_op = torch.ops.dragon_jetfire.prequantized_lora_forward
     orig_fused = fused_op.default
@@ -198,12 +225,56 @@ def test_autocast_stacked_lora_and_timestep_mask(monkeypatch):
         expected = layer(source)
         actual = invoke_jetfire_prequantized(layer, source, packed.codes, packed.scales, "e8m0")
     if is_jetfire_cuda_loaded():
-        assert len(fused_calls) == 1 and len(calls) == 1
+        assert len(fused_calls) == 1 and len(any_calls) == 1 and len(calls) == 0
     else:
-        assert len(fused_calls) == 0 and len(calls) == 2
+        assert len(fused_calls) == 0 and len(calls) == 2 and len(any_calls) == 0
     assert torch.equal(actual, expected)
     dy = torch.randn_like(actual)
     targets = (source, *network.parameters())
     gradients = torch.autograd.grad(actual, targets, dy)
     for grad, ref in zip(gradients, torch.autograd.grad(expected, targets, dy), strict=True):
         torch.testing.assert_close(grad, ref, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("width", [65, 1024])
+def test_swiglu_quantization_and_backward(width):
+    torch.manual_seed(19)
+    gate, up = torch.randn(37, 2 * width, device="cuda", dtype=torch.bfloat16, requires_grad=True).chunk(2, -1)
+    output, codes, scales = swiglu(gate, up)
+    expected = (F.silu(gate.float()) * up.float()).bfloat16()
+    assert _relative_error(output, expected) < 0.001
+    packed = quantize(output)
+    assert torch.equal(codes, packed.codes) and torch.equal(scales, packed.scales)
+    dy = torch.randn_like(output)
+    grads = torch.autograd.grad(output, (gate, up), dy)
+    refs = torch.autograd.grad(expected, (gate, up), dy)
+    for actual, reference in zip(grads, refs, strict=True):
+        assert _relative_error(actual, reference) < 0.001
+
+
+@pytest.mark.parametrize("layernorm", [False, True])
+@pytest.mark.parametrize("indexed", [False, True])
+def test_scale_only_token_modulation_with_gradients(layernorm, indexed):
+    torch.manual_seed(73)
+    options = dict(device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    x = torch.randn(2 if indexed else 1, 37, 128, **options)
+    scale = torch.randn(3 if indexed else 1, 128, **options)
+    ids = torch.arange(74, device="cuda") % 3 if indexed else None
+    weight = None if layernorm else torch.randn(128, **options)
+    output, codes, scales = norm(
+        x, weight, scale=scale, sample_ids=ids, is_layernorm=layernorm,
+        rounding="affine" if layernorm else "input",
+    )
+    if layernorm:
+        normalized = F.layer_norm(x.float(), (128,), eps=1e-6).bfloat16()
+    else:
+        normalized = F.rms_norm(x.float(), (128,), eps=1e-6).bfloat16() * weight
+    expected = normalized * (1 + (scale[ids].view_as(x) if indexed else scale))
+    assert _relative_error(output, expected) < 0.002
+    packed = quantize(output)
+    assert torch.equal(codes, packed.codes) and torch.equal(scales, packed.scales)
+    dy = torch.randn_like(output)
+    grads = torch.autograd.grad(output, (x, scale), dy)
+    refs = torch.autograd.grad(expected, (x, scale), dy)
+    for actual, reference in zip(grads, refs, strict=True):
+        assert _relative_error(actual, reference) < 0.015

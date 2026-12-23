@@ -13,6 +13,30 @@ import logging  # noqa: E402
 
 logger = logging.getLogger(__name__)
 
+_jetfire_triton_helpers = None
+
+
+def _get_jetfire_triton_helpers():
+    """Lazily resolve Jetfire helpers without importing triton at module import time."""
+    global _jetfire_triton_helpers
+    if _jetfire_triton_helpers is None:
+        from library.quantization._jetfire_cuda_ops import is_jetfire_cuda_loaded
+        from library.quantization.jetfire_triton import _autocast_linear_input
+
+        _jetfire_triton_helpers = (is_jetfire_cuda_loaded, _autocast_linear_input)
+    return _jetfire_triton_helpers
+
+
+def _is_direct_jetfire_base(org_module, org_forward) -> bool:
+    if org_forward is getattr(org_module, "_jetfire_base_forward", None):
+        return True
+    return (
+        getattr(org_module, "_is_jetfire_triton_linear", False)
+        and org_module.weight is None
+        and getattr(org_forward, "__self__", None) is org_module
+        and getattr(org_forward, "__func__", None) is type(org_module).forward
+    )
+
 
 def _absorb_channel_scale(
     weight: torch.Tensor, channel_scale: torch.Tensor, eps: float = 1e-12
@@ -254,15 +278,15 @@ class BaseLoRAModule(torch.nn.Module):
             if (
                 fused_fwd is not None
                 and type(self).__name__ == "LoRAModule"
-                and self.org_forward is getattr(org_module, "_jetfire_base_forward", None)
+                and _is_direct_jetfire_base(org_module, self.org_forward)
             ):
-                from library.quantization.jetfire_triton import _autocast_linear_input
-
-                x = _autocast_linear_input(x)
-                if self._can_fuse_epilogue_up(x):
-                    prepared = self._prepare_fused_epilogue_inputs(x)
-                    if prepared is not None:
-                        return fused_fwd(x, *prepared)
+                is_cuda_loaded, autocast_input = _get_jetfire_triton_helpers()
+                if is_cuda_loaded():
+                    x = autocast_input(x)
+                    if self._can_fuse_epilogue_up(x):
+                        prepared = self._prepare_fused_epilogue_inputs(x)
+                        if prepared is not None:
+                            return fused_fwd(x, *prepared)
             return BaseLoRAModule.forward_with_base(self, x, self.org_forward(x))
         step = seq // chunks
         out = None
@@ -304,7 +328,6 @@ class BaseLoRAModule(torch.nn.Module):
             # Keep the single module-dropout draw in _forward_with_base.
             and self.module_dropout is None
             and not getattr(self, "_fused", False)
-            and not self._has_channel_scale
             and not self._uses_fp32_compute()
             and x.is_cuda
             and x.ndim >= 2
@@ -322,7 +345,11 @@ class BaseLoRAModule(torch.nn.Module):
         if lx.shape[:-1] != x.shape[:-1]:
             return None
         with self._rank_autocast_context(x, torch.bfloat16):
-            return lx * eff_scale, self.lora_up.weight.to(torch.bfloat16)
+            scaled = lx if eff_scale == 1.0 else lx * eff_scale
+            up_weight = self.lora_up.weight
+            if up_weight.dtype != torch.bfloat16:
+                up_weight = up_weight.to(torch.bfloat16)
+            return scaled, up_weight
 
     def forward_with_base(self, x: torch.Tensor, org_forwarded: torch.Tensor) -> torch.Tensor:
         """Apply this adapter to a base output computed by a shared projection."""

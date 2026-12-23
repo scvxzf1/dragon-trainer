@@ -8,6 +8,8 @@ from fnmatch import fnmatchcase
 import torch
 from torch import nn
 
+from library.runtime.convrot.checks import raise_if_compiled
+
 from .frozen_linear_wiring import (
     is_frozen_packable_linear as _is_frozen_linear,
     iter_unique_linear_aliases as _linear_aliases,
@@ -49,6 +51,18 @@ def _matches(name: str, patterns: tuple[str, ...]) -> bool:
 
 def _uses_block_swap(model: nn.Module) -> bool:
     return uses_block_swap_for_packed_base(model, method_name="Jetfire")
+
+
+def _has_hooks(module: nn.Module) -> bool:
+    return bool(module._forward_hooks or module._forward_pre_hooks
+                or module._backward_hooks or module._backward_pre_hooks)
+
+
+def _check_jetfire_uncompiled(model: nn.Module) -> None:
+    # Qwen swap dispatch keeps the compiled callable outside the module tree.
+    if getattr(model, "_qwen_image_2_1_blocks_compiled", False):
+        raise RuntimeError("Install Jetfire before Qwen Image 2.1 block compilation")
+    raise_if_compiled(model, context="Jetfire")
 
 
 def _pack_frozen_weight(
@@ -108,6 +122,7 @@ def replace_linear_with_jetfire_triton(
             or any((include and not _matches(name, include)) or _matches(name, exclude) for name in paths)
             or not _is_frozen_linear(layer, min_features)
             or "forward" in vars(layer)
+            or _has_hooks(layer)
         ):
             skipped += 1
             continue

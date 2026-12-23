@@ -225,7 +225,7 @@ def test_residual_gate_norm_mod_uses_only_relevant_jetfire_group(monkeypatch, je
         )
     finally:
         set_dit_triton_fusion_mode(None)
-    if jetfire_group in {"qkv", "cross"}:
+    if jetfire_group == "cross":
         assert normalized is None
         torch.testing.assert_close(result, x + gate * branch)
         assert not calls

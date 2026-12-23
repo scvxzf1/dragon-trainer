@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from library.anima.checkpoint import AnimaCheckpointLayout
+from library.config.normalize import normalize_base_compute
 
 ANIMA29_PREVIEW_V1_SHA256 = (
     "0b3020d1b906155f7eb30667622723e87160632c8c7a5f1c93bdce685f2a346d"
@@ -81,9 +82,14 @@ def classify_anima_training(config: Any) -> AnimaCompatibility:
         blockers.append("VR loss")
     if float(options.get("channel_scaling_alpha", 0.0) or 0.0) != 0.0:
         blockers.append("channel scaling")
-    base_compute = str(_get(config, "base_compute", "bf16") or "bf16").lower()
-    if base_compute not in {"bf16", "fp16", "none", "off", ""}:
-        blockers.append(f"ConvRot/base_compute={base_compute}")
+    raw_base_compute = _get(config, "base_compute", "bf16")
+    try:
+        base_compute = normalize_base_compute(raw_base_compute)
+    except ValueError:
+        blockers.append(f"ConvRot/base_compute={raw_base_compute}")
+    else:
+        if base_compute not in {"bf16", "w8a8_jetfire"}:
+            blockers.append(f"ConvRot/base_compute={base_compute}")
     if str(options.get("use_moe_style", False)).lower() not in {
         "",
         "0",

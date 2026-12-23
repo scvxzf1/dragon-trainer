@@ -70,17 +70,7 @@ it("registers Jetfire fused nonlinear as a boolean switch gated by supported fam
   expect(prepareConfigPatch({ [key]: false }, { [key]: true })).toEqual({ [key]: false });
   expect(FIELD_HELP_SUMMARY_ZH[key]).toContain("32×32 Block-INT8");
 
-  for (const modelFamily of ["z_image", "qwen_image_2_1"]) {
-    const values = { model_family: modelFamily, base_compute: "w8a8_jetfire" };
-    const context = { values, modelFamily, baseCompute: "w8a8_jetfire", method: "lora" };
-    expect(configFieldDisclosure(key, context)).toMatchObject({
-      visible: false, code: "jetfire-fused-family",
-    });
-    expect(configFieldAvailability(key, context)).toMatchObject({
-      enabled: false, code: "jetfire-fused-family",
-    });
-  }
-  for (const modelFamily of ["anima", "moss_image", "krea2_raw"]) {
+  for (const modelFamily of ["anima", "moss_image", "krea2_raw", "z_image", "qwen_image_2_1"]) {
     const values = { model_family: modelFamily, base_compute: "w8a8_jetfire" };
     expect(fieldAvailability(key, values, "lora")).toMatchObject({ visible: true, enabled: true });
   }

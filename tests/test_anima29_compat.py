@@ -159,6 +159,14 @@ def _plain_args(**overrides):
 
 def test_40_block_training_allows_plain_lora_and_rejects_hydra() -> None:
     assert require_training_compatibility(_plain_args(), _layout(40)) == "plain_lora"
+    for alias in ("w8a8_jetfire", "jetfire", "blockint8", "block_int8"):
+        assert require_training_compatibility(_plain_args(base_compute=alias), _layout(40)) == "plain_lora"
+    with pytest.raises(ValueError, match="ConvRot/base_compute=w8a8_convrot"):
+        require_training_compatibility(_plain_args(base_compute="w8a8"), _layout(40))
+    with pytest.raises(ValueError, match="ConvRot/base_compute=nf4"):
+        require_training_compatibility(_plain_args(base_compute="nf4"), _layout(40))
+    with pytest.raises(ValueError, match="ConvRot/base_compute=bogus"):
+        require_training_compatibility(_plain_args(base_compute="bogus"), _layout(40))
     with pytest.raises(ValueError, match="Hydra/MoE routing"):
         require_training_compatibility(
             _plain_args(network_args=["use_moe_style=shared_A"]), _layout(40)

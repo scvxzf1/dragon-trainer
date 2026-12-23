@@ -45,6 +45,8 @@ __device__ __forceinline__ void ldmatrix_b_16x32(const int8_t* sb_st, int n_base
 
 // Reusable BF16 Tensor Core LoRA epilogue inside existing shared memory (0 extra SMEM!)
 // acc[2][WN_BLOCKS][4][4] sits in FP32 registers; smem has >= 36864 bytes allocated.
+// overlap_rows skips MMA work on warps whose rows overlap with the preceding CTA while
+// keeping cooperative SMEM loads and __syncthreads() uniform across all warps.
 template <int BM, int BN, int NUM_THREADS>
 __device__ __forceinline__ void apply_lora_epilogue_bf16(
     int8_t* smem,
@@ -52,7 +54,7 @@ __device__ __forceinline__ void apply_lora_epilogue_bf16(
     const uint16_t* __restrict__ LORA_H,
     const uint16_t* __restrict__ LORA_W,
     int block_m, int block_n, int M, int N, int R,
-    int tid, int wm, int wn, int lane
+    int tid, int wm, int wn, int lane, int overlap_rows = 0
 ) {
     __syncthreads();
     // sH[BM][72] uint16 + sW[BN][72] uint16 (for BM=128,BN=128 -> 18432 + 18432 = 36864 <= 49152B!)
@@ -62,44 +64,65 @@ __device__ __forceinline__ void apply_lora_epilogue_bf16(
 
     bool aligned16 = ((R & 7) == 0) && ((((uintptr_t)LORA_H | (uintptr_t)LORA_W) & 15u) == 0);
     if (aligned16) {
-        int n_pad_chunks = r_pad16 >> 3;
-        for (int idx = tid; idx < BM * n_pad_chunks; idx += NUM_THREADS) {
-            int row = idx / n_pad_chunks, col = (idx % n_pad_chunks) << 3;
-            uint4 v = make_uint4(0, 0, 0, 0);
-            if ((block_m + row) < M && col < R) {
-                v = *(const uint4*)(LORA_H + (int64_t)(block_m + row) * R + col);
+        int n_chunks = r_pad16 >> 3;
+        if (n_chunks == 2 && NUM_THREADS == 256) {
+            // Fast path for rank == 16 with BM=BN=128, 256 threads: 1 uint4 per thread, zero division!
+            int row = tid >> 1, col = (tid & 1) << 3;
+            uint4 vh = make_uint4(0, 0, 0, 0);
+            if (row < BM && (block_m + row) < M && col < R) {
+                vh = *(const uint4*)(LORA_H + (int64_t)(block_m + row) * R + col);
             }
-            *(uint4*)&sH[row * 72 + col] = v;
-        }
-        for (int idx = tid; idx < BN * n_pad_chunks; idx += NUM_THREADS) {
-            int row = idx / n_pad_chunks, col = (idx % n_pad_chunks) << 3;
-            uint4 v = make_uint4(0, 0, 0, 0);
-            if ((block_n + row) < N && col < R) {
-                v = *(const uint4*)(LORA_W + (int64_t)(block_n + row) * R + col);
+            if (row < BM) *(uint4*)&sH[row * 72 + col] = vh;
+            uint4 vw = make_uint4(0, 0, 0, 0);
+            if (row < BN && (block_n + row) < N && col < R) {
+                vw = *(const uint4*)(LORA_W + (int64_t)(block_n + row) * R + col);
             }
-            *(uint4*)&sW[row * 72 + col] = v;
+            if (row < BN) *(uint4*)&sW[row * 72 + col] = vw;
+        } else {
+            // Row-strided 8-thread-per-row loop (handles up to R=64 with zero integer division).
+            int col = (tid & 7) << 3;
+            if (col < r_pad16) {
+                for (int row = tid >> 3; row < BM; row += (NUM_THREADS >> 3)) {
+                    uint4 vh = make_uint4(0, 0, 0, 0);
+                    if ((block_m + row) < M && col < R) {
+                        vh = *(const uint4*)(LORA_H + (int64_t)(block_m + row) * R + col);
+                    }
+                    *(uint4*)&sH[row * 72 + col] = vh;
+                }
+                for (int row = tid >> 3; row < BN; row += (NUM_THREADS >> 3)) {
+                    uint4 vw = make_uint4(0, 0, 0, 0);
+                    if ((block_n + row) < N && col < R) {
+                        vw = *(const uint4*)(LORA_W + (int64_t)(block_n + row) * R + col);
+                    }
+                    *(uint4*)&sW[row * 72 + col] = vw;
+                }
+            }
         }
     } else {
-        for (int idx = tid * 2; idx < BM * r_pad16; idx += NUM_THREADS * 2) {
-            int row = idx / r_pad16, col = idx % r_pad16;
-            uint16_t h0 = 0, h1 = 0;
-            if (block_m + row < M && col < R) {
-                h0 = LORA_H[(int64_t)(block_m + row) * R + col];
-                if (col + 1 < R) h1 = LORA_H[(int64_t)(block_m + row) * R + col + 1];
+        // Row-strided 32-thread-per-row loop (32 * 2 = 64 elements max, zero integer division).
+        int col = (tid & 31) << 1;
+        if (col < r_pad16) {
+            for (int row = tid >> 5; row < BM; row += (NUM_THREADS >> 5)) {
+                uint16_t h0 = 0, h1 = 0;
+                if (block_m + row < M && col < R) {
+                    h0 = LORA_H[(int64_t)(block_m + row) * R + col];
+                    if (col + 1 < R) h1 = LORA_H[(int64_t)(block_m + row) * R + col + 1];
+                }
+                *(uint32_t*)&sH[row * 72 + col] = ((uint32_t)h1 << 16) | h0;
             }
-            *(uint32_t*)&sH[row * 72 + col] = ((uint32_t)h1 << 16) | h0;
-        }
-        for (int idx = tid * 2; idx < BN * r_pad16; idx += NUM_THREADS * 2) {
-            int row = idx / r_pad16, col = idx % r_pad16;
-            uint16_t w0 = 0, w1 = 0;
-            if (block_n + row < N && col < R) {
-                w0 = LORA_W[(int64_t)(block_n + row) * R + col];
-                if (col + 1 < R) w1 = LORA_W[(int64_t)(block_n + row) * R + col + 1];
+            for (int row = tid >> 5; row < BN; row += (NUM_THREADS >> 5)) {
+                uint16_t w0 = 0, w1 = 0;
+                if (block_n + row < N && col < R) {
+                    w0 = LORA_W[(int64_t)(block_n + row) * R + col];
+                    if (col + 1 < R) w1 = LORA_W[(int64_t)(block_n + row) * R + col + 1];
+                }
+                *(uint32_t*)&sW[row * 72 + col] = ((uint32_t)w1 << 16) | w0;
             }
-            *(uint32_t*)&sW[row * 72 + col] = ((uint32_t)w1 << 16) | w0;
         }
     }
     __syncthreads();
+
+    if (wm * 32 < overlap_rows) return;
 
     for (int k = 0; k < r_pad16; k += 16) {
         uint32_t a[2][4];
@@ -750,30 +773,9 @@ extern "C" __global__ void jf_lora_up_add_bf16(
     }
     __syncthreads();
 
-    float acc[2][4][4];
+    // Match base + F.linear(hidden, weight): round the delta to BF16 before adding it.
+    float acc[2][4][4] = {};
     int grp = lane >> 2, c_off = (lane & 3) * 2;
-    bool n_even = (N & 1) == 0;
-    #pragma unroll
-    for (int mi=0;mi<2;++mi) {
-        int r0 = bm + wm*32 + mi*16 + grp, r1 = r0 + 8;
-        bool r0_ok = r0 < M, r1_ok = r1 < M;
-        #pragma unroll
-        for (int nj=0;nj<4;++nj) {
-            int col = bn + wn*32 + nj*8 + c_off;
-            float b0=0,b1=0,b2=0,b3=0;
-            if (col < N) {
-                if (col+1 < N && n_even) {
-                    if (r0_ok) { uint32_t u = *(const uint32_t*)&BASE[(int64_t)r0*N+col]; b0=bf16_to_float(u&0xFFFFu); b1=bf16_to_float(u>>16); }
-                    if (r1_ok) { uint32_t u = *(const uint32_t*)&BASE[(int64_t)r1*N+col]; b2=bf16_to_float(u&0xFFFFu); b3=bf16_to_float(u>>16); }
-                } else {
-                    if (r0_ok) { b0=bf16_to_float(BASE[(int64_t)r0*N+col]); if(col+1<N) b1=bf16_to_float(BASE[(int64_t)r0*N+col+1]); }
-                    if (r1_ok) { b2=bf16_to_float(BASE[(int64_t)r1*N+col]); if(col+1<N) b3=bf16_to_float(BASE[(int64_t)r1*N+col+1]); }
-                }
-            }
-            acc[mi][nj][0]=b0; acc[mi][nj][1]=b1; acc[mi][nj][2]=b2; acc[mi][nj][3]=b3;
-        }
-    }
-
     for (int k = 0; k < r_pad16; k += 16) {
         uint32_t a[2][4], b[4][2];
         #pragma unroll
@@ -799,21 +801,17 @@ extern "C" __global__ void jf_lora_up_add_bf16(
     }
 
     #pragma unroll
-    for (int mi=0;mi<2;++mi) {
-        int r0 = bm + wm*32 + mi*16 + grp, r1 = r0 + 8;
-        bool r0_ok = r0 < M, r1_ok = r1 < M;
+    for (int mi = 0; mi < 2; ++mi) {
         #pragma unroll
-        for (int nj=0;nj<4;++nj) {
-            int col = bn + wn*32 + nj*8 + c_off;
-            if (col < N) {
-                uint16_t h0=float_to_bf16(acc[mi][nj][0]), h1=float_to_bf16(acc[mi][nj][1]);
-                uint16_t h2=float_to_bf16(acc[mi][nj][2]), h3=float_to_bf16(acc[mi][nj][3]);
-                if (col + 1 < N && n_even) {
-                    if (r0_ok) *(uint32_t*)&OUT[(int64_t)r0*N+col] = ((uint32_t)h1<<16)|h0;
-                    if (r1_ok) *(uint32_t*)&OUT[(int64_t)r1*N+col] = ((uint32_t)h3<<16)|h2;
-                } else {
-                    if (r0_ok) { OUT[(int64_t)r0*N+col]=h0; if(col+1<N) OUT[(int64_t)r0*N+col+1]=h1; }
-                    if (r1_ok) { OUT[(int64_t)r1*N+col]=h2; if(col+1<N) OUT[(int64_t)r1*N+col+1]=h3; }
+        for (int nj = 0; nj < 4; ++nj) {
+            #pragma unroll
+            for (int element = 0; element < 4; ++element) {
+                int row = bm + wm * 32 + mi * 16 + grp + (element / 2) * 8;
+                int col = bn + wn * 32 + nj * 8 + c_off + element % 2;
+                if (row < M && col < N) {
+                    int64_t index = (int64_t)row * N + col;
+                    float delta = bf16_to_float(float_to_bf16(acc[mi][nj][element]));
+                    OUT[index] = float_to_bf16(bf16_to_float(BASE[index]) + delta);
                 }
             }
         }
@@ -939,6 +937,293 @@ extern "C" __global__ void jf_fused_gelu_quant_bf16(
     emit_quant_tile32_warp(vals, local_max, Q, S, row_base, g_col, M, K, mt, nt, K_tiles, is_e8m0, lane, r_in_tile);
 }
 
+extern "C" __global__ void jf_fused_gelu_bwd_bf16(
+    const uint16_t* __restrict__ X, const uint16_t* __restrict__ DY, uint16_t* __restrict__ DX,
+    int64_t numel, int flags
+) {
+    bool approx_tanh = (flags & 1) != 0;
+    int64_t vec_idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int64_t base = vec_idx * 8;
+    if (base >= numel) return;
+    if (base + 8 <= numel && (((uintptr_t)X | (uintptr_t)DY | (uintptr_t)DX) & 15u) == 0) {
+        uint4 lx = *(const uint4*)(X + base);
+        uint4 lg = *(const uint4*)(DY + base);
+        const uint16_t* hx = (const uint16_t*)&lx;
+        const uint16_t* hg = (const uint16_t*)&lg;
+        uint16_t out_h[8];
+        #pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            float v = bf16_to_float(hx[e]);
+            float g = bf16_to_float(hg[e]);
+            float deriv;
+            if (approx_tanh) {
+                float cdf = tanhf(0.7978845608028654f * (v + 0.044715f * v * v * v));
+                float factor = 0.7978845608028654f * (1.0f + 0.134145f * v * v);
+                deriv = 0.5f * (1.0f + cdf + v * (1.0f - cdf * cdf) * factor);
+            } else {
+                float cdf = erff(v * 0.7071067811865475f);
+                deriv = 0.5f * (1.0f + cdf) + 0.3989422804014327f * v * __expf(-0.5f * v * v);
+            }
+            out_h[e] = float_to_bf16(g * deriv);
+        }
+        *(uint4*)(DX + base) = *(const uint4*)out_h;
+    } else {
+        #pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            int64_t i = base + e;
+            if (i < numel) {
+                float v = bf16_to_float(X[i]);
+                float g = bf16_to_float(DY[i]);
+                float deriv;
+                if (approx_tanh) {
+                    float cdf = tanhf(0.7978845608028654f * (v + 0.044715f * v * v * v));
+                    float factor = 0.7978845608028654f * (1.0f + 0.134145f * v * v);
+                    deriv = 0.5f * (1.0f + cdf + v * (1.0f - cdf * cdf) * factor);
+                } else {
+                    float cdf = erff(v * 0.7071067811865475f);
+                    deriv = 0.5f * (1.0f + cdf) + 0.3989422804014327f * v * __expf(-0.5f * v * v);
+                }
+                DX[i] = float_to_bf16(g * deriv);
+            }
+        }
+    }
+}
+
+extern "C" __global__ void jf_fused_swiglu_quant_bf16(
+    const uint16_t* __restrict__ G, const uint16_t* __restrict__ U, uint16_t* __restrict__ Y,
+    int8_t* __restrict__ Q, void* __restrict__ S,
+    int M, int K, int M_tiles, int K_tiles, int flags
+) {
+    bool is_e8m0  = (flags & 2) != 0;
+    bool write_fp = (flags & 4) != 0;
+
+    int wid = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    int mt = blockIdx.z * gridDim.y + blockIdx.y, nt = blockIdx.x * 4 + wid;
+    if (mt >= M_tiles || nt >= K_tiles) return;
+
+    int row_base = mt * 32, col_base = nt * 32;
+    int r_in_tile = lane >> 2, c_off8 = (lane & 3) * 8, g_col = col_base + c_off8;
+    bool full_c = (g_col + 8 <= K);
+    bool aligned_in = (K & 7) == 0 && ((((uintptr_t)G | (uintptr_t)U) & 15u) == 0);
+    bool aligned_y = write_fp && (K & 7) == 0 && (((uintptr_t)Y & 15u) == 0);
+
+    float vals[4][8];
+    float local_max = 0.0f;
+
+    #pragma unroll
+    for (int p = 0; p < 4; ++p) {
+        int r = row_base + p * 8 + r_in_tile;
+        uint16_t out_h[8];
+        if (r < M && full_c && aligned_in) {
+            uint4 lg = *(const uint4*)(G + (int64_t)r * K + g_col);
+            uint4 lu = *(const uint4*)(U + (int64_t)r * K + g_col);
+            const uint16_t* hg = (const uint16_t*)&lg;
+            const uint16_t* hu = (const uint16_t*)&lu;
+            #pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                float gv = bf16_to_float(hg[e]);
+                float uv = bf16_to_float(hu[e]);
+                float sig = __fdiv_rn(1.0f, 1.0f + __expf(-gv));
+                uint16_t qh = float_to_bf16((gv * sig) * uv);
+                out_h[e] = qh;
+                float rv = bf16_to_float(qh);
+                vals[p][e] = rv;
+                local_max = fmaxf(local_max, fabsf(rv));
+            }
+            if (write_fp) {
+                if (aligned_y) *(uint4*)(Y + (int64_t)r * K + g_col) = *(const uint4*)out_h;
+                else {
+                    #pragma unroll
+                    for (int e = 0; e < 8; ++e) Y[(int64_t)r * K + g_col + e] = out_h[e];
+                }
+            }
+        } else {
+            #pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                float rv = 0.0f;
+                if (r < M && (g_col + e) < K) {
+                    float gv = bf16_to_float(G[(int64_t)r * K + g_col + e]);
+                    float uv = bf16_to_float(U[(int64_t)r * K + g_col + e]);
+                    float sig = __fdiv_rn(1.0f, 1.0f + __expf(-gv));
+                    uint16_t qh = float_to_bf16((gv * sig) * uv);
+                    if (write_fp) Y[(int64_t)r * K + g_col + e] = qh;
+                    rv = bf16_to_float(qh);
+                }
+                vals[p][e] = rv;
+                local_max = fmaxf(local_max, fabsf(rv));
+            }
+        }
+    }
+
+    emit_quant_tile32_warp(vals, local_max, Q, S, row_base, g_col, M, K, mt, nt, K_tiles, is_e8m0, lane, r_in_tile);
+}
+
+extern "C" __global__ void jf_fused_swiglu_bwd_bf16(
+    const uint16_t* __restrict__ G, const uint16_t* __restrict__ U, const uint16_t* __restrict__ DY,
+    uint16_t* __restrict__ DG, uint16_t* __restrict__ DU, int64_t numel
+) {
+    int64_t vec_idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int64_t base = vec_idx * 8;
+    if (base >= numel) return;
+    if (base + 8 <= numel && (((uintptr_t)G | (uintptr_t)U | (uintptr_t)DY | (uintptr_t)DG | (uintptr_t)DU) & 15u) == 0) {
+        uint4 lg = *(const uint4*)(G + base);
+        uint4 lu = *(const uint4*)(U + base);
+        uint4 ldy = *(const uint4*)(DY + base);
+        const uint16_t* hg = (const uint16_t*)&lg;
+        const uint16_t* hu = (const uint16_t*)&lu;
+        const uint16_t* hdy = (const uint16_t*)&ldy;
+        uint16_t og[8], ou[8];
+        #pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            float gv = bf16_to_float(hg[e]);
+            float uv = bf16_to_float(hu[e]);
+            float dyv = bf16_to_float(hdy[e]);
+            float sig = __fdiv_rn(1.0f, 1.0f + __expf(-gv));
+            og[e] = float_to_bf16(dyv * uv * sig * (1.0f + gv * (1.0f - sig)));
+            ou[e] = float_to_bf16(dyv * gv * sig);
+        }
+        *(uint4*)(DG + base) = *(const uint4*)og;
+        *(uint4*)(DU + base) = *(const uint4*)ou;
+    } else {
+        #pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            int64_t i = base + e;
+            if (i < numel) {
+                float gv = bf16_to_float(G[i]);
+                float uv = bf16_to_float(U[i]);
+                float dyv = bf16_to_float(DY[i]);
+                float sig = __fdiv_rn(1.0f, 1.0f + __expf(-gv));
+                DG[i] = float_to_bf16(dyv * uv * sig * (1.0f + gv * (1.0f - sig)));
+                DU[i] = float_to_bf16(dyv * gv * sig);
+            }
+        }
+    }
+}
+
+extern "C" __global__ void jf_fused_situ_glu_quant_bf16(
+    const uint16_t* __restrict__ X, uint16_t* __restrict__ Y,
+    int8_t* __restrict__ Q, void* __restrict__ S,
+    int M, int K, int M_tiles, int K_tiles, int flags
+) {
+    bool is_e8m0  = (flags & 2) != 0;
+    bool write_fp = (flags & 4) != 0;
+
+    int wid = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    int mt = blockIdx.z * gridDim.y + blockIdx.y, nt = blockIdx.x * 4 + wid;
+    if (mt >= M_tiles || nt >= K_tiles) return;
+
+    int row_base = mt * 32, col_base = nt * 32;
+    int r_in_tile = lane >> 2, c_off8 = (lane & 3) * 8, g_col = col_base + c_off8;
+    bool full_c = (g_col + 8 <= K);
+    bool aligned_x = (K & 7) == 0 && (((uintptr_t)X & 15u) == 0);
+    bool aligned_y = write_fp && (K & 7) == 0 && (((uintptr_t)Y & 15u) == 0);
+
+    float vals[4][8];
+    float local_max = 0.0f;
+
+    #pragma unroll
+    for (int p = 0; p < 4; ++p) {
+        int r = row_base + p * 8 + r_in_tile;
+        uint16_t out_h[8];
+        if (r < M && full_c && aligned_x) {
+            int64_t x_off = (int64_t)r * (2 * K) + g_col;
+            uint4 lh = *(const uint4*)(X + x_off);
+            uint4 lg = *(const uint4*)(X + x_off + K);
+            const uint16_t* hh = (const uint16_t*)&lh;
+            const uint16_t* hg = (const uint16_t*)&lg;
+            #pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                float hv = bf16_to_float(hh[e]);
+                float gv = bf16_to_float(hg[e]);
+                float sig = __fdiv_rn(1.0f, 1.0f + __expf(-gv));
+                float active = 4.0f * tanhf(gv * 0.25f) * sig;
+                float bounded = 25.0f * tanhf(hv * 0.04f);
+                uint16_t qh = float_to_bf16(active * bounded);
+                out_h[e] = qh;
+                float rv = bf16_to_float(qh);
+                vals[p][e] = rv;
+                local_max = fmaxf(local_max, fabsf(rv));
+            }
+            if (write_fp) {
+                if (aligned_y) *(uint4*)(Y + (int64_t)r * K + g_col) = *(const uint4*)out_h;
+                else {
+                    #pragma unroll
+                    for (int e = 0; e < 8; ++e) Y[(int64_t)r * K + g_col + e] = out_h[e];
+                }
+            }
+        } else {
+            #pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                float rv = 0.0f;
+                if (r < M && (g_col + e) < K) {
+                    int64_t x_off = (int64_t)r * (2 * K) + g_col + e;
+                    float hv = bf16_to_float(X[x_off]);
+                    float gv = bf16_to_float(X[x_off + K]);
+                    float sig = __fdiv_rn(1.0f, 1.0f + __expf(-gv));
+                    float active = 4.0f * tanhf(gv * 0.25f) * sig;
+                    float bounded = 25.0f * tanhf(hv * 0.04f);
+                    uint16_t qh = float_to_bf16(active * bounded);
+                    if (write_fp) Y[(int64_t)r * K + g_col + e] = qh;
+                    rv = bf16_to_float(qh);
+                }
+                vals[p][e] = rv;
+                local_max = fmaxf(local_max, fabsf(rv));
+            }
+        }
+    }
+
+    emit_quant_tile32_warp(vals, local_max, Q, S, row_base, g_col, M, K, mt, nt, K_tiles, is_e8m0, lane, r_in_tile);
+}
+
+extern "C" __global__ void jf_fused_situ_glu_bwd_bf16(
+    const uint16_t* __restrict__ X, const uint16_t* __restrict__ DY, uint16_t* __restrict__ DX,
+    int M, int K
+) {
+    int r = blockIdx.y + blockIdx.z * gridDim.y;
+    int col = (blockIdx.x * blockDim.x + threadIdx.x) * 8;
+    if (r >= M || col >= K) return;
+    int64_t x_base = (int64_t)r * (2 * K) + col;
+    int64_t y_base = (int64_t)r * K + col;
+    if (col + 8 <= K && (K & 7) == 0 && (((uintptr_t)X | (uintptr_t)DY | (uintptr_t)DX) & 15u) == 0) {
+        uint4 lh = *(const uint4*)(X + x_base);
+        uint4 lg = *(const uint4*)(X + x_base + K);
+        uint4 ldy = *(const uint4*)(DY + y_base);
+        const uint16_t* hh = (const uint16_t*)&lh;
+        const uint16_t* hg = (const uint16_t*)&lg;
+        const uint16_t* hdy = (const uint16_t*)&ldy;
+        uint16_t oh[8], og[8];
+        #pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            float hv = bf16_to_float(hh[e]);
+            float gv = bf16_to_float(hg[e]);
+            float dyv = bf16_to_float(hdy[e]);
+            float tg = tanhf(gv * 0.25f);
+            float th = tanhf(hv * 0.04f);
+            float sig = __fdiv_rn(1.0f, 1.0f + __expf(-gv));
+            float dh = dyv * (4.0f * tg * sig) * (1.0f - th * th);
+            float dg = dyv * (25.0f * th) * sig * ((1.0f - tg * tg) + 4.0f * tg * (1.0f - sig));
+            oh[e] = float_to_bf16(dh);
+            og[e] = float_to_bf16(dg);
+        }
+        *(uint4*)(DX + x_base) = *(const uint4*)oh;
+        *(uint4*)(DX + x_base + K) = *(const uint4*)og;
+    } else {
+        #pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            if (col + e < K) {
+                float hv = bf16_to_float(X[x_base + e]);
+                float gv = bf16_to_float(X[x_base + K + e]);
+                float dyv = bf16_to_float(DY[y_base + e]);
+                float tg = tanhf(gv * 0.25f);
+                float th = tanhf(hv * 0.04f);
+                float sig = __fdiv_rn(1.0f, 1.0f + __expf(-gv));
+                DX[x_base + e] = float_to_bf16(dyv * (4.0f * tg * sig) * (1.0f - th * th));
+                DX[x_base + K + e] = float_to_bf16(dyv * (25.0f * th) * sig * ((1.0f - tg * tg) + 4.0f * tg * (1.0f - sig)));
+            }
+        }
+    }
+}
+
 // Split 2-stage Norm+Mod+Quant (higher SM occupancy + vectorized uint4 SCALE/SHIFT)
 extern "C" __global__ void jf_norm_stats_bf16(
     const uint16_t* __restrict__ X,
@@ -1040,6 +1325,7 @@ extern "C" __global__ void jf_norm_mod_q_stage2_bf16(
     bool is_e8m0  = (flags & 512) != 0;
     bool write_fp = (flags & 1024) != 0;
     int rmode     = (flags >> 11) & 3;
+    bool has_sh   = (flags & 8192) != 0;
     bool r_inp    = (rmode == 1);
     bool r_aff    = (rmode == 2);
 
@@ -1052,25 +1338,73 @@ extern "C" __global__ void jf_norm_mod_q_stage2_bf16(
     bool full_c = (g_col + 8 <= D);
     bool aligned_x = (D & 7) == 0 && (((uintptr_t)X & 15u) == 0);
     bool aligned_y = write_fp && (D & 7) == 0 && (((uintptr_t)Y & 15u) == 0);
-    bool single_mod = has_mod && !has_ids && (seq_len >= M);
-    bool fast_path = full_c && aligned_x && !has_w && !has_b && has_mod && single_mod && !mod_f32 && (((uintptr_t)SCALE | (uintptr_t)SHIFT) & 15u) == 0;
+    bool single_mod = !has_mod || (!has_ids && (seq_len >= M));
+    bool aligned_w = !has_w || (((uintptr_t)WEIGHT & 15u) == 0);
+    bool aligned_b = !has_b || (((uintptr_t)BIAS & 15u) == 0);
+    bool aligned_mod = !has_mod || ((((uintptr_t)SCALE | (has_sh ? (uintptr_t)SHIFT : 0u)) & 15u) == 0);
+    bool fast_path = full_c && aligned_x && single_mod && aligned_w && aligned_b && aligned_mod;
 
     float vals[4][8];
     float local_max = 0.0f;
 
     if (fast_path) {
-        uint4 l_sc = *(const uint4*)((const uint16_t*)SCALE + g_col);
-        uint4 l_sh = *(const uint4*)((const uint16_t*)SHIFT + g_col);
-        const uint16_t* hsc = (const uint16_t*)&l_sc;
-        const uint16_t* hsh = (const uint16_t*)&l_sh;
-        float fac_v[8], sh_v[8];
-        #pragma unroll
-        for (int e = 0; e < 8; ++e) {
-            float f = 1.0f + bf16_to_float(hsc[e]);
-            if (r_inp || r_aff) f = round_bf16_f(f);
-            fac_v[e] = f;
-            sh_v[e] = bf16_to_float(hsh[e]);
+        float w_v[8], b_v[8], fac_v[8], sh_v[8];
+        if (has_w) {
+            if (w_f32) {
+                float4 w0 = *(const float4*)((const float*)WEIGHT + g_col);
+                float4 w1 = *(const float4*)((const float*)WEIGHT + g_col + 4);
+                w_v[0]=w0.x; w_v[1]=w0.y; w_v[2]=w0.z; w_v[3]=w0.w;
+                w_v[4]=w1.x; w_v[5]=w1.y; w_v[6]=w1.z; w_v[7]=w1.w;
+            } else {
+                uint4 lw = *(const uint4*)((const uint16_t*)WEIGHT + g_col);
+                const uint16_t* hw = (const uint16_t*)&lw;
+                #pragma unroll
+                for (int e = 0; e < 8; ++e) w_v[e] = bf16_to_float(hw[e]);
+            }
         }
+        if (has_b) {
+            if (b_f32) {
+                float4 b0 = *(const float4*)((const float*)BIAS + g_col);
+                float4 b1 = *(const float4*)((const float*)BIAS + g_col + 4);
+                b_v[0]=b0.x; b_v[1]=b0.y; b_v[2]=b0.z; b_v[3]=b0.w;
+                b_v[4]=b1.x; b_v[5]=b1.y; b_v[6]=b1.z; b_v[7]=b1.w;
+            } else {
+                uint4 lb = *(const uint4*)((const uint16_t*)BIAS + g_col);
+                const uint16_t* hb = (const uint16_t*)&lb;
+                #pragma unroll
+                for (int e = 0; e < 8; ++e) b_v[e] = bf16_to_float(hb[e]);
+            }
+        }
+        if (has_mod) {
+            if (mod_f32) {
+                float4 s0 = *(const float4*)((const float*)SCALE + g_col);
+                float4 s1 = *(const float4*)((const float*)SCALE + g_col + 4);
+                fac_v[0]=1.0f+s0.x; fac_v[1]=1.0f+s0.y; fac_v[2]=1.0f+s0.z; fac_v[3]=1.0f+s0.w;
+                fac_v[4]=1.0f+s1.x; fac_v[5]=1.0f+s1.y; fac_v[6]=1.0f+s1.z; fac_v[7]=1.0f+s1.w;
+                if (has_sh) {
+                    float4 h0 = *(const float4*)((const float*)SHIFT + g_col);
+                    float4 h1 = *(const float4*)((const float*)SHIFT + g_col + 4);
+                    sh_v[0]=h0.x; sh_v[1]=h0.y; sh_v[2]=h0.z; sh_v[3]=h0.w;
+                    sh_v[4]=h1.x; sh_v[5]=h1.y; sh_v[6]=h1.z; sh_v[7]=h1.w;
+                }
+            } else {
+                uint4 l_sc = *(const uint4*)((const uint16_t*)SCALE + g_col);
+                const uint16_t* hsc = (const uint16_t*)&l_sc;
+                #pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    float f = 1.0f + bf16_to_float(hsc[e]);
+                    if (r_inp || r_aff) f = round_bf16_f(f);
+                    fac_v[e] = f;
+                }
+                if (has_sh) {
+                    uint4 l_sh = *(const uint4*)((const uint16_t*)SHIFT + g_col);
+                    const uint16_t* hsh = (const uint16_t*)&l_sh;
+                    #pragma unroll
+                    for (int e = 0; e < 8; ++e) sh_v[e] = bf16_to_float(hsh[e]);
+                }
+            }
+        }
+        bool round_prod = !(r_inp && has_w && w_f32) && (r_inp || r_aff) && !mod_f32;
         #pragma unroll
         for (int p = 0; p < 4; ++p) {
             int r = row_base + p * 8 + r_in_tile;
@@ -1083,10 +1417,19 @@ extern "C" __global__ void jf_norm_mod_q_stage2_bf16(
                 #pragma unroll
                 for (int e = 0; e < 8; ++e) {
                     float res = (bf16_to_float(hx[e]) - rm) * rs;
-                    if (r_inp || r_aff) res = round_bf16_f(res);
-                    float prod = res * fac_v[e];
-                    if (r_inp || r_aff) prod = round_bf16_f(prod);
-                    uint16_t qh = float_to_bf16(prod + sh_v[e]);
+                    if (r_inp) res = round_bf16_f(res);
+                    if (has_w) {
+                        res *= w_v[e];
+                        if (r_inp && !w_f32) res = round_bf16_f(res);
+                    }
+                    if (has_b) res += b_v[e];
+                    if (r_aff) res = round_bf16_f(res);
+                    if (has_mod) {
+                        res *= fac_v[e];
+                        if (round_prod) res = round_bf16_f(res);
+                        if (has_sh) res += sh_v[e];
+                    }
+                    uint16_t qh = float_to_bf16(res);
                     out_h[e] = qh;
                     float rv = bf16_to_float(qh);
                     vals[p][e] = rv;
@@ -1130,7 +1473,7 @@ extern "C" __global__ void jf_norm_mod_q_stage2_bf16(
                         if ((r_inp || r_aff) && !mod_f32) factor = round_bf16_f(factor);
                         float prod = res * factor;
                         if (!(r_inp && has_w && w_f32) && (r_inp || r_aff) && !mod_f32) prod = round_bf16_f(prod);
-                        res = prod + read_param(SHIFT, midx, mod_f32);
+                        res = has_sh ? (prod + read_param(SHIFT, midx, mod_f32)) : prod;
                     }
                     uint16_t qh = float_to_bf16(res);
                     if (write_fp) Y[(int64_t)r * D + col] = qh;
@@ -1145,7 +1488,7 @@ extern "C" __global__ void jf_norm_mod_q_stage2_bf16(
     emit_quant_tile32_warp(vals, local_max, Q, S, row_base, g_col, M, D, mt, nt, D_tiles, is_e8m0, lane, r_in_tile);
 }
 
-// Fast 1-pass Norm Backward dx (1 CTA = 256 threads per row, D <= 4096 aligned -> 0 second pass!)
+// Fast 1-pass Norm Backward dx (1 CTA = 256 threads per row, D <= 6144 aligned -> 0 second pass!)
 extern "C" __global__ void jf_norm_bwd_dx_1pass_bf16(
     const uint16_t* __restrict__ X,
     const uint16_t* __restrict__ DY,
@@ -1176,12 +1519,12 @@ extern "C" __global__ void jf_norm_bwd_dx_1pass_bf16(
     float m  = is_ln ? MEAN[r] : 0.0f;
     int64_t mr = has_mod ? (has_ids ? (ids_i64 ? ((const int64_t*)SAMPLE_IDS)[r] : (int64_t)((const int32_t*)SAMPLE_IDS)[r]) : (int64_t)(r / seq_len)) : 0;
 
-    float norm_v[2][8];
-    float grad_v[2][8];
+    float norm_v[3][8];
+    float grad_v[3][8];
     float dot = 0.0f, total = 0.0f;
 
     #pragma unroll
-    for (int k = 0; k < 2; ++k) {
+    for (int k = 0; k < 3; ++k) {
         int col = tid * 8 + k * 2048;
         if (col < D) {
             uint4 lx = *(const uint4*)(X + (int64_t)r * D + col);
@@ -1228,7 +1571,7 @@ extern "C" __global__ void jf_norm_bwd_dx_1pass_bf16(
     float m_dot = s_dot[0], m_tot = s_tot[0];
 
     #pragma unroll
-    for (int k = 0; k < 2; ++k) {
+    for (int k = 0; k < 3; ++k) {
         int col = tid * 8 + k * 2048;
         if (col < D) {
             uint16_t out_h[8];

@@ -305,7 +305,13 @@ class SwiGLU(eager_fusion.ProjectionGroup):
         hidden = hidden.to(compute_dtype)
         if fusion is not None:
             return fusion.mlp_chunk(self, hidden)
-        return self.down(F.silu(self.gate(hidden)) * self.up(hidden))
+        if eager_fusion._any_jetfire((self.gate, self.up)):
+            from library.quantization.jetfire_fused_wiring import project_shared_input
+
+            gate, up = project_shared_input((self.gate, self.up), hidden)
+        else:
+            gate, up = self.gate(hidden), self.up(hidden)
+        return self.down(F.silu(gate) * up)
 
     def forward(self, x: Tensor, jetfire_norm=None, fusion=None) -> Tensor:
         # The MLP is token-independent along the sequence dim, so under gradient
@@ -384,6 +390,10 @@ class Attention(eager_fusion.ProjectionGroup):
                 q, k, v, gate = krea_norm_chunk(inp, jetfire_norm, (self.wq, self.wk, self.wv, self.gate), inp.dtype)
             elif fusion is not None and fusion.qkvg is not None:
                 q, k, v, gate = fusion.qkvg(inp)
+            elif eager_fusion._any_jetfire((self.wq, self.wk, self.wv, self.gate)):
+                from library.quantization.jetfire_fused_wiring import project_shared_input
+
+                q, k, v, gate = project_shared_input((self.wq, self.wk, self.wv, self.gate), inp)
             else:
                 q, k, v, gate = self.wq(inp), self.wk(inp), self.wv(inp), self.gate(inp)
             q, k, v = (
@@ -407,6 +417,8 @@ class Attention(eager_fusion.ProjectionGroup):
         # x.float(), wq/wk/wv's x.to(fp32) for the fp32-master adapter, qknorm,
         # and ropeapply's .float() -- ~660 MiB of saved tensors per block if the
         # whole preparation stays live.
+        # Checkpointing is skipped when fused QKNorm+RoPE runs unchunked,
+        # because the fused kernel already removes the fp32 qknorm/rope window.
         seq = int(qkv.shape[-2])
         checkpointed = (
             not _PP_SIMPLIFY
@@ -414,7 +426,7 @@ class Attention(eager_fusion.ProjectionGroup):
             and self.training
             and torch.is_grad_enabled()
             and (qkv.requires_grad or (jetfire_norm is not None and any(
-                value.requires_grad for value in (jetfire_norm[0], jetfire_norm[2], jetfire_norm[3])
+                value is not None and value.requires_grad for value in (jetfire_norm[0], jetfire_norm[2], jetfire_norm[3])
             )))
             and seq % 4 == 0
             and seq >= 2048
@@ -484,8 +496,19 @@ class TextFusionBlock(torch.nn.Module):
         if getattr(self, "fp32_residual", False):
             from .native_precision import text_forward
             return text_forward(self, x, mask)
-        x = x + self.attn(self.prenorm(x), mask=mask)
-        x = x + self.mlp(self.postnorm(x))
+        fused = getattr(self, "_jetfire_fused_enabled", False)
+        if fused:
+            from library.quantization.jetfire_fused_wiring import krea_norm_args
+        if fused and getattr(self, "_jetfire_qkv_ok", False):
+            args = krea_norm_args(self, self.prenorm, None, None, "qkv")
+            x = x + self.attn(x, mask=mask, jetfire_norm=args)
+        else:
+            x = x + self.attn(self.prenorm(x), mask=mask)
+        if fused and getattr(self, "_jetfire_mlp_ok", False):
+            args = krea_norm_args(self, self.postnorm, None, None, "mlp")
+            x = x + self.mlp(x, jetfire_norm=args)
+        else:
+            x = x + self.mlp(self.postnorm(x))
 
         return x
 
@@ -597,13 +620,13 @@ class SingleStreamBlock(nn.Module):
         prescale, preshift, pregate, postscale, postshift, postgate = modulation
         fused = getattr(self, "_jetfire_fused_enabled", False)
         fusion = eager_fusion.for_block(self)
-        if fused:
-            from library.quantization.jetfire_fused_wiring import krea_norm_args
 
         def _attn_step(hidden: Tensor) -> Tensor:
             if fused and self._jetfire_qkv_ok:
+                from library.quantization.jetfire_fused_wiring import krea_norm_args
+
                 args = krea_norm_args(self, self.prenorm, prescale, preshift, "qkv")
-                return self.attn(hidden, freqs, mask, jetfire_norm=args).to(compute_dtype)
+                return self.attn(hidden, freqs, mask, jetfire_norm=args, fusion=fusion).to(compute_dtype)
             attn_input = eager_fusion.modulate(fusion, self.prenorm, hidden, prescale, preshift)
             if fusion is not None:
                 return self.attn(attn_input, freqs, mask, fusion=fusion).to(compute_dtype)
@@ -636,9 +659,12 @@ class SingleStreamBlock(nn.Module):
         else:
             attn_output = _attn_step(x)
         if fused and self._jetfire_mlp_ok:
+            from library.quantization.jetfire_fused_wiring import krea_norm_args
+
             x = eager_fusion.residual(fusion, x, pregate, attn_output)
             args = krea_norm_args(self, self.postnorm, postscale, postshift, "mlp")
-            return x + postgate * self.mlp(x, jetfire_norm=args).to(compute_dtype)
+            mlp_output = self.mlp(x, jetfire_norm=args, fusion=fusion).to(compute_dtype)
+            return eager_fusion.residual(fusion, x, postgate, mlp_output)
         x, mlp_input = eager_fusion.residual_modulate(
             fusion, x, attn_output, pregate, self.postnorm, postscale, postshift
         )

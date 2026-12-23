@@ -52,11 +52,16 @@ def _check_swiglu(gate, up):
 
 
 def _elementwise_cuda(kind, inputs, shape, out_dtype, scale_format, write_fp, **options):
-    if kind == "gelu" and type(inputs[0]) is Tensor:
+    if type(inputs[0]) is Tensor:
         ext = ensure_jetfire_cuda_loaded()
         if ext is not None:
-            approx = "tanh" if options.get("APPROX_TANH", False) else "none"
-            return ext.jf_fused_gelu_quant(inputs[0], approx, out_dtype, scale_format, write_fp)
+            if kind == "gelu":
+                approx = "tanh" if options.get("APPROX_TANH", False) else "none"
+                return ext.jf_fused_gelu_quant(inputs[0], approx, out_dtype, scale_format, write_fp)
+            if kind == "swiglu" and type(inputs[1]) is Tensor:
+                return ext.jf_fused_swiglu_quant(inputs[0], inputs[1], out_dtype, scale_format, write_fp)
+            if kind == "situ_glu":
+                return ext.jf_fused_situ_glu_quant(inputs[0], out_dtype, scale_format, write_fp)
     from . import _jetfire_fused_nonlinear_kernels as kernels
 
     outputs = _outputs(inputs[0], shape, out_dtype, scale_format)
@@ -72,6 +77,16 @@ def _elementwise_cuda(kind, inputs, shape, out_dtype, scale_format, write_fp, **
 
 
 def _elementwise_cuda_backward(kind, dy, *inputs, **options):
+    if type(dy) is Tensor and all(type(value) is Tensor for value in inputs):
+        ext = ensure_jetfire_cuda_loaded()
+        if ext is not None:
+            if kind == "gelu":
+                approx = "tanh" if options.get("APPROX_TANH", False) else "none"
+                return (ext.jf_fused_gelu_bwd(dy, inputs[0], approx),)
+            if kind == "swiglu":
+                return ext.jf_fused_swiglu_bwd(dy, inputs[0], inputs[1])
+            if kind == "situ_glu":
+                return (ext.jf_fused_situ_glu_bwd(dy, inputs[0]),)
     from . import _jetfire_fused_nonlinear_kernels as kernels
 
     gradients = tuple(value.new_empty(value.shape) for value in inputs)
@@ -194,8 +209,8 @@ def _situ_autograd(ctx, dy, _codes, _scales):
 
 def _norm_layout(x, weight, bias, scale, shift, sample_ids):
     width = x.shape[-1]
-    if not width or (scale is None) != (shift is None):
-        raise ValueError("Norm requires positive width and paired scale and shift")
+    if not width or (scale is None and shift is not None):
+        raise ValueError("Norm requires positive width and modulation shift requires scale")
     for param in (weight, bias, scale, shift):
         if param is not None:
             _check_float(param, "norm parameter")
@@ -209,7 +224,7 @@ def _norm_layout(x, weight, bias, scale, shift, sample_ids):
             raise ValueError("sample_ids requires modulation")
         return rows, 1
     samples = math.prod(scale.shape[:-1])
-    if scale.shape != shift.shape or scale.dtype != shift.dtype or not samples:
+    if not samples or (shift is not None and (scale.shape != shift.shape or scale.dtype != shift.dtype)):
         raise ValueError("Expected matching nonempty scale and shift")
     if sample_ids is None:
         if rows % samples:
@@ -242,15 +257,24 @@ def _cpu_norm(x, weight, bias, scale, shift, ids, eps, layernorm, rounding):
         normalized = normalized.to(x.dtype)
     if scale is not None:
         width = x.shape[-1]
-        scales, shifts = scale.reshape(-1, width), shift.reshape(-1, width)
+        scales = scale.reshape(-1, width)
+        shifts = shift.reshape(-1, width) if shift is not None else None
         if rounding == "float":
-            scales, shifts = scales.float(), shifts.float()
+            scales = scales.float()
+            if shifts is not None:
+                shifts = shifts.float()
         if ids is None:
             normalized = normalized.reshape(len(scales), -1, width)
-            scales, shifts = scales[:, None], shifts[:, None]
+            scales = scales[:, None]
+            if shifts is not None:
+                shifts = shifts[:, None]
         else:
-            scales, shifts = scales[ids], shifts[ids]
-        normalized = normalized * (1 + scales) + shifts
+            scales = scales[ids]
+            if shifts is not None:
+                shifts = shifts[ids]
+        normalized = normalized * (1 + scales)
+        if shifts is not None:
+            normalized = normalized + shifts
     return normalized.reshape(x.shape), rstd, mean
 
 
@@ -288,7 +312,8 @@ def _norm_impl(
                 *_contiguous(x, weight, bias, scale, shift, sample_ids), *outputs, rstd, mean,
                 rows, x.shape[-1], seq_len, eps, BLOCK_K=128, IS_LAYERNORM=is_layernorm,
                 HAS_WEIGHT=weight is not None, HAS_BIAS=bias is not None, HAS_MOD=scale is not None,
-                HAS_SAMPLE_IDS=sample_ids is not None, IS_E8M0=scale_format == "e8m0", WRITE_FP=write_fp,
+                HAS_SHIFT=shift is not None, HAS_SAMPLE_IDS=sample_ids is not None,
+                IS_E8M0=scale_format == "e8m0", WRITE_FP=write_fp,
                 ROUND_INPUT=rounding == "input", ROUND_AFFINE=rounding == "affine", num_warps=8,
                 enable_fp_fusion=rounding == "float",
             )
@@ -550,6 +575,19 @@ class _CudaGelu(torch.autograd.Function):
         return dx, None, None, None, None
 
 
+class _CudaSwiGlu(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, *inputs):
+        result = _swiglu_forward(*inputs)
+        _setup_swiglu(ctx, inputs, result)
+        return result
+
+    @staticmethod
+    def backward(ctx, dy, *unused):
+        dgate, dup = _swiglu_backward(dy, *ctx.saved_tensors)
+        return dgate, dup, None, None, None
+
+
 class _CudaSitu(torch.autograd.Function):
     @staticmethod
     def forward(ctx, *inputs):
@@ -585,14 +623,19 @@ def fused_gelu_quantize_block_int8_2d(x, *, approximate="none", out_dtype=None, 
 
 
 def fused_swiglu_quantize_block_int8_2d(gate, up, *, out_dtype=None, scale_format="e8m0", write_fp=True):
-    return torch.ops.dragon_jetfire.fused_swiglu_quant_fwd.default(
-        gate, up, out_dtype or gate.dtype, scale_format, write_fp,
-    )
+    args = (gate, up, out_dtype or gate.dtype, scale_format, write_fp)
+    if gate.is_cuda and type(gate) is Tensor and type(up) is Tensor:
+        ensure_jetfire_cuda_loaded()
+        if not torch.compiler.is_compiling():
+            return _CudaSwiGlu.apply(*args)
+    return torch.ops.dragon_jetfire.fused_swiglu_quant_fwd.default(*args)
 
 
 def fused_situ_glu_quantize_block_int8_2d(x, *, out_dtype=None, scale_format="e8m0", write_fp=True):
-    if x.is_cuda and type(x) is Tensor and not torch.compiler.is_compiling():
-        return _CudaSitu.apply(x, out_dtype or x.dtype, scale_format, write_fp)
+    if x.is_cuda and type(x) is Tensor:
+        ensure_jetfire_cuda_loaded()
+        if not torch.compiler.is_compiling():
+            return _CudaSitu.apply(x, out_dtype or x.dtype, scale_format, write_fp)
     return torch.ops.dragon_jetfire.fused_situ_glu_quant_fwd.default(x, out_dtype or x.dtype, scale_format, write_fp)
 
 
