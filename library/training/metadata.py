@@ -358,6 +358,8 @@ def update_anima_metadata(metadata: dict[str, Any], args) -> None:
     metadata["ss_base_compute"] = base_compute
     if base_compute == "w8a8_jetfire" and getattr(args, "_jetfire_backend", None):
         metadata["ss_jetfire_backend"] = args._jetfire_backend
+        if getattr(args, "_jetfire_k128_names", None):
+            metadata["ss_jetfire_k128_projections"] = ",".join(args._jetfire_k128_names)
     if base_compute.strip().lower() in {"w8a16", "w8a8", "w8a16_convrot", "w8a8_convrot"}:
         metadata["ss_convrot_group_size"] = str(
             getattr(args, "convrot_group_size", 256)

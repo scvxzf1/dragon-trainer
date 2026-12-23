@@ -90,7 +90,7 @@ def _feed_forward(self, x):
             from library.quantization.jetfire_fused_wiring import project
 
             payload = fused_swiglu_quantize_block_int8_2d(
-                x1, x3, scale_format=self._jetfire_scale_format, write_fp=self._jetfire_w2_fp,
+                x1, x3, scale_format=self._jetfire_w2_format, write_fp=self._jetfire_w2_fp,
             )
             return project(self.w2, payload)
         hidden = ops.fused_swiglu(x1, x3) if self._z_act else self._forward_silu_gating(x1, x3)

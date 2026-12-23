@@ -185,7 +185,7 @@ def test_sm86_quantizer_resources(compile_sm86, scale_format, layout):
     tiles = jetfire_triton._QUANT_TILES_PER_CTA
     constants = dict(
         ROW_TILES=tiles if transposed else 1, COL_TILES=1 if transposed else tiles,
-        IS_E8M0=scale_format == "e8m0", CHECK_FINITE=debug,
+        IS_E8M0=scale_format == "e8m0", CHECK_FINITE=debug, K128=False,
     )
     if not debug:
         constants["STRIDE_M" if transposed else "STRIDE_K"] = 1

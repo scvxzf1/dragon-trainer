@@ -12,6 +12,7 @@ from torch.utils.checkpoint import checkpoint
 from library.runtime.convrot.checks import is_dora_module
 
 from ._jetfire_cuda_ops import ensure_jetfire_cuda_loaded, is_jetfire_cuda_loaded
+from .jetfire_block_int8 import _K128
 from .jetfire_fused_nonlinear import (
     fused_gelu_quantize_block_int8_2d,
     fused_norm_mod_quantize_block_int8_2d,
@@ -86,6 +87,8 @@ def _resolve_adapters(module):
 def bind_jetfire_consumers(unet, *, scale_format: str = "e8m0") -> int:
     """Cache adapter chains on all Jetfire-patched projections for shared-input dispatch."""
     _scale_dtype(scale_format)
+    if scale_format == _K128:
+        raise ValueError("Use an explicit FFN down allowlist for Jetfire K128")
     bound = 0
     for module in unet.modules():
         standalone = type(module) is JetfireTritonLinear
@@ -231,11 +234,18 @@ def project_shared_input(modules: Sequence[nn.Module], x: torch.Tensor | tuple) 
 
 def _bind_group(owner, name, consumers, scale_format):
     modes = []
+    # Norm and shared-input groups retain the requested activation format. Only
+    # a single FFN down consumer may request a rectangular activation tile.
+    k128 = any(_consumer_scale_format(module) == _K128 for module in consumers)
+    if k128 and (len(consumers) != 1 or name not in {"down", "layer2", "w2", "out"}):
+        raise ValueError("Jetfire K128 requires a single FFN down consumer")
+    producer_format = _K128 if k128 else scale_format
+    setattr(owner, f"_jetfire_{name}_format", producer_format)
     for module in consumers:
         chain = _resolve_adapters(module)
         module._jetfire_adapters = chain
         module._jetfire_bound_forward = vars(module).get("forward")
-        module._jetfire_input_format = scale_format
+        module._jetfire_input_format = producer_format
         modes.append((chain is not None, chain is None or bool(chain)))
     supported = any(mode[0] for mode in modes)
     write_fp = any(mode[1] for mode in modes)
@@ -331,7 +341,7 @@ def anima_mlp(module, value):
         if not getattr(module, "_jetfire_layer2_ok", False):
             return module.activation(hidden)
         return fused_gelu_quantize_block_int8_2d(
-            hidden, approximate=module.activation.approximate, scale_format=module._jetfire_scale_format,
+            hidden, approximate=module.activation.approximate, scale_format=module._jetfire_layer2_format,
             write_fp=module._jetfire_layer2_fp,
         )
 
@@ -362,7 +372,7 @@ def moss_ffn(block, x, scale, shift, dtype, sample_ids):
     del value
     if block._jetfire_down_ok:
         hidden = fused_situ_glu_quantize_block_int8_2d(
-            combined, scale_format=block._jetfire_scale_format, write_fp=block._jetfire_down_fp,
+            combined, scale_format=block._jetfire_down_format, write_fp=block._jetfire_down_fp,
         )
     elif situ_fusion_enabled():
         hidden = fused_situ_glu(combined)
@@ -395,6 +405,6 @@ def krea_mlp_chunk(module, hidden, norm_args, dtype):
     if not getattr(module, "_jetfire_down_ok", False):
         return module.down(F.silu(gate) * up)
     result = fused_swiglu_quantize_block_int8_2d(
-        gate, up, scale_format=module._jetfire_scale_format, write_fp=module._jetfire_down_fp,
+        gate, up, scale_format=module._jetfire_down_format, write_fp=module._jetfire_down_fp,
     )
     return project(module.down, result)

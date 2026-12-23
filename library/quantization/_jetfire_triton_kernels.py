@@ -11,9 +11,12 @@ def _inverse_e8m0(encoded):
 
 
 @triton.jit
-def _scale_tiles(tile, IS_E8M0: tl.constexpr, CHECK_FINITE: tl.constexpr):
+def _scale_tiles(tile, IS_E8M0: tl.constexpr, CHECK_FINITE: tl.constexpr, K128: tl.constexpr = False):
     abs_bits = tile.to(tl.uint32, bitcast=True) & 0x7FFFFFFF
     max_bits = tl.max(tl.max(abs_bits, 3), 1)
+    if K128:
+        tl.static_assert(tile.shape[2] == 4)
+        max_bits = tl.broadcast_to(tl.max(max_bits, 1)[:, None], max_bits.shape)
     if CHECK_FINITE:
         tl.device_assert(max_bits < 0x7F800000, "Jetfire input must be finite")
     raw = tl.div_rn(max_bits.to(tl.float32, bitcast=True), 127.0)
@@ -51,7 +54,7 @@ def _store_tiles(Q, S, rounded, stored, M, K_TILES, start_m, start_k, ROW_TILES:
 def _quantize_block_int8_2d_kernel(
     X, Q, S, M, K, STRIDE_M, STRIDE_K, K_TILES,
     ROW_TILES: tl.constexpr, COL_TILES: tl.constexpr, IS_E8M0: tl.constexpr, CHECK_FINITE: tl.constexpr = False,
-    SEED: tl.uint64 = 0, STOCHASTIC: tl.constexpr = False,
+    SEED: tl.uint64 = 0, STOCHASTIC: tl.constexpr = False, K128: tl.constexpr = False,
 ):
     start_m, start_k = tl.program_id(0) * ROW_TILES, tl.program_id(1) * COL_TILES
     rows = start_m * 32 + tl.arange(0, ROW_TILES * 32)
@@ -60,7 +63,7 @@ def _quantize_block_int8_2d_kernel(
         X + rows[:, None] * STRIDE_M + cols[None, :] * STRIDE_K,
         (rows[:, None] < M) & (cols[None, :] < K), other=0,
     ).to(tl.float32).reshape((ROW_TILES, 32, COL_TILES, 32))
-    scaled, stored = _scale_tiles(tile, IS_E8M0, CHECK_FINITE)
+    scaled, stored = _scale_tiles(tile, IS_E8M0, CHECK_FINITE, K128)
     if STOCHASTIC:
         counter_stride = tl.num_programs(1).to(tl.uint64) * (COL_TILES * 32)
         offsets = rows[:, None].to(tl.uint64) * counter_stride + cols[None, :].to(tl.uint64)
