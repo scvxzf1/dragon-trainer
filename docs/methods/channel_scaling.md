@@ -47,7 +47,7 @@ python bench/energy_equalization/calibrate_channel_stats.py \
 
 Set `channel_scaling_alpha = 0` to use layer scaling or whitening alone. Layer scaling requires a dense base. See the [five-family calibration and export contracts](../findings/energy_eq_multi_family_20261225.md).
 
-With positive `lora_grad_spectral_beta`, the gradient hook defaults to batched Gram eigendecomposition (`eigh`). Set `DRAGON_ENERGY_EQ_WHITEN_BACKEND=ns` for seven Newton-Schulz steps. Both `eigh` and `ns` fall back to thin SVD for unreliable polar factors. For direct thin SVD, use `svd` per matrix or `batched_svd` to process same-shape gradients in memory-bounded chunks. See the [CPU comparisons and GPU retest procedure](../findings/energy_eq_fast_whitening_20261225.md).
+With positive `lora_grad_spectral_beta`, the gradient hook defaults to batched FP32 Gram eigendecomposition (`eigh`). Set `DRAGON_ENERGY_EQ_WHITEN_BACKEND=eigh_fp64` to run the Gram eigendecomposition and polar multiply in FP64 (`rel_tol=1e-11`, CUDA/CPU only; recommended for Anima, MOSS-Image, and Z-Image, where SM86 whitening runs `1.44×–2.75×` faster with far fewer SVD fallbacks; Krea-2's 16k-wide MLPs stay faster on default FP32 `eigh` on consumer SM86). Set `DRAGON_ENERGY_EQ_WHITEN_BACKEND=ns` for seven Newton-Schulz steps. `eigh`, `eigh_fp64`, and `ns` fall back to thin SVD for unreliable polar factors. For direct thin SVD, use `svd` per matrix or `batched_svd` to process same-shape gradients in memory-bounded chunks. See the [CPU comparisons and GPU retest procedure](../findings/energy_eq_fast_whitening_20261225.md).
 
 ## Legacy mechanism
 

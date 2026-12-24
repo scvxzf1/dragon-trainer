@@ -551,6 +551,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     device = torch.device(args.device)
     dtype = _DTYPE_MAP[args.dtype]
     if device.type == "cuda":
+        torch.cuda.set_device(device)
         torch.cuda.reset_peak_memory_stats(device)
 
     load_device = torch.device("cpu") if args.cpu_offload_blocks else device

@@ -1,6 +1,6 @@
 # Track H · LoRA 谱梯度白化的批量极分解
 
-状态：CPU 单测与微基准通过，SM86 Anima 28 层五臂实测通过（默认 `eigh` 白化子阶段较逐层 SVD 加速 `3.01×`，整步缩短 `413.53 ms`）。
+状态：CPU 单测与微基准通过；五族 SM86 实测完成（默认保持 FP32 `eigh`；新增 opt-in `eigh_fp64` 在 Anima 上白化加速 `2.75×` / 整步 `-175 ms`，在 Z-Image / MOSS / Qwen 2.1 上降至 `0.00%` SVD 回退，Krea-2 大宽矩阵在 SM86 FP64 下较慢故默认维持 `eigh`）。
 2026-12-24（纽约），`codex/wave3-fast-whitening`，基线 `5fee2585`。L1 单算子、L2 五族小模型训练钩子、L3 单线程 CPU 微基准。
 
 [Track F 记录](moss_anima_energy_equalization_20261211.md)中，Anima 的 Eq 相对 Layer 每步多 514.83 ms，首步记录到 392 次 FP32 薄 SVD。本次只测白化钩子，默认选 Gram-`eigh`。两种批量方案的计时范围重叠，`eigh` 在中等条件数下更接近 SVD，较少依赖回退。
@@ -104,3 +104,40 @@ done
 - **数值一致性**：`anima_eigh` vs `anima_batched_svd` 的 12 步 `max|Δloss| = 1.006e-4`（末步 `7.883e-6`）；`moss_eigh` vs `moss_batched_svd` 的 8 步 `max|Δloss| = 1.189e-4`（末步 `1.901e-5`）。四份 `probe.safetensors` 全部 0 非有限张量、Anima `280/280` 与 MOSS `168/168` `lora_up` 非零（注：Anima 通用探针未按融合 `qkv_proj`/`kv_proj` 拆键映射且 Anima checkpoint 默认不写 `ss_model_family`，退出码为 1 但训练、保存与独立权重校验均完整通过）。
 - **保持 `eigh` 为默认后端**：低回退率 MOSS 42L 上 `eigh` 白化子阶段比 `batched_svd` 快 **`5.37×`**（`41.07` vs `220.50 ms`，整步快 `189.08 ms`）；即便在 `79.29%` 极端回退率的 Anima 28L 上，`eigh` 的白化子阶段（`221.04 ms`）仍快于 `batched_svd`（`239.87 ms`），整步时间窗口基本重叠。`batched_svd` 保留为显式环境变量对比选项，不作为默认。
 - CPU 单线程微基准（Intel Xeon E5-2686 v4，合成 392 矩阵，6 轮中位）：`eigh 219.34 ms`、`ns 221.41 ms`、`legacy 635.32 ms`、`batched_svd 663.94 ms`（`rel_L2=0`）、`svd 686.50 ms`。
+
+## Anima 回退根因诊断与 `eigh_fp64` 五族 SM86 实测（Wave 6 Track O / P）
+
+2026-12-25（UTC+8），分支 `codex/integration-wave6`，物理卡 0（SM86，20480 MiB，UUID `GPU-9bbe681a-4cef-322d-bac9-bc67f2dc0b8e`）。证据根 `output/runs/wave6-anima-fallback-diag/`、`output/runs/wave6-eigh-fp64-ab/`、`output/runs/wave6-track-p-gpu/`（gitignore）。
+
+### 1. 放宽 FP32 Gram 阈值不安全（Anima 12 步分层诊断）
+
+Gram 矩阵平方了条件数，在 Anima 第 2/6/10 步共 `1176` 个真实梯度矩阵上对比 exact `_svd_polar`：
+
+| FP32 阈值 (`λ_min/λ_max`) | 通过比例 | `max_rel_err` | `p99_rel_err` |
+| --- | ---: | ---: | ---: |
+| `> 1e-4`（现默认） | 17.01% (`200/1176`) | `1.304e-3` | `7.884e-4` |
+| `> 1e-5` | 42.09% (`495/1176`) | `1.144e-2` | `6.865e-3` |
+| `> 1e-6` | 59.78% (`703/1176`) | `8.550e-2` | `6.499e-2` |
+| `> 1e-7` | 70.07% (`824/1176`) | `3.375e-1` | `1.732e-1` |
+| **FP64 `> 1e-11`** | **83.33% (`980/1176`)** | **`1.441e-4`** | — |
+
+分层检查表明：Anima 14 个参数组中有 10 组在 FP64 `eigh` 下回退率为 **`0.0%`**，`cross_out.down` 由 `100.0%` 降至 `7.1%`；仅 `cross_kv.{down,up}`（`90.5% / 69.0%`）与 `cross_out.up`（`65.5%`）存在真实秩亏或近零特征值，继续交由 `_svd_polar` 处理。第 6 步真实梯度块（13 chunks / 392 矩阵）单独计时：`eigh_1e4 209.53 ms`、`eigh_1e5 142.69 ms`、`eigh_1e6 102.94 ms`、`eigh_fp64_1e12 66.87 ms`、`batched_svd 208.91 ms`。
+
+### 2. 五族生产训练端到端对比（`eigh` FP32 vs opt-in `eigh_fp64`）
+
+`DRAGON_ENERGY_EQ_WHITEN_BACKEND=eigh_fp64`（`rel_tol=1e-11`，Gram 与 `matrix @ inverse64` 全程 FP64，CPU 验证 `logspace(0, -3)` 与 FP64 SVD 误差仅 `7.45e-9`，MPS 显式报错拒绝）。端到端 SM86 实测：
+
+| 模型族 | `eigh` (FP32) 白化 ms | `eigh` 回退率 | `eigh_fp64` 白化 ms | `eigh_fp64` 回退率 | `eigh_fp64` 整步 ms | 结论 |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| Anima 28L (12 步) | 225.12 | 79.21% (`3726/4704`) | **81.86** (**`2.75×` 快**) | **15.54%** (`731/4704`) | **932.00**（vs `1107.00`，`-175 ms`） | FP64 完胜，显存 `+0.00 MiB`，`max|Δloss|=1.370e-4` |
+| MOSS 42L (8 步) | 39.73 | 6.92% (`186/2688`) | **27.65** (**`1.44×` 快**) | **0.00%** (`0/2688`) | **2674.50**（vs `2712.50`，`-38 ms`） | FP64 完胜，显存 `-2.0 MiB`，`max|Δloss|=1.947e-4` |
+| Z-Image 30L (8 步)¹ | 59.45 | 16.08% (`350/2176`) | **32.02** (**`1.86×` 快**) | **0.00%** (`0/2176`) | 2947.50（含校准） | FP64 完胜，0 回退 |
+| Qwen 2.1 32L (8 步)¹ | 33.11 | 6.98% (`143/2048`) | **32.19** (`1.03×` 快) | **0.00%** (`0/2048`) | 3126.50（含校准） | FP64 持平略快，0 回退 |
+| Krea-2 28L (8 步)¹ | **76.11** | **0.83%** (`26/3136`) | 151.98 (`2.00×` 慢) | **0.00%** (`0/3136`) | 9903.00（含 2 次 ~11s 抖动） | **SM86 下 FP32 更快** |
+
+¹ 三族 `eigh` 基线取自 Wave 5 Track M2（`channel_scaling_alpha=0.0`），`eigh_fp64` 取自 Wave 6 Track P（启用 `calibrate_channel_stats.py` 生成的 RMS 校准三元联合均衡，`channel_scaling_alpha=1.0`）。
+
+### 3. 默认后端决策与后续高 ROI 方向
+
+- **默认维持 `eigh`（FP32）**：Krea-2 的 MLP 矩阵宽达 `16384`，在消费级 SM86（FP64 吞吐为 FP32 的 1/64）上全量 FP64 `bmm` 反而比 FP32 `eigh` 慢一倍（`151.98` vs `76.11 ms`），而其回退率本就仅 `0.83%`。Anima / MOSS / Z-Image 用户可显式设置 `DRAGON_ENERGY_EQ_WHITEN_BACKEND=eigh_fp64` 获取 `1.44×–2.75×` 白化加速与更低精度误差。
+- **后续方向**：分级回退（FP32 `eigh` → 仅对未过 `1e-4` 门限的子批升 FP64 `eigh` → 仍未过再退 FP32 `svd`），有望同时取得 Krea-2 的 `~76 ms` 与 Anima 的 `~82 ms`。

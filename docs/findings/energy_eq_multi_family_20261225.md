@@ -1,6 +1,6 @@
 # 五族 plain DiT LoRA 能量均衡与权重折叠
 
-状态：五族稠密底模通过 L1 CPU 验证；五族均完成 SM86 生产短训冒烟（MOSS-Image 含 RMS 校准三元联合均衡，Z-Image / Qwen 2.1 / Krea-2 为无校准层均衡+白化）；该三族的校准三元联合均衡与五族多种子长训画质待验收。
+状态：五族稠密底模通过 L1 CPU 验证；**五族全部完成 SM86 生产短训冒烟**（含 Anima 与 MOSS / Z-Image / Qwen 2.1 / Krea-2 真实 RMS 校准三元联合均衡）；五族多种子 400+ 步长训画质与 CMMD 评估待验收。
 
 Track G，基线 `codex/integration-wave1@118d5107`，分支 `codex/wave2-energy-eq-xfam`。验证日期为 2026-12-24（美国东部时间），报告文件按 UTC 日期 20261225 命名。
 
@@ -127,6 +127,30 @@ timeout 60 "$PY" -m pytest tests/test_documentation_integrity.py -q --tb=short
 - ¹ `krea2_eq` 已完整完成 `8/8` 有效更新、checkpoint 保存与 `audit.json` 输出（`mismatch=[]`、`nonfinite=[]`、`zeros=[]`），仅在脚本结束后进程退出收尾阶段触发 `timeout 240`（`exit=124`），GPU 已完全释放回空闲 `53 MiB / 0%`。
 - **五族 SM86 总结**：至此 `anima`、`moss_image`、`z_image`、`qwen_image_2_1`、`krea2_raw` 全部完成 SM86 真实 `train.py` 短训与导出折叠验证。除 Anima 真实梯度回退率异常偏高（`79.3%`，白化 `217–221 ms`）外，其余四族在默认 `eigh` 后端下的白化开销仅 `33–76 ms`，总步时增量 **`+1.39%` 至 `+3.17%`**，显存峰值几乎零增长。
 
+## SM86 校准 CLI 与三元联合均衡冒烟：Z-Image / Qwen 2.1 / Krea-2（Wave 6 Track N / P）
+
+2026-12-25（UTC+8），分支 `codex/integration-wave6`，物理卡 0（SM86，20480 MiB，UUID `GPU-9bbe681a-4cef-322d-bac9-bc67f2dc0b8e`）。使用新增五族通用校准 CLI `bench/energy_equalization/calibrate_channel_stats.py`（只读预处理缓存与 DiT，绝不加载 TE/VAE；对超显存底模支持 `--cpu-offload-blocks` 逐块流式卸载）生成三族 RMS 统计 safetensors。证据根 `output/runs/wave6-track-p-gpu/`（gitignore）。
+
+### 1. RMS 统计校准（全部 `exit=0`）
+
+| 模型族 | `--cpu-offload-blocks` | 样本 × sigma | 键数 | `min / median / max` | 峰值 A / R (MiB) | 耗时 (s) | SHA12 |
+| --- | :---: | :---: | ---: | --- | ---: | ---: | --- |
+| `z_image` | 否 | `4 × 3` | 136 | `6.27e-10 / 0.294 / 2166.28` | 12352.78 / 13292.0 | 22.62 | `7a2173961291` |
+| `qwen_image_2_1` | 是 | `2 × 3` | 128 | `1.25e-3 / 0.343 / 18.34` | **1294.10 / 1526.0** | 81.81 | `a949ecb46750` |
+| `krea2_raw` | 是 | `2 × 3` | 196 | `2.46e-7 / 0.276 / 588.33` | **2883.34 / 3178.0** | 152.49 | `63e9ee7fb46f` |
+
+注：Z-Image 校准统计存在 `~3.5e12` 动态范围，进一步验证 `lora_safe_channel_scaling` 相对下限 `max(0.25*median, 1e-6)` 与单位 RMS 归一的必要性。
+
+### 2. 三族 8 步三元联合均衡冒烟（`channel_scaling_alpha=1.0`, `wfrob=0.5`, `beta=0.25`, `eigh_fp64`）
+
+| 臂 | 退出码 | 中位步时 ms (4–8) | 白化子阶段中位 ms | SVD 回退 | 峰值 A / R (MiB) | 平均 / 末步 loss | 导出检查 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `z_image_triple_fp64` | 0 | 2947.50 | **32.02** | **0 / 2176 (0.00%)** | 14302.95 / 14492.0 | 0.436095 / 0.281550 | `408 keys, 136 up, 0 zeros/nonfinite, ss_model_family="z_image"` |
+| `qwen21_triple_fp64` | 0 | 3126.50 | **32.19** | **0 / 2048 (0.00%)** | 9647.80 / 9874.0 | 0.382231 / 0.344210 | `384 keys, 128 up, 0 zeros/nonfinite, ss_model_family="qwen_image_2_1"` |
+| `krea2_triple_fp64` | 0 | 9903.00¹ | 151.98 | **0 / 3136 (0.00%)** | 12656.86 / 12994.0 | 0.151532 / 0.194931 | `588 keys, 196 up, 0 zeros/nonfinite, ss_model_family="krea2_raw"` |
+
+¹ `krea2_triple_fp64` 第 4–8 步原始毫秒为 `[10944, 11185, 8862, 8585]`（含两次 ~11s 抖动），白化耗时升高源自 SM86 FP64 吞吐限制与 `16384` 宽 MLP 矩阵，详见 [快速白化实验](energy_eq_fast_whitening_20261225.md)。
+
 ## 待 GPU 验收
 
-Krea-2 / Z-Image / Qwen 2.1 的 `lora_channel_stats_path` 校准三元联合均衡、以及五族多种子 400+ 步长训画质与 CMMD 评估仍待后续验证。
+五族均已完成带校准或层均衡+白化的 SM86 生产短训闭环；后续待验收项为五族多种子 400+ 步长训画质与 CMMD 评估。

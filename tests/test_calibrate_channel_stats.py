@@ -281,4 +281,3 @@ def test_enable_sequential_block_offload_hooks_cleanup() -> None:
     _ = model.layers[0].proj.q(x)
     for handle in handles:
         handle.remove()
-
