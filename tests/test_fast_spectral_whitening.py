@@ -12,8 +12,8 @@ def _default_backend(monkeypatch):
     monkeypatch.delenv("DRAGON_ENERGY_EQ_WHITEN_BACKEND", raising=False)
 
 
-def _reference(grad, beta):
-    matrix = grad.float()
+def _reference(grad, beta, *, double: bool = False):
+    matrix = grad.double() if double else grad.float()
     u, _, vh = torch.linalg.svd(matrix, full_matrices=False)
     polar = u @ vh
     polar = polar * (matrix.norm() / polar.norm().clamp_min(1e-12))
@@ -70,7 +70,7 @@ def test_only_unsafe_spectra_need_svd(monkeypatch, backend, rank, tall):
     if tall:
         matrices = [g.T.contiguous() for g in matrices]
     loras = [_lora(a, b) for a, b in zip(matrices[::2], matrices[1::2], strict=True)]
-    expected = [_reference(g, 0.35) for g in matrices]
+    expected = [_reference(g, 0.35, double=(backend == "eigh_fp64")) for g in matrices]
     calls = []
     svd = torch.linalg.svd
 
