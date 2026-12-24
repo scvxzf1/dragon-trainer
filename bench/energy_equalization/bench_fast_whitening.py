@@ -57,7 +57,7 @@ def _benchmark():
     grads = [p.weight.grad for layer in loras for p in (layer.lora_down, layer.lora_up)]
     inputs = [g.clone() for g in grads]
     print(f"{len(grads)} FP32 grads, {sum(g.numel() for g in grads)} elements, beta=0.35")
-    arms = ["legacy", "eigh", "ns"]
+    arms = ["legacy", "eigh", "ns", "svd", "batched_svd"]
     times = {arm: [] for arm in arms}
     for repeat in range(7):
         # Warm up once, then rotate order across six timed repetitions.
@@ -112,11 +112,11 @@ def _compare_spectra():
             for inverse in (eigh, ns):
                 polar = matrices @ inverse if tall else inverse @ matrices
                 results.append(polar * (matrices.norm(dim=(1, 2)) / polar.norm(dim=(1, 2)))[:, None, None])
-            results.extend(eq._whiten_batch(matrices, 1.0, arm) for arm in ("eigh", "ns"))
+            results.extend(eq._whiten_batch(matrices, 1.0, arm) for arm in ("eigh", "ns", "batched_svd"))
             relative = (torch.stack(results) - ref).norm(dim=(-2, -1)) / ref.norm(dim=(-2, -1))
             for label, row in zip(cases, relative.T, strict=True):
                 errors[label] = torch.maximum(errors.get(label, row), row)
-    print("beta=1 max rel_l2: raw-eigh raw-ns guarded-eigh guarded-ns")
+    print("beta=1 max rel_l2: raw-eigh raw-ns guarded-eigh guarded-ns batched_svd")
     for label, row in errors.items():
         print(label, *(f"{value:.3e}" for value in row))
 

@@ -89,7 +89,7 @@ def test_only_unsafe_spectra_need_svd(monkeypatch, backend, rank, tall):
             torch.testing.assert_close(torch.linalg.cond(result), torch.linalg.cond(ref), rtol=1e-5, atol=1e-5)
 
 
-@pytest.mark.parametrize("backend", ["eigh", "ns", "svd"])
+@pytest.mark.parametrize("backend", ["eigh", "ns", "svd", "batched_svd"])
 def test_nonfinite_isolation_extreme_scales_and_empty(monkeypatch, backend):
     monkeypatch.setenv(eq._WHITEN_BACKEND_ENV, backend)
     base = torch.tensor([[1.0, 0.5, 0.0], [0.0, 0.125, 0.25]])
@@ -112,6 +112,62 @@ def test_nonfinite_isolation_extreme_scales_and_empty(monkeypatch, backend):
     large = torch.tensor([[60000, 60000, 0], [0, 0, 60000]], dtype=torch.float16)
     assert torch.equal(eq.apply_spectral_grad_whitening(large, 1.0), large)
     assert eq.apply_spectral_grad_whitening(torch.empty(0, 3), 0.35).shape == (0, 3)
+
+
+@pytest.fixture
+def svd_shapes(monkeypatch):
+    shapes = []
+    svd_polar = eq._svd_polar
+
+    def record_svd(matrix):
+        shapes.append(matrix.shape)
+        return svd_polar(matrix)
+
+    def reject_gram(*args, **kwargs):
+        pytest.fail("Direct SVD must bypass the Gram path")
+
+    monkeypatch.setattr(eq, "_svd_polar", record_svd)
+    for name in ("_batched_polar", "_eigh_inv_sqrt", "_ns_inv_sqrt"):
+        monkeypatch.setattr(eq, name, reject_gram)
+    return shapes
+
+
+@pytest.mark.parametrize("beta", [0.35, 1.0])
+def test_batched_svd_chunks_match_per_matrix_svd(monkeypatch, svd_shapes, beta):
+    base = torch.randn(4, 17, generator=torch.Generator().manual_seed(42))
+    rank_one = base[:, :1] @ base[:1, :]
+    inputs = [base, rank_one, torch.zeros_like(base), base * 1e-20, base * 1e20]
+    for value in (torch.nan, torch.inf, -torch.inf):
+        invalid = base.clone()
+        invalid[0, 0] = value
+        inputs.append(invalid)
+    loras = [_lora(g, g.T.contiguous()) for g in inputs]
+    grads = [p.weight.grad for lora in loras for p in (lora.lora_down, lora.lora_up)]
+    monkeypatch.setenv(eq._WHITEN_BACKEND_ENV, "svd")
+    expected = [eq.apply_spectral_grad_whitening(g, beta) for g in grads]
+    assert svd_shapes == [g.shape for g in grads]
+    svd_shapes.clear()
+
+    # Three matrices per chunk, with a two-matrix tail in each orientation.
+    monkeypatch.setattr(eq, "_WHITEN_CPU_BATCH_BYTES", 3 * 8 * 4 * base.numel())
+    monkeypatch.setenv(eq._WHITEN_BACKEND_ENV, "batched_svd")
+    eq.whiten_lora_gradients(loras, beta)
+    assert Counter(svd_shapes) == Counter(
+        (size, *shape) for shape in (base.shape, base.T.shape) for size in (3, 3, 2)
+    )
+    for grad, ref in zip(grads, expected, strict=True):
+        torch.testing.assert_close(grad, ref, rtol=1e-5, atol=0, equal_nan=True)
+
+
+def test_batched_svd_single_matrix(monkeypatch, svd_shapes):
+    monkeypatch.setenv(eq._WHITEN_BACKEND_ENV, "batched_svd")
+    grad = torch.randn(8, 65, generator=torch.Generator().manual_seed(19)).T
+    original = grad.clone()
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        result = eq.apply_spectral_grad_whitening(grad, 0.35)
+    assert svd_shapes == [(1, *grad.shape)]
+    assert torch.equal(grad, original)
+    torch.testing.assert_close(result, _reference(original, 0.35))
 
 
 def test_mixed_projection_groups_chunk_and_copy_back(monkeypatch):
@@ -161,7 +217,7 @@ def test_disabled_identity_and_explicit_svd(monkeypatch):
     assert eq.apply_spectral_grad_whitening(grad, 0) is grad
     eq.whiten_lora_gradients([lora], 0)
     assert grad._version == version
-    with pytest.raises(ValueError, match=eq._WHITEN_BACKEND_ENV):
+    with pytest.raises(ValueError, match=rf"{eq._WHITEN_BACKEND_ENV}.*batched_svd"):
         eq.whiten_lora_gradients([lora], 0.35)
     monkeypatch.setenv(eq._WHITEN_BACKEND_ENV, "svd")
     expected = _reference(grad, 0.35)

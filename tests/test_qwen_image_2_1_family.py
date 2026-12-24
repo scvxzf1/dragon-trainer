@@ -24,7 +24,7 @@ def test_registry_isolated_cache_and_supported_adapters() -> None:
     assert spec.plain_lora_only
     assert spec.supported_attention_modes == frozenset({"torch", "sdpa", "flash"})
     assert spec.flash_runtime_dtypes == frozenset({"bf16"})
-    assert spec.supported_inference_modes == frozenset({"single"})
+    assert spec.supported_inference_modes == frozenset({"single", "batch"})
     assert spec.supported_inference_samplers == frozenset({"euler"})
 
 
