@@ -25,6 +25,7 @@ from web.services.config.preflight_runtime import (
     _normalize_path_pattern,
     _positive_int_or_none,
     _resolve_project_path,
+    resolve_output_root,
 )
 
 def _inspect_network_weight(
@@ -62,6 +63,7 @@ def _inspect_network_weight_impl(
         methods_subdir=methods_subdir,
         cfg=cfg,
         root=ROOT,
+        output_root=resolve_output_root(),
     )
 
 @dataclass(frozen=True)
@@ -534,7 +536,9 @@ def _check_network_weights(
         add("error", "network_weights", f"热启动权重不可用：{exc}", _resolve_project_path(raw))
         return
 
-    weight_path = _resolve_project_path(str(info.get("abs_path") or raw))
+    # The inspector already resolved this filename. Expanding variables again can change it.
+    abs_path = info.get("abs_path")
+    weight_path = Path(abs_path) if abs_path else _resolve_project_path(raw)
     if not info.get("compatible", False):
         message = str(info.get("message") or "当前训练配置与 network_weights 不兼容")
         add("error", "network_weights", message, weight_path)
