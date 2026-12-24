@@ -263,6 +263,26 @@ def test_anima_mlp_scope_jetfire_keeps_self_and_cross_norm_fusion(monkeypatch):
         torch.testing.assert_close(got, want, atol=2e-5, rtol=2e-5)
 
 
+@pytest.mark.parametrize("options,swap,selective", [
+    ({"fused_nonlinear": False}, 0, "off"),
+    ({"stochastic_rounding": True}, 0, "off"),
+    ({"backward_scale_format": "e8m0"}, 0, "off"),
+    ({"mode": "forward_int8_backward_bf16"}, 0, "off"),
+    ({}, 1, "off"),
+    ({}, 0, "every_other"),
+])
+def test_anima_down_checkpoint_requires_resident_bidirectional_fusion(options, swap, selective):
+    block = AnimaBlock(32, 32, 2).requires_grad_(False)
+    block.enable_gradient_checkpointing()
+    network = _attach_lora((block.mlp.layer2,))
+    root = nn.Module()
+    root.blocks = nn.ModuleList([block])
+    root.blocks_to_swap = swap
+    root.selective_checkpoint = selective
+    apply_jetfire_to_training_model(root, network, **({"fused_nonlinear": True} | options))
+    assert not getattr(block, "_jetfire_down_checkpoint", False)
+
+
 def test_anima_40_block_compat_allows_jetfire_and_rejects_convrot():
     layout = AnimaCheckpointLayout(
         arch="anima-2048-40",
