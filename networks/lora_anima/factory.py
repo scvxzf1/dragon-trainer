@@ -24,6 +24,7 @@ from networks import (
 )
 from networks.attn_fuse import refuse_qkv_state_dict
 from networks.lora_anima.config import LoRANetworkCfg
+from networks.lora_anima.energy_eq import EnergyEq, compute_safe_channel_scales
 from networks.lora_anima.loading import (
     _rename_dora_scale_for_load,
     _stack_chimera_lora_ups,
@@ -45,10 +46,11 @@ _CHANNEL_STATS_PATH = (
 
 def _load_channel_scales(
     kwargs: Dict[str, object],
+    energy_eq: Optional[EnergyEq] = None,
 ) -> Optional[Dict[str, torch.Tensor]]:
     """Load per-channel input pre-scaling stats, gated on ``channel_scaling_alpha``.
 
-    SmoothQuant-style. ``channel_scaling_alpha`` is the sole user knob:
+    SmoothQuant-style, with opt-in dead-channel protection:
     0.0 (default) disables; 0.5 = sqrt balance; 1.0 fully flattens. The
     calibration file is vendored at ``networks/calibration/channel_stats.safetensors``;
     regenerate it with ``bench/channel_stats/analyze_lora_input_channels.py``.
@@ -58,6 +60,9 @@ def _load_channel_scales(
     channel_scaling_alpha = float(raw_alpha) if raw_alpha is not None else 0.0
     if channel_scaling_alpha == 0.0:
         return None
+    if not 0 < channel_scaling_alpha < float("inf"):
+        raise ValueError("channel_scaling_alpha must be finite and non-negative")
+    energy_eq = energy_eq or EnergyEq.from_kwargs(kwargs)
 
     if not _CHANNEL_STATS_PATH.is_file():
         raise FileNotFoundError(
@@ -70,12 +75,17 @@ def _load_channel_scales(
 
     raw_stats = _load_channel_stats_file(str(_CHANNEL_STATS_PATH))
     out: Dict[str, torch.Tensor] = {}
-    for _lora_name, _mean_abs in raw_stats.items():
-        _s = _mean_abs.float().clamp_min(1e-6).pow(channel_scaling_alpha)
-        _s = _s / _s.mean().clamp_min(1e-12)
-        out[_lora_name] = _s
+    for name, mean_abs in raw_stats.items():
+        if energy_eq.safe_channel_scaling:
+            out[name] = compute_safe_channel_scales(mean_abs, channel_scaling_alpha)
+        else:
+            # Preserve existing presets and exact legacy resume behavior.
+            scale = mean_abs.float().clamp_min(1e-6).pow(channel_scaling_alpha)
+            out[name] = scale / scale.mean().clamp_min(1e-12)
+            if not torch.isfinite(out[name]).all() or (out[name] <= 0).any():
+                raise ValueError(f"Invalid channel scale for {name}")
     logger.info(
-        f"channel_scaling: alpha={channel_scaling_alpha}, "
+        f"channel_scaling: alpha={channel_scaling_alpha}, safe={energy_eq.safe_channel_scaling}, "
         f"stats={_CHANNEL_STATS_PATH.name} ({len(out)} calibrated modules)"
     )
     return out
@@ -337,7 +347,8 @@ def create_network(
             "set lora_fp32_compute=true only for fp16/V100 quality fallback)"
         )
 
-    channel_scales_dict = _load_channel_scales(kwargs)
+    energy_eq = EnergyEq.from_kwargs(kwargs)
+    channel_scales_dict = _load_channel_scales(kwargs, energy_eq)
 
     cfg = LoRANetworkCfg.from_kwargs(
         kwargs,
@@ -346,8 +357,8 @@ def create_network(
         neuron_dropout=neuron_dropout,
         module_class=spec.module_class,
         channel_scales_dict=channel_scales_dict,
+        energy_eq=energy_eq,
     )
-
     if cfg.router_lr_scale != 1.0:
         logger.info(
             f"HydraLoRA router LR scale: {cfg.router_lr_scale}x unet_lr (applies to .router.* params — σ features live in router.weight columns)"
@@ -547,6 +558,8 @@ def create_network_from_weights(
     model_family: Optional[str] = None,
     **kwargs,
 ):
+    if not for_inference and EnergyEq.from_kwargs(kwargs).safe_channel_scaling:
+        raise ValueError("Energy equalization requires explicit ranks (disable dim_from_weights)")
     # Metadata flows independently of the tensor-loading path. ``load_file()``
     # discards safetensors ``__metadata__``, so a caller that pre-loads tensors
     # (e.g. to filter to ``lora_unet_*``) and passes ``weights_sd=`` would

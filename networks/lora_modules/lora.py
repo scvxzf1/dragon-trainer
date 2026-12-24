@@ -29,6 +29,7 @@ class LoRAModule(BaseLoRAModule):
         module_dropout=None,
         channel_scale=None,
         down_init="kaiming",
+        channel_inv_scale=None,
     ):
         """if alpha == 0 or None, alpha is rank (no scaling)."""
         super().__init__(
@@ -70,7 +71,17 @@ class LoRAModule(BaseLoRAModule):
                 f"down_init={down_init!r}: expected 'kaiming' or 'weight_svd'."
             )
 
-        self._register_channel_scale(self.lora_down.weight.data, channel_scale)
+        if channel_inv_scale is None:
+            self._register_channel_scale(self.lora_down.weight.data, channel_scale)
+        else:
+            # The safe A/B arm initializes A on normalized inputs. Absorbing
+            # the reciprocal into A would also renormalize it by its mean.
+            if channel_scale is not None or not isinstance(self.lora_down, torch.nn.Linear):
+                raise ValueError("channel_inv_scale requires a Linear without channel_scale")
+            if channel_inv_scale.shape != (in_dim,):
+                raise ValueError(f"Invalid channel_inv_scale shape for {lora_name}")
+            self.register_buffer("inv_scale", channel_inv_scale.to(self.lora_down.weight.device))
+            self._has_channel_scale = True
 
         # Deprecated compatibility knob. The training forward now uses the
         # shared compute-dtype scaffold; setting this flag no longer changes

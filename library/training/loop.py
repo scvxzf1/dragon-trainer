@@ -1334,6 +1334,12 @@ def _run_microbatch(
                 )
                 raise
 
+        # Transform the reduced accumulation once, before the guard caches
+        # the norm used for clipping. GradScaler still owns FP16 overflows.
+        if accelerator.sync_gradients and loss_is_finite and not force_skip:
+            transform = getattr(net_unwrapped, "transform_optimizer_gradients", None)
+            if transform is not None:
+                transform()
         grad_finiteness = _guard_nonfinite_grads(accelerator, state, network, args)
         # No GradScaler means nothing else protects the update: drop it, but keep
         # the rest of the step accounting identical to a scaler-skipped step
