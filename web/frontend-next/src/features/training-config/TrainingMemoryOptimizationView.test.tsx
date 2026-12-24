@@ -107,9 +107,12 @@ it("renders linked 5-stage pipeline, nests active children, folds inactive optio
   expect(screen.getByRole("region", { name: "组合冲突提醒" })).toBeInTheDocument();
 });
 
-it("keeps Jetfire nonlinear selectable with Anima eager DiT auto and shows the tradeoff", async () => {
+it.each([
+  ["anima", "合并残差门控与后续归一化"],
+  ["z_image", "峰值 allocated 增加约 84.5 MiB"],
+])("keeps Jetfire nonlinear selectable with %s eager DiT auto and shows the tradeoff", async (model_family, tradeoff) => {
   const user = userEvent.setup();
-  renderMemoryView({ model_family: "anima", base_compute: "bf16", torch_compile: false, dit_triton_fusion: "auto" });
+  renderMemoryView({ model_family, base_compute: "bf16", torch_compile: false, dit_triton_fusion: "auto" });
   await user.selectOptions(screen.getByLabelText("底模计算路径"), "w8a8_jetfire");
   const fusion = screen.getByRole("switch", { name: /Jetfire 融合非线性/ });
   expect(fusion).not.toBeChecked();
@@ -118,7 +121,7 @@ it("keeps Jetfire nonlinear selectable with Anima eager DiT auto and shows the t
   await user.click(screen.getByRole("button", { name: /查看Jetfire 融合非线性/ }));
   const help = await screen.findByRole("dialog", { name: /Jetfire 融合非线性/ });
   expect(help).not.toHaveTextContent("切换到 Jetfire 时自动开启");
-  expect(help).toHaveTextContent("合并残差门控与后续归一化");
+  expect(help).toHaveTextContent(tradeoff);
 });
 
 it("enables fusion when selecting Jetfire but respects manual changes in both modes", async () => {

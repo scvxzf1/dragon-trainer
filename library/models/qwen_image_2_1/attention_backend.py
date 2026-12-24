@@ -126,15 +126,13 @@ class QwenImage21FlashAttnProcessor:
             hidden_states = self._attend(query, key, value, attention_mask, backend)
         else:
             prefix_len = segments[-1][1] if segments else 0
-            outputs = [
+            prefix_outputs = [
                 self._attend_prefix_segment(query, key, value, segment, key_valid)
                 for segment in segments
             ]
             target_mask = None if key_valid is None else key_valid[:, None, None, :]
-            outputs.append(
-                self._attend(query[:, prefix_len:], key, value, target_mask, self._flash_backend)
-            )
-            hidden_states = torch.cat(outputs, dim=1)
+            target = self._attend(query[:, prefix_len:], key, value, target_mask, self._flash_backend)
+            hidden_states = torch.cat((*prefix_outputs, target), dim=1)
 
         hidden_states = hidden_states[:, :seq_len_q]
         hidden_states = hidden_states.flatten(2, 3).type_as(query)
@@ -188,7 +186,7 @@ def _normalize_key_valid_mask(mask, *, batch: int, key_length: int, device) -> t
 
 @torch.compiler.disable(recursive=True)
 def _flash_varlen_attention(query, key, value, *, mask):
-    """Pack the actual valid K/V positions outside compiled checkpoint blocks."""
+    """Keep K/V packing eager because the boolean mask determines the packed length."""
     from networks import attention_dispatch
     if query.device.type != "cuda" or key.device != query.device or value.device != query.device:
         raise RuntimeError("Qwen Image 2.1 FlashAttention requires Q/K/V on the same CUDA device")

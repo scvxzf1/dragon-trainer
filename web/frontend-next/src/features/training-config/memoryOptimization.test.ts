@@ -65,16 +65,33 @@ it("offers Jetfire and offline-quant presets with accurate family-specific diffs
 });
 
 it.each([
-  ["anima", false, false], ["anima", true, true], ["krea2_raw", false, true],
-  ["z_image", false, true], ["moss_image", false, true], ["qwen_image_2_1", false, true],
-] as const)("aligns Jetfire preset and hint for DiT auto on %s (compile=%s)", (model_family, torch_compile, recommend) => {
-  const source = { model_family, torch_compile, dit_triton_fusion: "auto", base_compute: "bf16" };
+  ["anima", "auto", false, false], ["anima", "auto", true, true],
+  ["z_image", "auto", false, false], ["z_image", "off", false, true],
+  ["krea2_raw", "auto", false, true], ["moss_image", "auto", false, true], ["qwen_image_2_1", "auto", false, true],
+] as const)("aligns Jetfire preset and hint on %s with DiT %s (compile=%s)", (model_family, dit_triton_fusion, torch_compile, recommend) => {
+  const source = { model_family, torch_compile, dit_triton_fusion, base_compute: "bf16" };
   const draft = draftFromMerged(source, fieldsForConfig(source));
   const preset = memoryPresets(draft, "lora").find((item) => item.id === "jetfire-int8")!;
   expect(preset.reason).toBeUndefined();
   expect(preset.applied.jetfire_fused_nonlinear).toBe(recommend ? true : undefined);
   const hints = memoryRelationHints({ ...draft, base_compute: "jetfire" });
   expect(hints.compute.some((hint) => hint.targetKey === "jetfire_fused_nonlinear")).toBe(recommend);
+});
+
+it("preserves a saved Z-Image opt-in and later manual edits across preset undo", () => {
+  const source = {
+    model_family: "z_image", base_compute: "w8a8_jetfire", torch_compile: false, dit_triton_fusion: "auto",
+    jetfire_fused_nonlinear: true, jetfire_mode: "forward_int8_backward_bf16",
+  };
+  const baseline = draftFromMerged(source, fieldsForConfig(source));
+  expect(baseline.jetfire_fused_nonlinear).toBe(true);
+  const preset = memoryPresets(baseline, "lora").find((item) => item.id === "jetfire-int8")!;
+  expect(preset.values).not.toHaveProperty("jetfire_fused_nonlinear");
+  expect(preset.applied.jetfire_mode).toBe("bidirectional_int8");
+  const edited = { ...baseline, ...preset.applied, jetfire_fused_nonlinear: false };
+  expect(restorePreset(edited, { ...preset, before: baseline, baseline })).toEqual({
+    ...baseline, jetfire_fused_nonlinear: false,
+  });
 });
 
 it.each(["jetfire-int8", "offline-quant-safe"])("resets incompatible imported Qwen options for %s", (id) => {

@@ -70,6 +70,64 @@ def test_flash_routes_causal_text_to_native_and_image_to_varlen(monkeypatch) -> 
     torch.testing.assert_close(actual, expected)
 
 
+@pytest.mark.parametrize("segments", [
+    None,
+    [],
+    [(0, 3, True)],
+    [(0, 3, True), (3, 5, False), (5, 7, True)],
+], ids=["unsegmented", "target-only", "text", "edit"])
+def test_attend_prepared_single_graph_matches_original(monkeypatch, segments):
+    def cpu_attend(query, key, value, attn_mask, backend):
+        return torch.nn.functional.scaled_dot_product_attention(
+            query.transpose(1, 2), key.transpose(1, 2), value.transpose(1, 2), attn_mask=attn_mask,
+        ).transpose(1, 2)
+
+    processor = attention_backend.QwenImage21FlashAttnProcessor(attention_backend._load_diffusers_attention_api())
+    monkeypatch.setattr(processor, "_attend", cpu_attend)
+    attn = SimpleNamespace(to_out=[torch.nn.Identity(), torch.nn.Identity()])
+    generator = torch.Generator().manual_seed(21)
+    q, k, v = (torch.randn(2, 9, 2, 8, generator=generator) for _ in range(3))
+    valid = torch.ones(2, 9, dtype=torch.bool)
+    valid[1, 0] = False
+    mask = valid[:, None, None, :]
+    key_valid = valid if segments else None
+    args = (attn, q, k, v, 8, mask, segments, key_valid)
+
+    # Reference the original eager assembly, including the separate unsegmented mask.
+    if segments is None:
+        expected = cpu_attend(q, k, v, mask, processor._flash_backend)
+    else:
+        parts = [processor._attend_prefix_segment(q, k, v, segment, key_valid) for segment in segments]
+        prefix_len = segments[-1][1] if segments else 0
+        target_mask = mask if key_valid is not None else None
+        parts.append(cpu_attend(q[:, prefix_len:], k, v, target_mask, processor._flash_backend))
+        expected = torch.cat(parts, dim=1)
+    expected = expected[:, :8].flatten(2, 3)
+
+    explanation = torch._dynamo.explain(processor.attend_prepared)(*args)
+    assert explanation.graph_count == 1
+    assert explanation.graph_break_count == 0, explanation.break_reasons
+    compiled = torch.compile(processor.attend_prepared, backend="eager", fullgraph=True)
+    assert torch.equal(processor.attend_prepared(*args), expected)
+    assert torch.equal(compiled(*args), expected)
+
+
+def test_attend_prepared_resumes_after_flash_boundary(monkeypatch, recwarn):
+    @torch.compiler.disable(recursive=True)
+    def cpu_flash(query, key, value, *, mask):
+        return query.clone()
+
+    monkeypatch.setattr(attention_backend, "_flash_varlen_attention", cpu_flash)
+    processor = attention_backend.QwenImage21FlashAttnProcessor(attention_backend._load_diffusers_attention_api())
+    attn = SimpleNamespace(to_out=[torch.nn.Identity(), torch.nn.Identity()])
+    q = torch.randn(1, 4, 2, 8)
+    valid = torch.ones(1, 4, dtype=torch.bool)
+    explanation = torch._dynamo.explain(processor.attend_prepared)(attn, q, q, q, 4, None, [], valid)
+    # Dynamo reports the untraceable builtin as a warning when it resumes after Flash.
+    assert not any("list.append" in str(w.message) for w in recwarn)
+    assert any(node.target is torch.cat for graph in explanation.graphs for node in graph.graph.nodes)
+
+
 def test_flash_requires_bf16_before_provider_probe(monkeypatch) -> None:
     monkeypatch.setattr(
         attention_backend,

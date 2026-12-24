@@ -57,7 +57,8 @@ def test_jetfire_nonlinear_recommendation(family, prefer_eager):
     )
     patch = next(r["config_patch"] for r in plan["recommendations"] if r["quant_mode"] == "w8a8_jetfire")
     assert patch["dit_triton_fusion"] == ("auto" if prefer_eager and family != "moss_image" else "off")
-    assert patch["jetfire_fused_nonlinear"] is (family != "anima" or not prefer_eager)
+    assert patch["torch_compile"] is False
+    assert patch["jetfire_fused_nonlinear"] is (family not in {"anima", "z_image"} or not prefer_eager)
 
 
 def test_ga102_20gb_calibration_matches_observed_profiles():

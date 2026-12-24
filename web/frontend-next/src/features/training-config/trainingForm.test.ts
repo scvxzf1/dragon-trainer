@@ -144,25 +144,30 @@ describe("training config form domain", () => {
     expect(trainingPatchValues(reverted, baseline, fields, source)).toEqual({});
   });
 
-  it.each(["auto", "all", "norm", "RoPE, Norm", "on", true, 1])(
-    "keeps Anima eager fusion opt-in for DiT %s and restores a saved opt-in",
-    (dit_triton_fusion) => {
-      const draft = { model_family: "anima", base_compute: "bf16", torch_compile: false, jetfire_fused_nonlinear: false };
-      const patch = { base_compute: "block_int8", dit_triton_fusion };
-      expect(linkedTrainingPatch(draft, patch)).toEqual(patch);
-      const saved = { ...draft, ...patch, jetfire_fused_nonlinear: true };
-      expect(linkedTrainingPatch(draft, patch, saved)).toEqual({ ...patch, jetfire_fused_nonlinear: true });
-      expect(linkedTrainingPatch(saved, { base_compute: "bf16" })).toHaveProperty("jetfire_fused_nonlinear", false);
-      expect(linkedTrainingPatch(saved, { dit_triton_fusion: "rope" })).toEqual({ dit_triton_fusion: "rope" });
-    },
-  );
+  describe.each(["anima", "z_image"])("%s eager Jetfire fusion", (model_family) => {
+    const draft = { model_family, base_compute: "bf16", torch_compile: false, jetfire_fused_nonlinear: false };
 
-  it.each(["off", "rope", "pack", "act,rope"])("keeps Anima defaults with DiT %s", (dit_triton_fusion) => {
-    const draft = { model_family: "anima", base_compute: "bf16", torch_compile: false, dit_triton_fusion };
-    const patch = { base_compute: "jetfire" };
-    expect(linkedTrainingPatch(draft, patch)).toHaveProperty("jetfire_fused_nonlinear", true);
-    const manual = { ...patch, jetfire_fused_nonlinear: false };
-    expect(linkedTrainingPatch(draft, manual)).toEqual(manual);
+    it.each(["auto", "all", "norm", "RoPE, Norm", "on", true, 1])(
+      "keeps fusion opt-in for DiT %s and restores a saved opt-in",
+      (dit_triton_fusion) => {
+        const patch = { base_compute: "block_int8", dit_triton_fusion };
+        expect(linkedTrainingPatch(draft, patch)).toEqual(patch);
+        const manual = { ...patch, jetfire_fused_nonlinear: true };
+        expect(linkedTrainingPatch(draft, manual)).toEqual(manual);
+        const saved = { ...draft, ...manual };
+        expect(linkedTrainingPatch(draft, patch, saved)).toEqual(manual);
+        expect(linkedTrainingPatch(saved, { base_compute: "bf16" })).toHaveProperty("jetfire_fused_nonlinear", false);
+        expect(linkedTrainingPatch(saved, { dit_triton_fusion: "rope" })).toEqual({ dit_triton_fusion: "rope" });
+      },
+    );
+
+    it.each(["off", "rope", "pack", "act,rope"])("defaults on with DiT %s", (dit_triton_fusion) => {
+      const source = { ...draft, dit_triton_fusion };
+      const patch = { base_compute: "jetfire" };
+      expect(linkedTrainingPatch(source, patch)).toHaveProperty("jetfire_fused_nonlinear", true);
+      const manual = { ...patch, jetfire_fused_nonlinear: false };
+      expect(linkedTrainingPatch(source, manual)).toEqual(manual);
+    });
   });
 
   it.each(["unknown", ""])("keeps Jetfire linear for %s until a supported family is picked", (model_family) => {
@@ -173,8 +178,8 @@ describe("training config form domain", () => {
     expect(linkedTrainingPatch({ ...source, ...patch }, picker)).toEqual({ ...picker, jetfire_fused_nonlinear: true });
   });
 
-  it("respects a saved Jetfire opt-out on load, model edits and undo", () => {
-    const source = { model_family: "anima", base_compute: "jetfire", jetfire_fused_nonlinear: false };
+  it.each(["anima", "z_image"])("respects a saved %s Jetfire opt-out on load, model edits and undo", (family) => {
+    const source = { model_family: family, base_compute: "jetfire", dit_triton_fusion: "off", jetfire_fused_nonlinear: false };
     const baseline = draftFromMerged(source, fieldsForConfig(source));
     expect(baseline.jetfire_fused_nonlinear).toBe(false);
     for (const model_family of ["moss_image", "z_image", "qwen_image_2_1"]) {

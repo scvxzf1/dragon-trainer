@@ -60,7 +60,9 @@ Anima 使用 `--base_compute w8a8_jetfire --jetfire_fused_nonlinear --gradient_c
 
 五个模型族均可在「资源 → 精度与计算后端」选择「Block INT8（Jetfire，默认原生 CUDA，自动回退 Triton）」。两种模式均可设置 `jetfire_mode`、`jetfire_scope` 和 `jetfire_fused_nonlinear`。`jetfire_backward_scale` 和 `jetfire_stochastic_rounding` 仅在 `bidirectional_int8` 时可用。导入别名时也会展开对应字段。
 
-在 WebUI 切换到 Jetfire 或应用 Jetfire 显存预设时，通常自动开启融合非线性。Anima 在 `torch_compile=false` 且 `dit_triton_fusion` 为 `auto`、`all` 或含 `norm` 的子集时保留原选择。此时关闭非线性融合可让 DiT 合并残差门控和后续 AdaLN，手动开启则保留 INT8 直供与符合条件的 Down 免重算。显存规划器为 Anima eager + DiT `auto` 生成关闭该项的 Jetfire 方案。详见[五族融合接线与验证](../findings/jetfire_dit_fusion_ortho_20261225.md)。
+在 WebUI 切换到 Jetfire 或应用 Jetfire 显存预设时，通常自动开启融合非线性。Anima 和 Z-Image 在 eager 下，若 `dit_triton_fusion` 为 `auto`、`all` 或含 `norm` 的组合，WebUI 保留原选择（默认关闭）。显存规划器为这两族的 DiT `auto` 方案关闭该项。
+
+Anima 关闭非线性融合可让 DiT 合并残差门控和后续 AdaLN，手动开启则保留 INT8 直供与符合条件的 Down 免重算。Z-Image 在 SM86 的 5 步短训中，DiT `auto` 下叠加融合后，换块 0、3 的中位步时分别增加 30、17 ms，峰值 allocated 均增加约 84.5 MiB。详见[五族融合接线与验证](../findings/jetfire_dit_fusion_ortho_20261225.md)和 [Z-Image W2 六臂](../findings/jetfire_xfam_compile_zimage_20261225.md)。
 
 单独修改 DiT 模式、在受支持的模型族或前反向模式间切换时保留手动选择。重新打开配置时沿用保存值，撤销计算路径修改时恢复原值。CLI 和 TOML 省略该开关时默认关闭。
 

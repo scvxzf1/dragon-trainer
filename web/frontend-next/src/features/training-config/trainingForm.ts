@@ -397,9 +397,9 @@ function jetfireFusionAvailable({ model_family: modelFamily, base_compute: baseC
 
 export function jetfireFusionDefault(draft: TrainingDraft) {
   if (!jetfireFusionAvailable(draft)) return false;
-  if (normalizeModelFamily(draft.model_family) !== "anima" ||
+  if (!["anima", "z_image"].includes(normalizeModelFamily(draft.model_family)) ||
       normalizeBooleanConfigValue("torch_compile", draft.torch_compile, false)) return true;
-  // Eager Anima can combine a residual gate with the next AdaLN only on dense inputs.
+  // Dense inputs let Anima combine gate + AdaLN. Z-Image was faster with DiT auto alone on SM86.
   const mode = String(draft.dit_triton_fusion ?? "off").trim().toLowerCase();
   return !["auto", "all", "on", "true", "1"].includes(mode) &&
     !mode.split(",").some((token) => token.trim() === "norm");

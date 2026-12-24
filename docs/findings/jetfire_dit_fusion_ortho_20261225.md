@@ -29,7 +29,7 @@
 ## 本次变更
 
 - Anima 已绑定下一组时提前跳过浮点调制资格检查。MOSS 批次及打包前向把 SiTU 选择延迟到需要浮点激活的分支。沿用各组的量化格式、舍入、反向和 Down 免重算条件。
-- WebUI 仅在 Anima 未编译且 DiT 含 norm（含 auto、all 和组合）时，切入 Jetfire 或应用显存预设保留非线性开关原值。常规初值为关。单独编辑 DiT 保留用户选择，显式补丁和撤销优先。后端显存规划器为 Anima eager + auto 推荐关闭非线性融合。详见[使用说明](../experimental/jetfire-triton-m23.md)。
+- Track A 交付时，WebUI 仅在 Anima 未编译且 DiT 含 norm（含 auto、all 和组合）时，切入 Jetfire 或应用显存预设保留非线性开关原值。常规初值为关。单独编辑 DiT 保留用户选择，显式补丁和撤销优先。后端显存规划器为 Anima eager + auto 推荐关闭非线性融合。Wave 4 根据 [Z-Image W2 六臂短训](jetfire_xfam_compile_zimage_20261225.md)将同一联动规则扩展到 Z-Image，详见[使用说明](../experimental/jetfire-triton-m23.md)。
 - 预检按规范化配置判断潜在重叠。五族均检查 norm，除 Anima 外还检查 act。仅 rope/pack、编译或流水线已有旁路提示、MOSS 专属开关覆盖共享设置时，省去 Jetfire 优先级提示。WebUI 依据草稿判断，运行时环境变量和实际投影覆盖率需结合日志确认。
 - 五族前端回退表的 `runtime_base_compute` 顺序对齐后端注册表。界面选项顺序由字段目录控制。
 
