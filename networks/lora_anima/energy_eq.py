@@ -167,8 +167,8 @@ _WHITEN_BACKEND_ENV = "DRAGON_ENERGY_EQ_WHITEN_BACKEND"
 
 def _whitening_backend() -> str:
     backend = os.getenv(_WHITEN_BACKEND_ENV, "eigh").strip().lower()
-    if backend not in ("eigh", "ns", "svd"):
-        raise ValueError(f"{_WHITEN_BACKEND_ENV} must be eigh, ns or svd, got {backend!r}")
+    if backend not in ("eigh", "ns", "svd", "batched_svd"):
+        raise ValueError(f"{_WHITEN_BACKEND_ENV} must be eigh, ns, svd or batched_svd, got {backend!r}")
     return backend
 
 
@@ -228,7 +228,7 @@ def _whiten_batch(grad: torch.Tensor, beta: float, backend: str) -> torch.Tensor
         # Rescale only extreme magnitudes to keep FP32 sums of squares in range.
         scale = torch.where(active & ((peak < 1e-12) | (peak > 1e12)), peak, 1.0)
         matrix = torch.where(active, matrix, 0.0).div_(scale)
-        polar = _svd_polar(matrix) if backend == "svd" else _batched_polar(matrix, backend)
+        polar = _svd_polar(matrix) if backend in ("svd", "batched_svd") else _batched_polar(matrix, backend)
         norm = matrix.norm(dim=(-2, -1), keepdim=True)
         polar_norm = polar.norm(dim=(-2, -1), keepdim=True)
         polar.mul_(norm / polar_norm.clamp_min(1e-12))
