@@ -34,7 +34,18 @@ lora_layer_wfrob_power = 0.5
 lora_grad_spectral_beta = 0.35
 ```
 
-The three switches default to `false`, `0`, and `0`. A positive layer power or whitening coefficient also enables safe mode. With positive `channel_scaling_alpha`, safe mode preserves the initialized down projection and RMS-normalizes the inverse input scales. Anima can use the bundled file. Other families require their own safetensors file covering every adapted Linear. Set `channel_scaling_alpha = 0` to use layer scaling or whitening alone. Layer scaling requires a dense base. See the [five-family calibration and export contracts](../findings/energy_eq_multi_family_20261225.md).
+The three switches default to `false`, `0`, and `0`. A positive layer power or whitening coefficient also enables safe mode. With positive `channel_scaling_alpha`, safe mode preserves the initialized down projection and RMS-normalizes the inverse input scales. Anima can use the bundled file. Other families require their own safetensors file covering every adapted Linear. To generate per-family RMS (or `mean_abs`) statistics from preprocessed disk caches without loading TE/VAE weights:
+
+```bash
+python bench/energy_equalization/calibrate_channel_stats.py \
+  --family moss_image \
+  --model-path models/moss_image/MOSS-Image-DiT \
+  --cache-dir path/to/cache_dir \
+  --out path/to/moss_channel_rms.safetensors \
+  --stat-kind rms --limit 4 --sigmas 0.25,0.5,0.75
+```
+
+Set `channel_scaling_alpha = 0` to use layer scaling or whitening alone. Layer scaling requires a dense base. See the [five-family calibration and export contracts](../findings/energy_eq_multi_family_20261225.md).
 
 With positive `lora_grad_spectral_beta`, the gradient hook defaults to batched Gram eigendecomposition (`eigh`). Set `DRAGON_ENERGY_EQ_WHITEN_BACKEND=ns` for seven Newton-Schulz steps. Both `eigh` and `ns` fall back to thin SVD for unreliable polar factors. For direct thin SVD, use `svd` per matrix or `batched_svd` to process same-shape gradients in memory-bounded chunks. See the [CPU comparisons and GPU retest procedure](../findings/energy_eq_fast_whitening_20261225.md).
 

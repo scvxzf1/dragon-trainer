@@ -1,6 +1,6 @@
 # 五族 plain DiT LoRA 能量均衡与权重折叠
 
-状态：五族稠密底模通过 L1 CPU 验证；MOSS-Image 42 层完成 SM86 8 步生产短训冒烟与 CPU 重载审计，其余三族生产 GPU 短训与长训画质待验收。
+状态：五族稠密底模通过 L1 CPU 验证；五族均完成 SM86 生产短训冒烟（MOSS-Image 含 RMS 校准三元联合均衡，Z-Image / Qwen 2.1 / Krea-2 为无校准层均衡+白化）；该三族的校准三元联合均衡与五族多种子长训画质待验收。
 
 Track G，基线 `codex/integration-wave1@118d5107`，分支 `codex/wave2-energy-eq-xfam`。验证日期为 2026-12-24（美国东部时间），报告文件按 UTC 日期 20261225 命名。
 
