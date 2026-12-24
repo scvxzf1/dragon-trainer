@@ -70,7 +70,7 @@
   - **选层 K128**：五族均已在 SM86 完成指定主干 FFN 下投影使用 K128 前向、K32 dY 的 [5 步功能短训](findings/five_family_attention_20261223.md)。该实验默认关闭，选层和限制见 [Jetfire 训练说明](experimental/jetfire-triton-m23.md)。
   - **块交换**：五族接入 `block_swap_transfer_dtype=bf16` 的原样搬运路径，不支持 Jetfire 与 INT8/FP8 量化传输叠加。端到端短训已覆盖 GA102 上的 Krea-2 13B `blocks_to_swap=8` 和 SM86 上的 Z-Image `blocks_to_swap=3`。
   - **编译**：Anima 常驻 Jetfire 已在 GA102 通过 `torch_compile=True` 真机短训；预检仍发通用 Jetfire 编译警告。Krea-2 与 Qwen Image 2.1 已通过 [SM86 单块动态全图捕获](findings/jetfire_wave12_ga102_20261212.md)（§14），完整模型编译短训待验收；Z-Image 与 MOSS-Image 仍由族级门禁拒绝编译。
-  - **参数与限制**：`--jetfire_stochastic_rounding` 与 `--jetfire_fused_nonlinear`（五族可用）均已接入 CLI 与 WebUI。CLI 默认关闭这两项，WebUI 切换到 Jetfire 时自动开启融合非线性。Anima 2B 400 步长训质量对照实测：启用 SR 后留出 MSE `0.097687` 追平 BF16（`0.097693`），再叠加 `--jetfire_fused_nonlinear` 后稳态步时降至 `0.963 s/step`（比 BF16 快 `18.3%`、比同口径最新版 `w8a8_convrot` `1.418 s/step` 快 `47.3%`）、峰值显存 `3.92 GiB`、留出 MSE `0.097567`。预量化 mixed-NF4 与 `qwen_fused_projections` 仍只接受 `base_compute=bf16`，PP v0 不接受 Jetfire。其余四族 400 步出图评测待完成。配置与运行边界见 [Jetfire Triton M2.3](experimental/jetfire-triton-m23.md)。
+  - **参数与限制**：`--jetfire_stochastic_rounding` 与 `--jetfire_fused_nonlinear`（五族可用）均已接入 CLI 与 WebUI。CLI 默认关闭这两项，WebUI 切换到 Jetfire 时通常自动开启融合非线性，Anima eager 已启用 DiT 归一化融合时保留原选择。Anima 2B 400 步长训质量对照实测：启用 SR 后留出 MSE `0.097687` 追平 BF16（`0.097693`），再叠加 `--jetfire_fused_nonlinear` 后稳态步时降至 `0.963 s/step`（比 BF16 快 `18.3%`、比同口径最新版 `w8a8_convrot` `1.418 s/step` 快 `47.3%`）、峰值显存 `3.92 GiB`、留出 MSE `0.097567`。预量化 mixed-NF4 与 `qwen_fused_projections` 仍只接受 `base_compute=bf16`，PP v0 不接受 Jetfire。其余四族 400 步出图评测待完成。配置与运行边界见 [Jetfire Triton M2.3](experimental/jetfire-triton-m23.md)。
 
 ### 3. 跨族产物严格隔离
 不同模型族的权重、缓存与 adapter 无兼容面（回归测试见 `tests/test_adapter_family_isolation.py`）：

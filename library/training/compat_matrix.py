@@ -1535,15 +1535,24 @@ def check_training_compat(  # guard-ok: preserve established validation ordering
                 "dit_triton_fusion_pack_block_swap", "dit_triton_fusion",
                 "Projection packing (pack) is skipped or incompatible with block swap; use dit_triton_fusion=auto.",
             )
-        if base_compute == "w8a8_jetfire" and _bool_value(
-            _get(config, "jetfire_fused_nonlinear"), False
+        moss_override = family_spec.name == "moss_image" and moss_fusion != "off"
+        # Anima's GELU has no DiT act counterpart. RoPE and projection packing
+        # never compete with an INT8 nonlinear producer.
+        subsets = dit_fusion.split(",")
+        nonlinear_overlap = (
+            dit_fusion in {"auto", "all"} or "norm" in subsets
+            or (family_spec.name != "anima" and "act" in subsets)
+        )
+        if (
+            base_compute == "w8a8_jetfire" and _bool_value(_get(config, "jetfire_fused_nonlinear"), False)
+            and nonlinear_overlap and not (torch_compile or pipeline_parallel or moss_override)
         ):
             out.warning(
                 "dit_triton_fusion_jetfire_fused_overlap", "dit_triton_fusion",
-                "jetfire_fused_nonlinear takes precedence on Jetfire-patched layers; "
-                "dit_triton_fusion applies to remaining non-Jetfire ops.",
+                "Jetfire takes precedence for overlapping norm or activation inputs to INT8 projections. "
+                "DiT can still fuse supported residual gates and Q/K rotation.",
             )
-        if family_spec.name == "moss_image" and moss_fusion != "off":
+        if moss_override:
             out.warning(
                 "dit_triton_fusion_moss_overlap", "moss_triton_fusion",
                 "moss_triton_fusion overrides dit_triton_fusion on MOSS; set moss_triton_fusion=off to use the shared setting.",

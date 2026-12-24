@@ -249,6 +249,7 @@ def test_jetfire_web_preflight_accepts_eager_with_native_swap(tmp_path, monkeypa
         ({"block_swap_transfer_dtype": "int8"}, "error", "jetfire_block_swap_int8_mutex"),
         ({"blocks_to_swap": 2, "block_swap_transfer_dtype": "fp8_e4m3"}, "error", "jetfire_block_swap_fp8_mutex"),
         ({"torch_compile": True}, "warning", "jetfire_torch_compile"),
+        ({"dit_triton_fusion": "norm,rope"}, "warning", "dit_triton_fusion_jetfire_fused_overlap"),
         ({"jetfire_mode": "invalid"}, "error", "invalid_jetfire_mode"),
         ({"jetfire_scope": "invalid"}, "error", "invalid_jetfire_scope"),
         ({"jetfire_backward_scale": "invalid"}, "error", "invalid_jetfire_backward_scale"),

@@ -367,13 +367,13 @@ export function memoryRelationHints(draft: TrainingDraft): Record<string, Memory
       relation: "requires",
       text: "Block INT8（Jetfire）叠加块交换时须保持 BF16 原样搬运，避免与 INT8/FP8 传输二次压缩冲突。",
     });
-    if (jetfireFusionDefault(draft.model_family, compute) && !enabled("jetfire_fused_nonlinear")) {
+    if (jetfireFusionDefault(draft) && !enabled("jetfire_fused_nonlinear")) {
       add("compute", {
         parentKey: "base_compute",
         targetKey: "jetfire_fused_nonlinear",
         targetLabel: FIELD_LABEL_ZH.jetfire_fused_nonlinear,
         relation: "paired",
-        text: "当前模型族支持 Jetfire 融合非线性，开启可省略中间 BF16 往返，进一步降峰值显存并提速。",
+        text: "Jetfire 可将归一化或激活直接量化为 INT8，实际收益取决于模型和融合配置。",
       });
     }
     if (enabled("dora_wd") || pipeline) {
@@ -554,7 +554,7 @@ export function memoryPresets(draft: TrainingDraft, method: string, maxSwap?: nu
   const blocks = Math.min(suggested, maxSwap ?? suggested);
   const pipeline = normalizeBooleanConfigValue("pipeline_parallel", draft.pipeline_parallel);
   const supportsJetfire = modelFamilyOptionSupported("base_compute", family, "w8a8_jetfire");
-  const supportsFusedNonlinear = jetfireFusionDefault(draft.model_family, "w8a8_jetfire");
+  const enableFusedNonlinear = jetfireFusionDefault({ ...draft, base_compute: "w8a8_jetfire" });
   const doraActive = normalizeBooleanConfigValue("dora_wd", draft.dora_wd);
 
   const resets = quantizationResets(draft, family);
@@ -572,7 +572,7 @@ export function memoryPresets(draft: TrainingDraft, method: string, maxSwap?: nu
     auto_block_swap: false,
     jetfire_mode: "bidirectional_int8",
     base_compute: "w8a8_jetfire",
-    ...(supportsFusedNonlinear ? { jetfire_fused_nonlinear: true } : {}),
+    ...(enableFusedNonlinear ? { jetfire_fused_nonlinear: true } : {}),
   };
 
   const offlineQuantValues = linkedTrainingPatch(draft, {
@@ -627,7 +627,7 @@ export function memoryPresets(draft: TrainingDraft, method: string, maxSwap?: nu
       label: "Block INT8（Jetfire）",
       badge: "运行期量化",
       vramLevel: "quant",
-      detail: supportsFusedNonlinear
+      detail: enableFusedNonlinear
         ? "启用双向 INT8、融合非线性和完整重算，关闭 AUTO 和自适应精度，使用 BF16 传输。"
         : "启用双向 INT8 和完整重算，关闭 AUTO 和自适应精度，使用 BF16 传输。",
       values: jetfireValues,

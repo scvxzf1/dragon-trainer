@@ -296,7 +296,7 @@ STATIC_COMPAT_MESSAGES_ZH: dict[str, str] = {
         "块交换时会跳过或不兼容 pack 投影打包；建议设置 dit_triton_fusion=auto。"
     ),
     "dit_triton_fusion_jetfire_fused_overlap": (
-        "Jetfire 融合层由 jetfire_fused_nonlinear 优先处理，dit_triton_fusion 作用于其余非 Jetfire 算子。"
+        "INT8 投影前重叠的归一化或激活由 Jetfire 优先融合。DiT 仍可融合支持的残差门控和 Q/K 旋转。"
     ),
     "dit_triton_fusion_moss_overlap": (
         "MOSS 上 moss_triton_fusion 优先于 dit_triton_fusion；如需使用共享设置，请关闭 moss_triton_fusion。"
