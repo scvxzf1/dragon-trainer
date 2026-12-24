@@ -167,8 +167,8 @@ _WHITEN_BACKEND_ENV = "DRAGON_ENERGY_EQ_WHITEN_BACKEND"
 
 def _whitening_backend() -> str:
     backend = os.getenv(_WHITEN_BACKEND_ENV, "eigh").strip().lower()
-    if backend not in ("eigh", "ns", "svd", "batched_svd"):
-        raise ValueError(f"{_WHITEN_BACKEND_ENV} must be eigh, ns, svd or batched_svd, got {backend!r}")
+    if backend not in ("eigh", "eigh_fp64", "ns", "svd", "batched_svd"):
+        raise ValueError(f"{_WHITEN_BACKEND_ENV} must be eigh, eigh_fp64, ns, svd or batched_svd, got {backend!r}")
     return backend
 
 
@@ -182,11 +182,11 @@ def _svd_polar(matrix: torch.Tensor) -> torch.Tensor:
     return u @ vh
 
 
-def _eigh_inv_sqrt(gram: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+def _eigh_inv_sqrt(gram: torch.Tensor, rel_tol: float = 1e-4) -> tuple[torch.Tensor, torch.Tensor]:
     values, vectors = torch.linalg.eigh(gram)
     # Forming the Gram squares the condition number. Reject the entire
     # matrix when the small eigenvalues lose precision, including nulls.
-    reliable = values[:, 0] > 1e-4 * values[:, -1]
+    reliable = values[:, 0] > rel_tol * values[:, -1]
     weights = values.masked_fill(~reliable[:, None], 1.0).rsqrt()
     return torch.bmm(vectors * weights.unsqueeze(1), vectors.mT), reliable
 
@@ -207,8 +207,16 @@ def _ns_inv_sqrt(gram: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
 def _batched_polar(matrix: torch.Tensor, backend: str) -> torch.Tensor:
     tall = matrix.size(1) > matrix.size(2)
     wide = matrix.mT if tall else matrix
-    gram = torch.bmm(wide, wide.mT)
-    inverse, reliable = _ns_inv_sqrt(gram) if backend == "ns" else _eigh_inv_sqrt(gram)
+    if backend == "eigh_fp64":
+        if wide.device.type == "mps":
+            raise ValueError("eigh_fp64 whitening is not supported on MPS devices")
+        wide64 = wide.double()
+        gram = torch.bmm(wide64, wide64.mT)
+        inverse64, reliable = _eigh_inv_sqrt(gram, rel_tol=1e-11)
+        inverse = inverse64.to(matrix.dtype)
+    else:
+        gram = torch.bmm(wide, wide.mT)
+        inverse, reliable = _ns_inv_sqrt(gram) if backend == "ns" else _eigh_inv_sqrt(gram)
     polar = torch.bmm(matrix, inverse) if tall else torch.bmm(inverse, matrix)
     # A pseudoinverse drops null directions that the original thin SVD
     # completes. Gather exceptions once per chunk, in the original orientation.
