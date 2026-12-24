@@ -1,6 +1,6 @@
 # Jetfire 与 DiT Triton 融合的五族接线
 
-状态：五族 CPU 分派与前反向通过（L1），生产 GPU 整步性能待验收。
+状态：五族 CPU 分派与前反向通过（L1）。2026-12-25 Anima SM86 完整重算整步功能与显存通过（L3），双开步时未通过，长训及其余四族 GPU 待验收。
 
 核对日期为 2026-12-24，基线为 `codex/jetfire-dit-fusion-ortho` 的 `1d410517`。文件名沿用 Track A 任务编号。下文的“双开”指使用 Jetfire 线性层、`jetfire_fused_nonlinear=true` 和 `dit_triton_fusion=auto`，且处于 eager 路径。
 
@@ -87,3 +87,28 @@ timeout 60 "$PY" tasks.py vendor-sync --check
 ## 待 GPU 验收项
 
 固定相同输入、权重、优化器和有效更新次数，交错比较 Anima 单开 DiT auto、双开完整重算、双开且命中 Down 免重算。分别记录含 AdamW 的稳态步时、峰值 allocated、loss 和 LoRA 梯度偏差。另验五族实际 CUDA/Triton 分派、Krea-2 的 CUDA 旋转融合、不同序列长度和换块场景。CPU 证据只覆盖分派和参考路径。
+
+## 2026-12-25 · SM86 真机验收
+
+[实测] L3，04:39–04:43（UTC+8）。`codex/wave2-anima-gpu-accept@118d5107`，启动时工作树干净。物理卡 0（NVIDIA Graphics Device，SM86），`GPU-9bbe681a-4cef-322d-bac9-bc67f2dc0b8e`，`00000000:04:00.0`，20480 MiB，功耗上限 350 W，空闲 53 MiB（桌面计算进程 14 MiB），负载 PCIe 3×16。Python 3.13.18、PyTorch 2.12.0+cu130、CUDA 13.0、驱动 580.196.07、Triton 3.7.0。
+
+[实测] Jetfire 在 CPU 加载底模后打包。A_A1 编译时出现一次 `_POSIX_C_SOURCE` 重定义警告，原生扩展加载成功。底模日志均报缺 7 键。核对权重头与模型键集，缺项均在加载器允许范围内（`pooled_text_proj` 4 项、`pos_embedder` 3 项，见 `base_keys.json`）。三组共享 25 分钟预算，首进程启动至末进程退出共 840.34 秒。
+
+`anima-base-v1.0.safetensors`，复用 `blockint8-native-20261220-zVgAlCFO` 的 4 份 latent / TE 缓存副本（无来源戳），896×1200、4200 图像 token、512 文本位置，batch / 累积均 1，seed 42，普通 LoRA rank / alpha 16（196 模块、20,643,840 参数），BF16 eager、torch SDPA、DiT `auto`、换块 0、sigmoid / shift 1、fused AdamW 恒定 1e-4。原生 CUDA Jetfire `118c4047df6a`，`main_blocks`、双向 K32/E8M0、FP32 dY、关 SR。A 关、B 开 `jetfire_fused_nonlinear`。两边均 `gradient_checkpointing=true`、`selective_checkpoint="off"`。双开自动装配 Down 免重算，故探针在 B 首步前将 28 块 `_jetfire_down_checkpoint` 置 false，隔离完整重算下的融合差异。双开保留 Down 免重算的实测见[自注意力验收](anima_split_attention_wiring_20261225.md) D2。
+
+各进程由 `launch.py` 按 UUID 检查空闲后串行启动，`timeout 300`、`OMP_NUM_THREADS=4`、`MAX_JOBS=2`。`probe.py` 经 `runpy` 调用 `train.py --config_file <进程目录>/case.toml`。按相邻 `_log_step` 末端 CUDA 同步墙钟计取数、前后向、AdamW 和日志，排除读数与最终保存，每步重置峰值。四臂各从相同种子启动，latent 前 256 值指纹逐步相同。首步计数和梯度探针随后撤销。预热 1–4，保留 5–12 全部窗口。
+
+| 进程 / 臂 | 稳态原始步时（ms，按步序） | 中位数（范围）ms | 样本标准差 ms | 稳态峰值 allocated / reserved MiB |
+| --- | --- | ---: | ---: | ---: |
+| A_A1 | 925.65 1027.27 972.57 951.95 1037.53 924.27 1027.04 921.62 | 962.26（921.62–1037.53） | 50.32 | 3624.21 / 3794 |
+| A_B1 | 984.55 971.79 1025.26 1064.24 1064.47 1022.39 1062.81 969.59 | 1023.82（969.59–1064.47） | 41.27 | 3588.37 / 3790 |
+| A_B2 | 808.99 931.15 950.77 947.31 965.69 890.44 905.03 951.19 | 939.23（808.99–965.69） | 51.11 | 3588.37 / 3790 |
+| A_A2 | 942.42 938.63 953.20 962.64 827.12 960.83 1039.68 1001.33 | 957.01（827.12–1039.68） | 61.14 | 3624.21 / 3794 |
+
+[算术推导] 按 `bench/jetfire_acceptance/audit.py::abba` 先取每臂中位，再取同字母两次中位。A 959.64 → B 981.53 ms（+21.89 ms），`1 − B/A` 为 −2.28%，两对分别 −6.40%、+1.86%。B 最大 allocated 减少 35.84 MiB。按验收脚本默认降幅 ≥ 0%、增量 ≤ 0 MiB，显存通过，速度未通过。此前 §16 回放与本次整步的分母不同。
+
+[实测] 每臂首步 Flash SDPA 自注意力及交叉注意力各 56 次。A → B 的 DiT `fused_residual_gate_norm_mod` 入口 112 → 0，Jetfire Norm / GELU 量化 0 / 0 → 168 / 56，QK 旋转均 56，B 的 Down 每块 2 次。四进程退出均 0，尝试 / 有效 / 跳步 48 / 48 / 0，loss 0.09123–0.40596，每份 840 张量全有限、280/280 up 非零。无 OOM、超时或剔除。稳态 67 次采样，1710–1935 MHz、281.71–324.95 W、35–48 °C、利用率 26–100%、整卡 4174–4178 MiB。
+
+[实测] `gradients.json` 记录首步 AdamW 更新前 392 份梯度拼接结果。两对相对 L2（分母为 A 的 L2）6.156% / 6.157%，余弦 0.99845 / 0.99847，同臂两次相对 L2 为 0.848% / 0.854%。采用常规非确定性后端，未设梯度等价容差。[未验证] 长训质量、其他分辨率、卡型及其余四族。
+
+证据根 `output/runs/wave2-anima-gpu-20261225/`，复现参数 `launch.py A_A1 A_B1 A_B2 A_A2`。根下 `plan.txt`、`env_snapshot.json`、`inputs.sha256`、`summary.json`，各进程下 `gate.jsonl`、`card.jsonl`、`model/probe.snapshot.toml`、`runtime.json`、`train.log`、`ops.jsonl`、`steps.jsonl`、`progress.jsonl`、`exit.json`、`audit.json` 与 `model/probe.safetensors`。

@@ -1,6 +1,6 @@
 # MOSS-Image 与 Anima LoRA 能量分布不均匀机制诊断与三元联合均衡实测（2026-12-11）
 
-状态：实验 / 历史 30 步跨族 A/B 完成，Anima plain LoRA 可选接线通过 CPU 单测，长训与出图待 GPU 验收
+状态：实验 / 历史 30 步跨族 A/B 完成。Anima plain LoRA 可选接线通过 CPU 单测与 2026-12-25 SM86 短训、折叠导出验收（L3），已测 FP32 薄 SVD 开销，长训与出图待验收。
 测试类型与证据层级：探索性数值与几何热测（`[本项目实测]`）
 日期与分支：2026-12-11，`codex/moss-anima-energy-equalization-20261211`（基于 `dev` @ `c9c138ac`）
 硬件与软件：GA102 20GB（`sm_86`，UUID `GPU-9bbe681a-4cef-322d-bac9-bc67f2dc0b8e`），Python 3.13.9、PyTorch 2.10.0+cu129、Driver 580.196.07、CUDA 12.9
@@ -122,3 +122,26 @@ network_args = [
 | 仓内 `lora_unet_blocks_3_mlp_layer2` 校准向量 | 305.7581 → 1.5847 | 38.6152 → 1.0000 |
 
 `CUDA_VISIBLE_DEVICES="" python -m pytest tests/test_lora_energy_equalization.py tests/test_per_channel_scaling_roundtrip.py -q` 退出 0，39 项通过。覆盖 456 组校准向量的单位 RMS、默认路径逐位一致性、两微批次累积与裁剪、融合 QKV 的 safetensors / pt 导出、续训和合并。待 GPU 验收项包括生产路径短训复测、SVD 步时与显存、400+ 步画质及 CMMD。§3 的历史数字仅对应当时的实验脚本。
+
+## 2026-12-25 · SM86 真机验收
+
+[实测] L3，04:49–04:53（UTC+8）。`codex/wave2-anima-gpu-accept@118d5107`，训练源码与该提交一致，期间仅回填报告。物理卡 0（NVIDIA Graphics Device，SM86），`GPU-9bbe681a-4cef-322d-bac9-bc67f2dc0b8e`，`00000000:04:00.0`，20480 MiB，功耗上限 350 W，空闲 53 MiB（桌面计算进程 14 MiB），负载 PCIe 3×16。Python 3.13.18、PyTorch 2.12.0+cu130、CUDA 13.0、驱动 580.196.07、Triton 3.7.0。
+
+[实测] 四臂均在 CUDA 加载底模。底模日志均报缺 7 键。核对权重头与模型键集，缺项均在加载器允许范围内（`pooled_text_proj` 4 项、`pos_embedder` 3 项，见 `base_keys.json`）。
+
+`anima-base-v1.0.safetensors`，复用 `blockint8-native-20261220-zVgAlCFO` 的 4 份 latent / TE 缓存副本（无来源戳），896×1200、4200 图像 token、512 文本位置，batch / 累积均 1，seed 42，普通 LoRA rank / alpha 16（196 模块、20,643,840 参数），BF16 eager、torch SDPA、DiT `auto`、换块 0、sigmoid / shift 1、fused AdamW 恒定 1e-4。普通 BF16 底模，`gradient_checkpointing=true`、`selective_checkpoint="off"`。Base 沿用默认参数。Eq 设 `lora_layer_wfrob_power=0.5`、`lora_grad_spectral_beta=0.35`。补测 Layer 仅设前者，用于估算白化增量。Triple 在 Eq 上加 `channel_scaling_alpha=0.5`、`lora_safe_channel_scaling=true`，仓内 `networks/calibration/channel_stats.safetensors` 的 456 项中命中 196 个训练模块。
+
+各进程由 `launch.py` 按 UUID 检查空闲后串行启动，`timeout 300`、`OMP_NUM_THREADS=4`、`MAX_JOBS=2`。`probe.py` 经 `runpy` 调用 `train.py --config_file <进程目录>/case.toml`。按相邻 `_log_step` 末端 CUDA 同步墙钟计取数、前后向、AdamW 和日志，排除读数与最终保存，每步重置峰值。每臂独立 12 步，latent 前 256 值指纹逐步相同。计数只在首步开启，Eq、Triple 各命中 392 次 CUDA FP32 `torch.linalg.svd(full_matrices=False)`。预热 1–4，保留 5–12 全部窗口。
+
+| 进程 / 臂 | 稳态原始步时（ms，按步序） | 中位数（范围）ms | 样本标准差 ms | 稳态峰值 allocated / reserved MiB |
+| --- | --- | ---: | ---: | ---: |
+| B_Base | 914.57 908.00 943.08 885.97 932.25 886.64 902.97 917.94 | 911.29（885.97–943.08） | 20.12 | 5330.20 / 5442 |
+| B_Eq | 1391.31 1398.27 1451.68 1502.10 1474.48 1385.55 1417.07 1598.01 | 1434.37（1385.55–1598.01） | 72.25 | 5330.20 / 5446 |
+| B_Layer | 915.73 957.27 943.23 932.81 908.20 923.36 855.91 875.15 | 919.54（855.91–957.27） | 33.99 | 5330.20 / 5442 |
+| B_Triple | 1507.77 1556.10 1578.84 1519.73 1452.53 1440.60 1497.99 1534.58 | 1513.75（1440.60–1578.84） | 47.54 | 5365.57 / 5484 |
+
+[算术推导] 对 Base，Eq 每步增加 523.09 ms（57.40%），峰值 allocated 增量 0.00 MiB、reserved +4 MiB。Triple 增加 602.46 ms（66.11%），allocated +35.37 MiB、reserved +42 MiB。以 Layer 为分母，Eq 增加 514.83 ms（55.99%），allocated 增量 0.00 MiB。这是单轮整步差值估计，包含白化前后处理与运行波动。§4 的低开销预期针对另一种算法。本组按功能与导出契约裁定通过，步时仅报告成本。
+
+[实测] `fold.py` 对照训练结束时的 196 组参数，在 CPU 以 FP32 将层系数乘入 up、通道逆尺度乘入 down，拆分 QKV / KV，保留原 alpha 16 后转 BF16。Base 层系数均为 1，其余三臂各 196 个非单位系数（0.51846–1.45354），Triple 逆尺度 RMS 0.99999988–1.00000012。四份 safetensors 各 840 个键、形状、类型与数值逐项相符，全有限、280/280 up 非零。四进程均退出 0，尝试 / 有效 / 跳步 48 / 48 / 0，loss 0.09118–0.34903，无 OOM、超时或剔除。稳态 84 次采样，1740–1935 MHz、201.80–333.68 W、42–56 °C、利用率 32–100%、整卡 5824–5878 MiB。
+
+[未验证] 400+ 步长训、出图画质、CMMD、其他卡型及其余四族的生产路径。证据根 `output/runs/wave2-anima-gpu-20261225/`，复现参数 `launch.py B_Base B_Eq B_Layer B_Triple`。根下 `plan.txt`、`env_snapshot.json`、`inputs.sha256`、`summary.json`，各进程下 `gate.jsonl`、`card.jsonl`、`model/probe.snapshot.toml`、`runtime.json`、`train.log`、`ops.jsonl`、`steps.jsonl`、`progress.jsonl`、`exit.json`、`audit.json` 与 `model/probe.safetensors`。各臂的 `manifest.json` 列出导出键名和形状。
