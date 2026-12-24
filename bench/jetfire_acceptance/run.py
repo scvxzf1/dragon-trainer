@@ -92,9 +92,9 @@ def prepare(args):
 def _execute(root, plan, env):
     from bench.jetfire_acceptance.audit import audit_run
 
-    for entry in plan["cases"]:
+    for index, entry in enumerate(plan["cases"]):
         directory = root / entry["name"]
-        gpu = preflight.gpu_snapshot(plan["gpu_uuid"], plan["min_free_mib"])
+        gpu = preflight.gpu_snapshot(plan["gpu_uuid"], plan["min_free_mib"], after_training=index > 0)
         _write_json(directory / "gpu.json", gpu)
         with (directory / "train.log").open("x") as stream:
             proc = subprocess.run(entry["argv"], cwd=REPO_ROOT, env=env, stdout=stream, stderr=subprocess.STDOUT)

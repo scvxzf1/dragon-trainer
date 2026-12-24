@@ -47,10 +47,13 @@ CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES="${GPU_UUID:?}" "$PY" -m bench
 CUDA_VISIBLE_DEVICES="" "$PY" -m bench.jetfire_acceptance.run --audit "$R/anima-gpu"
 ```
 
-执行强制兼容检查，拒绝多进程、错卡和影响融合或编译的环境覆盖。每臂前用 `nvidia-smi` 确认同 UUID、SM80+、无计算进程、利用率 ≤5%、空闲显存达标（默认 16000 MiB，需按模型调整）。查询失败或忙卡即停。核查每臂 `gpu.json` 确认 SM86 等目标硬件。串行执行，训练退出非零后停止后续臂。执行结束自动审计，可用上面的 CPU 命令重算。
+输入路径转为绝对路径时保留软链接名，便于按预处理时的路径核对缓存身份，并从 Qwen 文本权重旁查找 `tokenizer/`。
+
+执行强制兼容检查，拒绝多进程、错卡和影响融合或编译的环境覆盖。每臂前用 `nvidia-smi` 确认同 UUID、SM80+、各计算进程占用 ≤500 MiB、利用率 ≤5%、空闲显存达标（默认 16000 MiB，需按模型调整）。串行切臂时若仅利用率超限，等 2 秒完整复查一次，仍超限即停。首次选卡失败、查询失败、进程占用未知或超限均立即停止。核查每臂 `gpu.json` 确认 SM86 等目标硬件。训练退出非零后停止后续臂。执行结束自动审计，可用上面的 CPU 命令重算。
 
 ## 审计口径
 
+- `compile_smoke` 的 PASS 要求训练完成并有编译分派证据。核对图断时在执行命令前加 `TORCH_LOGS=graph_breaks`，逐臂检查 `train.log` 中的 `Graph Break Reason` 与调用位置。编译签名和块数无法证明全图捕获。
 - 审计读取 `exit.json`、`train.log`、`progress.jsonl` 和 `model/precision_report.json`。要求退出 0、完成事件、连续有效步、有限 loss、尝试数与提交数一致、零跳步、零非有限梯度、零重放和丢窗。Jetfire 日志的 `skipped` 是跳过的投影数。编译组核对 Krea 编译签名或 Qwen 32/32 块日志。
 - 步时为相邻 step 时间戳差，含优化器及日志等墙钟开销。Anima 排除前 5 步，其余排除前 2 步，质量组另排除每百步保存。峰值取全部 step 的 `cuda/max_memory_allocated_gb`（训练器实际用 GiB）乘 1024。
 - ABBA 先取每臂稳态中位数，再取同字母两臂中位数。`1 − B/A` ≥ `--min-gain` 且 B 最大峰值减 A 最大峰值 ≤ `--max-extra-mib` 才通过。默认两项均为 0，可在规划时指定，例如 `--min-gain 0.02 --max-extra-mib 64`。Z 与四族质量组按同族、同 swap 汇报相对 BF16 的差值。
