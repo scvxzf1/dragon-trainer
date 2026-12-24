@@ -112,8 +112,8 @@
 | **[anima_fp16_bf16_ab200_90hx_20261002.md](anima_fp16_bf16_ab200_90hx_20261002.md)** | 专题入口 | 两路各200有效更新、零跳步，100/200步共16张采样图、240次共同BF16固定验证；未观察到FP16明显劣化，单seed弱改善信号和FP16外部监控汇总缺失如实记录。 |
 | **[anima_split_attention_wiring_20261225.md](anima_split_attention_wiring_20261225.md)** | CPU L1 通过（待 GPU 复验） | Anima opt-in `selective_checkpoint="split_attention"` 正式接线（覆盖普通 BF16 / Jetfire 单开 DiT auto / Jetfire 延后 Down），逐位梯度与 RNG 回归通过，附 SM86 交替热测复验命令。 |
 | **[moss_anima_energy_equalization_20261211.md](moss_anima_energy_equalization_20261211.md)** | 真机 30 步 A/B + L3 短训验收 | MOSS 与 Anima LoRA 能量不均匀机制诊断、死神经元 `clamp_min(1e-6)` 放大缺陷修复及三元联合均衡 opt-in 接线（SM86 生产路径复测：层均衡 `+0.91%`，FP32 薄 SVD 白化 `+55.99%`）。 |
-| **[energy_eq_multi_family_20261225.md](energy_eq_multi_family_20261225.md)** | CPU L1 通过（待 GPU 验收） | 五族 plain DiT LoRA 能量均衡扩展准入矩阵、`qkv_proj`/`up_gate` 折叠等价推导、`lora_channel_stats_path` 跨族防误用与 478 项 CPU 回归。 |
-| **[energy_eq_fast_whitening_20261225.md](energy_eq_fast_whitening_20261225.md)** | CPU L1–L3 通过（待 GPU 复测） | 批量 Gram-`eigh` + 病态矩阵选择性 SVD 回退优化（392 次 SVD → 41 批 `eigh`，CPU 单线程 `2.47×` 加速），保留 `DRAGON_ENERGY_EQ_WHITEN_BACKEND=svd\|eigh\|ns` 开关。 |
+| **[energy_eq_multi_family_20261225.md](energy_eq_multi_family_20261225.md)** | CPU L1 + MOSS 42L SM86 短训通过（其余族 GPU 与长训待验） | 五族 plain DiT LoRA 能量均衡扩展准入矩阵、`qkv_proj`/`up_gate` 折叠等价推导、`lora_channel_stats_path` 跨族防误用、478 项 CPU 回归与 MOSS 42 层 SM86 8 步冒烟（`+3.14%` 步时，SVD 回退 `7.07%`）。 |
+| **[energy_eq_fast_whitening_20261225.md](energy_eq_fast_whitening_20261225.md)** | CPU + SM86 五臂实测通过（长训画质待验） | 批量 Gram-`eigh` + 选择性批量 SVD 回退优化（CPU 单线程 `2.47×`；SM86 Anima 28 层白化子阶段 `654.05 -> 217.29 ms`、`3.01×`，真实梯度回退率 `79.38%`），保留 `svd\|eigh\|ns` 开关。 |
 | **[anima_1mp_speed_50hx_20261022.md](anima_1mp_speed_50hx_20261022.md)** | 历史基线 | 50HX 1MP swap0 两轮；swap4 中断且有外部状态变化，保留观察值。 |
 | [anima_1mp_speed_v100_20261025.md](anima_1mp_speed_v100_20261025.md) | 历史基线 | V100 1MP、bs1、20 步及功耗对照。引用 50HX swap4 时保留混杂条件。 |
 | [anima_adaptive_precision_90hx_20260930.md](anima_adaptive_precision_90hx_20260930.md) | 阶段快照 | disposable capture/replay 与首轮混合精度候选；FP16/BF16 梯度偏差 fail-closed，仅全 FP32 线性控制组通过。 |
