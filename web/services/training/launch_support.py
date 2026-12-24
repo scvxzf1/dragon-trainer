@@ -17,6 +17,7 @@ from web.services.training.runtime_paths import (
     _path_exists,
     _project_root,
     _resolve_display_path,
+    resolve_output_root,
 )
 
 
@@ -50,6 +51,7 @@ def inspect_continue_lora_weight(
         cfg=cfg,
         config_error=config_error,
         root=_project_root(),
+        output_root=resolve_output_root(),
     )
 
 
