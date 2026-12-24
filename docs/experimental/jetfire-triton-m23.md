@@ -70,7 +70,7 @@ WebUI 与 CLI 共用[兼容预检](../configuration/model-training-capabilities.
 
 - 在 `network.apply_to` 和 adapter 权重加载之后、投影打包与块编译之前挂载。符合维度门槛（输入、输出均至少 32）的冻结 Linear 每层只打包一次；有 LoRA 的层保留 adapter 链与 bias，释放原权重存储，无 LoRA 且未覆写前向、未挂载模块钩子的层就地替换。`[jetfire]` 启动日志列出模式、覆盖计数、权重字节以及 `stochastic_rounding` / `fused_nonlinear` / `fused_modules` / `fused_producers` / `fused_write_fp`。
 - **块交换**：五族普通训练支持 `--blocks_to_swap` 配合 `--block_swap_transfer_dtype bf16`。打包在 offloader 捕获 CPU master 前完成，换块时原样搬运 INT8 codes、scale bits 和可选 bias，不转成 BF16；反向重取已恢复的载荷。`int8` 传输与 Jetfire 互斥，启用块交换时也拒绝 `fp8_e4m3`。
-- **编译**：常驻冻结的打包权重走可全图捕获的 custom op，块交换 provider 和可训练权重走原 `autograd.Function`。Anima 常驻编译已通过 GA102 短训；Krea-2 / Qwen Image 2.1 已通过单块动态全图捕获，完整模型编译短训待验证，Z-Image / MOSS-Image 仍禁止编译。未验收 Jetfire 换块与编译同时启用。已编译模型不可再挂载 Jetfire，Anima 40 层允许 Jetfire，训练方法仍受 Plain LoRA 或 T-LoRA + OrthoLoRA 门禁约束。
+- **编译**：常驻冻结的打包权重走可全图捕获的 custom op，块交换 provider 和可训练权重走原 `autograd.Function`。Anima 常驻编译已通过 GA102 短训。Krea-2 / Qwen Image 2.1 已通过单块动态全图捕获。在 SM86 上两族均完成常驻整模 5 步短训，Flash 变长注意力处均记录到图断，详见 [Wave 3 编译与 Z-Image 验收](../findings/jetfire_xfam_compile_zimage_20261225.md)。Z-Image / MOSS-Image 仍禁止编译。未验收 Jetfire 换块与编译同时启用。已编译模型不可再挂载 Jetfire，Anima 40 层允许 Jetfire，训练方法仍受 Plain LoRA 或 T-LoRA + OrthoLoRA 门禁约束。
 - Jetfire 与 DoRA、PP v0 互斥。预量化 mixed-NF4 权重与 `qwen_fused_projections` 均要求 `base_compute=bf16`，不能与 Jetfire 同用。运行期 `nf4` 仍仅限 Krea-2，ConvRot 仍仅限 Anima / Krea-2。
 - 首轮用 BF16 eager、`main_blocks`。`all` 保留 Z-Image 的 `t_embedder.mlp.0` 为稠密 Linear，因为上游前向直接读取其 `.weight.dtype`；仍不适用于 Anima 的 FP32 residual 输出投影等直接消费稠密权重的路径。
 - 打包载荷不进入 LoRA safetensors。回载时仍使用相同的原生 BF16 底模及原有 LoRA 格式；换回 BF16 底模不等于逐位重现 Jetfire 前向。

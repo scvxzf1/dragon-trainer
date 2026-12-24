@@ -3,6 +3,7 @@
 import os
 import re
 import subprocess
+import time
 import tomllib
 from dataclasses import asdict
 from pathlib import Path
@@ -78,7 +79,8 @@ def load_inputs(schedule, path):
         for key, value in section.items():
             if not isinstance(value, str) or not value.strip():
                 raise ValueError(f"empty path: {family}.{key}")
-            target = Path(value).expanduser().resolve(strict=True)
+            # Keep the configured name for cache identities and sibling tokenizers.
+            target = Path(value).expanduser().absolute()
             if target.is_dir():
                 if not any(target.iterdir()):
                     raise ValueError(f"empty directory: {target}")
@@ -108,6 +110,21 @@ def check_environment(uuid, min_free_mib):
 
 
 GPU_FIELDS = "uuid,pci.bus_id,name,driver_version,compute_cap,memory.total,memory.free,utilization.gpu"
+BACKGROUND_PROCESS_LIMIT_MIB = 500
+
+
+class _HighUtilization(ValueError):
+    """Only utilization is high, possibly from the previous trainer."""
+
+
+def _has_blocking_process(processes):
+    for line in processes.splitlines():
+        if not line.strip():
+            continue
+        match = re.fullmatch(r"\s*\d+,\s*(\d+)\s*", line)
+        if not match or int(match[1]) > BACKGROUND_PROCESS_LIMIT_MIB:
+            return True
+    return False
 
 
 def validate_gpu(uuid, min_free_mib, values, processes):
@@ -118,16 +135,31 @@ def validate_gpu(uuid, min_free_mib, values, processes):
         raise ValueError(f"unexpected device or pre-Ampere GPU: {gpu}")
     if not min_free_mib <= int(gpu["memory.free"]) <= int(gpu["memory.total"]):
         raise ValueError(f"insufficient or invalid free MiB: {gpu}")
-    if not 0 <= int(gpu["utilization.gpu"]) <= 5 or processes:
+    utilization = int(gpu["utilization.gpu"])
+    if not 0 <= utilization <= 100 or _has_blocking_process(processes):
         raise ValueError(f"busy GPU: {gpu}")
+    if utilization > 5:
+        raise _HighUtilization(f"busy GPU: {gpu}")
     return gpu
 
 
-def gpu_snapshot(uuid, min_free_mib):
+def gpu_snapshot(uuid, min_free_mib, *, after_training=False):
     def query(kind, fields):
         return subprocess.check_output(
             ["nvidia-smi", "-i", uuid, f"--query-{kind}={fields}", "--format=csv,noheader,nounits"],
             text=True, timeout=10,
         ).strip()
 
-    return validate_gpu(uuid, min_free_mib, query("gpu", GPU_FIELDS), query("compute-apps", "pid"))
+    def sample():
+        return validate_gpu(
+            uuid, min_free_mib, query("gpu", GPU_FIELDS), query("compute-apps", "pid,used_memory")
+        )
+
+    try:
+        return sample()
+    except _HighUtilization as exc:
+        if not after_training:
+            raise
+        print(f"{exc}. Rechecking after 2 seconds.", flush=True)
+        time.sleep(2)
+        return sample()

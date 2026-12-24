@@ -111,14 +111,41 @@ def test_device_gate_on_cpu_strings():
     uuid = f"GPU-{uuid4()}"
     line = f"{uuid}, 0000:01:00.0, test, 0, 8.6, 20000, 19000, 1"
     assert preflight.validate_gpu(uuid, 19000, line, "")["uuid"] == uuid
+    assert preflight.validate_gpu(uuid, 19000, line, "123, 500")["uuid"] == uuid
     with pytest.raises(ValueError, match="free MiB"):
         preflight.validate_gpu(uuid, 19001, line, "")
-    with pytest.raises(ValueError, match="busy GPU"):
-        preflight.validate_gpu(uuid, 19000, line, "123")
+    for processes in ("123, 14\n456, 501", "123", "123, N/A", "123, -1"):
+        with pytest.raises(ValueError, match="busy GPU"):
+            preflight.validate_gpu(uuid, 19000, line, processes)
     with pytest.raises(ValueError, match="unexpected device"):
         preflight.validate_gpu(uuid, 19000, line.replace("8.6", "7.0"), "")
     with pytest.raises(ValueError, match="exactly one GPU"):
         preflight.validate_gpu(uuid, 19000, line + "\n" + line, "")
+
+
+def test_device_gate_rechecks_only_utilization_after_training(monkeypatch):
+    uuid = f"GPU-{uuid4()}"
+    gpu = f"{uuid}, 0000:01:00.0, test, 0, 8.6, 20480, 20000, "
+    busy, idle = gpu + "79", gpu + "0"
+    waits = []
+    monkeypatch.setattr(preflight.time, "sleep", waits.append)
+
+    def snapshot(*responses, after_training=True):
+        samples = iter(responses)
+        monkeypatch.setattr(preflight.subprocess, "check_output", lambda *a, **kw: next(samples))
+        return preflight.gpu_snapshot(uuid, 16000, after_training=after_training)
+
+    with pytest.raises(ValueError, match="busy GPU"):
+        snapshot(busy, "123, 14", after_training=False)
+    with pytest.raises(ValueError, match="busy GPU"):
+        snapshot(busy, "123, 501")
+    assert not waits
+    assert snapshot(busy, "123, 14", idle, "123, 14")["utilization.gpu"] == "0"
+    with pytest.raises(ValueError, match="busy GPU"):
+        snapshot(busy, "123, 14", busy, "123, 14")
+    with pytest.raises(ValueError, match="busy GPU"):
+        snapshot(busy, "123, 14", idle, "456, 501")
+    assert waits == [2, 2, 2]
 
 
 def test_preprocessed_paths_and_bucket(tmp_path):
@@ -134,7 +161,12 @@ def test_preprocessed_paths_and_bucket(tmp_path):
         preflight.load_inputs(cases(ANIMA), path)
     (tmp_path / "sample_0896x1200_anima.npz").write_bytes(b"fixture")
     (tmp_path / "sample_anima_te.safetensors").write_bytes(b"fixture")
-    assert preflight.load_inputs(cases(ANIMA), path)[1] == {"anima": 1}
+    alias = tmp_path / "text_encoder.safetensors"
+    alias.symlink_to(tmp_path / "weights.safetensors")
+    path.write_text(toml.dumps({"anima": {**inputs, "qwen3": str(alias)}}))
+    resolved, counts = preflight.load_inputs(cases(ANIMA), path)
+    assert counts == {"anima": 1}
+    assert resolved["anima"]["qwen3"] == str(alias)
     Image.new("RGB", (512, 512)).save(image)
     with pytest.raises(ValueError, match="896x1200"):
         preflight.load_inputs(cases(ANIMA), path)
