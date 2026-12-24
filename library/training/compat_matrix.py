@@ -33,6 +33,7 @@ logger = logging.getLogger(__name__)
 VALID_SELECTIVE_CHECKPOINTS = {
     "off",
     "adapter_aware",
+    "split_attention",
     "every_other",
     "mlp_only",
     "mlp_layer1_only",
@@ -1644,6 +1645,18 @@ def check_training_compat(  # guard-ok: preserve established validation ordering
             "--selective_checkpoint must be one of: "
             + ", ".join(sorted(VALID_SELECTIVE_CHECKPOINTS)),
         )
+    elif selective_checkpoint == "split_attention":
+        attention = str(_get(config, "attn_mode", "") or "").strip().lower()
+        # These two-stream adapters replace Block.forward and own their checkpoints.
+        two_stream = _bool_value(_get(config, "use_easycontrol")) or _bool_value(_get(config, "use_byg"))
+        if (canonical_family != "anima" or blocks_to_swap or torch_compile or two_stream
+                or attention not in {"torch", "sdpa", "mem_efficient"}):
+            out.error(
+                "split_attention_contract", "selective_checkpoint",
+                "selective_checkpoint=split_attention requires Anima without EasyControl/BYG, "
+                "attn_mode=torch/sdpa or mem_efficient, torch_compile=false, blocks_to_swap=0 "
+                "and auto_block_swap=false.",
+            )
 
     if family_spec.plain_lora_only:
         adapter_conflicts = []

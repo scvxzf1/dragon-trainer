@@ -6,6 +6,10 @@ from typing import Any
 
 
 STATIC_COMPAT_MESSAGES_ZH: dict[str, str] = {
+    "split_attention_contract": (
+        "split_attention 仅适用于 Anima，请选 torch、sdpa 或 mem_efficient，"
+        "关闭 EasyControl、BYG、torch_compile、auto_block_swap 并设置 blocks_to_swap=0。"
+    ),
     "invalid_selective_checkpoint": (
         "selective_checkpoint 取值不受支持；请改为 off、adapter_aware、"
         "mlp_only、peak_blocks_mlp 等已知模式。"

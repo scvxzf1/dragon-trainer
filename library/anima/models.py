@@ -644,6 +644,7 @@ class Attention(nn.Module):
     ) -> None:
         super().__init__()
         self.is_selfattn = context_dim is None
+        self.cache_sdpa = False
 
         context_dim = query_dim if context_dim is None else context_dim
         inner_dim = head_dim * n_heads
@@ -790,7 +791,15 @@ class Attention(nn.Module):
         # return self.compute_attention(q, k, v)
         qkv = [q, k, v]
         del q, k, v
-        result = attention_dispatch.dispatch_attention(qkv, attn_params=attn_params)
+        if self.cache_sdpa and self.training and torch.is_grad_enabled():
+            from library.anima.selective_checkpoint import self_sdpa_mode
+
+            if attn_params.attn_mode not in {"torch", "mem_efficient"}:
+                raise ValueError("split_attention requires torch or mem_efficient attention")
+            with self_sdpa_mode():
+                result = attention_dispatch.dispatch_attention(qkv, attn_params=attn_params)
+        else:
+            result = attention_dispatch.dispatch_attention(qkv, attn_params=attn_params)
         if check_finite:
             _assert_finite_tensor(
                 result,
@@ -1423,6 +1432,7 @@ class Block(nn.Module):
         self, cpu_offload: bool = False, unsloth_offload: bool = False
     ):
         self.gradient_checkpointing = True
+        self.self_attn.cache_sdpa = False
         self.cpu_offload_checkpointing = cpu_offload if not unsloth_offload else False
         self.unsloth_offload_checkpointing = unsloth_offload
         self.adapter_aware_checkpointing = False
@@ -1431,6 +1441,7 @@ class Block(nn.Module):
 
     def disable_gradient_checkpointing(self):
         self.gradient_checkpointing = False
+        self.self_attn.cache_sdpa = False
         self.cpu_offload_checkpointing = False
         self.unsloth_offload_checkpointing = False
         self.adapter_aware_checkpointing = False
@@ -1439,6 +1450,7 @@ class Block(nn.Module):
 
     def enable_mlp_checkpointing(self):
         self.gradient_checkpointing = False
+        self.self_attn.cache_sdpa = False
         self.cpu_offload_checkpointing = False
         self.unsloth_offload_checkpointing = False
         self.adapter_aware_checkpointing = False
@@ -1447,6 +1459,7 @@ class Block(nn.Module):
 
     def enable_mlp_layer1_checkpointing(self):
         self.gradient_checkpointing = False
+        self.self_attn.cache_sdpa = False
         self.cpu_offload_checkpointing = False
         self.unsloth_offload_checkpointing = False
         self.adapter_aware_checkpointing = False
@@ -1462,6 +1475,7 @@ class Block(nn.Module):
         self.cpu_offload_checkpointing = False
         self.unsloth_offload_checkpointing = False
         self.adapter_aware_checkpointing = True
+        self.self_attn.cache_sdpa = False
         self.adapter_aware_checkpoint_max_save_numel = int(max_save_numel)
         self.mlp_checkpointing = False
         self.mlp.layer1_checkpointing = False
@@ -1854,11 +1868,20 @@ class Block(nn.Module):
                     x_B_T_H_W_D, emb_B_T_D, crossattn_emb, attn_params,
                     rope_cos_sin, adaln_lora_B_T_3D, use_fp32,
                 )
+                context_fn = None
+                if getattr(self.self_attn, "cache_sdpa", False):
+                    from library.anima.selective_checkpoint import split_attention_context
+
+                    context_fn = split_attention_context
                 if getattr(self, "_jetfire_down_checkpoint", False) and not torch.compiler.is_compiling():
                     from library.quantization.jetfire_fused_wiring import can_defer_anima_down, checkpoint_anima_down
 
                     if can_defer_anima_down(self, x_B_T_H_W_D, attn_params, use_fp32):
-                        return checkpoint_anima_down(self, *inputs)
+                        if context_fn is None:
+                            return checkpoint_anima_down(self, *inputs)
+                        return checkpoint_anima_down(self, *inputs, context_fn=context_fn)
+                if context_fn is not None:
+                    return torch_checkpoint(self._forward, *inputs, use_reentrant=False, context_fn=context_fn)
                 return torch_checkpoint(self._forward, *inputs, use_reentrant=False)
         else:
             return self._forward(
@@ -2137,6 +2160,7 @@ class Anima(ExplicitBlockSwapMixin, nn.Module):
         valid_modes = {
             "off",
             "adapter_aware",
+            "split_attention",
             "every_other",
             "mlp_only",
             "mlp_layer1_only",
@@ -2149,6 +2173,10 @@ class Anima(ExplicitBlockSwapMixin, nn.Module):
                 "selective_checkpoint must be one of "
                 f"{', '.join(sorted(valid_modes))}; got {mode!r}"
             )
+        if mode == "split_attention" and (
+            getattr(self, "blocks_to_swap", None) or getattr(self, "_native_flatten", False)
+        ):
+            raise ValueError("split_attention requires resident, uncompiled Anima blocks")
         self.selective_checkpoint = mode
         peak_block_indices: set[int] = set()
         if mode.startswith("peak_blocks_"):
@@ -2160,6 +2188,9 @@ class Anima(ExplicitBlockSwapMixin, nn.Module):
             block.disable_gradient_checkpointing()
             if mode == "adapter_aware":
                 block.enable_adapter_aware_checkpointing()
+            elif mode == "split_attention":
+                block.enable_gradient_checkpointing()
+                block.self_attn.cache_sdpa = True
             elif mode == "every_other" and idx % 2 == 0:
                 block.enable_gradient_checkpointing(
                     cpu_offload=False, unsloth_offload=False
@@ -2234,6 +2265,8 @@ class Anima(ExplicitBlockSwapMixin, nn.Module):
         token-count cluster a tight dynamic specialization. It is inert when
         ``dynamic_seq`` is false.
         """
+        if getattr(self, "selective_checkpoint", "off") == "split_attention":
+            raise ValueError("split_attention requires torch_compile=false")
         self._native_flatten = True
 
         # Local import: library.datasets.buckets does not import models, so
@@ -2469,6 +2502,8 @@ class Anima(ExplicitBlockSwapMixin, nn.Module):
         device: torch.device,
         **offloader_kwargs,
     ):
+        if num_blocks and getattr(self, "selective_checkpoint", "off") == "split_attention":
+            raise ValueError("split_attention requires blocks_to_swap=0")
         self._init_explicit_block_swap(
             num_blocks,
             device,
