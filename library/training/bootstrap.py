@@ -1351,7 +1351,11 @@ class TrainingBootstrap:
                 if flag:
                     trainer.prepare_text_encoder_grad_ckpt_workaround(i, t_enc)
         else:
-            unet.eval()
+            # split_attention owns its block checkpoints with the full flag off.
+            if getattr(args, "selective_checkpoint", "off") == "split_attention":
+                unet.train()
+            else:
+                unet.eval()
             for t_enc in text_encoders:
                 if t_enc is None:
                     continue

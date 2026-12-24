@@ -168,6 +168,7 @@ MODEL_FAMILY_REGISTRY: dict[str, ModelFamilySpec] = {
                 {
                     "off",
                     "adapter_aware",
+                    "split_attention",
                     "every_other",
                     "mlp_only",
                     "mlp_layer1_only",

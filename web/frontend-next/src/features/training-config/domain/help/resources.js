@@ -672,6 +672,7 @@ export const FIELD_HELP_RESOURCES_ZH = {
       { value: 'off', when: '关闭选择性重算（默认；使用 gradient_checkpointing 开关控制）。' },
       { value: 'every_other', when: '每隔 1 个块做一次完整重算（Krea-2 唯一支持的选择性模式）。' },
       { value: 'adapter_aware', when: '缓存较小的 adapter 中间态、重算底模大激活（Anima 推荐）。' },
+      { value: 'split_attention', when: 'Anima 全层重算时缓存自注意力结果。需关闭编译和换块，使用 torch 或 mem_efficient 的融合 SDPA，未命中会报错。' },
       { value: 'mlp_only', when: '仅重算 MLP 层激活。' },
       { value: 'mlp_layer1_only', when: '仅重算 MLP 第一层扩展激活。' },
       { value: 'peak_blocks_adapter_aware', when: '只对指定峰值块使用 adapter_aware。' },

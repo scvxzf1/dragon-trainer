@@ -403,7 +403,9 @@ def _anima_down_prefix(block, *args, **kwargs):
     return block._gated_residual_add(residual, gate, down)
 
 
-def checkpoint_anima_down(block, *args, **kwargs):
+def checkpoint_anima_down(block, *args, context_fn=None, **kwargs):
+    if context_fn is not None:
+        kwargs["context_fn"] = context_fn
     result = checkpoint(_anima_down_prefix, block, *args, **kwargs, use_reentrant=False)
     if not isinstance(result, tuple):
         return result

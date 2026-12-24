@@ -1463,6 +1463,7 @@ def add_dit_training_arguments(parser: argparse.ArgumentParser):
         choices=[
             "off",
             "adapter_aware",
+            "split_attention",
             "every_other",
             "mlp_only",
             "mlp_layer1_only",
@@ -1471,10 +1472,12 @@ def add_dit_training_arguments(parser: argparse.ArgumentParser):
             "peak_blocks_mlp_layer1",
         ],
         help=(
-            "Selective DiT activation checkpointing for block-swap training. "
+            "Selective DiT activation checkpointing. "
             "off keeps the normal path; every_other checkpoints every other block; "
             "adapter_aware checkpoints full DiT blocks but caches small adapter/router "
-            "intermediates; "
+            "intermediates; split_attention caches fused self-attention SDPA in "
+            "resident eager Anima blocks (attn_mode=torch or mem_efficient, "
+            "gradient_checkpointing=false); "
             "mlp_only checkpoints each block's full MLP branch; mlp_layer1_only "
             "checkpoints only MLP layer1+GELU; peak_blocks_* applies only to "
             "--selective_checkpoint_blocks."

@@ -59,6 +59,7 @@ export const FALLBACK_MODEL_FAMILIES = Object.freeze([
             selective_checkpoint_modes: [
                 'adapter_aware', 'every_other', 'mlp_layer1_only', 'mlp_only', 'off',
                 'peak_blocks_adapter_aware', 'peak_blocks_mlp', 'peak_blocks_mlp_layer1',
+                'split_attention',
             ],
             supports_checkpoint_offload: true,
             supports_v100_flash_stability: true,

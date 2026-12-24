@@ -285,7 +285,7 @@ def apply_jetfire_to_training_model(
     )
     if fused_nonlinear:
         fused_summary = apply_jetfire_fused_nonlinear(unet, scale_format=scale_format)
-        if (not block_swap and getattr(unet, "selective_checkpoint", "off") == "off"
+        if (not block_swap and getattr(unet, "selective_checkpoint", "off") in {"off", "split_attention"}
                 and mode == "bidirectional_int8" and not stochastic_rounding
                 and scale_format == "e8m0" and backward_scale_format == "fp32"):
             for block in unet.modules():

@@ -50,7 +50,9 @@ Z-Image 的无偏置冻结 W2 在融合开启和关闭时均自动按 token 缩�
 
 Anima 使用 `--base_compute w8a8_jetfire --jetfire_fused_nonlinear --gradient_checkpointing` 时，符合条件的层自动跳过 FFN 下投影（Down）重算。每次前向加反向只执行一次 Down 前向，Up 仍执行两次。激活编码当场消费。
 
-适用条件为原生 CUDA、BF16、常驻 eager、标准全层检查点、双向 K32/E8M0、`jetfire_backward_scale=fp32`、`jetfire_stochastic_rounding=false`。Down 需要单个能融合升维的普通 LoRA（rank 1–64、关闭模块 dropout 和 FP32 适配器计算），末端门控须冻结。编译、换块、选择性检查点、CPU/Unsloth 卸载、算子级探针、有限值检查和 MLP 钩子沿用原路径。
+适用条件为原生 CUDA、BF16、常驻 eager、标准全层检查点或 `split_attention`、双向 K32/E8M0、`jetfire_backward_scale=fp32`、`jetfire_stochastic_rounding=false`。Down 需要单个能融合升维的普通 LoRA（rank 1–64、关闭模块 dropout 和 FP32 适配器计算），末端门控须冻结。编译、换块、其他选择性检查点、CPU/Unsloth 卸载、算子级探针、有限值检查和 MLP 钩子沿用原路径。
+
+若要同时缓存自注意力结果，关闭 `gradient_checkpointing`，改用 `--selective_checkpoint split_attention --attn_mode torch`。普通 BF16 和关闭 Jetfire 非线性融合的常驻 eager 训练也能单独使用此缓存。融合 SDPA 未命中时训练报错。详见 [Anima 自注意力缓存接线与验收](../findings/anima_split_attention_wiring_20261225.md)。
 
 第 0 层首次命中时输出 INFO 日志 `[jetfire] Anima block=0 down_recompute=off`，其余层首次命中写入 DEBUG。SM86 上 Anima 4200 token 的配对短训峰值增加 5.47 MiB，含 AdamW 的步时收益有波动。详见 [Wave 1–2 与融合实测](../findings/jetfire_wave12_ga102_20261212.md) §17。
 
