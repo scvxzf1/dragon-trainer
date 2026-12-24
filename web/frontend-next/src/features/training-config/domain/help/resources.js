@@ -294,7 +294,7 @@ export const FIELD_HELP_RESOURCES_ZH = {
       {
         value: 'w8a8_jetfire',
         when: 'Block INT8（Jetfire）按 32×32 分块量化，默认前向与输入梯度均使用 INT8。',
-        detail: '切换到 Jetfire 通常会开启融合非线性。Anima 在未编译且已启用 DiT 归一化融合时保留原选择。Linux 上的 sm80+ 设备在编译工具链可用时默认加载原生 CUDA 扩展。扩展无法加载时自动回退到 Triton。',
+        detail: '切换到 Jetfire 通常会开启融合非线性。Anima 和 Z-Image 在未编译且已启用 DiT 归一化融合时保留原选择。Linux 上的 sm80+ 设备在编译工具链可用时默认加载原生 CUDA 扩展。扩展无法加载时自动回退到 Triton。',
       },
       {
         value: 'w8a8_fp8',
@@ -415,8 +415,9 @@ export const FIELD_HELP_RESOURCES_ZH = {
   jetfire_fused_nonlinear: {
     version: 2,
     summary: '五族均可将归一化、调制和 MLP 激活融合为 32×32 Block-INT8。',
-    recommendation: '切换到 Jetfire 或应用显存预设时通常自动开启。Anima 在未编译且 DiT 选择 auto、all 或含 norm 的组合时保留原选择，关闭此项可让 DiT 合并残差门控与后续归一化。可手动开启以使用 INT8 直供和符合条件的 Down 重算优化。重新打开配置时沿用保存值。训练日志中的 fused_producers 表示实际启用的融合算子数量。Anima 长训建议同时开启反向随机舍入。',
+    recommendation: '切换到 Jetfire 或应用显存预设时通常自动开启。Anima 和 Z-Image 在未编译且 DiT 选择 auto、all 或含 norm 的组合时保留原选择（默认关闭）。可手动开启 INT8 直供，重新打开配置时沿用保存值。\nAnima 关闭此项可让 DiT 合并残差门控与后续归一化，开启后符合条件的 Down 可免重算。Anima 长训建议同时开启反向随机舍入。训练日志中的 fused_producers 表示实际启用的融合算子数量。',
     constraints: [
+      { text: 'Z-Image 在 SM86 上的 5 步短训中（eager、DiT auto、换块 0 或 3），开启此项后中位步时增加 17–30 ms，峰值 allocated 增加约 84.5 MiB。', families: ['z_image'] },
       'Z-Image 支持按噪声掩码调制，Qwen Image 2.1 支持按目标 token 掩码调制。',
       '两种 jetfire_mode 均可用。需要浮点激活的 LoRA 分支会保留相应输入。',
     ],

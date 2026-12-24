@@ -457,11 +457,8 @@ def _flash_varlen_attention(
 ) -> Tensor:
     """Run dynamic token packing outside compiled checkpointed blocks.
 
-    Boolean packing and the padded-output scatter have data-dependent shapes.
-    AOTAutograd can compile the forward, but checkpoint recomputation lowers
-    ``IndexPutBackward`` through ``aten.nonzero`` and fails in Inductor.  The
-    FlashAttention kernel still runs normally; only its small packing wrapper
-    remains eager while the surrounding DiT block stays compiled.
+    Boolean masks yield a data-dependent number of indices via ``nonzero``.
+    Keep packing and padded-output restoration eager across checkpoint recomputation.
     """
     from networks import attention_dispatch
 

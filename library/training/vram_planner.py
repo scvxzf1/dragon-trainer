@@ -411,12 +411,12 @@ def _build_runtime_quant_templates(
         templates.append(_make_candidate_template(
             **common,
             profile_id="w8a8_jetfire_eager",
-            label="W8A8 Jetfire + Eager Triton 融合",
+            label="W8A8 Jetfire + DiT Triton 融合" if prefer_eager else "W8A8 Jetfire",
             quant_mode="w8a8_jetfire",
             gradient_checkpointing=True,
             eager_fusion=prefer_eager,
             prequantized_format=None,
-            extra_patch={"jetfire_fused_nonlinear": not (family == "anima" and prefer_eager)},
+            extra_patch={"jetfire_fused_nonlinear": not (family in {"anima", "z_image"} and prefer_eager)},
             notes=["8-bit 分块 INT8 动态量化，大幅降权重量并保持 BF16 精度域。"],
         ))
     if family == "krea2_raw":
