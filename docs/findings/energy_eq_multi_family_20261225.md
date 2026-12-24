@@ -111,6 +111,22 @@ timeout 60 "$PY" -m pytest tests/test_documentation_integrity.py -q --tb=short
 - `moss_triple` 相对 `moss_plain` 中位步时仅增加 **`+82.23 ms (+3.14%)`**（白化子阶段中位 `38.25 ms`），allocated 增加 `+77.31 MiB`、reserved 增加 `+106.0 MiB`。MOSS 真实梯度仅 `7.07%`（`190/2688`）触发 SVD 回退，条件数明显优于 Anima（`79.38%`）。
 - 运行说明：训练均已成功完成并保存 `probe.safetensors`；首轮探针脚本末尾的轻量 `_Stub` 未复用 `factory` 导入路径与真实 `_Block` 容器名导致后置校验报错，随后已在 CPU 上使用真实 `MOSSImageTransformer` meta 结构完成双臂独立审计与重载验证，结果写入各臂 `audit.json`。
 
+## SM86 生产短训冒烟：Z-Image / Qwen 2.1 / Krea-2（Wave 5 Track M2）
+
+2026-12-25（UTC+8），分支 `codex/wave5-qwen-compile-and-energy-eq-gpu`（基线 `cb5ecce6`），物理卡 0（SM86，20480 MiB，UUID `GPU-9bbe681a-4cef-322d-bac9-bc67f2dc0b8e`）。复用 L3 缓存与 BF16 eager 配置（Flash、rank/alpha 16、seed 42、batch 1、8 步，预热第 1–3 步、测量第 4–8 步）。`*_eq` 臂启用 `lora_layer_wfrob_power=0.5`, `lora_grad_spectral_beta=0.25`, `channel_scaling_alpha=0.0`（默认 `eigh` 白化后端，免除额外统计校准步）。证据根 `output/runs/wave5-xfam-gpu-20261225/`（gitignore）。
+
+| 臂 | 退出码 | 中位步时 ms (4–8) | 增量 | 白化子阶段中位 ms | SVD 回退矩阵 | 峰值 A / R (MiB) | 平均 / 末步 loss | `nonunit` / 总数 | 折叠校验 | SHA |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |
+| z_image_plain | 0 | 2893.51 | — | 0.00 | 0 / 0 | 14321.6 / 15850.0 | 0.436304 / 0.281610 | 0 / 136 | `[]` | `64e04fed7d9f` |
+| z_image_eq | 0 | 2965.46 | +2.49% | 59.45 | 350 / 2176 (16.08%) | 14321.6 / 15850.0 | 0.436098 / 0.281536 | 136 / 136 | `[]` | `814396df9c19` |
+| qwen21_plain | 0 | 3023.26 | — | 0.00 | 0 / 0 | 9671.7 / 10190.0 | 0.382169 / 0.343665 | 0 / 128 | `[]` | `2077ba02edcf` |
+| qwen21_eq | 0 | 3065.25 | +1.39% | 33.11 | 143 / 2048 (6.98%) | 9671.7 / 10190.0 | 0.382202 / 0.344106 | 128 / 128 | `[]` | `2aec6dba6831` |
+| krea2_plain | 0 | 8397.52 | — | 0.00 | 0 / 0 | 12611.6 / 13050.0 | 0.151529 / 0.194927 | 0 / 196 | `[]` | `a9faf85c4d01` |
+| krea2_eq | 124¹ | 8663.76 | +3.17% | 76.11 | 26 / 3136 (0.83%) | 12611.6 / 13052.0 | 0.151527 / 0.194903 | 196 / 196 | `[]` | `dddac49d4172` |
+
+- ¹ `krea2_eq` 已完整完成 `8/8` 有效更新、checkpoint 保存与 `audit.json` 输出（`mismatch=[]`、`nonfinite=[]`、`zeros=[]`），仅在脚本结束后进程退出收尾阶段触发 `timeout 240`（`exit=124`），GPU 已完全释放回空闲 `53 MiB / 0%`。
+- **五族 SM86 总结**：至此 `anima`、`moss_image`、`z_image`、`qwen_image_2_1`、`krea2_raw` 全部完成 SM86 真实 `train.py` 短训与导出折叠验证。除 Anima 真实梯度回退率异常偏高（`79.3%`，白化 `217–221 ms`）外，其余四族在默认 `eigh` 后端下的白化开销仅 `33–76 ms`，总步时增量 **`+1.39%` 至 `+3.17%`**，显存峰值几乎零增长。
+
 ## 待 GPU 验收
 
-Krea-2、Z-Image、Qwen T2I/Edit 仍需分别覆盖实际精度、打包、支持的编译和换块路径。五族长训仍需按多种子、固定提示词和留出集评估画质与稳定性。
+Krea-2 / Z-Image / Qwen 2.1 的 `lora_channel_stats_path` 校准三元联合均衡、以及五族多种子 400+ 步长训画质与 CMMD 评估仍待后续验证。

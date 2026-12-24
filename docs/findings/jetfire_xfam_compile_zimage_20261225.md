@@ -103,3 +103,10 @@ CUDA_VISIBLE_DEVICES="" "${runner[@]}" --audit "$R/$suite-gpu"
 [实测] 指定卡上，修复后的 Z-Image 在两种换块设置和两种 Jetfire 融合状态下均完成了所有更新。Krea-2、Qwen 的整模常驻训练可走块编译，图断集中在注意力路径。[实验说明](../experimental/jetfire-triton-m23.md)据此更新了两族的编译短训状态。此前单块捕获、W2 零行诊断仍适用于各自的输入与观测范围。
 
 [未验证] 这里只有同一设备和 seed 的短窗口。多种子长训质量、逐步数值等价、编译相对 eager 的净收益、换块与编译组合、跨分辨率动态重编译次数和修复前后同配置的因果对照仍缺证据。
+
+## Wave 5 复核：Qwen Image 2.1 `outputs.append` 图断消除（Track M1）
+
+2026-12-25（UTC+8），分支 `codex/wave5-qwen-compile-and-energy-eq-gpu`（基线 `cb5ecce6`，含 Wave 4 Track K 将 `outputs.append` 改为 `torch.cat((*prefix_outputs, target), dim=1)` 的修复），物理卡 0（SM86，`GPU-9bbe681a-4cef-322d-bac9-bc67f2dc0b8e`）。复用与 Wave 3 完全一致的 Qwen 2.1 `compile_smoke` 配置（`w8a8_jetfire`、`torch_compile=true`、`compile_dynamic_seq=true`、`compile_block_scope="all"`、`attn_mode="flash"`、`TORCH_LOGS=graph_breaks`、5 步），证据根 `output/runs/wave5-xfam-gpu-20261225/qwen_compile_smoke/`（gitignore）。
+
+- **图断位置**：由 Wave 3 的 2 处唯一位置（`:70` 与 `:134 outputs.append`）降为 **仅 1 处唯一位置**——`library/models/qwen_image_2_1/attention_backend.py:70`（5 次触发，全部为有意保留的 `_flash_varlen_attention` `@torch.compiler.disable` 边界）。`list.append` 图断已在真实 SM86 CUDA + FlashAttention + Inductor 下完全消除。
+- **运行结果**：退出码 0、`status="ok"`、`compiled 32/32 block forwards (backend=inductor, dynamic=True)`；第 2–5 步相邻时间戳差为 `1.844, 1.799, 1.850, 1.803 s`（第 3–5 步中位 **`1.803 s`**，Wave 3 为 `1.811 s`），峰值 `8.77 / 8.98 GiB`，末步 loss `0.301966`（Wave 3 为 `0.301980`），`probe.safetensors` SHA12 `dcec75aedb0a`。
