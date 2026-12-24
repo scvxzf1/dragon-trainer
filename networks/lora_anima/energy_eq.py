@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import math
+import os
+from collections import defaultdict
 from dataclasses import dataclass
 from functools import partial
 from typing import Mapping
@@ -156,36 +158,132 @@ def compute_weight_frob_layer_scales(norms: torch.Tensor, power: float) -> torch
     return (values / median.clamp_min(1e-6)).pow(power).clamp(0.25, 4.0)
 
 
+# Smaller chunks improve CPU cache locality. These are scratch estimates,
+# excluding solver workspaces and the minimum of one complete projection.
+_WHITEN_CPU_BATCH_BYTES = 16 * 1024**2
+_WHITEN_BATCH_BYTES = 64 * 1024**2
+_WHITEN_BACKEND_ENV = "DRAGON_ENERGY_EQ_WHITEN_BACKEND"
+
+
+def _whitening_backend() -> str:
+    backend = os.getenv(_WHITEN_BACKEND_ENV, "eigh").strip().lower()
+    if backend not in ("eigh", "ns", "svd"):
+        raise ValueError(f"{_WHITEN_BACKEND_ENV} must be eigh, ns or svd, got {backend!r}")
+    return backend
+
+
+def _check_matrix(grad: torch.Tensor) -> None:
+    if grad.ndim != 2 or not grad.is_floating_point():
+        raise ValueError("spectral whitening requires a floating-point matrix")
+
+
+def _svd_polar(matrix: torch.Tensor) -> torch.Tensor:
+    u, _, vh = torch.linalg.svd(matrix, full_matrices=False)
+    return u @ vh
+
+
+def _eigh_inv_sqrt(gram: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    values, vectors = torch.linalg.eigh(gram)
+    # Forming the Gram squares the condition number. Reject the entire
+    # matrix when the small eigenvalues lose precision, including nulls.
+    reliable = values[:, 0] > 1e-4 * values[:, -1]
+    weights = values.masked_fill(~reliable[:, None], 1.0).rsqrt()
+    return torch.bmm(vectors * weights.unsqueeze(1), vectors.mT), reliable
+
+
+def _ns_inv_sqrt(gram: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Seven coupled Newton-Schulz steps on the small Gram for A/B runs."""
+    # The maximum absolute row sum bounds the spectral radius.
+    scale = gram.abs().sum(-1, keepdim=True).amax(-2, keepdim=True).clamp_min(1e-30)
+    identity = torch.eye(gram.size(-1), device=gram.device, dtype=gram.dtype).expand_as(gram)
+    y, z = gram / scale, identity
+    for _ in range(7):
+        factor = torch.baddbmm(identity, z, y, beta=1.5, alpha=-0.5)
+        y, z = torch.bmm(y, factor), torch.bmm(factor, z)
+    residual = (torch.bmm(z, y) - identity).abs().amax(dim=(-2, -1))
+    return z * scale.rsqrt(), residual < 1e-5
+
+
+def _batched_polar(matrix: torch.Tensor, backend: str) -> torch.Tensor:
+    tall = matrix.size(1) > matrix.size(2)
+    wide = matrix.mT if tall else matrix
+    gram = torch.bmm(wide, wide.mT)
+    inverse, reliable = _ns_inv_sqrt(gram) if backend == "ns" else _eigh_inv_sqrt(gram)
+    polar = torch.bmm(matrix, inverse) if tall else torch.bmm(inverse, matrix)
+    # A pseudoinverse drops null directions that the original thin SVD
+    # completes. Gather exceptions once per chunk, in the original orientation.
+    nonzero = gram.diagonal(dim1=-2, dim2=-1).amax(-1) > 0
+    indices = (nonzero & ~reliable).nonzero(as_tuple=True)[0]
+    if indices.numel():
+        polar.index_copy_(0, indices, _svd_polar(matrix.index_select(0, indices)))
+    return polar
+
+
+def _whiten_batch(grad: torch.Tensor, beta: float, backend: str) -> torch.Tensor:
+    """Whiten independent matrices, keeping invalid inputs visible to GradScaler."""
+    with torch.autocast(device_type=grad.device.type, enabled=False):
+        matrix = grad.float()
+        peak = matrix.abs().amax(dim=(-2, -1), keepdim=True)
+        active = torch.isfinite(peak) & (peak > 0)
+        # Rescale only extreme magnitudes to keep FP32 sums of squares in range.
+        scale = torch.where(active & ((peak < 1e-12) | (peak > 1e12)), peak, 1.0)
+        matrix = torch.where(active, matrix, 0.0).div_(scale)
+        polar = _svd_polar(matrix) if backend == "svd" else _batched_polar(matrix, backend)
+        norm = matrix.norm(dim=(-2, -1), keepdim=True)
+        polar_norm = polar.norm(dim=(-2, -1), keepdim=True)
+        polar.mul_(norm / polar_norm.clamp_min(1e-12))
+        # Both operands are private scratch. Reuse them for the original blend.
+        blended = matrix.mul_(1 - beta).add_(polar.mul_(beta))
+        blended = blended.mul_(scale).to(grad.dtype)
+        # A finite FP32 result can overflow on the way back to FP16.
+        valid = active & (polar_norm > 0) & torch.isfinite(blended.abs().amax(dim=(-2, -1), keepdim=True))
+        return torch.where(valid, blended, grad)
+
+
 @torch.no_grad()
 def apply_spectral_grad_whitening(grad: torch.Tensor, beta: float) -> torch.Tensor:
-    """Blend a gradient with its norm-matched thin-SVD polar factor."""
+    """Blend a gradient with its norm-matched polar factor without mutating it."""
     beta = _spectral_beta(beta)
     if beta == 0:
         return grad
-    if grad.ndim != 2 or not grad.is_floating_point():
-        raise ValueError("spectral whitening requires a floating-point matrix")
-    with torch.autocast(device_type=grad.device.type, enabled=False):
-        matrix = grad.float()
-        # Keep overflow visible to the trainer's finite guard / GradScaler.
-        # SVD itself must never receive NaN/Inf, even on a dropped step.
-        norm = matrix.norm()
-        finite = torch.isfinite(norm)
-        matrix = torch.where(finite, matrix, 0.0)
-        u, _, vh = torch.linalg.svd(matrix, full_matrices=False)
-        polar = u @ vh
-        polar = polar * (norm / polar.norm().clamp_min(1e-12))
-        blended = (1 - beta) * matrix + beta * polar
-        return torch.where(finite, blended.to(grad.dtype), grad)
+    _check_matrix(grad)
+    if not grad.numel():
+        return grad
+    backend = _whitening_backend()
+    if backend == "svd":
+        return _whiten_batch(grad, beta, backend)
+    return _whiten_batch(grad.unsqueeze(0), beta, backend).squeeze(0)
 
 
 @torch.no_grad()
 def whiten_lora_gradients(loras, beta: float) -> None:
     """Transform accumulated, synchronized DiT gradients once before clipping."""
+    beta = _spectral_beta(beta)
+    if beta == 0:
+        return
+    backend = _whitening_backend()
+    groups = defaultdict(list)
     for lora in loras:
         for projection in (lora.lora_down, lora.lora_up):
             grad = projection.weight.grad
-            if grad is not None:
-                grad.copy_(apply_spectral_grad_whitening(grad, beta))
+            if grad is None:
+                continue
+            _check_matrix(grad)
+            if grad.numel():
+                groups[grad.shape, grad.dtype, grad.device].append(grad)
+    for group in groups.values():
+        if backend == "svd":
+            for grad in group:
+                grad.copy_(_whiten_batch(grad, beta, backend))
+            continue
+        budget = _WHITEN_CPU_BATCH_BYTES if group[0].device.type == "cpu" else _WHITEN_BATCH_BYTES
+        # Allow eight FP32 matrix-sized buffers for stacking, factors and output.
+        chunk_size = max(1, min(64, budget // (8 * 4 * group[0].numel())))
+        for start in range(0, len(group), chunk_size):
+            chunk = group[start:start + chunk_size]
+            result = _whiten_batch(torch.stack(chunk), beta, backend)
+            torch._foreach_copy_(chunk, result.unbind())
+            del result
 
 
 def require_dense_weight(module, name: str) -> torch.Tensor:
