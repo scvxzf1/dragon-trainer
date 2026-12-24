@@ -51,7 +51,7 @@ def test_random_polar_and_blend_match_thin_svd(rank, tall, beta):
         assert (result.norm() / original.double().norm() - 1).abs() < 2e-6
 
 
-@pytest.mark.parametrize("backend", ["eigh", "ns"])
+@pytest.mark.parametrize("backend", ["eigh", "eigh_fp64", "ns"])
 @pytest.mark.parametrize("rank", [16, 64])
 @pytest.mark.parametrize("tall", [False, True])
 def test_only_unsafe_spectra_need_svd(monkeypatch, backend, rank, tall):
@@ -80,7 +80,10 @@ def test_only_unsafe_spectra_need_svd(monkeypatch, backend, rank, tall):
 
     monkeypatch.setattr(torch.linalg, "svd", record_svd)
     eq.whiten_lora_gradients(loras, 0.35)
-    assert calls == [(4, *matrices[0].shape)]
+    # With rel_tol=1e-11, eigh_fp64 accurately solves logspace(0, -3) (Gram ratio 1e-6)
+    # and falls back only on logspace(0, -6), outer, and rank-deficient matrices (3 total).
+    expected_fallbacks = 3 if backend == "eigh_fp64" else 4
+    assert calls == [(expected_fallbacks, *matrices[0].shape)]
     for result, ref in zip(matrices, expected, strict=True):
         assert result.isfinite().all()
         torch.testing.assert_close(result, ref, rtol=1e-5, atol=1e-6)
@@ -89,7 +92,7 @@ def test_only_unsafe_spectra_need_svd(monkeypatch, backend, rank, tall):
             torch.testing.assert_close(torch.linalg.cond(result), torch.linalg.cond(ref), rtol=1e-5, atol=1e-5)
 
 
-@pytest.mark.parametrize("backend", ["eigh", "ns", "svd", "batched_svd"])
+@pytest.mark.parametrize("backend", ["eigh", "eigh_fp64", "ns", "svd", "batched_svd"])
 def test_nonfinite_isolation_extreme_scales_and_empty(monkeypatch, backend):
     monkeypatch.setenv(eq._WHITEN_BACKEND_ENV, backend)
     base = torch.tensor([[1.0, 0.5, 0.0], [0.0, 0.125, 0.25]])
