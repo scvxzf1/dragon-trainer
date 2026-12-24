@@ -22,6 +22,7 @@
 - 独立 CLI 推理的 `single` 与 `batch`（`--mode batch --from_file`）已覆盖全部 5 个模型族：Anima 保留 `library/inference/batch_runner.py` 向量化分组路径，`krea2_raw` / `z_image` / `qwen_image_2_1`（仅 T2I）/ `moss_image` 通过 `library/inference/family_batch.py` 共享 TE → DiT → VAE 三阶段隔离执行器（`--infer_batch_size 1`）；`interactive` 仍仅 Anima 支持，走入口内 legacy `process_interactive`。
 - WebUI 模型选择下拉框暴露全部 5 个模型族。能力目录接口 `/api/config/model-families` 向前端暴露 `supported_inference_modes`、`supported_inference_samplers`、`supported_attention_modes`、`inference_lora_policy`、`image_test_flow_shift_default`、`automatic_flow_shift` 与 `flash_runtime_dtypes`，`web/services/image_test_service.py` 与 Next `ImageTestPage` 均据此按族动态约束采样器、注意力后端、精度、`flow_shift`、plain LoRA（`z_image` / `moss_image` / `qwen_image_2_1` 均为 `plain_single` 单权重契约）、Qwen T2I/Edit 参考图（1–4 张）与 MOSS `moss_te_quantization`（`nf4`/`bf16`/`auto`）；Qwen T2I、Qwen Edit 双参考图与 MOSS-Image T2I 已在 GA102 20GB 上通过隔离 WebUI 在线 HTTP + 真实权重端到端验收（记录见 [五模型族审计与验收 §10](findings/five_family_model_audit_20261210.md)）。
 - Anima、Krea-2 与 Z-Image 的 `supported_network_specs=None` 表示接口层允许尝试网络变体（不套用“非 Anima 仅 plain LoRA”白名单），不代表所有变体组合已完成长训质量验收；`supports_method_adapters=False` 仍拦截 IP-Adapter、EasyControl、BYG 等依赖专属训练 hook 的方法。
+- 五族的非流水线 plain DiT LoRA 均可显式启用能量均衡。层均衡要求稠密底模，安全通道缩放要求本族校准。详见[配置示例](methods/channel_scaling.md#opt-in-energy-equalization)与[跨族折叠和 CPU 验收](findings/energy_eq_multi_family_20261225.md)。
 
 ## Pipeline Parallel（PP v0）现状与契约
 

@@ -9,6 +9,7 @@ import torch
 
 from networks import ModuleCreationContext, NETWORK_REGISTRY
 from networks.lora_anima.config import LoRANetworkCfg
+from networks.lora_anima.energy_eq import require_dense_weight
 from networks.lora_anima.targeting import collect_lora_target_candidates
 from networks.lora_modules import (
     ChimeraHydraInferenceModule,
@@ -183,6 +184,8 @@ def _apply_channel_scale_kwargs(
         else:
             extra_kwargs["channel_scale"] = channel_scale
         network._channel_scale_hits += 1
+    elif cfg.energy_eq.safe_channel_scaling:
+        raise ValueError(f"Missing channel statistics for {lora_name} in {cfg.model_family} calibration")
     else:
         network._channel_scale_misses.append(lora_name)
 
@@ -286,6 +289,8 @@ def _build_lora_extra_kwargs(
 ):
     extra_kwargs = _base_extra_kwargs(network, cfg, effective_module_class)
     if cfg.down_init != "kaiming" and effective_module_class is LoRAModule:
+        if is_unet and cfg.energy_eq.layer_wfrob_power:
+            require_dense_weight(child_module, lora_name)
         extra_kwargs["down_init"] = cfg.down_init
 
     effective_spec = _effective_spec(nominal_spec, effective_module_class)

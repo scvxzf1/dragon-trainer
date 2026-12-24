@@ -280,7 +280,7 @@ def load_lora_network_weights(network, file):
 
     reabsorb_baked_inv_scale(network, weights_sd)
     energy_eq = getattr(network.cfg, "energy_eq", None)
-    if energy_eq and energy_eq.layer_wfrob_power:
+    if energy_eq and energy_eq.safe_channel_scaling:
         from networks.lora_anima.energy_eq import match_training_alphas
 
         match_training_alphas(network.unet_loras, weights_sd)
