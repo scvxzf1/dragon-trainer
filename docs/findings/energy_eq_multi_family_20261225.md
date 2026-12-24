@@ -1,6 +1,6 @@
 # 五族 plain DiT LoRA 能量均衡与权重折叠
 
-状态：五族稠密底模通过 L1 CPU 验证，生产 GPU 短训与长训画质待验收。
+状态：五族稠密底模通过 L1 CPU 验证；MOSS-Image 42 层完成 SM86 8 步生产短训冒烟与 CPU 重载审计，其余三族生产 GPU 短训与长训画质待验收。
 
 Track G，基线 `codex/integration-wave1@118d5107`，分支 `codex/wave2-energy-eq-xfam`。验证日期为 2026-12-24（美国东部时间），报告文件按 UTC 日期 20261225 命名。
 
@@ -95,6 +95,22 @@ timeout 60 "$PY" tasks.py vendor-sync --check
 timeout 60 "$PY" -m pytest tests/test_documentation_integrity.py -q --tb=short
 ```
 
+## SM86 生产短训冒烟：MOSS-Image 42 层（Wave 4 Track J）
+
+2026-12-25（UTC+8），分支 `codex/wave4-energy-eq-gpu`（基线 `99a37926`），物理卡 0（SM86，20480 MiB，UUID `GPU-9bbe681a-4cef-322d-bac9-bc67f2dc0b8e`）。复用只读权重 `models/moss_image/MOSS-Image-DiT` 与缓存 `dataset_moss_image.toml`（896×1200、BF16 eager、`blocks_to_swap=12`、rank/alpha 16、seed 42、batch 1、累积 1、uniform）。证据根 `output/runs/wave4-energy-eq-gpu-20261225/`（gitignore）。
+
+- **RMS 校准产物**：仅加载已缓存 latent 与 TE（`hiddens` + `mask`）与 42 层 DiT（9.5 GiB，无 TE/VAE 常驻），采样 4 份样本 × 3 个 sigma（`0.25, 0.5, 0.75`）生成 `moss_calib/moss_channel_rms.safetensors`（168 keys，元数据 `ss_model_family="moss_image"`, `stat_kind="rms"`，`min_rms=0.01493`, `max_rms=74.23122`，SHA 前 12 位 `0bf780d956b5`，峰值 `10273.84 / 10498.0 MiB`，耗时 `126.13 s`）。
+- **两臂 8 步对照**（预热第 1–3 步，保留第 4–8 步，`moss_triple` 启用 `lora_safe_channel_scaling=true`, `channel_scaling_alpha=1.0`, `lora_channel_stats_path`, `lora_layer_wfrob_power=0.5`, `lora_grad_spectral_beta=0.35`, 默认 `eigh`）：
+
+| 臂 | 第 4–8 步原始 ms | 中位 ms | 白化子阶段中位 ms | 峰值 A / R / 整卡 (MiB) | SVD 回退矩阵 | 平均 / 末步 loss | 导出与 CPU 重载 | SHA |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | --- | --- |
+| moss_plain | 2627.04, 2616.40, 2610.18, 2613.42, 2623.32 | 2616.40 | 0.00 | 9682.01 / 10396.0 / 10820 | 0 / 0 | 0.611706 / 0.632467 | 504 keys, 168/168 非零, `cpu_reload_ok=true` | `47594c4ae6dc` |
+| moss_triple | 2698.82, 2703.69, 2684.83, 2698.38, 2698.63 | 2698.63 | 38.25 | 9759.32 / 10502.0 / 10938 | 190 / 2688 (7.07%) | 0.611732 / 0.632633 | 504 keys, 168/168 非零, `cpu_reload_ok=true` | `41c3925e23d9` |
+
+- 两臂均完成 `8/8` 有效更新、0 跳步、0 OOM、0 非有限张量；`ss_model_family` 均为 `"moss_image"`，168 个默认 `layers.{0..41}.proj.{q,k,v,o}` 前缀完整匹配，并经真实 42 层 `_Block` meta `MOSSImageTransformer` 调用 `create_network_from_weights` 完成 CPU 重载验证。
+- `moss_triple` 相对 `moss_plain` 中位步时仅增加 **`+82.23 ms (+3.14%)`**（白化子阶段中位 `38.25 ms`），allocated 增加 `+77.31 MiB`、reserved 增加 `+106.0 MiB`。MOSS 真实梯度仅 `7.07%`（`190/2688`）触发 SVD 回退，条件数明显优于 Anima（`79.38%`）。
+- 运行说明：训练均已成功完成并保存 `probe.safetensors`；首轮探针脚本末尾的轻量 `_Stub` 未复用 `factory` 导入路径与真实 `_Block` 容器名导致后置校验报错，随后已在 CPU 上使用真实 `MOSSImageTransformer` meta 结构完成双臂独立审计与重载验证，结果写入各臂 `audit.json`。
+
 ## 待 GPU 验收
 
-优先在 MOSS 42 层生产入口使用同底模 RMS 校准，固定数据顺序、种子、rank、学习率和评估网格，对照 plain 与三项组合。核对有效更新、梯度有限性、导出后推理、峰值显存和 SVD 耗时。Krea-2、Z-Image、Qwen T2I/Edit 与 Anima 分别覆盖实际精度、打包、支持的编译和换块路径。长训按多种子、固定提示词和留出集评估画质与稳定性。
+Krea-2、Z-Image、Qwen T2I/Edit 仍需分别覆盖实际精度、打包、支持的编译和换块路径。五族长训仍需按多种子、固定提示词和留出集评估画质与稳定性。
