@@ -19,12 +19,17 @@ _jetfire_triton_helpers = None
 def _get_jetfire_triton_helpers():
     """Lazily resolve Jetfire helpers without importing triton at module import time."""
     global _jetfire_triton_helpers
-    if _jetfire_triton_helpers is None:
-        from library.quantization._jetfire_cuda_ops import is_jetfire_cuda_loaded
-        from library.quantization.jetfire_triton import _autocast_linear_input
+    if _jetfire_triton_helpers is not None:
+        return _jetfire_triton_helpers
 
-        _jetfire_triton_helpers = (is_jetfire_cuda_loaded, _autocast_linear_input)
-    return _jetfire_triton_helpers
+    from library.quantization._jetfire_cuda_ops import is_jetfire_cuda_loaded
+    from library.quantization.jetfire_triton import _autocast_linear_input
+
+    helpers = (is_jetfire_cuda_loaded, _autocast_linear_input)
+    # A cold forward traced inside checkpoint cannot mutate module globals.
+    if not torch.compiler.is_compiling():
+        _jetfire_triton_helpers = helpers
+    return helpers
 
 
 def _is_direct_jetfire_base(org_module, org_forward) -> bool:
