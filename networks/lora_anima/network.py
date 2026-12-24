@@ -68,7 +68,7 @@ class LoRANetwork(torch.nn.Module):
         super().__init__()
         self.cfg = cfg
         if cfg.energy_eq.safe_channel_scaling:
-            cfg.energy_eq.validate(cfg)
+            cfg.energy_eq.validate(cfg, unet)
         self._anima_checkpoint_layout = getattr(
             unet, "_anima_checkpoint_layout", None
         )
@@ -150,10 +150,7 @@ class LoRANetwork(torch.nn.Module):
 
     def prepare_network(self, args):
         if self.cfg.energy_eq.safe_channel_scaling:
-            from library.training.pp.gate import pipeline_parallel_enabled
-
-            if pipeline_parallel_enabled(args) or getattr(args, "network_train_text_encoder_only", False):
-                raise ValueError("Energy equalization requires non-pipeline DiT training")
+            self.cfg.energy_eq.validate_training(args)
         return application.prepare_network(self, args, logger=logger)
 
     def set_multiplier(self, multiplier):
@@ -274,6 +271,8 @@ class LoRANetwork(torch.nn.Module):
         return reabsorb_baked_inv_scale(self, weights_sd)
 
     def apply_to(self, text_encoders, unet, apply_text_encoder=True, apply_unet=True):
+        if self.cfg.energy_eq.safe_channel_scaling and not apply_unet:
+            raise ValueError("Energy equalization requires DiT training")
         return application.apply_to(
             self,
             text_encoders,

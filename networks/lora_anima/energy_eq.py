@@ -1,4 +1,4 @@
-"""Training-only energy equalization for dense Anima LoRA projections."""
+"""Training-only energy equalization for plain DiT LoRA projections."""
 
 from __future__ import annotations
 
@@ -8,6 +8,27 @@ from functools import partial
 from typing import Mapping
 
 import torch
+
+from library.config.normalize import is_flag_enabled, normalize_base_compute
+from networks.attn_fuse import match_fused_spec
+
+_SUPPORTED_FAMILIES = frozenset({"anima", "krea2_raw", "z_image", "qwen_image_2_1", "moss_image"})
+_NON_PLAIN_FLAGS = (
+    "use_dora", "use_ortho", "use_moe_style", "use_timestep_mask",
+    "add_reft", "train_llm_adapter", "num_registers",
+)
+
+
+def _require_plain_lora(family, module_class, options):
+    from networks.lora_modules import LoRAModule
+
+    if (
+        family not in _SUPPORTED_FAMILIES
+        or module_class is not LoRAModule
+        or options.get("network_module") not in (None, "", "networks.lora_anima")
+        or any(is_flag_enabled(options.get(key)) for key in _NON_PLAIN_FLAGS)
+    ):
+        raise ValueError("lora_safe_channel_scaling and energy equalization require plain DiT LoRA")
 
 
 def _nonnegative(value: float, name: str) -> float:
@@ -39,23 +60,49 @@ class EnergyEq:
         beta = _spectral_beta(kwargs.get("lora_grad_spectral_beta", 0))
         return cls(safe in ("true", "1") or power > 0 or beta > 0, power, beta)
 
-    def validate(self, cfg) -> None:
-        from networks.lora_modules import LoRAModule
+    def validate_training(self, args) -> None:
+        """Check the training recipe before post-apply base packing can hide it."""
+        from library.training.pp.gate import pipeline_parallel_enabled
 
-        if (
-            cfg.model_family != "anima"
-            or cfg.module_class is not LoRAModule
-            or cfg.use_timestep_mask
-            or cfg.add_reft
-            or cfg.num_registers
-            or cfg.train_llm_adapter
+        options = args if isinstance(args, Mapping) else vars(args)
+        if pipeline_parallel_enabled(args) or is_flag_enabled(options.get("network_train_text_encoder_only")):
+            raise ValueError("Energy equalization requires non-pipeline DiT training")
+        if is_flag_enabled(options.get("dim_from_weights")):
+            raise ValueError("Energy equalization requires explicit ranks (disable dim_from_weights)")
+        if self.layer_wfrob_power and normalize_base_compute(options.get("base_compute")) != "bf16":
+            raise ValueError("lora_layer_wfrob_power requires dense Linear weights (disable base quantization)")
+
+    def validate_options(self, options: Mapping[str, object], family: str, module_class: type) -> None:
+        """Shared by preflight and the factory after network_args resolution."""
+        self.validate_training(options)
+        _require_plain_lora(family, module_class, options)
+        alpha = _nonnegative(options.get("channel_scaling_alpha") or 0, "channel_scaling_alpha")
+        if alpha and family != "anima" and not options.get("lora_channel_stats_path"):
+            raise ValueError(f"{family} requires its own lora_channel_stats_path for channel scaling")
+
+    def validate(self, cfg, unet=None) -> None:
+        _require_plain_lora(cfg.model_family, cfg.module_class, vars(cfg))
+        if cfg.modules_dim is not None:
+            raise ValueError("Energy equalization requires explicit ranks (disable dim_from_weights)")
+        if cfg.model_family != "anima" and not cfg.unet_target_replace_modules:
+            raise ValueError(f"Energy equalization requires {cfg.model_family} DiT target containers")
+        # A mixed checkpoint can leave every *selected* attention projection
+        # dense while packing the MLP. Its base_compute is still 'bf16'.
+        if self.layer_wfrob_power and (
+            getattr(unet, "_qtip_family", None) or getattr(unet, "_mixed_nf4_family", None)
         ):
-            raise ValueError("Energy equalization requires plain Anima LoRA")
+            raise ValueError("lora_layer_wfrob_power requires dense Linear weights (QTIP/mixed NF4 detected)")
 
     def configure(self, network) -> None:
         loras = network.unet_loras
         if not loras or any(lora.lora_down.weight.ndim != 2 for lora in loras):
-            raise ValueError("Energy equalization requires DiT Linear projections")
+            raise ValueError(
+                f"lora_safe_channel_scaling requires DiT Linear projections matching {network.cfg.model_family}"
+            )
+        for lora in loras:
+            spec = match_fused_spec(lora.lora_name)
+            if spec and lora.lora_up.out_features % len(spec.component_letters):
+                raise ValueError(f"Cannot split {lora.lora_name} into equal attention projections")
         if self.layer_wfrob_power:
             _scale_layer_alphas(loras, self.layer_wfrob_power)
         if self.grad_spectral_beta:
@@ -74,15 +121,16 @@ def _validate_vector(values: torch.Tensor, name: str) -> None:
 def compute_safe_channel_scales(mean_abs: torch.Tensor, alpha: float) -> torch.Tensor:
     """Return forward scales s. The input multiplier 1/s has unit RMS.
 
-    Anima calibration stores token-averaged |x|, called 'rms' in the A/B
-    harness. Normalize relative to the floor before exponentiation so even
+    Anima supplies token-averaged |x|. MOSS A/B supplies per-channel RMS.
+    Both are nonnegative magnitudes, used as supplied without conversion.
+    Normalize relative to the floor before exponentiation so even
     tiny inputs do not overflow. Bound the dynamic range for FP16 consumers.
     """
     alpha = _nonnegative(alpha, "channel_scaling_alpha")
     if alpha == 0:
         return torch.ones_like(mean_abs, dtype=torch.float32)
     values = mean_abs.float()
-    _validate_vector(values, "channel mean_abs")
+    _validate_vector(values, "channel magnitude")
     median = values.median()
     if median == 0:
         positive = values[values > 0]
@@ -140,20 +188,34 @@ def whiten_lora_gradients(loras, beta: float) -> None:
                 grad.copy_(apply_spectral_grad_whitening(grad, beta))
 
 
+def require_dense_weight(module, name: str) -> torch.Tensor:
+    """Reject packed targets before any weight-dependent initialization."""
+    error = f"lora_layer_wfrob_power requires dense Linear weights: {name}"
+    if (
+        type(module) is not torch.nn.Linear
+        or getattr(module, "_is_lora_linear_target", False)
+        or hasattr(module, "_jetfire_base_forward")
+    ):
+        raise ValueError(error)
+    weight = getattr(module, "weight", None)
+    if (
+        type(weight) not in (torch.Tensor, torch.nn.Parameter)
+        or getattr(weight, "quant_state", None) is not None
+        or weight.is_meta
+        or weight.layout != torch.strided
+        or weight.dtype not in (torch.float32, torch.float16, torch.bfloat16)
+        or weight.shape != (module.out_features, module.in_features)
+    ):
+        raise ValueError(error)
+    return weight
+
+
 @torch.no_grad()
 def _scale_layer_alphas(loras, power: float) -> None:
     """Keep the live alpha buffer and the cached forward/merge scale in sync."""
     norms = []
     for lora in loras:
-        module = lora.org_module_ref[0]
-        weight = getattr(module, "weight", None)
-        if (
-            not isinstance(module, torch.nn.Linear)
-            or not isinstance(weight, torch.Tensor)
-            or weight.dtype not in (torch.float32, torch.float16, torch.bfloat16)
-            or weight.shape != (module.out_features, module.in_features)
-        ):
-            raise ValueError(f"lora_layer_wfrob_power requires dense Linear weights: {lora.lora_name}")
+        weight = require_dense_weight(lora.org_module_ref[0], lora.lora_name)
         norms.append(torch.linalg.vector_norm(weight, dtype=torch.float32).item())
     scales = compute_weight_frob_layer_scales(torch.tensor(norms, dtype=torch.float32), power)
     for lora, scale in zip(loras, scales.tolist(), strict=True):

@@ -597,6 +597,33 @@ def _inspect_qtip_weights_manifest(config: Mapping[str, Any] | object) -> tuple[
         return None, None
 
 
+def _check_energy_eq(out: _CompatBuilder, config, family: str) -> bool:
+    """Check effective network arguments before model load, including packed checkpoints."""
+    keys = ("lora_safe_channel_scaling", "lora_layer_wfrob_power", "lora_grad_spectral_beta")
+    if not any(_get(config, key) is not None for key in keys):
+        return False
+    from library.training.pp.errors import PipelineParallelError
+    from networks.lora_anima.energy_eq import EnergyEq
+    from networks.registry import resolve_network_spec
+
+    try:
+        energy_eq = EnergyEq.from_kwargs(config)
+        if not energy_eq.safe_channel_scaling:
+            return False
+        spec = resolve_network_spec(config)
+        energy_eq.validate_options(config, family, spec.module_class)
+        if energy_eq.layer_wfrob_power and (
+            _loads_family_nf4_weights(config, family)
+            or _loads_mixed_nf4_weights(config, family)
+            or _inspect_qtip_weights_manifest(config)[0] is not None
+        ):
+            raise ValueError("lora_layer_wfrob_power requires dense Linear weights (NF4/QTIP detected)")
+    except (TypeError, ValueError, PipelineParallelError) as exc:
+        out.error("lora_energy_eq_contract", "lora_safe_channel_scaling", str(exc))
+        return False
+    return True
+
+
 def _check_qtip_checkpoint_compat(
     out: _CompatBuilder,
     config: Mapping[str, Any] | object,
@@ -1442,6 +1469,7 @@ def check_training_compat(  # guard-ok: preserve established validation ordering
     from library.training.task_contracts import check_training_task
 
     check_training_task(out, config, family_spec)
+    energy_eq_enabled = _check_energy_eq(out, config, family_spec.name)
     krea2_family = family_spec.name == "krea2_raw"
     z_image_family = family_spec.name == "z_image"
     qwen_image_2_1_family = family_spec.name == "qwen_image_2_1"
@@ -1723,7 +1751,7 @@ def check_training_compat(  # guard-ok: preserve established validation ordering
     if family_spec.name == "moss_image":
         from library.training.moss_compat import check_moss_training_contract
 
-        check_moss_training_contract(out, config)
+        check_moss_training_contract(out, config, energy_eq_enabled=energy_eq_enabled)
 
     if qwen_image_2_1_family:
         _check_qwen_image_2_1_contract(

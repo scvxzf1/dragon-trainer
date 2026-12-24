@@ -14,15 +14,29 @@ Per-channel input magnitude rebalancing for LoRA-family adapters. Absorbs a cali
 channel_scaling_alpha = 0.5
 ```
 
-Sole user knob:
+Legacy `channel_scaling_alpha` values
 
 - `0.0` — disabled (default). No `inv_scale` buffer; identical to a stock LoRA module.
 - `0.5` — sqrt balance (SmoothQuant default). Most often what you want.
 - `1.0` — fully flatten per-channel input magnitude.
 
-The vendored calibration ships in-tree at `networks/calibration/channel_stats.safetensors` (~3.5 MB), so deploys — including `custom_nodes/*/_vendor/` trees — work without a separate download. No regeneration is needed unless the base DiT changes.
+The vendored Anima calibration ships in-tree at `networks/calibration/channel_stats.safetensors` (~3.5 MB).
 
-## Mechanism
+## Opt-in energy equalization
+
+For plain DiT LoRA, the following example uses MOSS-Image RMS statistics. Set the path to the calibration file for your base model. The training bootstrap accepts these keys in TOML or as `--network_args` entries.
+
+```toml
+channel_scaling_alpha = 0.5
+lora_safe_channel_scaling = true
+lora_channel_stats_path = "calibration/moss_channel_rms.safetensors"
+lora_layer_wfrob_power = 0.5
+lora_grad_spectral_beta = 0.35
+```
+
+The three switches default to `false`, `0`, and `0`. A positive layer power or whitening coefficient also enables safe mode. With positive `channel_scaling_alpha`, safe mode preserves the initialized down projection and RMS-normalizes the inverse input scales. Anima can use the bundled file. Other families require their own safetensors file covering every adapted Linear. Set `channel_scaling_alpha = 0` to use layer scaling or whitening alone. Layer scaling requires a dense base. See the [five-family calibration and export contracts](../findings/energy_eq_multi_family_20261225.md).
+
+## Legacy mechanism
 
 At network build (`networks/lora_anima/factory.py::_load_channel_scales`):
 

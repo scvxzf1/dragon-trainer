@@ -463,6 +463,7 @@ class LoRANetworkCfg:
                 "alpha_rank_scale",
                 "channel_scaling_alpha",
                 "lora_safe_channel_scaling",
+                "lora_channel_stats_path",
                 "lora_layer_wfrob_power",
                 "lora_grad_spectral_beta",
                 "use_custom_down_autograd",

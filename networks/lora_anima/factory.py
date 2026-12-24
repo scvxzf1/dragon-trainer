@@ -13,7 +13,7 @@ from typing import Dict, List, Optional
 
 import torch
 
-from library.env import normalize_model_family
+from library.env import normalize_model_family, resolve_under_home
 from library.log import setup_logging
 from library.models.family_registry import get_model_family_spec
 from networks import (
@@ -52,8 +52,8 @@ def _load_channel_scales(
 
     SmoothQuant-style, with opt-in dead-channel protection:
     0.0 (default) disables; 0.5 = sqrt balance; 1.0 fully flattens. The
-    calibration file is vendored at ``networks/calibration/channel_stats.safetensors``;
-    regenerate it with ``bench/channel_stats/analyze_lora_input_channels.py``.
+    vendored calibration covers Anima. Other families supply their own
+    ``lora_channel_stats_path`` when opting into energy equalization.
     See ``bench/channel_stats/channel_dominance_analysis.md`` for motivation.
     """
     raw_alpha = kwargs.get("channel_scaling_alpha", 0.0)
@@ -64,16 +64,28 @@ def _load_channel_scales(
         raise ValueError("channel_scaling_alpha must be finite and non-negative")
     energy_eq = energy_eq or EnergyEq.from_kwargs(kwargs)
 
-    if not _CHANNEL_STATS_PATH.is_file():
+    stats_path = _CHANNEL_STATS_PATH
+    if energy_eq.safe_channel_scaling and kwargs.get("lora_channel_stats_path"):
+        from safetensors import safe_open
+
+        stats_path = resolve_under_home(kwargs["lora_channel_stats_path"])
+        with safe_open(str(stats_path), framework="pt", device="cpu") as handle:
+            metadata = handle.metadata() or {}
+            # The original MOSS calibration harness emits unstamped files.
+            if "ss_model_family" in metadata:
+                require_adapter_family(metadata, kwargs.get("model_family") or "anima", checkpoint=str(stats_path))
+            raw_stats = {name: handle.get_tensor(name) for name in handle.keys()}
+    elif not stats_path.is_file():
         raise FileNotFoundError(
-            f"vendored channel stats missing at {_CHANNEL_STATS_PATH}. "
+            f"vendored channel stats missing at {stats_path}. "
             f"Regenerate with:\n"
             f"  python bench/channel_stats/analyze_lora_input_channels.py "
-            f"--per_artist --dump_channel_stats {_CHANNEL_STATS_PATH}"
+            f"--per_artist --dump_channel_stats {stats_path}"
         )
-    from safetensors.torch import load_file as _load_channel_stats_file
+    else:
+        from safetensors.torch import load_file as _load_channel_stats_file
 
-    raw_stats = _load_channel_stats_file(str(_CHANNEL_STATS_PATH))
+        raw_stats = _load_channel_stats_file(str(stats_path))
     out: Dict[str, torch.Tensor] = {}
     for name, mean_abs in raw_stats.items():
         if energy_eq.safe_channel_scaling:
@@ -86,7 +98,7 @@ def _load_channel_scales(
                 raise ValueError(f"Invalid channel scale for {name}")
     logger.info(
         f"channel_scaling: alpha={channel_scaling_alpha}, safe={energy_eq.safe_channel_scaling}, "
-        f"stats={_CHANNEL_STATS_PATH.name} ({len(out)} calibrated modules)"
+        f"stats={stats_path.name} ({len(out)} calibrated modules)"
     )
     return out
 
@@ -348,6 +360,8 @@ def create_network(
         )
 
     energy_eq = EnergyEq.from_kwargs(kwargs)
+    if energy_eq.safe_channel_scaling:
+        energy_eq.validate_options(kwargs, model_family, spec.module_class)
     channel_scales_dict = _load_channel_scales(kwargs, energy_eq)
 
     cfg = LoRANetworkCfg.from_kwargs(

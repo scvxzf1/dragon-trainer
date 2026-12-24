@@ -39,7 +39,7 @@ def _dataset_rows(config):
                 yield subset
 
 
-def check_moss_training_contract(out, config):
+def check_moss_training_contract(out, config, *, energy_eq_enabled=False):  # guard-ok: existing gate, only channel eligibility changes
     """Append errors to the shared compatibility builder; never mutate settings."""
     moss_spec = get_model_family_spec("moss_image")
 
@@ -122,6 +122,8 @@ def check_moss_training_contract(out, config):
         "balance_loss_weight", "fera_fecl_weight", "contrastive_loss_weight",
         "num_registers", "channel_scaling_alpha",
     ):
+        if key == "channel_scaling_alpha" and energy_eq_enabled:
+            continue
         reject(key, _number(_get(config, key)) != 0, f"does not support {key}; set it to 0.")
     weighting_scheme = str(_get(config, "weighting_scheme", "none") or "none").strip().lower()
     if weighting_scheme == "min_snr":
