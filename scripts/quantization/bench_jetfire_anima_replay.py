@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from functools import partial
 import json
 import os
@@ -27,7 +27,7 @@ from library.anima.weights import load_anima_model
 from library.ops.fusion_config import configure_dit_triton_fusion
 from library.quantization import apply_jetfire_to_training_model, fused_gelu_quantize_block_int8_2d
 from library.quantization._jetfire_cuda_ops import ensure_jetfire_cuda_loaded
-from library.quantization.jetfire_fused_wiring import project
+from library.quantization.jetfire_fused_wiring import checkpoint_anima_down, project
 from library.quantization.jetfire_triton import triton_quantize_block_int8_2d
 from networks.lora_anima.config import LoRANetworkCfg
 from networks.lora_anima.network import LoRANetwork
@@ -154,17 +154,6 @@ def _int8_block(block, *args, name, counts, **kwargs):
     return checkpoint(forward, *args, **kwargs, use_reentrant=False)
 
 
-def _prefix(block, *args, **kwargs):
-    residual, gate, normalized = _mlp_inputs(block, *args, **kwargs)
-    mlp = block.mlp
-    carrier, codes, scales = _activate(mlp, project(mlp.layer1, normalized))
-    adapter, = mlp.layer2._jetfire_adapters
-    if not adapter._can_fuse_epilogue_up(carrier):
-        raise RuntimeError("Down projection requires an eligible fused LoRA epilogue")
-    bottleneck, weight = adapter._prepare_fused_epilogue_inputs(carrier)
-    return residual, gate, carrier, codes, scales, bottleneck, weight
-
-
 def _attention_policy(ctx, op, *args, counts, **kwargs):
     if op is torch.ops.aten._scaled_dot_product_flash_attention.default:
         query, key = args[:2]
@@ -172,17 +161,6 @@ def _attention_policy(ctx, op, *args, counts, **kwargs):
             counts["reuse" if ctx.is_recompute else "save"] += 1
             return CheckpointPolicy.MUST_SAVE
     return CheckpointPolicy.PREFER_RECOMPUTE
-
-
-def _split_block(block, *args, contexts, **kwargs):
-    options = {} if contexts is None else {"context_fn": contexts}
-    # Down consumes the carrier and codes immediately. Only the rank-16 factors
-    # and frozen packed weights are needed by its backward.
-    residual, gate, carrier, codes, scales, h, w = checkpoint(
-        _prefix, block, *args, **kwargs, use_reentrant=False, **options,
-    )
-    branch = block.mlp.layer2._jetfire_prequant_fused_lora_forward(carrier, codes, scales, "e8m0", h, w)
-    return block._gated_residual_add(residual, gate, branch)
 
 
 def _producer_flags(model):
@@ -217,24 +195,34 @@ def _fusion_control(model, name):
 @contextmanager
 def _arm(model, name):
     counts = Counter()
-    if name in FUSION_MODES:
-        with _fusion_control(model, name):
-            yield counts
+    if name == "split":
+        yield counts
         return
-    contexts = None
-    if name == "split_attention":
-        contexts = partial(create_selective_checkpoint_contexts, partial(_attention_policy, counts=counts))
+    if name == "full" or name in FUSION_MODES:
+        # Isolate the original full checkpoint even when both fusions are on.
+        flags = [block._jetfire_down_checkpoint for block in model.blocks]
+        try:
+            for block in model.blocks:
+                block._jetfire_down_checkpoint = False
+            with _fusion_control(model, name) if name in FUSION_MODES else nullcontext():
+                yield counts
+        finally:
+            for block, flag in zip(model.blocks, flags, strict=True):
+                block._jetfire_down_checkpoint = flag
+        return
+    if name not in ("split_attention", *INT8_ARMS):
+        raise ValueError(name)
+    if any("forward" in vars(block) for block in model.blocks):
+        raise RuntimeError("Expected a resident uncompiled Anima block")
+    contexts = partial(create_selective_checkpoint_contexts, partial(_attention_policy, counts=counts))
     changed = []
     try:
-        if name != "full":
-            for block in model.blocks:
-                if "forward" in vars(block):
-                    raise RuntimeError("Expected a resident uncompiled Anima block")
-                if name in INT8_ARMS:
-                    block.forward = partial(_int8_block, block, name=name, counts=counts)
-                else:
-                    block.forward = partial(_split_block, block, contexts=contexts)
-                changed.append(block)
+        for block in model.blocks:
+            if name in INT8_ARMS:
+                block.forward = partial(_int8_block, block, name=name, counts=counts)
+            else:
+                block.forward = partial(checkpoint_anima_down, block, context_fn=contexts)
+            changed.append(block)
         yield counts
     finally:
         for block in changed:
@@ -281,6 +269,39 @@ def _capture(model, net, inputs, sigma, name):
         return graph, pred, loss, grads
 
 
+class _ProjectionCounts(TorchDispatchMode):
+    """Identify each actual fused Up/Down call by its resident packed weight."""
+
+    def __init__(self, model):
+        super().__init__()
+        self.projections = {
+            layer._jetfire_codes.data_ptr(): (index, name)
+            for index, block in enumerate(model.blocks)
+            for name, layer in (("up", block.mlp.layer1), ("down", block.mlp.layer2))
+        }
+        self.calls = Counter()
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        if func is torch.ops.dragon_jetfire.prequantized_lora_forward.default:
+            projection = self.projections.get(args[3].data_ptr())
+            if projection is not None:
+                self.calls[projection] += 1
+        return func(*args, **(kwargs or {}))
+
+
+def _check_replay(model, net, inputs, sigma):
+    totals = {}
+    for name, down_count in (("full", 2), ("split", 1)):
+        net.zero_grad(set_to_none=True)
+        with _arm(model, name), _ProjectionCounts(model) as trace:
+            _compute(model, inputs, sigma)
+        expected = {(i, key): n for i in range(len(model.blocks)) for key, n in (("up", 2), ("down", down_count))}
+        if trace.calls != expected:
+            raise RuntimeError(f"Unexpected {name} per-block projection calls: {trace.calls}")
+        totals[name] = {key: sum(trace.calls[i, key] for i in range(len(model.blocks))) for key in ("up", "down")}
+    return totals
+
+
 def _verify(model, net, inputs, sigma, graphs):
     params = [p for p in net.parameters() if p.requires_grad]
     optimizer = torch.optim.AdamW(params, lr=1e-4)
@@ -288,7 +309,8 @@ def _verify(model, net, inputs, sigma, graphs):
     for index, value in enumerate((0.5, 0.5, 0.2, 0.8)):
         sigma.fill_(value)
         net.zero_grad(set_to_none=True)
-        expected, expected_loss = _compute(model, inputs, sigma)
+        with _arm(model, "full"):
+            expected, expected_loss = _compute(model, inputs, sigma)
         expected_grads = torch.cat([g.flatten() for g in _grads(net)])
         if (not torch.isfinite(expected_loss) or not torch.isfinite(expected_grads).all()
                 or not expected_grads.count_nonzero()):
@@ -307,7 +329,7 @@ def _verify(model, net, inputs, sigma, graphs):
             relative_gradient_l2=errors, pre_gelu_int8_within_limit=errors["pre_gelu_int8"] <= GRADIENT_LIMIT,
         ))
         if index == 0:
-            for param, grad in zip(params, graphs["split_attention"][3], strict=True):
+            for param, grad in zip(params, graphs["split"][3], strict=True):
                 param.grad = grad
             before = torch.cat([p.detach().flatten() for p in params])
             optimizer.step()
@@ -368,12 +390,13 @@ def main():
     stream.wait_stream(torch.cuda.current_stream())
     arms = (*FUSION_MODES, "full") if args.fusion_ablation else ARMS
     with torch.cuda.stream(stream):
+        calls = _check_replay(model, net, inputs, sigma) if not args.fusion_ablation else None
         peaks = {name: _warmup(model, net, inputs, sigma, name) for name in arms}
         graphs = {name: _capture(model, net, inputs, sigma, name) for name in arms}
         results = _verify(model, net, inputs, sigma, graphs) if args.verify else _measure(graphs, args.iters)
         torch.cuda.synchronize()
     print(json.dumps(dict(
-        inputs_sha256=digest, verify=args.verify, results=results, eager_peak_allocated_mib=peaks,
+        inputs_sha256=digest, verify=args.verify, results=results, projection_calls=calls, eager_peak_allocated_mib=peaks,
         gradient_limit=GRADIENT_LIMIT, combined_peak_reserved_mib=torch.cuda.max_memory_reserved() / 2**20,
     )))
 

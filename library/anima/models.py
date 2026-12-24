@@ -1850,17 +1850,16 @@ class Block(nn.Module):
                 )
             else:
                 # Standard gradient checkpointing (no offload)
-                return torch_checkpoint(
-                    self._forward,
-                    x_B_T_H_W_D,
-                    emb_B_T_D,
-                    crossattn_emb,
-                    attn_params,
-                    rope_cos_sin,
-                    adaln_lora_B_T_3D,
-                    use_fp32,
-                    use_reentrant=False,
+                inputs = (
+                    x_B_T_H_W_D, emb_B_T_D, crossattn_emb, attn_params,
+                    rope_cos_sin, adaln_lora_B_T_3D, use_fp32,
                 )
+                if getattr(self, "_jetfire_down_checkpoint", False) and not torch.compiler.is_compiling():
+                    from library.quantization.jetfire_fused_wiring import can_defer_anima_down, checkpoint_anima_down
+
+                    if can_defer_anima_down(self, x_B_T_H_W_D, attn_params, use_fp32):
+                        return checkpoint_anima_down(self, *inputs)
+                return torch_checkpoint(self._forward, *inputs, use_reentrant=False)
         else:
             return self._forward(
                 x_B_T_H_W_D,

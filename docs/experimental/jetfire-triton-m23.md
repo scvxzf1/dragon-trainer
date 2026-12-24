@@ -40,6 +40,14 @@ Jetfire 默认在所有投影使用 K32。仅做对照时，可在上面的双�
 
 `tests/test_jetfire_fused_nonlinear.py` 覆盖 CPU 参考一致性与离线 `sm_86` 零 spill 检查；真机 CUDA 回归见 `tests/test_jetfire_fused_nonlinear_cuda.py`，单块对照脚本见 `scripts/quantization/bench_jetfire_fused_nonlinear.py --device cuda --family all --benchmark all`。GA102 单块微基准、三族真实 `train.py` 端到端对照及 Anima 400 步 `fused + SR` 质量验收结果见 [Wave 1–2 与融合实测](../findings/jetfire_wave12_ga102_20261212.md) §8。五族单块更新、CUDA 与 Triton 回退和 SM86 GEMM 对照见同页 §14。
 
+### Anima 的 Down 免重算
+
+Anima 使用 `--base_compute w8a8_jetfire --jetfire_fused_nonlinear --gradient_checkpointing` 时，符合条件的层自动跳过 FFN 下投影（Down）重算。每次前向加反向只执行一次 Down 前向，Up 仍执行两次。激活编码当场消费。
+
+适用条件为原生 CUDA、BF16、常驻 eager、标准全层检查点、双向 K32/E8M0、`jetfire_backward_scale=fp32`、`jetfire_stochastic_rounding=false`。Down 需要单个能融合升维的普通 LoRA（rank 1–64、关闭模块 dropout 和 FP32 适配器计算），末端门控须冻结。编译、换块、选择性检查点、CPU/Unsloth 卸载、算子级探针、有限值检查和 MLP 钩子沿用原路径。
+
+第 0 层首次命中时输出 INFO 日志 `[jetfire] Anima block=0 down_recompute=off`，其余层首次命中写入 DEBUG。SM86 上 Anima 4200 token 的配对短训峰值增加 5.47 MiB，含 AdamW 的步时收益有波动。详见 [Wave 1–2 与融合实测](../findings/jetfire_wave12_ga102_20261212.md) §17。
+
 ## WebUI
 
 五个模型族均可在「资源 → 精度与计算后端」选用「Block INT8（Jetfire，默认原生 CUDA，自动回退 Triton）」；`base_compute=w8a8_jetfire` 会展开 `jetfire_mode`、`jetfire_scope`、`jetfire_backward_scale` 与 `jetfire_stochastic_rounding`（仅在 `bidirectional_int8` 时可用，默认 `false`），五个模型族均会展开 `jetfire_fused_nonlinear`（两种模式均可用，默认 `false`）。导入别名时也会展开这些字段。

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+import logging
 
 import torch
 from torch import nn
@@ -26,6 +27,8 @@ from .jetfire_triton import (
     _linear_quantize,
     _scale_dtype,
 )
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -141,6 +144,10 @@ def _use_chunked_fp32_adapter(chain, x_fp: torch.Tensor) -> bool:
 
 
 def invoke_jetfire_prequantized(module, x_fp, x_codes, x_scales, x_scale_format):
+    return _project_prequantized(module, x_fp, x_codes, x_scales, x_scale_format, defer_down=False)
+
+
+def _project_prequantized(module, x_fp, x_codes, x_scales, x_scale_format, *, defer_down):
     chain = _bound_chain(module)
     if chain is None:
         return module(x_fp)
@@ -158,6 +165,10 @@ def invoke_jetfire_prequantized(module, x_fp, x_codes, x_scales, x_scale_format)
             fused_first = first._prepare_fused_epilogue_inputs(x_fp)
 
     if fused_first is not None:
+        # Only a single native LoRA epilogue can cross the checkpoint boundary.
+        # Failed preparation must fall through here without drawing dropout twice.
+        if defer_down and len(chain) == 1 and type(module) is nn.Linear:
+            return x_fp, x_codes, x_scales, x_scale_format, *fused_first
         if isinstance(module, JetfireTritonLinear):
             result = module.forward_prequantized_lora(x_fp, x_codes, x_scales, x_scale_format, *fused_first)
         else:
@@ -335,22 +346,76 @@ def anima_norm(block, x, norm, scale, shift, group):
     return result if group == "mlp" else result.flatten(1, 3)
 
 
-def anima_mlp(module, value):
-    def activate(*inputs):
-        hidden = project(module.layer1, inputs if len(inputs) == 3 else inputs[0])
-        if not getattr(module, "_jetfire_layer2_ok", False):
-            return module.activation(hidden)
-        return fused_gelu_quantize_block_int8_2d(
-            hidden, approximate=module.activation.approximate, scale_format=module._jetfire_layer2_format,
-            write_fp=module._jetfire_layer2_fp,
-        )
+def _anima_activate(module, *inputs):
+    hidden = project(module.layer1, inputs if len(inputs) == 3 else inputs[0])
+    if not getattr(module, "_jetfire_layer2_ok", False):
+        return module.activation(hidden)
+    return fused_gelu_quantize_block_int8_2d(
+        hidden, approximate=module.activation.approximate, scale_format=module._jetfire_layer2_format,
+        write_fp=module._jetfire_layer2_fp,
+    )
 
+
+def anima_mlp(module, value):
     inputs = value if isinstance(value, tuple) else (value,)
     if module.training and module.layer1_checkpointing:
-        result = checkpoint(activate, *inputs, use_reentrant=False)
+        result = checkpoint(_anima_activate, module, *inputs, use_reentrant=False)
     else:
-        result = activate(*inputs)
+        result = _anima_activate(module, *inputs)
     return project(module.layer2, result)
+
+
+def can_defer_anima_down(block, x, attn_params, use_fp32):
+    """The split bypasses the MLP module call. Respect wrappers and instrumentation."""
+    from library.anima.models import GPT2FeedForward
+
+    mlp = block.mlp
+    if not x.is_cuda or x.dtype != torch.bfloat16 or not is_jetfire_cuda_loaded():
+        return False
+    if (use_fp32 or block.fp32_residual or getattr(block._peak_probe, "record_block_ops", False)
+            or attn_params.debug_finite_checks or "_forward" in vars(block) or "_gated_residual_add" in vars(block)):
+        return False
+    if (type(mlp) is not GPT2FeedForward or block.mlp_checkpointing or mlp.layer1_checkpointing
+            or "forward" in vars(mlp) or mlp._compiled_call_impl is not None
+            or _has_hooks(mlp) or nn.modules.module._has_any_global_hook()):
+        return False
+    if (not getattr(mlp, "_jetfire_fused_enabled", False) or not mlp._jetfire_layer2_ok
+            or not mlp._jetfire_layer2_fp or mlp._jetfire_layer2_format != "e8m0"
+            or type(mlp.activation) is not nn.GELU or _has_hooks(mlp.activation)):
+        return False
+    down = mlp.layer2
+    chain = getattr(down, "_jetfire_adapters", None)
+    return bool(chain and len(chain) == 1 and type(down) is nn.Linear
+                and _consumer_scale_format(down) == "e8m0" and _resolve_adapters(down) == chain)
+
+
+def _anima_down_prefix(block, *args, **kwargs):
+    residual, gate, normalized, _, _ = block._forward_to_mlp(*args, **kwargs)
+    mlp = block.mlp
+    # A trainable gate would retain the full branch for dgate in every block.
+    if gate.requires_grad:
+        return block._gated_residual_add(residual, gate, mlp(normalized))
+    inputs = normalized if isinstance(normalized, tuple) else (normalized,)
+    activated = _anima_activate(mlp, *inputs)
+    down = _project_prequantized(mlp.layer2, *activated, _consumer_scale_format(mlp.layer2), defer_down=True)
+    if isinstance(down, tuple):
+        return residual, gate, down
+    return block._gated_residual_add(residual, gate, down)
+
+
+def checkpoint_anima_down(block, *args, **kwargs):
+    result = checkpoint(_anima_down_prefix, block, *args, **kwargs, use_reentrant=False)
+    if not isinstance(result, tuple):
+        return result
+    residual, gate, down = result
+    # Consume BF16 and INT8 immediately. Backward only saves the frozen weight
+    # and low-rank factors, so replay stops before the large Down GEMM.
+    branch = block.mlp.layer2._jetfire_prequant_fused_lora_forward(*down)
+    if not getattr(block, "_jetfire_down_logged", False):
+        block._jetfire_down_logged = True
+        logger.log(logging.INFO if block._block_idx == 0 else logging.DEBUG,
+                   "[jetfire] Anima block=%s down_recompute=off", block._block_idx)
+    return block._gated_residual_add(residual, gate, branch)
 
 
 def moss_norm(block, x, norm, scale, shift, dtype, sample_ids, group):
