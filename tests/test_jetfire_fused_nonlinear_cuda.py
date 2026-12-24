@@ -10,6 +10,7 @@ from library.quantization import (
     apply_jetfire_to_training_model,
     fused_norm_mod_quantize_block_int8_2d as norm,
     fused_situ_glu_quantize_block_int8_2d as situ,
+    fused_swiglu_quantize_block_int8_2d as swiglu,
     triton_quantize_block_int8_2d as quantize,
 )
 from library.quantization._jetfire_cuda_ops import is_jetfire_cuda_loaded
@@ -26,6 +27,141 @@ pytestmark = pytest.mark.skipif(
 
 def _relative_error(actual, expected):
     return (actual.float() - expected.float()).norm() / expected.float().norm().clamp_min(1e-12)
+
+
+def _anima_down_blocks(monkeypatch, *, mixed=False):
+    from library.anima.models import Block
+    from library.ops import fusion_config
+    from library.quantization.jetfire_wiring import _k128_down_names
+    from networks.attention_dispatch import AttentionParams
+
+    monkeypatch.setattr(fusion_config, "_RUNTIME_FUSION_MODE", "auto")
+    torch.manual_seed(731)
+    root = torch.nn.Module()
+    root.blocks = torch.nn.ModuleList()
+    network = torch.nn.Module()
+    network.unet_loras = torch.nn.ModuleList()
+    for index in range(2 if mixed else 1):
+        block = Block(128, 128, 2, mlp_ratio=2.0).cuda().bfloat16().requires_grad_(False)
+        block.enable_gradient_checkpointing()
+        root.blocks.append(block)
+        for name in ("layer1", "layer2"):
+            adapter = LoRAModule(f"{index}_{name}", getattr(block.mlp, name), lora_dim=16, alpha=8, dropout=0.15)
+            adapter.apply_to()
+            with torch.no_grad():
+                adapter.lora_up.weight.normal_(std=0.02)
+            network.unet_loras.append(adapter.cuda().float())
+    apply_jetfire_to_training_model(
+        root, network, pack_device="cuda", fused_nonlinear=True,
+        _k128_names=_k128_down_names("anima", "0" if mixed else ""),
+    )
+    if not is_jetfire_cuda_loaded():
+        pytest.skip("Down checkpoint split requires native CUDA")
+    x, emb, ctx = (torch.randn(*shape, device="cuda", dtype=torch.bfloat16)
+                   for shape in ((2, 1, 5, 7, 128), (2, 1, 128), (2, 17, 128)))
+    return root.blocks, network, (x.requires_grad_(), emb, ctx, AttentionParams("torch"))
+
+
+@pytest.mark.parametrize("mixed", [False, True], ids=["k32", "k128-k32"])
+def test_anima_down_checkpoint_replay_and_gradients(monkeypatch, mixed):
+    from torch.nn.attention import SDPBackend, sdpa_kernel
+
+    blocks, network, inputs = _anima_down_blocks(monkeypatch, mixed=mixed)
+    calls = [[] for _ in blocks]
+    for index, block in enumerate(blocks):
+        for name in ("layer1", "layer2"):
+            layer = getattr(block.mlp, name)
+            original = layer._jetfire_prequant_fused_lora_forward
+
+            def count(*args, index=index, name=name, original=original):
+                calls[index].append(name)
+                return original(*args)
+
+            layer._jetfire_prequant_fused_lora_forward = count
+
+    def run():
+        for trace in calls:
+            trace.clear()
+        torch.cuda.manual_seed(8)
+        with sdpa_kernel(SDPBackend.MATH):
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                output = inputs[0]
+                for block in blocks:
+                    output = block(output, *inputs[1:])
+            grads = torch.autograd.grad(output.float().square().mean(), (inputs[0], *network.parameters()))
+        assert all(g.isfinite().all() and g.count_nonzero() for g in grads)
+        return output, *grads, torch.cuda.get_rng_state()
+
+    actual = run()
+    full = ["layer1", "layer2", "layer1", "layer2"]
+    assert calls[-1] == full[:-1]
+    if mixed:
+        assert blocks[0].mlp._jetfire_layer2_format == "e8m0_k128"
+        assert calls[0] == full
+    for block in blocks:
+        block._jetfire_down_checkpoint = False
+    reference = run()
+    assert all(trace == full for trace in calls)
+    for value, target in zip(actual, reference, strict=True):
+        assert torch.equal(value, target)
+
+
+@pytest.mark.parametrize("case", ["gate", "hook", "inner", "disabled", "prepare_none", "finite"])
+def test_anima_down_checkpoint_fallback(monkeypatch, case):
+    blocks, network, inputs = _anima_down_blocks(monkeypatch)
+    block = blocks[0]
+    adapter = network.unet_loras[-1]
+    observed = []
+    if case == "gate":
+        inputs[1].requires_grad_()
+    elif case == "hook":
+        block.mlp.register_forward_pre_hook(lambda *_: observed.append("hook"))
+    elif case == "inner":
+        original = block._forward
+
+        def wrapped(*args):
+            observed.append("inner")
+            return original(*args)
+
+        block._forward = wrapped
+    elif case == "disabled":
+        adapter.enabled = False
+    elif case == "prepare_none":
+        def reject(x):
+            observed.append("prepare_none")
+            return None
+
+        adapter._prepare_fused_epilogue_inputs = reject
+    elif case == "finite":
+        inputs[3].debug_finite_checks = True
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        output = block(*inputs)
+    output.float().square().mean().backward()
+    assert not getattr(block, "_jetfire_down_logged", False)
+    assert torch.isfinite(inputs[0].grad).all()
+    if case in ("hook", "inner", "prepare_none"):
+        assert observed == [case, case]
+    if case == "gate":
+        assert inputs[1].grad.count_nonzero()
+    if case == "disabled":
+        assert adapter.lora_up.weight.grad is None
+
+
+@pytest.mark.parametrize("fused", [False, True])
+def test_krea_attention_closure_fullgraph(fused):
+    from library.models.krea2_raw.dit import SingleStreamBlock
+
+    torch.manual_seed(941)
+    block = SingleStreamBlock(64, 2, 2).cuda().bfloat16().requires_grad_(False)
+    apply_jetfire_to_training_model(block, torch.nn.Module(), scope="all", fused_nonlinear=fused)
+    x = torch.randn(2, 37, 64, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    vec = torch.randn(2, 1, 384, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    compiled = torch.compile(block._forward, backend="eager", fullgraph=True, dynamic=True)
+    expected = block(x, vec, None)
+    actual = compiled(x, vec, None)
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    dy = torch.randn_like(actual)
+    torch.testing.assert_close(torch.autograd.grad(actual, (x, vec), dy), torch.autograd.grad(expected, (x, vec), dy))
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
@@ -185,6 +321,15 @@ def test_autocast_stacked_lora_and_timestep_mask(monkeypatch):
         return original(*args)
 
     monkeypatch.setattr(operation, "default", record)
+    any_calls = []
+    any_op = torch.ops.dragon_jetfire._lora_up_add_any
+    orig_any = any_op.default
+
+    def record_any(*args):
+        any_calls.append(args[0].shape)
+        return orig_any(*args)
+
+    monkeypatch.setattr(any_op, "default", record_any)
     fused_calls = []
     fused_op = torch.ops.dragon_jetfire.prequantized_lora_forward
     orig_fused = fused_op.default
@@ -198,12 +343,56 @@ def test_autocast_stacked_lora_and_timestep_mask(monkeypatch):
         expected = layer(source)
         actual = invoke_jetfire_prequantized(layer, source, packed.codes, packed.scales, "e8m0")
     if is_jetfire_cuda_loaded():
-        assert len(fused_calls) == 1 and len(calls) == 1
+        assert len(fused_calls) == 1 and len(any_calls) == 1 and len(calls) == 0
     else:
-        assert len(fused_calls) == 0 and len(calls) == 2
+        assert len(fused_calls) == 0 and len(calls) == 2 and len(any_calls) == 0
     assert torch.equal(actual, expected)
     dy = torch.randn_like(actual)
     targets = (source, *network.parameters())
     gradients = torch.autograd.grad(actual, targets, dy)
     for grad, ref in zip(gradients, torch.autograd.grad(expected, targets, dy), strict=True):
         torch.testing.assert_close(grad, ref, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("width", [65, 1024])
+def test_swiglu_quantization_and_backward(width):
+    torch.manual_seed(19)
+    gate, up = torch.randn(37, 2 * width, device="cuda", dtype=torch.bfloat16, requires_grad=True).chunk(2, -1)
+    output, codes, scales = swiglu(gate, up)
+    expected = (F.silu(gate.float()) * up.float()).bfloat16()
+    assert _relative_error(output, expected) < 0.001
+    packed = quantize(output)
+    assert torch.equal(codes, packed.codes) and torch.equal(scales, packed.scales)
+    dy = torch.randn_like(output)
+    grads = torch.autograd.grad(output, (gate, up), dy)
+    refs = torch.autograd.grad(expected, (gate, up), dy)
+    for actual, reference in zip(grads, refs, strict=True):
+        assert _relative_error(actual, reference) < 0.001
+
+
+@pytest.mark.parametrize("layernorm", [False, True])
+@pytest.mark.parametrize("indexed", [False, True])
+def test_scale_only_token_modulation_with_gradients(layernorm, indexed):
+    torch.manual_seed(73)
+    options = dict(device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    x = torch.randn(2 if indexed else 1, 37, 128, **options)
+    scale = torch.randn(3 if indexed else 1, 128, **options)
+    ids = torch.arange(74, device="cuda") % 3 if indexed else None
+    weight = None if layernorm else torch.randn(128, **options)
+    output, codes, scales = norm(
+        x, weight, scale=scale, sample_ids=ids, is_layernorm=layernorm,
+        rounding="affine" if layernorm else "input",
+    )
+    if layernorm:
+        normalized = F.layer_norm(x.float(), (128,), eps=1e-6).bfloat16()
+    else:
+        normalized = F.rms_norm(x.float(), (128,), eps=1e-6).bfloat16() * weight
+    expected = normalized * (1 + (scale[ids].view_as(x) if indexed else scale))
+    assert _relative_error(output, expected) < 0.002
+    packed = quantize(output)
+    assert torch.equal(codes, packed.codes) and torch.equal(scales, packed.scales)
+    dy = torch.randn_like(output)
+    grads = torch.autograd.grad(output, (x, scale), dy)
+    refs = torch.autograd.grad(expected, (x, scale), dy)
+    for actual, reference in zip(grads, refs, strict=True):
+        assert _relative_error(actual, reference) < 0.015

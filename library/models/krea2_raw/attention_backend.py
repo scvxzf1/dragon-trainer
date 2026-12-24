@@ -230,8 +230,8 @@ def run_krea2_attention(
     """Run Krea-2 self-attention with the model's padding-mask contract.
 
     This is an internal DiT dispatch, not a general masked-attention API.
-    ``mask`` must come from ``dit._mask``: a boolean outer product of valid
-    tokens with at least one valid token per batch row. Causal or arbitrary
+    The boolean padding mask comes from ``dit._mask``: compact (B,L) validity
+    for Flash, or a (B,1,L,L) outer product for SDPA and legacy callers. Causal or arbitrary
     four-dimensional masks are intentionally unsupported by the varlen path.
     """
     if mode == "flash":
@@ -473,14 +473,16 @@ def _flash_varlen_attention(
         raise RuntimeError(
             f"Krea-2 FlashAttention does not support Q/K/V dtype {q.dtype}"
         )
-    output = attention_dispatch.flash_varlen_with_bool_mask(
-        rearrange(q, "b h l d -> b l h d"),
-        rearrange(k, "b h l d -> b l h d"),
-        rearrange(v, "b h l d -> b l h d"),
-        mask=mask,
-        softmax_scale=scale,
-        max_seqlen=sequence,
-    )
+    q, k, v = (tensor.transpose(1, 2) for tensor in (q, k, v))
+    if mask is not None and mask.ndim == 2:
+        output = attention_dispatch._flash_varlen_with_masks(
+            q, k, v, query_valid=mask, key_valid=mask,
+            softmax_scale=scale, max_seqlen=sequence,
+        )
+    else:
+        output = attention_dispatch.flash_varlen_with_bool_mask(
+            q, k, v, mask=mask, softmax_scale=scale, max_seqlen=sequence,
+        )
     return output.flatten(2)
 
 

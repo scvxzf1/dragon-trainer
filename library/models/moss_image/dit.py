@@ -78,13 +78,12 @@ class MOSSImageTransformer(MOSSBlockSwapMixin, ModelMixin, ConfigMixin):
         if encoder_hidden_states.ndim != 3 or encoder_hidden_states.shape[0] != batch:
             raise ValueError('encoder_hidden_states must be [B, S, text_dim].')
         mask = encoder_attention_mask
-        if mask is None:
-            mask = torch.ones(encoder_hidden_states.shape[:2], dtype=torch.bool, device=hidden_states.device)
-        if mask.shape != encoder_hidden_states.shape[:2] or (
-            mask.dtype != torch.bool and not torch.all((mask == 0) | (mask == 1))
-        ):
-            raise ValueError('encoder_attention_mask must be a binary [B, S] mask.')
-        mask_bool = mask if mask.dtype == torch.bool else mask.bool()
+        if mask is not None:
+            if mask.shape != encoder_hidden_states.shape[:2] or (
+                mask.dtype != torch.bool and not torch.all((mask == 0) | (mask == 1))
+            ):
+                raise ValueError('encoder_attention_mask must be a binary [B, S] mask.')
+            mask = mask.bool()
         times = torch.as_tensor(timestep, device=hidden_states.device, dtype=torch.float32).reshape(-1)
         times = times.expand(batch)
         # Training computes the sinusoid in float64 and feeds float32 into its MLP.
@@ -110,7 +109,9 @@ class MOSSImageTransformer(MOSSBlockSwapMixin, ModelMixin, ConfigMixin):
                 for index in range(batch)
             ]
         for index in range(batch):
-            context = encoder_hidden_states[index:index + 1, mask_bool[index]]
+            context = encoder_hidden_states[index:index + 1]
+            if mask is not None:
+                context = context[:, mask[index]]
             text_len = int(context.shape[1])
             if text_len == 0:
                 raise ValueError('Each sample needs at least one valid text token.')

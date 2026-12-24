@@ -203,8 +203,8 @@ FIELD_HELP: dict[str, dict[str, str]] = {
         "ko": "[실험적] 양방향 Block INT8의 dY 양자화에만 상태 없는 Philox 확률적 반올림을 사용합니다. 기본값은 꺼짐이며, 순전파 활성값과 정적 가중치는 최근접 반올림을 유지합니다.",
     },
     "jetfire_fused_nonlinear": {
-        "en": "[Experimental] Fuse supported normalization/modulation and MLP activations directly into 32x32 block-INT8 inputs on Anima, MOSS-Image, and Krea-2 (default off; unsupported families keep the linear path).",
-        "ko": "[실험적] Anima, MOSS-Image, Krea-2에서 지원되는 정규화/변조 및 MLP 활성 함수를 32x32 블록 INT8 입력으로 직접 융합합니다(기본값 꺼짐; 미지원 모델군은 선형 레이어 경로를 유지합니다).",
+        "en": "[Experimental] Fuse normalization, modulation and MLP activations into 32x32 block-INT8 inputs on all five model families. The WebUI enables fusion when switching to Jetfire and respects saved settings on load. The CLI default is off.",
+        "ko": "[실험적] 다섯 모델 제품군 모두에서 정규화, 변조 및 MLP 활성 함수를 32x32 블록 INT8 입력으로 융합합니다. WebUI에서 Jetfire로 전환하면 자동으로 켜지고, 설정을 열 때는 저장된 값을 따릅니다. CLI 기본값은 꺼짐입니다.",
     },
     "dit_triton_fusion": {
         "en": "Eager DiT Triton fusion for training and inference: off (default), auto (no packing), all, or a comma-separated subset of norm, act, rope, pack. MOSS-specific settings take priority.",

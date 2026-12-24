@@ -255,7 +255,11 @@ def test_pack_skips_trainable_custom_and_quantized_projections():
     assert block.attn.wk.weight.requires_grad
     block = _tiny()
     block.attn._jetfire_fused_enabled = True
-    assert eager_fusion.for_block(block) is None
+    assert eager_fusion.for_block(block) is not None
+    assert eager_fusion.for_block(block).qkvg is None
+    assert eager_fusion.install_krea2_packed_projections(block) == 1
+    assert eager_fusion.for_block(block).gate_up is not None
+    block.mlp._jetfire_fused_enabled = True
     assert eager_fusion.install_krea2_packed_projections(block) == 0
     block = _tiny()
     block.mlp.up = nn.Identity()
@@ -287,11 +291,17 @@ def test_quantized_projections_keep_activation_fusions(monkeypatch):
     assert calls["fused_residual_gate_norm_mod"] == 1
 
 
-def test_jetfire_fused_projections_disable_activation_fusion():
+def test_jetfire_fused_projections_keep_non_colliding_activation_fusions():
     block = _tiny()
+    block._jetfire_fused_enabled = True
     block.attn._jetfire_fused_enabled = True
-    ops.set_dit_triton_fusion_mode("auto")
-    assert eager_fusion.for_block(block) is None
+    block.mlp._jetfire_fused_enabled = True
+    ops.set_dit_triton_fusion_mode("all")
+    fusion = eager_fusion.for_block(block)
+    assert fusion is not None
+    assert fusion.norm and fusion.act and fusion.rope
+    assert fusion.qkvg is None and fusion.gate_up is None
+    assert eager_fusion.install_krea2_packed_projections(block) == 0
 
 
 def test_auto_install_after_lora_in_dit_loop():

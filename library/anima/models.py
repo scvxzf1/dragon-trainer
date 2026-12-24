@@ -1514,7 +1514,7 @@ class Block(nn.Module):
             return residual + gate * branch
         return residual.float() + gate.float() * branch.float()
 
-    def _forward(
+    def _forward_to_mlp(  # guard-ok: preserve the existing attention and probe order in the checkpoint prefix
         self,
         x_B_T_H_W_D: torch.Tensor,
         emb_B_T_D: torch.Tensor,
@@ -1523,7 +1523,8 @@ class Block(nn.Module):
         rope_cos_sin: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
         adaln_lora_B_T_3D: Optional[torch.Tensor] = None,
         use_fp32: bool = False,
-    ) -> torch.Tensor:
+    ):
+        """Compute both attention branches and the modulated input to the MLP."""
         peak_probe = self._peak_probe
         record_ops = bool(getattr(peak_probe, "record_block_ops", False))
         if record_ops:
@@ -1592,7 +1593,7 @@ class Block(nn.Module):
         fuse = getattr(self, "_jetfire_fused_enabled", False) and not bypass
 
         def _adaln_fn(_x, _norm_layer, _scale, _shift, group):
-            if fuse:
+            if fuse and getattr(self, f"_jetfire_{group}_ok", False):
                 from library.quantization.jetfire_fused_wiring import anima_norm
                 return anima_norm(self, _x, _norm_layer, _scale, _shift, group)
             from library.anima.eager_fusion import layernorm_mod
@@ -1719,6 +1720,22 @@ class Block(nn.Module):
             normalized_x = _adaln_fn(
                 x_B_T_H_W_D, self.layer_norm_mlp, scale_mlp_B_T_1_1_D, shift_mlp_B_T_1_1_D, "mlp"
             )
+        return x_B_T_H_W_D, gate_mlp_B_T_1_1_D, normalized_x, bypass, record_ops
+
+    def _forward(
+        self,
+        x_B_T_H_W_D: torch.Tensor,
+        emb_B_T_D: torch.Tensor,
+        crossattn_emb: torch.Tensor,
+        attn_params: attention_dispatch.AttentionParams,
+        rope_cos_sin: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
+        adaln_lora_B_T_3D: Optional[torch.Tensor] = None,
+        use_fp32: bool = False,
+    ) -> torch.Tensor:
+        x_B_T_H_W_D, gate_mlp_B_T_1_1_D, normalized_x, bypass, record_ops = self._forward_to_mlp(
+            x_B_T_H_W_D, emb_B_T_D, crossattn_emb, attn_params, rope_cos_sin, adaln_lora_B_T_3D, use_fp32
+        )
+        peak_probe = self._peak_probe
         mlp_options = {"fuse": False} if bypass and getattr(self.mlp, "_jetfire_fused_enabled", False) else {}
         if self.training and self.mlp_checkpointing:
             result = torch_checkpoint(
@@ -1833,17 +1850,16 @@ class Block(nn.Module):
                 )
             else:
                 # Standard gradient checkpointing (no offload)
-                return torch_checkpoint(
-                    self._forward,
-                    x_B_T_H_W_D,
-                    emb_B_T_D,
-                    crossattn_emb,
-                    attn_params,
-                    rope_cos_sin,
-                    adaln_lora_B_T_3D,
-                    use_fp32,
-                    use_reentrant=False,
+                inputs = (
+                    x_B_T_H_W_D, emb_B_T_D, crossattn_emb, attn_params,
+                    rope_cos_sin, adaln_lora_B_T_3D, use_fp32,
                 )
+                if getattr(self, "_jetfire_down_checkpoint", False) and not torch.compiler.is_compiling():
+                    from library.quantization.jetfire_fused_wiring import can_defer_anima_down, checkpoint_anima_down
+
+                    if can_defer_anima_down(self, x_B_T_H_W_D, attn_params, use_fp32):
+                        return checkpoint_anima_down(self, *inputs)
+                return torch_checkpoint(self._forward, *inputs, use_reentrant=False)
         else:
             return self._forward(
                 x_B_T_H_W_D,
@@ -2986,27 +3002,13 @@ class LLMAdapterAttention(nn.Module):
             B, L_q = query_states.shape[:2]
             L_kv = key_states.shape[1]
 
-            eff_q_mask = (
-                q_mask
-                if q_mask is not None
-                else query_states.new_ones(B, L_q, dtype=torch.bool)
+            queries = attention_dispatch.flash_packing(query_states, q_mask, adapter=True)
+            keys = queries if q_mask is kv_mask and L_q == L_kv else (
+                attention_dispatch.flash_packing(key_states, kv_mask, adapter=True)
             )
-            eff_kv_mask = (
-                kv_mask
-                if kv_mask is not None
-                else key_states.new_ones(B, L_kv, dtype=torch.bool)
-            )
-
-            q_seqlens = eff_q_mask.sum(dim=1, dtype=torch.int32)
-            kv_seqlens = eff_kv_mask.sum(dim=1, dtype=torch.int32)
-
-            cu_seqlens_q = F.pad(q_seqlens.cumsum(0, dtype=torch.int32), (1, 0))
-            cu_seqlens_kv = F.pad(kv_seqlens.cumsum(0, dtype=torch.int32), (1, 0))
-
-            # Pack by removing padding: [B, L, H, D] → [total_valid, H, D]
-            q_packed = query_states[eff_q_mask]
-            k_packed = key_states[eff_kv_mask]
-            v_packed = value_states[eff_kv_mask]
+            q_packed = queries.pack(query_states)
+            k_packed = keys.pack(key_states)
+            v_packed = keys.pack(value_states)
 
             # Pass the padded lengths as max_seqlen_q/k. Slightly over-sizes the
             # flash kernel's metadata vs the true batch maxima but avoids a
@@ -3019,8 +3021,8 @@ class LLMAdapterAttention(nn.Module):
                 q_packed,
                 k_packed,
                 v_packed,
-                cu_seqlens_q,
-                cu_seqlens_kv,
+                queries.cumulative,
+                keys.cumulative,
                 L_q,
                 L_kv,
             )
@@ -3031,8 +3033,7 @@ class LLMAdapterAttention(nn.Module):
                 out_packed = out_packed.to(dtype=outer_dtype)
 
             # Unpack: [total_valid_q, H, D] → [B, L_q, H, D]
-            attn_output = query_states.new_zeros(B, L_q, self.n_heads, self.head_dim)
-            attn_output[eff_q_mask] = out_packed
+            attn_output = queries.unpack(out_packed, B, L_q)
         else:
             # Fallback to PyTorch SDPA: needs [B, H, L, D] layout
             query_states = query_states.transpose(1, 2)

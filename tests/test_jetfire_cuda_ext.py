@@ -53,6 +53,11 @@ def test_cuda_ext_lazy_load_idempotent():
         "jf_gemm",
         "jf_lora_up_add",
         "jf_fused_gelu_quant",
+        "jf_fused_gelu_bwd",
+        "jf_fused_swiglu_quant",
+        "jf_fused_swiglu_bwd",
+        "jf_fused_situ_glu_quant",
+        "jf_fused_situ_glu_bwd",
         "jf_norm_mod_fwd",
         "jf_norm_mod_bwd",
     ):
@@ -135,18 +140,24 @@ def test_fp32_bias_cancels_dot_before_narrowing(dtype, factor):
     torch.testing.assert_close(actual, torch.ones_like(actual), rtol=0, atol=0)
 
 
-def test_down_split_matches_full_grid():
+@pytest.mark.parametrize("scale_format", ["e8m0", "fp32"])
+def test_down_split_matches_full_grid(scale_format):
     torch.manual_seed(731)
     ext = ensure_jetfire_cuda_loaded()
-    x = quantize(torch.randn(4200, 8192, device="cuda", dtype=torch.bfloat16))
+    x = quantize(torch.randn(4200, 8192, device="cuda", dtype=torch.bfloat16), scale_format=scale_format)
     w = quantize(torch.randn(2048, 8192, device="cuda", dtype=torch.bfloat16))
     actual = matmul(x, w, transpose_right=True, dtype=torch.bfloat16)
-    # The same physical rows with logical M=4224 take the unsplit kernel.
-    full = ext.jf_gemm(x.codes, x.scales, w.codes, w.scales, None, 4224, 2048, 8192, True, True, True, 0)
-    assert torch.equal(actual, full[:4200])
+    # A one-byte offset forces the generic kernel even for the same tile grid.
+    scales = F.pad(w.scales.flatten(), (1, 0))[1:].view_as(w.scales)
+    assert scales.is_contiguous() and scales.data_ptr() % 2 == 1
+    full = ext.jf_gemm(
+        x.codes, x.scales, w.codes, scales, None, 4200, 2048, 8192, scale_format == "e8m0", True, True, 0,
+    )
+    assert torch.equal(actual, full)
 
 
 @pytest.mark.parametrize("rows,rank,with_bias,k,n", [
+    (129, 8, True, 256, 384), (544, 16, False, 256, 384),
     (769, 0, False, 256, 384), (897, 7, True, 256, 384), (940, 0, True, 256, 384),
     (4097, 16, False, 256, 384), (4160, 16, False, 256, 384),
     (4180, 16, False, 256, 384), (4192, 0, False, 256, 384),
@@ -185,7 +196,7 @@ def test_sm86_partial_m_matches_full_tiles(rows, rank, with_bias, k, n):
 
     # Extra zero rows are only in the reference. Quantization blocks are 32 rows.
     actual = project(0)
-    # Step outside the MOSS dispatch window to compare against the generic row order.
+    # Add zero rows so the last CTA no longer has an overlapping read window.
     full = project(4352 - rows if k >= 3072 else -rows % 128)
     torch.testing.assert_close(actual, full, rtol=0, atol=0)
 

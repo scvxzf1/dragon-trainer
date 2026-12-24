@@ -96,3 +96,18 @@ def test_flash_rejects_key_valid_mask_on_different_device() -> None:
 @pytest.mark.parametrize(("value", "expected"), [(None, "torch"), ("sdpa", "torch"), ("flash", "flash")])
 def test_normalize_qwen_attention_mode(value, expected) -> None:
     assert attention_backend.normalize_qwen_image_2_1_attention_mode(value) == expected
+
+
+def test_causal_text_after_reference_respects_prefix_and_left_padding():
+    api = attention_backend._load_diffusers_attention_api()
+    processor = attention_backend.QwenImage21FlashAttnProcessor(api)
+    q, k, v = (torch.randn(2, 9, 2, 8) for _ in range(3))
+    valid = torch.ones(2, 9, dtype=torch.bool)
+    valid[1, :2] = False
+    result = processor._attend_prefix_segment(q, k, v, (3, 7, True), valid)
+    causal = torch.arange(7)[None, :] <= torch.arange(3, 7)[:, None]
+    expected = torch.nn.functional.scaled_dot_product_attention(
+        q[:, 3:7].transpose(1, 2), k[:, :7].transpose(1, 2), v[:, :7].transpose(1, 2),
+        attn_mask=causal & valid[:, None, None, :7],
+    )
+    torch.testing.assert_close(result, expected.transpose(1, 2))

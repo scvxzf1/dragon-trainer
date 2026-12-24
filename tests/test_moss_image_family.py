@@ -498,3 +498,26 @@ def test_cuda_packed_and_batched_moss_matches_single_sample_and_swaps(tiny_model
         for p_swap, p_ref in zip(swap_net.parameters(), noswap_net.parameters()):
             assert p_swap.grad is not None and p_ref.grad is not None
             torch.testing.assert_close(p_swap.grad, p_ref.grad, rtol=2e-3, atol=2e-3)
+
+
+def test_moss_reuses_joint_rope_during_checkpoint_recompute(tiny_model, monkeypatch):
+    from library.models.moss_image import math as moss_math
+
+    original = moss_math._rope_tables
+    lengths = []
+
+    def count_tables(rope):
+        lengths.append(rope.shape[1])
+        return original(rope)
+
+    monkeypatch.setattr(moss_math, "_rope_tables", count_tables)
+    tiny_model.enable_gradient_checkpointing()
+    z = torch.randn(1, 128, 2, 3, requires_grad=True)
+    text = torch.randn(1, 4, 8, requires_grad=True)
+    output = tiny_model(z, torch.tensor([200.0]), text).sample
+    grads = torch.autograd.grad(output.square().mean(), (z, text))
+    assert all(torch.isfinite(grad).all() for grad in grads)
+    assert lengths.count(10) == 1
+    with torch.no_grad():
+        reference = tiny_model(z, torch.tensor([200.0]), text, torch.ones(1, 4, dtype=torch.bool)).sample
+    torch.testing.assert_close(output, reference, rtol=0, atol=0)

@@ -15,13 +15,13 @@ def _tile_coords(M, K, ROW_TILES: tl.constexpr, COL_TILES: tl.constexpr):
 
 @triton.jit
 def _emit(value, Y, Q, S, M, K, rows, cols, mask, start_k, ROW_TILES: tl.constexpr, COL_TILES: tl.constexpr,
-          IS_E8M0: tl.constexpr, WRITE_FP: tl.constexpr, CHECK_FINITE: tl.constexpr):
+          IS_E8M0: tl.constexpr, WRITE_FP: tl.constexpr, CHECK_FINITE: tl.constexpr, K128: tl.constexpr = False):
     rounded = value.to(Y.dtype.element_ty)
     if WRITE_FP:
         tl.store(Y + rows[:, None] * K + cols[None, :], rounded, mask)
     padded = tl.where(mask, rounded.to(tl.float32), 0.0)
     tile = padded.reshape((ROW_TILES, 32, COL_TILES, 32))
-    scaled, stored = _scale_tiles(tile, IS_E8M0, CHECK_FINITE)
+    scaled, stored = _scale_tiles(tile, IS_E8M0, CHECK_FINITE, K128)
     _store_tiles(Q, S, libdevice.rint(scaled), stored, M, tl.cdiv(K, 32),
                  tl.program_id(0) * ROW_TILES, start_k, ROW_TILES, COL_TILES)
 
@@ -30,6 +30,7 @@ def _emit(value, Y, Q, S, M, K, rows, cols, mask, start_k, ROW_TILES: tl.constex
 def _fused_gelu_quantize_block_int8_2d_kernel(
     X, Y, Q, S, M, K, ROW_TILES: tl.constexpr, COL_TILES: tl.constexpr,
     APPROX_TANH: tl.constexpr, IS_E8M0: tl.constexpr, WRITE_FP: tl.constexpr, CHECK_FINITE: tl.constexpr = False,
+    K128: tl.constexpr = False,
 ):
     rows, cols, mask = _tile_coords(M, K, ROW_TILES, COL_TILES)
     value = tl.load(X + rows[:, None] * K + cols[None, :], mask, other=0).to(tl.float32)
@@ -38,7 +39,7 @@ def _fused_gelu_quantize_block_int8_2d_kernel(
     else:
         cdf = libdevice.erf(value * 0.7071067811865475)
     _emit(0.5 * value * (1.0 + cdf), Y, Q, S, M, K, rows, cols, mask, tl.program_id(1) * COL_TILES,
-          ROW_TILES, COL_TILES, IS_E8M0, WRITE_FP, CHECK_FINITE)
+          ROW_TILES, COL_TILES, IS_E8M0, WRITE_FP, CHECK_FINITE, K128)
 
 
 @triton.jit
@@ -61,13 +62,14 @@ def _fused_gelu_bwd_kernel(X, DY, DX, NUMEL, APPROX_TANH: tl.constexpr, BLOCK: t
 def _fused_swiglu_quantize_block_int8_2d_kernel(
     G, U, Y, Q, S, M, K, ROW_TILES: tl.constexpr, COL_TILES: tl.constexpr,
     IS_E8M0: tl.constexpr, WRITE_FP: tl.constexpr, CHECK_FINITE: tl.constexpr = False,
+    K128: tl.constexpr = False,
 ):
     rows, cols, mask = _tile_coords(M, K, ROW_TILES, COL_TILES)
     offsets = rows[:, None] * K + cols[None, :]
     gate = tl.load(G + offsets, mask, other=0).to(tl.float32)
     up = tl.load(U + offsets, mask, other=0).to(tl.float32)
     _emit((gate * tl.sigmoid(gate)) * up, Y, Q, S, M, K, rows, cols, mask, tl.program_id(1) * COL_TILES,
-          ROW_TILES, COL_TILES, IS_E8M0, WRITE_FP, CHECK_FINITE)
+          ROW_TILES, COL_TILES, IS_E8M0, WRITE_FP, CHECK_FINITE, K128)
 
 
 @triton.jit
@@ -86,6 +88,7 @@ def _fused_swiglu_bwd_kernel(G, U, DY, DG, DU, NUMEL, BLOCK: tl.constexpr):
 def _fused_situ_glu_quantize_block_int8_2d_kernel(
     X, Y, Q, S, M, K, ROW_TILES: tl.constexpr, COL_TILES: tl.constexpr,
     IS_E8M0: tl.constexpr, WRITE_FP: tl.constexpr, CHECK_FINITE: tl.constexpr = False,
+    K128: tl.constexpr = False,
 ):
     rows, cols, mask = _tile_coords(M, K, ROW_TILES, COL_TILES)
     offsets = rows[:, None] * (2 * K) + cols[None, :]
@@ -94,7 +97,7 @@ def _fused_situ_glu_quantize_block_int8_2d_kernel(
     active = 4.0 * libdevice.tanh(gate / 4.0) * tl.sigmoid(gate)
     bounded = 25.0 * libdevice.tanh(hidden / 25.0)
     _emit(active * bounded, Y, Q, S, M, K, rows, cols, mask, tl.program_id(1) * COL_TILES,
-          ROW_TILES, COL_TILES, IS_E8M0, WRITE_FP, CHECK_FINITE)
+          ROW_TILES, COL_TILES, IS_E8M0, WRITE_FP, CHECK_FINITE, K128)
 
 
 @triton.jit
@@ -184,6 +187,7 @@ def _fused_norm_mod_quantize_block_int8_2d_kernel(
     BLOCK_K: tl.constexpr, IS_LAYERNORM: tl.constexpr, HAS_WEIGHT: tl.constexpr, HAS_BIAS: tl.constexpr,
     HAS_MOD: tl.constexpr, HAS_SAMPLE_IDS: tl.constexpr, IS_E8M0: tl.constexpr, WRITE_FP: tl.constexpr,
     CHECK_FINITE: tl.constexpr = False, ROUND_INPUT: tl.constexpr = False, ROUND_AFFINE: tl.constexpr = False,
+    HAS_SHIFT: tl.constexpr = True,
 ):
     rows = tl.program_id(0).to(tl.int64) * 32 + tl.arange(0, 32)
     mean, rstd = _row_stats(X, rows, M, D, EPS, IS_LAYERNORM, BLOCK_K)
@@ -202,8 +206,9 @@ def _fused_norm_mod_quantize_block_int8_2d_kernel(
         if HAS_MOD:
             indices = mod_rows[:, None] * D + cols[None, :]
             factor = _mod_factor(SCALE, indices, mask, ROUND_INPUT or ROUND_AFFINE)
-            shift = tl.load(SHIFT + indices, mask, other=0).to(tl.float32)
-            result = _round_product(result * factor, X, WEIGHT, SCALE, HAS_WEIGHT, ROUND_INPUT, ROUND_AFFINE) + shift
+            result = _round_product(result * factor, X, WEIGHT, SCALE, HAS_WEIGHT, ROUND_INPUT, ROUND_AFFINE)
+            if HAS_SHIFT:
+                result = result + tl.load(SHIFT + indices, mask, other=0).to(tl.float32)
         _emit(result, Y, Q, S, M, D, rows, cols, mask, start // 32, 1, BLOCK_K // 32, IS_E8M0, WRITE_FP, CHECK_FINITE)
 
 

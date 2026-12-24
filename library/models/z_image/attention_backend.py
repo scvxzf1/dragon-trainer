@@ -51,8 +51,8 @@ def prepare_z_image_attention(
 ) -> str:
     """Install the requested backend without changing Diffusers global state.
 
-    Z-Image supplies a padding mask, so its public ``flash`` mode maps to
-    Diffusers ``flash_varlen`` rather than the fixed-length ``flash`` backend.
+    Flash uses the variable-length backend for padding masks. Equal-length
+    inputs without a mask can use the dense kernel on the same processor.
     """
 
     normalized = normalize_z_image_attention_mode(mode)
@@ -98,6 +98,10 @@ def prepare_z_image_attention(
             "Z-Image transformer has no ZSingleStreamAttnProcessor instances; "
             "cannot configure its attention backend"
         )
+    if normalized == "flash" and hasattr(backend_names, "FLASH"):
+        from .eager_fusion import install_z_image_flash_processors
+
+        install_z_image_flash_processors(model)
     if "library.ops" in sys.modules or os.environ.get("DRAGON_DIT_TRITON_FUSION"):
         from library.ops import dit_triton_fusion_mode
 

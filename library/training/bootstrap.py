@@ -492,7 +492,8 @@ class TrainingBootstrap:
         The accelerator device is temporary packing workspace. Packed weights
         return to the source device until accelerator preparation places blocks.
         """
-        if normalize_base_compute(getattr(args, "base_compute", "bf16")) != "w8a8_jetfire":
+        base_compute = normalize_base_compute(getattr(args, "base_compute", "bf16"))
+        if base_compute != "w8a8_jetfire":
             return False
 
         from library.env import resolve_model_family
@@ -500,12 +501,18 @@ class TrainingBootstrap:
 
         family = get_model_family_spec(resolve_model_family(args))
         if "w8a8_jetfire" not in family.quantization.runtime_base_compute:
-            return False
+            raise ValueError(
+                f"w8a8_jetfire is not supported for model_family={family.name!r} "
+                f"(supported: {sorted(family.quantization.runtime_base_compute)})."
+            )
         if unet is None:
             raise ValueError("Jetfire requires the DiT module to pack frozen base weights.")
 
         from library.quantization import apply_jetfire_to_training_model
         from library.quantization._jetfire_cuda_ops import is_jetfire_cuda_loaded
+        from library.quantization.jetfire_wiring import _k128_down_names
+
+        k128_names = _k128_down_names(family.name, os.getenv("DRAGON_JETFIRE_K128_BLOCKS", ""))
 
         unet.requires_grad_(False)
         summary = apply_jetfire_to_training_model(
@@ -515,8 +522,14 @@ class TrainingBootstrap:
             backward_scale_format=getattr(args, "jetfire_backward_scale", "fp32"),
             stochastic_rounding=bool(getattr(args, "jetfire_stochastic_rounding", False)),
             fused_nonlinear=bool(getattr(args, "jetfire_fused_nonlinear", False)),
+            _k128_names=k128_names,
             pack_device=getattr(accelerator, "device", None),
         )
+        args.base_compute = base_compute
+        args._jetfire_k128_names = sorted(k128_names)
+        if k128_names:
+            logger.info("[jetfire] K128 forward, K32 dY, projections=%d names=%s",
+                        summary.k128_projections, args._jetfire_k128_names)
         args._jetfire_backend = "cuda" if is_jetfire_cuda_loaded() else "triton"
         logger.info(
             "[jetfire] mode=%s scope=%s scale_format=%s backward_scale_format=%s "

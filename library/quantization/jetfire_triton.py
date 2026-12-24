@@ -5,6 +5,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from functools import cache
 from itertools import count
+from math import prod
 from os import urandom
 
 import torch
@@ -15,7 +16,7 @@ from library.runtime.block_swap_payload import BlockSwapManagedTensor
 from . import jetfire_block_int8 as reference
 from ._hybrid_spec import ceil_div
 from ._jetfire_cuda_ops import ensure_jetfire_cuda_loaded, is_jetfire_cuda_loaded
-from .jetfire_block_int8 import BlockInt8Tensor, _matrix_shape, _tile_grid
+from .jetfire_block_int8 import BlockInt8Tensor, _K128, _matrix_shape, _tile_grid
 
 
 _BLOCK = 32
@@ -38,6 +39,8 @@ class _RequiresCUDA(ValueError):
 
 
 def _scale_dtype(scale_format: str) -> torch.dtype:
+    if scale_format == _K128:
+        return torch.uint8
     if scale_format not in _SCALE_DTYPES:
         raise ValueError("scale_format must be e8m0 or fp32")
     return _SCALE_DTYPES[scale_format]
@@ -69,6 +72,8 @@ class PackedBlockInt8Matrix:
 
     def __post_init__(self):
         self._check_layout()
+        if self.scale_format == _K128:
+            _check_k128_scales(self.scales, self.shape[-1])
 
     def _check_layout(self):
         row_tiles, col_tiles = _tile_grid(self.shape, self.block_size)
@@ -156,6 +161,9 @@ def triton_quantize_block_int8_2d(
     _check_float(tensor, "tensor")
     shape = tuple(tensor.shape)
     rows, columns = _matrix_shape(shape)
+    k128 = scale_format == _K128
+    if k128:
+        reference._tile_scale_dtype(scale_format, _BLOCK, columns, stochastic_rounding)
     device = tensor.device
     if device.type != "cuda":
         raise _RequiresCUDA("Triton quantization requires CUDA")
@@ -166,7 +174,10 @@ def triton_quantize_block_int8_2d(
         if not check_finite:
             ext = ensure_jetfire_cuda_loaded()
             if ext is not None:
-                codes, scales = ext.jf_quantize(tensor, scale_format == "e8m0", stochastic_rounding, launch_seed)
+                if k128:
+                    codes, scales = ext.jf_quantize_k128(tensor)
+                else:
+                    codes, scales = ext.jf_quantize(tensor, scale_format == "e8m0", stochastic_rounding, launch_seed)
                 return PackedBlockInt8Matrix._from_trusted(shape, codes, scales, scale_format)
     row_tiles, col_tiles = ceil_div(rows, _BLOCK), ceil_div(columns, _BLOCK)
     codes = torch.empty((row_tiles * _BLOCK, col_tiles * _BLOCK), dtype=torch.int8, device=device)
@@ -175,7 +186,7 @@ def triton_quantize_block_int8_2d(
         quantize, _ = _triton_kernels()
         matrix = tensor if tensor.ndim == 2 else tensor.reshape(rows, columns)
         stride_m, stride_k = matrix.stride()
-        if col_tiles == 1 or (stride_m == 1 and stride_k != 1):
+        if not k128 and (col_tiles == 1 or (stride_m == 1 and stride_k != 1)):
             cta_rows, cta_cols = _QUANT_TILES_PER_CTA, 1
         else:
             cta_rows, cta_cols = 1, _QUANT_TILES_PER_CTA
@@ -185,7 +196,7 @@ def triton_quantize_block_int8_2d(
             quantize[grid](
                 matrix, codes, scales, rows, columns, stride_m, stride_k, col_tiles,
                 ROW_TILES=cta_rows, COL_TILES=cta_cols,
-                IS_E8M0=scale_format == "e8m0", CHECK_FINITE=check_finite, num_warps=_QUANT_WARPS,
+                IS_E8M0=scale_dtype == torch.uint8, K128=k128, CHECK_FINITE=check_finite, num_warps=_QUANT_WARPS,
                 SEED=launch_seed, STOCHASTIC=stochastic_rounding,
                 **debug_options,
             )
@@ -207,7 +218,7 @@ def triton_block_int8_matmul(
     bias: torch.Tensor | None = None,
     dtype: torch.dtype = torch.float32,
 ) -> torch.Tensor:
-    """Scale each 32-wide integer dot independently before FP32 accumulation."""
+    """Scale K32 dots, grouping four when both forward operands opt into K128."""
     left_shape, right_shape = _matrix_shape(left.shape), _matrix_shape(right.shape)
     rows, inner = left_shape[::-1] if transpose_left else left_shape
     right_inner, columns = right_shape[::-1] if transpose_right else right_shape
@@ -236,8 +247,9 @@ def triton_block_int8_matmul(
             out = ext.jf_gemm(
                 left.codes, left.scales, right.codes, right.scales, bias,
                 rows, columns, inner,
-                left.scale_format == "e8m0", right.scale_format == "e8m0",
+                left.scales.dtype == torch.uint8, right.scales.dtype == torch.uint8,
                 transpose_right, out_code,
+                k128=transpose_right and left.scale_format == right.scale_format == _K128,
             )
             return out if out.shape == out_shape else out.reshape(out_shape)
 
@@ -256,7 +268,7 @@ def triton_block_int8_matmul(
             left_codes, right_codes, left_scales, right_scales, bias, result,
             rows, columns, inner, *left_codes.stride(), *right_codes.stride(),
             *left_scales.stride(), *right_scales.stride(), bias.stride(0) if bias is not None else 0,
-            LEFT_IS_E8M0=left.scale_format == "e8m0", RIGHT_IS_E8M0=right.scale_format == "e8m0",
+            LEFT_IS_E8M0=left.scales.dtype == torch.uint8, RIGHT_IS_E8M0=right.scales.dtype == torch.uint8,
             TRANS_A=transpose_left, TRANS_B=transpose_right, HAS_BIAS=bias is not None,
         )
     return result
@@ -268,7 +280,36 @@ def _linear_quantize(tensor, *, scale_format, **options):
     except _RequiresCUDA:
         if tensor.device.type != "cpu":
             raise
-        return pack_reference_to_triton(reference.quantize_block_int8_2d(tensor, scale_format=scale_format, **options))
+        return _quantize_reference(tensor, scale_format, **options)
+
+
+def _quantize_reference(tensor, scale_format, **options):
+    ref = reference.quantize_block_int8_2d(tensor, scale_format=scale_format, **options)
+    packed = pack_reference_to_triton(ref)
+    # The physical uint8 grid alone cannot distinguish a shared K128 scale.
+    if scale_format == _K128:
+        return PackedBlockInt8Matrix._from_trusted(packed.shape, packed.codes, packed.scales, _K128)
+    return packed
+
+
+def _quantize_shared(x: torch.Tensor, scale_format: str) -> tuple[torch.Tensor, torch.Tensor]:
+    # The original floating input carries dX for every consumer, including FP32 scales.
+    packed = _linear_quantize(x, scale_format=scale_format)
+    return packed.codes, packed.scales
+
+
+def _quantize_shared_fake(x, scale_format):
+    rows = ceil_div(prod(x.shape[:-1]), _BLOCK)
+    cols = ceil_div(x.shape[-1], _BLOCK)
+    return (
+        x.new_empty((rows * _BLOCK, cols * _BLOCK), dtype=torch.int8),
+        x.new_empty((rows, cols), dtype=_scale_dtype(scale_format)),
+    )
+
+
+if not hasattr(torch.ops.dragon_jetfire, "quantize_shared"):
+    _shared_op = torch.library.custom_op("dragon_jetfire::quantize_shared", _quantize_shared, mutates_args=())
+    _shared_op.register_fake(_quantize_shared_fake)
 
 
 def _linear_product(left, right, *, dtype, bias=None, **transpose):
@@ -949,8 +990,28 @@ def jetfire_triton_linear(
     )
 
 
+def _check_k128_scales(scales, width):
+    if width % 128:
+        raise ValueError("Jetfire K128 requires a multiple of 128 columns")
+    groups = scales.reshape(-1, 4)
+    if not torch.equal(groups, groups[:, :1].expand_as(groups)):
+        raise ValueError("Expected four identical E8M0 scales per K128 group")
+
+
+def _check_k128_state(module, state_dict, prefix, *args):
+    # Old K32 checkpoints have identical buffer shapes. Validate before assign/copy.
+    scales = state_dict.get(prefix + "scale_bits")
+    if scales is None:
+        return
+    if scales.dtype != torch.uint8 or scales.shape != module.scale_bits.shape or not scales.is_contiguous():
+        raise ValueError(f"Invalid Jetfire K128 scale grid at {prefix}scale_bits")
+    _check_k128_scales(scales, module.in_features)
+
+
 class JetfireTritonLinear(torch.nn.Module):
     """Wrap a linear weight or a frozen packed payload for additive LoRA."""
+
+    _is_jetfire_triton_linear: bool = True
 
     def __init__(
         self,
@@ -995,6 +1056,8 @@ class JetfireTritonLinear(torch.nn.Module):
                 else:
                     self.register_buffer(name, tensor)
             self.scale_format = packed.scale_format
+            if self.scale_format == _K128 and not block_swap:
+                self.register_load_state_dict_pre_hook(_check_k128_state)
             self.compute_dtype = weight.dtype if isinstance(weight, torch.Tensor) else torch.bfloat16
         self.register_buffer("weight_bf16_for_backward", weight_bf16_for_backward.detach()
                              if weight_bf16_for_backward is not None else None)
@@ -1012,17 +1075,52 @@ class JetfireTritonLinear(torch.nn.Module):
         return self.scale_bits.view(torch.float32) if self.scale_format == "fp32" else self.scale_bits
 
     def _pack(self) -> PackedBlockInt8Matrix:
-        return PackedBlockInt8Matrix(
+        # Scale values were validated at construction or load. Only check metadata
+        # here so CUDA graphs and swapped projections never sync to the host.
+        packed = PackedBlockInt8Matrix._from_trusted(
             (self.out_features, self.in_features), self.codes, self.scales, self.scale_format,
         )
+        packed._check_layout()
+        return packed
 
     @property
     def packed_weight(self) -> PackedBlockInt8Matrix | None:
         return self._pack() if self.weight is None else None
 
+    def _jetfire_base_forward(self, x: torch.Tensor) -> torch.Tensor:
+        return JetfireTritonLinear.forward(self, x)
+
+    def _jetfire_prequant_base_forward(self, x_carrier, x_codes, x_scales, x_scale_format):
+        return self.forward_prequantized(x_carrier, x_codes, x_scales, x_scale_format)
+
+    def _jetfire_fused_lora_forward(self, x: torch.Tensor, lora_h: torch.Tensor, lora_w: torch.Tensor) -> torch.Tensor:
+        if self.weight is not None:
+            raise ValueError("Fused LoRA linear requires a frozen packed weight")
+        device = x.device
+        bias, dense = self.bias, self.weight_bf16_for_backward
+        return jetfire_triton_linear_lora(
+            x, lora_h, lora_w, bias.to(device) if bias is not None and bias.device != device else bias,
+            scale_format=self.scale_format, prequantized_weight=_packed_for_input(self, self._pack, device),
+            weight_bf16_for_backward=dense.to(device) if dense is not None and dense.device != device else dense,
+            mode=self.mode, backward_scale_format=self.backward_scale_format,
+            stochastic_rounding=self.stochastic_rounding,
+        )
+
+    def _jetfire_prequant_fused_lora_forward(
+        self, x_carrier, x_codes, x_scales, x_scale_format, lora_h, lora_w,
+    ):
+        return self.forward_prequantized_lora(x_carrier, x_codes, x_scales, x_scale_format, lora_h, lora_w)
+
     def forward_prequantized(self, x_carrier, x_codes, x_scales, x_scale_format):
         if self.weight is not None:
             raise ValueError("Prequantized linear requires a frozen packed weight")
+        if getattr(self, "_jetfire_rowwise", False):
+            from .jetfire_rowwise import rowwise_linear
+
+            return rowwise_linear(
+                x_carrier, self._pack, self.mode, self.backward_scale_format, self.stochastic_rounding,
+                codes=x_codes, scales=x_scales, x_format=x_scale_format,
+            )
         device = x_carrier.device
         bias, dense = self.bias, self.weight_bf16_for_backward
         return jetfire_triton_prequantized_linear(
@@ -1048,6 +1146,10 @@ class JetfireTritonLinear(torch.nn.Module):
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if getattr(self, "_jetfire_rowwise", False):
+            from .jetfire_rowwise import rowwise_linear
+
+            return rowwise_linear(x, self._pack, self.mode, self.backward_scale_format, self.stochastic_rounding)
         weight, bias, backward_weight = self.weight, self.bias, self.weight_bf16_for_backward
         device = x.device
         packed = None if weight is not None else _packed_for_input(self, self._pack, device)

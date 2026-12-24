@@ -251,7 +251,7 @@ def _minimum_fitting_swap(
 
 def _fusion_patch(family: str, *, enable: bool, quant_mode: str) -> dict[str, Any]:
     if family == "moss_image":
-        if not enable or quant_mode != "bf16":
+        if not enable or quant_mode not in {"bf16", "w8a8_jetfire"}:
             return {"moss_triton_fusion": "off", "dit_triton_fusion": "off"}
         return {"moss_triton_fusion": "all", "dit_triton_fusion": "off"}
     if not enable or quant_mode not in {"bf16", "w8a8_jetfire"}:

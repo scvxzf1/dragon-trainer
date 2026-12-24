@@ -184,6 +184,21 @@ def test_cuda_residual_gate_and_rmsnorm(dtype, tolerance):
         _assert_close(got.grad, want.grad, tolerance)
 
 
+@pytest.mark.parametrize("packed", [False, True])
+def test_cuda_frozen_residual_gate_releases_branch(packed):
+    _cuda_required()
+    x = torch.randn(2, 3, 32, device="cuda", requires_grad=True)
+    branch = torch.randn_like(x, dtype=torch.bfloat16, requires_grad=True)
+    gate = torch.randn(2, 32, device="cuda")
+    ids = torch.tensor([0, 1, 1, 0, 0, 1], device="cuda", dtype=torch.int32) if packed else None
+    out = fused_residual_gate(x, branch, gate, sample_ids=ids)
+    assert all(t is None or t.data_ptr() != branch.data_ptr() for t in out.grad_fn.saved_tensors)
+    dy = torch.randn_like(x)
+    dx, dbranch = torch.autograd.grad(out, (x, branch), dy)
+    assert torch.equal(dx, dy)
+    assert torch.equal(dbranch, (dy * _mods(x, gate, ids)).to(branch.dtype))
+
+
 def test_cuda_packed_ids_and_checkpoint_recompute():
     _cuda_required()
     torch.manual_seed(13)

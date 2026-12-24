@@ -338,7 +338,7 @@ def _load_z_image_dit(trainer, args, weight_dtype, accelerator, text_encoders):
     logger.info(
         "Using Z-Image attention mode: %s%s",
         attn_mode,
-        " (Diffusers flash_varlen)" if attn_mode == "flash" else "",
+        " (Diffusers flash / flash_varlen)" if attn_mode == "flash" else "",
     )
     if getattr(args, "gradient_checkpointing", False):
         model.enable_gradient_checkpointing()

@@ -5,7 +5,6 @@ import {
 import { isJetfireBaseCompute, modelFamilyCapability, normalizeModelFamily } from './model-family.js';
 import {
     JETFIRE_FIELD_KEYS,
-    jetfireFieldFamilySupported,
     jetfireFieldModeSupported,
 } from './config-field-availability.js';
 import { configFieldCatalogEntry } from './config-field-catalog.js';
@@ -226,9 +225,6 @@ export function configFieldDisclosure(key, context = {}) {
         }
         if (!jetfireFieldModeSupported(key, context.values)) {
             return hidden(catalog, '仅在 Jetfire 双向 INT8（bidirectional_int8）模式下显示。', 'jetfire-backward-mode');
-        }
-        if (!jetfireFieldFamilySupported(key, modelFamily)) {
-            return hidden(catalog, '当前仅 Anima / MOSS-Image / Krea-2 支持 Jetfire 融合非线性。', 'jetfire-fused-family');
         }
     }
 

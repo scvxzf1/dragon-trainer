@@ -218,8 +218,12 @@ def _block_results(forward, adapter, inputs):
 
 def _assert_one_dynamo_graph(forward, inputs):
     from library.quantization._jetfire_cuda_ops import is_jetfire_cuda_loaded
+    from networks.lora_modules import base
 
-    explanation = torch._dynamo.explain(forward)(inputs.detach().requires_grad_())
+    # Earlier eager tests may have populated the cache before the first trace.
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(base, "_jetfire_triton_helpers", None)
+        explanation = torch._dynamo.explain(forward)(inputs.detach().requires_grad_())
     assert explanation.graph_count == 1
     assert explanation.graph_break_count == 0, explanation.break_reasons
     calls = [

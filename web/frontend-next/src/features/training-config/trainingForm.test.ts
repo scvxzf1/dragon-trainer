@@ -132,7 +132,7 @@ describe("training config form domain", () => {
     });
   });
 
-  it.each(["anima", "moss_image", "krea2_raw"])("links Jetfire fusion to the compute path for %s", (model_family) => {
+  it.each(["anima", "moss_image", "krea2_raw", "z_image", "qwen_image_2_1"])("links Jetfire fusion to the compute path for %s", (model_family) => {
     const source = { model_family, base_compute: "bf16", jetfire_mode: "forward_int8_backward_bf16" };
     const fields = fieldsForConfig(source);
     const baseline = draftFromMerged(source, fields);
@@ -144,7 +144,7 @@ describe("training config form domain", () => {
     expect(trainingPatchValues(reverted, baseline, fields, source)).toEqual({});
   });
 
-  it.each(["z_image", "qwen_image_2_1", "unknown", ""])("keeps Jetfire linear for %s until a supported family is picked", (model_family) => {
+  it.each(["unknown", ""])("keeps Jetfire linear for %s until a supported family is picked", (model_family) => {
     const source = { model_family, base_compute: "bf16", jetfire_fused_nonlinear: false };
     const patch = linkedTrainingPatch(source, { base_compute: "w8a8_jetfire" });
     expect(patch).not.toHaveProperty("jetfire_fused_nonlinear");
@@ -156,7 +156,9 @@ describe("training config form domain", () => {
     const source = { model_family: "anima", base_compute: "jetfire", jetfire_fused_nonlinear: false };
     const baseline = draftFromMerged(source, fieldsForConfig(source));
     expect(baseline.jetfire_fused_nonlinear).toBe(false);
-    expect(linkedTrainingPatch(baseline, { model_family: "moss_image" })).toEqual({ model_family: "moss_image" });
+    for (const model_family of ["moss_image", "z_image", "qwen_image_2_1"]) {
+      expect(linkedTrainingPatch(baseline, { model_family })).toEqual({ model_family });
+    }
     const away = { ...baseline, base_compute: "bf16" };
     expect({ ...away, ...linkedTrainingPatch(away, { base_compute: baseline.base_compute }, baseline) }).toEqual(baseline);
   });

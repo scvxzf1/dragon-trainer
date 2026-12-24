@@ -84,7 +84,6 @@ it.each(["jetfire-int8", "offline-quant-safe"])("resets incompatible imported Qw
   expect(memoryGroupSummary("qwen", draft)).toContain("ALL");
   const preset = memoryPresets(draft, "lora").find((item) => item.id === id)!;
   expect(preset.reason).toBeUndefined();
-  expect(preset.values).not.toHaveProperty("jetfire_fused_nonlinear");
   const patch = trainingPatchValues({ ...draft, ...preset.applied }, draft, fields, source);
   expect(patch).toMatchObject({
     block_swap_transfer_dtype: "bf16",
@@ -94,7 +93,12 @@ it.each(["jetfire-int8", "offline-quant-safe"])("resets incompatible imported Qw
     qwen_segmented_training: false,
   });
   if (id === "offline-quant-safe") {
+    expect(preset.values).not.toHaveProperty("jetfire_fused_nonlinear");
+    expect(patch).not.toHaveProperty("jetfire_fused_nonlinear");
     expect(patch).toMatchObject({ torch_compile: false, adaptive_fp32_modules: [] });
+  } else {
+    expect(preset.values.jetfire_fused_nonlinear).toBe(true);
+    expect(patch).toMatchObject({ base_compute: "w8a8_jetfire", jetfire_fused_nonlinear: true });
   }
 });
 

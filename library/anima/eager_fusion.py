@@ -42,10 +42,8 @@ def layernorm_mod(block, x, norm, scale, shift, *, flatten: bool):
 
 
 def residual_gate_norm_mod(block, x, gate, branch, norm, scale, shift, *, group, bypass):
-    previous = "qkv" if group == "cross" else "cross"
     if (
         bypass or not _can_modulate(block, x, norm)
-        or getattr(block, f"_jetfire_{previous}_ok", False)
         or getattr(block, f"_jetfire_{group}_ok", False)
         or "_gated_residual_add" in vars(block)
         or branch.shape != x.shape or branch.dtype != x.dtype

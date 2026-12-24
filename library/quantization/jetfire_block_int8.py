@@ -1,4 +1,4 @@
-"""Reference symmetric INT8 quantization with one scale per square tile."""
+"""Reference symmetric INT8 quantization on a square grid with optional shared scales."""
 from __future__ import annotations
 
 import math
@@ -10,6 +10,7 @@ from ._hybrid_spec import ceil_div
 
 
 _SCALE_DTYPES = {"fp16": torch.float16, "e8m0": torch.uint8, "fp32": torch.float32}
+_K128 = "e8m0_k128"
 _INT8_MAX = 127
 _FP32_MIN_SUBNORMAL = 2.0 ** -149
 
@@ -62,13 +63,22 @@ def _tile_grid(shape: tuple[int, ...], block_size: int) -> tuple[int, int]:
     return ceil_div(rows, block_size), ceil_div(columns, block_size)
 
 
+def _tile_scale_dtype(scale_format: str, block_size: int, columns: int, stochastic: bool = False) -> torch.dtype:
+    if scale_format != _K128:
+        return _scale_dtype(scale_format)
+    if block_size != 32 or columns % 128 or stochastic:
+        raise ValueError("Jetfire K128 requires aligned 32x128 forward quantization")
+    return torch.uint8
+
+
 def estimate_block_int8_bytes(
     shape: tuple[int, ...], *, scale_format: str = "fp32", block_size: int = 32,
 ) -> BlockInt8Bytes:
     """Count padded codes and stored scales for an activation or weight tensor."""
     row_tiles, column_tiles = _tile_grid(shape, block_size)
+    scale_dtype = _tile_scale_dtype(scale_format, block_size, shape[-1])
     tiles = row_tiles * column_tiles
-    return BlockInt8Bytes(tiles * block_size**2, tiles * _scale_dtype(scale_format).itemsize, math.prod(shape) * 2)
+    return BlockInt8Bytes(tiles * block_size**2, tiles * scale_dtype.itemsize, math.prod(shape) * 2)
 
 
 def _decode_scales(scales: torch.Tensor) -> torch.Tensor:
@@ -102,8 +112,8 @@ def quantize_block_int8_2d(
         raise ValueError("Expected a dense floating-point tensor")
     shape = tuple(tensor.shape)
     row_tiles, column_tiles = _tile_grid(shape, block_size)
-    scale_dtype = _scale_dtype(scale_format)
     rows, columns = _matrix_shape(shape)
+    scale_dtype = _tile_scale_dtype(scale_format, block_size, columns, stochastic_rounding)
     matrix = tensor.detach().float().reshape(rows, columns)
     if not torch.isfinite(matrix).all():
         raise ValueError("Tensor must be finite in float32")
@@ -113,7 +123,10 @@ def quantize_block_int8_2d(
         padded[:rows, :columns] = matrix
         matrix = padded
     tiles = matrix.reshape(row_tiles, block_size, column_tiles, block_size).transpose(1, 2)
-    scales = _encode_scales(tiles.abs().amax(dim=(-2, -1)), scale_dtype)
+    maxima = tiles.abs().amax(dim=(-2, -1))
+    if scale_format == _K128:
+        maxima = maxima.reshape(row_tiles, column_tiles // 4, 4).amax(-1).repeat_interleave(4, dim=1)
+    scales = _encode_scales(maxima, scale_dtype)
     decoded = _decode_scales(scales)[..., None, None]
     scaled = tiles / decoded.masked_fill(decoded == 0, 1)
     if stochastic_rounding:

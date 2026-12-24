@@ -6,6 +6,7 @@ import weakref
 from types import MethodType
 
 import torch
+from diffusers.models import AttentionBackendName
 from diffusers.models.attention_dispatch import dispatch_attention_fn
 from diffusers.models.embeddings import apply_rotary_emb
 from diffusers.models.transformers.transformer_z_image import (
@@ -27,6 +28,13 @@ def _has_block_swap(model) -> bool:
     )
 
 
+def _is_jetfire_module(module) -> bool:
+    return (
+        getattr(module, "_jetfire_fused_enabled", False)
+        or hasattr(module, "_jetfire_base_forward")
+    )
+
+
 def _packed_projection(linears, model_ref=None):
     """Resolve adapters after apply_to, sharing only the live split weights.
 
@@ -40,8 +48,7 @@ def _packed_projection(linears, model_ref=None):
         type(layer) is not nn.Linear
         or layer.weight.requires_grad
         or layer.bias is not None
-        or getattr(layer, "_jetfire_fused_enabled", False)
-        or hasattr(layer, "_jetfire_base_forward")
+        or _is_jetfire_module(layer)
         for layer in linears
     ):
         return None
@@ -70,11 +77,28 @@ def _packed_projection(linears, model_ref=None):
 
 
 def _feed_forward(self, x):
-    packed = _packed_projection((self.w1, self.w3), self._z_model_ref) if self._z_pack else None
+    projections = (self.w1, self.w3)
+    packed = _packed_projection(projections, self._z_model_ref) if self._z_pack else None
     if packed is None:
-        if not self._z_act:
-            return FeedForward.forward(self, x)
-        hidden = ops.fused_swiglu(self.w1(x), self.w3(x))
+        if isinstance(x, tuple) or any(_is_jetfire_module(layer) for layer in projections):
+            from library.quantization.jetfire_fused_wiring import project_shared_input
+
+            x1, x3 = project_shared_input(projections, x)
+        else:
+            x1, x3 = self.w1(x), self.w3(x)
+        if getattr(self, "_jetfire_w2_ok", False):
+            from library.quantization.jetfire_fused_nonlinear import fused_swiglu_quantize_block_int8_2d
+            from library.quantization.jetfire_fused_wiring import project
+            from library.quantization.jetfire_rowwise import swiglu_row_scale
+
+            # SwiGLU is linear in the up projection. Balance before packing,
+            # since a frozen consumer may receive only a metadata carrier.
+            scale = swiglu_row_scale(x1, x3)
+            payload = fused_swiglu_quantize_block_int8_2d(
+                x1, x3 / scale, scale_format=self._jetfire_w2_format, write_fp=self._jetfire_w2_fp,
+            )
+            return project(self.w2, payload) * scale
+        hidden = ops.fused_swiglu(x1, x3) if self._z_act else self._forward_silu_gating(x1, x3)
     elif self._z_act:
         if any(packed._lora_chains):
             gate_up = torch.cat(packed(x), dim=-1)
@@ -87,18 +111,34 @@ def _feed_forward(self, x):
 
 
 class _EagerProcessor(ZSingleStreamAttnProcessor):
+    pack = False
+    rope = False
+
     def __call__(self, attn, hidden_states, encoder_hidden_states=None, attention_mask=None, freqs_cis=None):
         projections = (attn.to_q, attn.to_k, attn.to_v)
         packed = _packed_projection(projections, self._z_model_ref) if self.pack else None
-        if packed is None and (not self.rope or freqs_cis is None):
-            return super().__call__(attn, hidden_states, encoder_hidden_states, attention_mask, freqs_cis)
-        outputs = (
-            packed(hidden_states)
-            if packed is not None
-            else (layer(hidden_states) for layer in projections)
+        # Diffusers supplies None for equal lengths. Avoid varlen's per-row
+        # CUDA length reads and K/V concatenations without changing global state.
+        dense_flash = (
+            self._attention_backend == AttentionBackendName.FLASH_VARLEN
+            and attention_mask is None and self._parallel_config is None
         )
+        if packed is not None:
+            outputs = packed(hidden_states)
+        elif isinstance(hidden_states, tuple) or any(_is_jetfire_module(layer) for layer in projections):
+            from library.quantization.jetfire_fused_wiring import project_shared_input
+
+            outputs = project_shared_input(projections, hidden_states)
+        elif not dense_flash and (not self.rope or freqs_cis is None):
+            return super().__call__(attn, hidden_states, encoder_hidden_states, attention_mask, freqs_cis)
+        else:
+            outputs = tuple(layer(hidden_states) for layer in projections)
         query, key, value = (output.unflatten(-1, (attn.heads, -1)) for output in outputs)
-        if self.rope and freqs_cis is not None:
+        if self.rope and freqs_cis is not None and not any(
+            norm is not None and (norm._forward_hooks or norm._forward_pre_hooks
+                                  or norm._backward_hooks or norm._backward_pre_hooks)
+            for norm in (attn.norm_q, attn.norm_k)
+        ):
             query, key = ops.fused_qknorm_rope_cos_sin(
                 query, key, freqs_cis.real, freqs_cis.imag,
                 q_weight=getattr(attn.norm_q, "weight", None),
@@ -118,11 +158,28 @@ class _EagerProcessor(ZSingleStreamAttnProcessor):
             attention_mask = attention_mask[:, None, None, :]
         attended = dispatch_attention_fn(
             query, key.to(query.dtype), value, attn_mask=attention_mask,
-            dropout_p=0.0, is_causal=False, backend=self._attention_backend,
+            dropout_p=0.0, is_causal=False,
+            backend=AttentionBackendName.FLASH if dense_flash else self._attention_backend,
             parallel_config=self._parallel_config,
         )
         output = attn.to_out[0](attended.flatten(2, 3).to(query.dtype))
         return attn.to_out[1](output) if len(attn.to_out) > 1 else output
+
+
+def _install_processor(attention):
+    processor = attention.processor
+    if type(processor) is ZSingleStreamAttnProcessor:
+        fused = _EagerProcessor()
+        fused._attention_backend = processor._attention_backend
+        fused._parallel_config = processor._parallel_config
+        attention.set_processor(fused)
+    return attention.processor
+
+
+def install_z_image_flash_processors(dit):
+    for block in dit.modules():
+        if isinstance(block, ZImageTransformerBlock):
+            _install_processor(block.attention)
 
 
 def _modulate(hidden, norm, scale):
@@ -179,18 +236,19 @@ def install_z_image_eager_fusion(dit, *, pack_linears: bool | None = None) -> in
             if getattr(ffn.forward, "__func__", None) is FeedForward.forward:
                 ffn.forward = MethodType(_feed_forward, ffn)
                 changed = True
-            ffn._z_act, ffn._z_pack = act, pack
-        processor = block.attention.processor
+            ffn._z_act = act
+            ffn._z_pack = pack and not any(_is_jetfire_module(layer) for layer in (ffn, ffn.w1, ffn.w3, ffn.w2))
         if rope or pack:
-            if type(processor) is ZSingleStreamAttnProcessor:
-                fused = _EagerProcessor()
-                fused._attention_backend = processor._attention_backend
-                fused._parallel_config = processor._parallel_config
-                block.attention.set_processor(fused)
-                processor = fused
+            previous = block.attention.processor
+            processor = _install_processor(block.attention)
+            if processor is not previous:
                 changed = True
             if isinstance(processor, _EagerProcessor):
-                processor.rope, processor.pack = rope, pack
+                processor.rope = rope
+                processor.pack = pack and not any(
+                    _is_jetfire_module(layer)
+                    for layer in (block.attention, block.attention.to_q, block.attention.to_k, block.attention.to_v)
+                )
                 processor._z_model_ref = model_ref
         installed += int(changed)
     return installed
