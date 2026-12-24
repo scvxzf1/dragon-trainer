@@ -257,3 +257,15 @@ CPU 定向测试共 184 项通过，日志为 `tiny_cpu.log`、`rest_cpu.log` �
 [实测] 首次汇总时 `quick.py` 对 Z-Image 额外要求通用投影计数，退出 1。`resume.py` 按 W2 专用计数复核同一份日志和权重，`audit.py` 再次核对五族，均退出 0。CUDA 定向用例通过 42 项，候选 CPU 接线、编译图、WebUI 后端与预检各通过 205、37、40 项。前端初测失败 5 项，更新五族联动和 Qwen 预设断言、修正 V2 帮助并重新生成摘要后，9 个文件 159 项全部通过。类型检查、生产构建、299 项摘要一致性和 `vendor-sync --check` 均退出 0。
 
 本轮证据保存在 `codex/five-family-attention-int8` 工作树的 `output/runs/jetfire-dev-ready-20261224-z0X2mwIn/`。复现方式同上，Z-Image 使用 `observed_train.py`，其余四族使用 `observed_post.py`。各组 `run.json` 记录命令、版本和退出码，汇总见 `audit.json` 与 `audit.log`，测试见 `gpu_initial.log`、`candidate_cpu.log`、`graph_cpu.log`、`web_py_final.log` 和 `web_final.log`。本轮覆盖单卡短训功能，K128 的稳态吞吐和长训质量仍待对照。
+
+### 2026-12-24 · 合入 dev 后的 WebUI 端到端复验
+
+[实测] 本地 `dev` 从 `78800fa3` 快进至 `b5fc3a15`。主工作树的 4 处本地修改在合并前后 SHA-256 一致，指纹见 `local-before.sha256`。`python tasks.py web-next-build` 发布新页面。为隔离训练历史和队列，在同一提交的干净工作树启动独立的 aiohttp 实例，使用相同的前端入口与工作台资源。Chromium 159 逐族从 BF16 切换到 Jetfire，检查融合开关自动开启及手动切换，确认五份配置保存、回读及 HTTP 预检成功。每份预检均有一条融合优先级提示。
+
+[实测] L3，SM86 单卡（UUID 末段 `f2dc0b8e`，20 GiB，PyTorch 2.12.0+cu130）。测试服务设置 `DRAGON_JETFIRE_K128_BLOCKS=0,3,29`，从 `/next/training` 启动 Z-Image 普通 LoRA，rank 16、BF16 eager、Flash、双向 INT8、`main_blocks`、FP32 反向缩放、关闭随机舍入。一次启动请求完成单图 896×1200（4200 tokens）缩放、VAE 与文本缓存、运行配置复检、自动启动 `train.py`、两步训练及权重保存。预处理 61.12 秒，训练 102.33 秒，均退出 0。总耗时 163.56 秒，峰值分配 8.532 GiB。首步和次步 loss 分别为 0.355796 和 0.280564，WebSocket、监控接口与历史记录的末步平均 loss 均为 0.318180。
+
+[实测] 启动日志记录 3 个 K128 W2 投影、`fused_producers=90` 和 `backend=cuda`。保存的 `k128_z_image.safetensors`（SHA-256 前 12 位 `192a810c94fb`）含 408 个有限张量，136 个 LoRA up 张量均有非零值。`ss_jetfire_k128_projections` 精确覆盖第 0、3、29 层。合并后的主工作树通过热启动权重检查及带 `network_weights` 的预检（HTTP 200）。用 `train.py` 读取同一份权重并以 `dim_from_weights=true` 训练一步，全部键匹配，91.80 秒后退出 0，loss 为 0.355738。新权重的 408 个张量均有限，136/136 个 LoRA up 张量发生变化，三层选层元数据一致。
+
+[实测] 浏览器探针先后修正了跨页字段定位和空响应字段的日志处理。`start_z.cjs` 在收到 HTTP 200 后误要求弹窗关闭，退出 1。成功状态会显示「查看当前监控」链接，见 [TrainingLaunchDialog](../../web/frontend-next/src/features/training-config/TrainingLaunchDialog.tsx)。保留原任务，通过独立浏览器检查监控和历史页，并逐项比对结构化进度、WebSocket 与保存结果，均退出 0。另测外置输出目录时，隔离服务对项目外的同一份权重执行热启动检查，返回 HTTP 400「路径超出允许范围」。[热启动入口](../../web/services/training/launch_support.py) 与 [network_weights 预检](../../web/services/config/preflight_compat.py) 都只传项目根，这两处在本次合并前后代码相同。主仓使用项目内的 `output/runs`。
+
+证据根为主工作树的 `output/runs/jetfire-dev-e2e-20261224-66zUKSr2/`。环境和配置见 `env_snapshot.json`、`runs/k128_z_image-20261224-122352/config.runtime.toml`。浏览器与训练记录见 `ui_flow_z_image_patch.json`、`browser_all.log`、`start_z_started.json`、`obs_start_z_ws.jsonl`、`history/20261224-122453-training-imported-k128_z_image/progress.jsonl` 和 `audit.json`。热启动见 `detail_continue.json`、`reload/inspect.json`、`reload/preflight.json`、`reload/train.log` 和 `reload/audit.json`。本轮用 Z-Image 验证浏览器到权重的完整流程，其他四族的整模实测见上一节。
