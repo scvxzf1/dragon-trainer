@@ -110,7 +110,8 @@
 | **[anima_native_fp16_acceptance_90hx_20261001.md](anima_native_fp16_acceptance_90hx_20261001.md)** | 专题入口 | 12格finite且有效更新，独立FP64证据审核通过；严格0/12通过，梯度漂移明显。质量标准已预登记，质量未运行，结束05/04与scale扩张。 |
 | **[anima_fp16_bf16_ab200_90hx_20261002.md](anima_fp16_bf16_ab200_90hx_20261002.md)** | 专题入口 | 两路各200有效更新、零跳步，100/200步共16张采样图、240次共同BF16固定验证；未观察到FP16明显劣化，单seed弱改善信号和FP16外部监控汇总缺失如实记录。 |
 | **[anima_split_attention_wiring_20261225.md](anima_split_attention_wiring_20261225.md)** | CPU L1 通过（待 GPU 复验） | Anima opt-in `selective_checkpoint="split_attention"` 正式接线（覆盖普通 BF16 / Jetfire 单开 DiT auto / Jetfire 延后 Down），逐位梯度与 RNG 回归通过，附 SM86 交替热测复验命令。 |
-| **[moss_anima_energy_equalization_20261211.md](moss_anima_energy_equalization_20261211.md)** | 真机 30 步 A/B + CPU L1 通过 | MOSS 与 Anima LoRA 能量不均匀机制诊断、死神经元 `clamp_min(1e-6)` 放大缺陷修复及三元联合均衡 opt-in 接线（`lora_safe_channel_scaling` / `lora_layer_wfrob_power` / `lora_grad_spectral_beta`）。 |
+| **[moss_anima_energy_equalization_20261211.md](moss_anima_energy_equalization_20261211.md)** | 真机 30 步 A/B + L3 短训验收 | MOSS 与 Anima LoRA 能量不均匀机制诊断、死神经元 `clamp_min(1e-6)` 放大缺陷修复及三元联合均衡 opt-in 接线（SM86 生产路径复测：层均衡 `+0.91%`，FP32 薄 SVD 白化 `+55.99%`）。 |
+| **[energy_eq_multi_family_20261225.md](energy_eq_multi_family_20261225.md)** | CPU L1 通过（待 GPU 验收） | 五族 plain DiT LoRA 能量均衡扩展准入矩阵、`qkv_proj`/`up_gate` 折叠等价推导、`lora_channel_stats_path` 跨族防误用与 478 项 CPU 回归。 |
 | **[anima_1mp_speed_50hx_20261022.md](anima_1mp_speed_50hx_20261022.md)** | 历史基线 | 50HX 1MP swap0 两轮；swap4 中断且有外部状态变化，保留观察值。 |
 | [anima_1mp_speed_v100_20261025.md](anima_1mp_speed_v100_20261025.md) | 历史基线 | V100 1MP、bs1、20 步及功耗对照。引用 50HX swap4 时保留混杂条件。 |
 | [anima_adaptive_precision_90hx_20260930.md](anima_adaptive_precision_90hx_20260930.md) | 阶段快照 | disposable capture/replay 与首轮混合精度候选；FP16/BF16 梯度偏差 fail-closed，仅全 FP32 线性控制组通过。 |
