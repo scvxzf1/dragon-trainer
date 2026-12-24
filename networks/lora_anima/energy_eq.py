@@ -213,11 +213,12 @@ def _batched_polar(matrix: torch.Tensor, backend: str) -> torch.Tensor:
         wide64 = wide.double()
         gram = torch.bmm(wide64, wide64.mT)
         inverse64, reliable = _eigh_inv_sqrt(gram, rel_tol=1e-11)
-        inverse = inverse64.to(matrix.dtype)
+        m64 = matrix.double()
+        polar = (torch.bmm(m64, inverse64) if tall else torch.bmm(inverse64, m64)).to(matrix.dtype)
     else:
         gram = torch.bmm(wide, wide.mT)
         inverse, reliable = _ns_inv_sqrt(gram) if backend == "ns" else _eigh_inv_sqrt(gram)
-    polar = torch.bmm(matrix, inverse) if tall else torch.bmm(inverse, matrix)
+        polar = torch.bmm(matrix, inverse) if tall else torch.bmm(inverse, matrix)
     # A pseudoinverse drops null directions that the original thin SVD
     # completes. Gather exceptions once per chunk, in the original orientation.
     nonzero = gram.diagonal(dim1=-2, dim2=-1).amax(-1) > 0
