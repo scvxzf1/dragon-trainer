@@ -67,6 +67,8 @@ class LoRANetwork(torch.nn.Module):
     ) -> None:
         super().__init__()
         self.cfg = cfg
+        if cfg.energy_eq.safe_channel_scaling:
+            cfg.energy_eq.validate(cfg)
         self._anima_checkpoint_layout = getattr(
             unet, "_anima_checkpoint_layout", None
         )
@@ -128,6 +130,8 @@ class LoRANetwork(torch.nn.Module):
             crossattn_emb_dim=CROSSATTN_EMB_DIM,
             logger=logger,
         )
+        if cfg.energy_eq.safe_channel_scaling:
+            cfg.energy_eq.configure(self)
 
     def _wire_shared_sigma_buffers(self) -> None:
         return routing_state.wire_shared_sigma_buffers(self)
@@ -145,6 +149,11 @@ class LoRANetwork(torch.nn.Module):
         return routing_state.wire_shared_freq_routing_buffers(self)
 
     def prepare_network(self, args):
+        if self.cfg.energy_eq.safe_channel_scaling:
+            from library.training.pp.gate import pipeline_parallel_enabled
+
+            if pipeline_parallel_enabled(args) or getattr(args, "network_train_text_encoder_only", False):
+                raise ValueError("Energy equalization requires non-pipeline DiT training")
         return application.prepare_network(self, args, logger=logger)
 
     def set_multiplier(self, multiplier):

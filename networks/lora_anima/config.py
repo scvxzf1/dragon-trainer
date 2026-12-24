@@ -22,6 +22,7 @@ from typing import Any, Dict, List, Literal, Mapping, Optional, Type, Union
 import torch
 
 from library.env import normalize_model_family
+from networks.lora_anima.energy_eq import EnergyEq
 from networks.lora_modules import LoRAModule
 
 # Three-axis routing config (see plan2.md §three-axis-config).
@@ -404,6 +405,7 @@ class LoRANetworkCfg:
 
     # SmoothQuant-style per-channel input pre-scaling
     channel_scales_dict: Optional[Dict[str, torch.Tensor]] = None
+    energy_eq: EnergyEq = EnergyEq()
 
     # Register tokens trained jointly with the LoRA family. They ride the
     # self-attention sequence from ``register_insert_block`` onward and are
@@ -426,6 +428,7 @@ class LoRANetworkCfg:
         neuron_dropout: Optional[float],
         module_class: Type,
         channel_scales_dict: Optional[Dict[str, torch.Tensor]] = None,
+        energy_eq: Optional[EnergyEq] = None,
     ) -> "LoRANetworkCfg":
         """Build cfg from train.py's stringified ``net_kwargs`` dict."""
         if network_dim is None:
@@ -459,6 +462,9 @@ class LoRANetworkCfg:
                 "min_rank",
                 "alpha_rank_scale",
                 "channel_scaling_alpha",
+                "lora_safe_channel_scaling",
+                "lora_layer_wfrob_power",
+                "lora_grad_spectral_beta",
                 "use_custom_down_autograd",
                 "use_ortho",
                 "ortho_init_std",
@@ -876,6 +882,7 @@ class LoRANetworkCfg:
             chimera_centered_gate=chimera_centered_gate,
             chimera_lambda_init=chimera_lambda_init,
             channel_scales_dict=channel_scales_dict,
+            energy_eq=energy_eq or EnergyEq.from_kwargs(kwargs),
             num_registers=num_registers,
             register_insert_block=register_insert_block,
             register_lr_scale=register_lr_scale,

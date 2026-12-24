@@ -279,6 +279,11 @@ def load_lora_network_weights(network, file):
     weights_sd = preprocess_weights_from_plugins(weights_sd)
 
     reabsorb_baked_inv_scale(network, weights_sd)
+    energy_eq = getattr(network.cfg, "energy_eq", None)
+    if energy_eq and energy_eq.layer_wfrob_power:
+        from networks.lora_anima.energy_eq import match_training_alphas
+
+        match_training_alphas(network.unet_loras, weights_sd)
 
     return network.load_state_dict(weights_sd, False)
 
@@ -311,8 +316,13 @@ def save_lora_network_weights(network, file, dtype, metadata) -> None:
         metadata = {}
     stamp_lora_save_metadata(metadata, network.cfg, spec, network=network)
 
+    weights = network.state_dict()
+    if network.cfg.energy_eq.layer_wfrob_power:
+        from networks.lora_anima.energy_eq import bake_layer_scales
+
+        bake_layer_scales(network.unet_loras, weights)
     lora_save.save_network_weights(
-        network.state_dict(),
+        weights,
         file=file,
         dtype=dtype,
         metadata=metadata,

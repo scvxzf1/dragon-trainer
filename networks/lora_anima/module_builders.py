@@ -178,7 +178,10 @@ def _apply_channel_scale_kwargs(
         return
     channel_scale = cfg.channel_scales_dict.get(lora_name)
     if channel_scale is not None:
-        extra_kwargs["channel_scale"] = channel_scale
+        if cfg.energy_eq.safe_channel_scaling:
+            extra_kwargs["channel_inv_scale"] = channel_scale.reciprocal()
+        else:
+            extra_kwargs["channel_scale"] = channel_scale
         network._channel_scale_hits += 1
     else:
         network._channel_scale_misses.append(lora_name)
