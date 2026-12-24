@@ -1,6 +1,8 @@
 # 五模型族 Attention 掩码、打包与 RoPE 复用（2026-12-23）
 
-状态：部分通过。SM86 五族整模短训已完成对照，四族使用 Jetfire，Z-Image 使用 BF16。Z-Image 的 Jetfire `main_blocks` 在两个版本上均因非有限梯度跳步。
+状态：原 Attention 性能对照部分通过。Z-Image 的 Jetfire `main_blocks` 在修复前两臂均因非有限梯度跳步。W2 修复及五族 K128 功能短训已通过。
+
+> **2026-12-24 补测** · 选层 K128 在五族完成短训，Anima 与 MOSS 另在 `630fb639` 复验。提交、分派和回归见文末「Jetfire K128 与五族 Attention 整合」。
 
 > **2026-12-23 补测** · `409d26d2` 修复 W2 量化后，Z-Image 原 Jetfire 配置完成 5 次有效更新。见文末「Z-Image W2 双向逐行缩放」。原 A/B 步时对应修复前的版本。
 
@@ -194,3 +196,44 @@ CPU 汇总脚本 `python final_audit.py` 读取全部 12 对标准训练目录�
 复跑时从修复提交检出，使用相同权重和缓存。将所需训练目录内两份 TOML 复制到新目录，更新 `dataset_config`、`output_dir`、`logging_dir` 和 `progress_jsonl` 后执行 `python train.py --config_file <新目录>/case.toml`。采集逐步提交状态与首步分派时使用证据根内的 `observed_train.py` 代替命令中的 `train.py`，该脚本在同一进程调用训练入口。
 
 CPU 定向测试共 184 项通过，日志为 `tiny_cpu.log`、`rest_cpu.log` 和 `floor_cpu.log`。CUDA 组 18 项通过，覆盖 W2 普通 LoRA、混合尺度、极端门控、钩子、随机舍入、预量化载体及换块，见 `cuda_checks.py`、`test_w2_cuda.py` 和 `cuda.log`。`python tasks.py vendor-sync --check` 通过。
+
+## Jetfire K128 与五族 Attention 整合（2026-12-23 至 24 日）
+
+状态：SM86 五族 L3 功能短训通过。10 个训练进程均退出 0，每组尝试 5 步、有效 5 步、跳过 0 步。选层 K128 共 45 次有效更新，Z-Image 默认 K32 对照另有 5 次。累计训练进程墙钟 1291.09 秒（含装载和保存，另计等卡和单测），证据约 405 MiB。
+
+### 版本和测量范围
+
+- [代码事实] `codex/five-family-attention-int8` 的 `b775c6f6` 合入 `5df97ac6`。Z-Image 的 [W2 融合前向](../../library/models/z_image/eager_fusion.py) 在逐行缩放后按各层选定的格式量化，投影后恢复幅度。`9b5c807a` 修复 `base_compute="jetfire"` 别名在直接调用训练引导时遗漏元数据的问题。`630fb639` 继续合入 `725fcd01`、`e00c1b45`，加入冻结门控的分支释放及 Anima 常驻 K32 Down 免重算。表中按每次运行的 `run.json` 标明版本。
+- [实测] 沿用本页 SM86（20 GiB，`GPU-9bbe681a-4cef-322d-bac9-bc67f2dc0b8e`，`00000000:04:00.0`，350 W）、驱动 580.196.07、Python 3.13.18、PyTorch 2.12.0+cu130、CUDA 13.0、FlashAttention 2.8.3 和 Diffusers 0.41.0.dev0。`OMP_NUM_THREADS=4`，`MAX_JOBS=2`，离线加载。按 UUID 绑定，启动前连续 3 次检查空闲。首批整卡占用 3997–4013 MiB，补测 53 MiB。第 2–5 步窗口内采样为 PCIe Gen3 ×16、1575–1935 MHz、34–53 °C、250.59–349.61 W。`z_image_fused` 窗口内另有 Python 进程，整次运行整卡占用最高达 20048 MiB。下表显存按训练进程的 PyTorch allocated / reserved 峰值记录。
+- 每族复用上文 8 张图文和对应缓存，seed 42，Qwen 896×1184，其余 896×1200。MOSS 使用 batch 2、torch SDPA、NF4 文本缓存和学习率 5e-5，其余使用 batch 1、Flash 和学习率 1e-4。均为 AdamW、LoRA 16/16、BF16 eager、全层梯度检查点、原生 CUDA Jetfire、`main_blocks`、双向 INT8、前向 E8M0、反向 FP32 尺度、关闭随机舍入。除 `z_image_unfused` 外均启用融合非线性，换块使用 BF16 传输。按配置和数据集逐项对照各自参考臂，差异限于运行路径及表中由环境变量选择的层。
+- 每进程限时 500 秒。通过条件包括完整提交、零跳步、有限 loss 和 checkpoint、LoRA up 非零、K128 层清单与实际分派匹配。表中调用数为首步选中下投影的前向次数，含检查点重算和序列切片。
+
+| 运行目录 | 提交 | K128 块号 | 换块 | K128 调用 | 非零 LoRA up | 峰值 GiB | 墙钟秒 | SHA-256 前 12 位 |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
+| `anima_fused` | 9b5c807a | 0,3 | 0 | 4 | 280 | 3.513 / 3.660 | 106.01 | `8ab5e2c848ba` |
+| `anima_fused_post` | 630fb639 | 0,3 | 0 | 4 | 280 | 3.486 / 3.621 | 41.54 | `83287e030343` |
+| `krea2_raw_swap` | 9b5c807a | 0,3 | 8 | 48 | 196 | 12.239 / 12.496 | 288.55 | `647e87c64041` |
+| `moss_image_fused` | 9b5c807a | 0,3 | 0 | 4 | 168 | 8.613 / 9.037 | 132.03 | `9c1a2b5af639` |
+| `moss_image_fused_post` | 630fb639 | 0,3 | 0 | 4 | 168 | 8.564 / 9.037 | 138.54 | `d768ec50d61d` |
+| `qwen_image_2_1_fused` | 9b5c807a | 0,3 | 0 | 4 | 128 | 8.845 / 9.076 | 174.58 | `ea111f663e9e` |
+| `z_image_default` | 9b5c807a | 默认 K32 | 0 | 0 | 136 | 8.532 / 8.686 | 104.86 | `8c17fd7cb272` |
+| `z_image_fused` | 9b5c807a | 0,3,29 | 0 | 6 | 136 | 8.532 / 8.686 | 102.98 | `9d13d0409be1` |
+| `z_image_swap` | 9b5c807a | 0,3,29 | 3 | 6 | 136 | 8.015 / 8.176 | 110.47 | `baff0fee7fec` |
+| `z_image_unfused` | 9b5c807a | 0,3,29 | 0 | 6 | 136 | 8.449 / 8.686 | 91.53 | `bbcc049a6900` |
+
+### 分派与保存结果
+
+- [实测] Z-Image 四组首步均调用 68 次稠密 Flash、60 次 W2 前向、30 次 W2 反向。选中第 0、3、29 层后，前向按 K128 / K32 分别命中 6 / 54 次，反向按权重格式分别命中 3 / 27 次。四组 W2 输出全零行和非零 dY 对应的全零 dX 行均为 0。三组开启融合的运行另检查了激活编码，整行全零数均为 0。融合关闭时只采集 W2 输出与梯度。[定向测试](../../tests/test_jetfire_k128.py) 用同一行内跨 K32 区间的大小值及相邻小行验证 K128 生效、逐行保护和反向 dY 独立 K32 分块。
+- [实测] 其余四族首步均核对了预量化激活每四个相邻 K32 尺度相等、权重格式为 K128。Krea-2 的切片调用共 48 次。Anima 补测的 28 层 Up 共执行 56 次，第 0、3 层 K128 Down 各执行两次，其余 26 层 K32 Down 各执行一次。Anima 和 MOSS 分别记录到 142 和 168 次冻结门控。MOSS 的联合块首步按两个样本区间执行了 84 次打包注意力。
+- [实测] 10 份 `model/probe.safetensors` 共 5292 个张量，全部有限，键名、形状和 dtype 与对应参考文件相符，1764 个 `lora_up.weight` 全部非零。逐份核对 `ss_steps=5`、`ss_base_compute=w8a8_jetfire`、`ss_jetfire_backend=cuda`。选层时 `ss_jetfire_k128_projections` 精确记录排序后的路径，默认组省略该字段。
+- [实测] 比较两次 Anima 和两次 MOSS 的同配置运行，各自首步 loss 相同，五步内最大绝对差分别为 0.00009662 和 0.00069535。各自 checkpoint 中逐位相同的张量为 280/840 和 168/504，均为 alpha。整模短训采用常规训练设置，缺少确定性配对和预设误差阈值。跨提交数值等价、稳定吞吐收益、多卡和长训质量仍待验证。K128 默认关闭，SM86 性能历史见 [Jetfire 实测 §15](jetfire_wave12_ga102_20261212.md)。
+
+### 回归与复现入口
+
+- [实测] 首批别名回归首次失败 1 项（`test_initial.log`），修复后 CPU 两组分别通过 341、76 项（`cpu_jetfire.log`、`k128_cpu.log`）。原生组合测试首次超时（200 秒，退出 124），拆分后通过 32、88 项，SM86 离线编译通过 18 项，强制 Triton 通过 20 项。详见 `native_k128.log`、`native_reg.log`、`sm86_offline.log` 和 `triton.log`。各组覆盖有重叠。
+- [实测] 第二次合并后 CUDA 门控与重算组通过 17 项。CPU 首轮 60 秒超时（退出 124），拆分后模型组通过 66 项。CPU 和 CUDA 全图组各有 1 项首次捕获失败，源分支 `e00c1b45` 单独复现。Dynamo 在 checkpoint 中拒绝首次写入模块全局缓存，见 `cold_upstream.log`、`cpu_graph_diagnose.log`、`cuda_post_mix.log`。`b84b6fd4` 将 [LoRA 懒加载缓存](../../networks/lora_modules/base.py) 的写入限定在 eager，编译时直接使用局部引用。该提交用 L1/L2 定向回归验收，表中 L3 运行在这次修复前完成。
+- [实测] 修复后 CPU 冷启动单项、全图与真实块组 37 项、接线组 205 项、适配器与融合组 206 项通过。原生 CUDA Inductor 2 项、混合重算等 11 项、Qwen Edit / Krea-2 / LoRA 组 30 项和原组合复测 41 项通过。`DRAGON_JETFIRE_DISABLE_CUDA_EXT=1` 的 K128 与编译回退通过 22 项。[两层 Anima 测试](../../tests/test_jetfire_fused_nonlinear_cuda.py) 在 batch 2、dropout 0.15、固定数学 SDPA 下逐层核对 K128/K32 重算次数，相对相同量化格式的完整重算，输出、输入梯度、LoRA 梯度和 CUDA RNG 状态逐位相同。各通过组及 `python tasks.py vendor-sync --check` 均退出 0，见 `cold_fix.log`、`cpu_graph_fix.log`、`cpu_wiring_final.log`、`cpu_adapter_final.log`、`cuda_graph_fix.log`、`cuda_mixed_down.log`、`cuda_family_final.log`、`cuda_mix_final.log`、`fallback_post.log` 与 `vendor_final.log`。
+
+本地证据根为 `output/runs/jetfire-k128-integration-20261223/`。计划和快照见 `plan.txt`、`plan_post.txt`、`env_snapshot.json`、`env_snapshot_post.json`。首份快照采于合并期间，实际提交和启动命令以每组 `run.json` 为准。复跑时在对应检出中复制 `case.toml` 和 `dataset.toml` 至新目录，更新 `dataset_config`、`output_dir`、`logging_dir` 和 `progress_jsonl`，按表设置 `DRAGON_JETFIRE_K128_BLOCKS`（默认组取消该变量），执行 `python train.py --config_file <新目录>/case.toml`。
+
+采集首步分派时，Z-Image、其余四族、两组补测分别用 `observed_train.py`、`observed_others.py`、`observed_post.py` 调用同一入口。各组保留 `train.log`、`updates.jsonl`、`progress.jsonl`、`gpu.jsonl`、`dispatch.json` 和 `summary.json`。首批 8 组汇总见 `audit_complete.json`，全部 10 组复核见 `post_audit.py`、`audit_post.json` 和 `compare_post.json`。

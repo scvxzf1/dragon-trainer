@@ -32,6 +32,8 @@ Jetfire 默认在所有投影使用 K32。仅做对照时，可在上面的双�
 
 选中层的激活和冻结权重按 32×128 共享 E8M0 尺度。反向 dY 仍按 32×32 量化，可开启随机舍入。dX 复用前向打包的权重，因此也会受近似影响。SM86 对齐的 BF16 前向支持四次整数点积后统一缩放，其他路径按原 32 列网格读取重复尺度。SM86 两次对照中，4180 和 4200 行的在线前向耗时增加 13%–17%，详见 [Wave 1–2 与融合实测](../findings/jetfire_wave12_ga102_20261212.md) §15。
 
+Z-Image 的 K128 W2 仍自动逐行缩放，反向 dY 使用 K32。Anima 选中的 K128 Down 保留完整重算，同一模型内符合下文条件的 K32 Down 可跳过重算。五族的层号、换块与首步调用次数见[整模短训记录](../findings/five_family_attention_20261223.md)。
+
 ### 融合非线性
 
 使用 `--base_compute w8a8_jetfire --jetfire_fused_nonlinear` 启用。模型先挂载适配器、打包冻结投影，再绑定融合路径并按原门禁编译。Anima 融合 LayerNorm、AdaLN 与 GELU，MOSS-Image 融合 RMSNorm、调制与 SiTU-GLU，Krea-2 融合 RMSNorm、调制与 SwiGLU。Krea-2 在每个原始序列切片内重新划分量化块，MOSS 打包序列按样本 ID 选取调制参数。Z-Image 的 RMSNorm 与 Qwen Image 2.1 的 LayerNorm 支持仅缩放的调制，两族均融合 SwiGLU。Z-Image 按噪声掩码选择调制行，Qwen 按目标 token 掩码选择样本或共享行。
