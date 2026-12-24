@@ -42,9 +42,11 @@ def layernorm_mod(block, x, norm, scale, shift, *, flatten: bool):
 
 
 def residual_gate_norm_mod(block, x, gate, branch, norm, scale, shift, *, group, bypass):
+    # A bound next projection needs Jetfire codes and scales. Skip the dense
+    # modulation checks, but still let the standalone residual gate fuse.
     if (
-        bypass or not _can_modulate(block, x, norm)
-        or getattr(block, f"_jetfire_{group}_ok", False)
+        bypass or getattr(block, f"_jetfire_{group}_ok", False)
+        or not _can_modulate(block, x, norm)
         or "_gated_residual_add" in vars(block)
         or branch.shape != x.shape or branch.dtype != x.dtype
     ):

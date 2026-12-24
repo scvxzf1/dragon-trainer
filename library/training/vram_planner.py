@@ -416,7 +416,7 @@ def _build_runtime_quant_templates(
             gradient_checkpointing=True,
             eager_fusion=prefer_eager,
             prequantized_format=None,
-            extra_patch={"jetfire_fused_nonlinear": True},
+            extra_patch={"jetfire_fused_nonlinear": not (family == "anima" and prefer_eager)},
             notes=["8-bit 分块 INT8 动态量化，大幅降权重量并保持 BF16 精度域。"],
         ))
     if family == "krea2_raw":

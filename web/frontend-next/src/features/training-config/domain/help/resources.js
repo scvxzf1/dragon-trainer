@@ -294,7 +294,7 @@ export const FIELD_HELP_RESOURCES_ZH = {
       {
         value: 'w8a8_jetfire',
         when: 'Block INT8（Jetfire）按 32×32 分块量化，默认前向与输入梯度均使用 INT8。',
-        detail: '五个模型族在 WebUI 切换到 Jetfire 时都会自动开启融合非线性。Linux 上的 sm80+ 设备在编译工具链可用时默认加载原生 CUDA 扩展。扩展无法加载时自动回退到 Triton。',
+        detail: '切换到 Jetfire 通常会开启融合非线性。Anima 在未编译且已启用 DiT 归一化融合时保留原选择。Linux 上的 sm80+ 设备在编译工具链可用时默认加载原生 CUDA 扩展。扩展无法加载时自动回退到 Triton。',
       },
       {
         value: 'w8a8_fp8',
@@ -415,7 +415,7 @@ export const FIELD_HELP_RESOURCES_ZH = {
   jetfire_fused_nonlinear: {
     version: 2,
     summary: '五族均可将归一化、调制和 MLP 激活融合为 32×32 Block-INT8。',
-    recommendation: '在 WebUI 切换到 Jetfire 时自动开启，可手动关闭。重新打开配置时沿用已保存的值。训练日志中的 fused_producers 表示实际启用的融合算子数量。Anima 长训建议同时开启反向随机舍入。',
+    recommendation: '切换到 Jetfire 或应用显存预设时通常自动开启。Anima 在未编译且 DiT 选择 auto、all 或含 norm 的组合时保留原选择，关闭此项可让 DiT 合并残差门控与后续归一化。可手动开启以使用 INT8 直供和符合条件的 Down 重算优化。重新打开配置时沿用保存值。训练日志中的 fused_producers 表示实际启用的融合算子数量。Anima 长训建议同时开启反向随机舍入。',
     constraints: [
       'Z-Image 支持按噪声掩码调制，Qwen Image 2.1 支持按目标 token 掩码调制。',
       '两种 jetfire_mode 均可用。需要浮点激活的 LoRA 分支会保留相应输入。',
@@ -429,7 +429,7 @@ export const FIELD_HELP_RESOURCES_ZH = {
         ],
       },
     ],
-    relatedKeys: ['base_compute', 'jetfire_mode', 'jetfire_stochastic_rounding', 'torch_compile'],
+    relatedKeys: ['base_compute', 'jetfire_mode', 'jetfire_stochastic_rounding', 'torch_compile', 'dit_triton_fusion'],
   },
   dit_triton_fusion: {
     version: 2,
@@ -448,7 +448,7 @@ export const FIELD_HELP_RESOURCES_ZH = {
       '实际生效的算子取决于模型族、精度和适配器。CLI 或 TOML 可用英文逗号组合子项，例如 norm,rope。',
       'MOSS-Image 优先使用专属开关，只有 moss_triton_fusion 为 off 时才继承全局设置。',
     ],
-    relatedKeys: ['torch_compile', 'blocks_to_swap', 'moss_triton_fusion'],
+    relatedKeys: ['torch_compile', 'blocks_to_swap', 'moss_triton_fusion', 'jetfire_fused_nonlinear'],
   },
   moss_triton_fusion: {
     version: 2,

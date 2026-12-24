@@ -64,6 +64,19 @@ it("offers Jetfire and offline-quant presets with accurate family-specific diffs
   expect(memoryWarnings({ ...auto, ...switched.applied })).toEqual([]);
 });
 
+it.each([
+  ["anima", false, false], ["anima", true, true], ["krea2_raw", false, true],
+  ["z_image", false, true], ["moss_image", false, true], ["qwen_image_2_1", false, true],
+] as const)("aligns Jetfire preset and hint for DiT auto on %s (compile=%s)", (model_family, torch_compile, recommend) => {
+  const source = { model_family, torch_compile, dit_triton_fusion: "auto", base_compute: "bf16" };
+  const draft = draftFromMerged(source, fieldsForConfig(source));
+  const preset = memoryPresets(draft, "lora").find((item) => item.id === "jetfire-int8")!;
+  expect(preset.reason).toBeUndefined();
+  expect(preset.applied.jetfire_fused_nonlinear).toBe(recommend ? true : undefined);
+  const hints = memoryRelationHints({ ...draft, base_compute: "jetfire" });
+  expect(hints.compute.some((hint) => hint.targetKey === "jetfire_fused_nonlinear")).toBe(recommend);
+});
+
 it.each(["jetfire-int8", "offline-quant-safe"])("resets incompatible imported Qwen options for %s", (id) => {
   const source = {
     model_family: "qwen_image_2_1",

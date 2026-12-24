@@ -27,7 +27,7 @@ export function TrainingFieldHelpDialog({
   label, fieldKey, value, defaultValue, kind, options, optionLabels, modelFamily, draft, unavailableReason, fieldLinks, onClose,
 }: Props) {
   const help = resolveFieldHelp(fieldKey);
-  const autoFusion = fieldKey === "jetfire_fused_nonlinear" && jetfireFusionDefault(modelFamily, draft.base_compute);
+  const autoFusion = fieldKey === "jetfire_fused_nonlinear" && jetfireFusionDefault(draft);
   const differsFromDefault = defaultValue !== undefined && !sameTrainingValue(
     value as TrainingDraft[string], defaultValue as TrainingDraft[string], kind,
   );

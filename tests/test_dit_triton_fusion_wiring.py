@@ -75,8 +75,6 @@ def test_compat_fusion_warnings_and_chinese_messages():
     cases = [
         ({"torch_compile": True}, "dit_triton_fusion_compile_bypass"),
         ({"blocks_to_swap": 2}, "dit_triton_fusion_pack_block_swap"),
-        ({"base_compute": "w8a8_jetfire", "jetfire_fused_nonlinear": True},
-         "dit_triton_fusion_jetfire_fused_overlap"),
         ({"model_family": "moss_image", "moss_triton_fusion": "all"},
          "dit_triton_fusion_moss_overlap"),
         ({"pipeline_parallel": True}, "dit_triton_fusion_pipeline_parallel"),
@@ -88,6 +86,29 @@ def test_compat_fusion_warnings_and_chinese_messages():
         assert code in {issue.code for issue in result.warnings}
         assert code in STATIC_COMPAT_MESSAGES_ZH
         assert STATIC_COMPAT_MESSAGES_ZH[code]
+
+
+@pytest.mark.parametrize("family", FAMILIES)
+def test_jetfire_overlap_tracks_only_competing_eager_producers(family):
+    code = "dit_triton_fusion_jetfire_fused_overlap"
+    config = {"model_family": family, "base_compute": "block_int8", "jetfire_fused_nonlinear": True}
+
+    def overlaps(mode, **overrides):
+        result = check_training_compat({**config, KEY: mode, **overrides})
+        return code in {issue.code for issue in result.warnings}
+
+    for mode in ("auto", "all", "norm", "RoPE, Norm", "on"):
+        assert overlaps(mode), mode
+    for mode in ("off", "pack", "rope", "rope,pack"):
+        assert not overlaps(mode), mode
+    for mode in ("act", "act,rope"):
+        assert overlaps(mode) == (family != "anima"), mode
+    assert not overlaps("auto", jetfire_fused_nonlinear=False)
+    assert not overlaps("auto", base_compute="bf16")
+    assert not overlaps("auto", torch_compile=True)
+    assert not overlaps("auto", pipeline_parallel=True)
+    if family == "moss_image":
+        assert not overlaps("auto", moss_triton_fusion="situ")
 
 
 def test_compat_qwen_pack_block_swap_exemption():

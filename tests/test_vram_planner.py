@@ -49,6 +49,17 @@ def test_all_five_families_ampere_pass_compat_matrix(family, vram_gib):
         assert compat.ok, f"{family}@{vram_gib}G failed compat: {[e.message for e in compat.errors]}"
 
 
+@pytest.mark.parametrize("family", ALL_FAMILIES)
+@pytest.mark.parametrize("prefer_eager", [False, True])
+def test_jetfire_nonlinear_recommendation(family, prefer_eager):
+    plan = plan_vram_profiles(
+        model_family=family, vram_gib=24, sm=(8, 6), top_k=8, prefer_eager=prefer_eager,
+    )
+    patch = next(r["config_patch"] for r in plan["recommendations"] if r["quant_mode"] == "w8a8_jetfire")
+    assert patch["dit_triton_fusion"] == ("auto" if prefer_eager and family != "moss_image" else "off")
+    assert patch["jetfire_fused_nonlinear"] is (family != "anima" or not prefer_eager)
+
+
 def test_ga102_20gb_calibration_matches_observed_profiles():
     anima = plan_vram_profiles(model_family="anima", vram_gib=20, sm=(8, 6), top_k=5)
     assert any(r["fits_vram"] and r["config_patch"]["blocks_to_swap"] == 0 for r in anima["recommendations"])

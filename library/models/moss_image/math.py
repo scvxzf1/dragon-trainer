@@ -299,7 +299,6 @@ class _Block(nn.Module):
         dtype = _module_dtype(self.proj['q'])
         fused = getattr(self, "_jetfire_fused_enabled", False)
         use_norm = norm_fusion_enabled()
-        use_situ = situ_fusion_enabled()
         if fused and getattr(self, "_jetfire_qkv_ok", False):
             from library.quantization.jetfire_fused_wiring import moss_norm
             y = moss_norm(self, x, self.norm1, scale_a, shift_a, dtype, None, "qkv")
@@ -314,7 +313,7 @@ class _Block(nn.Module):
             ffn_out = moss_ffn(self, x, scale_f, shift_f, dtype, None)
         else:
             x, y = self._ffn_input(x, attn_out, gate_a, scale_f, shift_f, dtype, use_norm)
-            if use_situ:
+            if situ_fusion_enabled():
                 ffn_in = fused_situ_glu(self.proj['ffn_up_gate'](y))
             else:
                 hidden, gate = self.proj['ffn_up_gate'](y).chunk(2, -1)
@@ -327,7 +326,6 @@ class _Block(nn.Module):
         dtype = _module_dtype(self.proj['q'])
         fused = getattr(self, "_jetfire_fused_enabled", False)
         use_norm = norm_fusion_enabled()
-        use_situ = situ_fusion_enabled()
         if sample_ids is None and (use_norm or fused):
             sample_ids = build_span_sample_ids(spans, x.device)
         if fused and getattr(self, "_jetfire_qkv_ok", False):
@@ -345,7 +343,7 @@ class _Block(nn.Module):
             ffn_out = moss_ffn(self, x, scale_f, shift_f, dtype, sample_ids)
         else:
             x, y = self._ffn_input(x, proj_o, gate_a, scale_f, shift_f, dtype, use_norm, spans, sample_ids)
-            if use_situ:
+            if situ_fusion_enabled():
                 ffn_in = fused_situ_glu(self.proj['ffn_up_gate'](y))
             else:
                 hidden, gate = self.proj['ffn_up_gate'](y).chunk(2, -1)
