@@ -70,7 +70,12 @@ def test_only_unsafe_spectra_need_svd(monkeypatch, backend, rank, tall):
     if tall:
         matrices = [g.T.contiguous() for g in matrices]
     loras = [_lora(a, b) for a, b in zip(matrices[::2], matrices[1::2], strict=True)]
-    expected = [_reference(g, 0.35, double=(backend == "eigh_fp64")) for g in matrices]
+    # Matrix 1 (logspace(0, -3)) is solved directly in FP64 by eigh_fp64 (7.45e-9 vs FP64 SVD);
+    # the remaining ill-conditioned/rank-deficient matrices fall back to FP32 _svd_polar.
+    expected = [
+        _reference(g, 0.35, double=(backend == "eigh_fp64" and i == 1))
+        for i, g in enumerate(matrices)
+    ]
     calls = []
     svd = torch.linalg.svd
 
