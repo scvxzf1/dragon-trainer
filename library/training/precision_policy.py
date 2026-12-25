@@ -68,8 +68,13 @@ def resolve_mixed_precision(
                 f"precision_policy:sm_{major}{_minor}<8 has no native bf16 "
                 "(rewritten from bf16)",
             )
-        except Exception:  # pragma: no cover - defensive: args may be frozen
-            pass
+        except (AttributeError, TypeError) as exc:
+            logger.warning(
+                "could not write _mixed_precision_source on %s (%s: %s)",
+                type(args).__name__,
+                type(exc).__name__,
+                exc,
+            )
         logger.warning(
             "GPU sm_%d%d has no native bf16 (bf16 autocast runs the slower "
             "fp32 emulation) — auto-switching --mixed_precision from bf16 to "
