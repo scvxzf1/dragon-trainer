@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import shutil
 import time
 from collections import Counter
@@ -50,8 +51,12 @@ from web.services.training.service_state import (
     _load_history_collection_settings,
     _normalize_history_collection_settings,
     _normalize_history_task_ids,
+    _safe_error_detail,
 )
 from web.services.training.storage import _count_jsonl, _read_json, _write_json_atomic
+
+logger = logging.getLogger(__name__)
+
 
 def list_history_tasks(self, *, include_archived: bool = False, limit: int | None = None, search: str = "", cursor: int = 0) -> list[dict[str, Any]]:
     return _list_history_tasks(include_archived=include_archived, limit=limit, search=search, cursor=cursor)
@@ -368,9 +373,12 @@ def _append_history_jsonl(self, filename: str, payload: dict[str, Any]) -> None:
     if not self.current_task_dir:
         return
     try:
-        from web.services.training.live_utils import _json_safe_training_payload
-
         with (self.current_task_dir / filename).open("a", encoding="utf-8") as f:
             f.write(json.dumps(_json_safe_training_payload(payload), ensure_ascii=False) + "\n")
-    except Exception:
-        pass
+    except OSError as exc:
+        logger.warning("Training history JSONL append failed (%s)", _safe_error_detail(exc, "file I/O failed"))
+    except (TypeError, ValueError) as exc:
+        logger.warning("Training history JSONL append failed (%s)", _safe_error_detail(exc, "invalid record or encoding"))
+    except Exception as exc:
+        # Log persistence must not interrupt the child output reader or finalization.
+        logger.warning("Unexpected training history error (%s)", _safe_error_detail(exc, "JSONL record skipped"))

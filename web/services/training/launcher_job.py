@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import sys
 import time
 from typing import Any
@@ -26,7 +27,10 @@ from web.services.training.launcher_runtime import (
     _root,
     _runtime_meta,
 )
+from web.services.training.service_state import _safe_error_detail
 from web.services.training.task_lifecycle import cancel_run_tasks, track_run_task
+
+logger = logging.getLogger(__name__)
 
 STOP_OUTPUT_TIMEOUT_SECONDS = 10.0
 
@@ -369,8 +373,14 @@ def _ensure_launch_allowed(self, queue_item_id: str = "") -> None:
         raise RuntimeError("已有任务在运行中" if not is_data_cleanup_active() else "数据清理正在进行中")
 
 def _write_terminal(self, text: str) -> None:
+    if sys.stdout is None:
+        logger.debug("Training terminal echo skipped because stdout is unavailable")
+        return
     try:
         sys.stdout.write(text)
         sys.stdout.flush()
-    except Exception:
-        pass
+    except (OSError, ValueError) as exc:
+        logger.debug("Training terminal echo failed (%s)", _safe_error_detail(exc, "stdout write or flush failed"))
+    except Exception as exc:
+        # A custom stdout wrapper must not stop draining the child's pipe.
+        logger.warning("Unexpected training terminal error (%s)", _safe_error_detail(exc, "stdout echo skipped"))
