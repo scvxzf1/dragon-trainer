@@ -25,8 +25,14 @@ from __future__ import annotations
 
 import os
 
-os.environ.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
-os.environ.setdefault("CUDA_VISIBLE_DEVICES", os.environ.get("K2_CORR_GPU", "1"))
+
+def _configure_cuda_environment() -> None:
+    os.environ.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
+    os.environ.setdefault("CUDA_VISIBLE_DEVICES", os.environ.get("K2_CORR_GPU", "1"))
+
+
+if __name__ == "__main__":
+    _configure_cuda_environment()
 
 import gc
 import json
@@ -503,6 +509,7 @@ def _nf4_phase(
 
 
 def main() -> int:
+    _configure_cuda_environment()
     config = _load_config()
     device = torch.device("cuda")
     dtype = torch.bfloat16
