@@ -1,6 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor
 import logging
 import os
+import sys
 import threading
 import time
 from typing import Any, Optional, Union, Callable, Tuple
@@ -56,6 +57,21 @@ from library.runtime.block_swap_profiler import BlockSwapProfiler, _resolve_prof
 from library.runtime.block_swap_payload import set_block_swap_payload_placement
 
 logger = logging.getLogger(__name__)
+_profile_log_after: dict[str, float] = {}
+_profile_log_lock = threading.Lock()
+
+
+def _log_profile_failure(message: str, exc: Exception, *, level: int = logging.WARNING) -> None:
+    """Limit each profiling diagnostic across the poller and training threads."""
+    if not logger.isEnabledFor(level):
+        return
+    with _profile_log_lock:
+        now = time.monotonic()
+        deadline = _profile_log_after.get(message)
+        if deadline is not None and now < deadline:
+            return
+        _profile_log_after[message] = now + 60.0
+    logger.log(level, "%s (%s: %s)", message, type(exc).__name__, exc)
 
 
 def _try_foreach_h2d_copy(
@@ -121,15 +137,21 @@ def _finalize_async_cuda_timings(
         if start_event is not None:
             try:
                 timings["h2d_ms"] = float(start_event.elapsed_time(end_event))
-            except Exception:
-                pass
+            except (MemoryError, torch.cuda.OutOfMemoryError):
+                raise
+            except (RuntimeError, ValueError, TypeError) as exc:
+                _log_profile_failure("CUDA elapsed_time failed for h2d_ms", exc, level=logging.DEBUG)
         if ready_event is not None and start_event is not None:
             try:
                 timings["event_wait_ms"] = max(
                     0.0, float(ready_event.elapsed_time(start_event))
                 )
-            except Exception:
-                pass
+            except (MemoryError, torch.cuda.OutOfMemoryError):
+                raise
+            except (RuntimeError, ValueError, TypeError) as exc:
+                _log_profile_failure(
+                    "CUDA elapsed_time failed for event_wait_ms", exc, level=logging.DEBUG
+                )
     if wait_start_event is not None and wait_end_event is not None and (synchronize or events_ready):
         if synchronize:
             wait_end_event.synchronize()
@@ -137,8 +159,10 @@ def _finalize_async_cuda_timings(
             timings["gpu_wait_ms"] = max(
                 0.0, float(wait_start_event.elapsed_time(wait_end_event))
             )
-        except Exception:
-            pass
+        except (MemoryError, torch.cuda.OutOfMemoryError):
+            raise
+        except (RuntimeError, ValueError, TypeError) as exc:
+            _log_profile_failure("CUDA elapsed_time failed for gpu_wait_ms", exc, level=logging.DEBUG)
     return ready_event, start_event, end_event, wait_start_event, wait_end_event, event_timing
 
 
@@ -1273,6 +1297,8 @@ class Offloader:
         if callable(query):
             try:
                 return bool(query())
+            except (MemoryError, torch.cuda.OutOfMemoryError):
+                raise
             except Exception:
                 return False
         return False
@@ -1354,8 +1380,10 @@ class Offloader:
             while not self._profile_poller_stop.is_set():
                 try:
                     self.flush_profile_events(blocking=False)
-                except Exception:
-                    pass
+                except (MemoryError, torch.cuda.OutOfMemoryError):
+                    raise
+                except Exception as exc:
+                    _log_profile_failure("Block swap profile poller failed, retrying", exc)
                 self._profile_poller_stop.wait(self._profile_poll_interval_s)
 
         self._profile_poller = threading.Thread(
@@ -1527,10 +1555,16 @@ class Offloader:
                     if callable(synchronize):
                         try:
                             synchronize()
+                        except (MemoryError, torch.cuda.OutOfMemoryError):
+                            raise
+                        except (RuntimeError, ValueError, TypeError) as exc:
+                            _log_profile_failure(
+                                "Block swap profile event synchronize() failed, keeping sample pending",
+                                exc,
+                            )
+                        else:
                             ready_samples.append(sample)
                             continue
-                        except Exception:
-                            pass
                 still_pending.append(sample)
 
             events_to_write: list[dict[str, Any]] = []
@@ -2327,22 +2361,24 @@ class ModelOffloader(Offloader):
         return restore_parked_blocks(self, blocks)
 
     def __del__(self):
-        try:
-            self.flush_profile_events(blocking=True)
-        except Exception:
-            pass
-        try:
-            self._stop_profile_poller()
-        except Exception:
-            pass
-        try:
-            if getattr(self, "_disk_slab_store", None) is not None:
-                self._disk_slab_store.close()
-        except Exception:
-            logger.warning("Failed to close disk slabs while finalizing offloader", exc_info=True)
+        # Run remaining cleanup even if an earlier step failed or init was partial.
+        def cleanup(target, method, **kwargs):
+            try:
+                getattr(target, method)(**kwargs)
+            except BaseException:  # guard-ok: CUDA and logging may be gone at interpreter shutdown.
+                return
+
+        # A blocking flush can retry forever once CUDA has shut down.
+        is_finalizing = getattr(sys, "is_finalizing", None)
+        if is_finalizing is not None and not is_finalizing():
+            cleanup(self, "flush_profile_events", blocking=True)
+        cleanup(self, "_stop_profile_poller")
+        store = getattr(self, "_disk_slab_store", None)
+        if store is not None:
+            cleanup(store, "close")
         if getattr(self, "supports_backward", False):
-            for handle in self.remove_handles:
-                handle.remove()
+            for handle in getattr(self, "remove_handles", ()):
+                cleanup(handle, "remove")
 
     def create_backward_hook(
         self, blocks: Union[list[nn.Module], nn.ModuleList], block_index: int

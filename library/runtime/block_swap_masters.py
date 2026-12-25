@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from typing import Optional, Union
 
@@ -14,6 +15,9 @@ from library.runtime.int8_linear import (
     classify_frozen_linear_module,
     quantize_weight_per_channel,
 )
+
+logger = logging.getLogger(__name__)
+_pin_memory_warned = False
 
 # bnb 是 NF4 (Krea-2 QLoRA) 路径才有的可选依赖; anima 环境通常不装. 这里
 # 延迟导入 + 容错, 让 anima 的 bf16/int8 block swap 路径不依赖 bnb.
@@ -277,8 +281,16 @@ def _capture_cpu_master(
                 )
             else:
                 master = master.pin_memory()
-        except Exception:
-            pass
+        except (MemoryError, torch.cuda.OutOfMemoryError):
+            raise
+        except (RuntimeError, OSError) as exc:
+            global _pin_memory_warned
+            if not _pin_memory_warned:
+                _pin_memory_warned = True
+                logger.warning(
+                    "Block swap pin_memory() failed (%s: %s), falling back to unpinned CPU memory",
+                    type(exc).__name__, exc,
+                )
     return master, stats
 
 

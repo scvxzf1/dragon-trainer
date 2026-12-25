@@ -12,6 +12,7 @@ Fusion goals (training-safe, no Triton dependency):
 
 from __future__ import annotations
 
+import logging
 import os
 from typing import Literal
 
@@ -26,6 +27,9 @@ from library.runtime.convrot.rht import (
     group_rht,
     rht_backend,
 )
+
+logger = logging.getLogger(__name__)
+_capability_warned = False
 
 _FUSED_ENV = "ANIMA_CONVROT_FUSED"
 _W8A16_KERNEL_ENV = "ANIMA_CONVROT_W8A16_KERNEL"
@@ -88,8 +92,17 @@ def _cuda_default_tc_dtype(device: torch.device) -> torch.dtype:
     try:
         if torch.cuda.get_device_capability(device)[0] < 8:
             return torch.float16
-    except Exception:
-        pass
+    except (MemoryError, torch.cuda.OutOfMemoryError):
+        raise
+    except (RuntimeError, AssertionError, ValueError, TypeError) as exc:
+        global _capability_warned
+        if not _capability_warned:
+            _capability_warned = True
+            logger.warning(
+                "ConvRot CUDA capability probe failed for %s (%s: %s), falling back to "
+                "bfloat16. Pre-Ampere devices (SM < 80) normally use float16.",
+                device, type(exc).__name__, exc,
+            )
     return torch.bfloat16
 
 

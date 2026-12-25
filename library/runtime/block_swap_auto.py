@@ -16,12 +16,21 @@ from __future__ import annotations
 
 import logging
 import os
+import sys
 from typing import Any, Optional
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_MARGIN_MIB = 400
 _ENV_MARGIN_MIB = "ANIMA_BLOCK_SWAP_AUTO_MARGIN_MIB"
+_logged_size_failures: set[str] = set()
+
+
+def _memory_errors() -> tuple[type[BaseException], ...]:
+    # Size accounting also works without importing torch.
+    cuda = getattr(sys.modules.get("torch"), "cuda", None)
+    oom = getattr(cuda, "OutOfMemoryError", None)
+    return (MemoryError, oom) if oom is not None else (MemoryError,)
 
 
 def resolve_margin_bytes(margin_mib: Optional[int] = None) -> int:
@@ -76,12 +85,26 @@ def per_block_bytes(offloader: Any, block_index: int) -> int:
             try:
                 total += int(stored())
                 continue
-            except Exception:
-                pass
+            except _memory_errors():
+                raise
+            except (TypeError, ValueError, OverflowError, AttributeError, RuntimeError) as exc:
+                if "stored_nbytes" not in _logged_size_failures:
+                    _logged_size_failures.add("stored_nbytes")
+                    logger.debug(
+                        "Block swap stored_nbytes() failed, trying nbytes (%s: %s)",
+                        type(exc).__name__, exc,
+                    )
         try:
             total += int(getattr(master, "nbytes", 0) or 0)
-        except Exception:
-            pass
+        except _memory_errors():
+            raise
+        except (TypeError, ValueError, OverflowError, AttributeError, RuntimeError) as exc:
+            if "nbytes" not in _logged_size_failures:
+                _logged_size_failures.add("nbytes")
+                logger.debug(
+                    "Block swap nbytes failed, skipping master (%s: %s)",
+                    type(exc).__name__, exc,
+                )
     return total
 
 

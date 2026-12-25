@@ -12,6 +12,7 @@ from typing import Any, Optional
 import torch
 
 logger = logging.getLogger(__name__)
+_item_failure_logged = False
 
 _DISABLED_VALUES = {"", "off", "none", "false", "0"}
 _BLOCK_RE = re.compile(r"(?:^|[._])blocks[._](\d+)(?:[._]|$)")
@@ -22,8 +23,16 @@ def _jsonable(value: Any) -> Any:
     if callable(item):
         try:
             return item()
-        except Exception:
-            pass
+        except (MemoryError, torch.cuda.OutOfMemoryError):
+            raise
+        except (RuntimeError, TypeError, ValueError, AttributeError) as exc:
+            global _item_failure_logged
+            if not _item_failure_logged:
+                _item_failure_logged = True
+                logger.debug(
+                    "Peak probe item() failed (%s: %s), using fallback serialization",
+                    type(exc).__name__, exc,
+                )
     if isinstance(value, torch.Size):
         return list(value)
     if isinstance(value, torch.dtype):
@@ -206,6 +215,8 @@ class PeakProbe:
             }
             with open(self.path, "a", encoding="utf-8") as fh:
                 fh.write(json.dumps(payload, default=_jsonable, ensure_ascii=False) + "\n")
+        except (MemoryError, torch.cuda.OutOfMemoryError):
+            raise
         except Exception as exc:  # noqa: BLE001
             logger.debug("peak probe write failed: %s", exc)
 
