@@ -9,6 +9,7 @@ parameterized by a thin :class:`PpFamilyPlugin`.
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from typing import Any, Iterable, Sequence
 
@@ -32,6 +33,8 @@ from .schedule import (
 )
 from .stages import FrozenBoundaryPipelineStage, assert_frozen_boundary_agreement
 from .transactions import PpFp16Transaction, PpStepOutcome, make_clip_gradients
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -392,17 +395,22 @@ def _run_local_build_phase(
 ) -> tuple[Any, PpComputePolicy, torch.dtype, Any, Any, Any, Any, list[torch.nn.Parameter]]:
     validate_runtime_config(config, world_size=world_size)
     is_last = int(rank) == int(config.stages) - 1
-    if plugin.non_last_scaler_policy == "drop":
-        validate_mixed_precision(
-            config, has_scaler=True if not is_last else scaler is not None
+    scaler_policy = plugin.non_last_scaler_policy
+    if scaler_policy not in ("drop", "forbid"):
+        raise PipelineParallelError(
+            CODE_STAGE_CONTRACT,
+            f"non_last_scaler_policy must be 'drop' or 'forbid', got {scaler_policy!r}",
         )
-        if not is_last:
-            scaler = None
-    elif not is_last and scaler is not None:
+    if scaler_policy == "forbid" and not is_last and scaler is not None:
         raise PipelineParallelError(
             CODE_STAGE_CONTRACT,
             "a non-last stage never sees the loss and must not own a GradScaler",
         )
+    validate_mixed_precision(
+        config, has_scaler=True if not is_last else scaler is not None
+    )
+    if scaler_policy == "drop" and not is_last:
+        scaler = None
 
     wire = plugin.resolve_wire_spec(
         model,
@@ -440,9 +448,17 @@ def _run_local_build_phase(
     # from a fp16 compute-dtype model.  Promote only trainable stage
     # parameters; the frozen base is not part of this list.
     if config.mixed_precision == "fp16":
+        promoted = 0
         for parameter in stage_parameters:
             if parameter.requires_grad and parameter.dtype != torch.float32:
                 parameter.data = parameter.data.to(dtype=torch.float32)
+                promoted += 1
+        if promoted:
+            logger.info(
+                "PP rank %s promoted %d trainable parameter tensors to FP32 master weights",
+                rank,
+                promoted,
+            )
     if plugin.negotiate_build:
         validate_master_weight_dtype(
             stage_parameters, mixed_precision=config.mixed_precision, device=device
