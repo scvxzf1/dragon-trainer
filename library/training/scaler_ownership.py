@@ -37,6 +37,43 @@ logger = logging.getLogger(__name__)
 #: full list would drown the log line without adding diagnostic value.
 MAX_REPORTED_OFFENDERS = 8
 
+_bulk_norm_fallback_logged = False
+
+
+def is_bulk_op_compatibility_error(exc: RuntimeError | TypeError) -> bool:
+    """Only unsupported foreach/stack kernels, dtypes or signatures may fall back."""
+    if isinstance(exc, torch.OutOfMemoryError) or isinstance(exc, getattr(torch, "AcceleratorError", ())):
+        return False
+    message = str(exc).lower()
+    # Older backends also report device failures as plain RuntimeError.
+    device_errors = (
+        "out of memory", "cuda error", "hip error", "device-side assert",
+        "illegal memory access", "cublas_status", "cudnn_status", "nccl error",
+    )
+    if any(token in message for token in device_errors):
+        return False
+    if isinstance(exc, TypeError):
+        return "_foreach_norm" in message and (
+            "positional argument" in message or "invalid combination of arguments" in message
+        )
+    compatibility_errors = (
+        "not implemented for", "unsupported dtype", "unsupported layout",
+        "without narrowing to the specified dtype", "dtype should be complex for complex inputs",
+        "expected all tensors to be on the same device",
+    )
+    return isinstance(exc, NotImplementedError) or any(token in message for token in compatibility_errors)
+
+
+def _log_bulk_norm_fallback(reason: str) -> None:
+    global _bulk_norm_fallback_logged
+    if _bulk_norm_fallback_logged:
+        return
+    _bulk_norm_fallback_logged = True
+    logger.warning(
+        "Bulk gradient norm unavailable, falling back to per-tensor checks: %s",
+        reason.partition("\n")[0],
+    )
+
 
 @dataclass(frozen=True)
 class GradFiniteness:
@@ -116,18 +153,21 @@ def _scan_norms_bulk_with_total(
     and NaN both survive into a norm accumulated in fp32, so a finite total norm
     proves every gradient is finite and can be reused directly by gradient clipping.
     """
-    if not named_grads or not hasattr(torch, "_foreach_norm"):
+    if not named_grads:
         return None
+    if not hasattr(torch, "_foreach_norm"):
+        _log_bulk_norm_fallback("torch._foreach_norm is unavailable")
+        return None
+    grads = [grad.detach() for _, grad in named_grads]
     try:
         # Accumulate in fp32: the norm of a large-but-finite fp16 gradient set
         # overflows fp16 (4x40000 finite elements sum to inf), which would report
         # a healthy run as non-finite.
-        norms = torch.stack(
-            torch._foreach_norm(
-                [grad.detach() for _, grad in named_grads], 2.0, torch.float32
-            )
-        )
-    except Exception:  # sparse/odd dtypes, older torch: fall back to the exact loop
+        norms = torch.stack(torch._foreach_norm(grads, 2.0, torch.float32))
+    except (RuntimeError, TypeError) as exc:
+        if not is_bulk_op_compatibility_error(exc):
+            raise
+        _log_bulk_norm_fallback(f"{type(exc).__name__}: {exc}")
         return None
     total_norm = torch.linalg.vector_norm(norms, 2.0)
     if bool(torch.isfinite(total_norm)):
@@ -163,7 +203,11 @@ def _inspect_trainable_grads_with_norm(
         return bulk[0], bulk[1], len(named_grads)
     offenders: list[str] = []
     for name, grad in named_grads:
-        if torch.isfinite(grad.detach()).all():
+        values = grad.detach()
+        if values.is_sparse:
+            # COO has implicit finite zeros. Check the summed entries without densifying.
+            values = values.coalesce().values()
+        if torch.isfinite(values).all():
             continue
         offenders.append(_describe(name, grad))
         if len(offenders) >= limit:

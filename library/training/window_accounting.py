@@ -48,9 +48,14 @@ path only — it proves a discarded window touches nothing, it is not an EMA.
 
 from __future__ import annotations
 
+import logging
 import math
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Optional
+
+logger = logging.getLogger(__name__)
+
+_bulk_loss_fallback_logged = False
 
 #: User ruling: one replay per window, then degrade to "discard and continue".
 WINDOW_MAX_REPLAYS = 1
@@ -78,9 +83,12 @@ def loss_value(loss: Any) -> float:
     """Scalar float of a loss tensor; non-scalar / non-tensor input becomes NaN."""
     try:
         value = loss.detach() if hasattr(loss, "detach") else loss
+        # Check the shape without swallowing runtime failures from item().
+        if hasattr(value, "numel") and value.numel() != 1:
+            return float("nan")
         value = value.item() if hasattr(value, "item") else value
         return float(value)
-    except (AttributeError, RuntimeError, TypeError, ValueError):
+    except (AttributeError, TypeError, ValueError):
         return float("nan")
 
 
@@ -153,9 +161,22 @@ class WindowBuffer:
             tail_detached = tail_loss.detach() if hasattr(tail_loss, "detach") else tail_loss
             tensors.append(tail_detached.reshape(()))
         try:
-            values = torch.stack(tensors).float().cpu().tolist()
-        except Exception:
+            stacked = torch.stack(tensors)
+        except RuntimeError as exc:
+            from library.training.scaler_ownership import is_bulk_op_compatibility_error
+
+            if not is_bulk_op_compatibility_error(exc):
+                raise
+            global _bulk_loss_fallback_logged
+            if not _bulk_loss_fallback_logged:
+                _bulk_loss_fallback_logged = True
+                logger.warning(
+                    "Bulk loss stack unavailable, falling back to per-tensor conversion: %s: %s",
+                    type(exc).__name__, str(exc).partition("\n")[0],
+                )
             values = [loss_value(t) for t in tensors]
+        else:
+            values = stacked.float().cpu().tolist()
         for (idx, _), val in zip(self._deferred_losses, values[: len(self._deferred_losses)]):
             self.losses[idx] = float(val)
         self._deferred_losses.clear()

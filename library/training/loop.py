@@ -1500,6 +1500,9 @@ def _run_microbatch(
                 try:
                     state.optimizer.step()
                 except Exception as exc:
+                    if not accelerator.sync_gradients:
+                        # Only optimizer boundaries negotiate errors across ranks.
+                        raise
                     boundary_error = exc
                 state.update_skipped = bool(
                     getattr(accelerator, "optimizer_step_was_skipped", False)
