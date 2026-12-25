@@ -13,7 +13,7 @@ export const FIELD_HELP_INPUT_ZH = {
       'ComfyUI 单文件使用独立的 _moss_image_te_w4a8.safetensors 缓存。切换文本编码器后请重建文本缓存。',
     ],
     constraints: [
-      { text: '仅用于 moss_image，该模型族下 DiT 主体始终保持 BF16。', families: ['moss_image'] },
+      { text: '仅用于 moss_image，控制生成文本缓存时的文本编码器量化方式。DiT 训练的 mixed_precision 可单独设为 bf16、fp16 或 no（关闭混合精度）。', families: ['moss_image'] },
     ],
     relatedKeys: ['model_family', 'qwen3', 'use_text_cache', 'base_compute'],
   },
