@@ -39,7 +39,8 @@ CODE_RECORD_FAILED = "multigpu_checkpoint_record_failed"
 #: Fixed key set **and order** of the checkpoint agreement collectives.
 #:
 #: The key set and its order are part of the protocol: every rank enters both
-#: agreements of a save (capture, then publish) at the same positions, and
+#: agreements of a save (pre-publish, then cleanup or publish) at the same
+#: positions, and
 #: ``agree_any`` packs the flags in mapping order into one tensor. If one rank
 #: sent ``{"save_state_failed": ...}`` and a peer sent ``{"publish_failed": ...}``
 #: the payloads would differ in shape and meaning while the collective still
@@ -129,10 +130,21 @@ def recover_state_dirs(state_dir: str, tmp_dir: str, backup_dir: str) -> None:
 
 def rollback_publish(state_dir: str, backup_dir: str) -> None:
     """Undo a publish that the group then refused (peer capture failed)."""
-    if os.path.exists(state_dir):
-        _remove(state_dir)
-    if os.path.exists(backup_dir):
-        os.replace(backup_dir, state_dir)
+    errors: list[str] = []
+    try:
+        if os.path.exists(state_dir):
+            _remove(state_dir)
+    except BaseException as exc:  # pragma: no cover - disk level
+        errors.append(f"remove published state failed: {type(exc).__name__}: {exc}")
+    try:
+        if os.path.exists(backup_dir):
+            os.replace(backup_dir, state_dir)
+    except BaseException as exc:  # pragma: no cover - disk level
+        errors.append(f"restore backup failed: {type(exc).__name__}: {exc}")
+    if errors:
+        raise CheckpointPublishError(
+            f"{CODE_PUBLISH_FAILED}: rollback cleanup failed: {'; '.join(errors)}"
+        )
 
 
 def finalize_publish(backup_dir: str) -> None:
@@ -155,6 +167,7 @@ def publish_state_dir(
     renamed into place, and the backup is only dropped once the new state exists.
     Any failure restores the backup, so the old checkpoint survives.
     """
+    published_new_state = False
     try:
         if recover:
             # Recovery drops ``tmp_dir``; it must happen *before* the ranks write
@@ -165,31 +178,44 @@ def publish_state_dir(
         if os.path.exists(state_dir):
             os.replace(state_dir, backup_dir)
         os.replace(tmp_dir, state_dir)
+        published_new_state = True
         if after_publish is not None:
             after_publish(state_dir)
         if not keep_backup and os.path.exists(backup_dir):
             _remove(backup_dir)
         return PublishOutcome(state_dir=state_dir, published=True)
     except BaseException as exc:  # restore first, re-raise/agree afterwards
+        cleanup_errors: list[str] = []
+        restore_transport = False
         try:
             if os.path.exists(tmp_dir):
                 _remove(tmp_dir)
+        except BaseException as cleanup_exc:  # pragma: no cover - disk level
+            cleanup_errors.append(
+                f"remove tmp failed: {type(cleanup_exc).__name__}: {cleanup_exc}"
+            )
+        try:
             if os.path.exists(backup_dir):
                 if os.path.exists(state_dir):
                     _remove(state_dir)
                 os.replace(backup_dir, state_dir)
+            elif published_new_state and os.path.exists(state_dir):
+                # First publish has no previous state to restore. The new
+                # directory must not survive an after_publish or cleanup error.
+                _remove(state_dir)
         except BaseException as restore_exc:  # pragma: no cover - disk level
-            return PublishOutcome(
-                state_dir=state_dir,
-                published=False,
-                error=f"{type(exc).__name__}: {exc}; restore failed: {restore_exc}",
-                transport=_transport(exc) or _transport(restore_exc),
+            restore_transport = _transport(restore_exc)
+            cleanup_errors.append(
+                f"restore failed: {type(restore_exc).__name__}: {restore_exc}"
             )
+        error = f"{type(exc).__name__}: {exc}"
+        if cleanup_errors:
+            error += "; " + "; ".join(cleanup_errors)
         return PublishOutcome(
             state_dir=state_dir,
             published=False,
-            error=f"{type(exc).__name__}: {exc}",
-            transport=_transport(exc),
+            error=error,
+            transport=_transport(exc) or restore_transport,
         )
 
 
@@ -200,7 +226,9 @@ def _agree(accelerator, **flags) -> dict[str, bool]:
     return agree_any(accelerator, agreement_flags(**flags))
 
 
-def _drop_half_written(state_dir: str, tmp_dir: str, backup_dir: str) -> bool:
+def _drop_half_written(
+    state_dir: str, tmp_dir: str, backup_dir: str
+) -> bool:
     """Remove a refused ``tmp_dir`` and put the previous state back (rank 0 only).
 
     Only the publisher owns the shared directory names: a peer that removes
@@ -210,11 +238,150 @@ def _drop_half_written(state_dir: str, tmp_dir: str, backup_dir: str) -> bool:
     try:
         if os.path.exists(tmp_dir):
             _remove(tmp_dir)
+    except BaseException as exc:  # pragma: no cover - disk level
+        logger.error("checkpoint tmp cleanup failed: %s: %s", type(exc).__name__, exc)
+        ok = False
+    try:
         if os.path.exists(backup_dir) and not os.path.exists(state_dir):
             os.replace(backup_dir, state_dir)
-    except Exception:  # pragma: no cover - disk level
+    except BaseException as exc:  # pragma: no cover - disk level
+        logger.error("checkpoint backup restore failed: %s: %s", type(exc).__name__, exc)
         ok = False
     return ok
+
+
+def _prepare_save(
+    accelerator, tmp_dir: str, state_dir: str, backup_dir: str
+) -> bool:
+    """Clear shared leftovers once and return whether this save is multi-process."""
+    multiprocess = is_multiprocess(accelerator)
+    if multiprocess:
+        if _is_main(accelerator):
+            recover_state_dirs(state_dir, tmp_dir, backup_dir)
+        if hasattr(accelerator, "wait_for_everyone"):
+            accelerator.wait_for_everyone()
+    else:
+        recover_state_dirs(state_dir, tmp_dir, backup_dir)
+    return multiprocess
+
+
+def _capture_save(
+    accelerator,
+    tmp_dir: str,
+    state_dir: str,
+    backup_dir: str,
+    *,
+    multiprocess: bool,
+    before_publish: Optional[Callable[[str], None]],
+) -> tuple[Optional[Exception], str]:
+    """Save this rank's shard and local pre-publish artifact."""
+    phase = "save_state"
+    try:
+        accelerator.save_state(tmp_dir)
+        if before_publish is not None:
+            phase = "before_publish"
+            before_publish(tmp_dir)
+    except Exception as exc:
+        if _transport(exc):
+            raise
+        if not multiprocess:
+            if not _drop_half_written(state_dir, tmp_dir, backup_dir):
+                raise CheckpointPublishError(
+                    f"{CODE_PUBLISH_FAILED}: {phase} failed ({exc}); cleanup failed",
+                    code=CODE_PUBLISH_FAILED,
+                ) from exc
+            raise
+        return exc, phase
+    return None, phase
+
+
+def _reject_before_publish_failure(
+    accelerator,
+    state_dir: str,
+    tmp_dir: str,
+    backup_dir: str,
+    capture_error: Optional[Exception],
+    phase: str,
+) -> None:
+    """Agree and clean a capture/pre-publish failure before the barrier."""
+    flags = _agree(
+        accelerator,
+        publish_failed=capture_error is not None and phase == "before_publish",
+        save_state_failed=capture_error is not None and phase == "save_state",
+    )
+    if not agreement_failed(flags):
+        return
+    cleanup_ok = True
+    if _is_main(accelerator):
+        cleanup_ok = _drop_half_written(state_dir, tmp_dir, backup_dir)
+    cleanup_flags = _agree(accelerator, publish_failed=not cleanup_ok)
+    if hasattr(accelerator, "wait_for_everyone"):
+        accelerator.wait_for_everyone()
+    detail = (
+        f"{phase}: {type(capture_error).__name__}: {capture_error}"
+        if capture_error is not None
+        else "a peer rank reported the failure"
+    )
+    if agreement_failed(cleanup_flags):
+        detail += "; rank 0 cleanup failed"
+    raise CheckpointPublishError(
+        f"{CODE_PUBLISH_FAILED}: a rank failed before publish "
+        f"({detail}); no rank publishes this state",
+        code=CODE_PUBLISH_FAILED,
+    ) from capture_error
+
+
+def _publish_saved_state(
+    accelerator,
+    tmp_dir: str,
+    state_dir: str,
+    backup_dir: str,
+    *,
+    multiprocess: bool,
+    after_publish: Optional[Callable[[str], None]],
+) -> PublishOutcome:
+    """Barrier, publish on rank 0, and agree the publish result."""
+    if multiprocess and hasattr(accelerator, "wait_for_everyone"):
+        accelerator.wait_for_everyone()
+    if not multiprocess:
+        outcome = publish_state_dir(
+            state_dir, tmp_dir, backup_dir, after_publish=after_publish, recover=False
+        )
+        if not outcome.published:
+            raise CheckpointPublishError(f"{CODE_PUBLISH_FAILED}: {outcome.error}")
+        return outcome
+
+    if _is_main(accelerator):
+        outcome = publish_state_dir(
+            state_dir,
+            tmp_dir,
+            backup_dir,
+            after_publish=after_publish,
+            recover=False,
+            keep_backup=True,
+        )
+    else:
+        outcome = PublishOutcome(state_dir=state_dir, published=False)
+    if outcome.transport:
+        raise CheckpointPublishError(
+            f"{CODE_PUBLISH_FAILED} (transport): {outcome.error}"
+        )
+
+    local_failed = (not outcome.published) if _is_main(accelerator) else False
+    flags = _agree(accelerator, publish_failed=local_failed)
+    if agreement_failed(flags):
+        if _is_main(accelerator) and outcome.published:
+            rollback_publish(state_dir, backup_dir)
+        raise CheckpointPublishError(
+            f"{CODE_PUBLISH_FAILED}: rank 0 could not publish {state_dir} "
+            f"({outcome.error or 'peer reported failure'}); the previous "
+            "checkpoint was restored and this save is refused"
+        )
+    if hasattr(accelerator, "wait_for_everyone"):
+        accelerator.wait_for_everyone()
+    if _is_main(accelerator):
+        finalize_publish(backup_dir)
+    return PublishOutcome(state_dir=state_dir, published=True)
 
 
 def save_state_published(
@@ -241,9 +408,11 @@ def save_state_published(
     **Collective order is part of the protocol.** A save enters exactly two
     agreements, always in this order and always on every rank:
 
-    1. the **capture** verdict, right after this rank's own ``save_state`` and
-       *before* the pre-publish barrier;
-    2. the **publish** verdict, after rank 0 renamed the directory.
+    1. the **capture/pre-publish** verdict, before the pre-publish barrier. The
+       ``publish_failed`` flag records a local ``before_publish`` failure here,
+       while ``save_state_failed`` records a local capture failure;
+    2. the **cleanup** verdict when the first phase refuses the save, otherwise
+       the **publish** verdict after rank 0 renamed the directory.
 
     Both use the fixed payload from :func:`agreement_flags` (``publish_failed``,
     ``save_state_failed``, in that order), because the flags are packed in mapping
@@ -251,119 +420,37 @@ def save_state_published(
     fine must reach the same collective with the same shape, and both read the
     verdict through :func:`agreement_failed`, so either failure stops every rank.
 
-    The capture agreement must precede the pre-publish barrier. Negotiating the
-    failure *after* it, from inside the ``except`` block, paired a failing rank's
-    collective against its sibling's barrier and hung the save until the process
-    group timeout (review t25: only ``..._local_capture_failure_...`` hung, for
-    exactly this reason).
+    The capture/pre-publish agreement must precede the pre-publish barrier.
+    Negotiating a failure *after* it, from inside an ``except`` block, pairs a
+    failing rank's collective against its sibling's barrier and hangs the save.
     """
-    if is_multiprocess(accelerator):
-        # Rank 0 clears stale tmp/backup dirs first and everyone waits, so no rank
-        # can write into a directory another rank is deleting.
-        if _is_main(accelerator):
-            recover_state_dirs(state_dir, tmp_dir, backup_dir)
-        if hasattr(accelerator, "wait_for_everyone"):
-            accelerator.wait_for_everyone()
-    else:
-        # Single process: stale tmp/backup dirs and leftover shards from a crashed
-        # run must be cleared *before* this run writes, otherwise the published
-        # state can mix two runs (review t22).
-        recover_state_dirs(state_dir, tmp_dir, backup_dir)
-
-    capture_error: Optional[BaseException] = None
-    try:
-        accelerator.save_state(tmp_dir)
-    except Exception as exc:
-        if not is_multiprocess(accelerator):
-            # Single process: clean this rank's half-written directory and keep the
-            # old state. Nobody else is writing, so the cleanup cannot race.
-            _drop_half_written(state_dir, tmp_dir, backup_dir)
-            raise
-        if _transport(exc):
-            # Class II: the group is unusable, so re-raise on the spot and do not
-            # start a collective (contract §9). The shared directories are left
-            # untouched on purpose: a peer may still be writing its shard, and
-            # deleting ``tmp_dir`` under it turns one rank's transport error into
-            # everyone's local write failure.
-            raise
-        # Class I (healthy group, rank-local capture failure): remember it and let
-        # the phase-1 agreement below carry it to every rank.
-        capture_error = exc
-
-    if is_multiprocess(accelerator):
-        # ---- phase 1: the capture verdict, at one fixed position ---------------
-        flags = _agree(accelerator, save_state_failed=capture_error is not None)
-        if agreement_failed(flags):
-            if _is_main(accelerator):
-                _drop_half_written(state_dir, tmp_dir, backup_dir)
-            if hasattr(accelerator, "wait_for_everyone"):
-                accelerator.wait_for_everyone()
-            detail = (
-                f"{type(capture_error).__name__}: {capture_error}"
-                if capture_error is not None
-                else "a peer rank reported the failure"
-            )
-            raise CheckpointPublishError(
-                f"{CODE_PUBLISH_FAILED}: a rank failed inside save_state "
-                f"({detail}); no rank publishes this state",
-                code=CODE_PUBLISH_FAILED,
-            ) from capture_error
-
-    if before_publish is not None:
-        before_publish(tmp_dir)
-    if is_multiprocess(accelerator) and hasattr(accelerator, "wait_for_everyone"):
-        # Peers write their own per-rank artifacts (cursor/identity) into tmp_dir;
-        # rank 0 must not rename the directory before they all landed.
-        accelerator.wait_for_everyone()
-    if not is_multiprocess(accelerator):
-        outcome = publish_state_dir(
-            state_dir, tmp_dir, backup_dir, after_publish=after_publish, recover=False
-        )
-        if not outcome.published:
-            raise CheckpointPublishError(
-                f"{CODE_PUBLISH_FAILED}: {outcome.error}"
-            )
-        return outcome
-
-    if _is_main(accelerator):
-        # Keep the backup until the group agrees: if a peer reports a publish
-        # failure we must undo this publish instead of leaving a state dir that no
-        # rank can resume from.
-        outcome = publish_state_dir(
+    multiprocess = _prepare_save(accelerator, tmp_dir, state_dir, backup_dir)
+    capture_error, phase = _capture_save(
+        accelerator,
+        tmp_dir,
+        state_dir,
+        backup_dir,
+        multiprocess=multiprocess,
+        before_publish=before_publish,
+    )
+    if multiprocess:
+        _reject_before_publish_failure(
+            accelerator,
             state_dir,
             tmp_dir,
             backup_dir,
-            after_publish=after_publish,
-            recover=False,
-            keep_backup=True,
-        )
-    else:
-        outcome = PublishOutcome(state_dir=state_dir, published=False)
-    if outcome.transport:
-        # Class II: the group is already broken; agreeing would hang.
-        raise CheckpointPublishError(
-            f"{CODE_PUBLISH_FAILED} (transport): {outcome.error}"
+            capture_error,
+            phase,
         )
 
-    # ---- phase 2: the publish verdict, at one fixed position -------------------
-    # Only rank 0 publishes, so only its outcome may count as a failure. Peers
-    # contribute False and simply learn the verdict - otherwise every peer would
-    # report "not published" and the group would always fail.
-    local_failed = (not outcome.published) if _is_main(accelerator) else False
-    flags = _agree(accelerator, publish_failed=local_failed)
-    if agreement_failed(flags):
-        if _is_main(accelerator) and outcome.published:
-            rollback_publish(state_dir, backup_dir)
-        raise CheckpointPublishError(
-            f"{CODE_PUBLISH_FAILED}: rank 0 could not publish {state_dir} "
-            f"({outcome.error or 'peer reported failure'}); the previous "
-            "checkpoint was restored and this save is refused"
-        )
-    if hasattr(accelerator, "wait_for_everyone"):
-        accelerator.wait_for_everyone()
-    if _is_main(accelerator):
-        finalize_publish(backup_dir)
-    return PublishOutcome(state_dir=state_dir, published=True)
+    return _publish_saved_state(
+        accelerator,
+        tmp_dir,
+        state_dir,
+        backup_dir,
+        multiprocess=multiprocess,
+        after_publish=after_publish,
+    )
 
 
 def checkpoint_records(accelerator, *, global_step: int, epoch: int) -> dict[str, Any]:

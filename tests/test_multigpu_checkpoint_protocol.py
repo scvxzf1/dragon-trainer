@@ -165,8 +165,9 @@ def test_both_agreement_paths_send_the_same_fixed_keys(tmp_path, monkeypatch):
             str(backup_b),
         )
 
-    # 成功路径两次（capture + publish），失败路径一次（capture 即中止）。
-    assert len(captured) == 3, captured
+    # 成功路径两次（pre-publish + publish），失败路径两次
+    # （pre-publish + cleanup），且两次都使用固定键序。
+    assert len(captured) == 4, captured
     assert all(entry == ckpt.AGREEMENT_KEYS for entry in captured)  # 同名、同序
 
 
@@ -224,9 +225,9 @@ def test_capture_failure_is_agreed_before_any_barrier(tmp_path):
         ckpt.save_state_published(acc, str(tmp_dir), str(state), str(backup))
 
     # save -> agree (capture) directly: a barrier in between is exactly what hung.
-    assert events[-2:] == ["save", "agree"] or events[-3:] == ["save", "agree", "barrier"]
-    assert events.count("agree") == 1
     assert events.index("agree") == events.index("save") + 1
+    assert events.count("agree") == 2  # capture + cleanup verdict
+    assert events[-3:] == ["agree", "agree", "barrier"]
 
 
 def test_agreement_flags_has_a_stable_order():
@@ -392,6 +393,61 @@ def test_two_rank_transport_failure_adds_no_collective(tmp_path):
 # ---------------------------------------------------------------------------
 # 单进程：遗留 tmp/backup 与残留 shard 必须在发布前清理（t23）
 # ---------------------------------------------------------------------------
+
+
+def test_publish_failure_without_backup_removes_new_state(tmp_path):
+    state, tmp_dir, backup = _dirs(tmp_path)
+    tmp_dir.mkdir()
+    (tmp_dir / "train_state.json").write_text("{}", encoding="utf-8")
+
+    def fail_after_publish(_state_dir):
+        raise RuntimeError("marker failed")
+
+    outcome = ckpt.publish_state_dir(
+        str(state), str(tmp_dir), str(backup), after_publish=fail_after_publish
+    )
+    assert not outcome.published
+    assert "marker failed" in outcome.error
+    assert not state.exists() and not tmp_dir.exists() and not backup.exists()
+
+
+def test_single_process_cleanup_failure_is_propagated(tmp_path, monkeypatch):
+    state, tmp_dir, backup = _dirs(tmp_path)
+    state.mkdir()
+    (state / "train_state.json").write_text('{"current_step": 1}', encoding="utf-8")
+    acc = _FakeAccelerator(world=1, fail_save=True)
+    original_remove = ckpt._remove
+
+    def fail_tmp_cleanup(path):
+        if path == str(tmp_dir):
+            raise OSError("cleanup disk failed")
+        original_remove(path)
+
+    monkeypatch.setattr(ckpt, "_remove", fail_tmp_cleanup)
+    with pytest.raises(ckpt.CheckpointPublishError, match="cleanup failed"):
+        ckpt.save_state_published(acc, str(tmp_dir), str(state), str(backup))
+    assert json.loads((state / "train_state.json").read_text())["current_step"] == 1
+
+
+def test_before_publish_failure_is_negotiated_before_publish_barrier(tmp_path):
+    state, tmp_dir, backup = _dirs(tmp_path)
+    acc, events = _recording_accelerator(tmp_path, index=0, world=2)
+
+    def fail_before_publish(_tmp_dir):
+        raise RuntimeError("cursor write failed")
+
+    with pytest.raises(ckpt.CheckpointPublishError, match="before_publish"):
+        ckpt.save_state_published(
+            acc,
+            str(tmp_dir),
+            str(state),
+            str(backup),
+            before_publish=fail_before_publish,
+        )
+    assert events.index("agree") == events.index("save") + 1
+    assert events.count("agree") == 2
+    assert events[-3:] == ["agree", "agree", "barrier"]
+    assert not state.exists() and not tmp_dir.exists()
 
 
 def test_single_process_save_clears_leftovers_before_publishing(tmp_path):
