@@ -499,7 +499,7 @@ def _model_family() -> str:
     from library.models.family_registry import ModelFamilyHandlerError
 
     raw = _path_overrides_value().get("model_family")
-    if not raw and not isinstance(raw, str):
+    if raw is None:
         return "anima"
     try:
         return normalize_model_family(raw, source="preprocess model_family")

@@ -176,13 +176,36 @@ def test_preprocess_model_family_rejects_unknown_value(monkeypatch):
 
     with pytest.raises(family_registry.ModelFamilyHandlerError, match="preprocess model_family") as exc:
         preprocess_task._model_family()
+    assert isinstance(exc.value, ValueError)
     assert isinstance(exc.value.__cause__, ValueError)
+
+
+@pytest.mark.parametrize("overrides", [{}, {"model_family": None}])
+def test_preprocess_model_family_defaults_to_anima_when_missing_or_none(monkeypatch, overrides):
+    monkeypatch.setattr(preprocess_task, "_path_overrides_value", lambda: overrides)
+
+    assert preprocess_task._model_family() == "anima"
+
+
+def test_preprocess_config_rejects_falsy_model_family_before_loading_config(monkeypatch):
+    monkeypatch.setattr(_common, "_path_overrides", lambda: {"model_family": False})
+    monkeypatch.setattr(
+        preprocess_task,
+        "_load_toml_file",
+        lambda path: pytest.fail(f"unexpected config load: {path}"),
+    )
+
+    with pytest.raises(family_registry.ModelFamilyHandlerError, match="preprocess model_family") as exc:
+        preprocess_task.cmd_preprocess_config(
+            ["--dataset_config", "missing.toml", "--src", "src"]
+        )
+    assert isinstance(exc.value, ValueError)
 
 
 @pytest.mark.parametrize(
     "entry", [preprocess_task.cmd_preprocess, preprocess_task.cmd_preprocess_vae]
 )
-@pytest.mark.parametrize("family", ["", "  \t", "unknown"])
+@pytest.mark.parametrize("family", ["", "  \t", "unknown", False, 0, [], {}])
 def test_invalid_family_stops_before_dataset_discovery(monkeypatch, entry, family):
     monkeypatch.setattr(_common, "_path_overrides", lambda: {"model_family": family})
     monkeypatch.setattr(preprocess_task, "_preprocess_rows", lambda: pytest.fail("unexpected dataset lookup"))
@@ -191,6 +214,7 @@ def test_invalid_family_stops_before_dataset_discovery(monkeypatch, entry, famil
     with pytest.raises(family_registry.ModelFamilyHandlerError, match="preprocess model_family") as exc:
         entry([])
     assert repr(family) in str(exc.value)
+    assert isinstance(exc.value, ValueError)
     assert isinstance(exc.value.__cause__, ValueError)
 
 
