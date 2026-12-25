@@ -8,13 +8,14 @@ quantization training contracts so no illegal combination can be recommended.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from dataclasses import dataclass
 import math
 import re
+from collections.abc import Mapping
 from typing import Any
 
+from library.models.capability_specs import VramPlannerCapabilitySpec
 from library.models.family_registry import (
+    ModelFamilySpec,
     get_model_family_spec,
     normalize_registered_family,
 )
@@ -27,74 +28,6 @@ from library.training.compat_matrix import (
     NATIVE_BF16_TENSOR_CORE_MIN_MAJOR,
     check_training_compat,
 )
-
-
-@dataclass(frozen=True)
-class _FamilyMemoryModel:
-    per_block_bf16_gib: float
-    non_block_bf16_gib: float
-    act_base_ckpt_on_gib: float
-    act_extra_ckpt_off_gib: float
-    default_attn_mode: str
-    eager_fusion_speedup: float
-    jetfire_speedup: float
-    swap_step_penalty: float = 0.045
-    edit_act_overhead_gib: float = 0.0
-
-
-_FAMILY_MEMORY_MODELS: dict[str, _FamilyMemoryModel] = {
-    "anima": _FamilyMemoryModel(
-        per_block_bf16_gib=0.135,
-        non_block_bf16_gib=0.35,
-        act_base_ckpt_on_gib=2.55,
-        act_extra_ckpt_off_gib=2.80,
-        default_attn_mode="flash",
-        eager_fusion_speedup=1.22,
-        jetfire_speedup=1.08,
-        swap_step_penalty=0.025,
-    ),
-    "krea2_raw": _FamilyMemoryModel(
-        per_block_bf16_gib=0.840,
-        non_block_bf16_gib=1.30,
-        act_base_ckpt_on_gib=2.90,
-        act_extra_ckpt_off_gib=5.50,
-        default_attn_mode="flash",
-        eager_fusion_speedup=1.25,
-        jetfire_speedup=1.18,
-        swap_step_penalty=0.055,
-    ),
-    "z_image": _FamilyMemoryModel(
-        per_block_bf16_gib=0.370,
-        non_block_bf16_gib=0.70,
-        act_base_ckpt_on_gib=2.60,
-        act_extra_ckpt_off_gib=3.80,
-        default_attn_mode="flash",
-        eager_fusion_speedup=1.20,
-        jetfire_speedup=1.10,
-        swap_step_penalty=0.040,
-    ),
-    "qwen_image_2_1": _FamilyMemoryModel(
-        per_block_bf16_gib=0.560,
-        non_block_bf16_gib=1.30,
-        act_base_ckpt_on_gib=3.10,
-        act_extra_ckpt_off_gib=4.80,
-        default_attn_mode="flash",
-        eager_fusion_speedup=1.30,
-        jetfire_speedup=1.15,
-        swap_step_penalty=0.045,
-        edit_act_overhead_gib=1.20,
-    ),
-    "moss_image": _FamilyMemoryModel(
-        per_block_bf16_gib=0.200,
-        non_block_bf16_gib=0.80,
-        act_base_ckpt_on_gib=2.60,
-        act_extra_ckpt_off_gib=4.20,
-        default_attn_mode="torch",
-        eager_fusion_speedup=1.45,
-        jetfire_speedup=1.16,
-        swap_step_penalty=0.030,
-    ),
-}
 
 _QUANT_PROFILES: dict[str, dict[str, Any]] = {
     "bf16": {"weight_mult": 1.00, "extra_gib": 0.0, "base_speed": 1.00, "prequant": False},
@@ -172,7 +105,7 @@ def resolve_family_block_count(canonical_family: str, num_blocks: int | None) ->
 
 def _estimate_candidate_metrics(
     *,
-    family: str,
+    mem: VramPlannerCapabilitySpec,
     quant_mode: str,
     num_blocks: int,
     blocks_to_swap: int,
@@ -183,7 +116,6 @@ def _estimate_candidate_metrics(
     lora_rank: int,
     task: str | None,
 ) -> tuple[float, float, dict[str, float]]:
-    mem = _FAMILY_MEMORY_MODELS[family]
     qprof = _QUANT_PROFILES[quant_mode]
     per_block = mem.per_block_bf16_gib * qprof["weight_mult"]
     resident_blocks = num_blocks - blocks_to_swap + (1 if blocks_to_swap > 0 else 0)
@@ -220,7 +152,8 @@ def _estimate_candidate_metrics(
 def _minimum_fitting_swap(
     *,
     usable_vram_gib: float,
-    family: str,
+    max_swap: int,
+    mem: VramPlannerCapabilitySpec,
     quant_mode: str,
     num_blocks: int,
     gradient_checkpointing: bool,
@@ -230,10 +163,9 @@ def _minimum_fitting_swap(
     lora_rank: int,
     task: str | None,
 ) -> int:
-    max_swap = max(0, num_blocks - 2)
     for swap in range(0, max_swap + 1):
         peak, _, _ = _estimate_candidate_metrics(
-            family=family,
+            mem=mem,
             quant_mode=quant_mode,
             num_blocks=num_blocks,
             blocks_to_swap=swap,
@@ -249,19 +181,17 @@ def _minimum_fitting_swap(
     return max_swap
 
 
-def _fusion_patch(family: str, *, enable: bool, quant_mode: str) -> dict[str, Any]:
-    if family == "moss_image":
-        if not enable or quant_mode not in {"bf16", "w8a8_jetfire"}:
-            return {"moss_triton_fusion": "off", "dit_triton_fusion": "off"}
-        return {"moss_triton_fusion": "all", "dit_triton_fusion": "off"}
-    if not enable or quant_mode not in {"bf16", "w8a8_jetfire"}:
-        return {"dit_triton_fusion": "off"}
-    return {"dit_triton_fusion": "auto"}
+def _fusion_patch(mem: VramPlannerCapabilitySpec, *, enable: bool, quant_mode: str) -> dict[str, Any]:
+    active = enable and quant_mode in {"bf16", "w8a8_jetfire"}
+    if mem.planner_forces_eager_fusion_off:
+        return {"moss_triton_fusion": "all" if active else "off", "dit_triton_fusion": "off"}
+    return {"dit_triton_fusion": "auto" if active else "off"}
 
 
 def _make_candidate_template(
     *,
-    family: str,
+    spec: ModelFamilySpec,
+    mem: VramPlannerCapabilitySpec,
     supports_bf16: bool,
     attn_mode: str,
     base_mixed: str,
@@ -281,8 +211,9 @@ def _make_candidate_template(
     notes: list[str],
 ) -> dict[str, Any]:
     swap = _minimum_fitting_swap(
+        max_swap=spec.topology.swap_limit_for(num_blocks),
         usable_vram_gib=usable_vram_gib,
-        family=family,
+        mem=mem,
         quant_mode=quant_mode,
         num_blocks=num_blocks,
         gradient_checkpointing=gradient_checkpointing,
@@ -293,7 +224,7 @@ def _make_candidate_template(
         task=task,
     )
     peak_gib, speed, breakdown = _estimate_candidate_metrics(
-        family=family,
+        mem=mem,
         quant_mode=quant_mode,
         num_blocks=num_blocks,
         blocks_to_swap=swap,
@@ -304,8 +235,9 @@ def _make_candidate_template(
         lora_rank=lora_rank,
         task=task,
     )
+    adaptive = mem.supports_non_bf16_adaptive_fp16_fp32 and not supports_bf16
     patch: dict[str, Any] = {
-        "model_family": family,
+        "model_family": spec.name,
         "mixed_precision": base_mixed,
         "base_compute": "w8a8_jetfire" if quant_mode == "w8a8_jetfire" else (
             "nf4" if quant_mode == "nf4" else "bf16"
@@ -316,14 +248,14 @@ def _make_candidate_template(
         "selective_checkpoint": "off",
         "blocks_to_swap": swap,
         "block_swap_transfer_dtype": "bf16",
-        "adaptive_precision": "fp16_fp32" if (family == "z_image" and not supports_bf16) else "off",
+        "adaptive_precision": "fp16_fp32" if adaptive else "off",
     }
-    if family == "z_image" and not supports_bf16:
+    if adaptive:
         patch["max_data_loader_n_workers"] = 0
         patch["block_swap_restore_mode"] = "foreach"
-    if family == "qwen_image_2_1" and task is not None:
-        patch["qwen_image_2_1_task"] = task
-    patch.update(_fusion_patch(family, enable=eager_fusion, quant_mode=quant_mode))
+    if spec.training_task_key is not None and task is not None:
+        patch[spec.training_task_key] = task
+    patch.update(_fusion_patch(mem, enable=eager_fusion, quant_mode=quant_mode))
     patch.update(extra_patch)
     return {
         "id": profile_id,
@@ -342,8 +274,7 @@ def _make_candidate_template(
 
 def _build_prequantized_templates(
     *,
-    family: str,
-    spec: Any,
+    spec: ModelFamilySpec,
     include_experimental: bool,
     common: dict[str, Any],
 ) -> list[dict[str, Any]]:
@@ -356,7 +287,7 @@ def _build_prequantized_templates(
             "main-mlp-nf4-v1",
             "需先通过 convert-mixed-nf4 生成 MLP NF4 权重文件。",
         ))
-    if family in QTIP_RUNTIME_FAMILIES:
+    if spec.name in QTIP_RUNTIME_FAMILIES:
         specs.extend([
             (
                 "prequant_qtip_4bit",
@@ -399,8 +330,8 @@ def _build_prequantized_templates(
 
 def _build_runtime_quant_templates(
     *,
-    family: str,
-    spec: Any,
+    spec: ModelFamilySpec,
+    mem: VramPlannerCapabilitySpec,
     supports_bf16: bool,
     include_experimental: bool,
     prefer_eager: bool,
@@ -416,41 +347,42 @@ def _build_runtime_quant_templates(
             gradient_checkpointing=True,
             eager_fusion=prefer_eager,
             prequantized_format=None,
-            extra_patch={"jetfire_fused_nonlinear": not (family in {"anima", "z_image"} and prefer_eager)},
+            extra_patch={
+                "jetfire_fused_nonlinear": not (mem.jetfire_prefers_unfused_nonlinear_on_eager and prefer_eager),
+            },
             notes=["8-bit 分块 INT8 动态量化，大幅降权重量并保持 BF16 精度域。"],
         ))
-    if family == "krea2_raw":
-        if supports_bf16:
-            templates.append(_make_candidate_template(
-                **common,
-                profile_id="krea2_runtime_nf4",
-                label="Krea-2 运行时 NF4",
-                quant_mode="nf4",
-                gradient_checkpointing=True,
-                eager_fusion=False,
-                prequantized_format=None,
-                extra_patch={"mixed_precision": "bf16"},
-                notes=["无需预量化产物，显著压缩 Krea-2 13B 驻留显存。"],
-            ))
-        elif include_experimental:
-            templates.append(_make_candidate_template(
-                **common,
-                profile_id="krea2_sm7x_nf4_dir1",
-                label="Krea-2 pre-Ampere NF4 (nf4_dir1 + attn_fp16)",
-                quant_mode="nf4",
-                gradient_checkpointing=True,
-                eager_fusion=False,
-                prequantized_format=None,
-                extra_patch={"mixed_precision": "bf16", "attn_mode": "torch", "nf4_dir1": True, "krea2_attn_fp16": True},
-                notes=["V100/Turing 实验开关：保持外层 BF16，内层启用 FP16 Tensor Core。"],
-            ))
+    if supports_bf16 and mem.supports_runtime_nf4:
+        templates.append(_make_candidate_template(
+            **common,
+            profile_id="krea2_runtime_nf4",
+            label="Krea-2 运行时 NF4",
+            quant_mode="nf4",
+            gradient_checkpointing=True,
+            eager_fusion=False,
+            prequantized_format=None,
+            extra_patch={"mixed_precision": "bf16"},
+            notes=["无需预量化产物，显著压缩 Krea-2 13B 驻留显存。"],
+        ))
+    elif not supports_bf16 and include_experimental and mem.supports_sm7x_nf4_dir1:
+        templates.append(_make_candidate_template(
+            **common,
+            profile_id="krea2_sm7x_nf4_dir1",
+            label="Krea-2 pre-Ampere NF4 (nf4_dir1 + attn_fp16)",
+            quant_mode="nf4",
+            gradient_checkpointing=True,
+            eager_fusion=False,
+            prequantized_format=None,
+            extra_patch={"mixed_precision": "bf16", "attn_mode": "torch", "nf4_dir1": True, "krea2_attn_fp16": True},
+            notes=["V100/Turing 实验开关：保持外层 BF16，内层启用 FP16 Tensor Core。"],
+        ))
     return templates
 
 
 def _build_candidate_templates(
     *,
-    family: str,
-    sm_tuple: tuple[int, int],
+    spec: ModelFamilySpec,
+    mem: VramPlannerCapabilitySpec,
     supports_bf16: bool,
     usable_vram_gib: float,
     num_blocks: int,
@@ -462,12 +394,11 @@ def _build_candidate_templates(
     include_experimental: bool,
     prefer_eager: bool,
 ) -> list[dict[str, Any]]:
-    spec = get_model_family_spec(family)
-    mem = _FAMILY_MEMORY_MODELS[family]
     attn_mode = mem.default_attn_mode if supports_bf16 else "torch"
     base_mixed = "bf16" if supports_bf16 else "fp16"
     common = {
-        "family": family,
+        "spec": spec,
+        "mem": mem,
         "supports_bf16": supports_bf16,
         "attn_mode": attn_mode,
         "base_mixed": base_mixed,
@@ -481,7 +412,7 @@ def _build_candidate_templates(
     templates: list[dict[str, Any]] = []
 
     no_ckpt_peak, _, _ = _estimate_candidate_metrics(
-        family=family,
+        mem=mem,
         quant_mode="bf16",
         num_blocks=num_blocks,
         blocks_to_swap=0,
@@ -516,8 +447,8 @@ def _build_candidate_templates(
         notes=["原生全权重量精度，兼容全部适配器与常规微调。"],
     ))
     templates.extend(_build_runtime_quant_templates(
-        family=family,
         spec=spec,
+        mem=mem,
         supports_bf16=supports_bf16,
         include_experimental=include_experimental,
         prefer_eager=prefer_eager,
@@ -525,7 +456,7 @@ def _build_candidate_templates(
     ))
     if include_prequantized and supports_bf16:
         templates.extend(_build_prequantized_templates(
-            family=family, spec=spec, include_experimental=include_experimental, common=common,
+            spec=spec, include_experimental=include_experimental, common=common,
         ))
     return templates
 
@@ -533,7 +464,7 @@ def _build_candidate_templates(
 def _validate_candidate_legality(
     candidate: dict[str, Any],
     *,
-    family: str,
+    spec: ModelFamilySpec,
     sm_tuple: tuple[int, int],
     unverified_policy: str,
     base_config: Mapping[str, Any] | None,
@@ -543,8 +474,9 @@ def _validate_candidate_legality(
     merged.setdefault("use_vae_cache", True)
     merged.setdefault("use_text_cache", True)
     if (
-        family == "qwen_image_2_1"
-        and str(merged.get("qwen_image_2_1_task", "t2i") or "t2i").strip().lower() == "edit"
+        spec.training_task_key is not None
+        and "edit" in spec.supported_tasks
+        and str(merged.get(spec.training_task_key, "t2i") or "t2i").strip().lower() == "edit"
         and not merged.get("dataset_config")
         and not merged.get("datasets")
     ):
@@ -566,11 +498,11 @@ def _validate_candidate_legality(
 
     prequant = candidate["prequantized_format"]
     if prequant == "main-mlp-nf4-v1":
-        errors = mixed_nf4_training_errors(family, merged, allow_compile=False)
+        errors = mixed_nf4_training_errors(spec.name, merged, allow_compile=False)
         if errors:
             return None, "; ".join(errors)
     elif prequant and prequant.startswith("qtip_1mad_v1"):
-        errors = qtip_training_errors(family, merged)
+        errors = qtip_training_errors(spec.name, merged)
         if errors:
             return None, "; ".join(errors)
 
@@ -641,11 +573,12 @@ def _validate_planner_request(
     task: str | None,
     num_blocks: int | None,
     top_k: int,
-) -> tuple[str, Any, float, tuple[int, int], int, str | None]:
+) -> tuple[ModelFamilySpec, VramPlannerCapabilitySpec, float, tuple[int, int], int, str | None]:
     canonical_family = normalize_registered_family(
         model_family, source="vram_planner model_family", allow_aliases=True
     )
-    if canonical_family not in _FAMILY_MEMORY_MODELS:
+    spec = get_model_family_spec(canonical_family)
+    if spec.vram_planner is None:
         raise ValueError(f"no VRAM budget model registered for {canonical_family!r}")
     if isinstance(vram_gib, bool) or not math.isfinite(float(vram_gib)) or float(vram_gib) <= 0:
         raise ValueError(f"vram_gib must be a positive finite number; got {vram_gib!r}")
@@ -660,17 +593,16 @@ def _validate_planner_request(
 
     sm_tuple = parse_sm_capability(sm)
     block_count = resolve_family_block_count(canonical_family, num_blocks)
-    spec = get_model_family_spec(canonical_family)
     normalized_task = str(task).strip().lower() if task is not None else None
-    if canonical_family == "qwen_image_2_1":
+    if spec.training_task_key is not None:
         normalized_task = normalized_task or "t2i"
         if normalized_task not in spec.supported_tasks:
             raise ValueError(
-                f"invalid task {normalized_task!r} for qwen_image_2_1; expected {sorted(spec.supported_tasks)}"
+                f"invalid task {normalized_task!r} for {canonical_family}; expected {sorted(spec.supported_tasks)}"
             )
     elif normalized_task is not None and normalized_task not in spec.supported_tasks:
         raise ValueError(f"task={normalized_task!r} is not supported for {canonical_family}")
-    return canonical_family, spec, float(vram_gib), sm_tuple, block_count, normalized_task
+    return spec, spec.vram_planner, float(vram_gib), sm_tuple, block_count, normalized_task
 
 
 def plan_vram_profiles(
@@ -693,7 +625,7 @@ def plan_vram_profiles(
     base_config: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Recommend legality-checked Top-K VRAM profiles across all five model families."""
-    canonical_family, spec, vram_val, sm_tuple, block_count, normalized_task = _validate_planner_request(
+    spec, mem, vram_val, sm_tuple, block_count, normalized_task = _validate_planner_request(
         model_family=model_family,
         vram_gib=vram_gib,
         sm=sm,
@@ -709,8 +641,8 @@ def plan_vram_profiles(
     usable_vram_gib = max(0.5, round(vram_val - reserve_gib, 2))
 
     templates = _build_candidate_templates(
-        family=canonical_family,
-        sm_tuple=sm_tuple,
+        spec=spec,
+        mem=mem,
         supports_bf16=supports_bf16,
         usable_vram_gib=usable_vram_gib,
         num_blocks=block_count,
@@ -728,7 +660,7 @@ def plan_vram_profiles(
     for candidate in templates:
         valid, reason = _validate_candidate_legality(
             candidate,
-            family=canonical_family,
+            spec=spec,
             sm_tuple=sm_tuple,
             unverified_policy=unverified_policy,
             base_config=base_config,
@@ -740,10 +672,10 @@ def plan_vram_profiles(
 
     recommendations = _select_diverse_top_k(legal, int(top_k))
     return {
-        "model_family": canonical_family,
+        "model_family": spec.name,
         "display_name": spec.display_name,
         "num_blocks": block_count,
-        "max_swappable_blocks": max(0, block_count - 2),
+        "max_swappable_blocks": spec.topology.swap_limit_for(block_count),
         "hardware": {
             "vram_gib": round(vram_val, 2),
             "usable_vram_gib": usable_vram_gib,
