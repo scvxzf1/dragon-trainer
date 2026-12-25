@@ -826,9 +826,9 @@ def _worker_fp16_policy(rank, init_path, root):
                 "stage_use_fp32": runtime.stage_module.use_fp32,
                 "policy": runtime.compute_policy.as_dict(),
                 "inputs_meta": [str(meta.dtype) for meta in runtime.stage.inputs_meta],
-                # torch stores the forward output metadata as ``_outputs_meta``
+                # PipelineStage exposes the forward output metadata publicly.
                 "outputs_meta": [
-                    str(meta.dtype) for meta in runtime.stage._outputs_meta
+                    str(meta.dtype) for meta in runtime.stage.get_outputs_meta()
                 ],
                 "prediction_dtype": None if prediction is None else str(prediction.dtype),
                 "prediction_finite": (
