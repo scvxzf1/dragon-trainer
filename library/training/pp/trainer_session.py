@@ -46,7 +46,9 @@ import torch.distributed as dist
 
 from library.training.pp.errors import (
     CODE_BACKEND_MULTIBACKEND_REQUIRED,
+    CODE_CHECKPOINT_INCOMPLETE,
     CODE_CONFIG_INVALID,
+    CODE_GRAD_SCALER_MISSING,
     CODE_RESUME_NO_WORK,
     CODE_STAGE_CONTRACT,
     CODE_WORLD_SIZE_MISMATCH,
@@ -536,6 +538,14 @@ def pp_train_step(runtime, inputs, counters: PpLoopCounters, *, scheduler=None) 
         )
     precision_observe("pp_optimizer", counters)
     outcome = runtime.optimizer_step()
+    # Check the shared scale on every stage, including ranks without losses.
+    # GradScaler backoff can legitimately take this step's scale below one.
+    scale = outcome.scale
+    if not math.isfinite(scale) or scale <= 0:
+        raise PipelineParallelError(
+            CODE_GRAD_SCALER_MISSING,
+            f"fp16 scale must be finite and positive, got {scale!r}",
+        )
     counters.global_step += 1
     counters.skipped += 1 if outcome.skipped else 0
     precision_observe("pp_optimizer", counters, outcome)
@@ -561,7 +571,7 @@ def pp_train_step(runtime, inputs, counters: PpLoopCounters, *, scheduler=None) 
             # MSE bit-equal, while losses[-1] alone reads ~0.5x low at m=2.
             values = [
                 float(value if not torch.is_tensor(value)
-                      else value.detach().float()) / max(outcome.scale, 1.0)
+                      else value.detach().float()) / scale
                 for value in losses
             ]
             counters.last_loss = float(sum(values))
@@ -594,6 +604,40 @@ def _bundle_root(args, run_id: str, step: int):
     return os.path.join(str(args.output_dir), "pp_runs", f"{run_id}-step{int(step)}")
 
 
+def _should_skip_pp_bundle(root: str, *, allow_existing: bool, group) -> bool:
+    """Agree before any rank returns or enters the checkpoint save protocol."""
+
+    from library.training.pp.checkpoint_artifacts import manifest_path, stage_path
+    from library.training.pp.trainer_resume import trainer_state_path
+
+    distributed = dist.is_available() and dist.is_initialized()
+    world_size = dist.get_world_size(group) if distributed else 2
+    decision = "save"
+    try:
+        if allow_existing and Path(root).exists():
+            # The manifest is published before the per-rank trainer payloads.
+            required = [manifest_path(root)]
+            for rank in range(world_size):
+                required.extend((stage_path(root, rank), trainer_state_path(root, rank)))
+            missing = [path.name for path in required if not path.is_file()]
+            decision = f"missing {', '.join(missing)}" if missing else "skip"
+    except OSError as exc:
+        decision = f"cannot inspect bundle: {exc}"
+
+    decisions = [decision]
+    if distributed:
+        decisions = [None] * world_size
+        dist.all_gather_object(decisions, decision, group=group)
+    if all(item == "skip" for item in decisions):
+        return True
+    if all(item == "save" for item in decisions):
+        return False
+    raise PipelineParallelError(
+        CODE_CHECKPOINT_INCOMPLETE,
+        f"incomplete PP bundle or inconsistent rank views at {root}: {decisions}",
+    )
+
+
 def save_pp_bundle(args, runtime, *, counters: PpLoopCounters, scheduler, run_id: str, accelerator, family: str = "moss_image", allow_existing: bool = True) -> str:
     """Save the negotiated PP bundle + trainer-level state; never overwrite."""
 
@@ -604,26 +648,17 @@ def save_pp_bundle(args, runtime, *, counters: PpLoopCounters, scheduler, run_id
     )
 
     root = _bundle_root(args, run_id, counters.global_step)
-    marker = Path(root) / "pp_checkpoint.json"
-    if allow_existing and marker.is_file():
-        # Same-step periodic + end-of-run double save: the bundle at this step
-        # already exists and was created by this run; skipping is idempotent,
-        # while a *new* root still refuses to overwrite anything.
+    group = getattr(runtime, "process_group", None) or getattr(runtime, "_group", None)
+    # The decision gather synchronizes both stages before rank 0 creates
+    # the new run root (including its parents) in save_distributed_checkpoint.
+    if _should_skip_pp_bundle(root, allow_existing=allow_existing, group=group):
         logger.info("PP bundle for step %s already exists at %s; skipping", counters.global_step, root)
         return str(root)
-    # Under 1F1B the trailing rank finishes B(mb1) as soon as it has sent the
-    # boundary gradient, then walks straight into this save while the leading
-    # rank is still back-propagating its own layers (~1.5 s here).  Without a
-    # rendezvous the trailing rank can reach the run-root creation and the stage
-    # writes before the leading rank has even finished the step.
-    group = getattr(runtime, "process_group", None) or getattr(runtime, "_group", None)
-    if dist.is_available() and dist.is_initialized():
-        Path(root).parent.mkdir(parents=True, exist_ok=True)
-        dist.barrier(group=group)
     result = save_distributed_checkpoint(
         root, runtime,
         step=int(counters.global_step),
         identity=run_identity(run_id, args),
+        group=group,
     )
     payload = capture_trainer_payload(
         rank=runtime.layout.stage_index,
@@ -636,7 +671,7 @@ def save_pp_bundle(args, runtime, *, counters: PpLoopCounters, scheduler, run_id
         lr_scheduler=scheduler,
         seed=getattr(args, "seed", None),
     )
-    save_trainer_resume(root, rank=runtime.layout.stage_index, payload=payload)
+    save_trainer_resume(root, rank=runtime.layout.stage_index, payload=payload, group=group)
     # Every rank must have its stage file and trainer payload on disk before the
     # completeness check / LATEST.json pointer makes the bundle look finished.
     if dist.is_available() and dist.is_initialized():
