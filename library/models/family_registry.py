@@ -43,6 +43,9 @@ class TextCacheSpec:
     suffix: str
     schema: str
     hidden_width: int | None = None
+    quantization_variants: tuple[str, ...] = ()
+    supports_pe_cache: bool = False
+    supports_uncond_te: bool = False
 
     def metadata(self, family: str) -> dict[str, str]:
         return {
@@ -132,6 +135,8 @@ MODEL_FAMILY_REGISTRY: dict[str, ModelFamilySpec] = {
         text_cache=TextCacheSpec(
             suffix="_anima_te.safetensors",
             schema="anima_te_v1",
+            supports_pe_cache=True,
+            supports_uncond_te=True,
         ),
         supported_network_specs=None,
         supports_method_adapters=True,
@@ -158,6 +163,7 @@ MODEL_FAMILY_REGISTRY: dict[str, ModelFamilySpec] = {
             supports_energy_eq=True,
             has_vendored_channel_stats=True,
             energy_eq_requires_target_containers=False,
+            supports_selective_nf4_policy=True,
         ),
         attention=AttentionCapabilitySpec(
             canonical_modes=frozenset(
@@ -266,6 +272,8 @@ MODEL_FAMILY_REGISTRY: dict[str, ModelFamilySpec] = {
             aqlora_allowed_scopes=frozenset({"main-blocks", "all-linear", "main-mlp"}),
             aqlora_default_scope="main-blocks",
             supports_energy_eq=True,
+            supports_auto_swap_ram_preference=True,
+            supports_dynamic_auto_swap=True,
         ),
         attention=AttentionCapabilitySpec(
             canonical_modes=frozenset({"torch", "flash"}),
@@ -494,6 +502,7 @@ MODEL_FAMILY_REGISTRY: dict[str, ModelFamilySpec] = {
             suffix="_moss_image_te_nf4.safetensors",
             schema="moss_image_te_v2",
             hidden_width=4096,
+            quantization_variants=("nf4", "bf16", "auto", "w4a8"),
         ),
         supported_network_specs=frozenset({"lora"}),
         supports_method_adapters=False,
@@ -630,6 +639,14 @@ def _build_ui_constraints(spec: ModelFamilySpec) -> dict[str, object]:
         "supports_stage_block_swap": bool(
             spec.pipeline_parallel and spec.pipeline_parallel.supports_stage_block_swap
         ),
+        "supports_auto_swap_ram_preference": (
+            spec.topology.supports_auto_swap_ram_preference
+        ),
+        "supports_dynamic_auto_swap": spec.topology.supports_dynamic_auto_swap,
+        "supports_quantized_text_cache": bool(spec.text_cache.quantization_variants),
+        "text_cache_quantization_variants": list(spec.text_cache.quantization_variants),
+        "supports_edit_task": "edit" in spec.supported_tasks,
+        "supported_preview_samplers": sorted(spec.supported_inference_samplers),
     }
 
 

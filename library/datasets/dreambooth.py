@@ -436,7 +436,9 @@ class DreamBoothDataset(BaseDataset):
                     subset, "cache_dir", None
                 )
                 te_suffix = subset.text_cache_suffix
-                if subset.model_family == "moss_image":
+                from library.models.family_registry import get_model_family_spec
+
+                if get_model_family_spec(subset.model_family).text_cache.quantization_variants:
                     from library.strategies.text import TextEncoderOutputsCachingStrategy
                     from library.io.cache_names import text_cache_suffix
 

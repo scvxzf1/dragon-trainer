@@ -21,6 +21,20 @@ DTYPES = {'bfloat16': 'BF16', 'float32': 'F32', 'int64': 'I64', 'int32': 'I32',
           'int16': 'I16', 'int8': 'I8', 'uint8': 'U8', 'bool': 'BOOL', 'float64': 'F64'}
 
 
+def _family_allows_all_linear(family: str) -> bool:
+    from library.models.family_registry import MODEL_FAMILY_REGISTRY
+
+    spec = MODEL_FAMILY_REGISTRY.get(family)
+    return bool(spec is not None and spec.topology.supports_all_linear_nf4)
+
+
+def _family_allows_selective_nf4(family: str) -> bool:
+    from library.models.family_registry import MODEL_FAMILY_REGISTRY
+
+    spec = MODEL_FAMILY_REGISTRY.get(family)
+    return bool(spec is not None and spec.topology.supports_selective_nf4_policy)
+
+
 def _validate_manifest(m, family):
     fields = {'version', 'family', 'policy', 'compute_dtype', 'blocksize', 'double_quant',
               'modules', 'source_tensors', 'source_sha256', 'bitsandbytes_version'}
@@ -33,8 +47,8 @@ def _validate_manifest(m, family):
     if (type(m['version']) is not int or m['version'] != 1 or m['family'] not in FAMILIES
             or (family is not None and m['family'] != family)
             or m['policy'] not in (POLICY, ANIMA_SELECTIVE_POLICY, ALL_LINEAR_POLICY, AQLORA_POLICY)
-            or (m['policy'] == ALL_LINEAR_POLICY and m['family'] != 'qwen_image_2_1')
-            or (m['policy'] == ANIMA_SELECTIVE_POLICY and m['family'] != 'anima')
+            or (m['policy'] == ALL_LINEAR_POLICY and not _family_allows_all_linear(m['family']))
+            or (m['policy'] == ANIMA_SELECTIVE_POLICY and not _family_allows_selective_nf4(m['family']))
             or (m['policy'] != AQLORA_POLICY and 'aqlora' in m)
             or (m['policy'] == AQLORA_POLICY and 'aqlora' not in m)
             or m['compute_dtype'] != 'bfloat16' or type(m['blocksize']) is not int

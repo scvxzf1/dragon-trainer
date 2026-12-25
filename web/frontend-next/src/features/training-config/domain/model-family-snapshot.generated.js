@@ -106,7 +106,17 @@ export const FALLBACK_MODEL_FAMILIES = Object.freeze([
         "torch",
         "xformers"
       ],
-      "supports_stage_block_swap": false
+      "supports_stage_block_swap": false,
+      "supports_auto_swap_ram_preference": false,
+      "supports_dynamic_auto_swap": false,
+      "supports_quantized_text_cache": false,
+      "text_cache_quantization_variants": [],
+      "supports_edit_task": false,
+      "supported_preview_samplers": [
+        "er_sde",
+        "euler",
+        "lcm"
+      ]
     },
     "pipeline_parallel": {
       "configurable": true,
@@ -223,7 +233,15 @@ export const FALLBACK_MODEL_FAMILIES = Object.freeze([
         "sdpa",
         "torch"
       ],
-      "supports_stage_block_swap": true
+      "supports_stage_block_swap": true,
+      "supports_auto_swap_ram_preference": true,
+      "supports_dynamic_auto_swap": true,
+      "supports_quantized_text_cache": false,
+      "text_cache_quantization_variants": [],
+      "supports_edit_task": false,
+      "supported_preview_samplers": [
+        "euler"
+      ]
     },
     "pipeline_parallel": {
       "configurable": true,
@@ -330,7 +348,15 @@ export const FALLBACK_MODEL_FAMILIES = Object.freeze([
         "sdpa",
         "torch"
       ],
-      "supports_stage_block_swap": false
+      "supports_stage_block_swap": false,
+      "supports_auto_swap_ram_preference": false,
+      "supports_dynamic_auto_swap": false,
+      "supports_quantized_text_cache": false,
+      "text_cache_quantization_variants": [],
+      "supports_edit_task": false,
+      "supported_preview_samplers": [
+        "euler"
+      ]
     },
     "pipeline_parallel": {
       "configurable": true,
@@ -448,7 +474,15 @@ export const FALLBACK_MODEL_FAMILIES = Object.freeze([
         "sdpa",
         "torch"
       ],
-      "supports_stage_block_swap": false
+      "supports_stage_block_swap": false,
+      "supports_auto_swap_ram_preference": false,
+      "supports_dynamic_auto_swap": false,
+      "supports_quantized_text_cache": false,
+      "text_cache_quantization_variants": [],
+      "supports_edit_task": true,
+      "supported_preview_samplers": [
+        "euler"
+      ]
     },
     "pipeline_parallel": null
   },
@@ -529,7 +563,20 @@ export const FALLBACK_MODEL_FAMILIES = Object.freeze([
         "sdpa",
         "torch"
       ],
-      "supports_stage_block_swap": false
+      "supports_stage_block_swap": false,
+      "supports_auto_swap_ram_preference": false,
+      "supports_dynamic_auto_swap": false,
+      "supports_quantized_text_cache": true,
+      "text_cache_quantization_variants": [
+        "nf4",
+        "bf16",
+        "auto",
+        "w4a8"
+      ],
+      "supports_edit_task": false,
+      "supported_preview_samplers": [
+        "euler"
+      ]
     },
     "pipeline_parallel": {
       "configurable": true,

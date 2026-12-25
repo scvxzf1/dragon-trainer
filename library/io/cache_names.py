@@ -131,19 +131,25 @@ def count_preprocess_caches(
 
 
 def text_cache_suffix(model_family: str, strategy=None, *, moss_te_quantization="nf4") -> str:
-    """Use the active MOSS precision identity; retain other families' names."""
-    from library.models.family_registry import normalize_registered_family
+    """Use the active quantized text-cache identity; retain other families' names."""
+    from library.models.family_registry import get_model_family_spec, normalize_registered_family
 
     family = normalize_registered_family(model_family, allow_aliases=True)
-    if family == "moss_image":
-        from library.models.moss_image.cache_policy import MOSS_CACHE_QUANTIZATIONS
-
+    spec = get_model_family_spec(family)
+    variants = spec.text_cache.quantization_variants
+    if variants:
         if strategy is not None and getattr(strategy, "MODEL_FAMILY", None) == family:
             return strategy.cache_suffix
-        if moss_te_quantization not in MOSS_CACHE_QUANTIZATIONS:
-            raise ValueError("moss_te_quantization must be 'nf4', 'bf16', 'auto', or 'w4a8'")
-        return f"_moss_image_te_{moss_te_quantization}.safetensors"
-    return family_cache_suffixes(family)[1]
+        if moss_te_quantization not in variants:
+            allowed = ", ".join(repr(item) for item in variants)
+            raise ValueError(f"moss_te_quantization must be one of {allowed}")
+        base = spec.text_cache.suffix
+        for variant in variants:
+            token = f"_{variant}.safetensors"
+            if base.endswith(token):
+                return f"{base[:-len(token)]}_{moss_te_quantization}.safetensors"
+        raise ValueError(f"Cannot derive quantized cache suffix from {base!r}")
+    return spec.text_cache.suffix
 
 
 def family_cache_suffixes(
@@ -157,7 +163,7 @@ def family_cache_suffixes(
     family = normalize_registered_family(model_family, allow_aliases=True)
     spec = get_model_family_spec(family)
     suffix = spec.text_cache.suffix
-    if family == "moss_image":
+    if spec.text_cache.quantization_variants:
         suffix = text_cache_suffix(
             family, text_cache_strategy, moss_te_quantization=moss_te_quantization,
         )

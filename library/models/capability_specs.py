@@ -27,6 +27,9 @@ class TopologyCapabilitySpec:
     supports_energy_eq: bool = False
     has_vendored_channel_stats: bool = False
     energy_eq_requires_target_containers: bool = True
+    supports_auto_swap_ram_preference: bool = False
+    supports_dynamic_auto_swap: bool = False
+    supports_selective_nf4_policy: bool = False
 
     @property
     def max_blocks_to_swap(self) -> int:

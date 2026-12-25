@@ -5,8 +5,22 @@ from typing import Any
 from library.training.pp.krea2_batch import batch_divisibility_message
 
 
+def _uses_stage_block_swap_pp(cfg: dict[str, Any]) -> bool:
+    from library.models.family_registry import get_model_family_spec, normalize_registered_family
+
+    raw = str(cfg.get("model_family", "") or "").strip()
+    if not raw:
+        return False
+    try:
+        family = normalize_registered_family(raw, allow_aliases=True)
+    except ValueError:
+        return False
+    pp = get_model_family_spec(family).pipeline_parallel
+    return bool(pp is not None and pp.supports_stage_block_swap)
+
+
 def krea2_batch_checks(cfg: dict[str, Any]) -> list[dict[str, str]]:
-    if str(cfg.get("model_family", "")).lower() not in {"krea2", "krea2_raw"}:
+    if not _uses_stage_block_swap_pp(cfg):
         return []
     # WebUI materializes its dataset with prefer_train_batch_size=True.
     # Check that batch, rather than the source blueprint's overridden value.
@@ -37,7 +51,7 @@ def cached_runtime_vae_is_unused(
 
     if (
         not runtime_file or dataset_count < 1
-        or str(cfg.get("model_family", "")).lower() not in {"krea2", "krea2_raw"}
+        or not _uses_stage_block_swap_pp(cfg)
         or not enabled(cfg.get("pipeline_parallel"))
         or not enabled(cfg.get("cache_latents", cfg.get("use_vae_cache")))
         or not enabled(cfg.get("cache_text_encoder_outputs", cfg.get("use_text_cache")))

@@ -11,7 +11,11 @@ import struct
 from typing import Any
 import zipfile
 
-from library.models.family_registry import normalize_registered_family
+from library.models.family_registry import (
+    MODEL_FAMILY_REGISTRY,
+    get_model_family_spec,
+    normalize_registered_family,
+)
 from library.models.moss_image.cache_policy import MOSS_CACHE_QUANTIZATIONS
 
 IMAGE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff", ".avif"})
@@ -19,27 +23,60 @@ CLEANABLE_STATUSES = frozenset({"schema_drifted", "foreign_family", "orphan_no_i
 ALL_STATUSES = ("valid_active", "schema_drifted", "foreign_family", "orphan_no_image")
 _MAX_SAFETENSORS_HEADER_BYTES = 64 * 1024 * 1024
 
-_LATENT_PATTERN = re.compile(
-    r"^(?P<stem>.+?)_(?P<w>\d+)x(?P<h>\d+)_(?P<tag>anima|z_image|qwen_image_2_1|moss_image)\.npz$"
+
+def _latent_tag_from_suffix(suffix: str) -> str:
+    return suffix.removeprefix("_").removesuffix(".npz")
+
+
+def _build_cache_patterns():
+    latent_owners: dict[str, list[str]] = {}
+    text_patterns: list[tuple[re.Pattern[str], str, tuple[str, ...], str | None]] = []
+    pe_owner: str | None = None
+    uncond_owner: str | None = None
+    for name, spec in MODEL_FAMILY_REGISTRY.items():
+        tag = _latent_tag_from_suffix(spec.latent_space.cache_suffix)
+        latent_owners.setdefault(tag, []).append(name)
+        if spec.text_cache.supports_pe_cache and pe_owner is None:
+            pe_owner = name
+        if spec.text_cache.supports_uncond_te and uncond_owner is None:
+            uncond_owner = name
+        suffix = spec.text_cache.suffix
+        variants = spec.text_cache.quantization_variants
+        if variants:
+            stem_prefix = suffix
+            for variant in variants:
+                token = f"_{variant}.safetensors"
+                if suffix.endswith(token):
+                    stem_prefix = suffix[: -len(token)]
+                    break
+            alt = "|".join(re.escape(v) for v in variants)
+            regex = re.compile(rf"^(?P<stem>.+){re.escape(stem_prefix)}_(?P<quant>{alt})\.safetensors$")
+        else:
+            regex = re.compile(rf"^(?P<stem>.+){re.escape(suffix)}$")
+        text_patterns.append((regex, name, (name,), None))
+
+    tags_alt = "|".join(re.escape(tag) for tag in latent_owners)
+    latent_pattern = re.compile(rf"^(?P<stem>.+?)_(?P<w>\d+)x(?P<h>\d+)_(?P<tag>{tags_alt})\.npz$")
+    owner_map = {tag: tuple(owners) for tag, owners in latent_owners.items()}
+    return latent_pattern, owner_map, tuple(text_patterns), pe_owner, uncond_owner
+
+
+_LATENT_PATTERN, _LATENT_OWNERS, _TEXT_PATTERNS, _PE_OWNER, _UNCOND_OWNER = _build_cache_patterns()
+_PE_PATTERN = (
+    re.compile(rf"^(?P<stem>.+)_{re.escape(_PE_OWNER)}_pe(?:_[a-zA-Z0-9_-]+)?\.safetensors$")
+    if _PE_OWNER
+    else None
 )
-_TEXT_PATTERNS: tuple[tuple[re.Pattern[str], str, tuple[str, ...], str | None], ...] = (
-    (re.compile(r"^(?P<stem>.+)_anima_te\.safetensors$"), "anima", ("anima",), None),
-    (re.compile(r"^(?P<stem>.+)_krea2_te\.safetensors$"), "krea2_raw", ("krea2_raw",), None),
-    (re.compile(r"^(?P<stem>.+)_z_image_te\.safetensors$"), "z_image", ("z_image",), None),
-    (re.compile(r"^(?P<stem>.+)_qwen_image_2_1_te\.safetensors$"), "qwen_image_2_1", ("qwen_image_2_1",), None),
-    (re.compile(r"^(?P<stem>.+)_moss_image_te_(?P<quant>nf4|bf16|auto|w4a8)\.safetensors$"), "moss_image", ("moss_image",), None),
-)
-_PE_PATTERN = re.compile(r"^(?P<stem>.+)_anima_pe(?:_[a-zA-Z0-9_-]+)?\.safetensors$")
-_UNCOND_TE_FILENAME = "_anima_uncond_te.safetensors"
+_UNCOND_TE_FILENAME = f"_{_UNCOND_OWNER}_uncond_te.safetensors" if _UNCOND_OWNER else None
 
 
 def classify_sidecar_filename(name: str) -> dict[str, Any] | None:
     """Classify a known preprocess cache sidecar filename; return None for non-cache files."""
-    if name == _UNCOND_TE_FILENAME:
+    if _UNCOND_TE_FILENAME is not None and _UNCOND_OWNER is not None and name == _UNCOND_TE_FILENAME:
         return {
             "kind": "te",
-            "primary_family": "anima",
-            "owner_families": ("anima",),
+            "primary_family": _UNCOND_OWNER,
+            "owner_families": (_UNCOND_OWNER,),
             "stem": None,
             "is_global": True,
             "resolution": None,
@@ -49,10 +86,10 @@ def classify_sidecar_filename(name: str) -> dict[str, Any] | None:
     latent_match = _LATENT_PATTERN.match(name)
     if latent_match:
         tag = latent_match.group("tag")
-        owners = ("anima", "krea2_raw") if tag == "anima" else (tag,)
+        owners = _LATENT_OWNERS.get(tag, (tag,))
         return {
             "kind": "latents",
-            "primary_family": tag,
+            "primary_family": owners[0],
             "owner_families": owners,
             "stem": latent_match.group("stem"),
             "is_global": False,
@@ -74,17 +111,18 @@ def classify_sidecar_filename(name: str) -> dict[str, Any] | None:
                 "moss_quant": moss_quant,
             }
 
-    pe_match = _PE_PATTERN.match(name)
-    if pe_match:
-        return {
-            "kind": "pe",
-            "primary_family": "anima",
-            "owner_families": ("anima",),
-            "stem": pe_match.group("stem"),
-            "is_global": False,
-            "resolution": None,
-            "moss_quant": None,
-        }
+    if _PE_PATTERN is not None and _PE_OWNER is not None:
+        pe_match = _PE_PATTERN.match(name)
+        if pe_match:
+            return {
+                "kind": "pe",
+                "primary_family": _PE_OWNER,
+                "owner_families": (_PE_OWNER,),
+                "stem": pe_match.group("stem"),
+                "is_global": False,
+                "resolution": None,
+                "moss_quant": None,
+            }
     return None
 
 
@@ -182,7 +220,7 @@ def _evaluate_sidecar(
     if meta_err is not None:
         return "schema_drifted", meta_err
 
-    if active_family == "moss_image" and info["kind"] == "te":
+    if info["kind"] == "te" and get_model_family_spec(active_family).text_cache.quantization_variants:
         if info["moss_quant"] != moss_te_quantization:
             return "schema_drifted", f"moss_quant_mismatch_{info['moss_quant']}_expected_{moss_te_quantization}"
         meta_quant = (meta or {}).get("quantization")

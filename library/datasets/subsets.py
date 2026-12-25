@@ -444,7 +444,9 @@ class DreamBoothSubset(BaseSubset):
         self.cond_cache_dir = cond_cache_dir
         self.text_cache_dir = text_cache_dir
         self.reference_image_dir = str(reference_image_dir or "").strip() or None
-        if self.reference_image_dir and self.model_family == "qwen_image_2_1":
+        from library.models.family_registry import get_model_family_spec
+
+        if self.reference_image_dir and "edit" in get_model_family_spec(self.model_family).supported_tasks:
             from library.datasets.qwen_image_edit import EDIT_TEXT_CACHE_SUFFIX
 
             self.text_cache_suffix = EDIT_TEXT_CACHE_SUFFIX

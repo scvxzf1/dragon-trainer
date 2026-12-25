@@ -83,13 +83,16 @@ def configuration_errors(config, *, world_size: int = 1) -> list[str]:
     except ValueError as exc:
         errors.append(str(exc))
         family = None
-    if preference == "ram" and family != "krea2_raw":
+    from library.models.family_registry import get_model_family_spec
+
+    topo = get_model_family_spec(family).topology if family is not None else None
+    if preference == "ram" and (topo is None or not topo.supports_auto_swap_ram_preference):
         errors.append("AUTO RAM preference currently supports Krea-2 only")
     mode = get("auto_block_swap_mode", "startup")
     if mode not in ("startup", "dynamic"):
         errors.append("auto_block_swap_mode must be startup or dynamic")
     if mode == "dynamic":
-        if family != "krea2_raw":
+        if topo is None or not topo.supports_dynamic_auto_swap:
             errors.append("Dynamic AUTO currently supports Krea-2 only")
         if (
             parse_bool(get("torch_compile", False))
