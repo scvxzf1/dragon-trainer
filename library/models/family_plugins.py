@@ -166,6 +166,7 @@ _CAPABILITY_METHODS = {
     "inference": ("build_inference_runner",),
     "preview": ("decode_preview_samples", "decode_pending_samples"),
     "qwen_preview_text": ("cache_preview_text",),
+    "training": ("load_text_encoder", "load_vae", "default_lora_target_kwargs"),
 }
 _DEFAULT_CAPABILITIES = ("cache", "flow", "inference", "preview")
 

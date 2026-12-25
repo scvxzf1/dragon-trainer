@@ -148,5 +148,18 @@ class Krea2Plugin:
             require_cache_identity=bool(getattr(args, "require_cache_identity", False)),
         )
 
+    def load_text_encoder(self, args, weight_dtype):
+        from library.training.model_loading import _load_krea2_text_encoder
+
+        return _load_krea2_text_encoder(args, weight_dtype)
+
+    def load_vae(self, args, weight_dtype):
+        from library.training.model_loading import _load_qwen_vae
+
+        return _load_qwen_vae(args, weight_dtype)
+
+    def default_lora_target_kwargs(self):
+        return None
+
 
 PLUGIN = Krea2Plugin()

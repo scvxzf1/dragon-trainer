@@ -177,18 +177,10 @@ def load_target_model(trainer, args, weight_dtype, accelerator, load_qwen3=True,
     # when every text-encoder output is already cached and no live encoding
     # (sampling / TE training / cache disabled) needs it.
     if load_qwen3:
-        loader = dispatch_model_family(
-            family,
-            operation="training text-encoder loading",
-            handlers={
-                "anima": _load_anima_text_encoder,
-                "krea2_raw": _load_krea2_text_encoder,
-                "z_image": _load_z_image_text_encoder,
-                "qwen_image_2_1": _load_qwen_image_2_1_text_encoder,
-                "moss_image": _load_moss_text_encoder,
-            },
-        )
-        qwen3_text_encoder = loader(args, weight_dtype)
+        from library.models.family_plugins import get_family_plugin
+
+        plugin = get_family_plugin(family, capability="training")
+        qwen3_text_encoder = plugin.load_text_encoder(args, weight_dtype)
         qwen3_text_encoder.eval()
     else:
         logger.info(
@@ -196,22 +188,14 @@ def load_target_model(trainer, args, weight_dtype, accelerator, load_qwen3=True,
         )
         qwen3_text_encoder = None
 
-    # Load VAE. Shared across families (same AutoencoderKLQwenImage).
+    # Load VAE. Dispatched through the family's ``training`` plugin capability.
     if load_vae:
+        from library.models.family_plugins import get_family_plugin
+
         spec = get_model_family_spec(family)
         logger.info("Loading %s VAE...", spec.display_name)
-        loader = dispatch_model_family(
-            family,
-            operation="training VAE loading",
-            handlers={
-                "anima": _load_qwen_vae,
-                "krea2_raw": _load_qwen_vae,
-                "z_image": _load_z_image_vae,
-                "qwen_image_2_1": _load_qwen_image_2_1_vae,
-                "moss_image": _load_moss_vae,
-            },
-        )
-        vae = loader(args, weight_dtype)
+        plugin = get_family_plugin(family, capability="training")
+        vae = plugin.load_vae(args, weight_dtype)
     else:
         logger.info("Skipping VAE load: all latents cached and no sampling.")
         vae = None

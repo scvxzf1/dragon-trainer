@@ -133,5 +133,20 @@ class MossImagePlugin:
             ),
         )
 
+    def load_text_encoder(self, args, weight_dtype):
+        from library.training.model_loading import _load_moss_text_encoder
+
+        return _load_moss_text_encoder(args, weight_dtype)
+
+    def load_vae(self, args, weight_dtype):
+        from library.training.model_loading import _load_moss_vae
+
+        return _load_moss_vae(args, weight_dtype)
+
+    def default_lora_target_kwargs(self):
+        from library.models.moss_image.lora_targets import moss_image_target_kwargs
+
+        return moss_image_target_kwargs()
+
 
 PLUGIN = MossImagePlugin()
