@@ -223,6 +223,11 @@ To enable paired CMMD² (PE-Core MMD between paired samples), set
 or `validation_split` (fraction). CMMD adds sampling and PE-encoder cost; with
 CMMD disabled, a positive validation split uses FM-MSE instead.
 
+The standard [training loop](../../library/training/loop.py) delegates logging,
+validation and end-of-epoch adapter hooks to
+[loop_reporting.py](../../library/training/loop_reporting.py). A discarded
+accumulation window triggers neither a new step log nor another step validation.
+
 ## Multi-GPU
 
 The standard `train.py` path supports data-parallel adapter training through
@@ -334,9 +339,12 @@ ranks.
 
 Every resumable save — step cadence (`save_every_n_steps`), epoch cadence
 (`save_every_n_epochs`), `checkpointing_epochs` and the end-of-training save —
-goes through `checkpoints.publish_state_with_bundle`. Each rank writes its own
-shard, RNG state, `rank<N>.json` cursor artifact and then reports to the group;
-rank 0 alone renames the directory. Two consequences that are easy to get wrong:
+goes through `publish_state_with_bundle` in
+[checkpoint_resume.py](../../library/training/checkpoint_resume.py).
+[checkpoints.py](../../library/training/checkpoints.py) re-exports this function
+and the resume planner `plan_resume_start`. Each rank writes its own shard,
+RNG state and `multigpu_cursor_rank<N>.json` before reporting to the group.
+Only rank 0 renames the directory.
 
 - The cadence calls must be made by **every** rank. A rank-0-only call leaves the
   other workers outside the first collective of the publish protocol, which is a

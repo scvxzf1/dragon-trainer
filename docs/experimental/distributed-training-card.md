@@ -23,10 +23,8 @@ Next 工作台「设备与性能（resources）」分组、「多卡与分布式
 | 多卡 · 数据并行（DDP） | 每卡一份完整模型副本 | 至少两张卡（checkbox 可多选） |
 | 流水线并行（PP，实验） | 模型按阶段切分（stages=2 / 1F1B） | 模型族已接线（anima / moss_image / krea2_raw）且选择两张卡 |
 
-PP 选项只对已接线模型族启用；其他族按钮置灰并提示
-「模型族 X 尚未接入流水线并行（仅 anima / moss_image / krea2_raw 支持）」。
-未接线族的 `pipeline_parallel` 启动仍被拦截（历史口径不变），已接线族放行，
-常规预检与训练入口使用相同的 admission；已知必败设置在预检中作为 error 阻止启动。
+未接线族的 PP 按钮置灰并提示「模型族 X 尚未接入流水线并行」。若能力目录列出了可用的 PP 运行时且不含当前族，提示还会列出支持的模型族。
+常规预检与训练入口共用准入规则，未接线族和不满足训练条件的配置都会被拦截。
 
 ## GPU 选择与守卫口径
 
@@ -49,7 +47,7 @@ Popover 展开时调用只读诊断端点
 - `checks`（仅 PP 模式，PP 数据集就绪，复用现有 census / cache audit 实现）：
   🔴 多子集桶不一致、🔴 多子集 batch_size 不一致、🔴 latent/TE 缓存缺失；
   🟡 子集目录缺失或桶统计不完整；🔵 单桶/单子集/batch 一致/缓存完整。
-- `wired_families`：PP 已接线族表，卡片据此置灰未接线族的 PP 选项。
+- 卡片优先按诊断返回的非空 `wired_families` 判断 PP 接线状态，当前族须在表中且 `wired=true`。列表缺失或为空时，[ppWiredForFamily](../../web/frontend-next/src/features/training-config/distributedDiagnosis.ts) 才查能力目录，要求 `pipeline_parallel.configurable` 和 `pipeline_parallel.runtime_available` 均为 `true`。
 
 折叠行徽标带 🔴n / 🟡n 计数。诊断永不阻挡启动；真正的拦截仍在
 常规预检和训练入口 admission（`pp_config_invalid`、`pp_trainer_path_unavailable` 等）。

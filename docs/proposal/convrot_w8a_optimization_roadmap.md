@@ -29,7 +29,7 @@ python tasks.py lora ... --base_compute w8a8_convrot
 相关代码：
 
 - `library/runtime/convrot/`（rht / quant / w8a16 / w8a8 / free_base / gemm / fused / prequant / apply）
-- `library/training/bootstrap.py::maybe_apply_convrot_base`
+- `library/training/bootstrap_helpers.py::maybe_apply_convrot_base`
 - 探针：`scripts/experiments/convrot_{equivalence,checkpoint,short_train,mem_speed,step_profile,export_prequant}*.py`
 
 相关文档：
