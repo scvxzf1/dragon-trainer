@@ -543,7 +543,10 @@ async def _response_read(response: Any, size: int) -> bytes:
 async def _read_response_error(response: Any) -> str:
     try:
         raw = await _response_read(response, 2048)
-    except Exception:  # noqa: BLE001
+    except (aiohttp.ClientError, OSError, EOFError) as exc:
+        logger.debug("Could not read download error body (%s)", type(exc).__name__)
+        return ""
+    if not raw:
         return ""
     if isinstance(raw, bytes):
         return " ".join(raw.decode("utf-8", errors="replace").split())[:MAX_ERROR_LENGTH]

@@ -1,13 +1,14 @@
 """Training-loop reporting helpers extracted from ``loop.py``.
 
-The six public compatibility symbols below retain their original function
-bodies. Module-level proxies resolve loop-owned dependencies at call time so
+The six public compatibility symbols retain their original signatures.
+Module-level proxies resolve loop-owned dependencies at call time so
 existing ``monkeypatch.setattr(loop, ...)`` seams remain effective without
 creating an import cycle during independent module import.
 """
 
 from __future__ import annotations
 
+import logging
 import sys
 from typing import TYPE_CHECKING
 
@@ -18,6 +19,7 @@ if TYPE_CHECKING:
 
 
 _LOOP_MODULE_NAME = "library.training.loop"
+logger = logging.getLogger(__name__)
 
 
 class _OneArgDependency:
@@ -118,11 +120,8 @@ StepCtx = _StepContextDependency("StepCtx")
 def _cuda_memory_logs(device) -> dict[str, float]:
     try:
         torch_device = torch.device(device)
-    except Exception:
-        return {}
-    if torch_device.type != "cuda" or not torch.cuda.is_available():
-        return {}
-    try:
+        if torch_device.type != "cuda" or not torch.cuda.is_available():
+            return {}
         idx = torch_device.index
         if idx is None:
             idx = torch.cuda.current_device()
@@ -130,7 +129,10 @@ def _cuda_memory_logs(device) -> dict[str, float]:
         reserved = torch.cuda.memory_reserved(idx)
         max_allocated = torch.cuda.max_memory_allocated(idx)
         max_reserved = torch.cuda.max_memory_reserved(idx)
-    except Exception:
+    except torch.cuda.OutOfMemoryError:
+        raise
+    except (OSError, RuntimeError, TypeError, ValueError) as exc:
+        logger.debug("CUDA memory statistics probe failed (%s)", type(exc).__name__)
         return {}
     gib = float(1024**3)
     return {
