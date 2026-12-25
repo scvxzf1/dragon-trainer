@@ -7,7 +7,11 @@ from itertools import chain
 from pathlib import Path
 
 from library.env import resolve_model_family
-from library.models.family_registry import MODEL_FAMILY_REGISTRY, get_model_family_spec
+from library.models.family_registry import (
+    MODEL_FAMILY_REGISTRY,
+    dispatch_model_family,
+    get_model_family_spec,
+)
 
 
 class HostLimitReached(RuntimeError):
@@ -20,45 +24,72 @@ def model_swap_limit(block_count: int) -> int:
     return block_count - 2
 
 
+def _unsupported_capacity(path, family: str, spec) -> int:
+    del path, spec
+    raise ValueError(f"Adaptive swap capacity does not support model_family={family!r}")
+
+
+def _anima_capacity(path, family: str, spec) -> int:
+    del family, spec
+    from library.anima.checkpoint import inspect_anima_checkpoint
+
+    if not path:
+        raise ValueError("Anima checkpoint path is required for adaptive retry")
+    return inspect_anima_checkpoint(path).num_blocks
+
+
+def _krea2_capacity(path, family: str, spec) -> int:
+    del family, spec
+    from library.models.krea2_raw.dit import SingleMMDiTConfig
+
+    if not path or not Path(path).expanduser().is_file():
+        raise ValueError("Local Krea-2 checkpoint is required for adaptive retry")
+    return SingleMMDiTConfig.krea2_raw().layers
+
+
+def _z_image_capacity(path, family: str, spec) -> int:
+    del family
+    from library.models.z_image.weights import validate_z_image_single_file
+
+    if not path:
+        raise ValueError("Z-Image transformer path is required for adaptive retry")
+    root = Path(path).expanduser()
+    if root.is_file():
+        validate_z_image_single_file(str(root), "transformer")
+        return spec.topology.default_num_blocks
+    config = root / "transformer" / "config.json"
+    if not config.is_file():
+        config = root / "config.json"
+    try:
+        data = json.loads(config.read_text(encoding="utf-8"))
+        return data["n_layers"]
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise ValueError(f"Invalid local Z-Image transformer config: {config}") from exc
+
+
+_PRELOAD_CAPACITY_HANDLERS = {
+    "anima": _anima_capacity,
+    "krea2_raw": _krea2_capacity,
+    "z_image": _z_image_capacity,
+    "qwen_image_2_1": _unsupported_capacity,
+    "moss_image": _unsupported_capacity,
+}
+
+
+def _preload_capacity_handler_for(family: str):
+    return dispatch_model_family(
+        family,
+        operation="adaptive swap capacity preload",
+        handlers=_PRELOAD_CAPACITY_HANDLERS,
+    )
+
+
 def preload_model_capacity(args) -> dict:
     """Read local checkpoint metadata only; fail closed on unknown structure."""
     family = resolve_model_family(args)
     spec = get_model_family_spec(family)
-    if not spec.topology.supports_adaptive_swap_capacity:
-        raise ValueError(f"Adaptive swap capacity does not support model_family={family!r}")
     path = getattr(args, "pretrained_model_name_or_path", None)
-    if family == "anima":
-        from library.anima.checkpoint import inspect_anima_checkpoint
-
-        if not path:
-            raise ValueError("Anima checkpoint path is required for adaptive retry")
-        count = inspect_anima_checkpoint(path).num_blocks
-    elif family == "krea2_raw":
-        from library.models.krea2_raw.dit import SingleMMDiTConfig
-
-        if not path or not Path(path).expanduser().is_file():
-            raise ValueError("Local Krea-2 checkpoint is required for adaptive retry")
-        count = SingleMMDiTConfig.krea2_raw().layers
-    elif family == "z_image":
-        from library.models.z_image.weights import validate_z_image_single_file
-
-        if not path:
-            raise ValueError("Z-Image transformer path is required for adaptive retry")
-        root = Path(path).expanduser()
-        if root.is_file():
-            validate_z_image_single_file(str(root), "transformer")
-            count = spec.topology.default_num_blocks
-        else:
-            config = root / "transformer" / "config.json"
-            if not config.is_file():
-                config = root / "config.json"
-            try:
-                data = json.loads(config.read_text(encoding="utf-8"))
-                count = data["n_layers"]
-            except (OSError, ValueError, KeyError, TypeError) as exc:
-                raise ValueError(f"Invalid local Z-Image transformer config: {config}") from exc
-    else:
-        raise ValueError(f"Adaptive swap capacity does not support model_family={family!r}")
+    count = _preload_capacity_handler_for(family)(path, family, spec)
     return {"model_family": family, "block_count": count,
             "model_limit": model_swap_limit(count)}
 
@@ -76,8 +107,8 @@ def loaded_model_limit(model, family: str) -> int:
 
 def loaded_host_capacity(args, model, expected: dict) -> dict:
     """Only a CPU-resident model permits the incremental host-master budget."""
-    from .probe import model_block_bytes
     from .policy import host_swap_limit
+    from .probe import model_block_bytes
     from .resources import host_memory
 
     family = expected["model_family"]
