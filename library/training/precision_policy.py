@@ -39,8 +39,10 @@ def resolve_mixed_precision(
     base_compute = str(getattr(args, "base_compute", "bf16") or "bf16").strip().lower()
     if base_compute == "nf4":
         from library.env import resolve_model_family
+        from library.models.family_registry import get_model_family_spec
 
-        if resolve_model_family(args) == "krea2_raw":
+        spec = get_model_family_spec(resolve_model_family(args))
+        if spec.vram_planner is not None and spec.vram_planner.supports_sm7x_nf4_dir1:
             logger.info(
                 "Krea-2 base_compute=nf4 requires bf16 compute_dtype; skipping the "
                 "sm<8 bf16->fp16 rewrite. Pass --nf4_dir1 to run the inner GEMM "

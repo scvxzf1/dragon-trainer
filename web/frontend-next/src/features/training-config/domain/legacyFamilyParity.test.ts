@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { availableFieldOptions, fieldAvailability, fieldsForConfig } from "../fieldCatalog";
 import { configFieldDisclosure } from "../domain/config-field-disclosure-rules.js";
+import { FIELD_OPTION_LABELS, FIELD_OPTIONS } from "../domain/labels-options.js";
 import {
   configureModelFamilyCapabilities, FALLBACK_MODEL_FAMILIES, modelFamilyOptionSupported,
 } from "../domain/model-family.js";
@@ -32,6 +33,39 @@ describe("training guard parity", () => {
 });
 
 describe("catalog-driven training fields", () => {
+  it("refreshes model-family options and labels after an online sixth-family registration", () => {
+    const sixth = { name: "sixth_image", display_name: "Sixth Image", aliases: ["sixth_alias"] };
+    const defaultOptions = [...FIELD_OPTIONS.model_family];
+    const defaultLabels = { ...FIELD_OPTION_LABELS.model_family };
+    try {
+      configureModelFamilyCapabilities([...FALLBACK_MODEL_FAMILIES, sixth]);
+      expect(FIELD_OPTIONS.model_family).toEqual([
+        "moss_image", "anima", "krea2_raw", "z_image", "qwen_image_2_1", "sixth_image",
+      ]);
+      expect(Object.keys(FIELD_OPTIONS.model_family)).toEqual(["0", "1", "2", "3", "4", "5"]);
+      expect(JSON.parse(JSON.stringify(FIELD_OPTIONS.model_family))).toEqual(FIELD_OPTIONS.model_family);
+      const labels = FIELD_OPTION_LABELS.model_family;
+      expect(Object.keys(labels)).toEqual([
+        "moss_image", "anima", "krea2_raw", "z_image", "qwen_image_2_1", "sixth_image",
+      ]);
+      expect({ ...labels }).toEqual(expect.objectContaining({ sixth_image: "Sixth Image" }));
+      expect(JSON.parse(JSON.stringify(labels))).toEqual(expect.objectContaining({ sixth_image: "Sixth Image" }));
+      expect(field("model_family").options).toContain("sixth_image");
+      expect(FIELD_OPTION_LABELS.model_family.krea2).toBe("Krea-2 Raw");
+      expect(FIELD_OPTION_LABELS.model_family.zimage).toBe("Z-Image");
+      expect(FIELD_OPTION_LABELS.model_family.qwen21).toBe("Qwen-Image 2.1");
+      expect(FIELD_OPTION_LABELS.model_family.moss).toBe("MOSS-Image");
+      for (const value of ["", "   ", "unknown_family"]) {
+        expect(FIELD_OPTION_LABELS.model_family[value]).toBeUndefined();
+      }
+    } finally {
+      configureModelFamilyCapabilities(FALLBACK_MODEL_FAMILIES);
+      expect(FIELD_OPTIONS.model_family).toEqual(defaultOptions);
+      expect({ ...FIELD_OPTION_LABELS.model_family }).toEqual(defaultLabels);
+      expect(JSON.stringify(FIELD_OPTION_LABELS.model_family)).not.toContain("sixth_image");
+    }
+  });
+
   it("enables the sixth family's declared controls without inheriting Anima or Qwen settings", () => {
     const sixth = {
       name: "sixth_image", aliases: ["sixth_alias"], training_task_key: "sixth_task",

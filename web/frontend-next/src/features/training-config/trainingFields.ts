@@ -1,4 +1,4 @@
-import { FIELD_OPTIONS } from "./domain/labels-options.js";
+import { FIELD_OPTIONS, FIELD_OPTION_LABELS } from "./domain/labels-options.js";
 
 export type TrainingFieldKind =
   "text" | "number" | "boolean" | "select" | "json";
@@ -23,13 +23,11 @@ export const TRAINING_FIELDS: TrainingFieldSpec[] = [
     label: "模型族",
     group: "input",
     kind: "select",
-    options: ["moss_image", "anima", "krea2_raw", "z_image", "qwen_image_2_1"],
-    optionLabels: {
-      moss_image: "MOSS-Image",
-      anima: "Anima",
-      krea2_raw: "Krea-2 Raw",
-      z_image: "Z-Image",
-      qwen_image_2_1: "Qwen-Image 2.1",
+    get options() {
+      return FIELD_OPTIONS.model_family.map(String);
+    },
+    get optionLabels() {
+      return FIELD_OPTION_LABELS.model_family;
     },
   },
   {

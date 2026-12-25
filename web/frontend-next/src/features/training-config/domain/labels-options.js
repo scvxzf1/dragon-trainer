@@ -1,3 +1,53 @@
+import {
+    modelFamilyCapability,
+    modelFamilyCapabilities,
+    normalizeModelFamily,
+} from './model-family.js';
+
+function legacyModelFamilyLabel(capability) {
+    const name = normalizeModelFamily(capability?.name);
+    const displayName = String(capability?.display_name || name).trim();
+    if (name === 'krea2_raw' && displayName === 'Krea-2') return 'Krea-2 Raw';
+    if (name === 'qwen_image_2_1' && displayName === 'Qwen Image 2.1') return 'Qwen-Image 2.1';
+    return displayName || name;
+}
+
+const LEGACY_MODEL_FAMILY_OPTION_ORDER = [
+    'moss_image',
+    'anima',
+    'krea2_raw',
+    'z_image',
+    'qwen_image_2_1',
+];
+
+export function modelFamilyOptionsForCatalog(catalog = modelFamilyCapabilities()) {
+    const names = catalog
+        .map((capability) => normalizeModelFamily(capability?.name))
+        .filter((name, index, names) => name && names.indexOf(name) === index);
+    const legacy = LEGACY_MODEL_FAMILY_OPTION_ORDER.filter((name) => names.includes(name));
+    return [...legacy, ...names.filter((name) => !LEGACY_MODEL_FAMILY_OPTION_ORDER.includes(name))];
+}
+
+export function modelFamilyOptionLabelsForCatalog(catalog = modelFamilyCapabilities()) {
+    const labels = Object.fromEntries(catalog
+        .map((capability) => [normalizeModelFamily(capability?.name), legacyModelFamilyLabel(capability)])
+        .filter(([name]) => name));
+    return Object.fromEntries(modelFamilyOptionsForCatalog(catalog)
+        .filter((name) => labels[name])
+        .map((name) => [name, labels[name]]));
+}
+
+function dynamicModelFamilyOptionLabels() {
+    const labels = modelFamilyOptionLabelsForCatalog();
+    return new Proxy(labels, {
+        get(target, property, receiver) {
+            if (typeof property !== 'string' || property in target) return Reflect.get(target, property, receiver);
+            const capability = modelFamilyCapability(property);
+            return capability ? legacyModelFamilyLabel(capability) : undefined;
+        },
+    });
+}
+
 export const FIELD_LABEL_ZH = {
     activation_memory_budget: '激活内存预算',
     adaptive_precision: '自适应精度策略',
@@ -300,7 +350,9 @@ export const FIELD_LABEL_ZH = {
 };
 
 export const FIELD_OPTIONS = {
-    model_family: ['moss_image', 'anima', 'krea2_raw', 'z_image', 'qwen_image_2_1'],
+    get model_family() {
+        return modelFamilyOptionsForCatalog();
+    },
     moss_te_quantization: ['nf4', 'bf16', 'auto'],
     qwen_image_2_1_task: ['t2i', 'edit'],
     qwen_text_encoder_cache_policy: ['auto', 'cpu_offload', 'gpu', 'cpu'],
@@ -435,12 +487,8 @@ export const FIELD_STRICT_SELECT_OPTIONS = new Set([
 ]);
 
 export const FIELD_OPTION_LABELS = {
-    model_family: {
-        moss_image: 'MOSS-Image',
-        anima: 'Anima',
-        krea2_raw: 'Krea-2 Raw',
-        z_image: 'Z-Image',
-        qwen_image_2_1: 'Qwen-Image 2.1',
+    get model_family() {
+        return dynamicModelFamilyOptionLabels();
     },
     loss_type: { l2: 'L2', l1: 'L1', huber: 'Huber', smooth_l1: 'Smooth L1', pseudo_huber: 'Pseudo-Huber' },
     huber_schedule: { snr: 'SNR', constant: '常数阈值', exponential: '指数衰减' },

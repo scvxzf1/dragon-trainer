@@ -95,10 +95,13 @@ def static_scope_candidates(paths, family: str, scope: str) -> tuple[str, ...]:
 def policy_paths(family, count, policy=POLICY):
     if family not in FAMILIES or type(count) is not int or count <= 0:
         raise ValueError('Unsupported mixed NF4 family or empty main blocks')
+    spec = MODEL_FAMILY_REGISTRY.get(family)
     root, mlp, names = FAMILIES[family]
     if policy not in (POLICY, ANIMA_SELECTIVE_POLICY):
         raise ValueError('Unsupported mixed NF4 policy')
-    if policy == ANIMA_SELECTIVE_POLICY and family != 'anima':
+    if policy == ANIMA_SELECTIVE_POLICY and (
+        spec is None or not spec.topology.supports_selective_nf4_policy
+    ):
         raise ValueError('Anima selective NF4 policy is supported only for anima')
     paths = [f'{root}.{i}.{mlp}.{name}' for i in range(count) for name in names]
     if policy == ANIMA_SELECTIVE_POLICY and count == 28:
@@ -131,8 +134,8 @@ def model_paths(model, family, policy=POLICY):
 
     if family not in FAMILIES:
         raise ValueError('Unsupported mixed NF4 family')
+    spec = MODEL_FAMILY_REGISTRY.get(family)
     if policy == ALL_LINEAR_POLICY:
-        spec = MODEL_FAMILY_REGISTRY.get(family)
         if spec is None or not spec.topology.supports_all_linear_nf4:
             raise ValueError('All-linear NF4 policy is supported only for qwen_image_2_1')
         paths = model_linear_paths(model)
@@ -144,7 +147,7 @@ def model_paths(model, family, policy=POLICY):
                 raise ValueError(f'Model already has packed weights or adapter: {name}')
         return paths
     if policy == ANIMA_SELECTIVE_POLICY:
-        if family != 'anima':
+        if spec is None or not spec.topology.supports_selective_nf4_policy:
             raise ValueError('Anima selective NF4 policy is supported only for anima')
     elif policy != POLICY:
         raise ValueError('Unsupported mixed NF4 policy')

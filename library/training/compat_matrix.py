@@ -384,7 +384,7 @@ def check_training_compat(  # guard-ok: preserve established validation ordering
     if (
         compile_seq_bands
         and not compile_dynamic_seq
-        and family_spec.name == "anima"
+        and family_spec.compile_spec.supports_seq_bands
     ):
         message = (
             "compile_seq_bands only applies with compile_dynamic_seq; "
@@ -699,7 +699,7 @@ def check_training_compat(  # guard-ok: preserve established validation ordering
     _check_fp16_inner_path_flags(
         out,
         config,
-        family_name=family_spec.name,
+        spec=family_spec,
         nf4_active=nf4_active,
         cuda_available=cuda_available,
         device_capability=device_capability,
