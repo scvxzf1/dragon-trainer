@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 import pytest
+import toml
 
 from web.routes.tagging import setup_tagging_routes
 from web.services.tagging import TaggingService, profiles, settings
@@ -48,6 +50,71 @@ def test_profiles_keep_legacy_settings_and_mask_profile_keys(tmp_path, monkeypat
     settings.save_settings({"model": "vision-3", "api_key": ""})
     assert profiles.get_effective_settings("openai-secondary")["model"] == "vision-3"
     assert profiles.get_profile_api_key("openai-secondary") == "profile-secret"
+
+
+def test_legacy_secret_updates_and_deletion_preserve_other_sections(tmp_path, monkeypatch) -> None:
+    _patch_paths(tmp_path, monkeypatch)
+    settings.SECRETS_FILE.write_text('api_key = "flat"\n[other]\nkeep = true\n', encoding="utf-8")
+    assert settings.get_api_key() == "flat"
+    profiles.create_profile({"id": "second", "name": "备用", "api_key": "second-key"})
+
+    settings.save_settings({"api_key": "rotated"})
+    assert settings.get_api_key() == "rotated"
+    assert settings.get_api_key("second") == "second-key"
+    assert settings.SECRETS_FILE.stat().st_mode & 0o777 == 0o600
+    settings.save_settings({"clear_api_key": True})
+    assert settings.get_api_key() == ""
+    assert settings.get_api_key("second") == "second-key"
+
+    profiles.update_profile(profiles.LEGACY_PROFILE_ID, {"api_key": "again"})
+    profiles.delete_profile(profiles.LEGACY_PROFILE_ID)
+    assert settings.get_api_key() == "second-key"
+    profiles.update_profile("second", {"clear_api_key": True})
+    assert toml.loads(settings.SECRETS_FILE.read_text(encoding="utf-8")) == {"other": {"keep": True}}
+
+
+def test_concurrent_profile_and_legacy_writes_keep_all_keys(tmp_path, monkeypatch) -> None:
+    _patch_paths(tmp_path, monkeypatch)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        writes = [
+            pool.submit(profiles.create_profile, {"id": name, "name": name, "api_key": name + "-key"})
+            for name in ("one", "two", "three")
+        ]
+        writes.append(pool.submit(settings.save_settings, {"api_key": "legacy-key"}))
+        for write in writes:
+            write.result(timeout=5)
+    assert settings.get_api_key() == "legacy-key"
+    for name in ("one", "two", "three"):
+        assert profiles.get_profile(name)["api_key_configured"] is True
+        assert settings.get_api_key(name) == name + "-key"
+
+
+def test_malformed_secrets_are_not_overwritten(tmp_path, monkeypatch) -> None:
+    _patch_paths(tmp_path, monkeypatch)
+    damaged = '[profiles.secondary]\napi_key = "unfinished'
+    settings.SECRETS_FILE.write_text(damaged, encoding="utf-8")
+    with pytest.raises(ValueError, match="凭据文件"):
+        settings.save_settings({"clear_api_key": True})
+    assert settings.SECRETS_FILE.read_text(encoding="utf-8") == damaged
+    assert not settings.SETTINGS_FILE.exists()
+
+
+def test_failed_secret_write_restores_profile_and_previous_key(tmp_path, monkeypatch):
+    _patch_paths(tmp_path, monkeypatch)
+    profiles.create_profile({"id": "secondary", "name": "original", "api_key": "original-key"})
+    previous = profiles.profiles_file().read_bytes()
+    write = settings.atomic_write_text
+
+    def reject_secret(path, text):
+        if path == settings.SECRETS_FILE:
+            raise OSError("write failed")
+        write(path, text)
+
+    monkeypatch.setattr(settings, "atomic_write_text", reject_secret)
+    with pytest.raises(OSError, match="write failed"):
+        profiles.update_profile("secondary", {"name": "changed", "api_key": "replacement"})
+    assert profiles.profiles_file().read_bytes() == previous
+    assert settings.get_api_key("secondary") == "original-key"
 
 
 def test_local_profiles_are_reserved_without_claiming_to_be_available(tmp_path, monkeypatch) -> None:

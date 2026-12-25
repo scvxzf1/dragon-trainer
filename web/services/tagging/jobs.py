@@ -388,7 +388,11 @@ class TaggingJobManager:
         if task is not None and not task.done():
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
-            self._tasks.pop(job_id, None)
+            # A queued task may never enter _run. Its ID may already belong
+            # to an in-place rerun by the time gather returns.
+            if self._tasks.get(job_id) is task:
+                self._tasks.pop(job_id)
+                self._cancel_events.pop(job_id, None)
         elif job["state"] in {"queued", "running"}:
             self._mark_canceled(job)
         return self.snapshot(job_id)
@@ -664,11 +668,26 @@ class TaggingJobManager:
         job_id = job["id"]
         try:
             await self._run_job(job)
+        except asyncio.CancelledError:
+            if job["state"] in {"queued", "running"}:
+                job["error"] = "任务已停止"
+                self._mark_canceled(job)
+            raise
+        except Exception:
+            # Unexpected provider errors can contain credentials. Only publish
+            # a local message, and retain completed items from partial reruns.
+            job["error"] = "打标任务执行异常"
+            for item in self._run_items(job):
+                if item["state"] in {"queued", "running"}:
+                    item["state"] = "failed"
+                    item["error"] = job["error"]
+            self._finish(job, "failed")
         finally:
             # Do not remove a newer in-place rerun task that reused this ID.
             current_task = self._tasks.get(job_id)
             if current_task is asyncio.current_task():
                 self._tasks.pop(job_id, None)
+                self._cancel_events.pop(job_id, None)
 
     async def _run_job(self, job: dict[str, Any]) -> None:
         job_id = job["id"]
@@ -712,23 +731,20 @@ class TaggingJobManager:
                 started = time.perf_counter()
                 try:
                     result = await client.describe_image(Path(item["_path"]), job["prompt"])
-                except asyncio.CancelledError:
-                    item["state"] = "canceled"
-                    raise
                 except TaggingApiError as exc:
                     item["state"] = "failed"
                     item["error"] = str(exc)
                     item["attempts"] = exc.attempts
                     self._log(job, f"处理失败：{item['name']} - {exc}", level="error", event="item_failed", item=item)
-                except (OSError, ValueError) as exc:
+                except (OSError, ValueError):
                     item["state"] = "failed"
-                    item["error"] = str(exc)
-                    self._log(job, f"处理失败：{item['name']} - {exc}", level="error", event="item_failed", item=item)
+                    item["error"] = "读取图片或处理外部 API 响应失败"
+                    self._log(job, f"处理失败：{item['name']} - {item['error']}", level="error", event="item_failed", item=item)
                 else:
-                    item["state"] = "ready"
                     item["proposed_caption"] = result["caption"]
                     item["attempts"] = int(result.get("attempts", 1) or 1)
                     item["elapsed_ms"] = result.get("elapsed_ms") or round((time.perf_counter() - started) * 1000)
+                    item["state"] = "ready"
                     self._log(
                         job,
                         f"处理完成：{item['name']}（{item['elapsed_ms']} ms）",
@@ -737,15 +753,10 @@ class TaggingJobManager:
                         item=item,
                     )
 
-        try:
-            await asyncio.gather(*(run_item(item) for item in run_items))
-        except asyncio.CancelledError:
+        # Drain siblings before publishing a terminal state or allowing reruns.
+        async with asyncio.TaskGroup() as group:
             for item in run_items:
-                if item["state"] in {"queued", "running"}:
-                    item["state"] = "canceled"
-            job["error"] = "任务已停止"
-            self._finish(job, "canceled")
-            raise
+                group.create_task(run_item(item))
         if cancel_event.is_set():
             self._mark_canceled(job)
         else:

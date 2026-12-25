@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+
 from aiohttp import web
 
 from web.services.preview_service import delete_preview_images
@@ -28,7 +30,8 @@ async def handle_image_test_images_delete(request: web.Request) -> web.Response:
         return web.json_response({"ok": False, "error": "生图测试服务未初始化"}, status=503)
     data = await request.json()
     try:
-        payload = delete_preview_images(
+        payload = await asyncio.to_thread(
+            delete_preview_images,
             "inference",
             data.get("files") if isinstance(data, dict) else [],
         )

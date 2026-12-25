@@ -182,8 +182,9 @@ class OpenAICompatibleClient:
                         status = response.status
                 except asyncio.TimeoutError as exc:
                     raise TaggingApiError("外部 API 请求超时", retryable=True) from exc
-                except (aiohttp.ClientError, OSError) as exc:
-                    raise TaggingApiError("无法连接外部 API：" + _safe_error_text(exc), retryable=True) from exc
+                except (aiohttp.ClientError, OSError, ValueError):
+                    # Transport exceptions can include request headers or provider text.
+                    raise TaggingApiError("无法连接外部 API", retryable=True) from None
         finally:
             await resolver.close()
 
@@ -204,6 +205,8 @@ class OpenAICompatibleClient:
             raise TaggingApiError("外部 API 返回了非 JSON 响应", retryable=False) from exc
         if not isinstance(value, dict):
             raise TaggingApiError("外部 API 返回格式不是 JSON object", retryable=False)
+        if value.get("error"):
+            raise TaggingApiError("外部 API 返回错误", status=status)
         return value
 
 
@@ -254,21 +257,25 @@ def _join_url(base_url: str, path: str) -> str:
 
 
 def _read_error_body(raw: bytes) -> str:
+    """Only translate known provider codes. Even message/code fields can echo credentials."""
+
     try:
-        payload = json.loads(raw.decode("utf-8", errors="replace"))
-        if isinstance(payload, dict):
-            message = payload.get("error")
-            if isinstance(message, dict):
-                message = message.get("message")
-            if message:
-                return _safe_error_text(message)
-    except json.JSONDecodeError:
-        pass
-    return _safe_error_text(raw.decode("utf-8", errors="replace"))
-
-
-def _safe_error_text(value: Any) -> str:
-    return " ".join(str(value or "").split())[:300]
+        payload = json.loads(raw)
+    except (ValueError, RecursionError):
+        return ""
+    error = payload.get("error") if isinstance(payload, dict) else None
+    if not isinstance(error, dict):
+        return ""
+    code = error.get("code") or error.get("type")
+    if not isinstance(code, str):
+        return ""
+    return {
+        "invalid_api_key": "API Key 无效",
+        "insufficient_quota": "额度不足",
+        "rate_limit_exceeded": "请求频率超限",
+        "model_not_found": "模型不可用",
+        "invalid_request_error": "请求参数无效",
+    }.get(code, "")
 
 
 def _validate_literal_target(url: str, *, allow_private: bool) -> None:

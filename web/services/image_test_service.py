@@ -7,6 +7,7 @@ from library.models.family_registry import ModelFamilySpec, get_model_family_spe
 
 import asyncio
 from collections import deque
+from contextlib import suppress
 from datetime import datetime
 import math
 import os
@@ -49,6 +50,7 @@ ALLOWED_ATTN_MODES = {"flash", "torch", "mem_efficient", "sageattn", "flex", "xf
 ALLOWED_RUNTIME_DTYPES = set(RUNTIME_DTYPE_CHOICES)
 ALLOWED_TEXT_ENCODER_DTYPES = set(TEXT_ENCODER_DTYPE_CHOICES)
 MAX_LOG_LINES = 80
+STOP_TIMEOUT_SECONDS = 5
 IMAGE_TEST_MODEL_PATH_LABELS = {
     "pretrained_model_name_or_path": "基础 DiT 模型",
     "qwen3": "Qwen3 文本编码器",
@@ -110,14 +112,11 @@ class ImageTestService:
         async with self._launch_lock:
             if is_data_cleanup_active():
                 raise RuntimeError("数据清理正在进行中")
-            if self.status == "running":
+            if self.status == "running" or self._gpu_lease_id is not None:
                 raise RuntimeError("已有生图测试任务正在运行")
             training_svc = self.app.get("training_service")
-            if training_svc is None:
-                if payload.get("gpu_index") not in (None, "", "auto", "default"):
-                    raise RuntimeError("无法探测 GPU，不能校验 gpu_index：training_service 不可用")
-                available_gpus = []
-            else:
+            available_gpus = None
+            if training_svc is not None:
                 try:
                     available_gpus = await training_svc.list_gpus()
                 except Exception as exc:
@@ -133,6 +132,7 @@ class ImageTestService:
             )
             cmd = _build_generation_command(normalized)
             env = _build_generation_env(normalized)
+            summary = _request_summary(normalized)
             output_dir = _resolve_save_dir(normalized["save_path"])
             output_dir.mkdir(parents=True, exist_ok=True)
             gpu_indices = (
@@ -142,32 +142,40 @@ class ImageTestService:
             )
             arbiter = get_gpu_arbiter(self.app)
             lease = await arbiter.acquire("image_test", output_dir.name or "image_test", gpu_indices)
-            try:
-                self.process = await asyncio.create_subprocess_exec(
-                    *cmd,
-                    cwd=str(ROOT),
-                    env=env,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.STDOUT,
-                )
-                await arbiter.bind_pid(lease.lease_id, getattr(self.process, "pid", None))
-                self._gpu_lease_id = lease.lease_id
-            except BaseException:
-                self._gpu_lease_id = None
-                await arbiter.release(lease.lease_id)
-                raise
-            self.status = "running"
+            self._gpu_lease_id = lease.lease_id
             self.started_at = time.time()
             self.finished_at = None
             self.exit_code = None
             self.error = ""
             self.output_dir = output_dir
             self.command = cmd
-            self.last_request = _request_summary(normalized)
+            self.last_request = summary
             self._logs.clear()
-            self._logs.append("生图测试已启动")
             self._stop_requested = False
-            self._monitor_task = asyncio.create_task(self._monitor_process())
+            spawn = None
+            try:
+                # A cancelled caller must still collect a child created during spawn.
+                spawn = asyncio.create_task(
+                    asyncio.create_subprocess_exec(
+                        *cmd,
+                        cwd=str(ROOT),
+                        env=env,
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.STDOUT,
+                    )
+                )
+                self.process = await asyncio.shield(spawn)
+                await arbiter.bind_pid(lease.lease_id, getattr(self.process, "pid", None))
+                self.status = "running"
+                self._logs.append("生图测试已启动")
+                # Install the cleanup handler before publishing the task. Even
+                # cancellation in the caller's next statement must reap the child.
+                self._monitor_task = asyncio.Task(
+                    self._monitor_process(), loop=asyncio.get_running_loop(), eager_start=True,
+                )
+            except BaseException:
+                await asyncio.shield(self._fail_process("生图测试启动失败", spawn))
+                raise
             return self.get_status_snapshot()
 
     async def stop(self) -> dict[str, Any]:
@@ -175,30 +183,49 @@ class ImageTestService:
             raise RuntimeError("当前没有运行中的生图测试任务")
         self._stop_requested = True
         self._logs.append("正在停止生图测试任务…")
-        self.process.terminate()
-        try:
-            await asyncio.wait_for(self.process.wait(), timeout=5)
-        except asyncio.TimeoutError:
-            self.process.kill()
-            await self.process.wait()
+        monitor = self._monitor_task
+        await asyncio.shield(_terminate_process(self.process))
+        if monitor is not None:
+            await asyncio.shield(monitor)
         return self.get_status_snapshot()
 
     async def shutdown(self) -> None:
-        if self.status == "running" and self.process is not None:
-            self._stop_requested = True
-            self.process.kill()
-            await self.process.wait()
-        if self._monitor_task is not None:
-            await self._monitor_task
+        async with self._launch_lock:
+            if self.process is not None:
+                self._stop_requested = True
+                with suppress(ProcessLookupError):
+                    self.process.kill()
+                await self.process.wait()
+            if self._monitor_task is not None:
+                await self._monitor_task
+            if self._gpu_lease_id:
+                await self._release_process()
+
+    async def _fail_process(self, message: str, spawn: asyncio.Task | None = None) -> None:
+        if spawn is not None and self.process is None:
+            with suppress(Exception, asyncio.CancelledError):
+                self.process = await spawn
+        if self.process is not None:
+            self.exit_code = await _terminate_process(self.process, drain_stdout=True)
+        self.status = "error"
+        self.finished_at = time.time()
+        self.error = message
+        self._logs.append(message)
+        await self._release_process()
+
+    async def _release_process(self) -> None:
         if self._gpu_lease_id:
-            lease_id = self._gpu_lease_id
+            await get_gpu_arbiter(self.app).release(self._gpu_lease_id)
             self._gpu_lease_id = None
-            await get_gpu_arbiter(self.app).release(lease_id)
+        self.process = None
+        self._monitor_task = None
+        self._stop_requested = False
 
     async def _monitor_process(self) -> None:
         assert self.process is not None
-        lease_id = self._gpu_lease_id
         try:
+            # Start reading after start() has recorded the monitor reference.
+            await asyncio.sleep(0)
             stdout = self.process.stdout
             if stdout is not None:
                 while True:
@@ -209,6 +236,12 @@ class ImageTestService:
                     if text:
                         self._logs.append(text)
             code = await self.process.wait()
+        except asyncio.CancelledError:
+            await asyncio.shield(self._fail_process("生图测试监控已中断"))
+            raise
+        except Exception:
+            await asyncio.shield(self._fail_process("生图测试监控失败"))
+        else:
             self.exit_code = code
             self.finished_at = time.time()
             if self._stop_requested:
@@ -222,14 +255,28 @@ class ImageTestService:
                 self.status = "error"
                 self.error = f"生图测试异常退出 (code={code})"
                 self._logs.append(self.error)
-        finally:
-            self.process = None
-            self._monitor_task = None
-            self._stop_requested = False
-            if lease_id:
-                if self._gpu_lease_id == lease_id:
-                    self._gpu_lease_id = None
-                await get_gpu_arbiter(self.app).release(lease_id)
+            await asyncio.shield(self._release_process())
+
+
+async def _terminate_process(process: asyncio.subprocess.Process, *, drain_stdout: bool = False) -> int:
+    async def wait_for_exit() -> int:
+        # A paused PIPE (e.g. after an overlong line) can block wait() even
+        # after SIGKILL. Only drain when the normal monitor is no longer reading.
+        if drain_stdout and isinstance(process.stdout, asyncio.StreamReader):
+            with suppress(OSError, ValueError, RuntimeError):
+                while await process.stdout.read(65536):
+                    pass
+        return await process.wait()
+
+    if process.returncode is None:
+        with suppress(ProcessLookupError):
+            process.terminate()
+    try:
+        return await asyncio.wait_for(wait_for_exit(), timeout=STOP_TIMEOUT_SECONDS)
+    except asyncio.TimeoutError:
+        with suppress(ProcessLookupError):
+            process.kill()
+        return await wait_for_exit()
 
 
 def _normalize_image_test_request(
@@ -238,6 +285,12 @@ def _normalize_image_test_request(
     app: web.Application | None = None,
     available_gpus: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
+    if (
+        app is not None
+        and available_gpus is None
+        and payload.get("gpu_index") not in (None, "", "auto", "default")
+    ):
+        raise RuntimeError("无法探测 GPU，不能校验 gpu_index：training_service 不可用")
     raw_cfg = payload.get("config") if isinstance(payload.get("config"), dict) else {}
     cfg = _apply_global_model_path_defaults(dict(raw_cfg or {}))
     cfg = _resolve_image_test_model_paths(cfg)
@@ -591,7 +644,7 @@ def _resolve_image_test_model_config_path(value: str) -> Path | None:
     try:
         return config_service._resolve_project_path(raw)
     except Exception as exc:
-        raise ValueError(f"模型路径无法解析 ({key}): {raw}: {exc}") from exc
+        raise ValueError(f"模型路径无法解析: {raw}: {exc}") from exc
 
 
 def _is_image_test_default_model_path(*, current_raw: str, default_raw: str) -> bool:
@@ -621,7 +674,7 @@ def _normalize_image_test_gpu_selection(
     *,
     available_gpus: list[dict[str, Any]] | None = None,
 ) -> tuple[str | None, int | None, str]:
-    raw = str(value or "").strip().lower()
+    raw = "" if value is None else str(value).strip().lower()
     if not raw or raw in {"auto", "default"}:
         return None, None, "自动"
     try:

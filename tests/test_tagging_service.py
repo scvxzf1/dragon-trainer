@@ -533,6 +533,126 @@ def test_extract_caption_handles_openai_content_parts() -> None:
     assert client.extract_caption(payload) == "first\nsecond"
 
 
+async def _create_external_job(manager, tmp_path, monkeypatch, files, **overrides):
+    for name in files:
+        (tmp_path / name).write_bytes(b"fixture")
+    monkeypatch.setattr(
+        jobs,
+        "resolve_tagging_image",
+        lambda _file, _index, name, **kw: {
+            "path": tmp_path / name, "file": name, "name": name, "caption": {"text": ""},
+        },
+    )
+    config = {**settings.DEFAULT_SETTINGS, **overrides}
+    monkeypatch.setattr(jobs, "load_settings", lambda: dict(config))
+    monkeypatch.setattr(jobs, "get_effective_settings", lambda _id: dict(config))
+    created = await manager.create({"dataset_file": "fixture.toml", "prompt": "describe", "items": files})
+    return created["job"]["id"]
+
+
+@pytest.mark.parametrize("structured", [True, False])
+def test_external_errors_do_not_echo_credentials_in_jobs_or_logs(tmp_path, monkeypatch, structured):
+    async def completion(request):
+        echoed = request.headers["Authorization"] + " raw-provider-detail"
+        if structured:
+            return web.json_response({"error": {"message": echoed, "code": "invalid_api_key"}}, status=401)
+        return web.Response(text=echoed, status=429)
+
+    async def run():
+        app = web.Application()
+        app.router.add_post("/v1/chat/completions", completion)
+        monkeypatch.setattr(client, "get_api_key", lambda: "fixture-secret")
+        async with TestServer(app) as server:
+            manager = jobs.TaggingJobManager()
+            job_id = await _create_external_job(
+                manager, tmp_path, monkeypatch, ["one.png"],
+                base_url=str(server.make_url("/v1")), allow_private_network=True,
+                retry_count=1, retry_interval_seconds=0,
+            )
+            await manager._tasks[job_id]
+            job = manager.snapshot(job_id)["job"]
+            assert job["state"] == "failed"
+            assert job["items"][0]["attempts"] == (1 if structured else 2)
+            assert ("HTTP 401: API Key 无效" if structured else "HTTP 429") in job["items"][0]["error"]
+            public = json.dumps([job, manager.get_logs()])
+            assert "fixture-secret" not in public
+            assert "raw-provider-detail" not in public
+
+    asyncio.run(run())
+
+
+def test_transport_exception_cannot_echo_headers(monkeypatch):
+    def fail(*args, **kwargs):
+        raise OSError("header " + kwargs["headers"]["Authorization"])
+
+    monkeypatch.setattr(client, "get_api_key", lambda: "fixture-secret")
+    monkeypatch.setattr(client.aiohttp.ClientSession, "request", fail)
+    with pytest.raises(client.TaggingApiError, match="无法连接") as caught:
+        asyncio.run(client.OpenAICompatibleClient(dict(settings.DEFAULT_SETTINGS)).ping())
+    assert "fixture-secret" not in str(caught.value)
+    assert caught.value.retryable
+
+
+def test_unexpected_job_failure_drains_siblings_and_allows_rerun(tmp_path, monkeypatch):
+    async def run():
+        started = asyncio.Event()
+        drained = asyncio.Event()
+
+        class BrokenClient:
+            def __init__(self, _config):
+                pass
+
+            async def describe_image(self, path, _prompt):
+                if path.name == "one.png":
+                    await started.wait()
+                    raise RuntimeError("private-provider-detail")
+                started.set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    drained.set()
+
+        monkeypatch.setattr(jobs, "OpenAICompatibleClient", BrokenClient)
+        manager = jobs.TaggingJobManager()
+        job_id = await _create_external_job(manager, tmp_path, monkeypatch, ["one.png", "two.png", "three.png"])
+        await asyncio.wait_for(manager._tasks[job_id], timeout=2)
+        job = manager.snapshot(job_id)["job"]
+        assert drained.is_set()
+        assert job["state"] == "failed" and job["error"] and job["finished_at"]
+        assert job["failed"] == 3
+        assert job_id not in manager._tasks and job_id not in manager._cancel_events
+        assert "private-provider-detail" not in str((job, manager.get_logs()))
+        assert manager.get_logs()["lines"][-1]["event"] == "job_finished"
+        await manager.rerun(job_id)
+        await manager.cancel(job_id)
+
+    asyncio.run(run())
+
+
+def test_cancel_does_not_drop_in_place_rerun_reference(tmp_path, monkeypatch):
+    async def run():
+        manager = jobs.TaggingJobManager()
+        job_id = await _create_external_job(manager, tmp_path, monkeypatch, ["one.png"])
+        old_task = manager._tasks[job_id]
+        gather = asyncio.gather
+
+        async def rerun_before_cancel_returns(task, **kwargs):
+            result = await gather(task, **kwargs)
+            assert task is old_task and task.done()
+            await manager.rerun(job_id)
+            return result
+
+        with monkeypatch.context() as patch:
+            patch.setattr(asyncio, "gather", rerun_before_cancel_returns)
+            await manager.cancel(job_id)
+        assert manager._tasks[job_id] is not old_task
+        assert not manager._cancel_events[job_id].is_set()
+        await manager.cancel(job_id)
+        assert job_id not in manager._tasks and job_id not in manager._cancel_events
+
+    asyncio.run(run())
+
+
 def test_tagging_job_cleans_task_after_client_initialization_failure(tmp_path, monkeypatch) -> None:
     image = tmp_path / "source" / "sample.png"
     image.parent.mkdir()

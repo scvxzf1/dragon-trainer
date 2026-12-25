@@ -98,11 +98,9 @@ def save_settings(data: dict[str, Any] | None) -> dict[str, Any]:
     deployment configuration cannot be mutated by the browser.
     """
 
-    from .profiles import profile_store_exists, save_active_compat
+    from .profiles import save_active_compat
 
-    if profile_store_exists():
-        return save_active_compat(data)
-    return _save_legacy_settings(data)
+    return save_active_compat(data)
 
 
 def _save_legacy_settings(data: dict[str, Any] | None) -> dict[str, Any]:
@@ -113,14 +111,7 @@ def _save_legacy_settings(data: dict[str, Any] | None) -> dict[str, Any]:
         if key in payload:
             next_values[key] = payload[key]
     normalized = normalize_settings(next_values)
-    _write_toml(SETTINGS_FILE, {"tagging": normalized})
-
-    if _as_bool(payload.get("clear_api_key"), False):
-        _write_secret("")
-    else:
-        candidate = str(payload.get("api_key") or "").strip()
-        if candidate:
-            _write_secret(candidate)
+    _save_with_secret(SETTINGS_FILE, {"tagging": normalized}, payload)
     return get_public_settings()
 
 
@@ -243,17 +234,76 @@ def _write_toml(path: Path, payload: dict[str, Any]) -> None:
     _restrict_file_permissions(target)
 
 
-def _write_secret(value: str) -> None:
-    target = Path(SECRETS_FILE)
-    if not value:
-        try:
-            target.unlink()
-        except FileNotFoundError:
-            pass
-        except OSError as exc:
-            raise ValueError(f"清除 API Key 失败：{exc}") from exc
+def _save_with_secret(
+    path: Path,
+    config: dict[str, Any],
+    changes: dict[str, Any],
+    *,
+    profile_id: str | None = None,
+) -> None:
+    """Called under the profile write lock, including for legacy settings."""
+
+    clear = _as_bool(changes.get("clear_api_key"), False)
+    candidate = str(changes.get("api_key") or "").strip()
+    if not clear and not candidate:
+        _write_toml(path, config)
         return
-    _write_toml(target, {"secrets": {"api_key": value}})
+    try:
+        previous = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        previous = None
+    _write_toml(path, config)
+    try:
+        _write_secret("" if clear else candidate, profile_id=profile_id)
+    except Exception:
+        # Do not leave a new endpoint paired with the old key after a failed save.
+        if previous is None:
+            path.unlink(missing_ok=True)
+        else:
+            atomic_write_text(path, previous)
+        raise
+
+
+def _write_secret(value: str, *, profile_id: str | None = None) -> None:
+    """Update one key in the shared file, including pre-section legacy files."""
+
+    from web.services.config.revisioned_text import locked_text_file
+
+    target = Path(SECRETS_FILE)
+    with locked_text_file(target):
+        # The tolerant settings reader would turn a read/parse failure into an
+        # empty store and overwrite unrelated credentials on the next write.
+        try:
+            raw = toml.loads(target.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            raw = {}
+        except (OSError, ValueError):
+            raise ValueError("无法读取打标凭据文件") from None
+
+        if profile_id is None:
+            raw.pop("api_key", None)
+            parent, name = raw, "secrets"
+        else:
+            parent, name = raw.setdefault("profiles", {}), profile_id
+        if not isinstance(parent, dict) or not isinstance(parent.get(name, {}), dict):
+            raise ValueError("打标凭据节格式无效")
+        section = parent.setdefault(name, {})
+        if value:
+            section["api_key"] = value
+        else:
+            section.pop("api_key", None)
+            if not section:
+                parent.pop(name)
+            if profile_id is not None and not parent:
+                raw.pop("profiles")
+
+        if raw:
+            _write_toml(target, raw)
+        else:
+            try:
+                target.unlink(missing_ok=True)
+            except OSError as exc:
+                raise ValueError("清除 API Key 失败") from exc
 
 
 def _restrict_file_permissions(path: Path) -> None:

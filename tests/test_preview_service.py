@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+import json
 from pathlib import Path
 import os
 
@@ -7,6 +9,7 @@ from PIL import Image
 import pytest
 import toml
 
+from web.routes import image_test as image_test_routes
 from web.routes import preview as preview_routes
 from web.services import preview_service, settings_service
 from web.services.preview import images as preview_images
@@ -448,6 +451,75 @@ def test_preview_image_rejects_symlink_inside_saved_preview_dir(tmp_path, monkey
     assert preview_service.resolve_preview_image(str(image_path)) == image_path.resolve()
     with pytest.raises(FileNotFoundError, match="图片不存在"):
         preview_service.resolve_preview_image(str(link_path))
+
+
+@pytest.mark.parametrize("source", ["custom", "inference"])
+def test_external_preview_is_read_only_until_under_output_root(tmp_path, monkeypatch, source):
+    root = tmp_path / "project"
+    root.mkdir()
+    external = tmp_path / "gallery"
+    external.mkdir()
+    target = external / "preview.png"
+    Image.new("RGB", (8, 8)).save(target)
+    _patch_preview_settings_file(monkeypatch, root / "settings.toml", root=root)
+    preview_service.save_preview_settings({f"{source}_dir": str(external)})
+
+    assert preview_service.list_preview_images(source)["count"] == 1
+    assert preview_service.resolve_preview_image(str(target)) == target
+    with pytest.raises(ValueError, match="只读"):
+        preview_service.delete_preview_images(source, [target.name], current_task_sample_dir=str(external))
+    assert target.exists()
+
+    settings_service.save_global_settings({"output_root": str(external)})
+    assert preview_service.delete_preview_images(source, [str(target)])["deleted_count"] == 1
+    assert not target.exists()
+
+
+def test_image_test_route_rejects_external_inference_directory(tmp_path, monkeypatch):
+    root = tmp_path / "project"
+    root.mkdir()
+    external = tmp_path / "gallery"
+    external.mkdir()
+    target = external / "preview.png"
+    Image.new("RGB", (8, 8)).save(target)
+    _patch_preview_settings_file(monkeypatch, root / "settings.toml", root=root)
+    preview_service.save_preview_settings({"inference_dir": str(external)})
+
+    class Request:
+        app = {"image_test_service": object()}
+
+        async def json(self):
+            return {"files": [str(target)], "source": "training", "output_root": str(external)}
+
+    response = asyncio.run(image_test_routes.handle_image_test_images_delete(Request()))
+    assert response.status == 400
+    assert "只读" in json.loads(response.body)["error"]
+    assert target.exists()
+
+
+def test_preview_delete_rechecks_directory_after_authorization(tmp_path, monkeypatch):
+    root = tmp_path / "project"
+    directory = root / "output" / "tests"
+    directory.mkdir(parents=True)
+    external = tmp_path / "gallery"
+    external.mkdir()
+    target = external / "preview.png"
+    Image.new("RGB", (8, 8)).save(target)
+    _patch_preview_settings_file(monkeypatch, root / "settings.toml", root=root)
+    normalize = preview_images._normalize_preview_delete_files
+
+    def swap_directory(files):
+        directory.rmdir()
+        try:
+            directory.symlink_to(external, target_is_directory=True)
+        except OSError:
+            pytest.skip("platform does not support symlinks")
+        return normalize(files)
+
+    monkeypatch.setattr(preview_images, "_normalize_preview_delete_files", swap_directory)
+    result = preview_service.delete_preview_images("inference", [target.name])
+    assert result["blocked_count"] == 1
+    assert target.exists()
 
 
 def test_delete_preview_images_removes_files_under_inference_dir(tmp_path, monkeypatch):

@@ -20,6 +20,7 @@ from PIL import Image
 
 from web.services.image_listing import select_recent_files
 from web.services.image_size import probe_image_size
+from web.services.preview.common import require_preview_delete_dir
 from web.services.preview.context import call, get
 
 
@@ -165,6 +166,8 @@ def delete_preview_images(
     )
     if resolved_dir is None:
         raise ValueError("预览图路径不合法")
+    if source in {"custom", "inference"}:
+        require_preview_delete_dir(resolved_dir)
     if not resolved_dir.exists() or not resolved_dir.is_dir():
         raise FileNotFoundError("预览图目录不存在")
 
@@ -936,9 +939,9 @@ def _ensure_preview_delete_target(raw: str | Path, directory: Path, *, source: s
         resolved_parent = candidate.parent.resolve()
     except OSError as exc:
         raise ValueError("无法确认预览图片目录") from exc
-    if resolved_parent != resolved_directory or candidate.name in {"", ".", ".."}:
+    if resolved_directory != directory or resolved_parent != directory or candidate.name in {"", ".", ".."}:
         raise ValueError(f"只允许删除当前{_preview_source_delete_label(source)}目录中的图片")
-    return resolved_directory / candidate.name
+    return directory / candidate.name
 
 
 def _unlink_preview_target(path: Path, directory: Path, *, source: str) -> bool:
