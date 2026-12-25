@@ -72,6 +72,10 @@ def _absorb_channel_scale(
     return (1.0 / s).to(weight.device).contiguous()
 
 
+def _is_conv2d_layout(module, x: torch.Tensor) -> bool:
+    return x.ndim == 4 and isinstance(getattr(module, "lora_down", None), torch.nn.Conv2d)
+
+
 def _chunked_down(module, x: torch.Tensor, work: torch.dtype):
     """``_down(_rebalance(x.to(work)))`` over sequence slices.
 
@@ -83,7 +87,8 @@ def _chunked_down(module, x: torch.Tensor, work: torch.dtype):
     own dtype/dim, so ``_gate``/dropout/``_up`` downstream are untouched.
     """
 
-    if work != torch.float32 or x.ndim < 3:
+    # Splitting image height into sequence chunks breaks kernels across boundaries.
+    if work != torch.float32 or x.ndim < 3 or _is_conv2d_layout(module, x):
         return module._down(module._rebalance(x.to(work)), work)
     seq = int(x.shape[-2])
     chunks = 8 if seq % 8 == 0 and seq >= 2048 else 1
@@ -119,7 +124,7 @@ def _chunked_up(module, lx: torch.Tensor, work: torch.dtype, out_dtype: torch.dt
     sequence is exact and casting element-wise commutes with concatenation.
     """
 
-    if work != torch.float32 or lx.ndim < 3:
+    if work != torch.float32 or lx.ndim < 3 or _is_conv2d_layout(module, lx):
         return module._up(lx, work).to(out_dtype)
     seq = int(lx.shape[-2])
     chunks = 8 if seq % 8 == 0 and seq >= 2048 else 1
@@ -246,7 +251,7 @@ class BaseLoRAModule(torch.nn.Module):
             if len(lx.size()) == 3:
                 mask = mask.unsqueeze(1)
             elif len(lx.size()) == 4:
-                mask = mask.unsqueeze(-1).unsqueeze(-1)
+                mask = mask[:, :, None, None] if _is_conv2d_layout(self, lx) else mask[:, None, None, :]
             lx = lx * mask
             return lx, self.scale * (1.0 / (1.0 - self.rank_dropout))
         return lx, self.scale
@@ -276,7 +281,7 @@ class BaseLoRAModule(torch.nn.Module):
         # coexist, and the preallocated output holds the finished fp16 result.
         seq = int(x.shape[-2]) if x.ndim >= 3 else 0
         chunks = 8 if self.training and seq % 8 == 0 and seq >= 2048 else 1
-        if chunks == 1 or not self._uses_fp32_compute():
+        if chunks == 1 or not self._uses_fp32_compute() or _is_conv2d_layout(self, x):
             org_ref = getattr(self, "org_module_ref", None)
             org_module = org_ref[0] if org_ref else None
             fused_fwd = getattr(org_module, "_jetfire_fused_lora_forward", None) if org_module is not None else None
@@ -415,7 +420,10 @@ class BaseLoRAModule(torch.nn.Module):
         )
 
     def _gate(self, lx: torch.Tensor, work: torch.dtype) -> torch.Tensor:
-        return lx * self._timestep_mask
+        mask = self._timestep_mask
+        if _is_conv2d_layout(self, lx):
+            mask = mask.reshape(1, -1, 1, 1)
+        return lx * mask
 
     def _down(self, x_lora: torch.Tensor, work: torch.dtype) -> torch.Tensor:
         raise NotImplementedError(

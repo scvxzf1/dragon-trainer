@@ -143,7 +143,7 @@ class DoRALoRAModule(LoRAModule):
         row_scale = (
             self.magnitude.to(device=org_weight.device, dtype=dtype)
             / self._compute_weight_norm(merged).detach()
-        ).clamp_min(1e-6)
+        )
         view_shape = [merged.shape[0]] + [1] * (merged.ndim - 1)
         adapted = merged * row_scale.view(*view_shape)
         return org_weight + multiplier * (adapted - org_weight)
@@ -155,7 +155,7 @@ class DoRALoRAModule(LoRAModule):
         *,
         is_conv2d: bool,
     ) -> torch.Tensor:
-        if out.ndim < 2:
+        if out.ndim < (2 if is_conv2d else 1):
             raise ValueError(f"Unsupported DoRA output ndim: {out.ndim}")
         if is_conv2d:
             return value.view(1, -1, *([1] * (out.ndim - 2)))
@@ -215,9 +215,7 @@ class DoRALoRAModule(LoRAModule):
 
             base = weight.data.to(torch.float32).to(device)
             merged = base + delta * self.scale
-            row_scale = (magnitude / self._compute_weight_norm(merged).detach()).clamp_min(
-                1e-6
-            )
+            row_scale = magnitude / self._compute_weight_norm(merged).detach()
             view_shape = [merged.shape[0]] + [1] * (merged.ndim - 1)
             adapted = merged * row_scale.view(*view_shape)
             weight.data.copy_((base + self.multiplier * (adapted - base)).to(dtype))
@@ -249,6 +247,48 @@ class DoRALoRAModule(LoRAModule):
         self._fused_delta = None
         self._fused = False
 
+    def _low_rank_output(self, x: torch.Tensor) -> torch.Tensor:
+        lx = self.lora_down(self._rebalance(x))
+        # T-LoRA is training-only; eval/inference keep full rank.
+        if self.training:
+            # The shared FP32 mask can promote a low-precision bottleneck.
+            lx = self._gate(lx, lx.dtype).to(lx.dtype)
+
+        if self.dropout is not None and self.training:
+            lx = torch.nn.functional.dropout(lx, p=self.dropout)
+
+        lx, scale = self._apply_rank_dropout(lx)
+        return self.lora_up(lx) * scale
+
+    def _scaled_edit(
+        self,
+        base_output: torch.Tensor,
+        delta_out: torch.Tensor,
+        merged_norm: torch.Tensor,
+        output_dtype: torch.dtype,
+    ) -> torch.Tensor:
+        is_conv2d = isinstance(self.lora_down, torch.nn.Conv2d)
+        bias = getattr(self.org_module_ref[0], "bias", None)
+        base_without_bias = base_output
+        if bias is not None:
+            base_without_bias = base_output - self._view_output_channel_param(
+                bias.to(base_output), base_output, is_conv2d=is_conv2d
+            )
+
+        # Round both operands alike for exact identity at zero init. Widen
+        # before division because even 1 / 1e-6 exceeds FP16 range.
+        magnitude = self.magnitude.to(device=base_output.device, dtype=output_dtype)
+        norm = merged_norm.to(device=base_output.device, dtype=output_dtype)
+        if output_dtype == torch.float16:
+            magnitude, norm = magnitude.float(), norm.float()
+        row_scale = magnitude / norm
+        row_scale = self._view_output_channel_param(row_scale, base_output, is_conv2d=is_conv2d)
+
+        # Residual form preserves the quantized base exactly at zero init,
+        # even when subtracting and re-adding a BF16 bias would round twice.
+        edit = (row_scale - 1) * base_without_bias
+        return edit + delta_out.to(output_dtype) * row_scale
+
     def forward(self, x):
         if not self.enabled or self._fused or self.multiplier == 0:
             return self.org_forward(x)
@@ -258,32 +298,7 @@ class DoRALoRAModule(LoRAModule):
         if self.training and self._skip_module():
             return org_forwarded
 
-        x_lora = self._rebalance(x)
-        lx = self.lora_down(x_lora)
-        # T-LoRA is training-only; eval/inference keep full rank.
-        if self.training:
-            lx = lx * self._timestep_mask
-
-        if self.dropout is not None and self.training:
-            lx = torch.nn.functional.dropout(lx, p=self.dropout)
-
-        lx, scale = self._apply_rank_dropout(lx)
-        delta_out = self.lora_up(lx) * scale
-
-        org_module = self.org_module_ref[0]
-        bias = getattr(org_module, "bias", None)
-        is_conv2d = org_module.__class__.__name__ == "Conv2d"
-        bias_view = None
-        if bias is not None:
-            bias_view = self._view_output_channel_param(
-                bias.to(device=org_forwarded.device, dtype=org_forwarded.dtype),
-                org_forwarded,
-                is_conv2d=is_conv2d,
-            )
-
-        base_without_bias = (
-            org_forwarded if bias_view is None else org_forwarded - bias_view
-        )
+        delta_out = self._low_rank_output(x)
         if self._nf4_base:
             merged_norm = self._nf4_merged_norm(org_forwarded).detach()
         else:
@@ -295,24 +310,12 @@ class DoRALoRAModule(LoRAModule):
                     device=org_forwarded.device, dtype=torch.float32
                 )
             ).detach()
-        row_scale = (
-            self.magnitude.to(device=org_forwarded.device, dtype=org_forwarded.dtype)
-            / merged_norm.to(device=org_forwarded.device, dtype=org_forwarded.dtype)
-        ).clamp_min(1e-6)
-        row_scale = self._view_output_channel_param(
-            row_scale,
-            org_forwarded,
-            is_conv2d=is_conv2d,
-        )
-
-        # Residual form preserves the quantized base exactly at zero init,
-        # even when subtracting and re-adding a BF16 bias would round twice.
-        edit = (row_scale - 1) * base_without_bias
-        edit = edit + delta_out.to(org_forwarded.dtype) * row_scale
+        edit = self._scaled_edit(org_forwarded, delta_out, merged_norm, org_forwarded.dtype)
         adapted = org_forwarded + edit
         if self.multiplier == 1:
-            return adapted
-        return org_forwarded + self.multiplier * (adapted - org_forwarded)
+            return adapted.to(org_forwarded.dtype)
+        result = org_forwarded + self.multiplier * (adapted - org_forwarded)
+        return result.to(org_forwarded.dtype)
 
     def compute_delta(
         self,
@@ -332,14 +335,7 @@ class DoRALoRAModule(LoRAModule):
         if self.training and self._skip_module():
             return torch.zeros_like(base_output)
 
-        x_lora = self._rebalance(x)
-        lx = self.lora_down(x_lora)
-        if self.training:
-            lx = lx * self._timestep_mask
-        if self.dropout is not None and self.training:
-            lx = torch.nn.functional.dropout(lx, p=self.dropout)
-        lx, scale = self._apply_rank_dropout(lx)
-        delta_out = self.lora_up(lx) * scale
+        delta_out = self._low_rank_output(x)
 
         delta_weight = self._delta_weight(multiplier=1.0).to(
             device=base_output.device, dtype=torch.float32
@@ -347,11 +343,5 @@ class DoRALoRAModule(LoRAModule):
         merged_norm = self._compute_weight_norm(
             base_weight.to(device=base_output.device, dtype=torch.float32) + delta_weight
         ).detach()
-        row_scale = (
-            self.magnitude.to(device=base_output.device, dtype=output_dtype)
-            / merged_norm.to(device=base_output.device, dtype=output_dtype)
-        ).clamp_min(1e-6)
-        row_scale = row_scale.view(*([1] * (base_output.ndim - 1)), -1)
-        edit = (row_scale - 1) * base_output
-        edit = edit + delta_out.to(output_dtype) * row_scale
+        edit = self._scaled_edit(base_output, delta_out, merged_norm, output_dtype)
         return (edit * self.multiplier).to(output_dtype)
