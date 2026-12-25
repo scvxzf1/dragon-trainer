@@ -560,32 +560,6 @@ class PpFp16Transaction:
                 "was bypassed; refusing to continue with one half of the model stepped.",
             )
 
-    def _assert_next_scale_agreement(self, next_scale: float) -> None:
-        """Refuse to continue if the stages advanced the scale differently.
-
-        ``_assert_scale_in_sync`` only compares a stage against *its own*
-        ``GradScaler``, and the non-last stages have none, so a policy or restore
-        divergence would otherwise be invisible until the gradients came out
-        wrong.  One ``all_gather`` per step turns that into a symmetric, named
-        abort: every rank sees every value and therefore every rank raises.
-        """
-
-        if not _distributed():
-            return
-        world = dist.get_world_size(self._group)
-        mine = torch.tensor([float(next_scale)], dtype=torch.float64)
-        gathered = [torch.empty_like(mine) for _ in range(world)]
-        dist.all_gather(gathered, mine, group=self._group)
-        values = [float(item.item()) for item in gathered]
-        if any(value != values[0] for value in values):
-            raise PipelineParallelError(
-                CODE_SCALER_DECISION_ASYMMETRY,
-                f"pipeline-wide fp16 scale diverged at {self._where}: {values}. "
-                "Every stage must advance the scale from the same policy and the "
-                "same agreed skip decision; a per-rank divergence silently "
-                "rescales the boundary gradients by the scale ratio.",
-            )
-
     def _advance(self, overflow: bool) -> float:
         """Next pipeline-wide scale, from the *agreed* decision."""
 

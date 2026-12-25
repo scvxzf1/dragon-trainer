@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+import errno
 import fnmatch
+import logging
 from pathlib import Path
 import re
 import sys
@@ -23,6 +25,8 @@ from .qtip_hessian import (
     save_qtip_hessian,
 )
 from .qtip_trellis import QtipConfig
+
+logger = logging.getLogger(__name__)
 
 
 def _parse_timesteps(value: str | Iterable[float]) -> list[float]:
@@ -510,8 +514,23 @@ def collect_qtip_hessian(
                 if diag is not None and (mode != "block_ldlq" or full is not None):
                     skipped.append(name)
                     continue
-            except (OSError, ValueError, RuntimeError):
-                pass
+            except (MemoryError, torch.OutOfMemoryError):
+                raise
+            except (OSError, ValueError, RuntimeError) as exc:
+                # Some allocators report OOM as a plain OS or runtime error.
+                if isinstance(exc, OSError) and exc.errno == errno.ENOMEM:
+                    raise
+                if isinstance(exc, RuntimeError) and re.search(
+                    r"\boom\b|out of memory|can't allocate memory|cannot allocate memory",
+                    str(exc),
+                    re.IGNORECASE,
+                ):
+                    raise
+                logger.warning(
+                    "Cannot read cached Hessian for %s (%s), scheduling recollection",
+                    name,
+                    type(exc).__name__,
+                )
         pending.append(name)
     sample_count = 0
     if not dry_run and pending:
