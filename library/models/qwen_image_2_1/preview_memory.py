@@ -26,8 +26,11 @@ def configuration_errors(config, *, family=None):
         errors.append(("qwen_sample_swap_mode", "Expected inherit or custom"))
     if not isinstance(count, int) or isinstance(count, bool) or not 0 <= count <= 30:
         errors.append(("qwen_sample_blocks_to_swap", "Expected an integer between 0 and 30"))
-    family = family or _get(config, "model_family", "anima") or "anima"
-    if family != "qwen_image_2_1":
+    raw_family = family if family is not None else _get(config, "model_family")
+    family = "anima" if raw_family is None else raw_family
+    if isinstance(family, str) and not family.strip():
+        errors.append(("model_family", "model_family must not be empty"))
+    elif family != "qwen_image_2_1":
         for key, default in DEFAULTS.items():
             value = _get(config, key, default)
             if value != default:
