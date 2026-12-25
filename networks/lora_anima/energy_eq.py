@@ -14,18 +14,26 @@ import torch
 from library.config.normalize import is_flag_enabled, normalize_base_compute
 from networks.attn_fuse import match_fused_spec
 
-_SUPPORTED_FAMILIES = frozenset({"anima", "krea2_raw", "z_image", "qwen_image_2_1", "moss_image"})
 _NON_PLAIN_FLAGS = (
     "use_dora", "use_ortho", "use_moe_style", "use_timestep_mask",
     "add_reft", "train_llm_adapter", "num_registers",
 )
 
 
+def _energy_eq_topology(family: str):
+    from library.models.family_registry import MODEL_FAMILY_REGISTRY
+
+    spec = MODEL_FAMILY_REGISTRY.get(family)
+    return spec.topology if spec is not None else None
+
+
 def _require_plain_lora(family, module_class, options):
     from networks.lora_modules import LoRAModule
 
+    topology = _energy_eq_topology(family)
     if (
-        family not in _SUPPORTED_FAMILIES
+        topology is None
+        or not topology.supports_energy_eq
         or module_class is not LoRAModule
         or options.get("network_module") not in (None, "", "networks.lora_anima")
         or any(is_flag_enabled(options.get(key)) for key in _NON_PLAIN_FLAGS)
@@ -79,14 +87,16 @@ class EnergyEq:
         self.validate_training(options)
         _require_plain_lora(family, module_class, options)
         alpha = _nonnegative(options.get("channel_scaling_alpha") or 0, "channel_scaling_alpha")
-        if alpha and family != "anima" and not options.get("lora_channel_stats_path"):
+        topology = _energy_eq_topology(family)
+        if alpha and not topology.has_vendored_channel_stats and not options.get("lora_channel_stats_path"):
             raise ValueError(f"{family} requires its own lora_channel_stats_path for channel scaling")
 
     def validate(self, cfg, unet=None) -> None:
         _require_plain_lora(cfg.model_family, cfg.module_class, vars(cfg))
         if cfg.modules_dim is not None:
             raise ValueError("Energy equalization requires explicit ranks (disable dim_from_weights)")
-        if cfg.model_family != "anima" and not cfg.unet_target_replace_modules:
+        topology = _energy_eq_topology(cfg.model_family)
+        if topology.energy_eq_requires_target_containers and not cfg.unet_target_replace_modules:
             raise ValueError(f"Energy equalization requires {cfg.model_family} DiT target containers")
         # A mixed checkpoint can leave every *selected* attention projection
         # dense while packing the MLP. Its base_compute is still 'bf16'.

@@ -24,6 +24,9 @@ class TopologyCapabilitySpec:
     supports_all_linear_nf4: bool = False
     aqlora_allowed_scopes: frozenset[str] = frozenset()
     aqlora_default_scope: str | None = None
+    supports_energy_eq: bool = False
+    has_vendored_channel_stats: bool = False
+    energy_eq_requires_target_containers: bool = True
 
     @property
     def max_blocks_to_swap(self) -> int:

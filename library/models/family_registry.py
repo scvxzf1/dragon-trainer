@@ -155,6 +155,9 @@ MODEL_FAMILY_REGISTRY: dict[str, ModelFamilySpec] = {
             mixed_nf4_mlp_spec=("mlp", ("layer1", "layer2")),
             aqlora_allowed_scopes=frozenset({"main-mlp"}),
             aqlora_default_scope="main-mlp",
+            supports_energy_eq=True,
+            has_vendored_channel_stats=True,
+            energy_eq_requires_target_containers=False,
         ),
         attention=AttentionCapabilitySpec(
             canonical_modes=frozenset(
@@ -262,6 +265,7 @@ MODEL_FAMILY_REGISTRY: dict[str, ModelFamilySpec] = {
             mixed_nf4_mlp_spec=("mlp", ("gate", "up", "down")),
             aqlora_allowed_scopes=frozenset({"main-blocks", "all-linear", "main-mlp"}),
             aqlora_default_scope="main-blocks",
+            supports_energy_eq=True,
         ),
         attention=AttentionCapabilitySpec(
             canonical_modes=frozenset({"torch", "flash"}),
@@ -357,6 +361,7 @@ MODEL_FAMILY_REGISTRY: dict[str, ModelFamilySpec] = {
             mixed_nf4_mlp_spec=("feed_forward", ("w1", "w2", "w3")),
             aqlora_allowed_scopes=frozenset({"main-blocks", "all-linear", "main-mlp"}),
             aqlora_default_scope="main-blocks",
+            supports_energy_eq=True,
         ),
         attention=AttentionCapabilitySpec(
             canonical_modes=frozenset({"torch", "flash"}),
@@ -438,6 +443,7 @@ MODEL_FAMILY_REGISTRY: dict[str, ModelFamilySpec] = {
             supports_all_linear_nf4=True,
             aqlora_allowed_scopes=frozenset({"main-blocks", "all-linear", "main-mlp"}),
             aqlora_default_scope="main-blocks",
+            supports_energy_eq=True,
         ),
         attention=AttentionCapabilitySpec(
             canonical_modes=frozenset({"torch", "flash"}),
@@ -505,6 +511,7 @@ MODEL_FAMILY_REGISTRY: dict[str, ModelFamilySpec] = {
             block_container="layers",
             default_num_blocks=42,
             known_num_blocks=frozenset({42}),
+            supports_energy_eq=True,
         ),
         attention=AttentionCapabilitySpec(
             canonical_modes=frozenset({"torch"}),
