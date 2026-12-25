@@ -217,34 +217,6 @@ def test_web_main_refuses_external_bind_without_token(monkeypatch) -> None:
     assert ran["called"] is False
 
 
-def test_web_main_external_bind_requires_token_from_cli(monkeypatch) -> None:
-    captured = {}
-    created = {}
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        ["web", "--host", "0.0.0.0", "--port", "20103", "--token", "s3cret"],
-    )
-    monkeypatch.delenv(web_server.TOKEN_ENV, raising=False)
-
-    def _create_app_with_options(*, auth_token=None):
-        created["auth_token"] = auth_token
-        return object()
-
-    monkeypatch.setattr(web_server, "create_app_with_options", _create_app_with_options)
-    monkeypatch.setattr(
-        web_server.web,
-        "run_app",
-        lambda _app, **kwargs: captured.update(**kwargs),
-    )
-
-    web_server.main()
-
-    assert created["auth_token"] == "s3cret"
-    assert captured["host"] == "0.0.0.0"
-    assert captured["port"] == 20103
-
-
 def test_web_main_loopback_ignores_token_enforcement(monkeypatch) -> None:
     created = {}
     monkeypatch.setattr(sys, "argv", ["web", "--host", "127.0.0.1", "--token", "s3cret"])

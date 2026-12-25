@@ -11,7 +11,6 @@ from pathlib import Path
 from urllib.parse import quote
 from typing import Any
 
-import toml
 from PIL import Image
 
 from web.services import path_safety, settings_service
@@ -52,16 +51,15 @@ def _preview_task_label(task: dict[str, Any]) -> str:
     )
 
 
-def _load_settings() -> dict[str, str]:
+def _load_settings(*, raw: dict[str, Any] | None = None) -> dict[str, str]:
     defaults = {
         "training_dir": get("DEFAULT_TRAINING_DIR"),
         "inference_dir": get("DEFAULT_INFERENCE_DIR"),
         "custom_dir": "",
     }
-    raw = call("_load_raw_settings")
-    preview = raw.get("preview", {}) if isinstance(raw, dict) else {}
-    if not isinstance(preview, dict):
-        return defaults
+    if raw is None:
+        raw = call("_load_raw_settings")
+    preview = raw.get("preview", {})
     out = dict(defaults)
     for key in out:
         try:
@@ -82,15 +80,11 @@ def _load_settings() -> dict[str, str]:
     return out
 
 
-def _load_raw_settings() -> dict[str, Any]:
-    settings_file = _settings_file()
-    if not settings_file.exists():
-        return {}
-    try:
-        raw = toml.loads(settings_file.read_text(encoding="utf-8"))
-    except toml.TomlDecodeError:
-        return {}
-    return raw if isinstance(raw, dict) else {}
+def _load_raw_settings(settings_file: Path | None = None) -> dict[str, Any]:
+    raw = settings_service._load_raw_settings(settings_file or _settings_file())
+    if not isinstance(raw.get("preview", {}), dict):
+        raise ValueError("设置文件的 [preview] 必须是 TOML 表")
+    return raw
 
 
 def _read_safetensors_metadata(path: Path) -> dict[str, str]:

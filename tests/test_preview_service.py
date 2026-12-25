@@ -132,6 +132,27 @@ def test_preview_settings_preserve_global_section(tmp_path, monkeypatch):
     assert data["global"]["output_root"] == "custom/runs"
 
 
+@pytest.mark.parametrize("original", [
+    b'[global]\noutput_root = "keep"\n[preview\n',
+    b'[preview]\ncustom_dir = "\xff"\n',
+    b'preview = "keep"\n',
+], ids=["broken-table", "invalid-utf8", "non-table-preview"])
+def test_preview_settings_reject_corruption_without_overwriting(tmp_path, monkeypatch, original):
+    settings_file = tmp_path / "web-ui-settings.toml"
+    settings_file.write_bytes(original)
+    _patch_preview_settings_file(monkeypatch, settings_file, root=tmp_path)
+
+    with pytest.raises(ValueError, match="TOML"):
+        preview_service._load_raw_settings()
+    with pytest.raises(ValueError, match="TOML"):
+        preview_service.get_preview_settings()
+    assert settings_file.read_bytes() == original
+
+    with pytest.raises(ValueError, match="TOML"):
+        preview_service.save_preview_settings({"custom_dir": "output/new"})
+    assert settings_file.read_bytes() == original
+
+
 def test_preview_settings_reject_training_dir_outside_project(tmp_path, monkeypatch):
     settings_file = tmp_path / "configs" / "web-ui-settings.toml"
     settings_file.parent.mkdir(parents=True)
@@ -262,7 +283,12 @@ def test_preview_settings_save_returns_normalized_values_and_revision(tmp_path, 
 
 def test_preview_settings_legacy_save_without_revision_remains_supported(tmp_path, monkeypatch):
     settings_file = tmp_path / "web-ui-settings.toml"
-    _patch_preview_settings_file(monkeypatch, settings_file)
+    _patch_preview_settings_file(monkeypatch, settings_file, root=tmp_path)
+
+    defaults = preview_service.get_preview_settings()
+    assert defaults["training_dir"] == preview_service.DEFAULT_TRAINING_DIR
+    assert defaults["inference_dir"] == preview_service.DEFAULT_INFERENCE_DIR
+    assert not settings_file.exists()
 
     saved = preview_service.save_preview_settings({
         "training_dir": "output/ckpt/legacy",
