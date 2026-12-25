@@ -48,21 +48,32 @@ def measurement(result: dict, blocks: int, *, swap_limit_bytes=None) -> Measurem
 def _validate_launch(args) -> None:
     import torch
 
-    errors = configuration_errors(
+    config_errors = configuration_errors(
         args, world_size=int(os.environ.get("WORLD_SIZE", "1"))
     )
-    if errors:
-        raise ValueError("; ".join(errors))
+    if config_errors:
+        raise ValueError("; ".join(config_errors))
     if not torch.cuda.is_available():
         raise ValueError("AUTO block swap requires CUDA")
-    from library.training.checkpoints import _checkpoint_state_candidates
+    if getattr(args, "checkpointing_epochs", None):
+        from library.training.checkpoints import _checkpoint_state_candidates
 
-    if getattr(args, "checkpointing_epochs", None) and _checkpoint_state_candidates(
-        args
-    ):
-        raise ValueError(
-            "AUTO v1 cannot calibrate a run with an existing auto-resume checkpoint"
-        )
+        errors: list[str] = []
+        candidates = _checkpoint_state_candidates(args, errors=errors)
+        if errors:
+            raise ValueError(
+                "AUTO v1 cannot read auto-resume checkpoint candidates: " + "; ".join(errors)
+            )
+        if any(ckpt_step < args.max_train_steps for ckpt_step, _, _ in candidates):
+            raise ValueError(
+                "AUTO v1 cannot calibrate a run with an existing auto-resume checkpoint"
+            )
+        if candidates:
+            logger.info(
+                "AUTO block swap: all checkpoint candidates reached max_train_steps=%s, "
+                "continuing calibration",
+                args.max_train_steps,
+            )
     if getattr(args, "base_compute", "bf16") == "nf4":
         from library.models.krea2_raw.quantize import inspect_nf4_checkpoint
 
