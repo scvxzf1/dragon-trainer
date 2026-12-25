@@ -141,30 +141,34 @@ def _normalize_payload(payload: dict[str, Any] | None, *, require_all: bool) -> 
 
 
 def _load_presets() -> list[dict[str, Any]]:
-    path = _presets_file()
-    try:
-        raw = toml.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
-    except (OSError, toml.TomlDecodeError):
-        raw = {}
-    values = raw.get("presets") if isinstance(raw, dict) else []
-    if not isinstance(values, list):
+    raw = tagging_settings._read_toml(_presets_file(), "打标提示词预设文件")
+    if raw is None:
         return []
+    values = raw.get("presets")
+    if raw.keys() != {"presets"} or not isinstance(values, list):
+        raise ValueError("打标提示词预设文件结构无效")
     presets: list[dict[str, Any]] = []
     seen: set[str] = set()
-    for raw_item in values[:MAX_PRESETS]:
-        if not isinstance(raw_item, dict):
-            continue
-        preset_id = str(raw_item.get("id") or "").strip()
-        if not preset_id or preset_id in seen:
-            continue
+    for index, raw_item in enumerate(values, 1):
         try:
+            if not isinstance(raw_item, dict):
+                raise ValueError
+            preset_id = raw_item.get("id")
+            if not isinstance(preset_id, str) or not preset_id or preset_id != preset_id.strip() or len(preset_id) > 64:
+                raise ValueError
+            if preset_id in seen or _builtin_by_id(preset_id) is not None:
+                raise ValueError
             normalized = _normalize_payload(raw_item, require_all=True)
-        except ValueError:
-            continue
+            schema = {"id": preset_id, **normalized, "created_at": 0.0, "updated_at": 0.0}
+            if "user_prompt" not in raw_item:
+                schema["prompt"] = normalized["user_prompt"]
+            tagging_settings._validate_stored_fields(raw_item, schema, "提示词预设")
+        except (ValueError, OverflowError):
+            raise ValueError(f"打标提示词预设文件第 {index} 条记录无效或 ID 重复") from None
         seen.add(preset_id)
         presets.append(
             {
-                "id": preset_id[:64],
+                "id": preset_id,
                 **normalized,
                 "created_at": _timestamp(raw_item.get("created_at")),
                 "updated_at": _timestamp(raw_item.get("updated_at")),

@@ -4,11 +4,15 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
+import logging
 import os
 from pathlib import Path
 import time
+from types import BuiltinFunctionType, FunctionType, MethodType
 import uuid
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 
 class GpuBusyError(RuntimeError):
@@ -76,8 +80,13 @@ class GpuArbiter:
         for callback in list(self._release_listeners):
             try:
                 callback()
-            except Exception:
-                pass
+            except Exception as exc:
+                # Never format arbitrary callable instances or exception payloads.
+                if type(callback) in (FunctionType, MethodType, BuiltinFunctionType):
+                    name = callback.__qualname__
+                else:
+                    name = type(callback).__qualname__
+                logger.warning("GPU release listener %.160s failed (%s)", name, type(exc).__name__)
 
     def _reap_dead_unlocked(self, *, exclude_lease_id: str | None = None) -> list[str]:
         dead: list[str] = []

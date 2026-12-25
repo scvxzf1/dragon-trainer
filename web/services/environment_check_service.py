@@ -30,8 +30,10 @@ MODEL_PATH_CHECKS = (
 def run_environment_check() -> dict[str, Any]:
     checks: list[dict[str, Any]] = []
 
-    def add(level, key, message, *, path=None, group="runtime", hint="", detail=""):
+    def add(level, key, message, *, path=None, group="runtime", hint="", detail="", source=""):
         item = {"level": level, "key": key, "message": message, "group": group}
+        if source:
+            item["source"] = source
         if path is not None:
             item["path"] = str(path)
         if hint:
@@ -79,7 +81,9 @@ def run_environment_check() -> dict[str, Any]:
             add("warning", key, f"{label} 不可用", group="platform_tools", detail=detail)
         else:
             add("error", key, f"{label} 不可用", group="platform_tools", detail=detail)
-    _check_model_paths(add)
+    paths_valid = _check_path_overrides(add)
+    if paths_valid:
+        _check_model_paths(add)
     probe = _probe_imports(info["project_python"])
     if probe.get("error"):
         add("error", "python_import_probe", probe["error"], group="python_packages")
@@ -96,62 +100,8 @@ def run_environment_check() -> dict[str, Any]:
             add("ok", "cuda_available", "PyTorch CUDA 可用", group="gpu_stack", detail=str(tc.get("devices")))
         else:
             add("warning", "cuda_available", "PyTorch 未检测到 CUDA", group="gpu_stack")
-    try:
-        from library.env import get_configs_root, get_training_history_root, get_training_queue_root
-        from web.services.settings_service import resolve_output_root
-
-        configs_root = Path(get_configs_root()).resolve()
-        output_root = Path(resolve_output_root()).resolve()
-        history_root = Path(get_training_history_root()).resolve()
-        queue_root = Path(get_training_queue_root()).resolve()
-        info["effective_roots"] = {
-            "project_root": str(Path(ROOT).resolve()),
-            "configs_root": str(configs_root),
-            "output_root": str(output_root),
-            "history_root": str(history_root),
-            "queue_root": str(queue_root),
-        }
-        add(
-            "ok",
-            "effective_configs_root",
-            f"配置根: {configs_root}",
-            path=configs_root,
-            group="web_runtime",
-        )
-        add(
-            "ok",
-            "effective_output_root",
-            f"输出根: {output_root}",
-            path=output_root,
-            group="web_runtime",
-        )
-        add(
-            "ok",
-            "effective_history_root",
-            f"历史根: {history_root}",
-            path=history_root,
-            group="web_runtime",
-        )
-        add(
-            "ok",
-            "effective_queue_root",
-            f"队列根: {queue_root}",
-            path=queue_root,
-            group="web_runtime",
-        )
-        output_root.mkdir(parents=True, exist_ok=True)
-        t = output_root / ".env_probe"
-        t.write_text("ok", encoding="utf-8")
-        t.unlink(missing_ok=True)
-        add(
-            "ok",
-            "output_root_writable",
-            f"输出根目录可写: {output_root}",
-            path=output_root,
-            group="web_runtime",
-        )
-    except Exception as e:
-        add("warning", "web_runtime", str(e), group="web_runtime")
+    if paths_valid:
+        _check_runtime_roots(info, add)
     errors = [c for c in checks if c["level"] == "error"]
     warnings = [c for c in checks if c["level"] == "warning"]
     titles = {
@@ -168,6 +118,74 @@ def run_environment_check() -> dict[str, Any]:
         grouped.setdefault(c["group"], []).append(c)
     groups = [{"key": k, "title": titles.get(k, k), "checks": grouped[k]} for k in titles if grouped.get(k)]
     return {"ok": not errors, "platform": info, "summary": {"errors": len(errors), "warnings": len(warnings), "checks": len(checks)}, "checks": checks, "errors": errors, "warnings": warnings, "groups": groups}
+
+
+def _check_path_overrides(add: Callable[..., None]) -> bool:
+    """The environment resolver otherwise treats broken path overrides as absent."""
+    source = ".anima-webui-settings.toml"
+    try:
+        from library.env import _webui_paths_file
+        from web.services import settings_service
+
+        for path in dict.fromkeys((_webui_paths_file(), settings_service.ROOT / source)):
+            source = _config_source(path)
+            settings_service._read_path_settings(path)
+    except Exception as exc:
+        add(
+            "error", "path_overrides", f"路径配置读取失败（来源 {source}）",
+            group="web_runtime", source=source, detail=type(exc).__name__,
+            hint="检查路径配置的 [paths] 节和文件读取权限",
+        )
+        return False
+    return True
+
+
+def _check_runtime_roots(info: dict[str, Any], add: Callable[..., None]) -> None:
+    root_key = "web_runtime"
+    root_source = "WebUI"
+    try:
+        from library.env import get_configs_root, get_training_history_root, get_training_queue_root
+        from web.services.settings_service import resolve_output_root
+
+        roots = {"project_root": str(Path(ROOT).resolve())}
+        info["effective_roots"] = roots
+        for name, root_source, resolve in (
+            ("configs_root", "配置根", get_configs_root),
+            ("output_root", "输出根", resolve_output_root),
+            ("history_root", "历史根", get_training_history_root),
+            ("queue_root", "队列根", get_training_queue_root),
+        ):
+            root_key = f"effective_{name}"
+            path = Path(resolve()).resolve()
+            roots[name] = str(path)
+            add("ok", root_key, f"{root_source}: {path}", path=path, group="web_runtime")
+    except Exception as exc:
+        add(
+            "error", root_key, f"{root_source}解析失败", group="web_runtime",
+            source=root_source, detail=type(exc).__name__,
+        )
+    else:
+        _check_output_writable(Path(roots["output_root"]), add)
+
+
+def _check_output_writable(output_root: Path, add: Callable[..., None]) -> None:
+    try:
+        output_root.mkdir(parents=True, exist_ok=True)
+        t = output_root / ".env_probe"
+        t.write_text("ok", encoding="utf-8")
+        t.unlink(missing_ok=True)
+        add(
+            "ok",
+            "output_root_writable",
+            f"输出根目录可写: {output_root}",
+            path=output_root,
+            group="web_runtime",
+        )
+    except OSError as exc:
+        add(
+            "warning", "output_root_writable", "输出根目录写入检查失败", group="web_runtime",
+            detail=type(exc).__name__,
+        )
 
 
 def check_preprocess_environment_for_preflight(add: Callable[..., None]) -> None:
@@ -198,134 +216,128 @@ def _run_cmd(cmd, timeout=5.0):
 
 
 def _check_model_paths(add: Callable[..., None]) -> None:
-    settings = _load_model_path_settings()
+    settings = _load_model_path_settings(add)
+    if settings is None:
+        return
     for key, label, suffixes in MODEL_PATH_CHECKS:
-        raw = str(settings.get(key) or "").strip()
+        raw, source = settings.get(key, ("", "未配置"))
+        check = {"group": "model_paths", "source": source}
+        label = f"{label}（来源 {source}）"
         if not raw:
-            add("error", f"model_{key}", f"{label} 路径为空", group="model_paths", hint="在全局模型配置填写模型路径，或执行 python tasks.py download-models")
-            continue
-        path = _resolve_project_path(raw)
-        if not path.exists():
             add(
-                "error",
-                f"model_{key}",
-                f"{label} 不存在",
-                path=path,
-                group="model_paths",
+                "error", f"model_{key}", f"{label} 路径为空", **check,
+                hint="在全局模型配置填写模型路径，或执行 python tasks.py download-models",
+            )
+            continue
+        try:
+            path = _resolve_project_path(raw)
+            exists = path.exists()
+            is_file = path.is_file()
+        except (OSError, ValueError, RuntimeError) as exc:
+            add("error", f"model_{key}", f"{label} 路径解析失败", detail=type(exc).__name__, **check)
+            continue
+        if not exists:
+            add(
+                "error", f"model_{key}", f"{label} 不存在", path=path, **check,
                 hint="检查全局模型配置中的路径，或执行 python tasks.py download-models",
             )
-            continue
-        if not path.is_file():
-            add("error", f"model_{key}", f"{label} 不是文件", path=path, group="model_paths")
-            continue
-        if path.suffix.lower() not in suffixes:
+        elif not is_file:
+            add("error", f"model_{key}", f"{label} 不是文件", path=path, **check)
+        elif path.suffix.lower() not in suffixes:
             add(
-                "warning",
-                f"model_{key}",
-                f"{label} 后缀可能不匹配: {path.suffix or '无后缀'}",
-                path=path,
-                group="model_paths",
-                hint="确认这是可加载的模型权重文件",
+                "warning", f"model_{key}", f"{label} 后缀可能不匹配: {path.suffix or '无后缀'}",
+                path=path, hint="确认这是可加载的模型权重文件", **check,
             )
-            continue
-        add("ok", f"model_{key}", f"{label} 已找到", path=path, group="model_paths")
+        else:
+            add("ok", f"model_{key}", f"{label} 已找到", path=path, **check)
 
 
-def _load_model_path_settings() -> dict[str, str]:
-    settings: dict[str, str] = {}
+def _config_source(path: Path) -> str:
     try:
-        from web.services.settings_service import get_global_settings
-
-        global_settings = get_global_settings()
-    except Exception:
-        global_settings = {}
-    defaults = global_settings.get("defaults") if isinstance(global_settings.get("defaults"), dict) else {}
-    for key, _, _ in MODEL_PATH_CHECKS:
-        settings[key] = str(defaults.get(key) or "").strip()
-    for key, _, _ in MODEL_PATH_CHECKS:
-        if key in global_settings:
-            value = str(global_settings.get(key) or "").strip()
-            if value:
-                settings[key] = value
-    for root in _model_path_config_roots():
-        root_settings = _load_model_path_settings_from_config_root(root)
-        for key, _, _ in MODEL_PATH_CHECKS:
-            if not settings.get(key) and root_settings.get(key):
-                settings[key] = root_settings[key]
-    return settings
+        return path.relative_to(ROOT).as_posix()
+    except ValueError:
+        return f"外置配置 {path.name}"
 
 
-def _webui_settings_file(configs_root: Path) -> Path:
-    """解析设置文件；显式覆盖优先，否则回退到给定配置根。
-
-    保留按 configs_root 扫描的能力：只有当存在显式覆盖
-    （ANIMA_WEBUI_SETTINGS_FILE / [paths].settings_file）时才统一走覆盖路径。
-    """
-    from library.env import get_configs_root, get_webui_settings_file
-
-    fallback = configs_root / "web-ui-settings.toml"
+def _load_model_path_settings(add: Callable[..., None]) -> dict[str, tuple[str, str]] | None:
+    """Keep each value paired with its source. Never probe defaults after a failed read."""
+    settings: dict[str, tuple[str, str]] = {}
+    stage, source = "configs_root", "配置根 get_configs_root"
     try:
-        resolved = get_webui_settings_file()
-        default_file = Path(get_configs_root()) / "web-ui-settings.toml"
-        if resolved.resolve() != default_file.resolve():
-            return resolved
-    except OSError:
-        return fallback
-    return fallback
-
-
-def _load_model_path_settings_from_config_root(configs_root: Path) -> dict[str, str]:
-    settings: dict[str, str] = {}
-    base = _read_toml(configs_root / "base.toml")
-    for key, _, _ in MODEL_PATH_CHECKS:
-        settings[key] = str(base.get(key) or "").strip()
-    web_settings = _read_toml(_webui_settings_file(configs_root))
-    section = web_settings.get("global") if isinstance(web_settings.get("global"), dict) else {}
-    for key, _, _ in MODEL_PATH_CHECKS:
-        if key in section:
-            value = str(section.get(key) or "").strip()
-            if value:
-                settings[key] = value
-    return settings
-
-
-def _model_path_config_roots() -> list[Path]:
-    roots: list[Path] = []
-    try:
-        from library.env import get_configs_root
-
-        roots.append(get_configs_root())
-    except Exception:
-        pass
-    try:
+        from library.env import get_configs_root, get_webui_settings_file
         from web.services import settings_service
 
-        roots.append(settings_service.SETTINGS_FILE.parent)
-    except Exception:
-        pass
-    roots.append(ROOT / "configs")
-    unique: list[Path] = []
-    seen: set[str] = set()
-    for root in roots:
-        try:
-            marker = str(root.resolve())
-        except OSError:
-            marker = str(root)
-        if marker in seen:
-            continue
-        seen.add(marker)
-        unique.append(root)
-    return unique
+        configs_root = get_configs_root().resolve()
+        stage, source = "settings_file", "WebUI 设置路径 get_webui_settings_file"
+        resolved = get_webui_settings_file().resolve()
+        override = resolved if resolved != (configs_root / "web-ui-settings.toml").resolve() else None
+        source = "WebUI 设置根 SETTINGS_FILE"
+        settings_file = Path(settings_service.SETTINGS_FILE)
+        settings_root = settings_file.parent.resolve()
+
+        # The service already merges base defaults into its public values and
+        # tolerates malformed base.toml. Check both inputs before trusting them.
+        stage, source = "config_file", _config_source(settings_file)
+        section = _read_toml(settings_file, web_settings=True)
+        base_file = settings_root / "base.toml"
+        source = _config_source(base_file)
+        base = _read_toml(base_file)
+        stage, source = "global_settings", f"get_global_settings ({_config_source(settings_file)})"
+        global_settings = settings_service.get_global_settings()
+        defaults = global_settings.get("defaults", {})
+        if global_settings.get("ok") is False or not isinstance(defaults, dict):
+            raise ValueError
+        for key, _, _ in MODEL_PATH_CHECKS:
+            value = str(global_settings.get(key) or defaults.get(key) or "").strip()
+            if not value:
+                continue
+            if value == section.get(key):
+                origin = _config_source(settings_file)
+            elif value == base.get(key):
+                origin = _config_source(base_file)
+            else:
+                origin = "get_global_settings"
+            settings[key] = (value, origin)
+
+        # Preserve the existing fallback order for genuinely absent values.
+        stage, source = "configs_root", "项目配置根"
+        roots = dict.fromkeys((configs_root, settings_root, (ROOT / "configs").resolve()))
+        for root in roots:
+            if len(settings) == len(MODEL_PATH_CHECKS):
+                break
+            for path, web_settings in ((override or root / "web-ui-settings.toml", True), (root / "base.toml", False)):
+                if path in (settings_file, base_file):
+                    continue
+                stage, source = "config_file", _config_source(path)
+                for key, value in _read_toml(path, web_settings=web_settings).items():
+                    settings.setdefault(key, (value, source))
+    except Exception as exc:
+        add(
+            "error", stage, f"模型配置读取或解析失败（来源 {source}）", group="model_paths",
+            source=source, detail=type(exc).__name__, hint="检查配置文件格式、读取权限及配置根设置",
+        )
+        return None
+    return settings
 
 
-def _read_toml(path: Path) -> dict[str, Any]:
-    if not path.is_file():
-        return {}
+def _read_toml(path: Path, *, web_settings: bool = False) -> dict[str, str]:
     try:
         raw = tomllib.loads(path.read_text(encoding="utf-8"))
-    except (OSError, tomllib.TOMLDecodeError):
+    except FileNotFoundError:
+        if path.is_symlink():
+            raise
         return {}
-    return raw if isinstance(raw, dict) else {}
+    section = raw.get("global", {}) if web_settings else raw
+    if not isinstance(section, dict):
+        raise ValueError
+    values = {}
+    for key, _, _ in MODEL_PATH_CHECKS:
+        value = section.get(key, "")
+        if not isinstance(value, str) or "\x00" in value:
+            raise ValueError
+        if value.strip():
+            values[key] = value.strip()
+    return values
 
 
 def _resolve_project_path(value: str) -> Path:

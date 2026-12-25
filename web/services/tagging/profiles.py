@@ -14,8 +14,6 @@ from functools import wraps
 from pathlib import Path
 from typing import Any
 
-import toml
-
 from . import settings as tagging_settings
 from .provider_registry import get_provider_type, list_provider_types, normalize_provider
 
@@ -42,7 +40,7 @@ def profiles_file() -> Path:
 
 
 def profile_store_exists() -> bool:
-    return profiles_file().is_file()
+    return tagging_settings._store_exists(profiles_file(), "打标接入预设文件")
 
 
 def list_profiles() -> dict[str, Any]:
@@ -88,16 +86,16 @@ def get_effective_settings(profile_id: str | None = None) -> dict[str, Any]:
 def get_profile_api_key(profile_id: str | None = None) -> str:
     """Resolve a profile-specific key without exposing it to callers."""
 
-    profiles, active_id = _load_profiles()
+    _, active_id = _load_profiles()
     target_id = str(profile_id or active_id).strip() or active_id
+    return _api_key_for_id(target_id)
+
+
+def _api_key_for_id(target_id: str) -> str:
     if target_id == LEGACY_PROFILE_ID:
         return tagging_settings._get_legacy_api_key()
-    raw = _read_secrets()
-    profile_secrets = raw.get("profiles") if isinstance(raw.get("profiles"), dict) else {}
-    value = profile_secrets.get(target_id) if isinstance(profile_secrets, dict) else None
-    if isinstance(value, dict):
-        return str(value.get("api_key") or "").strip()
-    return ""
+    raw = tagging_settings._read_secrets()
+    return raw.get("profiles", {}).get(target_id, {}).get("api_key", "").strip()
 
 
 def _locked_profile_write(function):
@@ -211,30 +209,36 @@ def save_active_compat(payload: dict[str, Any] | None) -> dict[str, Any]:
 
 
 def _load_profiles() -> tuple[list[dict[str, Any]], str]:
-    if not profile_store_exists():
+    raw = tagging_settings._read_toml(profiles_file(), "打标接入预设文件")
+    if raw is None:
         legacy = _legacy_profile()
         return [legacy], legacy["id"]
-    raw = _read_toml(profiles_file())
-    values = raw.get("profiles") if isinstance(raw.get("profiles"), list) else []
+    values = raw.get("profiles")
+    if raw.keys() != {"profiles", "active_profile_id"} or not isinstance(values, list) or not values:
+        raise ValueError("打标接入预设文件结构无效")
     profiles: list[dict[str, Any]] = []
     seen: set[str] = set()
-    for item in values[:MAX_PROFILES]:
-        if not isinstance(item, dict):
-            continue
+    # The creation limit must never truncate a read-modify-write operation.
+    for index, item in enumerate(values, 1):
         try:
+            if not isinstance(item, dict) or not item.get("id"):
+                raise ValueError
+            if not isinstance(item.get("config"), dict) or not str(item.get("provider") or "").strip():
+                raise ValueError
             normalized = _normalize_profile(item)
-        except ValueError:
-            continue
+            tagging_settings._validate_stored_fields(item, normalized, "接入预设")
+            tagging_settings._validate_stored_fields(item["config"], normalized["config"], "接入预设配置")
+            if item["id"] != normalized["id"] or item.get("kind", normalized["kind"]) != normalized["kind"]:
+                raise ValueError
+        except (ValueError, OverflowError):
+            raise ValueError(f"打标接入预设文件第 {index} 条记录无效") from None
         if normalized["id"] in seen:
-            continue
+            raise ValueError("打标接入预设文件存在重复 ID")
         seen.add(normalized["id"])
         profiles.append(normalized)
-    if not profiles:
-        legacy = _legacy_profile()
-        return [legacy], legacy["id"]
-    active = str(raw.get("active_profile_id") or "").strip()
-    if active not in seen:
-        active = profiles[0]["id"]
+    active = raw["active_profile_id"]
+    if not isinstance(active, str) or active not in seen:
+        raise ValueError("打标接入预设文件中的活动 ID 无效")
     return profiles, active
 
 
@@ -351,7 +355,7 @@ def _normalize_local_config(provider: str, source: dict[str, Any]) -> dict[str, 
 def _public_profile(profile: dict[str, Any]) -> dict[str, Any]:
     provider = get_provider_type(profile["provider"])
     config = dict(profile.get("config") or {})
-    key_configured = bool(get_profile_api_key(profile["id"])) if provider["kind"] == "external" else False
+    key_configured = bool(_api_key_for_id(profile["id"])) if provider["kind"] == "external" else False
     if provider["kind"] == "external":
         ready = bool(config.get("base_url") and config.get("model"))
         status = "ready" if ready else "needs_config"
@@ -456,19 +460,6 @@ def _validate_secret_payload(profile: dict[str, Any], payload: dict[str, Any]) -
         str(payload.get("api_key") or "").strip() or payload.get("clear_api_key")
     ):
         raise ValueError("本地接入不使用 API Key")
-
-
-def _read_secrets() -> dict[str, Any]:
-    raw = tagging_settings._read_toml(tagging_settings.SECRETS_FILE)
-    return raw if isinstance(raw, dict) else {}
-
-
-def _read_toml(path: Path) -> dict[str, Any]:
-    try:
-        raw = toml.loads(Path(path).read_text(encoding="utf-8")) if Path(path).is_file() else {}
-    except (OSError, toml.TomlDecodeError):
-        return {}
-    return raw if isinstance(raw, dict) else {}
 
 
 def _timestamp(value: Any, default: float) -> float:

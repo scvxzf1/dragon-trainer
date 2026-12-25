@@ -152,6 +152,44 @@ def _make_bare_training_service(app: web.Application, tmp_path: Path) -> Trainin
     return svc
 
 
+def test_training_policy_failure_keeps_queue_and_reports_warning(monkeypatch, caplog):
+    from web.services.training import constants
+
+    def fail():
+        raise ValueError("private configuration")
+
+    monkeypatch.setattr(ts_module, "_load_training_queue_state", lambda: {"items": [], "max_attempts": 4})
+    monkeypatch.setattr(ts_module, "_mark_orphaned_running_history_tasks", lambda: 0)
+    monkeypatch.setattr(constants, "apply_training_policy_to_facade", fail)
+    service = TrainingService(web.Application())
+    snapshot = service.get_status_snapshot()
+    assert snapshot["status"] == "idle"
+    assert service._queue_max_attempts == 4
+    assert "训练策略初始化失败" in snapshot["training_policy_error"]
+    assert "training_policy" in caplog.text and "ValueError" in caplog.text
+    assert "private configuration" not in caplog.text + str(snapshot)
+
+
+def test_release_listener_failure_is_identified_and_isolated(caplog):
+    calls = []
+
+    def broken_listener():
+        raise RuntimeError("private payload")
+
+    async def run():
+        arbiter = GpuArbiter()
+        arbiter.add_release_listener(broken_listener)
+        arbiter.add_release_listener(lambda: calls.append("released"))
+        lease = await arbiter.acquire("training", "example", [0])
+        assert await arbiter.release(lease.lease_id)
+        assert await arbiter.snapshot() == []
+
+    asyncio.run(run())
+    assert calls == ["released"]
+    assert "broken_listener" in caplog.text and "RuntimeError" in caplog.text
+    assert "private payload" not in caplog.text
+
+
 def test_arbiter_validation_all_gpu_and_multigpu_conflicts():
     async def run():
         arbiter = GpuArbiter()

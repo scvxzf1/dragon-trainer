@@ -99,6 +99,70 @@ def test_malformed_secrets_are_not_overwritten(tmp_path, monkeypatch) -> None:
     assert not settings.SETTINGS_FILE.exists()
 
 
+@pytest.mark.parametrize("damage", ["toml", "utf8", "empty", "table", "duplicate", "missing_id",
+                                    "invalid_provider", "invalid_config", "invalid_active", "unreadable"])
+def test_damaged_profile_store_blocks_writes_and_legacy_fallback(tmp_path, monkeypatch, damage):
+    _patch_paths(tmp_path, monkeypatch)
+    profiles.create_profile({"id": "second", "name": "second", "api_key": "keep"})
+    path = profiles.profiles_file()
+    secret = settings.SECRETS_FILE.read_bytes()
+    raw = toml.loads(path.read_text(encoding="utf-8"))
+    second = raw["profiles"][1]
+    if damage == "duplicate":
+        second["id"] = raw["active_profile_id"]
+    elif damage == "missing_id":
+        del second["id"]
+    elif damage == "invalid_provider":
+        second["provider"] = "private-value"
+    elif damage == "invalid_config":
+        second["config"] = "private-value"
+    elif damage == "invalid_active":
+        raw["active_profile_id"] = "missing"
+    elif damage == "unreadable":
+        read = type(path).read_text
+
+        def deny(target, *args, **kwargs):
+            if target == path:
+                raise PermissionError("private-value")
+            return read(target, *args, **kwargs)
+
+        monkeypatch.setattr(type(path), "read_text", deny)
+    before = {"toml": b"[private-value", "utf8": b"\xff", "empty": b"", "table": b"[profiles]"}.get(
+        damage, toml.dumps(raw).encode()
+    )
+    path.write_bytes(before)
+    for action in (
+        profiles.list_profiles,
+        lambda: profiles.create_profile({"name": "new"}),
+        lambda: profiles.update_profile(profiles.LEGACY_PROFILE_ID, {"name": "changed"}),
+        lambda: settings.save_settings({"model": "changed", "clear_api_key": True}),
+    ):
+        with pytest.raises(ValueError, match="预设文件") as error:
+            action()
+        assert "private-value" not in str(error.value)
+        assert path.read_bytes() == before
+        assert settings.SECRETS_FILE.read_bytes() == secret
+        assert not settings.SETTINGS_FILE.exists()
+
+
+def test_profile_update_preserves_entries_beyond_creation_limit(tmp_path, monkeypatch):
+    _patch_paths(tmp_path, monkeypatch)
+    path = profiles.profiles_file()
+    path.parent.mkdir(parents=True)
+    entries = [
+        {"id": f"p{i}", "name": str(i), "provider": "openai_compatible", "config": {"model": str(i)}}
+        for i in range(101)
+    ]
+    path.write_text(toml.dumps({"active_profile_id": "p100", "profiles": entries}), encoding="utf-8")
+    with pytest.raises(ValueError, match="最多"):
+        profiles.create_profile({"name": "extra"})
+    profiles.update_profile("p0", {"name": "changed"})
+    saved = toml.loads(path.read_text(encoding="utf-8"))
+    assert [item["id"] for item in saved["profiles"]] == [item["id"] for item in entries]
+    assert saved["active_profile_id"] == "p100"
+    assert settings.load_settings()["model"] == "100"
+
+
 def test_failed_secret_write_restores_profile_and_previous_key(tmp_path, monkeypatch):
     _patch_paths(tmp_path, monkeypatch)
     profiles.create_profile({"id": "secondary", "name": "original", "api_key": "original-key"})
