@@ -270,6 +270,6 @@ python inference.py \
 - `library/vision/resampler.py` — `PerceiverResampler` (extracted from the archived img2emb pipeline).
 - `library/vision/buckets.py` — per-encoder PE bucket spec for dynamic-resolution resize.
 - `train.py` — `_maybe_set_ip_tokens` hook in `get_noise_pred_and_target`; calls `set_diagnostics_enabled` after the network is built; per-epoch `diagnostic_summary` log.
-- `library/inference/generation.py` — `_setup_ip_adapter` in `generate()`; `--ip_image_match_size` aspect snap.
+- [`generate()`](../../library/inference/generation.py) calls [`_setup_ip_adapter`](../../library/inference/generation_adapters.py), which selects the closest aspect-ratio bucket when `--ip_image_match_size` is set.
 - `library/anima/training.py` — `--use_ip_adapter`, `--ip_image_drop_p`, `--ip_encoder`, `--ip_features_cache_to_disk` argparse.
 - `configs/methods/ip_adapter.toml` — method config.

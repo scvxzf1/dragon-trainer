@@ -79,13 +79,12 @@ SiLU → Linear 2048→256 (".1", down) → Linear 256→6144 (".2", up)
 include_patterns = [".*adaln_up_.*"]
 ```
 
-- `train_adaln`：往 `include_patterns` 追加 `.*adaln_up_.*`。这是
-  **exclude 覆盖，不是白名单**——`_DEFAULT_EXCLUDE`
-  （`config.py:216`）里列了 `adaln_up_`，include 命中即翻案，默认的 attn+MLP
-  目标集不受影响。
+- `train_adaln` 往 `include_patterns` 追加 `.*adaln_up_.*`，覆盖
+  [`_DEFAULT_EXCLUDE`](../../networks/lora_anima/config.py) 对 `adaln_up_` 的排除规则，
+  保留默认的 attn+MLP 目标集。
 - `adaln_rank`：写进 `reg_dims`（同一 pattern）。0 / 缺省 = 跟网络同 rank。
 - `adaln_alpha`：写进 `reg_alphas`。0 / 缺省时按 √r 律从网络自身 rank/alpha 推导。
-- `adaln_rank` / `adaln_alpha` 不带 `train_adaln` 会直接 `ValueError`。
+- 未启用 `train_adaln` 时，`adaln_rank` 或 `adaln_alpha` 大于 0 才会触发要求启用该开关的 `ValueError`。两者均为 0 或缺省时保留默认行为。
 
 三个键都在 `networks/registry_api.py::SHARED_KWARG_FLAGS` 里注册过，因此可以
 写成**顶层 TOML 键**而不必塞 `network_args`——`bootstrap.build_net_kwargs` 只

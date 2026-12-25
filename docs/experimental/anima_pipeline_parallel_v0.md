@@ -237,7 +237,9 @@ PP v0 的处理：`library/training/pp/schedule.py` 用 `scale_grads=False` 构�
 PP v0 的 checkpoint 是 per-rank 的：每个 rank 只保存自己那一段的 adapter/optimizer 状态，
 全 rank 先协商（step / topology / 内容哈希）再落盘，恢复时逐位一致。因此
 `accelerator.save_state` 形态的「两 rank 全状态写进一个目录」在 PP 下不可恢复，被具名拒绝
-（`pp_accelerate_checkpoint_unsupported`）。入口见 `library/training/pp/checkpoint.py`。
+（`pp_accelerate_checkpoint_unsupported`）。[bundle_io.py](../../library/training/pp/bundle_io.py)
+的 `save_pp_bundle` 和 `resume_pp_bundle` 负责训练状态包的保存与恢复，分 rank 协议见
+[checkpoint.py](../../library/training/pp/checkpoint.py)。
 
 ## 相关测试
 

@@ -216,12 +216,12 @@ So the per-block post-RoPE post-norm `(K_c, V_c)` tensors that
 reference latent. Computing them once and pinning them is bit-equivalent to
 recomputing every step.
 
-**Lifecycle.** `_setup_easycontrol` in `library/inference/generation.py`
-calls:
+**Lifecycle.** [`generate()`](../../library/inference/generation.py) calls
+[`_setup_easycontrol`](../../library/inference/generation_adapters.py) to set the reference latent and cache its keys and values.
 
 ```python
-network.set_cond(cond_latent)        # encode reference, stage cond_x_in for block 0
-network.precompute_cond_kv()         # walk cond stream once, fill _cond_kv_cache
+network.set_cond(cond_latent.to(device, dtype=runtime_dtype))
+network.precompute_cond_kv()  # walk the conditioning stream once
 ```
 
 After this, `EasyControlNetwork._cond_kv_cache` holds a
