@@ -277,7 +277,7 @@ export function CacheGovernanceDrawer({ roots, onClose, onCompleted }: {
       <div className="cache-results">
         {error && <p role="alert">{error.message}</p>}
         {!error && !audit.data && !preview.data && <p role="status">{busy ? "正在扫描缓存文件…" : "选择目录和模型族后，开始巡检预处理缓存。"}</p>}
-        {valid && root.access === "cleanup" && preview.data && <CleanupPreview plan={preview.data} confirmed={confirmed}
+        {valid && root?.access === "cleanup" && preview.data && <CleanupPreview plan={preview.data} confirmed={confirmed}
           setConfirmed={setConfirmed} pending={cleanup.isPending}
           submit={() => cleanup.mutate({ request: preview.variables, plan: preview.data })} />}
         {audit.data && <AuditReport result={audit.data} />}
