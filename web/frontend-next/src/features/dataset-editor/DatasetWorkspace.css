@@ -773,7 +773,8 @@
   opacity: 0.55;
 }
 
-.primary-command {
+.dataset-page .primary-command,
+.dataset-dialog .primary-command {
   color: #fff !important;
   background: var(--accent) !important;
   border-color: var(--accent) !important;

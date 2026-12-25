@@ -3,24 +3,19 @@
    ============================================ */
 
 /* Enhanced color tokens for training workspace */
-:root {
+.training-config-shell {
   /* Accent variations */
   --accent-bright: #3B6DFF;
-  --accent-dim: rgba(59, 109, 255, 0.12);
-  --accent-hover: #2856E8;
 
   /* Success states */
-  --success: #10B981;
   --success-dim: rgba(16, 185, 129, 0.12);
   --success-hover: #059669;
 
   /* Warning states */
-  --warning: #F59E0B;
   --warning-dim: rgba(245, 158, 11, 0.12);
   --warning-hover: #D97706;
 
   /* Danger states */
-  --danger: #EF4444;
   --danger-dim: rgba(239, 68, 68, 0.12);
   --danger-hover: #DC2626;
 
@@ -46,16 +41,10 @@
   --text-on-danger: #FFFFFF;
 }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    /* Darker surface gradients */
-    --surface-overlay: rgba(255, 255, 255, 0.03);
-    --surface-glass: rgba(255, 255, 255, 0.01);
-
-    /* Adjust accent for dark mode */
-    --accent-bright: #5B8DFF;
-    --accent-dim: rgba(91, 141, 255, 0.15);
-  }
+:root[data-theme="dark"] .training-config-shell {
+  --surface-overlay: rgba(255, 255, 255, 0.03);
+  --surface-glass: rgba(255, 255, 255, 0.01);
+  --accent-bright: #5B8DFF;
 }
 
 /* Primary action styling */
@@ -163,7 +152,7 @@
 }
 
 /* Status badges */
-.status-badge {
+:where(.training-config-shell) .status-badge {
   display: inline-flex;
   align-items: center;
   gap: 4px;
@@ -174,25 +163,25 @@
   line-height: 1.4;
 }
 
-.status-badge.success {
+:where(.training-config-shell) .status-badge.success {
   background: var(--success-dim);
   color: var(--success);
   border: 1px solid var(--success);
 }
 
-.status-badge.warning {
+:where(.training-config-shell) .status-badge.warning {
   background: var(--warning-dim);
   color: var(--warning);
   border: 1px solid var(--warning);
 }
 
-.status-badge.danger {
+:where(.training-config-shell) .status-badge.danger {
   background: var(--danger-dim);
   color: var(--danger);
   border: 1px solid var(--danger);
 }
 
-.status-badge.info {
+:where(.training-config-shell) .status-badge.info {
   background: var(--info-dim);
   color: var(--info);
   border: 1px solid var(--info);
@@ -217,16 +206,7 @@
 }
 
 /* Loading shimmer effect */
-@keyframes shimmer {
-  0% {
-    background-position: -1000px 0;
-  }
-  100% {
-    background-position: 1000px 0;
-  }
-}
-
-.loading-shimmer {
+:where(.training-config-shell) .loading-shimmer {
   background: linear-gradient(
     90deg,
     var(--surface) 0%,
@@ -238,7 +218,7 @@
 }
 
 /* Smooth color transitions */
-* {
+:where(.training-config-shell) * {
   transition-property: color, background-color, border-color, box-shadow;
   transition-timing-function: cubic-bezier(0.4, 0, 0.2, 1);
 }

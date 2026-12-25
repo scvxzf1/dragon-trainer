@@ -42,9 +42,9 @@
   align-items: center;
   justify-content: center;
   gap: 8px;
-  background: var(--surface-1);
-  color: var(--text);
-  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--ink);
+  border: 1px solid var(--line);
   border-radius: 8px;
   padding: 10px 16px;
   font-size: 14px;
@@ -53,15 +53,15 @@
 }
 
 .training-command-bar .compact-tool:hover:not(:disabled) {
-  background: var(--surface-2);
-  border-color: var(--border-hover);
+  background: var(--surface-subtle);
+  border-color: var(--line-strong);
   transform: translateY(-1px);
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.15);
 }
 
 .training-command-bar .compact-tool:active:not(:disabled) {
   transform: translateY(0);
-  background: var(--surface-1);
+  background: var(--surface);
 }
 
 .training-command-bar .compact-tool:disabled {

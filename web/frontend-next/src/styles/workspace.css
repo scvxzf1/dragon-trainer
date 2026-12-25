@@ -460,11 +460,11 @@ fieldset {
 }
 .page-tabs a:hover {
   color: var(--ink);
-  background: var(--surface-1);
+  background: var(--surface);
 }
 .page-tabs a[aria-current="page"] {
   color: var(--accent);
-  background: var(--surface-1);
+  background: var(--surface);
   box-shadow: inset 0 -3px 0 var(--accent);
 }
 .unframed-fieldset {

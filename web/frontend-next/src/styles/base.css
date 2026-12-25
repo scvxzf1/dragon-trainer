@@ -26,10 +26,19 @@
   --muted: #5a6170;
   --ink-light: #7d8694;
 
+  /* 历史页、打标页和训练视图仍使用的旧名称，随当前主题解析。 */
+  --bg: var(--page);
+  --surface-0: var(--page);
+  --surface-1: var(--surface);
+  --surface-2: var(--surface-subtle);
+  --text: var(--ink);
+  --border: var(--line);
+
   /* 主色 - 渐变蓝 */
   --accent: #3b82f6;
   --accent-hover: #2563eb;
   --accent-soft: #eff6ff;
+  --accent-dim: rgba(59, 109, 255, 0.12);
   --accent-gradient: linear-gradient(135deg, #3b82f6 0%, #2563eb 100%);
 
   /* 品牌主色 - 绿色渐变 */
@@ -104,6 +113,7 @@
   --accent: #60a5fa;
   --accent-hover: #3b82f6;
   --accent-soft: #1e3a5f;
+  --accent-dim: rgba(91, 141, 255, 0.15);
   --accent-gradient: linear-gradient(135deg, #60a5fa 0%, #3b82f6 100%);
 
   /* 品牌主色 */
@@ -193,12 +203,6 @@
   display: none;
 }
 
-select {
-  -webkit-appearance: none;
-  -moz-appearance: none;
-  appearance: none;
-}
-
 select::-ms-expand {
   display: none;
 }
@@ -207,13 +211,31 @@ select::picker-icon {
   display: none;
 }
 
-:root[data-theme="dark"] select {
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%239ca3af' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='6 9 12 15 18 9'%3E%3C/polyline%3E%3C/svg%3E") !important;
+:where(.mask-subset-label, .training-view-switch, .history-config-groups header) select {
+  --select-arrow-size: 14px;
+  --select-arrow-offset: 8px;
 }
 
-:root[data-theme="dark"] select:focus,
-:root[data-theme="dark"] select:active {
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%2360a5fa' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='18 15 12 9 6 15'%3E%3C/polyline%3E%3C/svg%3E") !important;
+:where(.history-log-navigation, .training-library-file-commands) select {
+  --select-arrow-size: 14px;
+  --select-arrow-offset: 6px;
+  --select-padding-right: 24px;
+}
+
+/* 旧组件的 background / padding 简写会重置箭头。只恢复箭头和预留空间，保留组件底色。 */
+:root :is(
+  .settings-grid, .model-row-head, .settings-directory-root, .training-model-root,
+  .stage-schedule-table-wrap, .dataset-default-fields, .dataset-row-editor,
+  .preview-controls, .estimate-controls, .training-library-file-commands,
+  .history-toolbar, .history-advanced-grid, .history-collection-bar,
+  .history-subcollection-bar, .history-log-navigation, .queue-field
+) select,
+:root .history-toolbar select:focus {
+  background-image: revert-layer;
+  background-repeat: revert-layer;
+  background-position: revert-layer;
+  background-size: revert-layer;
+  padding-right: revert-layer;
 }
 
 body {
