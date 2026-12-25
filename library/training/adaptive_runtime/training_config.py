@@ -4,10 +4,35 @@ The ``auto`` mode is resolved before the trainer is constructed.  It may select
 plain BF16/FP32, native Anima FP16 AMP, or explicit FP16/FP32 islands.
 """
 
-from collections.abc import Mapping
 import math
+from collections.abc import Mapping
 
-ADAPTIVE_FAMILIES = ("anima", "krea2_raw", "z_image")
+from library.models.family_registry import (
+    MODEL_FAMILY_REGISTRY,
+    normalize_registered_family,
+)
+
+ADAPTIVE_FAMILIES = tuple(
+    name for name, spec in MODEL_FAMILY_REGISTRY.items() if spec.adaptive_runtime.supported is True
+)
+_RESOLVED_MODES = frozenset({"bf16", "native_fp16", "fp16_fp32", "fp32"})
+
+
+def _family_spec(value):
+    family = normalize_registered_family(value or "anima", source="adaptive precision model_family",
+                                         allow_aliases=True)
+    return MODEL_FAMILY_REGISTRY[family]
+
+
+def _require_adaptive_mode(spec, mode):
+    runtime = spec.adaptive_runtime
+    if mode == "native_fp16":
+        from .native_family import _guard_handlers
+        _guard_handlers(spec)
+    elif not runtime.supported:
+        raise ValueError(f"adaptive precision does not support model_family={spec.name!r}")
+    elif mode == "auto" and runtime.auto_fp16_mode not in {"native_fp16", "fp16_fp32"}:
+        raise ValueError(f"Invalid adaptive auto_fp16_mode for model_family={spec.name!r}")
 
 
 def enabled(config):
@@ -18,21 +43,30 @@ def enabled(config):
 def resolved_mode(config):
     """Return the execution mode after an optional ``auto`` resolution."""
     get = config.get if isinstance(config, Mapping) else lambda k, d=None: getattr(config, k, d)
+    mode, spec = _configured_mode(get)
+    if spec is not None:
+        _require_adaptive_mode(spec, mode)
+    return mode
+
+
+def _configured_mode(get):
+    """Select the mode before configuration_errors collects all contract violations."""
     mode = str(get("adaptive_precision", "off") or "off").strip().lower()
+    if mode != "auto" and mode not in _RESOLVED_MODES:
+        return mode, None
+    spec = _family_spec(get("model_family"))
     if mode != "auto":
-        return mode
+        return mode, spec
+    _require_adaptive_mode(spec, "auto")
     resolved = get("adaptive_resolved_mode", None)
-    if resolved in {"bf16", "native_fp16", "fp16_fp32", "fp32"}:
-        return resolved
+    if resolved in _RESOLVED_MODES:
+        return resolved, spec
     # A deterministic fallback keeps config/preflight validation usable on a
     # host where CUDA probing is unavailable.  The training entry resolves the
     # actual hardware policy before launching a worker.
     mixed = str(get("mixed_precision", "bf16") or "bf16").strip().lower()
-    from library.models.family_registry import normalize_registered_family
-    family = normalize_registered_family(get("model_family", "anima") or "anima",
-                                         source="adaptive precision model_family", allow_aliases=True)
-    fp16_mode = "native_fp16" if family == "anima" else "fp16_fp32"
-    return {"bf16": "bf16", "fp16": fp16_mode, "no": "fp32"}.get(mixed, "fp32")
+    fp16_mode = spec.adaptive_runtime.auto_fp16_mode
+    return {"bf16": "bf16", "fp16": fp16_mode, "no": "fp32"}.get(mixed, "fp32"), spec
 
 
 def islands_enabled(config):
@@ -64,7 +98,7 @@ def add_arguments(parser):
 def configuration_errors(config, *, world_size=1):
     get = config.get if isinstance(config, Mapping) else lambda k, d=None: getattr(config, k, d)
     try:
-        mode = resolved_mode(config)
+        mode, spec = _configured_mode(get)
     except ValueError as exc:
         return [str(exc)]
     if mode == "native_fp16":
@@ -73,17 +107,13 @@ def configuration_errors(config, *, world_size=1):
     if mode == "off":
         return (["adaptive_oom_retry requires adaptive_precision=fp16_fp32"]
                 if get("adaptive_oom_retry", False) else [])
-    if mode not in {"bf16", "fp16_fp32", "fp32"}:
+    if spec is None:
         return ["Unknown adaptive_precision mode"]
     errors = []
-    from library.models.family_registry import normalize_registered_family
     try:
-        family = normalize_registered_family(get("model_family", "anima") or "anima",
-                                             source="adaptive precision model_family", allow_aliases=True)
+        _require_adaptive_mode(spec, mode)
     except ValueError as exc:
-        return [str(exc)]
-    if family not in ADAPTIVE_FAMILIES:
-        errors.append(f"adaptive precision does not support model_family={family!r}")
+        errors.append(str(exc))
     if mode in {"bf16", "fp32"}:
         if get("adaptive_oom_retry", False):
             errors.append("adaptive_oom_retry requires adaptive_precision=fp16_fp32")
@@ -117,10 +147,10 @@ def configuration_errors(config, *, world_size=1):
     if swap_active and get("block_swap_restore_mode", "foreach") != "foreach":
         errors.append("FP16/FP32 training requires block_swap_restore_mode='foreach'")
     attn_mode = str(get("attn_mode", "torch") or "torch").strip().lower()
-    if family == "krea2_raw" and attn_mode != "torch":
-        errors.append("Krea-2 FP16/FP32 training requires attn_mode='torch'")
-    if family == "z_image" and attn_mode not in {"torch", "sdpa"}:
-        errors.append("Z-Image FP16/FP32 training requires attn_mode='torch' or 'sdpa'")
+    modes = spec.adaptive_runtime.fp16_attention_modes
+    if modes and attn_mode not in modes:
+        allowed = " or ".join(repr(m) for m in sorted(modes, key=lambda m: (m != "torch", m)))
+        errors.append(f"{spec.display_name} FP16/FP32 training requires attn_mode={allowed}")
     if world_size != 1:
         errors.append("FP16/FP32 training currently requires one process")
     forbidden = (

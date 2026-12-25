@@ -1,9 +1,9 @@
 """Bounded native AMP contract; base loading and FP32 adapters stay unchanged."""
 
-from collections.abc import Mapping
 import math
+from collections.abc import Mapping
 
-from library.models.family_registry import normalize_registered_family
+from .native_family import _native_spec
 
 
 def native_enabled(config):
@@ -25,19 +25,11 @@ def configuration_errors(config, *, world_size=1):
     get = values.get
     errors = []
     try:
-        family = normalize_registered_family(
-            get("model_family", "anima") or "anima", source="native FP16 model_family",
-            allow_aliases=True,
-        )
+        spec = _native_spec(get("model_family"))
     except ValueError as exc:
         errors.append(str(exc))
     else:
-        from .native_family import native_family
-        try:
-            native_family(family)
-        except ValueError as exc:
-            errors.append(str(exc))
-        if family == "krea2_raw":
+        if spec.adaptive_runtime.native_guard_policy == "krea2_native_guards":
             if get("adaptive_precision") == "auto":
                 errors.append("Krea-2 native FP16 requires explicit adaptive_precision='native_fp16'")
             if get("adaptive_oom_retry", False):
