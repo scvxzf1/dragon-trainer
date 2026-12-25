@@ -93,8 +93,10 @@
   .next-layout[data-history-workspace="true"] > .next-content {
     flex: 1;
   }
+}
 
-  .next-layout[data-history-workspace="true"] .history-workspace {
+@media (max-width: 900px) {
+  .next-layout[data-history-workspace="true"] .history-workspace:not([data-sidebar-collapsed="true"]) {
     grid-template-rows: minmax(0, 1fr) minmax(0, 2fr);
   }
 }
