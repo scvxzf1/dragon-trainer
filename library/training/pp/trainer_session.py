@@ -236,14 +236,20 @@ def _build_family_trainer_runtime(
         max_grad_norm=getattr(args, "max_grad_norm", None),
         **builder_extra,
     )
-    keep = {id(module) for module in stage_adapters_fn(network, runtime.layout)}
+    # Use the same ownership as the optimizer and checkpoint writer, including
+    # adapters outside the main block list (e.g. Krea-2 text fusion).
+    stage_module = getattr(runtime, "stage_module", None)
+    owned_modules = getattr(stage_module, "adapter_modules", None)
+    if owned_modules is None:
+        owned_modules = stage_adapters_fn(network, runtime.layout)
+    owned_ids = {id(module) for module in owned_modules}
     for module in getattr(network, "unet_loras", []) or []:
-        if id(module) not in keep:
+        if id(module) not in owned_ids:
             module.to("cpu")
     if release_submodules_fn is not None:
         release_submodules_fn(unet, is_first=runtime.layout.is_first)
     _release_foreign_stage_weights(
-        unet, runtime.layout, network=network, device=device
+        unet, runtime.layout, network=network, device=device, owned_ids=owned_ids
     )
     if move_surviving_to_device:
         moved = _move_surviving_stage_tensors_to_device(
@@ -304,7 +310,41 @@ def _stage_optimizer_factory(args):
     )[2]  # get_optimizer returns the (name, args, optimizer) triple
 
 
-def _release_foreign_stage_weights(model, layout, *, network, device) -> None:
+def _layout_adapter_ids(network, layout) -> set[int] | None:
+    """Best-effort ownership for release callers without a built stage's table."""
+
+    if getattr(layout, "block_indices", None) is not None:
+        from library.training.pp.krea2_runtime import Krea2StageLayout, adapter_modules_for_stage
+        from library.training.pp.placement import stage_adapter_modules
+
+        resolve = (
+            adapter_modules_for_stage if isinstance(layout, Krea2StageLayout) else stage_adapter_modules
+        )
+    elif getattr(layout, "layer_indices", None) is not None:
+        from library.models.moss_image.pipeline_parallel import moss_stage_adapter_modules
+
+        resolve = moss_stage_adapter_modules
+    else:
+        logger.warning(
+            "PP adapter ownership unknown: no block_indices or layer_indices, keeping references"
+        )
+        return None
+
+    try:
+        owned = {id(module) for module in resolve(network, layout)}
+    except (PipelineParallelError, AttributeError) as exc:
+        logger.warning("PP adapter ownership unknown, keeping references: %s", exc)
+        return None
+    # An empty inferred match cannot establish that every adapter is foreign.
+    if not owned:
+        logger.warning("PP adapter ownership unknown: no layout matches, keeping references")
+        return None
+    return owned
+
+
+def _release_foreign_stage_weights(
+    model, layout, *, network, device, owned_ids: set[int] | None = None
+) -> None:
     """Drop the blocks this stage does not own so PP actually saves weights.
 
     Stage modules *borrow* their slice from the full model, so ``model.blocks``
@@ -318,7 +358,7 @@ def _release_foreign_stage_weights(model, layout, *, network, device) -> None:
     stay untouched, so checkpoint saving and stage gathering are unaffected.
     """
 
-    from library.training.pp.placement import release_foreign_blocks, stage_adapter_modules
+    from library.training.pp.placement import release_foreign_blocks
 
     blocks = getattr(model, "blocks", None)
     container = "blocks"
@@ -326,33 +366,27 @@ def _release_foreign_stage_weights(model, layout, *, network, device) -> None:
         blocks = getattr(model, "layers", None)
         container = "layers"
     if blocks is None:
+        logger.warning("PP skipping foreign weight release: model has neither blocks nor layers")
         return
     block_range = getattr(layout, "block_range", None) or getattr(layout, "layer_range", None)
     if block_range is None:
+        logger.warning("PP skipping foreign weight release: layout has no block_range or layer_range")
         return
     start, end = block_range
     if (start, end) == (0, len(blocks)):
         return
-    if network is not None:
-        owned_modules: list = []
-        if hasattr(layout, "block_indices"):
-            owned_modules = stage_adapter_modules(network, layout)
-        elif hasattr(layout, "layer_indices"):
-            from library.models.moss_image.pipeline_parallel import (
-                moss_stage_adapter_modules,
-            )
-
-            owned_modules = moss_stage_adapter_modules(network, layout)
-        if owned_modules:
-            owned = {id(module) for module in owned_modules}
-            for adapter in getattr(network, "unet_loras", ()) or ():
-                if id(adapter) in owned:
-                    continue
-                ref = getattr(adapter, "org_module_ref", None)
-                if isinstance(ref, list) and ref:
-                    ref[0] = None
-                if hasattr(adapter, "org_forward"):
-                    adapter.org_forward = None
+    adapters = getattr(network, "unet_loras", ()) or ()
+    if adapters and owned_ids is None:
+        owned_ids = _layout_adapter_ids(network, layout)
+    if owned_ids is not None:
+        for adapter in adapters:
+            if id(adapter) in owned_ids:
+                continue
+            ref = getattr(adapter, "org_module_ref", None)
+            if isinstance(ref, list) and ref:
+                ref[0] = None
+            if hasattr(adapter, "org_forward"):
+                adapter.org_forward = None
     release_foreign_blocks(model, layout, container=container, block_range=(start, end))
     gc.collect()
     if getattr(device, "type", "") == "cuda":
@@ -472,12 +506,25 @@ def _loss_collective_device(runtime):
     return torch.device("cpu")
 
 
+_loss_warning_times: dict[str, float] = {}
+
+
+def _warn_loss_collective(message: str, exc: Exception) -> None:
+    """Report each loss fallback at most once a minute per rank."""
+
+    now = time.monotonic()
+    last = _loss_warning_times.get(message)
+    if last is None or now - last >= 60:
+        _loss_warning_times[message] = now
+        logger.warning("PP %s (%s: %s)", message, type(exc).__name__, exc)
+
+
 def _broadcast_step_loss(local, runtime):
     """Sum the per-rank step loss so the progress line is meaningful on every rank.
 
     Only the trailing stage evaluates the loss, so every other rank would log
     ``loss=None`` and the pipeline's loss curve would be invisible.  All ranks
-    run ``pp_train_step``, so this collective is safe.  The (has_loss, loss)
+    run ``pp_train_step``, so this collective is safe.  The (loss, has_loss)
     pair keeps "no rank produced a loss" distinguishable from a real zero.
     """
 
@@ -487,10 +534,10 @@ def _broadcast_step_loss(local, runtime):
     # Use a CPU float64 pair whenever Gloo is available on the group (compatible
     # with both pure-Gloo and 2D cpu:gloo,cuda:nccl groups without risking NCCL
     # device misbinding); fall back to this rank's stage device for pure-NCCL.
-    backend = ""
     try:
         backend = str(dist.get_backend(group) if group is not None else dist.get_backend()).lower()
-    except Exception:
+    except Exception as exc:
+        _warn_loss_collective("loss backend detection failed, trying all-reduce on CPU", exc)
         backend = ""
     coll_dev = (
         _loss_collective_device(runtime)
@@ -503,8 +550,8 @@ def _broadcast_step_loss(local, runtime):
         payload[1] = 1.0
     try:
         dist.all_reduce(payload, op=dist.ReduceOp.SUM, group=group)
-    except Exception:  # pragma: no cover - backend without the collective
-        logger.debug("loss all-reduce unavailable; keeping the local value", exc_info=True)
+    except Exception as exc:
+        _warn_loss_collective("loss all-reduce failed, keeping the local value", exc)
         return local
     return float(payload[0].item()) if float(payload[1].item()) > 0 else None
 
