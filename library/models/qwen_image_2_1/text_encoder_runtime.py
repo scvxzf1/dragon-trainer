@@ -12,11 +12,17 @@ from __future__ import annotations
 
 import contextlib
 import gc
+import logging
 from collections.abc import Callable, Iterator
+from threading import Lock
 
 import torch
 
 from .cache_policy import resolve_cache_policy
+
+logger = logging.getLogger(__name__)
+_MEM_INFO_WARNING_LOCK = Lock()
+_MEM_INFO_WARNED = False
 
 
 def _parameter_bytes(module: torch.nn.Module) -> int:
@@ -33,6 +39,7 @@ def _resolve_device(value: str) -> torch.device:
 
 
 def _should_offload(module: torch.nn.Module, device: torch.device, mode: str) -> bool:
+    global _MEM_INFO_WARNED
     if mode not in {"auto", "on", "off"}:
         raise ValueError(f"Qwen text encoder offload must be auto, on, or off; got {mode!r}")
     if device.type != "cuda":
@@ -48,7 +55,17 @@ def _should_offload(module: torch.nn.Module, device: torch.device, mode: str) ->
     # while allowing a sufficiently large card to use eager CUDA placement.
     try:
         free_bytes, _total_bytes = torch.cuda.mem_get_info(device)
-    except RuntimeError:
+    except RuntimeError as exc:
+        if isinstance(exc, torch.OutOfMemoryError) or "out of memory" in str(exc).lower():
+            raise
+        with _MEM_INFO_WARNING_LOCK:
+            if _MEM_INFO_WARNED:
+                return True
+            _MEM_INFO_WARNED = True
+        logger.warning(
+            "Qwen Image 2.1 text encoder mem_get_info(%s) failed (%s: %s), enabling CPU offload",
+            device, type(exc).__name__, str(exc),
+        )
         return True
     return _parameter_bytes(module) > int(free_bytes * 0.60)
 
