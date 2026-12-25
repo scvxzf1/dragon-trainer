@@ -117,7 +117,7 @@
   background: linear-gradient(
     90deg,
     var(--surface) 0%,
-    var(--surface-hover) 50%,
+    var(--surface-subtle) 50%,
     var(--surface) 100%
   );
   background-size: 1000px 100%;
@@ -156,7 +156,7 @@
 }
 
 /* Ripple effect (requires JS for full functionality) */
-@keyframes ripple {
+@keyframes ripple-effect {
   to {
     transform: scale(4);
     opacity: 0;
@@ -179,7 +179,7 @@
   margin-left: -50px;
   top: var(--ripple-y, 50%);
   left: var(--ripple-x, 50%);
-  animation: ripple 600ms;
+  animation: ripple-effect 600ms;
   opacity: 0;
 }
 
