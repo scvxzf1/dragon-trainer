@@ -317,8 +317,10 @@ class TrainingBootstrap:
             return False
         from library.training.adaptive_runtime.native_precision import native_enabled
         if native_enabled(args):
+            from library.env import resolve_model_family
             from library.training.adaptive_runtime.native_family import native_family, execution_guards
-            family = native_family(getattr(args, "model_family", "anima"))
+
+            family = native_family(resolve_model_family(args))
             if family == "krea2_raw":
                 # Installed before LoRA org_forward capture in the family loader.
                 execution_guards(unet, family)
@@ -392,10 +394,7 @@ class TrainingBootstrap:
             getattr(args, "base_compute", "bf16")
         )
         # Keep normalized value on args for metadata / logging.
-        try:
-            args.base_compute = base_compute
-        except Exception:
-            pass
+        args.base_compute = base_compute
         mode = convrot_mode_from_base_compute(base_compute)
         if mode is None:
             return False
@@ -484,10 +483,7 @@ class TrainingBootstrap:
             large_min_in_features=large_min_in_features,
         )
         # Stash for optional metadata consumers.
-        try:
-            args._convrot_apply_result = result
-        except Exception:
-            pass
+        args._convrot_apply_result = result
         logger.info(
             "[convrot] applied mode=%s scope=%s group=%s hadamard=%s source=%s "
             "patched=%d skipped=%d min_in=%d largest_only=%s large_mode=%s "
