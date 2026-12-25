@@ -178,7 +178,7 @@ _WHITEN_STATS_ENV = "DRAGON_ENERGY_EQ_WHITEN_STATS"
 
 
 def _whitening_backend() -> str:
-    backend = os.getenv(_WHITEN_BACKEND_ENV, "eigh").strip().lower()
+    backend = os.getenv(_WHITEN_BACKEND_ENV, "eigh_tiered").strip().lower()
     if backend not in ("eigh", "eigh_fp64", "eigh_tiered", "ns", "svd", "batched_svd"):
         raise ValueError(
             f"{_WHITEN_BACKEND_ENV} must be eigh, eigh_fp64, eigh_tiered, ns, svd or batched_svd, got {backend!r}"
