@@ -23,6 +23,30 @@ except ImportError:  # pragma: no cover
     from tests.window_replay_harness import FakeAccelerator, Harness, RealAcceleratorHarness
 
 
+@pytest.mark.parametrize("num_steps", [1, 2])
+def test_optimizer_error_only_negotiated_at_boundary(monkeypatch, num_steps):
+    harness = Harness(monkeypatch, num_steps=num_steps)
+    error = RuntimeError("optimizer hook failed")
+    negotiated = []
+    negotiate = loop.multigpu.negotiate_boundary_error
+
+    def fail_step():
+        raise error
+
+    def record(accelerator, exc, *, dropped):
+        negotiated.append(exc)
+        negotiate(accelerator, exc, dropped=dropped)
+
+    monkeypatch.setattr(harness.optimizer, "step", fail_step)
+    monkeypatch.setattr(loop.multigpu, "negotiate_boundary_error", record)
+    with pytest.raises(RuntimeError) as caught:
+        harness.run()
+    assert caught.value is error
+    assert negotiated == ([error] if num_steps == 1 else [])
+    assert harness.forward_calls == 1
+    assert harness.state.global_step == harness.scheduler.steps == 0
+
+
 def test_nonfinite_microbatch_is_replayed_then_committed_once(tmp_path, monkeypatch):
     """窗口内首批 NaN → 整窗重放 → 第二次成功：计数只推进 1 次，账本只记成功那次。"""
     harness = Harness(
@@ -167,6 +191,55 @@ def test_forced_accumulate_context_manager_sets_boundary_only():
 
     assert seen == [False, False, False, True], "只有窗口最后一步是边界"
     assert accelerator.gradient_state.sync_gradients is False, "退出后恢复外层状态"
+
+
+def _deferred_window():
+    # Seed the deferred slots directly so the batched path runs on CPU.
+    return window_accounting.WindowBuffer(
+        losses=[0.0, 0.0],
+        _deferred_losses=[(0, torch.tensor(2.0)), (1, torch.tensor(float("nan")))],
+    )
+
+
+@pytest.mark.parametrize("error", [
+    torch.OutOfMemoryError("allocation failed"),
+    RuntimeError("CUDA error: device-side assert triggered"),
+    RuntimeError("unexpected stack failure"),
+])
+def test_deferred_loss_stack_failure_propagates(monkeypatch, error):
+    def fail_stack(tensors):
+        raise error
+
+    monkeypatch.setattr(torch, "stack", fail_stack)
+    window = _deferred_window()
+    with pytest.raises(type(error)) as caught:
+        window.materialize_losses()
+    assert caught.value is error
+    assert len(window._deferred_losses) == 2 and window.losses == [0.0, 0.0]
+
+
+def test_loss_stack_fallback_preserves_nonfinite_and_warns_once(monkeypatch, caplog):
+    def unsupported(tensors):
+        raise NotImplementedError("stack kernel unavailable")
+
+    monkeypatch.setattr(torch, "stack", unsupported)
+    monkeypatch.setattr(window_accounting, "_bulk_loss_fallback_logged", False)
+    for _ in range(2):
+        window = _deferred_window()
+        assert window.failure_reason(update_skipped=False) == window_accounting.REASON_NONFINITE_LOSS
+        assert window.losses[0] == 2.0 and math.isnan(window.losses[1])
+    assert caplog.text.count("stack kernel unavailable") == 1
+
+
+def test_loss_value_does_not_convert_device_failure_to_nan(monkeypatch):
+    assert math.isnan(window_accounting.loss_value(torch.ones(2)))
+
+    def fail_item(self):
+        raise torch.OutOfMemoryError("scalar copy failed")
+
+    monkeypatch.setattr(torch.Tensor, "item", fail_item)
+    with pytest.raises(torch.OutOfMemoryError, match="scalar copy failed"):
+        window_accounting.loss_value(torch.tensor(1.0))
 
 
 def test_window_buffer_failure_reasons():

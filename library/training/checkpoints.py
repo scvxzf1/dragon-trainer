@@ -1,9 +1,11 @@
 import argparse
+from contextlib import ExitStack
 from dataclasses import dataclass
 import json
 import logging
 import math
 import os
+from pathlib import Path
 import shutil
 import time
 from typing import Any, Callable, Optional
@@ -383,20 +385,32 @@ def _read_checkpoint_train_state(state_dir: str) -> dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
+def _replace_latest_marker(marker: Path, contents: bytes | None) -> None:
+    if contents is None:
+        marker.unlink(missing_ok=True)
+        return
+    tmp = marker.with_suffix(marker.suffix + ".tmp")
+    try:
+        tmp.write_bytes(contents)
+        os.replace(tmp, marker)
+    except OSError:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
 def _write_checkpoint_latest_state_marker(
-    args: argparse.Namespace, state_dir: str, epoch_no: int
+    args: argparse.Namespace, state_dir: str, epoch_no: int, *, rollback: ExitStack
 ) -> None:
-    marker_file = get_checkpoint_latest_state_file(args)
-    tmp_file = marker_file + ".tmp"
-    with open(tmp_file, "w", encoding="utf-8") as f:
-        json.dump(
-            {
-                "state_dir": os.path.abspath(state_dir),
-                "epoch": epoch_no,
-            },
-            f,
-        )
-    os.replace(tmp_file, marker_file)
+    # The marker lives outside the state directory, so restoring the directory
+    # after a failed publish agreement cannot restore the previous marker.
+    marker = Path(get_checkpoint_latest_state_file(args))
+    try:
+        previous = marker.read_bytes()
+    except FileNotFoundError:
+        previous = None
+    payload = {"state_dir": os.path.abspath(state_dir), "epoch": epoch_no}
+    _replace_latest_marker(marker, json.dumps(payload).encode("utf-8"))
+    rollback.callback(_replace_latest_marker, marker, previous)
 
 
 def _checkpoint_latest_marker_state_dir(args: argparse.Namespace) -> Optional[str]:
@@ -679,7 +693,7 @@ def _read_rank_cursors(state_dir: str, world_size: int) -> dict:
     return out
 
 
-def publish_state_with_bundle(
+def publish_state_with_bundle(  # guard-ok: keep the all-rank callbacks in one publish transaction
     args: argparse.Namespace,
     accelerator,
     state_dir: str,
@@ -771,8 +785,6 @@ def publish_state_with_bundle(
             rank_digest_mod.write(digest_payload, target_dir)
 
     def _after_publish(published_dir: str) -> None:
-        if epoch_no is not None and getattr(accelerator, "is_main_process", True):
-            _write_checkpoint_latest_state_marker(args, published_dir, epoch_no)
         dist_type = str(
             getattr(getattr(accelerator, "state", None), "distributed_type", "")
         ).lower()
@@ -837,15 +849,20 @@ def publish_state_with_bundle(
                     rank_digest_mod.FILE.format(rank=int(key))
                 )
         resume_protocol.write_bundle(bundle, published_dir, is_main=True)
+        # Publish last, while a marker failure can still roll back the state.
+        if epoch_no is not None and getattr(accelerator, "is_main_process", True):
+            _write_checkpoint_latest_state_marker(args, published_dir, epoch_no, rollback=rollback)
 
-    ckpt_proto.save_state_published(
-        accelerator,
-        tmp_dir,
-        state_dir,
-        backup_dir,
-        before_publish=_before_publish,
-        after_publish=_after_publish,
-    )
+    with ExitStack() as rollback:
+        ckpt_proto.save_state_published(
+            accelerator,
+            tmp_dir,
+            state_dir,
+            backup_dir,
+            before_publish=_before_publish,
+            after_publish=_after_publish,
+        )
+        rollback.pop_all()
     if created_state_dirs is not None:
         _record_created_path(created_state_dirs, state_dir)
     return state_dir

@@ -15,6 +15,7 @@ import pytest
 
 from library.training import checkpoints as ckpt
 from library.training import loop
+from library.training.multigpu import checkpoint_protocol as protocol
 from library.training.multigpu import cursor as cursor_mod
 from library.training.multigpu import resume_protocol as rp
 
@@ -140,6 +141,70 @@ def test_save_checkpoint_state_records_real_step_epoch_and_rank_cursors(tmp_path
     assert bundle["rank_local_keys"] == {"0": [ckpt.RANK_CURSOR_FILE.format(rank=0)]}
     # rank_devices now describes the worker that wrote it, from its own report.
     assert bundle["rank_devices"]["0"]["type"] == "cpu"
+
+
+@pytest.mark.parametrize("failure", ["cursor", "bundle", "marker"])
+def test_refused_epoch_never_advances_latest(tmp_path, monkeypatch, failure):
+    args = _args(tmp_path)
+    marker = Path(ckpt.get_checkpoint_latest_state_file(args))
+    ckpt.save_checkpoint_state(args, _SaveAccelerator(), epoch_no=1)
+    previous = marker.read_bytes()
+    state = Path(ckpt.get_checkpoint_state_dir(args, 2))
+    state.mkdir()
+    (state / "old").touch()
+    replace = ckpt.os.replace
+
+    def fail_bundle(*args, **kwargs):
+        assert marker.read_bytes() == previous
+        raise OSError("bundle failed")
+
+    def fail_marker(src, dst):
+        if Path(dst) == marker:
+            assert rp.read_bundle(str(state)) is not None
+            raise OSError("marker failed")
+        replace(src, dst)
+
+    cursor = {"epoch": 2, "sampler_position": 10}
+    if failure == "cursor":
+        cursor["epoch"] = 1
+    elif failure == "bundle":
+        monkeypatch.setattr(rp, "write_bundle", fail_bundle)
+    else:
+        monkeypatch.setattr(ckpt.os, "replace", fail_marker)
+    expected = "cursors disagree" if failure == "cursor" else f"{failure} failed"
+    with pytest.raises(protocol.CheckpointPublishError, match=expected):
+        ckpt.save_checkpoint_state(args, _SaveAccelerator(), epoch_no=2, loader_cursor=cursor)
+    assert marker.read_bytes() == previous
+    assert not marker.with_suffix(".json.tmp").exists()
+    assert (state / "old").exists()
+
+
+@pytest.mark.parametrize("previous", [None, b'{"epoch": 1}\n'])
+def test_latest_rolls_back_on_publish_verdict(tmp_path, monkeypatch, previous):
+    args = _args(tmp_path)
+    marker = Path(ckpt.get_checkpoint_latest_state_file(args))
+    if previous is not None:
+        marker.write_bytes(previous)
+    accelerator = _SaveAccelerator(world=2)
+    save = accelerator.save_state
+
+    def save_with_peer(target):
+        save(target)
+        ckpt._write_rank_cursor(target, {"rank": 1, "epoch": 2})
+
+    def reject_publish(accelerator, **flags):
+        if "publish_failed" in flags:
+            assert json.loads(marker.read_bytes())["epoch"] == 2
+            return protocol.agreement_flags(publish_failed=True)
+        return protocol.agreement_flags(**flags)
+
+    _accept_all_equal(monkeypatch)
+    monkeypatch.setattr(accelerator, "save_state", save_with_peer)
+    monkeypatch.setattr(protocol, "_agree", reject_publish)
+    with pytest.raises(protocol.CheckpointPublishError, match="peer reported failure"):
+        ckpt.save_checkpoint_state(args, accelerator, epoch_no=2)
+    assert (marker.read_bytes() if marker.exists() else None) == previous
+    assert not Path(ckpt.get_checkpoint_state_dir(args, 2)).exists()
 
 
 def test_state_without_a_reported_cursor_cannot_be_exact(tmp_path, monkeypatch):

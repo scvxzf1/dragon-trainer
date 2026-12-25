@@ -117,6 +117,42 @@ def test_bulk_scan_reports_only_non_finite_grads():
     assert offenders[0].startswith("1.weight:")
 
 
+@pytest.mark.parametrize("error", [
+    torch.OutOfMemoryError("allocation failed"),
+    RuntimeError("CUDA error: an illegal memory access was encountered"),
+    RuntimeError("unexpected norm failure"),
+    TypeError("bad input"),
+])
+def test_bulk_norm_propagates_failures(monkeypatch, error):
+    def fail_norm(*args):
+        raise error
+
+    monkeypatch.setattr(torch, "_foreach_norm", fail_norm)
+    with pytest.raises(type(error)) as caught:
+        inspect_trainable_grads(_network(nonfinite=False))
+    assert caught.value is error
+
+
+def test_bulk_norm_dtype_fallback_still_detects_inf_and_warns_once(monkeypatch, caplog):
+    from library.training import scaler_ownership
+
+    monkeypatch.setattr(scaler_ownership, "_bulk_norm_fallback_logged", False)
+    network = _network(nonfinite=False).double()
+    network.bias.grad[0] = float("inf")
+    for _ in range(2):
+        result = inspect_grad_ownership(_accelerator(), network)
+        assert result.must_skip_step and result.precomputed_total_norm is None
+        assert len(result.offenders) == 1 and result.offenders[0].startswith("bias:")
+    assert caplog.text.count("without narrowing") == 1
+
+
+def test_sparse_norm_fallback_checks_stored_values():
+    network = _network(nonfinite=False)
+    network.weight.grad = torch.tensor([[0.0, float("nan")], [1.0, 0.0]]).to_sparse()
+    offenders = inspect_trainable_grads(network)
+    assert len(offenders) == 1 and offenders[0].startswith("weight:")
+
+
 def test_finite_grads_are_left_alone():
     state = _state()
     guard = _guard_nonfinite_grads(
