@@ -155,6 +155,18 @@ export function moveStageScheduleBinding(input: StageScheduleStage[], index: num
   return stages;
 }
 
+// A null destination means removal. Reject the whole operation if any stage would lose its binding.
+export function remapStageSubsets(stages: StageScheduleStage[], from: number, to: number | null) {
+  if (to === null && stages.some(stage => stage.subset_index === from)) return null;
+  return stages.map(stage => {
+    const index = stage.subset_index;
+    if (to !== null && index === from) return { ...stage, subset_index: to };
+    if (index > from && (to === null || index <= to)) return { ...stage, subset_index: index - 1 };
+    if (to !== null && index < from && index >= to) return { ...stage, subset_index: index + 1 };
+    return stage;
+  });
+}
+
 export function validateStageSchedule(stages: StageScheduleStage[], subsetCount: number) {
   const issues: StageScheduleIssue[] = [];
   if (!stages.length) return [{ message: '阶段表为空' }];

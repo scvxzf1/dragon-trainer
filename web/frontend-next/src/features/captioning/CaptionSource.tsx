@@ -3,6 +3,7 @@ import { Images, Play, Search, ChevronLeft, ChevronRight } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { useLocation } from "react-router-dom";
 import { datasetLibraryQuery, datasetPresetQuery } from "../dataset-editor/api";
+import type { DatasetPreviewImage } from "../dataset-editor/types";
 import { useGuideActive } from "../onboarding/context";
 import { useAppDialog } from "../../components/app-dialog/AppDialogContext";
 import {
@@ -25,6 +26,25 @@ const profileStatuses: Record<string, string> = {
 };
 function formatProfileStatus(status: string) {
   return profileStatuses[status] ?? status;
+}
+
+function SourceThumbnail({ image }: { image: DatasetPreviewImage }) {
+  const [src, setSrc] = useState(() =>
+    (image.thumbnail_url && captionImageUrl(image.thumbnail_url)) || captionImageUrl(image.url),
+  );
+  if (!src) return <span role="img" aria-label={image.name}>图片不可用</span>;
+  return (
+    <img
+      src={src}
+      loading="lazy"
+      decoding="async"
+      alt={image.name}
+      onError={() => {
+        const original = captionImageUrl(image.url);
+        setSrc(src === original ? "" : original);
+      }}
+    />
+  );
 }
 
 export function CaptionSource({
@@ -403,11 +423,7 @@ export function CaptionSource({
             <div className="caption-image-grid">
               {images.data.images.map((image) => (
                 <label key={image.file}>
-                  <img
-                    src={captionImageUrl(image.url)}
-                    loading="lazy"
-                    alt={image.name}
-                  />
+                  <SourceThumbnail key={`${image.thumbnail_url}:${image.url}`} image={image} />
                   <span>
                     <input
                       type="checkbox"

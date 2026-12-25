@@ -58,11 +58,16 @@ it('switches the three feature views while keeping the dataset and subset in the
   expect(screen.getByRole('tab', { name: '预览' })).toHaveAttribute('aria-selected', 'true');
   expect(screen.getByTestId('preview-panel')).toHaveTextContent(`${file}:1:true`);
 
+  await user.selectOptions(screen.getByRole('combobox', { name: '切换预览子集' }), '0');
+  await waitFor(() => expect(router.state.location.search).toContain('subset=0'));
+  expect(router.state.location.search).toContain('model_family=qwen_image_2_1');
+  expect(router.state.location.state).toEqual({ returnTo });
+
   const previewTab = screen.getByRole('tab', { name: '预览' });
   previewTab.focus();
   await user.keyboard('{ArrowRight}');
   expect(await screen.findByTestId('mask-panel')).toHaveTextContent('mask:true');
-  await waitFor(() => expect(router.state.location.search).toContain('subset=1'));
+  await waitFor(() => expect(router.state.location.search).toContain('subset=0'));
   expect(router.state.location.pathname).toBe('/datasets/workspace/masks');
   expect(router.state.location.search).toContain('model_family=qwen_image_2_1');
   expect(screen.getByRole('tab', { name: '编辑蒙版' })).toHaveAttribute('aria-selected', 'true');
@@ -71,7 +76,7 @@ it('switches the three feature views while keeping the dataset and subset in the
   expect(await screen.findByTestId('tagging-panel')).toHaveAttribute('data-base', '/datasets/workspace/tagging');
   expect(router.state.location.pathname).toBe('/datasets/workspace/tagging');
   expect(router.state.location.search).toContain('dataset=configs%2Fdatasets%2Falpha.toml');
-  expect(router.state.location.search).toContain('subset=1');
+  expect(router.state.location.search).toContain('subset=0');
   expect(router.state.location.search).toContain('model_family=qwen_image_2_1');
 
   await user.click(screen.getByRole('button', { name: '返回数据集' }));

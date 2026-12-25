@@ -22,6 +22,7 @@ import {
 import { DatasetGlobalAdvancedPanel } from './DatasetGlobalAdvancedPanel';
 import { emptyDatasetRow, type DatasetFormValues } from './datasetForm';
 import { SortableDatasetSubset } from './SortableDatasetSubset';
+import { remapStageSubsets } from './stageSchedule';
 
 const ADVANCED_MODE_STORAGE_KEY = 'dragon-next.dataset-advanced-mode';
 
@@ -69,6 +70,10 @@ export function DatasetSubsetList({
   onImageCount?: (source: string, count: number | null) => void;
 }) {
   const rows = useFieldArray({ control: form.control, name: 'datasets' });
+  const fieldIds = rows.fields.map(field => field.id);
+  const [blockedId, setBlockedId] = useState('');
+  const blockedIndex = fieldIds.indexOf(blockedId);
+  const blockedStages = form.watch('stage_schedule').filter(stage => stage.subset_index === blockedIndex);
   const watchedRows = form.watch('datasets');
   const editEnabled = watchedRows.some((row) => row.edit_role !== 'normal');
   const sensors = useSensors(
@@ -155,11 +160,26 @@ export function DatasetSubsetList({
     });
   }
 
+  function changeSubsetOrder(from: number, to: number | null) {
+    if (disabled || !rows.fields[from] || (to !== null && !rows.fields[to])) return;
+    const stages = remapStageSubsets(form.getValues('stage_schedule'), from, to);
+    if (!stages) {
+      setBlockedId(rows.fields[from].id);
+      return;
+    }
+    setBlockedId('');
+    if (to === null) rows.remove(from);
+    else rows.move(from, to);
+    if (stages.length) {
+      form.setValue('stage_schedule', stages, { shouldDirty: true, shouldValidate: true });
+    }
+  }
+
   function handleDragEnd(event: DragEndEvent) {
     if (!event.over || event.active.id === event.over.id) return;
     const oldIndex = rows.fields.findIndex((field) => field.id === event.active.id);
     const newIndex = rows.fields.findIndex((field) => field.id === event.over?.id);
-    if (oldIndex >= 0 && newIndex >= 0) rows.move(oldIndex, newIndex);
+    changeSubsetOrder(oldIndex, newIndex);
   }
 
   function copyExperimentalRules(sourceId: string, targetIds: string[]) {
@@ -284,15 +304,20 @@ export function DatasetSubsetList({
       {typeof form.formState.errors.datasets?.message === 'string' ? (
         <p className="dataset-command-error" role="alert">{form.formState.errors.datasets.message}</p>
       ) : null}
+      {blockedIndex >= 0 && blockedStages.length > 0 && (
+        <p className="dataset-command-error" role="alert">
+          无法删除子集 {blockedIndex + 1}，阶段“{blockedStages.map(stage => stage.name).join('、')}”仍引用它。请先在“配置阶段”中更改绑定。
+        </p>
+      )}
       <DndContext sensors={sensors} collisionDetection={closestCenter} onDragEnd={handleDragEnd}>
-        <SortableContext items={rows.fields.map((field) => field.id)} strategy={verticalListSortingStrategy}>
+        <SortableContext items={fieldIds} strategy={verticalListSortingStrategy}>
           <div className="dataset-row-list">
             {rows.fields.map((field, index) => (
               <SortableDatasetSubset
                 key={field.id}
                 form={form}
                 fieldId={field.id}
-                fieldIds={rows.fields.map((item) => item.id)}
+                fieldIds={fieldIds}
                 index={index}
                 rowCount={rows.fields.length}
                 selected={field.id === selectedId}
@@ -311,8 +336,8 @@ export function DatasetSubsetList({
                 onResetSettings={() => resetSubsetSettings(index)}
                 onImageCount={onImageCount}
                 onOpenWorkbench={onOpenWorkbench ? () => onOpenWorkbench(index) : undefined}
-                onMove={(nextIndex) => rows.move(index, nextIndex)}
-                onRemove={() => rows.remove(index)}
+                onMove={(nextIndex) => changeSubsetOrder(index, nextIndex)}
+                onRemove={() => changeSubsetOrder(index, null)}
                 onCopyExperimental={copyExperimentalRules}
               />
             ))}

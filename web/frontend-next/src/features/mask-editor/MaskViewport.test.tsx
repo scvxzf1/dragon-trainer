@@ -58,6 +58,40 @@ it('draws once per frame while retaining every pointer segment', () => {
   expect(frames.size).toBe(0);
 });
 
+it('releases capture and commits only to the original engine when replaced mid-stroke', () => {
+  const makeEngine = () => ({
+    mask: { width: 100, height: 100 }, stroke: vi.fn(), commit: vi.fn(), render: vi.fn(),
+  }) as unknown as MaskCanvas;
+  const first = makeEngine();
+  const second = makeEngine();
+  const drawing = vi.fn();
+  const props = {
+    tool: 'brush' as const, size: 10, opacity: 0.5, view: 'overlay' as const,
+    disabled: false, onChange: vi.fn(), onZoom: vi.fn(), onDrawingChange: drawing,
+  };
+  const { getByLabelText, rerender, unmount } = render(<MaskViewport {...props} engine={first} />);
+  const canvas = getByLabelText('蒙版编辑画布');
+  canvas.setPointerCapture = vi.fn();
+  canvas.hasPointerCapture = vi.fn(() => true);
+  canvas.releasePointerCapture = vi.fn();
+  fireEvent.pointerDown(canvas, { pointerId: 5, button: 0 });
+  expect(drawing).toHaveBeenLastCalledWith(true);
+  rerender(<MaskViewport {...props} engine={second} />);
+  expect(canvas.releasePointerCapture).toHaveBeenCalledWith(5);
+  expect(drawing).toHaveBeenLastCalledWith(false);
+  fireEvent.pointerMove(canvas, { pointerId: 5 });
+  fireEvent.pointerUp(canvas, { pointerId: 5 });
+  expect(first.commit).toHaveBeenCalledTimes(1);
+  expect(second.stroke).not.toHaveBeenCalled();
+  expect(second.commit).not.toHaveBeenCalled();
+  fireEvent.pointerDown(canvas, { pointerId: 6, button: 0 });
+  fireEvent.pointerCancel(canvas, { pointerId: 6 });
+  fireEvent.lostPointerCapture(canvas, { pointerId: 6 });
+  expect(second.commit).toHaveBeenCalledTimes(1);
+  expect(drawing.mock.calls.flat()).toEqual([true, false, true, false]);
+  unmount();
+});
+
 function viewport(engine: MaskCanvas) {
   return <MaskViewport engine={engine} tool="brush" size={10} opacity={0.5}
     view="overlay" disabled={false} onChange={vi.fn()} onZoom={vi.fn()} />;

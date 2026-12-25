@@ -8,6 +8,15 @@ type DecodedMaskEntry = {
   mask: HTMLImageElement | null;
 };
 
+type LoadedMask = {
+  engine: MaskCanvas;
+  meta: MaskImage;
+  scope: string;
+  image: string;
+  configRevision: string;
+  reload: number;
+};
+
 const MAX_DECODED_CACHE = 24;
 const decodedCache = new Map<string, DecodedMaskEntry>();
 const inflightLoads = new Map<string, Promise<DecodedMaskEntry>>();
@@ -102,21 +111,28 @@ export function useMaskImage(
   image: string,
   onSaved: () => void,
   configRevision = '',
+  drawing = false,
 ) {
-  const [engine, setEngine] = useState<MaskCanvas | null>(null);
-  const [meta, setMeta] = useState<MaskImage | null>(null);
+  const [loaded, setLoaded] = useState<LoadedMask | null>(null);
+  const engine = loaded?.engine ?? null;
+  const meta = loaded?.meta ?? null;
   const [error, setError] = useState('');
-  const [loading, setLoading] = useState(false);
+  const [fetching, setFetching] = useState(false);
   const [saving, setSaving] = useState(false);
   const [notice, setNotice] = useState('');
   const [reload, setReload] = useState(0);
   const [, changed] = useState(0);
   const pending = useRef(false);
-  const loadedScopeRef = useRef('');
   const lastReloadRef = useRef(0);
+  const scope = `${file}\0${index}\0${modelFamily}`;
+  const sameImage = loaded?.scope === scope && loaded.image === image && loaded.reload === reload;
+  // Only explicit navigation or a confirmed reload may replace an in-progress edit.
+  const activeRevision = sameImage && (drawing || engine?.dirty || saving)
+    ? loaded.configRevision : configRevision;
+  const configChanged = activeRevision !== configRevision;
+  const loading = fetching || Boolean(loaded && (!sameImage || loaded.configRevision !== activeRevision));
 
   useEffect(() => {
-    const scope = `${file}\0${index}\0${modelFamily}\0${configRevision}`;
     const reloadTriggered = lastReloadRef.current !== reload;
     lastReloadRef.current = reload;
 
@@ -124,29 +140,26 @@ export function useMaskImage(
     setNotice('');
 
     if (!image || !modelFamily) {
-      loadedScopeRef.current = scope;
-      setEngine(null);
-      setMeta(null);
-      setLoading(false);
+      setLoaded(null);
+      setFetching(false);
       return;
     }
 
-    const sameScope = Boolean(configRevision) && loadedScopeRef.current === scope && !reloadTriggered;
-    const key = configRevision ? makeCacheKey(configRevision, file, index, modelFamily, image) : '';
+    function install(entry: DecodedMaskEntry) {
+      const engine = new MaskCanvas(entry.original, entry.mask);
+      setLoaded({ engine, meta: entry.meta, scope, image, configRevision: activeRevision, reload });
+    }
+    const key = activeRevision ? makeCacheKey(activeRevision, file, index, modelFamily, image) : '';
     const cached = key && !reloadTriggered ? getCachedEntry(key) : undefined;
     if (cached) {
-      loadedScopeRef.current = scope;
-      setEngine(new MaskCanvas(cached.original, cached.mask));
-      setMeta(cached.meta);
-      setLoading(false);
+      install(cached);
+      setFetching(false);
       return;
     }
 
-    if (!sameScope) {
-      setEngine(null);
-      setMeta(null);
-    }
-    setLoading(true);
+    setLoaded(previous => previous?.scope === scope && activeRevision
+      && previous.configRevision === activeRevision && !reloadTriggered ? previous : null);
+    setFetching(true);
 
     let cancelled = false;
     const controller = new AbortController();
@@ -160,17 +173,14 @@ export function useMaskImage(
           : await fetchAndDecodeMask(file, index, modelFamily, image, controller.signal);
         if (cancelled || controller.signal.aborted) return;
         if (key) putCachedEntry(key, entry);
-        loadedScopeRef.current = scope;
-        setEngine(new MaskCanvas(entry.original, entry.mask));
-        setMeta(entry.meta);
+        install(entry);
       } catch (reason) {
         if (!cancelled && !controller.signal.aborted) {
-          setEngine(null);
-          setMeta(null);
+          setLoaded(null);
           setError(reason instanceof Error ? reason.message : String(reason));
         }
       } finally {
-        if (!cancelled && !controller.signal.aborted) setLoading(false);
+        if (!cancelled && !controller.signal.aborted) setFetching(false);
       }
     })();
 
@@ -178,21 +188,22 @@ export function useMaskImage(
       cancelled = true;
       controller.abort();
     };
-  }, [configRevision, file, image, index, modelFamily, reload]);
+  }, [activeRevision, file, image, index, modelFamily, reload, scope]);
 
   async function save() {
-    if (loading || !modelFamily || !engine || !meta || pending.current || meta.readonly) return;
+    if (drawing || configChanged || loading || !modelFamily || !engine || !meta || pending.current || meta.readonly) return;
     pending.current = true;
     setSaving(true);
     setError('');
     setNotice('');
-    const version = engine.version;
-    const snapshot = engine.snapshot();
     try {
+      const version = engine.version;
+      const snapshot = engine.snapshot();
       const result = await saveMask(file, index, modelFamily, image, meta.revision, await engine.toBlob());
       engine.markSaved(version, snapshot);
       evictMaskImageCache(file, index, modelFamily, image);
-      setMeta({ ...meta, revision: result.revision, has_mask: true });
+      setLoaded(current => current?.engine === engine
+        ? { ...current, meta: { ...meta, revision: result.revision, has_mask: true } } : current);
       setNotice('蒙版已保存');
       onSaved();
     } catch (reason) {
@@ -207,6 +218,7 @@ export function useMaskImage(
     engine,
     meta,
     error,
+    configChanged,
     loading,
     saving,
     notice,
@@ -216,6 +228,7 @@ export function useMaskImage(
       setNotice('');
     },
     reload: () => {
+      if (drawing || pending.current) return;
       evictMaskImageCache(file, index, modelFamily, image);
       setReload((value) => value + 1);
     },

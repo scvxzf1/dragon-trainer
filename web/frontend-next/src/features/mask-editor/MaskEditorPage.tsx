@@ -11,7 +11,7 @@ import {
   SlidersHorizontal,
 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
-import { Link, useSearchParams } from 'react-router-dom';
+import { Link, useLocation, useSearchParams } from 'react-router-dom';
 import { CommandDialog } from '../../components/CommandDialog';
 import { datasetKeys, datasetPresetQuery } from '../dataset-editor/api';
 import { DatasetDiscardDialog } from '../dataset-editor/DatasetDiscardDialog';
@@ -31,6 +31,7 @@ function defaultDesktopImagesOpen() {
 
 export function MaskEditorPage({ embedded = false }: { embedded?: boolean }) {
   const [params, setParams] = useSearchParams();
+  const location = useLocation();
   const file = params.get('dataset') || '';
   const modelFamily = params.get('model_family') || '';
   const urlIndex = Math.max(0, Number(params.get('subset')) || 0);
@@ -39,6 +40,7 @@ export function MaskEditorPage({ embedded = false }: { embedded?: boolean }) {
   const pendingEdgeSelect = useRef<'first' | 'last' | null>(null);
   const [offset, setOffset] = useState(0);
   const [selected, setSelected] = useState('');
+  const [drawing, setDrawing] = useState(false);
   const [tool, setTool] = useState<Tool>('brush');
   const [view, setView] = useState<View>('overlay');
   const [size, setSize] = useState(48);
@@ -69,9 +71,18 @@ export function MaskEditorPage({ embedded = false }: { embedded?: boolean }) {
       void page.refetch();
     },
     configRevision,
+    drawing,
   );
 
+  // The implicit first image can change when the server refreshes the list.
   useEffect(() => {
+    if (!selected && imageFile && !editor.loading && (drawing || editor.dirty || editor.saving)) {
+      setSelected(imageFile);
+    }
+  }, [drawing, editor.dirty, editor.loading, editor.saving, imageFile, selected]);
+
+  useEffect(() => {
+    if (drawing || editor.saving) return;
     if (pendingUrlIndex.current !== null) {
       if (editor.dirty || editor.loading || index !== pendingUrlIndex.current) return;
       const frame = requestAnimationFrame(() => {
@@ -80,7 +91,7 @@ export function MaskEditorPage({ embedded = false }: { embedded?: boolean }) {
           const next = new URLSearchParams(current);
           next.set('subset', String(index));
           return next;
-        }, { replace: true });
+        }, { replace: true, state: location.state });
       });
       return () => cancelAnimationFrame(frame);
     }
@@ -90,17 +101,17 @@ export function MaskEditorPage({ embedded = false }: { embedded?: boolean }) {
       setOffset(0);
       setSelected('');
     }
-  }, [editor.dirty, editor.loading, index, setParams, urlIndex]);
+  }, [drawing, editor.dirty, editor.loading, editor.saving, index, location.state, setParams, urlIndex]);
 
   useEffect(() => {
-    if (!page.data || page.isFetching || pendingEdgeSelect.current === null) return;
+    if (drawing || editor.dirty || editor.saving || !page.data || page.isFetching || pendingEdgeSelect.current === null) return;
     if (page.data.offset !== offset) return;
     const edge = pendingEdgeSelect.current;
     pendingEdgeSelect.current = null;
     if (edge === 'last') {
       setSelected(page.data.images.at(-1)?.file || '');
     }
-  }, [offset, page.data, page.isFetching]);
+  }, [drawing, editor.dirty, editor.saving, offset, page.data, page.isFetching]);
 
   const apply = useMutation({
     mutationFn: () => applyMasks(file, index, modelFamily, page.data!.config_revision, applyTargets),
@@ -111,9 +122,12 @@ export function MaskEditorPage({ embedded = false }: { embedded?: boolean }) {
       editor.reload();
     },
   });
-  const busy = editor.saving || apply.isPending;
-  const guard = useDatasetDiscardGuard(editor.dirty, busy);
-  const disabled = busy || editor.loading || !editor.engine || Boolean(page.data?.readonly || editor.meta?.readonly);
+  const busy = drawing || editor.saving || apply.isPending;
+  const guard = useDatasetDiscardGuard(editor.dirty || drawing, busy);
+  const canvasDisabled = editor.saving || apply.isPending || editor.loading || !editor.engine
+    || Boolean(page.data?.readonly || editor.meta?.readonly);
+  const disabled = drawing || canvasDisabled;
+  const canApply = !busy && !editor.dirty && !editor.configChanged && page.data && !page.data.readonly;
 
   async function switchTo(action: () => void, label: string) {
     if (await guard.confirmDiscard(label)) {
@@ -133,7 +147,7 @@ export function MaskEditorPage({ embedded = false }: { embedded?: boolean }) {
     ((currentIdx >= 0 && currentIdx < images.length - 1) || Boolean(page.data?.has_more_after));
 
   const lastStepDir = useRef<1 | -1>(1);
-  const ready = Boolean(editor.engine) && !editor.loading;
+  const ready = Boolean(editor.engine) && !editor.loading && !editor.configChanged;
   useEffect(() => {
     if (!ready || currentIdx < 0 || !configRevision || !page.data) return;
     let cancelled = false;
@@ -188,7 +202,7 @@ export function MaskEditorPage({ embedded = false }: { embedded?: boolean }) {
     }
   }
 
-  const canSave = !disabled && (editor.dirty || !editor.meta?.has_mask);
+  const canSave = !disabled && !editor.configChanged && (editor.dirty || !editor.meta?.has_mask);
   const bindings = usePageShortcuts({
     'mask_editor.prev_image': canStepPrev && (() => stepImage(-1)),
     'mask_editor.next_image': canStepNext && (() => stepImage(1)),
@@ -205,14 +219,14 @@ export function MaskEditorPage({ embedded = false }: { embedded?: boolean }) {
   const prevKeys = formatShortcutText(bindings['mask_editor.prev_image']);
   const nextKeys = formatShortcutText(bindings['mask_editor.next_image']);
 
-  const name = images.find((image) => image.file === imageFile)?.name || '';
+  const name = images.find((image) => image.file === imageFile)?.name || imageFile;
 
   return (
     <main className="mask-editor" data-embedded={embedded || undefined} data-images-open={showImages} data-tools-open={showTools}>
       <header className="mask-toolbar" data-guide="mask-toolbar">
         <div className="mask-toolbar-left">
           {!embedded && (
-            <Link className="mask-back" to={`/datasets?${new URLSearchParams({ dataset: file })}`} title="返回数据集" aria-label="返回数据集">
+            <Link className="mask-back" to={`/datasets?${params}`} state={location.state} title="返回数据集" aria-label="返回数据集">
               <ArrowLeft size={18} />
             </Link>
           )}
@@ -291,7 +305,7 @@ export function MaskEditorPage({ embedded = false }: { embedded?: boolean }) {
 
         <div className="mask-toolbar-actions">
           <span className="mask-save-state" data-dirty={editor.dirty || undefined} role="status">
-            {editor.saving ? '保存中' : editor.dirty ? '未保存' : editor.notice || (editor.meta?.has_mask ? '已保存' : '尚无蒙版')}
+            {drawing ? '绘制中' : editor.saving ? '保存中' : editor.dirty ? '未保存' : editor.notice || (editor.meta?.has_mask ? '已保存' : '尚无蒙版')}
           </span>
           <IconCommand icon={RefreshCw} label="重新加载蒙版" disabled={busy || !imageFile} onClick={() => void switchTo(editor.reload, '重新加载')} />
           <IconCommand
@@ -315,7 +329,7 @@ export function MaskEditorPage({ embedded = false }: { embedded?: boolean }) {
             className="mask-apply"
             aria-label="应用到子集"
             title="应用到子集"
-            disabled={busy || editor.dirty || !page.data || page.data.readonly}
+            disabled={!canApply}
             onClick={() => {
               setApplyTargets([index]);
               apply.reset();
@@ -342,6 +356,9 @@ export function MaskEditorPage({ embedded = false }: { embedded?: boolean }) {
             重试加载
           </button>
         </div>
+      )}
+      {editor.configChanged && (
+        <p className="mask-error" role="alert">数据集配置已变化，已保留当前画布并暂停保存。请核对后重新加载蒙版，重新加载会丢弃未保存的修改。</p>
       )}
       {page.data?.readonly && <p className="mask-error" role="status">此数据集已锁定或只读</p>}
 
@@ -379,7 +396,8 @@ export function MaskEditorPage({ embedded = false }: { embedded?: boolean }) {
               size={size}
               view={view}
               opacity={opacity}
-              disabled={disabled}
+              disabled={canvasDisabled}
+              onDrawingChange={setDrawing}
               onChange={editor.changed}
               onZoom={setZoom}
             />
@@ -437,7 +455,7 @@ export function MaskEditorPage({ embedded = false }: { embedded?: boolean }) {
           {apply.error && <p role="alert">{apply.error.message}</p>}
           <footer className="toolbar">
             <button disabled={apply.isPending} onClick={() => setApplyDialog(false)}>取消</button>
-            <button className="primary-command" disabled={apply.isPending || applyTargets.length === 0} onClick={() => apply.mutate()}>
+            <button className="primary-command" disabled={!canApply || applyTargets.length === 0} onClick={() => apply.mutate()}>
               确认应用到 {applyTargets.length} 个子集
             </button>
           </footer>
