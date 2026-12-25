@@ -13,6 +13,7 @@
 | [根 README](../../README.md)、[Next 前端 README](../../web/frontend-next/README.md) | 当前安装与 WebUI 使用入口 |
 | [linux-deployment.zh.md](linux-deployment.zh.md) | Linux 部署与启动指南 |
 | [git-sync-policy.md](git-sync-policy.md) | 按目标仓库 URL 区分 `dev` 日常集成与 `main` 发布的同步规则 |
+| [backend-wiring-generalization.md](backend-wiring-generalization.md) | 后端接线通用化规范、反模式与新模型族和新方法接入检查表 |
 | [training.md](training.md) | 训练参考：LoRA 变体、caption shuffle、masked loss、数据集配置 |
 | [inference.md](inference.md) | 推理参考：推理命令、DCW、Spectrum、prompt 文件 |
 | [difference_between_comfy.md](difference_between_comfy.md) | anima_lora 与 ComfyUI 核心实现差异 |

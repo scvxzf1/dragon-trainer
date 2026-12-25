@@ -341,6 +341,10 @@ export function modelFamilyOptionSupported(fieldKey, family, option, context) {
     if (!capability) {
         return !['attn_mode', 'network_module', 'lora_adapter_kind'].includes(fieldKey);
     }
+    // Training previews have their own sampler contract, separate from standalone inference.
+    if (fieldKey === 'sample_sampler' && ['krea2_raw', 'z_image', 'qwen_image_2_1', 'moss_image'].includes(capability.name)) {
+        return lower === 'euler';
+    }
     if (ui) {
         if (fieldKey === 'attn_mode' && Array.isArray(ui.accepted_attention_modes)) {
             return ui.accepted_attention_modes.includes(lower);
@@ -365,7 +369,7 @@ export function modelFamilyOptionSupported(fieldKey, family, option, context) {
             moss_te_quantization: ['nf4', 'bf16', 'auto'],
             moss_triton_fusion: ['off', 'all', 'situ', 'norm'],
             loss_type: ['l2'],
-            timestep_sampling: ['uniform'], weighting_scheme: ['none'], sample_sampler: ['euler'],
+            timestep_sampling: ['uniform'], weighting_scheme: ['none'],
             router_source: ['none'],
         }[fieldKey];
         if (fixedOptions) return fixedOptions.includes(lower);

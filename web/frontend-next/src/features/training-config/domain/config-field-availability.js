@@ -331,9 +331,13 @@ export function configFieldAvailability(key, context = {}) {
         };
     }
     if (modelFamily === 'moss_image') {
+        if (key === 'gradient_checkpointing' && Number(contextValue(context, 'blocks_to_swap', 0)) > 0
+            && toggleEnabled(context, key, true)) {
+            return unavailable('MOSS-Image 在 blocks_to_swap > 0 时要求 gradient_checkpointing=true。', 'moss-fixed-contract');
+        }
         const fixed = {
             torch_compile: false, compile_dynamic_seq: false, compile_seq_bands: false,
-            gradient_checkpointing: true, use_vae_cache: true, use_text_cache: true,
+            use_vae_cache: true, use_text_cache: true,
             network_train_unet_only: true, weighted_captions: false, masked_loss: false,
             cache_llm_adapter_outputs: false,
             auto_block_swap: false, selective_checkpoint: 'off',
