@@ -12,10 +12,14 @@ state — same file as the loss / forward / scheduler that produces the value.
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from typing import Iterable, Protocol
 
 import torch
+
+logger = logging.getLogger(__name__)
+_warned_producer_types: set[type] = set()
 
 
 @dataclass
@@ -47,10 +51,8 @@ def collect_metrics(
 ) -> dict[str, float]:
     """Run each producer under ``no_grad`` and merge results.
 
-    A producer raising is contained — metrics must never kill a training
-    step — but the failure is silent on purpose to keep the hot log path
-    free of try-explain plumbing. Diagnose by calling the producer
-    directly from a REPL.
+    Propagate out-of-memory and CUDA failures. For other failures, warn
+    once per producer type and continue collecting from the rest.
     """
     out: dict[str, float] = {}
     with torch.no_grad():
@@ -60,7 +62,20 @@ def collect_metrics(
                 continue
             try:
                 values = fn(ctx)
-            except Exception:
+            except (MemoryError, torch.OutOfMemoryError):
+                raise
+            except Exception as exc:
+                if isinstance(exc, RuntimeError):
+                    message = str(exc).lower()
+                    if "out of memory" in message or "cuda" in message:
+                        raise
+                producer_type = type(producer)
+                if producer_type not in _warned_producer_types:
+                    _warned_producer_types.add(producer_type)
+                    logger.warning(
+                        "Metric producer %s failed (%s: %s)",
+                        producer_type.__name__, type(exc).__name__, exc,
+                    )
                 continue
             if values:
                 out.update(values)
