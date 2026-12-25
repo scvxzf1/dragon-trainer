@@ -5,16 +5,17 @@ from contextlib import contextmanager
 import errno
 import fnmatch
 import logging
+from dataclasses import dataclass
 from pathlib import Path
 import re
 import sys
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 import numpy as np
 from safetensors.torch import load_file
 import torch
 
-from library.models.family_registry import MODEL_FAMILY_REGISTRY
+from library.models.family_registry import MODEL_FAMILY_REGISTRY, dispatch_model_family
 
 from .policy import qtip_candidate_paths
 from .qtip_format import QTIP_RUNTIME_FAMILIES
@@ -77,7 +78,140 @@ def _latent_files(cache_dir: Path, family: str) -> list[Path]:
     return sorted(path for path in cache_dir.rglob(f"*{suffix}") if path.is_file())
 
 
+@dataclass(frozen=True)
+class _QtipHessianFamilySpec:
+    expand_4d_latent: bool
+    unbatched_text_rank: int
+    pack_text_tuple: bool
+    latent_suffix: str
+    text_suffixes: tuple[str, ...]
+    latent_shape: Callable[[Any], tuple[int, ...]]
+    synthetic_text: Callable[[Any, torch.Generator, torch.dtype], Any]
+    forward: Callable[[torch.nn.Module, torch.Tensor, Any, torch.Tensor], Any]
+    move_text: Callable[[Any, str | torch.device, torch.dtype], Any]
+
+
+def _move_text_tuple(text: Any, device: str | torch.device, dtype: torch.dtype) -> Any:
+    hiddens, mask = text
+    return hiddens.to(device=device, dtype=dtype), mask.to(device=device, dtype=torch.bool)
+
+
+def _move_text_list(text: Any, device: str | torch.device, dtype: torch.dtype) -> Any:
+    return [item.to(device=device, dtype=dtype) for item in text]
+
+
+def _krea2_latent_shape(config: Any) -> tuple[int, ...]:
+    channels = _cfg_int(config, "channels", 16)
+    patch = max(1, _cfg_int(config, "patch", 2))
+    side = 8 if 8 % patch == 0 else patch * 4
+    return (1, channels, 1, side, side)
+
+
+def _krea2_synthetic_text(config: Any, generator: torch.Generator, dtype: torch.dtype) -> Any:
+    txtdim = _cfg_int(config, "txtdim", 2560)
+    txtlayers = _cfg_int(config, "txtlayers", 12)
+    return (
+        torch.randn((1, 8, txtlayers, txtdim), generator=generator, dtype=dtype),
+        torch.ones((1, 8), dtype=torch.bool),
+    )
+
+
+def _krea2_forward(model: torch.nn.Module, latent: torch.Tensor, text: Any, sigma: torch.Tensor):
+    from library.models.krea2_raw.family import forward_for_loss
+    return forward_for_loss(model, latent, text, sigma)
+
+
+def _z_image_forward(model: torch.nn.Module, latent: torch.Tensor, text: Any, sigma: torch.Tensor):
+    from library.models.z_image.family import forward_for_loss
+    return forward_for_loss(model, latent, text, sigma)
+
+
+def _qwen_forward(model: torch.nn.Module, latent: torch.Tensor, text: Any, sigma: torch.Tensor):
+    from library.models.qwen_image_2_1.family import forward_for_loss
+    return forward_for_loss(model, latent, text[0], text[1], sigma)
+
+
+def _moss_forward(model: torch.nn.Module, latent: torch.Tensor, text: Any, sigma: torch.Tensor):
+    from library.models.moss_image.family import forward_for_loss
+    return forward_for_loss(model, latent, text, sigma)
+
+
+def _tuple_synthetic_text(
+    hidden_width_fn: Callable[[Any], int],
+) -> Callable[[Any, torch.Generator, torch.dtype], Any]:
+    def _build(config: Any, generator: torch.Generator, dtype: torch.dtype) -> Any:
+        width = hidden_width_fn(config)
+        return (
+            torch.randn((1, 8, width), generator=generator, dtype=dtype),
+            torch.ones((1, 8), dtype=torch.bool),
+        )
+
+    return _build
+
+
+_FAMILY_SPECS: dict[str, _QtipHessianFamilySpec | None] = {
+    "anima": None,
+    "krea2_raw": _QtipHessianFamilySpec(
+        expand_4d_latent=True,
+        unbatched_text_rank=3,
+        pack_text_tuple=True,
+        latent_suffix="_anima.npz",
+        text_suffixes=("_krea2_te.safetensors",),
+        latent_shape=_krea2_latent_shape,
+        synthetic_text=_krea2_synthetic_text,
+        forward=_krea2_forward,
+        move_text=_move_text_tuple,
+    ),
+    "z_image": _QtipHessianFamilySpec(
+        expand_4d_latent=True,
+        unbatched_text_rank=2,
+        pack_text_tuple=False,
+        latent_suffix="_z_image.npz",
+        text_suffixes=("_z_image_te.safetensors",),
+        latent_shape=lambda config: (1, _cfg_int(config, "in_channels", 16), 1, 8, 8),
+        synthetic_text=lambda config, gen, dt: [
+            torch.randn((8, _cfg_int(config, "cap_feat_dim", 2560)), generator=gen, dtype=dt)
+        ],
+        forward=_z_image_forward,
+        move_text=_move_text_list,
+    ),
+    "qwen_image_2_1": _QtipHessianFamilySpec(
+        expand_4d_latent=False,
+        unbatched_text_rank=2,
+        pack_text_tuple=True,
+        latent_suffix="_qwen_image_2_1.npz",
+        text_suffixes=("_qwen_image_2_1_te.safetensors",),
+        latent_shape=lambda _config: (1, 64, 8, 8),
+        synthetic_text=_tuple_synthetic_text(lambda _config: 4096),
+        forward=_qwen_forward,
+        move_text=_move_text_tuple,
+    ),
+    "moss_image": _QtipHessianFamilySpec(
+        expand_4d_latent=False,
+        unbatched_text_rank=2,
+        pack_text_tuple=True,
+        latent_suffix="_moss_image.npz",
+        text_suffixes=("_moss_image_te_nf4.safetensors", "_moss_image_te_bf16.safetensors"),
+        latent_shape=lambda config: (1, _cfg_int(config, "in_channels", 128), 8, 8),
+        synthetic_text=_tuple_synthetic_text(lambda config: _cfg_int(config, "text_dim", 4096)),
+        forward=_moss_forward,
+        move_text=_move_text_tuple,
+    ),
+}
+
+
+def _family_spec(family: str) -> _QtipHessianFamilySpec:
+    spec = dispatch_model_family(family, operation="qtip_hessian_collect", handlers=_FAMILY_SPECS)
+    if spec is None:
+        raise ValueError(
+            f"QTIP Hessian collection does not support model_family={family!r}; "
+            f"expected one of {sorted(QTIP_RUNTIME_FAMILIES)}"
+        )
+    return spec
+
+
 def _load_cache_sample(path: Path, family: str) -> tuple[torch.Tensor, Any]:
+    spec = _family_spec(family)
     with np.load(path) as archive:
         keys = sorted(
             key for key in archive.files
@@ -88,20 +222,10 @@ def _load_cache_sample(path: Path, family: str) -> tuple[torch.Tensor, Any]:
         latent = torch.from_numpy(np.asarray(archive[keys[0]])).float()
     if latent.ndim == 3:
         latent = latent.unsqueeze(0)
-    if family in ("krea2_raw", "z_image") and latent.ndim == 4:
+    if spec.expand_4d_latent and latent.ndim == 4:
         latent = latent.unsqueeze(2)
-    suffixes = {
-        "krea2_raw": ("_krea2_te.safetensors",),
-        "z_image": ("_z_image_te.safetensors",),
-        "qwen_image_2_1": ("_qwen_image_2_1_te.safetensors",),
-        "moss_image": ("_moss_image_te_nf4.safetensors", "_moss_image_te_bf16.safetensors"),
-    }[family]
-    latent_suffix = {
-        "krea2_raw": "_anima.npz",
-        "z_image": "_z_image.npz",
-        "qwen_image_2_1": "_qwen_image_2_1.npz",
-        "moss_image": "_moss_image.npz",
-    }[family]
+    suffixes = spec.text_suffixes
+    latent_suffix = spec.latent_suffix
     stem = path.name[: -len(latent_suffix)]
     stem = re.sub(r"_\d+x\d+$", "", stem)
     text_path = next(
@@ -118,12 +242,11 @@ def _load_cache_sample(path: Path, family: str) -> tuple[torch.Tensor, Any]:
         raise ValueError(f"text sidecar requires hiddens and mask: {text_path}")
     hiddens = hiddens.float()
     mask = mask.bool()
-    unbatched_rank = 3 if family == "krea2_raw" else 2
-    if hiddens.ndim == unbatched_rank:
+    if hiddens.ndim == spec.unbatched_text_rank:
         hiddens = hiddens.unsqueeze(0)
     if mask.ndim == 1:
         mask = mask.unsqueeze(0)
-    if family in ("krea2_raw", "qwen_image_2_1", "moss_image"):
+    if spec.pack_text_tuple:
         text_value: Any = (hiddens, mask)
     else:
         text_value = [hiddens[i][mask[i]] for i in range(hiddens.shape[0])]
@@ -138,34 +261,11 @@ def _cfg_int(config: Any, key: str, default: int) -> int:
 
 
 def _synthetic_latent_shape(family: str, config: Any) -> tuple[int, ...]:
-    if family == "krea2_raw":
-        channels = _cfg_int(config, "channels", 16)
-        patch = max(1, _cfg_int(config, "patch", 2))
-        side = 8 if 8 % patch == 0 else patch * 4
-        return (1, channels, 1, side, side)
-    if family == "z_image":
-        return (1, _cfg_int(config, "in_channels", 16), 1, 8, 8)
-    if family == "qwen_image_2_1":
-        return (1, 64, 8, 8)
-    return (1, _cfg_int(config, "in_channels", 128), 8, 8)
+    return _family_spec(family).latent_shape(config)
 
 
 def _synthetic_text(family: str, config: Any, generator: torch.Generator, dtype: torch.dtype) -> Any:
-    if family == "krea2_raw":
-        txtdim = _cfg_int(config, "txtdim", 2560)
-        txtlayers = _cfg_int(config, "txtlayers", 12)
-        return (
-            torch.randn((1, 8, txtlayers, txtdim), generator=generator, dtype=dtype),
-            torch.ones((1, 8), dtype=torch.bool),
-        )
-    if family == "z_image":
-        cap_dim = _cfg_int(config, "cap_feat_dim", 2560)
-        return [torch.randn((8, cap_dim), generator=generator, dtype=dtype)]
-    hidden_width = 4096 if family == "qwen_image_2_1" else _cfg_int(config, "text_dim", 4096)
-    return (
-        torch.randn((1, 8, hidden_width), generator=generator, dtype=dtype),
-        torch.ones((1, 8), dtype=torch.bool),
-    )
+    return _family_spec(family).synthetic_text(config, generator, dtype)
 
 
 def _synthetic_samples(model: torch.nn.Module, family: str, count: int, dtype: torch.dtype, seed: int):
@@ -182,24 +282,11 @@ def _synthetic_samples(model: torch.nn.Module, family: str, count: int, dtype: t
 
 
 def _family_forward(family: str, model: torch.nn.Module, latent: torch.Tensor, text: Any, sigma: torch.Tensor):
-    if family == "krea2_raw":
-        from library.models.krea2_raw.family import forward_for_loss
-        return forward_for_loss(model, latent, text, sigma)
-    if family == "z_image":
-        from library.models.z_image.family import forward_for_loss
-        return forward_for_loss(model, latent, text, sigma)
-    if family == "qwen_image_2_1":
-        from library.models.qwen_image_2_1.family import forward_for_loss
-        return forward_for_loss(model, latent, text[0], text[1], sigma)
-    from library.models.moss_image.family import forward_for_loss
-    return forward_for_loss(model, latent, text, sigma)
+    return _family_spec(family).forward(model, latent, text, sigma)
 
 
 def _move_text(text: Any, family: str, device: str | torch.device, dtype: torch.dtype) -> Any:
-    if family == "z_image":
-        return [item.to(device=device, dtype=dtype) for item in text]
-    hiddens, mask = text
-    return hiddens.to(device=device, dtype=dtype), mask.to(device=device, dtype=torch.bool)
+    return _family_spec(family).move_text(text, device, dtype)
 
 
 def _log_progress(message: str) -> None:
