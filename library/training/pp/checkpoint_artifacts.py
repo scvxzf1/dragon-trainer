@@ -48,6 +48,7 @@ from .checkpoint_state import (
     stage_adapter_modules,
     validate_identity,
 )
+from .checkpoint_validation import validate_pp_growth_tracker, validate_pp_scale
 from .errors import (
     CODE_CHECKPOINT_IDENTITY_MISMATCH,
     CODE_CHECKPOINT_INCOMPLETE,
@@ -529,9 +530,14 @@ def read_stage_checkpoint(
                 CODE_CHECKPOINT_STATE_MISMATCH,
                 f"rank {live_rank} artifact carries a non-mapping scaler state",
             )
-        scale = payload.get("scale")
-        growth_tracker = int(payload.get("growth_tracker", 0) or 0)
+        scale = validate_pp_scale(payload.get("scale"))
+        growth_tracker = validate_pp_growth_tracker(payload.get("growth_tracker"))
         last_skip = payload.get("last_skip")
+        if last_skip is not None and not isinstance(last_skip, bool):
+            raise PipelineParallelError(
+                CODE_CHECKPOINT_STATE_MISMATCH,
+                f"rank {live_rank} artifact last_skip must be a bool or None, got {last_skip!r}",
+            )
     return PpResumeState(
         root=root_path,
         rank=live_rank,
@@ -541,7 +547,7 @@ def read_stage_checkpoint(
         adapters=adapters,
         optimizer=dict(optimizer),
         scaler=None if scaler is None else dict(scaler),
-        scale=None if scale is None else float(scale),
+        scale=scale,
         growth_tracker=growth_tracker,
         last_skip=last_skip,
         manifest=manifest,
