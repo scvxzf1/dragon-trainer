@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import logging
 import os
 import re
 from typing import Any, Sequence
@@ -29,6 +30,8 @@ from library.training.pp.generic_runtime import (
     build_generic_pipeline_runtime,
 )
 from library.training.pp.stages import FrozenBoundaryPipelineStage
+
+logger = logging.getLogger(__name__)
 
 __all__ = [
     "KREA2_BOUNDARY_FROZEN_INDICES",
@@ -366,6 +369,21 @@ def _unpatchify(prediction: Tensor, wire: Krea2WireSpec) -> Tensor:
     return velocity_4d.unsqueeze(2)
 
 
+def _resolve_stage_swap(config: Any) -> tuple[int, str]:
+    source = "config.pipeline_parallel_blocks_to_swap"
+    try:
+        requested = int(getattr(config, "blocks_to_swap", 0) or 0)
+        if requested == 0:
+            env_key = "KREA2_PP_SWAP_BLOCKS"
+            source = f"env.{env_key}"
+            requested = int(os.environ.get(env_key) or 0)
+    except ValueError:
+        raise ValueError(f"{source} must be an integer") from None
+    if requested < 0:
+        raise ValueError(f"{source} must be >= 0")
+    return requested, source
+
+
 class Krea2PpPlugin(PpFamilyPlugin):
     """Krea-2 PP v0 family plugin hooks over GenericPipelineRuntime."""
 
@@ -462,19 +480,22 @@ class Krea2PpPlugin(PpFamilyPlugin):
                     f"the stage move (first few: {cpu_leftovers[:6]}); a cpu weight surfaces as "
                     "an ATen device mismatch inside forward",
                 )
-        swap = int(getattr(config, "blocks_to_swap", 0) or 0)
-        if not swap:
-            swap = int(os.environ.get("KREA2_PP_SWAP_BLOCKS", "0") or 0)
-        if swap:
-            swapped = enable_stage_block_swap(model.blocks, device, num_swap=swap)
+        requested, source = _resolve_stage_swap(config)
+        if requested:
+            swapped = enable_stage_block_swap(model.blocks, device, num_swap=requested)
+            effective = len(swapped)
             if swapped:
                 print(f"[pp] rank={rank} swapping blocks {swapped} to cpu", flush=True)
-            if len(swapped) < swap:
-                print(
-                    f"[pp] rank={rank} warning: requested {swap} swapped blocks "
-                    f"but only {len(swapped)} are owned-and-swappable "
-                    f"(block 0 is never swapped); using {len(swapped)}",
-                    flush=True,
+            if effective < requested:
+                logger.warning(
+                    "[pp] rank=%d Krea-2 block swap reduced source=%s requested=%d "
+                    "limit=%d effective=%d (first owned block stays resident)",
+                    rank, source, requested, effective, effective,
+                )
+            else:
+                logger.info(
+                    "[pp] rank=%d Krea-2 block swap source=%s requested=%d effective=%d",
+                    rank, source, requested, effective,
                 )
         if int(os.environ.get("KREA2_PP_PROBE", "0") or 0):
             probed = enable_block_probes(model.blocks, rank)
