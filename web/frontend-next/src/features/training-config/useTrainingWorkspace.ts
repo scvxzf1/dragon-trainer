@@ -12,6 +12,12 @@ import { useUnsavedChangesGuard } from "../dataset-editor/useUnsavedChangesGuard
 import { useAppDialog } from "../../components/app-dialog/AppDialogContext";
 import { ApiError } from "../../api/client";
 import {
+  configureModelCapabilities,
+  fetchModelCapabilities,
+  modelCapabilitiesQueryKey,
+} from "../../api/modelCapabilities";
+import type { ModelCapability } from "../../api/modelCapabilities";
+import {
   fetchRawTrainingConfig,
   previewTrainingConfigPatch,
   runTrainingPreflight,
@@ -23,7 +29,6 @@ import {
 import {
   fieldsForConfig,
   filterTrainingFields,
-  fetchFieldCapabilities,
   fieldAvailability,
 } from "./fieldCatalog";
 import {
@@ -79,11 +84,20 @@ export function useTrainingWorkspace() {
   const guiding = useGuideActive();
   const queryClient = useQueryClient();
   const context = useTrainingContext({ deferFallback: true });
+  const legacyCapabilities = queryClient.getQueryData<{ items: ModelCapability[] }>([
+    "training-config",
+    "capabilities",
+  ]);
   const capabilities = useQuery({
-    queryKey: ["training-config", "capabilities"],
-    queryFn: ({ signal }) => fetchFieldCapabilities(signal),
+    queryKey: modelCapabilitiesQueryKey,
+    queryFn: ({ signal }) => fetchModelCapabilities(signal),
+    initialData: legacyCapabilities,
     staleTime: Infinity,
   });
+  useEffect(() => {
+    if (!capabilities.data?.items?.length) return;
+    configureModelCapabilities(capabilities.data);
+  }, [capabilities.data]);
   const selectedFile = context.selectedFile;
   const rawQuery = useQuery({
     queryKey: trainingConfigKeys.raw(selectedFile?.path || ""),

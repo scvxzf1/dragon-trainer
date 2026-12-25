@@ -12,6 +12,7 @@ type FamilyDefaults = {
   supportsLora: boolean;
   requiresBf16: boolean;
   supportedTextEncoderDtypes: readonly string[];
+  flashRuntimeDtypes: readonly string[] | null;
 };
 
 export type ImageTestFamilyRules = FamilyDefaults & {
@@ -31,6 +32,7 @@ const ANIMA_DEFAULTS: FamilyDefaults = {
   supportsLora: true,
   requiresBf16: false,
   supportedTextEncoderDtypes: ["same", "bf16", "fp16", "fp32"],
+  flashRuntimeDtypes: null,
 };
 
 const EULER_DEFAULTS = { ...ANIMA_DEFAULTS, samplers: ["euler"] };
@@ -52,6 +54,19 @@ const FAMILY_DEFAULTS: Record<string, FamilyDefaults> = {
   },
 };
 
+const GENERIC_DEFAULTS: FamilyDefaults = {
+  samplers: [],
+  attentionModes: [],
+  defaultAttentionMode: "",
+  automaticFlowShift: false,
+  supportsReferenceEdit: false,
+  maxReferences: 0,
+  supportsLora: false,
+  requiresBf16: false,
+  supportedTextEncoderDtypes: ["same", "bf16", "fp16", "fp32"],
+  flashRuntimeDtypes: null,
+};
+
 export function normalizeFamilyName(family: unknown) {
   const name = String(family ?? "").trim().toLowerCase().replaceAll("-", "_");
   switch (name) {
@@ -68,29 +83,50 @@ export function resolveImageTestFamilyRules(family: unknown, items?: ModelCapabi
   const capability = normalizeFamilyName(family) ? findModelCapability(items, family) : undefined;
   const normalizedFamily = normalizeFamilyName(capability?.name ?? family);
   const fallback = FAMILY_DEFAULTS[normalizedFamily];
-  const status = items === undefined ? "loading" : capability && fallback ? "ready" : "unknown_family";
-  const defaults = fallback ?? {
-    samplers: [], attentionModes: [], defaultAttentionMode: "", automaticFlowShift: false,
-    supportsReferenceEdit: false, maxReferences: 0, supportsLora: false, requiresBf16: false,
-    supportedTextEncoderDtypes: [],
-  };
+  const status = items === undefined ? "loading" : capability ? "ready" : "unknown_family";
+  const defaults = fallback ?? GENERIC_DEFAULTS;
   const error = status === "unknown_family"
     ? `模型族“${normalizedFamily || "（空值）"}”未知或后端能力信息中缺少该条目，无法启动生图测试。`
     : undefined;
-  if (status !== "ready") return { ...defaults, normalizedFamily, status, error };
+  if (status !== "ready") {
+    return {
+      ...(status === "unknown_family" ? GENERIC_DEFAULTS : defaults),
+      normalizedFamily,
+      status,
+      error,
+    };
+  }
   const readyDefaults = defaults;
   const supportedAttention = capability!.supported_attention_modes;
-  const knownAttention = supportedAttention
-    ? [...new Set([...readyDefaults.attentionModes, ...WEBUI_ATTENTION_MODES])].filter((mode) => supportedAttention.includes(mode))
-    : readyDefaults.attentionModes;
-  const attentionModes = knownAttention.length ? knownAttention : readyDefaults.attentionModes;
+  const attentionModes = Array.isArray(supportedAttention)
+    ? [...new Set(supportedAttention)]
+    : [];
   const samplers = capability!.supported_inference_samplers;
+  const supportedPreviewTasks = capability!.supported_preview_tasks;
+  const supportsReferenceEdit = Array.isArray(supportedPreviewTasks)
+    ? supportedPreviewTasks.includes("edit")
+    : false;
+  const inferenceLoraPolicy = capability!.inference_lora_policy;
+  const supportsLora = typeof inferenceLoraPolicy === "string"
+    && !["", "none", "disabled", "unsupported"].includes(inferenceLoraPolicy.trim().toLowerCase());
+  const flashRuntimeDtypes = Object.hasOwn(capability!, "flash_runtime_dtypes")
+    ? capability!.flash_runtime_dtypes ?? null
+    : readyDefaults.flashRuntimeDtypes;
+  const inferenceModes = capability!.supported_inference_modes;
+  const inferenceError = Array.isArray(inferenceModes) && !inferenceModes.includes("single")
+    ? `${capability!.display_name || normalizedFamily} 尚未接入 Web 生图测试。`
+    : undefined;
   return {
     ...readyDefaults, normalizedFamily, status: "ready", attentionModes,
-    samplers: samplers?.length ? samplers : readyDefaults.samplers,
-    defaultAttentionMode: attentionModes.includes(readyDefaults.defaultAttentionMode) ? readyDefaults.defaultAttentionMode : attentionModes[0],
+    samplers: Array.isArray(samplers) ? samplers : readyDefaults.samplers,
+    defaultAttentionMode: attentionModes.includes(readyDefaults.defaultAttentionMode)
+      ? readyDefaults.defaultAttentionMode : attentionModes[0] || "",
     automaticFlowShift: capability!.automatic_flow_shift ?? readyDefaults.automaticFlowShift,
-    maxReferences: readyDefaults.supportsReferenceEdit ? capability!.max_preview_references ?? readyDefaults.maxReferences : 0,
+    supportsReferenceEdit,
+    maxReferences: supportsReferenceEdit ? capability!.max_preview_references ?? readyDefaults.maxReferences : 0,
+    supportsLora,
+    flashRuntimeDtypes,
+    error: inferenceError,
   };
 }
 
@@ -114,6 +150,7 @@ export function resolveImageTestOptions(draft: ImageTestDraft, rules: ImageTestF
 
 export function validateImageTestDraft(draft: ImageTestDraft, rules: ImageTestFamilyRules): string[] {
   if (rules.status !== "ready") return rules.error ? [rules.error] : [];
+  if (rules.error) return [rules.error];
   const errors: string[] = [];
   const check = (label: string, value: string, allowed: readonly string[]) => {
     if (!allowed.includes(value)) errors.push(`${label}值“${value}”不受当前模型族支持；允许值：${allowed.length ? allowed.join("、") : "无"}。`);
@@ -121,6 +158,9 @@ export function validateImageTestDraft(draft: ImageTestDraft, rules: ImageTestFa
   check("采样器", draft.sampler, rules.samplers);
   check("注意力后端", draft.attn_mode, rules.attentionModes);
   check("推理精度", draft.runtime_dtype, rules.requiresBf16 ? ["bf16"] : IMAGE_TEST_RUNTIME_DTYPES);
+  if (draft.attn_mode === "flash" && rules.flashRuntimeDtypes !== null) {
+    check("FlashAttention 推理精度", draft.runtime_dtype, rules.flashRuntimeDtypes);
+  }
   check("文本编码器精度", draft.text_encoder_dtype, rules.supportedTextEncoderDtypes);
   if (rules.normalizedFamily === "moss_image") check("MOSS 文本编码器量化", draft.moss_te_quantization, ["nf4", "bf16", "auto"]);
   return errors;

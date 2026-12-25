@@ -160,7 +160,11 @@ export function isScopeHiddenInApplicable(
   if (key === "cache_llm_adapter_outputs" && family !== "anima" && (family !== "moss_image" || !boolVal(key, draft))) {
     return true;
   }
-  if (key === "v100_flash_stability" && family !== "anima" && strVal(draft[key], "off") === "off") return true;
+  if (
+    key === "v100_flash_stability"
+    && modelFamilyCapability(family)?.ui_constraints?.supports_v100_flash_stability === false
+    && strVal(draft[key], "off") === "off"
+  ) return true;
   if (
     key === "compile_dynamic_seq"
     && modelFamilyCapability(family)?.ui_constraints?.compile_dynamic_seq === false
@@ -168,7 +172,11 @@ export function isScopeHiddenInApplicable(
   ) {
     return true;
   }
-  if (key === "compile_seq_bands" && family !== "anima" && !boolVal(key, draft)) {
+  if (
+    key === "compile_seq_bands"
+    && modelFamilyCapability(family)?.ui_constraints?.compile_seq_bands === false
+    && !boolVal(key, draft)
+  ) {
     return true;
   }
   if ((key === "krea2_attn_fp16" || key === "nf4_dir1") && family !== "krea2_raw" && !boolVal(key, draft)) {
