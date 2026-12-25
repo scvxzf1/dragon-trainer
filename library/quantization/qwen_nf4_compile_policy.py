@@ -1,6 +1,8 @@
 """Torch-free, fail-closed contract for the opt-in Qwen NF4 experiment."""
 from collections.abc import Mapping
 
+from library.models.family_registry import MODEL_FAMILY_REGISTRY
+
 
 def _enabled(value):
     if isinstance(value, (int, float)):
@@ -21,6 +23,9 @@ def qwen_nf4_compile_experiment_errors(family, args, *, policy=None):
     values = dict(args) if isinstance(args, Mapping) else vars(args).copy()
     if values.get("qwen_nf4_compile_experiment") is not True:
         return []
+    spec = MODEL_FAMILY_REGISTRY.get(family)
+    if spec is None:
+        return [f"unknown model_family={family!r}"]
     from .policy import AQLORA_POLICY
     if policy == AQLORA_POLICY or values.get("mixed_nf4_policy") == AQLORA_POLICY:
         return ["mixed_nf4_policy!=aqlora-nf4-v1 (Qwen compile experiment requires all-linear NF4)"]
@@ -30,6 +35,14 @@ def qwen_nf4_compile_experiment_errors(family, args, *, policy=None):
         errors = mixed_nf4_training_errors(family, args, allow_compile=True)
     except (ValueError, TypeError) as exc:
         return [f"invalid plain LoRA network_args: {exc}"]
+    if not spec.quantization.mixed_nf4_compile_risk:
+        errors.append("quantization.mixed_nf4_compile_risk=true")
+    if not spec.topology.supports_all_linear_nf4:
+        errors.append("topology.supports_all_linear_nf4=true")
+    # The capability pair is necessary, but it does not describe the
+    # Qwen-specific runtime patching contract.  Keep this guard aligned with
+    # nf4_compile_runtime, which validates Qwen's packed module inventory,
+    # block count, swap24 setup, and attention-only adapter layout.
     if family != "qwen_image_2_1":
         errors.append("model_family=qwen_image_2_1")
     required = {

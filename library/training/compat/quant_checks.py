@@ -13,6 +13,18 @@ from library.training.compat.policy import (
     _get,
 )
 
+
+# These are loader-owned header formats.  ``supports_mixed_nf4_export`` is a
+# broader capability and also covers the canonical manifest used by Z-Image and
+# Qwen, so it cannot identify these legacy/self-contained metadata stamps.
+_LEGACY_FAMILY_NF4_FORMATS = frozenset({"anima", "krea2_raw"})
+
+# These families already run the shared base-compute check from their own
+# family contracts before this FP8 helper.  No capability field describes that
+# delegation, and removing this set would duplicate compatibility issues.
+_FP8_FAMILY_CONTRACTS = frozenset({"z_image", "qwen_image_2_1"})
+
+
 def _loads_mixed_nf4_weights(config: Mapping[str, Any] | object, family: str) -> bool:
     """Return whether the configured checkpoint is a pre-quantized mixed-NF4 file.
 
@@ -38,7 +50,7 @@ def _loads_mixed_nf4_weights(config: Mapping[str, Any] | object, family: str) ->
 def _loads_family_nf4_weights(config: Mapping[str, Any] | object, family: str) -> bool:
     """Detect legacy Anima and self-contained Krea weights outside the shared manifest."""
     path = _get(config, "pretrained_model_name_or_path")
-    if not path or family not in {"anima", "krea2_raw"}:
+    if not path or family not in _LEGACY_FAMILY_NF4_FORMATS:
         return False
     from safetensors import SafetensorError, safe_open
 
@@ -105,7 +117,7 @@ def _check_energy_eq(out: _CompatBuilder, config, family: str) -> bool:
 def _check_qtip_checkpoint_compat(
     out: _CompatBuilder,
     config: Mapping[str, Any] | object,
-    spec: ModelFamilySpec,
+    spec: ModelFamilySpec | None,
 ) -> None:
     manifest, invalid_reason = _inspect_qtip_weights_manifest(config)
     if invalid_reason is not None:
@@ -117,6 +129,13 @@ def _check_qtip_checkpoint_compat(
         return
     if manifest is None:
         return
+    if spec is None:
+        out.error(
+            "qtip_unsupported_family",
+            "pretrained_model_name_or_path",
+            "Missing model family capability spec; refusing pre-quantized QTIP 1MAD training weights.",
+        )
+        return
     if manifest["family"] != spec.name:
         out.error(
             "qtip_family_mismatch",
@@ -125,10 +144,9 @@ def _check_qtip_checkpoint_compat(
             f"not {spec.name!r}.",
         )
         return
-    from library.quantization.qtip_format import QTIP_RUNTIME_FAMILIES
     from library.quantization.training import qtip_training_errors
 
-    if spec.name not in QTIP_RUNTIME_FAMILIES:
+    if not spec.quantization.supports_qtip_runtime:
         out.error(
             "qtip_unsupported_family",
             "pretrained_model_name_or_path",
@@ -205,7 +223,7 @@ def _check_fp8_compat(
     def reject(key, detail, *, field=None):
         out.error(f"fp8_{key}", field or key, f"base_compute={base_compute} {detail}.")
 
-    if spec.name not in {"z_image", "qwen_image_2_1"}:
+    if spec.name not in _FP8_FAMILY_CONTRACTS:
         _check_family_base_compute(out, config, spec, base_compute)
     if str(_get(config, "mixed_precision", "bf16")).strip().lower() != "bf16" or _bool_value(_get(config, "full_fp16")):
         reject("mixed_precision", "requires mixed_precision=bf16 and full_fp16=false")
@@ -225,7 +243,11 @@ def _check_fp8_compat(
         reject("dit_triton_fusion", "requires dit_triton_fusion and DRAGON_DIT_TRITON_FUSION to be off")
     if moss_fusion != "off":
         reject("moss_triton_fusion", "requires moss_triton_fusion=off")
-    elif spec.name == "moss_image" and dit_fusion == "off":
+    elif (
+        spec.vram_planner is not None
+        and spec.vram_planner.planner_forces_eager_fusion_off
+        and dit_fusion == "off"
+    ):
         try:
             if any(effective_moss_fusion_flags()):
                 reject("moss_triton_fusion", "requires MOSS_TRITON_FUSION=off")

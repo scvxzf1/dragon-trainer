@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { availableFieldOptions, fieldAvailability, fieldsForConfig } from "../fieldCatalog";
+import { configFieldAvailability } from "../domain/config-field-availability.js";
 import { configFieldDisclosure } from "../domain/config-field-disclosure-rules.js";
 import { FIELD_OPTION_LABELS, FIELD_OPTIONS } from "../domain/labels-options.js";
 import {
@@ -68,10 +69,10 @@ describe("catalog-driven training fields", () => {
 
   it("enables the sixth family's declared controls without inheriting Anima or Qwen settings", () => {
     const sixth = {
-      name: "sixth_image", aliases: ["sixth_alias"], training_task_key: "sixth_task",
+      name: "sixth_image", display_name: "Sixth Image", aliases: ["sixth_alias"], training_task_key: "sixth_task",
       supported_tasks: ["t2i", "edit"],
       ui_constraints: {
-        supports_edit_task: true, supports_quantized_text_cache: true,
+        supports_edit_task: true, supports_quantized_text_cache: true, runtime_base_compute: ["bf16", "nf4"],
         text_cache_quantization_variants: ["nf4", "bf16", "auto"],
         supports_auto_swap_ram_preference: true, supports_dynamic_auto_swap: true,
         supported_preview_samplers: ["lcm"],
@@ -81,17 +82,88 @@ describe("catalog-driven training fields", () => {
       configureModelFamilyCapabilities([...FALLBACK_MODEL_FAMILIES, sixth]);
       const family = " SIXTH-ALIAS ";
       const values = { model_family: family, auto_block_swap: true, sixth_task: "edit", qwen_image_2_1_task: "edit" };
+      expect(configFieldAvailability("sixth_task", { values })).toMatchObject({ enabled: true, code: null });
+      expect(configFieldAvailability("sixth_task", { values: { ...values, sixth_task: "unknown" } }))
+        .toMatchObject({ enabled: true, code: "family-task-unsupported", reason: expect.stringContaining("Sixth Image") });
       expect(fieldAvailability("moss_te_quantization", values, "lora")).toMatchObject({ visible: true, enabled: true });
+      expect(fieldAvailability("pipeline_parallel", { ...values, base_compute: "nf4" }, "lora"))
+        .toMatchObject({ enabled: false, code: "nf4-pipeline-parallel", reason: expect.stringContaining("Sixth Image") });
+      expect(fieldAvailability("moss_triton_fusion", { ...values, base_compute: "fp8" }, "lora").visible).toBe(false);
+      expect(fieldAvailability("moss_triton_fusion", { ...values, base_compute: "fp8", moss_triton_fusion: "all" }, "lora"))
+        .toMatchObject({ visible: true, enabled: true, code: "fp8-moss-triton-fusion" });
       expect(fieldAvailability("auto_block_swap_mode", values, "lora").enabled).toBe(true);
       expect(availableFieldOptions(field("auto_block_swap_preference"), family)).toContain("ram");
       expect(availableFieldOptions(field("sample_sampler"), family)).toEqual(["lcm"]);
-      for (const key of ["vocab_pack_path", "qwen_nf4_compile_experiment", "qwen_text_encoder_cache_policy",
+      for (const key of ["moss_triton_fusion", "max_token_length", "qwen_image_2_1_task",
+        "vocab_pack_path", "qwen_nf4_compile_experiment", "qwen_text_encoder_cache_policy",
         "qwen_sample_swap_mode", "qwen_sample_blocks_to_swap"]) {
         expect(fieldAvailability(key, values, "lora").visible, key).toBe(false);
       }
       expect(configFieldDisclosure("vocab_pack_path", { values }).visible).toBe(false);
-      expect(fieldAvailability("moss_te_quantization", { model_family: "unknown" }, "lora"))
-        .toMatchObject({ visible: false, enabled: false });
+      for (const key of ["moss_te_quantization", "moss_triton_fusion", "max_token_length", "qwen_image_2_1_task"]) {
+        expect(fieldAvailability(key, { model_family: "unknown" }, "lora"), key)
+          .toMatchObject({ visible: false, enabled: false });
+      }
+    } finally {
+      configureModelFamilyCapabilities(FALLBACK_MODEL_FAMILIES);
+    }
+  });
+
+  it("releases legacy locks only when the catalog declares more choices", () => {
+    try {
+      const moss = { model_family: "moss_image", torch_compile: false, auto_block_swap: false, selective_checkpoint: "off" };
+      const krea = { model_family: "krea2_raw", torch_compile: true, compile_inductor_mode: "default", v100_flash_stability: "off" };
+      const fixed = ["torch_compile", "auto_block_swap", "selective_checkpoint"];
+      for (const key of fixed) {
+        expect(fieldAvailability(key, moss, "lora"), key).toMatchObject({ enabled: false, code: "moss-fixed-contract" });
+      }
+      configureModelFamilyCapabilities([
+        { name: moss.model_family, ui_constraints: {
+          torch_compile: true, supports_adaptive_swap_capacity: true, selective_checkpoint_modes: ["off", "every_other"],
+        } },
+        { name: krea.model_family, ui_constraints: {
+          compile_inductor_modes: ["default", "reduce-overhead"], supports_v100_flash_stability: true,
+        } },
+      ]);
+      for (const key of fixed) expect(fieldAvailability(key, moss, "lora").enabled, key).toBe(true);
+      for (const key of ["compile_inductor_mode", "v100_flash_stability"]) {
+        expect(fieldAvailability(key, krea, "lora").enabled, key).toBe(true);
+      }
+    } finally {
+      configureModelFamilyCapabilities(FALLBACK_MODEL_FAMILIES);
+    }
+  });
+
+  it("uses declared compile flags before legacy reasons and keeps imported conflicts editable", () => {
+    const sixth = {
+      name: "sixth_image", display_name: "Sixth Image", aliases: ["sixth_alias"],
+      ui_constraints: { compile_dynamic_seq: false, compile_seq_bands: false },
+    };
+    try {
+      configureModelFamilyCapabilities([...FALLBACK_MODEL_FAMILIES, sixth]);
+      for (const [model_family, code, reason] of [
+        ["krea2", "krea2-compile-dynamic-seq", "Krea-2 使用固定 token-family 编译图，不支持动态序列编译。"],
+        ["moss", "moss-fixed-contract", "MOSS-Image 首版要求 compile_dynamic_seq=false。"],
+        ["z_image", "family-compile-dynamic-seq-unsupported", "Z-Image 不支持动态序列编译。"],
+        ["SIXTH-ALIAS", "family-compile-dynamic-seq-unsupported", "Sixth Image 不支持动态序列编译。"],
+        ["unknown", "model-family-unknown", "模型族 unknown 未声明 compile_dynamic_seq 能力，请使用 false。"],
+      ]) {
+        const values = { model_family, torch_compile: false };
+        expect(fieldAvailability("compile_dynamic_seq", values, "lora"), model_family)
+          .toMatchObject({ enabled: false, code, reason });
+        for (const key of ["compile_dynamic_seq", "compile_seq_bands"]) {
+          expect(fieldAvailability(key, { ...values, [key]: "true" }, "lora"), model_family)
+            .toEqual({ visible: true, enabled: true, code: null, reason: "" });
+        }
+      }
+      const ui_constraints = { compile_dynamic_seq: true, compile_seq_bands: true };
+      for (const model_family of ["krea2_raw", "moss_image", "sixth_image"]) {
+        configureModelFamilyCapabilities([{ name: model_family, ui_constraints }]);
+        const values = { model_family, torch_compile: true, compile_dynamic_seq: false };
+        expect(fieldAvailability("compile_dynamic_seq", values, "lora").enabled).toBe(true);
+        expect(fieldAvailability("compile_seq_bands", values, "lora").code).toBe("compile-dynamic-seq-disabled");
+        expect(fieldAvailability("compile_seq_bands", { ...values, compile_dynamic_seq: true }, "lora").enabled).toBe(true);
+      }
     } finally {
       configureModelFamilyCapabilities(FALLBACK_MODEL_FAMILIES);
     }
@@ -116,8 +188,14 @@ describe("catalog-driven training fields", () => {
       expect(configFieldDisclosure(experiment, context).visible).toBe(false);
       configureModelFamilyCapabilities([{ name: "anima" }]);
       const unregistered = { modelFamily: qwen.name, values };
+      expect(configFieldAvailability("qwen_image_2_1_task", unregistered))
+        .toMatchObject({ enabled: false, code: "model-family-unknown" });
       expect(configFieldDisclosure(experiment, unregistered).visible).toBe(false);
       expect(configFieldDisclosure("qwen_text_encoder_cache_policy", unregistered).visible).toBe(false);
+      for (const key of ["moss_triton_fusion", "max_token_length"]) {
+        expect(fieldAvailability(key, { model_family: "moss_image" }, "lora"), key)
+          .toMatchObject({ visible: false, enabled: false });
+      }
       for (const modelFamily of ["", undefined, "unknown"]) {
         expect(configFieldDisclosure("vocab_pack_path", { modelFamily }).visible).toBe(false);
       }
@@ -170,6 +248,13 @@ describe("incomplete family contracts", () => {
       configureModelFamilyCapabilities([{ name: family }]);
       expect(availableFieldOptions(adapter, family)).toEqual(["lora"]);
       expect(modelFamilyOptionSupported("use_loha", family, "true")).toBe(false);
+      const values = { model_family: family, qwen_image_2_1_task: "future_task" };
+      expect(fieldAvailability("qwen_image_2_1_task", values, "lora")).toMatchObject({
+        enabled: true, code: "qwen-task-unsupported", reason: "当前 Qwen 任务不受支持，请选择已声明的训练任务。",
+      });
+      configureModelFamilyCapabilities([{ name: family, training_task_key: null }]);
+      expect(fieldAvailability("qwen_image_2_1_task", values, "lora"))
+        .toMatchObject({ visible: false, enabled: false, code: "qwen-task-family" });
     } finally {
       configureModelFamilyCapabilities(FALLBACK_MODEL_FAMILIES);
     }

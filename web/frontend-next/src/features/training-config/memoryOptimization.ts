@@ -1,6 +1,10 @@
 import { normalizeBooleanConfigValue } from "./domain/config-field-types.js";
 import { FIELD_LABEL_ZH } from "./domain/labels-options.js";
-import { modelFamilyOptionSupported, normalizeModelFamily } from "./domain/model-family.js";
+import {
+  modelFamilyCapability,
+  modelFamilyOptionSupported,
+  normalizeModelFamily,
+} from "./domain/model-family.js";
 import { networkArgOptions, parseBooleanNetworkArg } from "./domain/network-args.js";
 import { fieldAvailability, resolveEffectiveTrainingMethod } from "./fieldCatalog";
 import { formatMemoryFieldValue } from "./memoryPresentation";
@@ -78,7 +82,9 @@ function quantizationResets(draft: TrainingDraft, family: string) {
   if (normalizeBooleanConfigValue("adaptive_oom_retry_resume", draft.adaptive_oom_retry_resume)) {
     resets.adaptive_oom_retry_resume = false;
   }
-  if (family === "qwen_image_2_1") {
+  // These fields are Qwen-only controls. The capability catalog has no
+  // generic projection-reset contract, so keep this runtime-specific cleanup.
+  if (modelFamilyCapability(family)?.name === "qwen_image_2_1") {
     if (draft.qwen_fused_projections && draft.qwen_fused_projections !== "off") {
       resets.qwen_fused_projections = "off";
     }
@@ -110,8 +116,11 @@ function offlineQuantizationIssue(draft: TrainingDraft) {
 }
 
 export function memoryPresets(draft: TrainingDraft, method: string, maxSwap?: number): MemoryPresetItem[] {
-  const family = normalizeModelFamily(draft.model_family || "anima");
-  const suggested = ["moss_image", "qwen_image_2_1"].includes(family) ? 20 : 8;
+  const family = normalizeModelFamily(draft.model_family ?? "anima");
+  const capability = modelFamilyCapability(family);
+  // Keep the existing 20/8 experience default, while using catalog capacity
+  // so a future large family follows the large-model recommendation safely.
+  const suggested = Number(capability?.max_blocks_to_swap) >= 30 ? 20 : 8;
   const blocks = Math.min(suggested, maxSwap ?? suggested);
   const pipeline = normalizeBooleanConfigValue("pipeline_parallel", draft.pipeline_parallel);
   const supportsJetfire = modelFamilyOptionSupported("base_compute", family, "w8a8_jetfire");
@@ -127,7 +136,13 @@ export function memoryPresets(draft: TrainingDraft, method: string, maxSwap?: nu
     adaptive_precision: "off",
     adaptive_oom_retry: false,
   };
-  const offlineFormat = family === "anima" ? "混合 NF4" : family === "moss_image" ? "QTIP" : "QTIP / 混合 NF4";
+  // Offline format names describe family-specific weight artifacts and are not
+  // represented by a generic capability field yet.
+  const offlineFormat = capability?.name === "anima"
+    ? "混合 NF4"
+    : capability?.name === "moss_image"
+      ? "QTIP"
+      : "QTIP / 混合 NF4";
   const jetfireValues: TrainingDraft = {
     ...quantizationDefaults,
     auto_block_swap: false,

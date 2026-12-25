@@ -17,6 +17,7 @@ except ModuleNotFoundError:  # pragma: no cover - Python < 3.11 fallback
 else:
     _toml = None
 
+from . import preprocess_te as _preprocess_te
 from ._common import PY, ROOT, _path, run
 
 RUNTIME_PREPROCESS_ATTR_KEY = "preprocess"
@@ -766,6 +767,35 @@ def cmd_preprocess_te(extra):
         _run_preprocess_te(row, extra, str(shuffle_variants), str(tag_dropout_rate))
 
 
+def _preprocess_te_dependencies() -> _preprocess_te.PreprocessTeDependencies:
+    """Bind TE runners to live ``preprocess`` globals for monkeypatch safety."""
+    return _preprocess_te.PreprocessTeDependencies(
+        python=PY,
+        environ=os.environ,
+        path=_path,
+        run=run,
+        path_overrides_value=_path_overrides_value,
+        model_family=_model_family,
+        preprocess_family_policy=_preprocess_family_policy,
+        run_caption_backup=_run_caption_backup,
+        run_preprocess_te_from_plugin=_run_preprocess_te_from_plugin,
+        resolve_lowres_filter=_resolve_lowres_filter,
+        preprocess_cache_batch_sizes=_preprocess_cache_batch_sizes,
+        preprocess_precision_dtype=_preprocess_precision_dtype,
+        truthy=_truthy,
+        caption_source_args=_caption_source_args,
+        caption_extension_args_for_row=_caption_extension_args_for_row,
+        keep_tokens_args_for_row=_keep_tokens_args_for_row,
+        recursive_args=_recursive_args,
+        path_pattern_args=_path_pattern_args,
+        split_diff_output_preservation_args=_split_diff_output_preservation_args,
+        diff_output_preservation_args=_diff_output_preservation_args,
+        vocab_pack_args=_vocab_pack_args,
+        reuse_overwrite_args=_reuse_overwrite_args,
+        text_cache_dir_for_row=_text_cache_dir_for_row,
+    )
+
+
 def _run_preprocess_te(
     row: dict[str, Any],
     extra: list[str],
@@ -773,25 +803,9 @@ def _run_preprocess_te(
     tag_dropout_rate: str | None = None,
     backup_captions: bool = True,
 ) -> None:
-    from library.models.family_registry import (
-        ModelFamilyHandlerError,
-        get_family_plugin,
-    )
-
-    family = _model_family()
-    policy = _preprocess_family_policy(family)
-    if backup_captions:
-        _run_caption_backup(row)
-
-    plugin = get_family_plugin(family, capability="cache")
-    spec = plugin.text_preprocess_spec
-    if spec.runner == "special":
-        if policy.special_te_runner is None:
-            raise ModelFamilyHandlerError(f"unsupported special text preprocess family: {family}")
-        policy.special_te_runner(row, extra, shuffle_variants, tag_dropout_rate)
-        return
-    _run_preprocess_te_from_plugin(
-        row, extra, shuffle_variants, tag_dropout_rate, plugin=plugin
+    return _preprocess_te._run_preprocess_te(
+        row, extra, shuffle_variants, tag_dropout_rate, backup_captions,
+        deps=_preprocess_te_dependencies(),
     )
 
 
@@ -803,129 +817,26 @@ def _run_preprocess_te_from_plugin(
     *,
     plugin,
 ) -> None:
-    """Build the common Anima/Krea-2/Z-Image text-cache command."""
-    policy = _preprocess_family_policy(plugin.family)
-    spec = plugin.text_preprocess_spec
-    if spec.module is None:
-        raise RuntimeError(f"text preprocess plugin has no module: {plugin.family}")
-    if spec.strip_diff_output_preservation:
-        extra, _ = _split_diff_output_preservation_args(list(extra))
-    mp_args, extra = _resolve_lowres_filter(extra)
-    shuffle_variants = shuffle_variants or os.environ.get(
-        "CAPTION_SHUFFLE_VARIANTS", spec.default_shuffle_variants
+    return _preprocess_te._run_preprocess_te_from_plugin(
+        row, extra, shuffle_variants, tag_dropout_rate,
+        plugin=plugin, deps=_preprocess_te_dependencies(),
     )
-    tag_dropout_rate = tag_dropout_rate or os.environ.get(
-        "CAPTION_TAG_DROPOUT_RATE", spec.default_tag_dropout_rate
-    )
-    prefer_json_env = os.environ.get("CAPTION_PREFER_JSON")
-    prefer_json = (
-        _truthy(prefer_json_env)
-        if prefer_json_env is not None
-        else _truthy(row.get("prefer_json_caption"))
-    )
-    source_mode_env = os.environ.get("CAPTION_SOURCE_MODE")
-    source_mode = (
-        source_mode_env
-        if source_mode_env is not None
-        else row.get("caption_source_mode")
-    )
-    _, text_batch_size = _preprocess_cache_batch_sizes()
-    cmd = [
-        PY,
-        "-m",
-        spec.module,
-        "--dir",
-        str(row.get("source_image_dir") or _path("source_image_dir", "image_dataset")),
-        "--cache_dir",
-        _text_cache_dir_for_row(row),
-    ]
-    if spec.qwen3_config_key:
-        cmd.extend(
-            [
-                "--qwen3",
-                _path(spec.qwen3_config_key, spec.qwen3_default or ""),
-            ]
-        )
-    if spec.dit_config_key:
-        cmd.extend(
-            [
-                "--dit",
-                _path(spec.dit_config_key, spec.dit_default or ""),
-            ]
-        )
-    cmd.extend(
-        [
-            "--batch_size",
-            str(text_batch_size),
-            "--dtype",
-            _preprocess_precision_dtype(),
-            "--caption_shuffle_variants",
-            str(shuffle_variants),
-        ]
-    )
-    if spec.supports_tag_dropout:
-        cmd.extend(["--caption_tag_dropout_rate", str(tag_dropout_rate)])
-    optional_args = [
-        *_caption_source_args(source_mode, prefer_json),
-        *_caption_extension_args_for_row(row),
-        *_keep_tokens_args_for_row(row),
-        *( ["--prefer_json_caption"] if prefer_json else [] ),
-        *_recursive_args(row),
-        *_path_pattern_args(row),
-        *mp_args,
-    ]
-    if spec.supports_diff_output_preservation:
-        optional_args.extend(_diff_output_preservation_args(extra))
-    if policy.supports_vocab_pack:
-        optional_args.extend(_vocab_pack_args())
-    optional_args.extend([*_reuse_overwrite_args(row, kind="te"), *extra])
-    cmd.extend(optional_args)
-    run(cmd)
 
 
 def _run_preprocess_te_moss_image(row, extra, shuffle_variants=None, tag_dropout_rate=None):
-    from scripts.moss_image.preprocess_te_cache import run_task
-
-    run_task(row, extra, shuffle_variants, tag_dropout_rate)
+    return _preprocess_te._run_preprocess_te_moss_image(
+        row, extra, shuffle_variants, tag_dropout_rate,
+    )
 
 
 def _run_preprocess_te_qwen_image_2_1(
     row: dict[str, Any], extra: list[str],
     shuffle_variants: str | None = None, tag_dropout_rate: str | None = None,
 ) -> None:
-    from library.models.qwen_image_2_1.cache_policy import validate_cache_policy
-
-    policy = validate_cache_policy(_path_overrides_value().get("qwen_text_encoder_cache_policy", "auto"))
-    if float(tag_dropout_rate or 0):
-        raise ValueError("Qwen Image 2.1 caption tag dropout is not supported")
-    mp_args, extra = _resolve_lowres_filter(extra)
-    _, text_batch_size = _preprocess_cache_batch_sizes()
-    prefer_json_env = os.environ.get("CAPTION_PREFER_JSON")
-    prefer_json = (
-        _truthy(prefer_json_env)
-        if prefer_json_env is not None
-        else _truthy(row.get("prefer_json_caption"))
+    return _preprocess_te._run_preprocess_te_qwen_image_2_1(
+        row, extra, shuffle_variants, tag_dropout_rate,
+        deps=_preprocess_te_dependencies(),
     )
-    source_mode = os.environ.get("CAPTION_SOURCE_MODE") or row.get("caption_source_mode")
-    run([
-        PY, "-m", "scripts.qwen_image_2_1.preprocess_te_cache",
-        "--cache_policy", policy,
-        "--dir", str(row.get("source_image_dir") or _path("source_image_dir", "image_dataset")),
-        "--cache_dir", _text_cache_dir_for_row(row),
-        "--qwen3", _path("qwen3", "models/text_encoders/Qwen-Image-2.1"),
-        "--batch_size", str(text_batch_size),
-        "--dtype", _preprocess_precision_dtype(),
-        "--caption_shuffle_variants", str(shuffle_variants or 0),
-        *_caption_source_args(source_mode, prefer_json),
-        *_caption_extension_args_for_row(row),
-        *_keep_tokens_args_for_row(row),
-        *(["--prefer_json_caption"] if prefer_json else []),
-        *_recursive_args(row),
-        *_path_pattern_args(row),
-        *mp_args,
-        *_reuse_overwrite_args(row, kind="te"),
-        *extra,
-    ])
 
 
 def _model_family() -> str:
@@ -936,13 +847,14 @@ def _model_family() -> str:
     config / base.toml / method) so a WebUI run with ``model_family =
     "krea2_raw"`` in its runtime config dispatches TE caching to the Krea-2
     Qwen3-VL ChatML path + ``_krea2_te.safetensors`` suffix. Anim-only scripts
-    and runs without the key fall back to anima.
+    and runs without the key fall back to anima. Explicit blank strings
+    go through the same validation as other unregistered family names.
     """
     from library.env import normalize_model_family
     from library.models.family_registry import ModelFamilyHandlerError
 
     raw = _path_overrides_value().get("model_family")
-    if not str(raw or "").strip():
+    if not raw and not isinstance(raw, str):
         return "anima"
     try:
         return normalize_model_family(raw, source="preprocess model_family")
@@ -962,63 +874,9 @@ def _run_preprocess_te_krea2(
     shuffle_variants: str | None = None,
     tag_dropout_rate: str | None = None,
 ) -> None:
-    """Krea-2 TE cache: writes ``{stem}_krea2_te.safetensors`` via the
-    Qwen3-VL ChatML path. T5/LLM-adapter/crossattn remain anima-only, while
-    caption variants use the shared preprocessing contract."""
-    shuffle_variants = shuffle_variants or os.environ.get("CAPTION_SHUFFLE_VARIANTS", "4")
-    tag_dropout_rate = tag_dropout_rate or os.environ.get("CAPTION_TAG_DROPOUT_RATE", "0.1")
-    extra, _dop_args = _split_diff_output_preservation_args(list(extra))
-    mp_args, extra = _resolve_lowres_filter(extra)
-    prefer_json_env = os.environ.get("CAPTION_PREFER_JSON")
-    prefer_json = (
-        _truthy(prefer_json_env)
-        if prefer_json_env is not None
-        else _truthy(row.get("prefer_json_caption"))
-    )
-    source_mode_env = os.environ.get("CAPTION_SOURCE_MODE")
-    caption_source_value = source_mode_env if source_mode_env is not None else row.get("caption_source_mode")
-    json_args = ["--prefer_json_caption"] if prefer_json else []
-    source_args = _caption_source_args(caption_source_value, prefer_json)
-    _, text_batch_size = _preprocess_cache_batch_sizes()
-    dtype = _preprocess_precision_dtype()
-    run(
-        [
-            PY,
-            "-m",
-            "scripts.krea2.preprocess_te_cache",
-            "--dir",
-            # TE encode only needs captions (no image pixels); run on the source
-            # dir so ``captions.json`` / ``.txt`` sidecars are found (the resize
-            # step mirrors ``.txt`` sidecars but not the ``captions.json`` master,
-            # so the resized dir may have no captions at all). The cache file's
-            # stem is derived from the image path sans extension, so a source
-            # ``foo.jpg`` writes ``foo_krea2_te.safetensors`` into ``cache_dir`` —
-            # matching the resized ``.png``'s latent ``foo_{WxH}_anima.npz`` stem
-            # (resize keeps the stem, only swaps the extension). Mirrors anima's
-            # ``_run_preprocess_te_anima`` which also uses ``source_image_dir``.
-            str(row.get("source_image_dir") or _path("source_image_dir", "image_dataset")),
-            "--cache_dir",
-            _text_cache_dir_for_row(row),
-            "--qwen3",
-            _path("qwen3", "models/text_encoders/qwen3vl_4b_bf16.safetensors"),
-            "--batch_size",
-            str(text_batch_size),
-            "--dtype",
-            dtype,
-            "--caption_shuffle_variants",
-            shuffle_variants,
-            "--caption_tag_dropout_rate",
-            tag_dropout_rate,
-            *_keep_tokens_args_for_row(row),
-            *source_args,
-            *_caption_extension_args_for_row(row),
-            *json_args,
-            *_recursive_args(row),
-            *_path_pattern_args(row),
-            *mp_args,
-            *_reuse_overwrite_args(row, kind="te"),
-            *extra,
-        ]
+    return _preprocess_te._run_preprocess_te_krea2(
+        row, extra, shuffle_variants, tag_dropout_rate,
+        deps=_preprocess_te_dependencies(),
     )
 
 
@@ -1028,56 +886,9 @@ def _run_preprocess_te_z_image(
     shuffle_variants: str | None = None,
     tag_dropout_rate: str | None = None,
 ) -> None:
-    shuffle_variants = shuffle_variants or os.environ.get(
-        "CAPTION_SHUFFLE_VARIANTS", "0"
-    )
-    tag_dropout_rate = tag_dropout_rate or os.environ.get(
-        "CAPTION_TAG_DROPOUT_RATE", "0.0"
-    )
-    mp_args, extra = _resolve_lowres_filter(extra)
-    _, text_batch_size = _preprocess_cache_batch_sizes()
-    dtype = _preprocess_precision_dtype()
-    prefer_json_env = os.environ.get("CAPTION_PREFER_JSON")
-    prefer_json = (
-        _truthy(prefer_json_env)
-        if prefer_json_env is not None
-        else _truthy(row.get("prefer_json_caption"))
-    )
-    source_mode_env = os.environ.get("CAPTION_SOURCE_MODE")
-    source_mode = (
-        source_mode_env
-        if source_mode_env is not None
-        else row.get("caption_source_mode")
-    )
-    run(
-        [
-            PY,
-            "-m",
-            "scripts.z_image.preprocess_te_cache",
-            "--dir",
-            str(row.get("source_image_dir") or _path("source_image_dir", "image_dataset")),
-            "--cache_dir",
-            _text_cache_dir_for_row(row),
-            "--qwen3",
-            _path("qwen3", "models/diffusion_models/Z-Image"),
-            "--batch_size",
-            str(text_batch_size),
-            "--dtype",
-            dtype,
-            "--caption_shuffle_variants",
-            shuffle_variants,
-            "--caption_tag_dropout_rate",
-            tag_dropout_rate,
-            *_caption_source_args(source_mode, prefer_json),
-            *_keep_tokens_args_for_row(row),
-            *_caption_extension_args_for_row(row),
-            *(["--prefer_json_caption"] if prefer_json else []),
-            *_recursive_args(row),
-            *_path_pattern_args(row),
-            *mp_args,
-            *_reuse_overwrite_args(row, kind="te"),
-            *extra,
-        ]
+    return _preprocess_te._run_preprocess_te_z_image(
+        row, extra, shuffle_variants, tag_dropout_rate,
+        deps=_preprocess_te_dependencies(),
     )
 
 
@@ -1087,67 +898,15 @@ def _run_preprocess_te_anima(
     shuffle_variants: str | None = None,
     tag_dropout_rate: str | None = None,
 ) -> None:
-    shuffle_variants = shuffle_variants or os.environ.get("CAPTION_SHUFFLE_VARIANTS", "4")
-    tag_dropout_rate = tag_dropout_rate or os.environ.get("CAPTION_TAG_DROPOUT_RATE", "0.1")
-    mp_args, extra = _resolve_lowres_filter(extra)
-    prefer_json_env = os.environ.get("CAPTION_PREFER_JSON")
-    prefer_json = (
-        _truthy(prefer_json_env)
-        if prefer_json_env is not None
-        else _truthy(row.get("prefer_json_caption"))
-    )
-    source_mode_env = os.environ.get("CAPTION_SOURCE_MODE")
-    caption_source_value = source_mode_env if source_mode_env is not None else row.get("caption_source_mode")
-    json_args = ["--prefer_json_caption"] if prefer_json else []
-    source_args = _caption_source_args(caption_source_value, prefer_json)
-    _, text_batch_size = _preprocess_cache_batch_sizes()
-    dtype = _preprocess_precision_dtype()
-    run(
-        [
-            PY,
-            "-m",
-            "scripts.preprocess.cache_text_embeddings",
-            "--dir",
-            str(row.get("source_image_dir") or _path("source_image_dir", "image_dataset")),
-            "--cache_dir",
-            _text_cache_dir_for_row(row),
-            "--qwen3",
-            _path("qwen3", "models/text_encoders/qwen_3_06b_base.safetensors"),
-            "--dit",
-            _path(
-                "pretrained_model_name_or_path",
-                "models/diffusion_models/anima-base-v1.0.safetensors",
-            ),
-            "--caption_shuffle_variants",
-            shuffle_variants,
-            "--caption_tag_dropout_rate",
-            tag_dropout_rate,
-            *_keep_tokens_args_for_row(row),
-            "--batch_size",
-            str(text_batch_size),
-            "--dtype",
-            dtype,
-            *_vocab_pack_args(),
-            *source_args,
-            *_caption_extension_args_for_row(row),
-            *json_args,
-            *_diff_output_preservation_args(extra),
-            *_recursive_args(row),
-            *_path_pattern_args(row),
-            *mp_args,
-            *_reuse_overwrite_args(row, kind="te"),
-            *extra,
-        ]
+    return _preprocess_te._run_preprocess_te_anima(
+        row, extra, shuffle_variants, tag_dropout_rate,
+        deps=_preprocess_te_dependencies(),
     )
 
 
 def _text_cache_dir_for_row(row: dict[str, Any]) -> str:
-    explicit = str(row.get("text_cache_dir") or "").strip()
-    if explicit:
-        return explicit
-    return str(
-        row.get("lora_cache_dir")
-        or _path("lora_cache_dir", "post_image_dataset/lora")
+    return _preprocess_te._text_cache_dir_for_row(
+        row, deps=_preprocess_te_dependencies(),
     )
 
 

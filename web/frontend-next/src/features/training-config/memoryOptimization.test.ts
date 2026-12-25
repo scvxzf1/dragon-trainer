@@ -1,4 +1,8 @@
 import { expect, it } from "vitest";
+import {
+  configureModelFamilyCapabilities,
+  FALLBACK_MODEL_FAMILIES,
+} from "./domain/model-family.js";
 import { fieldsForConfig, filterTrainingFields } from "./fieldCatalog";
 import {
   isMemoryField,
@@ -209,4 +213,109 @@ it("flags compression conflicts with one-click fixes and builds linked pipeline 
   const hints = memoryRelationHints({ ...draft, block_swap_transfer_dtype: "bf16", blocks_to_swap: 8 });
   expect(hints.compute?.some((hint) => hint.targetKey === "block_swap_transfer_dtype")).toBe(true);
   expect(hints.residency?.some((hint) => hint.targetKey === "cpu_offload_checkpointing")).toBe(true);
+});
+
+it("uses a registered sixth family's declared memory capabilities", () => {
+  const sixth = {
+    name: "sixth_image",
+    display_name: "Sixth Image",
+    aliases: ["sixth_alias"],
+    max_blocks_to_swap: 32,
+    supported_tasks: ["t2i"],
+    ui_constraints: {
+      torch_compile: true,
+      compile_dynamic_seq: false,
+      compile_seq_bands: false,
+      runtime_base_compute: ["bf16", "nf4", "w8a8_jetfire"],
+    },
+  };
+  try {
+    configureModelFamilyCapabilities([...FALLBACK_MODEL_FAMILIES, sixth]);
+    const draft: TrainingDraft = {
+      model_family: "sixth_alias",
+      base_compute: "nf4",
+      torch_compile: true,
+      blocks_to_swap: 1,
+      gradient_checkpointing: true,
+    };
+    const swapPreset = memoryPresets(draft, "lora").find((item) => item.id === "checkpoint-swap")!;
+    expect(swapPreset.applied.blocks_to_swap).toBe(20);
+    expect(memoryWarningDetails(draft).some((item) => item.key === "base_compute")).toBe(false);
+    expect(memoryRelationHints(draft).compile?.[0]).toMatchObject({
+      targetKey: "compile_block_scope",
+      text: "Sixth Image 叠加块交换与编译时仅常驻块走编译图，建议保持 compile_block_scope=resident。",
+    });
+  } finally {
+    configureModelFamilyCapabilities(FALLBACK_MODEL_FAMILIES);
+  }
+});
+
+it("fails closed for an unknown family without inheriting Anima, Qwen, or Krea rules", () => {
+  const draft: TrainingDraft = {
+    model_family: "future_family",
+    base_compute: "nf4",
+    torch_compile: true,
+    blocks_to_swap: 1,
+    gradient_checkpointing: true,
+    qwen_fused_projections: "all",
+  };
+  const warnings = memoryWarningDetails(draft);
+  expect(warnings.some((item) => item.key === "base_compute")).toBe(true);
+  expect(warnings.some((item) => item.key === "gradient_checkpointing")).toBe(false);
+  expect(memoryPresets(draft, "lora")[1].applied.blocks_to_swap).toBe(8);
+  expect(memoryPresets(draft, "lora").find((item) => item.id === "offline-quant-safe")?.applied)
+    .not.toHaveProperty("qwen_fused_projections");
+  const nodes = memoryPipelineNodes(draft, warnings);
+  expect(nodes.find((node) => node.id === "compile")).toMatchObject({
+    value: "能力未知",
+    status: "warning",
+  });
+  expect(nodes.find((node) => node.id === "compile")?.detail).not.toContain("Anima");
+  expect(memoryRelationHints(draft).compile).toBeUndefined();
+});
+
+it.each([
+  ["krea2", 8],
+  ["zimage", 8],
+  ["qwen21", 20],
+  ["moss", 20],
+] as const)("resolves the %s alias before selecting swap advice", (model_family, expectedBlocks) => {
+  const preset = memoryPresets({ model_family, gradient_checkpointing: true }, "lora")[1];
+  expect(preset.applied.blocks_to_swap).toBe(expectedBlocks);
+});
+
+it.each(["", "   "] as const)("treats explicit empty family %j as unknown across memory presentation", (model_family) => {
+  const draft: TrainingDraft = {
+    model_family,
+    base_compute: "nf4",
+    torch_compile: true,
+    blocks_to_swap: 1,
+    gradient_checkpointing: false,
+  };
+  const warnings = memoryWarningDetails(draft);
+  const compile = memoryPipelineNodes(draft, warnings).find((node) => node.id === "compile");
+  const offline = memoryPresets(draft, "lora").find((item) => item.id === "offline-quant-safe");
+  expect(compile).toMatchObject({ value: "能力未知", status: "warning" });
+  expect(compile?.detail).not.toContain("Anima");
+  expect(memoryRelationHints(draft).compile).toBeUndefined();
+  expect(offline?.badge).toBe("QTIP / 混合 NF4");
+});
+
+it.each([
+  [29, 8],
+  [30, 20],
+] as const)("keeps the max_blocks_to_swap recommendation boundary at %s", (max_blocks_to_swap, expectedBlocks) => {
+  const family = `capacity_${max_blocks_to_swap}`;
+  try {
+    configureModelFamilyCapabilities([
+      ...FALLBACK_MODEL_FAMILIES,
+      { name: family, display_name: family, max_blocks_to_swap },
+    ]);
+    expect(memoryPresets({ model_family: family, gradient_checkpointing: true }, "lora")[1].applied.blocks_to_swap)
+      .toBe(expectedBlocks);
+    expect(memoryPresets({ model_family: family, gradient_checkpointing: true }, "lora", 5)[1].applied.blocks_to_swap)
+      .toBe(5);
+  } finally {
+    configureModelFamilyCapabilities(FALLBACK_MODEL_FAMILIES);
+  }
 });

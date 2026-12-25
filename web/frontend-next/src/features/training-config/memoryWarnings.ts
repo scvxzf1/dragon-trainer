@@ -19,7 +19,8 @@ export type MemoryWarningItem = {
 };
 
 export function memoryWarningDetails(draft: TrainingDraft): MemoryWarningItem[] {
-  const family = normalizeModelFamily(draft.model_family || "anima");
+  const family = normalizeModelFamily(draft.model_family ?? "anima");
+  const capability = modelFamilyCapability(family);
   const enabled = (key: string) => normalizeBooleanConfigValue(key, draft[key]);
   const compute = String(draft.base_compute || "bf16").toLowerCase();
   const transfer = String(draft.block_swap_transfer_dtype || "bf16").toLowerCase();
@@ -83,7 +84,11 @@ export function memoryWarningDetails(draft: TrainingDraft): MemoryWarningItem[] 
       fix: { label: "保留 Unsloth 卸载", patch: { cpu_offload_checkpointing: false } },
     });
   }
-  if (!checkpoint && (family === "moss_image" || (family === "qwen_image_2_1" && swap) || offload)) {
+  // The Qwen swap requirement and MOSS baseline requirement are runtime
+  // contracts that the current capability schema does not encode.
+  if (!checkpoint && (capability?.name === "moss_image"
+    || (capability?.name === "qwen_image_2_1" && swap)
+    || offload)) {
     warnings.push({
       key: "gradient_checkpointing",
       message: "当前组合需要开启完整梯度检查点。",
@@ -93,10 +98,9 @@ export function memoryWarningDetails(draft: TrainingDraft): MemoryWarningItem[] 
       },
     });
   }
-  const runtimeBaseCompute = modelFamilyCapability(family)?.ui_constraints?.runtime_base_compute;
-  const nf4Supported = Array.isArray(runtimeBaseCompute)
-    ? runtimeBaseCompute.includes("nf4")
-    : family === "krea2_raw";
+  const runtimeBaseCompute = capability?.ui_constraints?.runtime_base_compute;
+  // An unknown family has no runtime compute contract, so NF4 fails closed.
+  const nf4Supported = Array.isArray(runtimeBaseCompute) && runtimeBaseCompute.includes("nf4");
   if (compute === "nf4" && !nf4Supported) {
     warnings.push({
       key: "base_compute",

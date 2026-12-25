@@ -3,7 +3,7 @@ import type {
   DistributedDiagnosis,
   WiredPpFamily,
 } from "./distributedApi";
-import { normalizeModelFamily } from "./domain/model-family.js";
+import { modelFamilySupportsPipelineParallel, normalizeModelFamily } from "./domain/model-family.js";
 export const DISTRIBUTED_MODES = [
   { value: "single", label: "单卡", hint: "只在一张 GPU 上训练" },
   { value: "ddp", label: "多卡 · 数据并行", hint: "每张卡一份完整模型副本" },
@@ -25,19 +25,17 @@ export function checkBadge(check: DistributedCheck): { icon: string; tone: strin
   return { icon: "🔵", tone: "info" };
 }
 
-/** 与后端 TRAINER_PP_WIRED_FAMILIES 一致的兜底（诊断结果优先）。 */
-export const FALLBACK_WIRED_PP_FAMILIES = ["anima", "moss_image", "krea2_raw"];
-
+/** 非空诊断结果优先，否则按最新能力目录判断。 */
 export function ppWiredForFamily(
   family: string | undefined | null,
   wiredFamilies?: WiredPpFamily[],
 ): boolean {
   const raw = String(family || "anima").trim();
-  const name = normalizeModelFamily(raw) || raw;
   if (wiredFamilies?.length) {
+    const name = normalizeModelFamily(raw) || raw;
     return wiredFamilies.some((item) => item.family === name && item.wired);
   }
-  return FALLBACK_WIRED_PP_FAMILIES.includes(name);
+  return modelFamilySupportsPipelineParallel(raw);
 }
 
 /** 汇总诊断 checks：错误/警告计数与首要文案。 */

@@ -119,6 +119,7 @@ const FAMILY_CAPABILITY_FIELD_KEYS = new Set([
     'network_module',
     'lora_adapter_kind',
     'attn_mode',
+    'qwen_image_2_1_task',
     'selective_checkpoint_blocks',
     'krea2_attn_fp16',
     ...CONVROT_FIELD_KEYS,
@@ -140,6 +141,45 @@ function toggleEnabled(context, key, fallback = false) {
 function choiceEnabled(value) {
     if (value === true || value === 1) return true;
     return !['', '0', 'false', 'none', 'off', 'disabled'].includes(String(value ?? '').trim().toLowerCase());
+}
+
+function trainingTaskAvailability(key, context, capability) {
+    if (!capability) return null;
+    const qwen = capability.name === 'qwen_image_2_1' && key === 'qwen_image_2_1_task';
+    // Older Qwen catalogs omitted the selector. Explicit null means no selector.
+    const { training_task_key: taskKey = qwen ? key : null } = capability;
+    if (!taskKey || taskKey !== key) return null;
+    const task = String(contextValue(context, key, 't2i') ?? '').trim().toLowerCase();
+    const supported = qwen
+        ? modelFamilyOptionSupported(key, capability.name, task)
+        : !Array.isArray(capability.supported_tasks) || capability.supported_tasks.includes(task);
+    if (supported) return null;
+    return {
+        enabled: true, code: qwen ? 'qwen-task-unsupported' : 'family-task-unsupported',
+        reason: `当前 ${qwen ? 'Qwen' : capability.display_name || capability.name} 任务不受支持，请选择已声明的训练任务。`,
+    };
+}
+
+function dynamicCompileAvailability(key, context, capability, modelFamily) {
+    const supported = capability?.ui_constraints?.[key];
+    if (supported === true) return null;
+    // Let imported conflicts be corrected even when torch_compile is off.
+    if (toggleEnabled(context, key)) return { enabled: true, reason: '', code: null };
+    const bands = key === 'compile_seq_bands';
+    const feature = bands ? '分带动态序列编译' : '动态序列编译';
+    if (capability?.name === 'krea2_raw') {
+        return unavailable(`Krea-2 使用固定 token-family 编译图，不支持${feature}。`,
+            bands ? 'krea2-compile-seq-bands' : 'krea2-compile-dynamic-seq');
+    }
+    if (capability?.name === 'moss_image') {
+        return unavailable(`MOSS-Image 首版要求 ${key}=false。`, 'moss-fixed-contract');
+    }
+    if (supported !== false) {
+        return unavailable(`模型族 ${modelFamily} 未声明 ${key} 能力，请使用 false。`,
+            capability ? 'model-family-constraints-missing' : 'model-family-unknown');
+    }
+    return unavailable(`${capability.display_name || modelFamily} 不支持${feature}。`,
+        bands ? 'family-compile-seq-bands-unsupported' : 'family-compile-dynamic-seq-unsupported');
 }
 
 function fp8NetworkConflicts(raw) {
@@ -211,12 +251,14 @@ export function configFieldAvailability(key, context = {}) {
     const familyCapability = modelFamilyCapability(modelFamily);
     const pipelineParallel = pipelineParallelEnabled(context);
     const ui = familyCapability?.ui_constraints;
+    // Quantized text caching does not imply MOSS kernels or real-length cache identity.
+    const isMoss = familyCapability?.name === 'moss_image';
 
-    if (ui?.runtime_base_compute?.includes('nf4') && baseCompute === 'nf4'
-        && (key === 'pipeline_parallel' || (key === 'base_compute' && pipelineParallel))) {
+    if (baseCompute === 'nf4' && (key === 'pipeline_parallel' || (key === 'base_compute' && pipelineParallel))
+        && modelFamilyOptionSupported('base_compute', modelFamily, 'nf4')) {
         return {
             enabled: pipelineParallel,
-            reason: 'Krea-2 的 NF4 与流水线并行互斥，请关闭流水线并行或切换为 BF16。',
+            reason: `${familyCapability.display_name || modelFamily} 的 NF4 与流水线并行互斥，请关闭流水线并行或切换为 BF16。`,
             code: 'nf4-pipeline-parallel',
         };
     }
@@ -234,15 +276,10 @@ export function configFieldAvailability(key, context = {}) {
         }
     }
 
-    if (key === 'qwen_image_2_1_task' && modelFamily === 'qwen_image_2_1'
-        && !modelFamilyOptionSupported(key, modelFamily, contextValue(context, key, 't2i'))) {
-        return {
-            enabled: true, code: 'qwen-task-unsupported',
-            reason: '当前 Qwen 任务不受支持，请选择已声明的训练任务。',
-        };
-    }
+    const task = trainingTaskAvailability(key, context, familyCapability);
+    if (task) return task;
 
-    if (key !== 'moss_triton_fusion' || modelFamily === 'moss_image' || choiceEnabled(contextValue(context, key))) {
+    if (key !== 'moss_triton_fusion' || isMoss || choiceEnabled(contextValue(context, key))) {
         const fp8 = fp8FieldAvailability(key, context);
         if (fp8) return fp8;
     }
@@ -257,7 +294,7 @@ export function configFieldAvailability(key, context = {}) {
     }
     if (
         key === 'moss_triton_fusion'
-        && modelFamily === 'moss_image'
+        && isMoss
         && choiceEnabled(contextValue(context, 'dit_triton_fusion', 'off'))
         && !choiceEnabled(contextValue(context, key, 'off'))
     ) {
@@ -316,7 +353,7 @@ export function configFieldAvailability(key, context = {}) {
             visible: false,
         };
     }
-    if (key === 'moss_triton_fusion' && modelFamily !== 'moss_image') {
+    if (key === 'moss_triton_fusion' && !isMoss) {
         return {
             ...unavailable('MOSS Triton 融合算子仅用于 MOSS-Image。', 'moss-triton-fusion-family'),
             visible: false,
@@ -324,24 +361,31 @@ export function configFieldAvailability(key, context = {}) {
     }
     // This token-cap field controls MOSS real-length states and cache identity;
     // other families use their own tokenizer length settings.
-    if (key === 'max_token_length' && modelFamily !== 'moss_image') {
+    if (key === 'max_token_length' && !isMoss) {
         return {
             ...unavailable('文本编码上限仅用于 MOSS-Image。', 'moss-token-cap-family'),
             visible: false,
         };
     }
-    if (modelFamily === 'moss_image') {
+    if (key === 'compile_dynamic_seq' || key === 'compile_seq_bands') {
+        const constraint = dynamicCompileAvailability(key, context, familyCapability, modelFamily);
+        if (constraint) return constraint;
+    }
+    if (isMoss) {
         if (key === 'gradient_checkpointing' && Number(contextValue(context, 'blocks_to_swap', 0)) > 0
             && toggleEnabled(context, key, true)) {
             return unavailable('MOSS-Image 在 blocks_to_swap > 0 时要求 gradient_checkpointing=true。', 'moss-fixed-contract');
         }
         const fixed = {
-            torch_compile: false, compile_dynamic_seq: false, compile_seq_bands: false,
             use_vae_cache: true, use_text_cache: true,
             network_train_unet_only: true, weighted_captions: false, masked_loss: false,
             cache_llm_adapter_outputs: false,
-            auto_block_swap: false, selective_checkpoint: 'off',
         };
+        if (ui?.torch_compile !== true) fixed.torch_compile = false;
+        if (ui?.supports_adaptive_swap_capacity !== true) fixed.auto_block_swap = false;
+        if (ui?.selective_checkpoint_modes?.length === 1 && ui.selective_checkpoint_modes[0] === 'off') {
+            fixed.selective_checkpoint = 'off';
+        }
         if (Object.prototype.hasOwnProperty.call(fixed, key)) {
             const required = fixed[key];
             const current = contextValue(context, key, required);
@@ -352,28 +396,23 @@ export function configFieldAvailability(key, context = {}) {
         }
     }
 
-    if (modelFamily === 'krea2_raw') {
+    if (familyCapability?.name === 'krea2_raw') {
+        // Keep the original diagnostics only while the catalog still imposes these limits.
+        const modes = ui?.compile_inductor_modes;
         const fixedKrea2Values = {
-            compile_dynamic_seq: [false, 'Krea-2 使用固定 token-family 编译图，不支持动态序列编译。', 'krea2-compile-dynamic-seq'],
-            compile_seq_bands: [false, 'Krea-2 使用固定 token-family 编译图，不支持分带动态序列编译。', 'krea2-compile-seq-bands'],
-            compile_inductor_mode: ['default', 'Krea-2 仅支持 default Inductor mode。', 'krea2-compile-inductor-mode'],
-            v100_flash_stability: ['off', 'V100 Flash 稳定性诊断仅适用于 Anima；Krea-2 必须保持 off。', 'krea2-v100-flash-stability'],
+            compile_inductor_mode: !Array.isArray(modes) || (modes.length === 1 && modes[0] === 'default')
+                ? ['default', 'Krea-2 仅支持 default Inductor mode。', 'krea2-compile-inductor-mode']
+                : null,
+            v100_flash_stability: ui?.supports_v100_flash_stability !== true
+                ? ['off', 'V100 Flash 稳定性诊断仅适用于 Anima；Krea-2 必须保持 off。', 'krea2-v100-flash-stability']
+                : null,
         }[key];
         if (fixedKrea2Values) {
             const [requiredValue, reason, code] = fixedKrea2Values;
-            const currentValue = contextValue(context, key, key === 'compile_dynamic_seq' || key === 'compile_seq_bands' ? false : requiredValue);
-            const isCurrentValueFixed = typeof requiredValue === 'boolean'
-                ? normalizeBooleanConfigValue(key, currentValue, false) === requiredValue
-                : String(currentValue ?? '').trim().toLowerCase() === requiredValue;
-            return isCurrentValueFixed
+            const currentValue = contextValue(context, key, requiredValue);
+            return String(currentValue ?? '').trim().toLowerCase() === requiredValue
                 ? unavailable(reason, code)
                 : { enabled: true, reason: '', code: null };
-        }
-        if (key === 'selective_checkpoint') {
-            const mode = String(contextValue(context, key, 'off') ?? 'off').trim().toLowerCase();
-            if (!['off', 'every_other'].includes(mode)) {
-                return { enabled: true, reason: '', code: null };
-            }
         }
     }
 
@@ -409,12 +448,6 @@ export function configFieldAvailability(key, context = {}) {
         const fixedByUi = {
             torch_compile: ui.torch_compile === false
                 ? [false, `${displayName} 暂不支持 torch.compile。`, 'family-torch-compile-unsupported']
-                : null,
-            compile_dynamic_seq: ui.compile_dynamic_seq === false
-                ? [false, `${displayName} 不支持动态序列编译。`, 'family-compile-dynamic-seq-unsupported']
-                : null,
-            compile_seq_bands: ui.compile_seq_bands === false
-                ? [false, `${displayName} 不支持分带动态序列编译。`, 'family-compile-seq-bands-unsupported']
                 : null,
             compile_inductor_mode: Array.isArray(ui.compile_inductor_modes)
                 && ui.compile_inductor_modes.length === 1
