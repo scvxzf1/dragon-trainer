@@ -119,6 +119,8 @@ describe("RuntimeDeleteDialog", () => {
     await user.click(screen.getByRole("button", { name: "确认彻底删除" }));
     await screen.findByText("permission denied");
     expect(screen.getByText("history permission denied")).toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "将删除的历史记录" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "确认彻底删除" })).not.toBeInTheDocument();
     expect(app.writes).toHaveLength(2);
     expect(app.writes[1].body).toEqual({
       action: "delete",

@@ -8,6 +8,7 @@ import { useAppDialog } from "../../components/app-dialog/AppDialogContext";
 import { ApiError } from "../../api/client";
 import { QueryFeedback } from "../../components/QueryFeedback";
 import { useTrainingContextStore } from "../../app/trainingContextStore";
+import { resetHistorySelection } from "../training-history/historyNavigation";
 import { fetchGlobalSettings, saveGlobalSettings, settingsKeys } from "./api";
 import {
   SETTINGS_GROUPS,
@@ -41,12 +42,16 @@ export function SettingsPage() {
   const [notice, setNotice] = useState("");
   const [directoryField, setDirectoryField] = useState<string | null>(null);
   const save = useMutation({
-    mutationFn: (submitted: NonNullable<typeof editor.draft>) =>
-      saveGlobalSettings({ ...settingsPatch(submitted, editor.baseline!), revision: query.data?.revision }),
-    onSuccess: async (data, submitted) => {
+    mutationFn: ({ payload }: { submitted: NonNullable<typeof editor.draft>; payload: Record<string, unknown> }) =>
+      saveGlobalSettings(payload),
+    onSuccess: async (data, { submitted, payload }) => {
       qc.setQueryData(settingsKeys.global, data);
       syncShortcutsFromSettings(data.ui_shortcuts);
       editor.accept(settingsDraft(data), submitted);
+      if (data.requires_reload || "history_root" in payload) {
+        resetHistorySelection();
+        qc.removeQueries({ queryKey: ["training-history"] });
+      }
       if (data.requires_reload) {
         await qc.cancelQueries({
           predicate: (q) => q.queryKey[0] !== "settings",
@@ -75,7 +80,8 @@ export function SettingsPage() {
       danger: true,
     }))) return;
     const refreshed = await query.refetch();
-    if (refreshed.data) editor.replace(settingsDraft(refreshed.data));
+    if (!refreshed.isSuccess || refreshed.error || !refreshed.data) return;
+    editor.replace(settingsDraft(refreshed.data));
     save.reset();
   }
   async function submit() {
@@ -86,6 +92,7 @@ export function SettingsPage() {
       "history_root",
       "queue_root",
       "output_root",
+      "image_test_save_root",
     ].some((key) => key in patch);
     if (
       pathsChanged &&
@@ -96,7 +103,10 @@ export function SettingsPage() {
       }))
     )
       return;
-    save.mutate(editor.draft);
+    save.mutate({
+      submitted: editor.draft,
+      payload: { ...patch, revision: editor.baseline.revision },
+    });
   }
   return (
     <div className="settings-shell">

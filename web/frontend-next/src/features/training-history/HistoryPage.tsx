@@ -53,7 +53,7 @@ import { HistoryDrag } from "./HistoryDrag";
 import { HistoryTaskCard } from "./HistoryTaskCard";
 import { HistoryTaskStack } from "./HistoryTaskStack";
 import { readStackPages, useHistoryAnchor, useHistorySelected } from "./historyNavigation";
-import { renderedHistoryIds } from "./historySelectionScope";
+import { historyPageSizes, renderedHistoryIds } from "./historySelectionScope";
 import { historyReturnSearch, useHistoryRestore } from "./useHistoryRestore";
 import "./HistoryPage.css";
 import "./HistoryWorkspaceLayout.css";
@@ -142,6 +142,7 @@ export function HistoryPage() {
   const [comparison, setComparison] = useState<string[]>([]);
   const [runtimeDeleteIds, setRuntimeDeleteIds] = useState<string[]>([]);
   const [runtimeDeleteScope, setRuntimeDeleteScope] = useState("");
+  const refreshPaused = Boolean(command || runtimeDeleteIds.length);
   const [documentVisible, setDocumentVisible] = useState(
     () => document.visibilityState === "visible",
   );
@@ -184,7 +185,7 @@ export function HistoryPage() {
     verificationPending.current = false;
     verificationDepth.current = 0;
     setVerifyingSelection(false);
-    setRuntimeDeleteIds([]);
+    setRuntimeDeleteScope("");
     setSelected([]);
     setParams(
       (current) => {
@@ -207,22 +208,20 @@ export function HistoryPage() {
     initialPageParam: "" as string | number,
     getNextPageParam: (last) => last.next_cursor ?? undefined,
     refetchOnMount: "always",
+    ...(refreshPaused && { refetchOnWindowFocus: false, refetchOnReconnect: false }),
     retry: false,
   });
-  useEffect(() => {
-    if (query.isFetching) setRuntimeDeleteIds([]);
-  }, [query.isFetching]);
   const tasks = useMemo(() => query.data?.pages.flatMap(pageData => pageData.tasks || []) ?? [], [query.data]);
   const hasActiveTasks = tasks.some((task) => ACTIVE_HISTORY_STATES.has(task.state || ""));
   useEffect(() => {
-    if (!documentVisible || !hasActiveTasks || runtimeDeleteIds.length) return;
+    if (!documentVisible || !hasActiveTasks || refreshPaused || busy) return;
     const timer = window.setInterval(() => {
       const fetching = queryClient.getQueryState(historyQueryKey)?.fetchStatus === "fetching";
-      if (document.visibilityState !== "visible" || fetching || busy || runtimeDeleteIds.length) return;
+      if (document.visibilityState !== "visible" || fetching) return;
       void query.refetch();
     }, HISTORY_REFRESH_INTERVAL_MS);
     return () => window.clearInterval(timer);
-  }, [busy, documentVisible, hasActiveTasks, historyQueryKey, query.refetch, queryClient, runtimeDeleteIds.length]);
+  }, [busy, documentVisible, hasActiveTasks, historyQueryKey, query.refetch, queryClient, refreshPaused]);
   const restore = useHistoryRestore(query, params.toString());
   const selectionReady = Boolean(query.data) && !query.isFetching && !query.error && !restore.restoring && !verifyingSelection;
   const listSearch = historyReturnSearch(params.toString(), query.data?.pages.length || 1);
@@ -239,11 +238,12 @@ export function HistoryPage() {
     advanced.base, advanced.variant, advanced.source, advanced.precision,
     advanced.preprocess_precision, advanced.swap, advanced.compute,
   ]);
-  const { selected, setSelected } = useHistorySelected(selectionScope);
+  // Wait for the full restored depth before pruning selections from other pages.
+  const refreshFailed = query.isError && !query.isFetching && !query.isFetchNextPageError;
+  const { selected, setSelected } = useHistorySelected(selectionScope, selectionReady ? tasks : refreshFailed ? [] : undefined);
   const selectedTraining = selected.filter((id) =>
     tasks.some((task) => task.id === id && task.job === "training"),
   );
-  useEffect(() => { setRuntimeDeleteIds([]); }, [selectionScope]);
   const focusedGroup = useMemo(() => activeGroups.length ? mergeConfigGroupSummaries(activeGroups, tasks) : groups.find(group => group.key === configGroup), [activeGroups, tasks, groups, configGroup]);
   const activeSet = useMemo(() => new Set(activeKeys), [activeKeys]);
   const menuGroups = groups.filter(group => groupMenu?.keys.includes(group.key));
@@ -307,7 +307,7 @@ export function HistoryPage() {
     });
   }, [collection, tasks, collections.data]);
   const stacks = useMemo(() => historyStacks(visible), [visible]);
-  const pageSize = stacked ? 10 : 100;
+  const { pageSize, stackPageSize } = historyPageSizes(stacked, stacks.length);
   const itemCount = stacked ? stacks.length : visible.length;
   const currentPage = Math.min(
     page,
@@ -330,7 +330,7 @@ export function HistoryPage() {
     verificationPending.current = false;
     verificationDepth.current = 0;
     setVerifyingSelection(false);
-    setRuntimeDeleteIds([]);
+    setRuntimeDeleteScope("");
     setSelected([]);
     setParams((current) => {
       const next = new URLSearchParams();
@@ -377,7 +377,7 @@ export function HistoryPage() {
   async function refreshHistory() {
     if (verificationPending.current || query.isFetching || busy) return;
     verificationPending.current = true;
-    setRuntimeDeleteIds([]);
+    setRuntimeDeleteScope("");
     const run = ++verificationRun.current;
     const scope = queryScope;
     const hadBatchError = Boolean(batch.error);
@@ -391,11 +391,6 @@ export function HistoryPage() {
       }
       if (!currentRun()) return;
       if (!result.isSuccess || !result.data) throw result.error || new Error("历史记录读取失败");
-      const loadedIds = new Set(
-        result.data.pages.flatMap((pageData) => pageData.tasks || [])
-          .map((task) => String(task.id || "")),
-      );
-      setSelected((current) => current.filter((id) => loadedIds.has(id)));
       if (hadBatchError) batch.reset();
       setNotice("已刷新历史记录，当前列表已核对。");
     } catch {
@@ -696,7 +691,7 @@ export function HistoryPage() {
                         stack={stack}
                         onOpenMenu={event => openGroupMenu(stack.key, event)}
                         defaultOpen={defaultOpen}
-                        pageSize={stacks.length === 1 ? 25 : 10}
+                        pageSize={stackPageSize}
                         selected={selected}
                         busy={busy || !selectionReady}
                         listSearch={listSearch}
@@ -816,9 +811,10 @@ export function HistoryPage() {
       {comparison.length > 0 && (
         <HistoryComparison ids={comparison} onClose={() => setComparison([])} />
       )}
-      {runtimeDeleteIds.length > 0 && runtimeDeleteScope === selectionScope && selectionReady && (
+      {runtimeDeleteIds.length > 0 && (
         <RuntimeDeleteDialog
           taskIds={runtimeDeleteIds}
+          previewValid={runtimeDeleteScope === selectionScope && selectionReady}
           onClose={() => setRuntimeDeleteIds([])}
           onSuccess={(result) => {
             setSelected([]);

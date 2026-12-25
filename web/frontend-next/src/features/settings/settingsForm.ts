@@ -129,7 +129,11 @@ export function settingsDraft(
       }),
     ),
   );
-  return { ...fields, ui_shortcuts: normalizeShortcutOverrides(data.ui_shortcuts) } as typeof fields & { ui_shortcuts: ShortcutOverrides };
+  return {
+    ...fields,
+    ui_shortcuts: normalizeShortcutOverrides(data.ui_shortcuts),
+    revision: data.revision,
+  } as typeof fields & { ui_shortcuts: ShortcutOverrides; revision?: string };
 }
 
 export function settingsPatch(
@@ -137,11 +141,13 @@ export function settingsPatch(
   baseline: Record<string, unknown>,
 ) {
   return Object.fromEntries(
-    Object.entries(draft).filter(
-      ([key, value]) => key === "ui_shortcuts"
-        ? JSON.stringify(normalizeShortcutOverrides(value)) !== JSON.stringify(normalizeShortcutOverrides(baseline[key]))
-        : !Object.is(value, baseline[key]),
-    ),
+    Object.entries(draft).filter(([key, value]) => {
+      if (key === "revision") return false;
+      if (key === "ui_shortcuts") {
+        return JSON.stringify(normalizeShortcutOverrides(value)) !== JSON.stringify(normalizeShortcutOverrides(baseline[key]));
+      }
+      return !Object.is(value, baseline[key]);
+    }),
   );
 }
 
@@ -152,6 +158,7 @@ export function applySettingsDefaults<T extends Record<string, unknown>>(
   const next: Record<string, unknown> = { ...draft };
   if (!defaults) return next as T;
   for (const key of Object.keys(next)) {
+    if (key === "revision") continue;
     const value = defaults.path_overrides?.[key] ?? defaults[key];
     if (key === "ui_shortcuts" && value && typeof value === "object") next[key] = normalizeShortcutOverrides(value);
     else if (

@@ -93,9 +93,6 @@ export const saveGlobalSettings = async (payload: Record<string, unknown>) => {
     typeof payload.dragon_hide_scrollbars === "boolean"
       ? payload.dragon_hide_scrollbars
       : undefined;
-  if (submittedHide !== undefined) {
-    writeCachedHideScrollbars(submittedHide);
-  }
   const data = await apiRequest<GlobalSettings>("/api/settings/global", {
     method: "PUT",
     body: JSON.stringify(payload),
@@ -104,6 +101,7 @@ export const saveGlobalSettings = async (payload: Record<string, unknown>) => {
     writeCachedHideScrollbars(data.dragon_hide_scrollbars);
     return data;
   }
+  if (submittedHide !== undefined) writeCachedHideScrollbars(submittedHide);
   const fallback = submittedHide ?? readCachedHideScrollbars();
   return fallback === undefined ? data : { ...data, dragon_hide_scrollbars: fallback };
 };
