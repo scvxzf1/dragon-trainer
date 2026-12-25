@@ -15,6 +15,7 @@ import logging
 import math
 import os
 from collections.abc import Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from multiprocessing import Value
 from pathlib import Path
@@ -32,7 +33,7 @@ from library.datasets import (
     load_arbitrary_dataset,
 )
 from library.runtime.accelerator import patch_accelerator_for_fp16_training
-from library.models.family_registry import dispatch_model_family
+from library.models.family_registry import ModelFamilyHandlerError, dispatch_model_family
 from library.training.gradient_sync import prepare_network_for_manual_gradient_sync
 from library.training.optimizers import get_optimizer, get_optimizer_train_eval_fn
 from library.training.schedulers import get_scheduler_fix
@@ -44,6 +45,17 @@ logger = logging.getLogger(__name__)
 ROOT = Path(__file__).resolve().parents[2]
 
 _ANIMA_DEFAULT_TARGET_FAMILIES = frozenset({"anima"})
+
+
+@contextmanager
+def _compile_family_errors(args):
+    """Keep unknown-family errors consistent even when weights or LoRA resolve first."""
+    try:
+        yield
+    except ValueError as exc:
+        if not getattr(args, "torch_compile", False):
+            raise
+        raise ModelFamilyHandlerError(f"torch.compile block compilation: {exc}") from exc
 
 
 def _anima_lora_target_kwargs() -> dict:
@@ -260,7 +272,8 @@ class TrainingBootstrap:
         # accepted only when it agrees, so loader/targets/metadata cannot split.
         from library.env import normalize_model_family, resolve_model_family
 
-        model_family = resolve_model_family(args)
+        with _compile_family_errors(args):
+            model_family = resolve_model_family(args)
         network_family = net_kwargs.get("model_family")
         if network_family is not None:
             network_family = normalize_model_family(
@@ -733,7 +746,7 @@ class TrainingBootstrap:
             use_dreambooth_method=use_dreambooth_method,
         )
 
-    def create_and_apply_network(
+    def create_and_apply_network(  # guard-ok: keep compile handlers after adapter setup for the Qwen source-order contract
         self,
         trainer,
         args,
@@ -765,9 +778,11 @@ class TrainingBootstrap:
 
                 from library.env import resolve_model_family
 
+                with _compile_family_errors(args):
+                    model_family = resolve_model_family(args)
                 module, weights_sd = network_module.create_network_from_weights(
                     multiplier, weight_path, vae, text_encoder, unet, for_inference=True,
-                    model_family=resolve_model_family(args),
+                    model_family=model_family,
                 )
                 module.merge_to(
                     text_encoder,
@@ -917,7 +932,7 @@ class TrainingBootstrap:
         if args.torch_compile:
             from library.env import resolve_model_family
 
-            if resolve_model_family(args) == "qwen_image_2_1":
+            def _compile_qwen() -> None:
                 from library.models.qwen_image_2_1.compile import (
                     compile_qwen_image_2_1_blocks,
                 )
@@ -940,98 +955,118 @@ class TrainingBootstrap:
                     network=network,
                 )
 
-        if args.torch_compile and resolve_model_family(args) != "qwen_image_2_1":
-            from library.runtime.harness import (
-                compile_blocks_for_training,
-                pixel_bucket_token_counts,
-            )
-
-            bucket_resolutions = getattr(args, "bucket_resolutions", None)
-            dynamic_seq = bool(getattr(args, "compile_dynamic_seq", False))
-            compile_seq_bands_enabled = bool(
-                getattr(args, "compile_seq_bands", False) and dynamic_seq
-            )
-            compile_n_token_families = None
-            compile_seq_range = None
-            compile_seq_bands = None
-            extra_seq = int(getattr(network, "extra_seq_tokens", 0) or 0)
-            if dynamic_seq and (extra_seq > 0 or compile_seq_bands_enabled):
-                # ``compile_blocks`` falls back to the canonical bucket table
-                # when no explicit resolution set is available. Derive the
-                # sequence budget from that same fallback so direct bootstrap
-                # callers still cover register-token tails and per-band marks.
-                budget_resolutions = bucket_resolutions
-                if not budget_resolutions:
-                    from library.datasets.buckets import CONSTANT_TOKEN_BUCKETS
-
-                    budget_resolutions = CONSTANT_TOKEN_BUCKETS
-                counts = pixel_bucket_token_counts(
-                    budget_resolutions,
-                    patch_spatial=getattr(unet, "patch_spatial", 16),
-                    vae_spatial_compression=getattr(
-                        unet, "vae_spatial_compression", 8
-                    ),
+            def _compile_shared() -> None:
+                from library.runtime.harness import (
+                    compile_blocks_for_training,
+                    pixel_bucket_token_counts,
                 )
-                if counts:
-                    compile_n_token_families = len(counts)
-                    compile_seq_range = (min(counts), max(counts) + extra_seq)
-                    if compile_seq_bands_enabled:
-                        from library.datasets.buckets import (
-                            cluster_token_bands,
-                            widen_bands,
-                        )
 
-                        compile_seq_bands = cluster_token_bands(counts)
-                        if extra_seq > 0:
-                            compile_seq_bands = widen_bands(
-                                compile_seq_bands, extra_seq
+                bucket_resolutions = getattr(args, "bucket_resolutions", None)
+                dynamic_seq = bool(getattr(args, "compile_dynamic_seq", False))
+                compile_seq_bands_enabled = bool(
+                    getattr(args, "compile_seq_bands", False) and dynamic_seq
+                )
+                compile_n_token_families = None
+                compile_seq_range = None
+                compile_seq_bands = None
+                extra_seq = int(getattr(network, "extra_seq_tokens", 0) or 0)
+                if dynamic_seq and (extra_seq > 0 or compile_seq_bands_enabled):
+                    # ``compile_blocks`` falls back to the canonical bucket table
+                    # when no explicit resolution set is available. Derive the
+                    # sequence budget from that same fallback so direct bootstrap
+                    # callers still cover register-token tails and per-band marks.
+                    budget_resolutions = bucket_resolutions
+                    if not budget_resolutions:
+                        from library.datasets.buckets import CONSTANT_TOKEN_BUCKETS
+
+                        budget_resolutions = CONSTANT_TOKEN_BUCKETS
+                    counts = pixel_bucket_token_counts(
+                        budget_resolutions,
+                        patch_spatial=getattr(unet, "patch_spatial", 16),
+                        vae_spatial_compression=getattr(
+                            unet, "vae_spatial_compression", 8
+                        ),
+                    )
+                    if counts:
+                        compile_n_token_families = len(counts)
+                        compile_seq_range = (min(counts), max(counts) + extra_seq)
+                        if compile_seq_bands_enabled:
+                            from library.datasets.buckets import (
+                                cluster_token_bands,
+                                widen_bands,
                             )
 
-            compile_blocks_for_training(
-                unet,
-                network,
-                backend=args.dynamo_backend,
-                mode=getattr(args, "compile_inductor_mode", None),
-                bucket_resolutions=bucket_resolutions,
-                n_token_families=compile_n_token_families,
-                seq_range=compile_seq_range,
-                seq_bands=compile_seq_bands,
-                dynamic_seq=dynamic_seq,
-                activation_memory_budget=float(
-                    getattr(args, "activation_memory_budget", 1.0) or 1.0
-                ),
-                partitioner_recompute_views=bool(
-                    getattr(args, "partitioner_recompute_views", False)
-                ),
-                partitioner_aggressive_recomputation=bool(
-                    getattr(
-                        args,
-                        "partitioner_aggressive_recomputation",
-                        False,
-                    )
-                ),
-                compile_block_scope=str(
-                    getattr(args, "compile_block_scope", "resident") or "resident"
-                ),
-                grad_ckpt=bool(getattr(args, "gradient_checkpointing", False)),
-                logger=logger,
-            )
-            probe = getattr(trainer, "memory_probe", None)
-            if probe is not None:
-                probe.snapshot(
-                    "dit_compiled",
-                    device=accelerator.device,
-                    phase="setup",
-                    dynamo_backend=args.dynamo_backend,
-                    compile_inductor_mode=getattr(args, "compile_inductor_mode", None),
-                    compile_dynamic_seq=bool(
-                        getattr(args, "compile_dynamic_seq", False)
+                            compile_seq_bands = cluster_token_bands(counts)
+                            if extra_seq > 0:
+                                compile_seq_bands = widen_bands(
+                                    compile_seq_bands, extra_seq
+                                )
+
+                compile_blocks_for_training(
+                    unet,
+                    network,
+                    backend=args.dynamo_backend,
+                    mode=getattr(args, "compile_inductor_mode", None),
+                    bucket_resolutions=bucket_resolutions,
+                    n_token_families=compile_n_token_families,
+                    seq_range=compile_seq_range,
+                    seq_bands=compile_seq_bands,
+                    dynamic_seq=dynamic_seq,
+                    activation_memory_budget=float(
+                        getattr(args, "activation_memory_budget", 1.0) or 1.0
                     ),
-                    # Record the effective compile mode. The flag can be set
-                    # without an active bucket set (e.g. a unit-test/fallback
-                    # path), in which case no bands were actually generated.
-                    compile_seq_bands=bool(compile_seq_bands),
+                    partitioner_recompute_views=bool(
+                        getattr(args, "partitioner_recompute_views", False)
+                    ),
+                    partitioner_aggressive_recomputation=bool(
+                        getattr(
+                            args,
+                            "partitioner_aggressive_recomputation",
+                            False,
+                        )
+                    ),
+                    compile_block_scope=str(
+                        getattr(args, "compile_block_scope", "resident") or "resident"
+                    ),
+                    grad_ckpt=bool(getattr(args, "gradient_checkpointing", False)),
+                    logger=logger,
                 )
+                probe = getattr(trainer, "memory_probe", None)
+                if probe is not None:
+                    probe.snapshot(
+                        "dit_compiled",
+                        device=accelerator.device,
+                        phase="setup",
+                        dynamo_backend=args.dynamo_backend,
+                        compile_inductor_mode=getattr(args, "compile_inductor_mode", None),
+                        compile_dynamic_seq=bool(
+                            getattr(args, "compile_dynamic_seq", False)
+                        ),
+                        # Record the effective compile mode. The flag can be set
+                        # without an active bucket set (e.g. a unit-test/fallback
+                        # path), in which case no bands were actually generated.
+                        compile_seq_bands=bool(compile_seq_bands),
+                    )
+
+            def _reject_z_image() -> None:
+                raise ValueError("Z-Image does not support torch_compile")
+
+            def _reject_moss_image() -> None:
+                raise ValueError("MOSS-Image does not support torch_compile")
+
+            with _compile_family_errors(args):
+                compile_blocks = dispatch_model_family(
+                    resolve_model_family(args),
+                    operation="torch.compile block compilation",
+                    handlers={
+                        "anima": _compile_shared,
+                        "krea2_raw": _compile_shared,
+                        "z_image": _reject_z_image,
+                        "qwen_image_2_1": _compile_qwen,
+                        "moss_image": _reject_moss_image,
+                    },
+                )
+            compile_blocks()
 
         return NetworkBuildResult(
             network=network,
