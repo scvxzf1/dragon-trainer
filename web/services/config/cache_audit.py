@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from copy import copy
 from functools import cache
 from pathlib import Path
 from types import SimpleNamespace
@@ -19,11 +20,8 @@ from library.datasets.mask_mode import (
 from library.io.cache_names import pe_cache_suffix, text_cache_suffix
 from library.datasets.buckets import BucketManager
 from library.datasets.qwen_image_geometry import align_qwen_bucket_manager, align_qwen_resolution
-from library.datasets.qwen_image_edit import (
-    edit_cache_suffix, edit_condition_fingerprint, inspect_edit_pairs,
-)
-from library.datasets.dreambooth import read_caption
 from library.models.family_registry import (
+    get_family_plugin,
     get_model_family_spec,
     normalize_registered_family,
 )
@@ -49,6 +47,9 @@ def audit_dataset_row_caches(
     )
     family_spec = get_model_family_spec(family)
     skip_check = _bool_value(cfg.get("skip_cache_check"), False)
+    use_vae_cache = _cache_flag(cfg, "use_vae_cache", "cache_latents_to_disk")
+    use_text_cache = _cache_flag(cfg, "use_text_cache", "cache_text_encoder_outputs_to_disk")
+    qwen_edit = use_text_cache and _is_qwen_edit(cfg, family)
     mask_config = _resolved_mask_config(row, resolve_path)
 
     # Each row owns its geometry caches. Sidecar contents are always checked.
@@ -59,8 +60,9 @@ def audit_dataset_row_caches(
         return select_bucket(image_size(image))
 
     results: list[dict[str, Any]] = []
-    if _cache_flag(cfg, "use_vae_cache", "cache_latents_to_disk"):
-        latent_strategy = _latent_strategy(family, skip_check)
+    if use_vae_cache or cond_cache_dir is not None or qwen_edit:
+        latent_strategy = _latent_strategy(family, skip_check, cfg=cfg)
+    if use_vae_cache:
         results.append(
             _audit_files(
                 "latent_cache",
@@ -82,7 +84,6 @@ def audit_dataset_row_caches(
         )
 
     if cond_cache_dir is not None:
-        latent_strategy = _latent_strategy(family, skip_check)
         results.append(
             _audit_files(
                 "condition_latent_cache",
@@ -101,20 +102,12 @@ def audit_dataset_row_caches(
             )
         )
 
-    if _cache_flag(
-        cfg,
-        "use_text_cache",
-        "cache_text_encoder_outputs_to_disk",
-    ):
+    if use_text_cache:
         text_strategy = _text_strategy(
-            family, skip_check, moss_te_quantization=cfg.get("moss_te_quantization", "nf4"),
+            family, skip_check, cfg=cfg,
             moss_encoder_path=_optional_path(cfg.get("qwen3"), resolve_path) if family == "moss_image" else None,
-            moss_max_token_length=int(cfg.get("max_token_length", 4096) or 4096),
         )
-        if _is_qwen_edit(cfg, family):
-            from library.models.qwen_image_2_1.strategy import QwenImage21EditTextCache
-
-            text_strategy = QwenImage21EditTextCache(True, 1, skip_check)
+        if qwen_edit:
             edit_infos, _reference_root = _edit_infos(
                 cfg, row, images, image_dir, resolve_path, bucket_reso,
             )
@@ -129,7 +122,6 @@ def audit_dataset_row_caches(
                     ),
                 )
             )
-            latent_strategy = _latent_strategy(family, skip_check)
             results.append(
                 _audit_files(
                     "edit_reference_latent_cache",
@@ -237,52 +229,59 @@ def _resolved_mask_config(
     return config
 
 
-def _latent_strategy(family: str, skip_check: bool):
-    if family in {"anima", "krea2_raw"}:
-        from library.anima.strategy import AnimaLatentsCachingStrategy
-
-        cls = AnimaLatentsCachingStrategy
-    elif family == "z_image":
-        from library.models.z_image.strategy import ZImageLatentsCachingStrategy
-
-        cls = ZImageLatentsCachingStrategy
-    elif family == "qwen_image_2_1":
-        from library.models.qwen_image_2_1.strategy import QwenImage21LatentCache
-
-        cls = QwenImage21LatentCache
-    elif family == "moss_image":
-        from library.models.moss_image.strategy import MossImageLatentCache
-
-        cls = MossImageLatentCache
-    else:
-        raise ValueError(f"Unsupported latent cache audit family: {family}")
-    return cls(True, 1, skip_check)
+def _latent_strategy(family: str, skip_check: bool, *, cfg: dict[str, Any] | None = None):
+    cfg = cfg or {}
+    args = SimpleNamespace(
+        cache_latents_to_disk=True,
+        vae_batch_size=1,
+        skip_cache_check=skip_check,
+        vae=cfg.get("vae"),
+        require_cache_identity=_bool_value(cfg.get("require_cache_identity"), False),
+    )
+    return get_family_plugin(family, capability="cache").build_latent_cache_strategy(args)
 
 
-def _text_strategy(family: str, skip_check: bool, *, moss_te_quantization="nf4",
-                   moss_max_token_length=4096, moss_encoder_path=None):
-    if family == "anima":
-        from library.anima.strategy import AnimaTextEncoderOutputsCachingStrategy
+def _text_strategy(
+    family: str, skip_check: bool, *, moss_te_quantization="nf4",
+    moss_max_token_length=4096, moss_encoder_path=None, cfg: dict[str, Any] | None = None,
+):
+    cfg = cfg or {}
+    # Let the training plugin select the identity fields, including Anima's
+    # mandatory vocab-pack check and MOSS's separate quantization/token schema.
+    args = SimpleNamespace(
+        cache_text_encoder_outputs_to_disk=True,
+        text_encoder_batch_size=1,
+        skip_cache_check=skip_check,
+        require_cache_identity=_bool_value(cfg.get("require_cache_identity"), False),
+        use_shuffled_caption_variants=_bool_value(cfg.get("use_shuffled_caption_variants"), False),
+        qwen3=moss_encoder_path if moss_encoder_path is not None else cfg.get("qwen3"),
+        tokenizer_path=cfg.get("tokenizer_path"),
+        t5_tokenizer_path=cfg.get("t5_tokenizer_path"),
+        vocab_pack_path=cfg.get("vocab_pack_path"),
+        pretrained_model_name_or_path=cfg.get("pretrained_model_name_or_path"),
+        cache_llm_adapter_outputs=_bool_value(cfg.get("cache_llm_adapter_outputs"), False),
+        diff_output_preservation_trigger=cfg.get("diff_output_preservation_trigger"),
+        diff_output_preservation_class=cfg.get("diff_output_preservation_class"),
+        qwen_image_2_1_task="edit" if _is_qwen_edit(cfg, family) else "t2i",
+        moss_te_quantization=cfg.get("moss_te_quantization", moss_te_quantization),
+        max_token_length=cfg.get("max_token_length", moss_max_token_length),
+    )
+    return get_family_plugin(family, capability="cache").build_text_cache_strategy(
+        args, _cache_weight_dtype(cfg)
+    )
 
-        return AnimaTextEncoderOutputsCachingStrategy(True, 1, skip_check)
-    if family == "krea2_raw":
-        from library.models.krea2_raw.strategy import Krea2TextEncoderOutputsCachingStrategy
 
-        return Krea2TextEncoderOutputsCachingStrategy(True, 1, skip_check)
-    if family == "z_image":
-        from library.models.z_image.strategy import ZImageTextEncoderOutputsCachingStrategy
+def _cache_weight_dtype(cfg: dict[str, Any]):
+    """Mirror prepare_dtype for the configured precision without probing a GPU."""
+    import torch
 
-        return ZImageTextEncoderOutputsCachingStrategy(True, 1, skip_check)
-    if family == "qwen_image_2_1":
-        from library.models.qwen_image_2_1.strategy import QwenImage21TextCache
+    if cfg.get("adaptive_precision") in {"auto", "fp16_fp32"}:
+        from library.training.adaptive_runtime.training_config import islands_enabled
 
-        return QwenImage21TextCache(True, 1, skip_check)
-    if family == "moss_image":
-        from library.models.moss_image.strategy import MossImageTextCache
-
-        return MossImageTextCache(True, 1, skip_check, quantization=moss_te_quantization,
-                                  max_text_tokens=moss_max_token_length, encoder_path=moss_encoder_path)
-    raise ValueError(f"Unsupported cache audit family: {family}")
+        if islands_enabled(cfg):
+            return torch.float32
+    precision = str(cfg.get("mixed_precision", "bf16")).strip().lower()
+    return {"bf16": torch.bfloat16, "fp16": torch.float16}.get(precision, torch.float32)
 
 
 def _is_qwen_edit(cfg: dict[str, Any], family: str) -> bool:
@@ -299,6 +298,9 @@ def _edit_infos(
     resolve_path: Callable[[str], Path],
     bucket_reso: Callable[[Path], tuple[int, int]],
 ) -> tuple[dict[Path, Any], Path]:
+    from library.datasets.dreambooth import read_caption
+    from library.datasets.qwen_image_edit import inspect_edit_pairs
+
     reference_root = resolve_path(str(row.get("reference_image_dir") or ""))
     report = inspect_edit_pairs(
         [os.fspath(path) for path in images],
@@ -516,15 +518,15 @@ def _validate_edit_reference(
 ) -> tuple[str, str]:
     if info is None or not info.reference_image_path:
         return "invalid", os.fspath(image)
-    subset = SimpleNamespace(
-        cache_dir=os.fspath(cache_dir) if cache_dir else None,
-        image_dir=os.fspath(image_dir),
-    )
     try:
         path = _edit_cache_path(image, info, "ref", cache_dir, image_dir)
         if not Path(path).is_file():
             return "missing", os.fspath(path)
-        valid = strategy.is_edit_reference_cache_expected(info, subset)
+        # Qwen's validator otherwise calls resolve_cache_path, which runs
+        # makedirs even for an existing cache. Keep the shared strategy intact.
+        reader = copy(strategy)
+        reader.get_edit_reference_latent_path = lambda _info, _subset: os.fspath(path)
+        valid = reader.is_edit_reference_cache_expected(info, None)
     except Exception:
         path = os.fspath(image)
         valid = False
@@ -534,6 +536,8 @@ def _validate_edit_reference(
 def _edit_cache_path(
     image: Path, info: Any, task: str, cache_dir: Path | None, image_dir: Path,
 ) -> Path:
+    from library.datasets.qwen_image_edit import edit_cache_suffix, edit_condition_fingerprint
+
     # Training's path resolver creates directories; a preflight must stay read-only.
     fingerprint = edit_condition_fingerprint(
         info.reference_image_path, info.caption, info.bucket_reso,
