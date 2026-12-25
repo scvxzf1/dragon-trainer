@@ -127,10 +127,10 @@ function AuditReport({ result }: { result: CacheAuditResult }) {
         </div>)}
       </dl>
       <dl aria-label="按模型族分布">
-        {Object.entries(result.by_family).map(([family, bucket]) => <div key={family}>
-          <dt>{CACHE_FAMILIES[family as CacheFamily]}</dt>
+        {Object.entries(result.by_family).map(([family, bucket]) => bucket ? <div key={family}>
+          <dt>{CACHE_FAMILIES[family as CacheFamily] ?? family}</dt>
           <dd>{bucket.count} 个 · {formatBytes(bucket.bytes)}</dd>
-        </div>)}
+        </div> : null)}
       </dl>
     </div>
     {result.truncated && <p role="status">巡检明细已截断，仅显示前 {result.items.length} 项。清理预览覆盖整个巡检范围。</p>}
