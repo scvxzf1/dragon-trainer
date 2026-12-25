@@ -4,6 +4,7 @@
 import math
 from contextlib import nullcontext
 from numbers import Integral
+from types import BuiltinFunctionType
 from typing import Any, Optional, Sequence, Tuple
 
 import torch
@@ -626,6 +627,30 @@ class GPT2FeedForward(nn.Module):
         return x
 
 
+class _SplitAttentionSDPA(torch.overrides.TorchFunctionMode):
+    """Keep SAC off the dispatcher's layout views without bypassing backend selection."""
+
+    def __torch_function__(self, func, types, args=(), kwargs=None):
+        if func is F.scaled_dot_product_attention:
+            from library.anima.selective_checkpoint import self_sdpa_mode
+
+            with self_sdpa_mode():
+                return func(*args, **(kwargs or {}))
+        return func(*args, **(kwargs or {}))
+
+
+def _split_attention_scope():
+    # A Python wrapper can call the original SDPA under a different identity.
+    # If function interception is unreliable, retain SAC around the dispatcher.
+    if torch._C._is_torch_function_all_disabled() or not isinstance(
+        F.scaled_dot_product_attention, BuiltinFunctionType
+    ):
+        from library.anima.selective_checkpoint import self_sdpa_mode
+
+        return self_sdpa_mode()
+    return _SplitAttentionSDPA()
+
+
 # Attention module for DiT
 class Attention(nn.Module):
     """Multi-head attention supporting both self-attention and cross-attention.
@@ -792,11 +817,9 @@ class Attention(nn.Module):
         qkv = [q, k, v]
         del q, k, v
         if self.cache_sdpa and self.training and torch.is_grad_enabled():
-            from library.anima.selective_checkpoint import self_sdpa_mode
-
             if attn_params.attn_mode not in {"torch", "mem_efficient"}:
                 raise ValueError("split_attention requires torch or mem_efficient attention")
-            with self_sdpa_mode():
+            with _split_attention_scope():
                 result = attention_dispatch.dispatch_attention(qkv, attn_params=attn_params)
         else:
             result = attention_dispatch.dispatch_attention(qkv, attn_params=attn_params)
