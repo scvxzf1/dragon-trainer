@@ -343,7 +343,12 @@ for (const mode of ["group", "stream"] as const) {
           },
         });
       }
-      if (request.method() !== "PATCH") return route.continue();
+      if (request.method() !== "PATCH") {
+        return route.fulfill({
+          status: 405,
+          json: { ok: false, error: `Unexpected ${request.method()} /api/config/raw` },
+        });
+      }
       const body = request.postDataJSON() as { values?: Record<string, unknown> };
       savedValues = body.values || {};
       revision += 1;

@@ -14,12 +14,30 @@ type ApiEnvelope = {
   error?: string;
 };
 
+type ApiRequestInit = RequestInit & {
+  requireOk?: boolean;
+};
+
+function uncertainResult(reason: string) {
+  return new ApiError(
+    `${reason}，操作结果尚未确认。请先刷新对应记录核对服务器状态，再决定是否重试。`,
+    0,
+    null,
+  );
+}
+
 export async function apiRequest<T>(
   input: RequestInfo | URL,
-  init?: RequestInit,
+  { requireOk, ...init }: ApiRequestInit = {},
 ): Promise<T> {
-  const headers = new Headers(init?.headers);
-  if (!headers.has("Content-Type") && !(init?.body instanceof FormData)) {
+  const request = input instanceof Request ? input : undefined;
+  const method = init.method ?? request?.method ?? "GET";
+  const signal = init.signal === undefined ? request?.signal : init.signal;
+  const headers = new Headers(request?.headers);
+  if (init.headers) {
+    new Headers(init.headers).forEach((value, name) => headers.set(name, value));
+  }
+  if (!headers.has("Content-Type") && !(init.body instanceof FormData)) {
     headers.set("Content-Type", "application/json");
   }
   let response: Response;
@@ -28,29 +46,24 @@ export async function apiRequest<T>(
     response = await fetch(input, { ...init, headers });
     text = await response.text();
   } catch (error) {
-    if (
-      init?.signal?.aborted ||
-      !init?.method ||
-      /^(GET|HEAD)$/i.test(init.method)
-    )
-      throw error;
-    throw new ApiError(
-      "连接中断，操作结果尚未确认。请先刷新对应记录核对服务器状态，再决定是否重试。",
-      0,
-      null,
-    );
+    if (signal?.aborted || /^(GET|HEAD)$/i.test(method)) throw error;
+    throw uncertainResult("连接中断");
   }
-  let payload: unknown = {};
 
+  let payload: unknown = {};
   if (text) {
     try {
       payload = JSON.parse(text);
     } catch {
+      if (requireOk && response.ok) throw uncertainResult("响应格式异常");
       throw new ApiError(text, response.status, text);
     }
   }
 
-  const envelope = payload as ApiEnvelope;
+  const envelope =
+    payload !== null && typeof payload === "object" && !Array.isArray(payload)
+      ? (payload as ApiEnvelope)
+      : undefined;
   if (!response.ok || envelope?.ok === false) {
     throw new ApiError(
       envelope?.error ||
@@ -59,6 +72,7 @@ export async function apiRequest<T>(
       payload,
     );
   }
+  if (requireOk && envelope?.ok !== true) throw uncertainResult("响应格式异常");
 
   return payload as T;
 }

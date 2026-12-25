@@ -150,6 +150,7 @@ export function startTraining(
 ) {
   return apiRequest<TrainingActionResponse>("/api/training/start", {
     method: "POST",
+    requireOk: true,
     body: JSON.stringify({
       ...trainingActionPayload(file, preset),
       ...confirmation,
@@ -166,6 +167,7 @@ export function enqueueTraining(
 ) {
   return apiRequest<TrainingActionResponse>("/api/training/queue", {
     method: "POST",
+    requireOk: true,
     body: JSON.stringify({
       ...trainingActionPayload(file, preset),
       ...confirmation,

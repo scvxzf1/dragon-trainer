@@ -60,6 +60,7 @@ export function enqueueTrainingGroup(
 ) {
   return apiRequest<GroupQueueResponse>("/api/training/queue/batch/start", {
     method: "POST",
+    requireOk: true,
     body: JSON.stringify({
       items: groupQueueItems(files, preset, group),
       preset,

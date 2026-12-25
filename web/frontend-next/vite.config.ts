@@ -14,13 +14,16 @@ export default defineConfig(({ command }) => ({
   server: {
     host: "127.0.0.1",
     port: 5173,
-    proxy: {
-      "/api": process.env.DRAGON_API_TARGET || "http://127.0.0.1:20203",
-      "/ws": {
-        target: process.env.DRAGON_API_TARGET || "http://127.0.0.1:20203",
-        ws: true,
-      },
-    },
+    proxy:
+      process.env.DRAGON_E2E_ISOLATED === "1"
+        ? undefined
+        : {
+            "/api": process.env.DRAGON_API_TARGET || "http://127.0.0.1:20203",
+            "/ws": {
+              target: process.env.DRAGON_API_TARGET || "http://127.0.0.1:20203",
+              ws: true,
+            },
+          },
   },
   test: {
     include: ["src/**/*.test.{ts,tsx}"],
