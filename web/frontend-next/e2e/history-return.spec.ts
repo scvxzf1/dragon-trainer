@@ -79,18 +79,24 @@ test("a deep detail URL restores filters, loaded depth, outer page and scroll an
 });
 
 test("stack expansion and its page survive detail refresh and return", async ({ page }) => {
-  const mocks = await fixture(page, 24);
+  const mocks = await fixture(page, 51);
   await page.goto("/next/history?collection=Studio");
-  await page.locator(".history-stack-toggle").click();
+  const toggle = page.locator(".history-stack-toggle");
+  const pager = page.locator(".history-stack-pager-page");
+  await expect(toggle).toHaveAttribute("aria-expanded", "true");
+  await expect(page.locator(".history-card")).toHaveCount(25);
+  await expect(pager).toHaveText("1 / 3");
   await page.getByRole("button", { name: "下一页任务", exact: true }).click();
-  const target = page.locator('[data-history-task="run-15"]');
+  await expect(pager).toHaveText("2 / 3");
+  const target = page.locator('[data-history-task="run-35"]');
   await target.locator(".history-card-link").click();
   await page.getByRole("link", { name: "日志", exact: true }).click();
   await page.reload();
   await page.getByRole("link", { name: "返回历史", exact: true }).click();
   await expect(target).toBeInViewport();
-  await expect(page.locator(".history-stack-toggle")).toHaveAttribute("aria-expanded", "true");
-  await expect(page.locator(".history-stack-tasks")).toContainText("第 2 / 3 页");
+  await expect(toggle).toHaveAttribute("aria-expanded", "true");
+  await expect(pager).toHaveText("2 / 3");
+  await expect(page.locator(".history-stack-pager-info")).toHaveText("显示 26–50 / 共 51 条");
   expect(mocks.writes).toEqual([]);
   expect(mocks.unhandled).toEqual([]);
 });

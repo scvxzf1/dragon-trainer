@@ -254,16 +254,27 @@ test("training start result is reconciled in the monitor after acceptance and re
   expect(mocks.unhandled).toEqual([]);
 });
 
-test("imported unavailable pipeline cannot launch and can explicitly return to single GPU", async ({ page }) => {
-  const mocks = await deviceFixture(page);
-  await page.route("**/api/config/merged?**", (route) => route.fulfill({ json: { model_family: "krea2_raw", pipeline_parallel: true } }));
-  await page.goto("/next/training");
-  const quick = page.getByRole("region", { name: "训练设备快捷选择" });
-  await expect(quick).toContainText("当前配置启用了");
-  await expect(page.getByRole("button", { name: "立即启动", exact: true })).toBeDisabled();
-  await expect(page.getByRole("button", { name: "加入队列", exact: true })).toBeDisabled();
-  await quick.getByRole("button", { name: "单卡", exact: true }).click();
-  await expect(quick).not.toContainText("当前配置启用了");
-  await expect(page.getByRole("button", { name: "保存并启动", exact: true })).toBeEnabled();
-  expect(mocks.commands).toEqual([]);
-});
+for (const { model_family, base_compute, reason } of [
+  { model_family: "z_image", base_compute: "bf16", reason: /流水线并行尚未接入/ },
+  { model_family: "krea2_raw", base_compute: "nf4", reason: /Krea-2 的 NF4 与流水线并行互斥/ },
+]) {
+  test(`imported ${model_family} PP with ${base_compute} blocks launch and queue until single GPU is selected`, async ({ page }) => {
+    const mocks = await deviceFixture(page);
+    await page.route("**/api/config/merged?**", (route) => route.fulfill({
+      json: { model_family, base_compute, pipeline_parallel: true, seed: 42 },
+    }));
+    await page.goto("/next/training");
+    await page.getByRole("button", { name: "检查训练设备" }).click();
+    const dialog = page.getByRole("dialog", { name: "检查训练设备" });
+    await dialog.getByRole("checkbox", { name: /GPU 1/ }).check();
+    for (const name of ["立即启动", "加入队列"]) {
+      const action = page.getByRole("button", { name, exact: true });
+      await expect(action).toHaveAttribute("title", reason);
+      await expect(action).toBeDisabled();
+    }
+    await dialog.getByRole("button", { name: "单卡", exact: true }).click();
+    await page.keyboard.press("Escape");
+    await expect(page.getByRole("button", { name: "保存并启动", exact: true })).toBeEnabled();
+    expect(mocks.commands).toEqual([]);
+  });
+}

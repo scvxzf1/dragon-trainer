@@ -87,6 +87,7 @@ const row = (page: Page, name: string) =>
     `.dataset-preset-row[data-file="configs/datasets/${name}.toml"]`,
   );
 
+// useDatasetGroupCollapse 的 isTemporary 恒为 false。待产品确认恢复拖拽悬停临时展开后再启用。
 test.skip('collapsed groups persist and drag hover only expands temporarily', async ({ page }, info) => {
   await page.setViewportSize({ width: 1440, height: 1300 });
   const state = await setup(page);
@@ -132,6 +133,7 @@ test.skip('collapsed groups persist and drag hover only expands temporarily', as
   await expect(target).toHaveAttribute('data-collapsed', 'true');
 });
 
+// SortableDatasetGroup 在折叠时禁用 group-drop。待产品确认允许拖到折叠组标题追加预设后再启用。
 test.skip('dropping on collapsed header appends without changing saved collapse', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 1300 });
   const state = await setup(page);
