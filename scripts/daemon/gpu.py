@@ -59,7 +59,8 @@ def _gpu_mem_nvml() -> Optional[tuple[int, int]]:
         import pynvml  # type: ignore
 
         pynvml.nvmlInit()
-    except Exception:
+    except Exception as exc:  # noqa: BLE001 - pynvml raises NVMLError subclasses; fall back to nvidia-smi
+        logger.debug("NVML memory init unavailable (%s); falling back to nvidia-smi", type(exc).__name__)
         return None
     try:
         used = total = 0
@@ -68,7 +69,8 @@ def _gpu_mem_nvml() -> Optional[tuple[int, int]]:
             used += int(info.used)
             total += int(info.total)
         return (used // (1024 * 1024), total // (1024 * 1024))
-    except Exception:
+    except Exception as exc:  # noqa: BLE001 - pynvml raises NVMLError subclasses; fall back to nvidia-smi
+        logger.debug("NVML memory query failed (%s); falling back to nvidia-smi", type(exc).__name__)
         return None
     finally:
         try:
@@ -110,11 +112,12 @@ def _gpu_mem_smi() -> Optional[tuple[int, int]]:
 def _gpu_pids_nvml() -> Optional[set[int]]:
     try:
         import pynvml  # type: ignore
-    except Exception:
+    except ImportError:
         return None
     try:
         pynvml.nvmlInit()
-    except Exception:
+    except Exception as exc:  # noqa: BLE001 - pynvml raises NVMLError subclasses; fall back to nvidia-smi
+        logger.debug("NVML pid init unavailable (%s); falling back to nvidia-smi", type(exc).__name__)
         return None
     try:
         out: set[int] = set()
@@ -126,10 +129,12 @@ def _gpu_pids_nvml() -> Optional[set[int]]:
             try:
                 for proc in pynvml.nvmlDeviceGetComputeRunningProcesses(h):
                     out.add(int(proc.pid))
-            except Exception:
+            except Exception as exc:  # noqa: BLE001 - per-GPU query failure falls back to next GPU
+                logger.debug("NVML compute processes query skipped for gpu %d (%s)", i, type(exc).__name__)
                 continue
         return out
-    except Exception:
+    except Exception as exc:  # noqa: BLE001 - pynvml raises NVMLError subclasses; fall back to nvidia-smi
+        logger.debug("NVML pid query failed (%s); falling back to nvidia-smi", type(exc).__name__)
         return None
     finally:
         try:

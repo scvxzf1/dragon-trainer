@@ -46,10 +46,18 @@ def _dtype_name(dtype: torch.dtype) -> str:
     return str(dtype).removeprefix("torch.")
 
 
+_DEVICE_WARNED = False
+_CUDA_SNAP_WARNED = False
+
+
 def _device_name(device: torch.device | str | None) -> str:
+    global _DEVICE_WARNED
     try:
         return str(torch.device(device)) if device is not None else "unknown"
-    except Exception:
+    except (RuntimeError, TypeError, ValueError) as exc:
+        if not _DEVICE_WARNED:
+            _DEVICE_WARNED = True
+            logger.debug("memory probe device name fallback (%s)", type(exc).__name__)
         return str(device)
 
 
@@ -273,9 +281,13 @@ class MemoryProbe:
 
 
 def _cuda_memory_snapshot(device=None) -> dict[str, Any]:
+    global _CUDA_SNAP_WARNED
     try:
         torch_device = torch.device(device) if device is not None else torch.device("cuda")
-    except Exception:
+    except (RuntimeError, TypeError, ValueError) as exc:
+        if not _CUDA_SNAP_WARNED:
+            _CUDA_SNAP_WARNED = True
+            logger.warning("memory probe invalid CUDA device (%s)", type(exc).__name__)
         return {}
     if torch_device.type != "cuda" or not torch.cuda.is_available():
         return {}
@@ -289,7 +301,12 @@ def _cuda_memory_snapshot(device=None) -> dict[str, Any]:
         max_allocated = torch.cuda.max_memory_allocated(idx)
         max_reserved = torch.cuda.max_memory_reserved(idx)
         device_name = torch.cuda.get_device_name(idx)
-    except Exception:
+    except RuntimeError as exc:
+        if isinstance(exc, torch.OutOfMemoryError):
+            raise
+        if not _CUDA_SNAP_WARNED:
+            _CUDA_SNAP_WARNED = True
+            logger.warning("memory probe CUDA snapshot unavailable (%s)", type(exc).__name__)
         return {}
     gib = float(1024**3)
     return {
