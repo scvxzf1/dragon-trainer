@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import asyncio
 import os
 from pathlib import Path
+import signal
+import sys
 from types import SimpleNamespace
 
 from aiohttp import web
@@ -454,6 +457,36 @@ def test_normalize_image_test_request_requires_weight_for_selective_lora(monkeyp
         raise AssertionError("expected ValueError when selective LoRA has no weight")
 
 
+def test_explicit_zero_requires_gpu_detection_before_launch():
+    service = image_test_service.ImageTestService({})
+    with pytest.raises(RuntimeError, match="无法探测 GPU"):
+        asyncio.run(service.start({"gpu_index": 0}))
+    assert service.process is None
+
+
+@pytest.mark.parametrize("selection", [0, "0"])
+def test_image_test_explicit_zero_is_validated_and_forwarded(monkeypatch, selection):
+    _stub_image_test_model_resolution(monkeypatch, global_family="anima")
+    payload = {**_minimal_image_test_payload(), "gpu_index": selection}
+    normalized = image_test_service._normalize_image_test_request(
+        payload, available_gpus=[{"index": 0, "label": "first"}],
+    )
+    assert (normalized["device"], normalized["gpu_index"], normalized["gpu_label"]) == ("cuda", 0, "first")
+    assert image_test_service._build_generation_env(normalized)["CUDA_VISIBLE_DEVICES"] == "0"
+    with pytest.raises(ValueError, match="未检测到 GPU 0"):
+        image_test_service._normalize_image_test_request(payload, available_gpus=[])
+
+
+def test_image_test_path_resolution_error_preserves_cause(monkeypatch):
+    def reject(_path):
+        raise OSError("invalid path")
+
+    monkeypatch.setattr(image_test_service.config_service, "_resolve_project_path", reject)
+    with pytest.raises(ValueError, match="模型路径无法解析.*invalid path") as caught:
+        image_test_service._resolve_image_test_model_config_path("models/invalid")
+    assert isinstance(caught.value.__cause__, OSError)
+
+
 def test_normalize_image_test_request_accepts_detected_gpu(monkeypatch) -> None:
     monkeypatch.setattr(image_test_service, "_apply_global_model_path_defaults", lambda cfg: cfg)
     monkeypatch.setattr(image_test_service, "_resolve_image_test_model_paths", lambda cfg: cfg)
@@ -890,6 +923,105 @@ def test_resolve_image_test_weight_path_rejects_non_safetensors(monkeypatch, tmp
         assert "权重文件" in str(exc) or "仅支持" in str(exc) or "只支持" in str(exc)
     else:
         raise AssertionError("expected ValueError for unsupported weight suffix")
+
+
+def _cpu_image_test_service(tmp_path, monkeypatch, script):
+    _stub_image_test_model_resolution(monkeypatch, global_family="anima")
+    monkeypatch.setattr(image_test_service, "ROOT", tmp_path)
+    monkeypatch.setattr(image_test_service, "resolve_image_test_save_root", lambda: "output/tests")
+    monkeypatch.setattr(image_test_service, "_build_generation_command", lambda _: [sys.executable, "-B", "-c", script])
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    service = image_test_service.ImageTestService({})
+    arbiter = image_test_service.get_gpu_arbiter(service.app)
+    release = arbiter.release
+    released_codes = []
+
+    async def record_release(lease_id):
+        released_codes.append(service.process.returncode)
+        return await release(lease_id)
+
+    monkeypatch.setattr(arbiter, "release", record_release)
+    return service, arbiter, released_codes
+
+
+@pytest.mark.parametrize("failure", ["bind_error", "cancel_bind", "cancel_spawn"])
+def test_image_test_start_failure_reaps_before_release(tmp_path, monkeypatch, failure):
+    async def run():
+        service, arbiter, released = _cpu_image_test_service(tmp_path, monkeypatch, "import time; time.sleep(5)")
+        entered = asyncio.Event()
+        resume = asyncio.Event()
+        spawn = asyncio.create_subprocess_exec
+
+        async def delayed_spawn(*args, **kwargs):
+            child = await spawn(*args, **kwargs)
+            entered.set()
+            await resume.wait()
+            return child
+
+        async def bind(_lease_id, _pid):
+            if failure == "bind_error":
+                raise RuntimeError("bind failed")
+            entered.set()
+            await resume.wait()
+
+        if failure == "cancel_spawn":
+            monkeypatch.setattr(asyncio, "create_subprocess_exec", delayed_spawn)
+        else:
+            monkeypatch.setattr(arbiter, "bind_pid", bind)
+        start = asyncio.create_task(service.start(_minimal_image_test_payload()))
+        if failure == "bind_error":
+            with pytest.raises(RuntimeError, match="bind failed"):
+                await start
+        else:
+            await asyncio.wait_for(entered.wait(), timeout=2)
+            start.cancel("stop launch")
+            resume.set()
+            with pytest.raises(asyncio.CancelledError, match="stop launch"):
+                await start
+        assert service.status == "error" and service.finished_at and service.error
+        assert service.exit_code is not None and released == [service.exit_code]
+        assert service.process is service._monitor_task is service._gpu_lease_id is None
+        assert await arbiter.snapshot() == []
+
+    asyncio.run(run())
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX signal handling")
+def test_image_test_monitor_failure_drains_pipe_and_kills_unresponsive_child(tmp_path, monkeypatch):
+    async def run():
+        script = """
+import signal, sys, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+sys.stdout.write('x' * 300000)
+sys.stdout.flush()
+time.sleep(5)
+"""
+        service, arbiter, released = _cpu_image_test_service(tmp_path, monkeypatch, script)
+        monkeypatch.setattr(image_test_service, "STOP_TIMEOUT_SECONDS", 0.2)
+        await service.start(_minimal_image_test_payload())
+        await asyncio.wait_for(service._monitor_task, timeout=3)
+        assert released == [-signal.SIGKILL]
+        assert service.status == "error" and service.finished_at and "监控" in service.error
+        assert service.process is service._monitor_task is service._gpu_lease_id is None
+        assert await arbiter.snapshot() == []
+
+    asyncio.run(run())
+
+
+def test_cancel_monitor_immediately_after_launch_reaps_child(tmp_path, monkeypatch):
+    async def run():
+        service, arbiter, released = _cpu_image_test_service(tmp_path, monkeypatch, "import time; time.sleep(5)")
+        await service.start(_minimal_image_test_payload())
+        monitor = service._monitor_task
+        monitor.cancel("monitor interrupted")
+        with pytest.raises(asyncio.CancelledError, match="monitor interrupted"):
+            await monitor
+        assert service.status == "error" and service.finished_at
+        assert service.exit_code is not None and released == [service.exit_code]
+        assert service.process is service._monitor_task is service._gpu_lease_id is None
+        assert await arbiter.snapshot() == []
+
+    asyncio.run(run())
 
 
 def test_image_test_service_initial_snapshot_is_idle(tmp_path) -> None:

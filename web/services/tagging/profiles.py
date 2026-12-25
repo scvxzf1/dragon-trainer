@@ -10,12 +10,11 @@ from __future__ import annotations
 import re
 import time
 import uuid
+from functools import wraps
 from pathlib import Path
 from typing import Any
 
 import toml
-
-from web.services.atomic_io import atomic_write_text
 
 from . import settings as tagging_settings
 from .provider_registry import get_provider_type, list_provider_types, normalize_provider
@@ -101,6 +100,20 @@ def get_profile_api_key(profile_id: str | None = None) -> str:
     return ""
 
 
+def _locked_profile_write(function):
+    """Serialize profile selection and updates, always before the secrets lock."""
+
+    @wraps(function)
+    def guarded(*args, **kwargs):
+        from web.services.config.revisioned_text import locked_text_file
+
+        with locked_text_file(profiles_file()):
+            return function(*args, **kwargs)
+
+    return guarded
+
+
+@_locked_profile_write
 def create_profile(payload: dict[str, Any] | None) -> dict[str, Any]:
     source = payload if isinstance(payload, dict) else {}
     profiles, active_id = _load_profiles()
@@ -115,11 +128,11 @@ def create_profile(payload: dict[str, Any] | None) -> dict[str, Any]:
     # user explicitly activates it after reviewing its status.
     if not active_id:
         active_id = profile["id"]
-    _save_profiles(profiles, active_id)
-    _update_profile_secret(profile["id"], source)
+    _save_profiles(profiles, active_id, profile_id=profile["id"], changes=source)
     return _response(profiles, active_id, profile["id"])
 
 
+@_locked_profile_write
 def update_profile(profile_id: str, payload: dict[str, Any] | None) -> dict[str, Any]:
     profiles, active_id = _load_profiles()
     target_id = str(profile_id or "").strip()
@@ -137,11 +150,11 @@ def update_profile(profile_id: str, payload: dict[str, Any] | None) -> dict[str,
     profile["id"] = target_id
     _validate_secret_payload(profile, source)
     profiles[index] = profile
-    _save_profiles(profiles, active_id)
-    _update_profile_secret(target_id, source)
+    _save_profiles(profiles, active_id, profile_id=target_id, changes=source)
     return _response(profiles, active_id, target_id)
 
 
+@_locked_profile_write
 def delete_profile(profile_id: str) -> dict[str, Any]:
     profiles, active_id = _load_profiles()
     target_id = str(profile_id or "").strip()
@@ -152,11 +165,11 @@ def delete_profile(profile_id: str) -> dict[str, Any]:
     remaining = [item for item in profiles if item["id"] != target_id]
     if active_id == target_id:
         active_id = remaining[0]["id"]
-    _save_profiles(remaining, active_id)
-    _update_profile_secret(target_id, {"clear_api_key": True})
+    _save_profiles(remaining, active_id, profile_id=target_id, changes={"clear_api_key": True})
     return _response(remaining, active_id, "")
 
 
+@_locked_profile_write
 def activate_profile(profile_id: str) -> dict[str, Any]:
     profiles, _active_id = _load_profiles()
     target_id = str(profile_id or "").strip()
@@ -173,9 +186,12 @@ def activate_profile(profile_id: str) -> dict[str, Any]:
     return _response(profiles, target_id, target_id)
 
 
+@_locked_profile_write
 def save_active_compat(payload: dict[str, Any] | None) -> dict[str, Any]:
     """Apply the old flat settings form to the active profile."""
 
+    if not profile_store_exists():
+        return tagging_settings._save_legacy_settings(payload)
     profiles, active_id = _load_profiles()
     target = next((item for item in profiles if item["id"] == active_id), None)
     if target is None:
@@ -190,8 +206,7 @@ def save_active_compat(payload: dict[str, Any] | None) -> dict[str, Any]:
     updated = _normalize_profile({**target, "config": config}, current=target)
     updated["id"] = target["id"]
     profiles[profiles.index(target)] = updated
-    _save_profiles(profiles, active_id)
-    _update_profile_secret(active_id, source)
+    _save_profiles(profiles, active_id, profile_id=active_id, changes=source)
     return tagging_settings.get_public_settings()
 
 
@@ -419,40 +434,21 @@ def _response(profiles: list[dict[str, Any]], active_id: str, selected_id: str) 
     }
 
 
-def _save_profiles(profiles: list[dict[str, Any]], active_id: str) -> None:
+def _save_profiles(
+    profiles: list[dict[str, Any]],
+    active_id: str,
+    *,
+    profile_id: str = LEGACY_PROFILE_ID,
+    changes: dict[str, Any] | None = None,
+) -> None:
     payload = {
         "active_profile_id": active_id,
         "profiles": profiles,
     }
-    path = profiles_file()
-    atomic_write_text(path, toml.dumps(payload))
-    _restrict_file_permissions(path)
-
-
-def _update_profile_secret(profile_id: str, payload: dict[str, Any]) -> None:
-    if profile_id == LEGACY_PROFILE_ID:
-        source = payload if isinstance(payload, dict) else {}
-        if bool(source.get("clear_api_key")):
-            tagging_settings._write_secret("")
-        elif str(source.get("api_key") or "").strip():
-            tagging_settings._write_secret(str(source["api_key"]).strip())
-        return
-    source = payload if isinstance(payload, dict) else {}
-    clear = bool(source.get("clear_api_key"))
-    candidate = str(source.get("api_key") or "").strip()
-    if not clear and not candidate:
-        return
-    raw = _read_secrets()
-    profiles = raw.get("profiles") if isinstance(raw.get("profiles"), dict) else {}
-    profiles = dict(profiles)
-    if clear:
-        profiles.pop(profile_id, None)
-    elif candidate:
-        profiles[profile_id] = {"api_key": candidate}
-    raw["profiles"] = profiles
-    path = Path(tagging_settings.SECRETS_FILE)
-    atomic_write_text(path, toml.dumps(raw))
-    _restrict_file_permissions(path)
+    tagging_settings._save_with_secret(
+        profiles_file(), payload, changes or {},
+        profile_id=None if profile_id == LEGACY_PROFILE_ID else profile_id,
+    )
 
 
 def _validate_secret_payload(profile: dict[str, Any], payload: dict[str, Any]) -> None:
@@ -473,13 +469,6 @@ def _read_toml(path: Path) -> dict[str, Any]:
     except (OSError, toml.TomlDecodeError):
         return {}
     return raw if isinstance(raw, dict) else {}
-
-
-def _restrict_file_permissions(path: Path) -> None:
-    try:
-        path.chmod(0o600)
-    except OSError:
-        pass
 
 
 def _timestamp(value: Any, default: float) -> float:

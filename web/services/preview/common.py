@@ -247,6 +247,13 @@ def _allowed_external_preview_dirs(allowed_sample_dir: str | None) -> list[Path]
     return dirs
 
 
+def require_preview_delete_dir(directory: Path) -> None:
+    """Saving an external preview path grants read access only."""
+
+    if not path_safety.is_under_allowed_dirs(directory, (_root(), call("_resolve_global_output_root"))):
+        raise ValueError("外部预览目录只读，只允许删除项目目录或全局输出目录内的预览图片")
+
+
 def _allowed_weight_dirs(task: dict[str, Any] | None = None) -> list[Path]:
     # Prefer effective settings so allowlist matches analysis service.
     try:
