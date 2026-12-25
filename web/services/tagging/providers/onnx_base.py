@@ -37,10 +37,17 @@ def onnxruntime_status() -> tuple[bool, str]:
 def _silence_cuda_stderr() -> Iterator[None]:
     """抑制 CUDA EP 加载失败时 C 库直接写入 stderr 的噪声。"""
 
-    try:
-        sys.stderr.flush()
-    except Exception:  # pragma: no cover - defensive around embedded stderr
-        pass
+    flush = getattr(sys.stderr, "flush", None)
+    if flush is None:
+        logger.debug("Skipping stderr flush before ONNX initialization (stream unavailable)")
+    else:
+        try:
+            flush()
+        except (OSError, ValueError) as exc:
+            logger.debug(
+                "Failed to flush stderr before ONNX initialization (%s)", type(exc).__name__
+            )
+
     saved: int | None = None
     devnull = None
     try:
@@ -150,6 +157,7 @@ class OnnxTaggerBase:
         providers: list[Any] = list(provider_names)
         if gpu_ep == "CUDAExecutionProvider":
             providers[0] = ("CUDAExecutionProvider", {"device_id": 0})
+        session_attempted = False
         try:
             context = (
                 _silence_cuda_stderr()
@@ -157,8 +165,12 @@ class OnnxTaggerBase:
                 else contextlib.nullcontext()
             )
             with context:
+                session_attempted = True
                 session = ort.InferenceSession(str(model_path), providers=providers)
         except Exception as exc:  # noqa: BLE001 - provider libraries vary by platform
+            # Before ORT runs, only file descriptor errors warrant CPU fallback.
+            if not session_attempted and not isinstance(exc, OSError):
+                raise
             if gpu_ep is None:
                 raise LocalTaggingError(
                     f"无法创建 ONNX Runtime session：{_safe_error(exc)}"
@@ -187,12 +199,7 @@ class OnnxTaggerBase:
             actual = list(provider_names)
         self._using_gpu = bool(gpu_ep and gpu_ep in actual)
         if gpu_ep and not self._using_gpu and self._strict_cuda_device():
-            close = getattr(session, "close", None)
-            if callable(close):
-                try:
-                    close()
-                except Exception:  # noqa: BLE001 - fail with the device error
-                    pass
+            self._close_session_object(session)
             raise LocalTaggingError(
                 f"所选 GPU {self._selected_gpu_index()} 未能启用 CUDAExecutionProvider"
             )
@@ -240,13 +247,13 @@ class OnnxTaggerBase:
             self._output_names = output_names
             self._using_gpu = False
             self.runtime_warning = "CUDA 推理失败，已回退 CPU"
-            self._close_session_object(previous)
-            return True
         except Exception:  # noqa: BLE001
             if "session" in locals() and session is not self._session:
                 self._close_session_object(session)
             logger.exception("%s: CPU fallback failed", self.name)
             return False
+        self._close_session_object(previous)
+        return True
 
     def _clear_session(self) -> None:
         """Drop a partially prepared session so a later call can retry."""
@@ -266,10 +273,8 @@ class OnnxTaggerBase:
         if callable(close):
             try:
                 close()
-            except Exception:  # noqa: BLE001 - best-effort cleanup
-                logger.debug(
-                    "%s: failed to close ONNX session", self.name, exc_info=True
-                )
+            except (OSError, RuntimeError) as exc:
+                logger.debug("Failed to close ONNX session (%s)", type(exc).__name__)
 
     def close(self) -> None:
         """Release the current ORT session before the worker process exits."""
