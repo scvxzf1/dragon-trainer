@@ -15,6 +15,7 @@ up from this file (``anima_lora/``).
 
 from __future__ import annotations
 
+import logging
 import os
 from pathlib import Path
 from typing import Any, Optional
@@ -23,6 +24,8 @@ from library.models.family_registry import (
     known_model_families,
     normalize_registered_family,
 )
+
+logger = logging.getLogger(__name__)
 
 
 def project_root() -> Path:
@@ -129,13 +132,19 @@ def _webui_paths_file() -> Path:
 def _webui_paths_section() -> dict[str, str]:
     """Read project-local ``.anima-webui-settings.toml [paths]`` overrides."""
     webui_paths_file = _webui_paths_file()
-    if not webui_paths_file.exists():
-        return {}
     try:
-        import toml
+        if not webui_paths_file.exists():
+            return {}
+        try:
+            import toml
+        except ModuleNotFoundError as exc:
+            if exc.name != "toml":
+                raise
+            import tomllib as toml
 
         raw = toml.loads(webui_paths_file.read_text(encoding="utf-8"))
-    except Exception:
+    except (OSError, ValueError) as exc:  # Both parsers' decode errors inherit ValueError.
+        logger.warning("Ignoring WebUI path settings (%s)", type(exc).__name__)
         return {}
     section = raw.get("paths", {}) if isinstance(raw, dict) else {}
     if not isinstance(section, dict):
@@ -152,7 +161,7 @@ def get_configs_root() -> Path:
     """获取配置根目录，支持 WebUI 设置和环境变量覆盖。
 
     优先级：
-    1. WebUI .claude/webui-settings.toml [paths].configs_root（项目根目录下的固定配置文件）
+    1. WebUI .anima-webui-settings.toml [paths].configs_root（项目根目录下的固定配置文件）
     2. ANIMA_CONFIGS_ROOT 环境变量
     3. 默认 project_root()/configs
 
@@ -162,22 +171,9 @@ def get_configs_root() -> Path:
     load_dotenv()
 
     # 1. 优先读取项目根目录下的 WebUI 路径配置文件（不跟随 configs/ 移动）
-    webui_paths_file = _webui_paths_file()
-    if webui_paths_file.exists():
-        try:
-            import toml
-            raw = toml.loads(webui_paths_file.read_text(encoding="utf-8"))
-        except Exception:
-            pass
-        else:
-            section = raw.get("paths", {})
-            if isinstance(section, dict):
-                webui_value = str(section.get("configs_root") or "").strip()
-                if webui_value:
-                    return _resolve_project_relative_override(
-                        webui_value,
-                        label="configs_root",
-                    )
+    webui_value = _webui_paths_section().get("configs_root")
+    if webui_value:
+        return _resolve_project_relative_override(webui_value, label="configs_root")
 
     # 2. 读取环境变量
     env_value = os.environ.get("ANIMA_CONFIGS_ROOT")

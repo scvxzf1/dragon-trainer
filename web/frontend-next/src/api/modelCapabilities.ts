@@ -48,6 +48,7 @@ export type ModelCapability = {
   default_num_blocks?: number;
   max_blocks_to_swap?: number;
   supported_tasks?: string[];
+  training_task_key?: string | null;
   supported_network_specs?: string[] | null;
   supports_method_adapters?: boolean;
   plain_lora_only?: boolean;
@@ -55,6 +56,7 @@ export type ModelCapability = {
   max_preview_references?: number;
   supported_inference_modes?: string[];
   supported_inference_samplers?: string[];
+  supported_inference_option_groups?: string[];
   inference_lora_policy?: string;
   supported_attention_modes?: string[];
   supported_attention_aliases?: Record<string, string>;
@@ -102,9 +104,7 @@ export function taskLabel(task: string) {
 export function capabilityLabels(capability: ModelCapability | undefined): string[] {
   if (!capability?.supported_tasks) return ["能力未知"];
   const specs = (capability.supported_network_specs || []).map((spec) => spec.toLowerCase());
-  const familyName = String(capability.name || "").trim().toLowerCase().replaceAll("-", "_");
-  const networkLabel = familyName === "qwen_image_2_1"
-    && capability.supported_tasks.includes("t2i")
+  const networkLabel = capability.supported_tasks.includes("t2i")
     && specs.includes("lora") && specs.includes("loha") && specs.includes("lokr")
     ? "LoRA / LoHa / LoKr（仅 T2I 实验）"
     : capability.plain_lora_only ? "仅支持 LoRA" : null;

@@ -162,20 +162,31 @@ def validate_pipeline_parallel_config(
     if not normalized.enabled:
         return normalized
 
-    family_value = _get(config, "model_family", "anima") or "anima"
-    canonical, pipeline_spec = _pipeline_spec(family_value)
-    # Per-stage block swap is implemented by exactly one family.  Without this
-    # guard a config that sets it for any other family would be silently
-    # ignored -- the worst failure mode, because the user believes memory was
-    # freed while forward still OOMs.  Checked here (not in the runtime) so the
-    # preflight / compat layer rejects it before any worker or NCCL starts, and
-    # because every family's PipelineRuntimeConfig.from_config() funnels through
-    # this function as well.
+    family_value = _get(config, "model_family")
+    canonical, pipeline_spec = _pipeline_spec(
+        "anima" if family_value is None else family_value
+    )
+    # Reject unsupported stage swap before workers start, so a requested
+    # memory saving can never be silently ignored by the runtime.
     if normalized.blocks_to_swap and not pipeline_spec.supports_stage_block_swap:
+        from library.models.family_registry import MODEL_FAMILY_REGISTRY
+
+        supported = [
+            spec
+            for spec in MODEL_FAMILY_REGISTRY.values()
+            if spec.pipeline_parallel is not None
+            and spec.pipeline_parallel.supports_stage_block_swap
+        ]
+        support = "not implemented for any registered family"
+        hint = ""
+        if supported:
+            labels = ", ".join("/".join(sorted(spec.aliases)) for spec in supported)
+            support = f"only implemented for {labels}"
+            hint = " or use " + ", ".join(spec.name for spec in supported)
         raise ValueError(
-            "pipeline_parallel_blocks_to_swap is only implemented for "
-            f"krea2/krea2_raw, but model_family={canonical!r} sets it to "
-            f"{normalized.blocks_to_swap}; set it to 0 or use krea2_raw"
+            f"pipeline_parallel_blocks_to_swap is {support}, "
+            f"but model_family={canonical!r} sets it to "
+            f"{normalized.blocks_to_swap}; set it to 0{hint}"
         )
     family_spec = get_model_family_spec(canonical)
     block_count = _int(

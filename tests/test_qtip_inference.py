@@ -233,7 +233,7 @@ def _valid_runner_args(family: str, dit_path: Path | None, **overrides) -> Simpl
         "nf4": False,
         "nf4_path": None,
         "blocks_to_swap": 0,
-        "flow_shift": 3.0 if family in {"krea2_raw", "qwen_image_2_1"} else None,
+        "flow_shift": 3.0 if family == "krea2_raw" else None,
         "smc_cfg": False,
         "smc_cfg_lambda": 5.0,
         "smc_cfg_alpha": 0.2,

@@ -8,7 +8,7 @@ from typing import Optional, Union
 
 from library.datasets import DatasetGroup, MinimalDataset
 from library.env import resolve_model_family
-from library.models.family_registry import get_model_family_spec
+from library.models.family_registry import dispatch_model_family, get_model_family_spec
 from library.runtime.offloading import (
     normalize_block_swap_restore_mode,
     normalize_block_swap_transfer_dtype,
@@ -74,7 +74,8 @@ def assert_training_extra_args(
     # Materialize the runtime family before entering the pure compatibility
     # matrix so env fallback and explicit CLI/TOML selection share one contract.
     args.model_family = resolve_model_family(args)
-    if args.model_family == "z_image":
+
+    def validate_z_image_dropout() -> None:
         rates = [
             float(getattr(subset, "caption_dropout_rate", 0.0) or 0.0)
             for group in (train_dataset_group, val_dataset_group)
@@ -87,6 +88,21 @@ def assert_training_extra_args(
                 "Z-Image caption dropout is not supported in v1; set every "
                 "dataset subset caption_dropout_rate=0"
             )
+
+    validate_dropout = dispatch_model_family(
+        args.model_family,
+        operation="caption dropout validation",
+        handlers={
+            "anima": None,
+            "krea2_raw": None,
+            "z_image": validate_z_image_dropout,
+            "qwen_image_2_1": None,
+            "moss_image": None,
+        },
+    )
+    if validate_dropout is not None:
+        validate_dropout()
+
     compat = check_training_compat(args)
     warning_codes = {warning.code for warning in compat.warnings}
     for warning in compat.warnings:

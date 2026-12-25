@@ -14,6 +14,8 @@ from accelerate.utils import set_seed
 from library import train_util
 from library.config.normalize import FP8_BASE_RECIPES, normalize_base_compute
 from library.datasets import debug_dataset
+from library.env import resolve_model_family
+from library.models.family_registry import dispatch_model_family
 from library import strategies as text_strategies
 from library.runtime.accelerator import prepare_accelerator, prepare_dtype, resume_from_local_or_hf_if_specified
 from library.runtime.device import clean_memory_on_device
@@ -126,6 +128,29 @@ def is_vae_needed_for_session(
         and is_cmmd_supported_family(args)
     )
     return (not cache_latents) or sampling_enabled or cmmd_validation
+
+
+def _cache_preview_references(trainer, args, accelerator, vae) -> None:
+    def cache_qwen_references() -> None:
+        from library.models.qwen_image_2_1.preview_conditions import (
+            cache_preview_references,
+        )
+
+        cache_preview_references(trainer, args, accelerator, vae)
+
+    cache = dispatch_model_family(
+        resolve_model_family(args),
+        operation="training preview reference caching",
+        handlers={
+            "anima": None,
+            "krea2_raw": None,
+            "z_image": None,
+            "qwen_image_2_1": cache_qwen_references,
+            "moss_image": None,
+        },
+    )
+    if cache is not None:
+        cache()
 
 
 def _load_target_model(trainer, args, weight_dtype, accelerator, *, load_qwen3, load_vae):
@@ -478,10 +503,8 @@ def _run_training_session(trainer, args) -> None:
             val_dataset_group,
         )
 
-    if sampling_enabled and getattr(args, "model_family", "") == "qwen_image_2_1":
-        from library.models.qwen_image_2_1.preview_conditions import cache_preview_references
-
-        cache_preview_references(trainer, args, accelerator, vae)
+    if sampling_enabled:
+        _cache_preview_references(trainer, args, accelerator, vae)
 
     if trainer.is_text_encoder_not_needed_for_training(args) and any(
         t_enc is not None for t_enc in text_encoders

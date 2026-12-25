@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from library.env import anima_home, normalize_model_family, resolve_model_family
-from library.models.family_registry import ModelFamilySpec, get_model_family_spec
+from library.models.family_registry import ModelFamilySpec, dispatch_model_family, get_model_family_spec
 
 import asyncio
 from collections import deque
@@ -443,6 +443,27 @@ def _normalize_image_test_family_options(
     width: int,
     height: int,
 ) -> dict[str, Any]:
+    def moss_options() -> dict[str, str]:
+        return _normalize_moss_image_test_options(
+            payload,
+            cfg,
+            runtime_dtype=runtime_dtype,
+            text_encoder_dtype=text_encoder_dtype,
+            width=width,
+            height=height,
+        )
+
+    normalize_options = dispatch_model_family(
+        family_spec.name,
+        operation="image test options",
+        handlers={
+            "anima": dict,
+            "krea2_raw": dict,
+            "z_image": dict,
+            "qwen_image_2_1": dict,
+            "moss_image": moss_options,
+        },
+    )
     if "qwen_reference" in family_spec.supported_inference_option_groups:
         return _normalize_qwen_image_test_options(
             payload, cfg, family_spec, runtime_dtype=runtime_dtype, width=width, height=height
@@ -453,16 +474,7 @@ def _normalize_image_test_family_options(
         or str(payload.get("qwen_image_2_1_task") or "").strip().lower() == "edit"
     ):
         raise ValueError(f"{family_spec.display_name} 暂不支持参考图编辑推理")
-    if family_spec.name == "moss_image":
-        return _normalize_moss_image_test_options(
-            payload,
-            cfg,
-            runtime_dtype=runtime_dtype,
-            text_encoder_dtype=text_encoder_dtype,
-            width=width,
-            height=height,
-        )
-    return {}
+    return normalize_options()
 
 
 def _normalize_qwen_image_test_options(
@@ -870,6 +882,28 @@ def _build_generation_env(request: dict[str, Any]) -> dict[str, str]:
     return env
 
 
+def _build_image_test_family_argv(request: dict[str, Any]) -> list[str]:
+    def qwen_argv() -> list[str]:
+        task = request["qwen_image_2_1_task"]
+        argv = ["--qwen_image_2_1_task", task]
+        if task == "edit":
+            argv.extend(["--reference_images", *request["reference_images"]])
+        return argv
+
+    build_argv = dispatch_model_family(
+        request["model_family"],
+        operation="image test extra argv",
+        handlers={
+            "anima": list,
+            "krea2_raw": list,
+            "z_image": list,
+            "qwen_image_2_1": qwen_argv,
+            "moss_image": lambda: ["--moss_te_quantization", request["moss_te_quantization"]],
+        },
+    )
+    return build_argv()
+
+
 def _build_generation_command(request: dict[str, Any]) -> list[str]:
     cfg = request["config"]
     model_family = request["model_family"]
@@ -881,14 +915,8 @@ def _build_generation_command(request: dict[str, Any]) -> list[str]:
         "--model_family",
         model_family,
         *_build_selective_lora_argv(request),
+        *_build_image_test_family_argv(request),
     ]
-    if model_family == "qwen_image_2_1":
-        task = request["qwen_image_2_1_task"]
-        extra_argv.extend(["--qwen_image_2_1_task", task])
-        if task == "edit":
-            extra_argv.extend(["--reference_images", *request["reference_images"]])
-    elif model_family == "moss_image":
-        extra_argv.extend(["--moss_te_quantization", request["moss_te_quantization"]])
 
     generation_request = GenerationRequest(
         prompt=request["prompt"],

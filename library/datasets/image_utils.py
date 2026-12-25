@@ -186,28 +186,34 @@ def load_mask_from_dir(
 
 try:
     import pillow_avif  # noqa: F401
-
+except (ImportError, OSError) as exc:
+    logger.debug("Optional pillow_avif unavailable (%s)", type(exc).__name__)
+else:
     IMAGE_EXTENSIONS.extend([".avif", ".AVIF"])
-except Exception:
-    pass
 
-# JPEG-XL on Linux
+# Both JPEG XL plugins can register with Pillow on Linux.
+_jxl_available = False
 try:
     from jxlpy import JXLImagePlugin  # noqa: F401
-    from library.jpeg_xl_util import get_jxl_size  # noqa: F401
+except (ImportError, OSError) as exc:
+    logger.debug("Optional jxlpy unavailable (%s)", type(exc).__name__)
+else:
+    _jxl_available = True
 
-    IMAGE_EXTENSIONS.extend([".jxl", ".JXL"])
-except Exception:
-    pass
-
-# JPEG-XL on Linux and Windows
 try:
     import pillow_jxl  # noqa: F401
-    from library.jpeg_xl_util import get_jxl_size  # noqa: F401
+except (ImportError, OSError) as exc:
+    logger.debug("Optional pillow_jxl unavailable (%s)", type(exc).__name__)
+else:
+    _jxl_available = True
 
-    IMAGE_EXTENSIONS.extend([".jxl", ".JXL"])
-except Exception:
-    pass
+if _jxl_available:
+    try:
+        from library.jpeg_xl_util import get_jxl_size  # noqa: F401
+    except (ImportError, OSError) as exc:
+        logger.debug("JPEG XL size reader unavailable (%s)", type(exc).__name__)
+    else:
+        IMAGE_EXTENSIONS.extend([".jxl", ".JXL"])
 
 IMAGE_TRANSFORMS = transforms.Compose(
     [

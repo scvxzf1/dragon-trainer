@@ -6,19 +6,44 @@ Preserves live-encoding vs disk-cache behavior and sample-prompt TE caching.
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass
 
 import torch
 from accelerate import Accelerator
 
-from library import train_util
 from library import strategies as text_strategies
+from library import train_util
 from library.datasets import DatasetGroup
+from library.models.family_registry import dispatch_model_family
 from library.runtime.device import clean_memory_on_device
+from library.strategies.text_cache import text_encoder_cache_session
 from library.training.sample_prompt_cache import save_sample_prompt_cache
 from library.training.train_bootstrap import sample_preview_enabled
-from library.strategies.text_cache import text_encoder_cache_session
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class _TextEncoderCacheSpec:
+    capability: str
+    distributed_guard: bool
+
+
+_TEXT_ENCODER_CACHE_SPECS = {
+    "anima": _TextEncoderCacheSpec("cache", False),
+    "krea2_raw": _TextEncoderCacheSpec("cache", False),
+    "z_image": _TextEncoderCacheSpec("cache", False),
+    "qwen_image_2_1": _TextEncoderCacheSpec("qwen_preview_text", True),
+    "moss_image": _TextEncoderCacheSpec("cache", False),
+}
+
+
+def _text_encoder_cache_spec_for(family: str) -> _TextEncoderCacheSpec:
+    return dispatch_model_family(
+        family,
+        operation="sample prompt text-cache policy",
+        handlers=_TEXT_ENCODER_CACHE_SPECS,
+    )
 
 
 def cache_text_encoder_outputs_if_needed(
@@ -57,15 +82,16 @@ def cache_text_encoder_outputs_if_needed(
         text_encoding_strategy = text_strategies.TextEncodingStrategy.get_strategy()
 
         from library.env import resolve_model_family
-        from library.models.family_registry import get_family_plugin, get_model_family_spec
+        from library.models.family_registry import (
+            get_family_plugin,
+            get_model_family_spec,
+        )
 
         family = resolve_model_family(args)
-        preview_capability = (
-            "qwen_preview_text" if family == "qwen_image_2_1" else "cache"
-        )
-        plugin = get_family_plugin(family, capability=preview_capability)
+        cache_spec = _text_encoder_cache_spec_for(family)
+        plugin = get_family_plugin(family, capability=cache_spec.capability)
         cache_preview = getattr(plugin, "cache_preview_text", None)
-        if family == "qwen_image_2_1":
+        if cache_spec.distributed_guard:
             from library.training.sample_preview_common import failed_on_any_process
 
             error = None

@@ -13,7 +13,11 @@ from PIL import Image, ImageOps
 
 from library.datasets.qwen_image_edit import reference_size_for_bucket
 from library.env import resolve_under_home
-from library.models.family_registry import get_model_family_spec, normalize_registered_family
+from library.models.family_registry import (
+    dispatch_model_family,
+    get_model_family_spec,
+    normalize_registered_family,
+)
 
 MAX_REFERENCE_BYTES = 20 * 1024 * 1024
 MAX_REFERENCE_PIXELS = 32 * 1024 * 1024
@@ -103,6 +107,56 @@ def preview_references(prompt: dict) -> list[str]:
     return [reference]
 
 
+def _validate_generic_preview(prompt: dict, sampler: str, spec) -> None:
+    del prompt, sampler, spec
+
+
+def _validate_moss_preview(prompt: dict, sampler: str, spec) -> None:
+    del spec
+    from library.models.moss_image.preview_validation import validate_moss_preview
+
+    validate_moss_preview(prompt, sampler)
+
+
+def _validate_qwen_preview(prompt: dict, sampler: str, spec) -> None:
+    selected_sampler = str(prompt.get("sample_sampler") or sampler)
+    if selected_sampler not in spec.supported_inference_samplers:
+        raise ValueError("Qwen Image 2.1 采样仅支持 Euler")
+    for key in ("width", "height"):
+        raw = prompt.get(key, 512)
+        value = int(raw)
+        if isinstance(raw, bool) or float(raw) != value:
+            raise ValueError("Qwen 采样宽高须为整数")
+        if not 64 <= value <= 2048 or value % 32:
+            raise ValueError("Qwen 采样宽高须为 64..2048 范围内的 32 倍数")
+    raw_steps = prompt.get("sample_steps", 28)
+    steps = int(raw_steps)
+    if isinstance(raw_steps, bool) or float(raw_steps) != steps or not 1 <= steps <= 1000:
+        raise ValueError("采样步数须为 1..1000")
+    scale = float(prompt.get("guidance_scale", prompt.get("scale", 1.0)))
+    if not math.isfinite(scale) or scale < 1:
+        raise ValueError("Qwen 采样 CFG 须大于等于 1")
+    if prompt.get("flow_shift") not in (None, ""):
+        raise ValueError("Qwen 采样使用按分辨率自动计算的 Flow shift")
+
+
+_PREVIEW_VALIDATORS = {
+    "anima": _validate_generic_preview,
+    "krea2_raw": _validate_generic_preview,
+    "z_image": _validate_generic_preview,
+    "qwen_image_2_1": _validate_qwen_preview,
+    "moss_image": _validate_moss_preview,
+}
+
+
+def _preview_validator_for(family: str):
+    return dispatch_model_family(
+        family,
+        operation="training preview validation",
+        handlers=_PREVIEW_VALIDATORS,
+    )
+
+
 def validate_preview_prompt(prompt: dict, family: str, sampler: str = "euler") -> int:
     spec = get_model_family_spec(normalize_registered_family(family, allow_aliases=True))
     task = preview_task(prompt)
@@ -115,29 +169,7 @@ def validate_preview_prompt(prompt: dict, family: str, sampler: str = "euler") -
         raise ValueError("文生图样张不能包含编辑参考图")
     if len(references) > spec.max_preview_references:
         raise ValueError(f"{spec.display_name} 采样最多支持 {spec.max_preview_references} 张参考图")
-    if spec.name == "moss_image":
-        from library.models.moss_image.preview_validation import validate_moss_preview
-
-        validate_moss_preview(prompt, sampler)
-    if spec.name == "qwen_image_2_1":
-        if str(prompt.get("sample_sampler") or sampler) != "euler":
-            raise ValueError("Qwen Image 2.1 采样仅支持 Euler")
-        for key in ("width", "height"):
-            raw = prompt.get(key, 512)
-            value = int(raw)
-            if isinstance(raw, bool) or float(raw) != value:
-                raise ValueError("Qwen 采样宽高须为整数")
-            if not 64 <= value <= 2048 or value % 32:
-                raise ValueError("Qwen 采样宽高须为 64..2048 范围内的 32 倍数")
-        raw_steps = prompt.get("sample_steps", 28)
-        steps = int(raw_steps)
-        if isinstance(raw_steps, bool) or float(raw_steps) != steps or not 1 <= steps <= 1000:
-            raise ValueError("采样步数须为 1..1000")
-        scale = float(prompt.get("guidance_scale", prompt.get("scale", 1.0)))
-        if not math.isfinite(scale) or scale < 1:
-            raise ValueError("Qwen 采样 CFG 须大于等于 1")
-        if prompt.get("flow_shift") not in (None, ""):
-            raise ValueError("Qwen 采样使用按分辨率自动计算的 Flow shift")
+    _preview_validator_for(spec.name)(prompt, sampler, spec)
     total_pixels = 0
     if references:
         target = (int(prompt.get("width", 512)), int(prompt.get("height", 512)))
@@ -163,7 +195,11 @@ def validate_preview_file(config) -> None:
     prompts = train_util.load_prompts(path)
     if not prompts:
         raise ValueError("采样样张文件为空")
-    family = normalize_registered_family(get("model_family") or "anima", allow_aliases=True)
+    raw_family = get("model_family")
+    family = normalize_registered_family(
+        "anima" if raw_family is None else raw_family,
+        allow_aliases=True,
+    )
     file_reference_pixels = 0
     for index, prompt in enumerate(prompts):
         try:

@@ -4,9 +4,16 @@ from __future__ import annotations
 
 import importlib
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Any, Protocol
 
-from library.models.family_registry import dispatch_model_family, normalize_registered_family
+from library.models.family_registry import (
+    MODEL_FAMILY_REGISTRY,
+    ModelFamilyHandlerError,
+    dispatch_model_family,
+    get_model_family_spec,
+    normalize_registered_family,  # noqa: F401 - retained for existing imports
+)
 
 
 class InferenceRunner(Protocol):
@@ -133,13 +140,20 @@ class TextPreprocessSpec:
     strip_diff_output_preservation: bool = False
 
 
-_PLUGIN_MODULES = {
-    "anima": "library.anima.plugin",
-    "krea2_raw": "library.models.krea2_raw.plugin",
-    "z_image": "library.models.z_image.plugin",
-    "qwen_image_2_1": "library.models.qwen_image_2_1.plugin",
-    "moss_image": "library.models.moss_image.plugin",
-}
+def _registered_plugin_modules() -> dict[str, str]:
+    modules: dict[str, str] = {}
+    seen: set[str] = set()
+    for family, spec in MODEL_FAMILY_REGISTRY.items():
+        # Each module exports one PLUGIN with one family identity. A copied
+        # spec that inherits another family's path still lacks a handler.
+        if spec.plugin_module and spec.plugin_module not in seen:
+            modules[family] = spec.plugin_module
+            seen.add(spec.plugin_module)
+    return modules
+
+
+# Compatibility snapshot only. Dispatch always reads the live registry.
+_PLUGIN_MODULES = MappingProxyType(_registered_plugin_modules())
 _PLUGINS: dict[str, ModelFamilyPlugin] = {}
 
 
@@ -234,10 +248,15 @@ def validate_runner_contract(runner: Any, family: str) -> InferenceRunner:
 def get_family_plugin(family: str, *, capability: str | None = None) -> ModelFamilyPlugin:
     """Load exactly one registered family plugin on first use."""
 
-    canonical = normalize_registered_family(family, source="family plugin")
+    spec = get_model_family_spec(family, source="family plugin")
+    canonical = spec.name
+    if not spec.plugin_module:
+        raise ModelFamilyHandlerError(
+            f"family plugin requires plugin_module (missing={canonical})"
+        )
     # A cached plugin must not hide gaps in a dynamically extended registry.
     module_name = dispatch_model_family(
-        canonical, operation="family plugin", handlers=_PLUGIN_MODULES
+        canonical, operation="family plugin", handlers=_registered_plugin_modules()
     )
     plugin = _PLUGINS.get(canonical)
     if plugin is None:
