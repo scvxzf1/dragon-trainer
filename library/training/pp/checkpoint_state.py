@@ -465,11 +465,7 @@ def capture_stage_snapshot(
         scale=scale,
         growth_tracker=growth_tracker,
         last_skip=last_skip,
-        format_name=checkpoint_format_for_family(
-            getattr(runtime, "topology", lambda: {}).call if False else (
-                _topology_family(runtime)
-            )
-        ),
+        format_name=checkpoint_format_for_family(_topology_family(runtime)),
     )
 
 
