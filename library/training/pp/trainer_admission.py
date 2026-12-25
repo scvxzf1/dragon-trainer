@@ -81,7 +81,7 @@ def _require_wired_trainer_family(
 ):
     """The family-agnostic wired check (shared by every family admission)."""
 
-    require_pipeline_runtime(config, world_size=world_size)
+    runtime = require_pipeline_runtime(config, world_size=world_size)
     family, backend = family_runtime_backend(config)
     if not trainer_pp_wired(config):
         raise PipelineParallelError(
@@ -91,6 +91,7 @@ def _require_wired_trainer_family(
             "The accelerate data-parallel trainer cannot serve pipeline_parallel; "
             "Refusing to fall back to DDP.",
         )
+    return runtime
 
 
 def _reject_common_trainer_knobs(config: Mapping[str, Any] | object) -> None:
@@ -201,10 +202,10 @@ def require_moss_trainer_admission(
     trainer knob raises ``pp_config_invalid`` naming the knob.
     """
 
-    _require_wired_trainer_family(config, world_size=world_size, where=where)
+    runtime = _require_wired_trainer_family(config, world_size=world_size, where=where)
     _reject_common_trainer_knobs(config)
     require_explicit_pipeline_seed(config)
-    return require_pipeline_runtime(config, world_size=world_size)
+    return runtime
 
 
 def require_anima_trainer_admission(
@@ -222,7 +223,7 @@ def require_anima_trainer_admission(
     constraint is enforced by the runtime's ``pp_token_bucket_mismatch``.
     """
 
-    _require_wired_trainer_family(config, world_size=world_size, where=where)
+    runtime = _require_wired_trainer_family(config, world_size=world_size, where=where)
     _reject_common_trainer_knobs(config)
     _reject(
         config,
@@ -247,6 +248,14 @@ def require_anima_trainer_admission(
         bool(use_moe_style) or str(use_moe_style or "").lower() not in {"", "false", "0", "none", "off", "no"},
         "MoE-style routing weights are not wired across PP stage boundaries",
     )
+    _reject_anima_krea2_trainer_knobs(config, uncond_cache="crossattn cache")
+    require_explicit_pipeline_seed(config)
+    return runtime
+
+
+def _reject_anima_krea2_trainer_knobs(
+    config: Mapping[str, Any] | object, *, uncond_cache: str
+) -> None:
     for key in ("use_ip_adapter", "use_easycontrol", "use_byg"):
         _reject(
             config,
@@ -259,7 +268,7 @@ def require_anima_trainer_admission(
         config,
         "caption_dropout_rate=0",
         float(_get(config, "caption_dropout_rate", 0.0) or 0.0) > 0.0,
-        "conditional/unconditional mixing needs the uncond crossattn cache "
+        f"conditional/unconditional mixing needs the uncond {uncond_cache} "
         "and a per-stage dropout contract not wired under PP",
     )
     _reject(
@@ -275,8 +284,6 @@ def require_anima_trainer_admission(
         not bool(_get(config, "network_train_unet_only", False)),
         "the text encoder is not a PP stage; PP v0 trains only the DiT LoRA",
     )
-    require_explicit_pipeline_seed(config)
-    return require_pipeline_runtime(config, world_size=world_size)
 
 
 def require_krea2_trainer_admission(
@@ -292,7 +299,7 @@ def require_krea2_trainer_admission(
     table plus the refusals that DO change the noising arithmetic still apply.
     """
 
-    _require_wired_trainer_family(config, world_size=world_size, where=where)
+    runtime = _require_wired_trainer_family(config, world_size=world_size, where=where)
     _reject_common_trainer_knobs(config)
     from .krea2_batch import batch_divisibility_message
 
@@ -302,36 +309,9 @@ def require_krea2_trainer_admission(
     )
     if message:
         raise PipelineParallelError("pp_krea2_batch_not_divisible", message)
-    for key in ("use_ip_adapter", "use_easycontrol", "use_byg"):
-        _reject(
-            config,
-            f"{key} off",
-            bool(_get(config, key, False)),
-            "method adapters attach through on_network_built setup that the PP "
-            "dispatch (after the fork point) does not cover",
-        )
-    _reject(
-        config,
-        "caption_dropout_rate=0",
-        float(_get(config, "caption_dropout_rate", 0.0) or 0.0) > 0.0,
-        "conditional/unconditional mixing needs the uncond text cache and a "
-        "per-stage dropout contract not wired under PP",
-    )
-    _reject(
-        config,
-        "ip_noise_gamma off",
-        bool(_get(config, "ip_noise_gamma", False)),
-        "input-perturbation noise changes the noising arithmetic the last "
-        "stage reconstructs from the broadcast payload",
-    )
-    _reject(
-        config,
-        "network_train_unet_only=true",
-        not bool(_get(config, "network_train_unet_only", False)),
-        "the text encoder is not a PP stage; PP v0 trains only the DiT LoRA",
-    )
+    _reject_anima_krea2_trainer_knobs(config, uncond_cache="text cache")
     require_explicit_pipeline_seed(config)
-    return require_pipeline_runtime(config, world_size=world_size)
+    return runtime
 
 
 def require_family_trainer_admission(
