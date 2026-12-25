@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { create } from "zustand";
+import type { HistoryTaskSummary } from "./api";
 
 type HistorySelection = { scope: string | null; selected: string[] };
 const useHistorySelection = create<HistorySelection>()(() => ({
@@ -8,24 +9,33 @@ const useHistorySelection = create<HistorySelection>()(() => ({
   selected: [],
 }));
 
-export function useHistorySelected(scope: string) {
+export function useHistorySelected(scope: string, verifiedTasks?: HistoryTaskSummary[]) {
   const state = useHistorySelection();
+  const selected = useMemo(() => {
+    if (state.scope !== scope) return [];
+    if (!verifiedTasks || !state.selected.length) return state.selected;
+    const loadedIds = new Set(verifiedTasks.map((task) => task.id));
+    return state.selected.filter((id) => loadedIds.has(id));
+  }, [scope, state, verifiedTasks]);
+
   useEffect(() => {
+    if (state.scope === scope && selected.length === state.selected.length) return;
     useHistorySelection.setState((current) =>
-      current.scope === scope ? current : { scope, selected: [] },
+      current === state ? { scope, selected } : current,
     );
-  }, [scope]);
+  }, [scope, selected, state]);
   const setSelected = (value: string[] | ((current: string[]) => string[])) => {
     useHistorySelection.setState((current) => {
       if (current.scope !== scope) return current;
       return { selected: typeof value === "function" ? value(current.selected) : value };
     });
   };
-  return { selected: state.scope === scope ? state.selected : [], setSelected };
+  return { selected, setSelected };
 }
 
 export function resetHistorySelection() {
   useHistorySelection.setState({ scope: null, selected: [] });
+  useHistoryAnchors.setState({ anchors: {} });
 }
 
 const useHistoryAnchors = create<{ anchors: Record<string, string> }>(() => ({ anchors: {} }));

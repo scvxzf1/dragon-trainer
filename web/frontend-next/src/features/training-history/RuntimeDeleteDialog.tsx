@@ -10,10 +10,12 @@ import "./RuntimeDeleteDialog.css";
 
 export function RuntimeDeleteDialog({
   taskIds,
+  previewValid = true,
   onClose,
   onSuccess,
 }: {
   taskIds: string[];
+  previewValid?: boolean;
   onClose: () => void;
   onSuccess: (result: RuntimeDeleteResult) => void;
 }) {
@@ -27,7 +29,14 @@ export function RuntimeDeleteDialog({
   const [result, setResult] = useState<RuntimeDeleteResult | null>(null);
   const submitLock = useRef(false);
 
+  // A refresh invalidates an unsubmitted preview, never an in-flight request or its result.
+  const stalePreview = !previewValid && !attempted;
   useEffect(() => {
+    if (stalePreview) onClose();
+  }, [stalePreview, onClose]);
+
+  useEffect(() => {
+    if (stalePreview) return;
     let active = true;
     previewRuntimeDelete(taskIds)
       .then((value) => {
@@ -45,10 +54,10 @@ export function RuntimeDeleteDialog({
     return () => {
       active = false;
     };
-  }, [taskIds]);
+  }, [taskIds, stalePreview]);
 
   async function submit() {
-    if (!preview || preview.blocked.length || !confirmed || submitLock.current)
+    if (!previewValid || !preview || preview.blocked.length || !confirmed || submitLock.current)
       return;
     submitLock.current = true;
     setAttempted(true);
@@ -65,6 +74,7 @@ export function RuntimeDeleteDialog({
     }
   }
 
+  if (stalePreview) return null;
   return (
     <CommandDialog
       title="彻底删除历史与运行目录"
@@ -72,12 +82,12 @@ export function RuntimeDeleteDialog({
       busy={submitting}
     >
       <div className="runtime-delete-dialog">
-        <p className="runtime-delete-warning">
+        {!result && <p className="runtime-delete-warning">
           此操作会删除列出的历史记录及允许删除的运行目录，且无法撤销。权重等目录内容以服务端预览为准。
-        </p>
+        </p>}
         {loading && <p role="status">正在检查删除范围…</p>}
         {previewError && <p role="alert">预览失败：{previewError}</p>}
-        {preview && (
+        {preview && !result && (
           <>
             <section aria-label="将删除的历史记录">
               <h3>历史记录（{preview.task_count}）</h3>

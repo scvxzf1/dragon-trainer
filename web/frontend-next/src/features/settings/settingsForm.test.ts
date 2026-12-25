@@ -1,4 +1,5 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { jsonResponse } from "../../test/renderInApp";
 import {
   applySettingsDefaults,
   SETTINGS_GROUPS,
@@ -13,9 +14,35 @@ import {
   reorderModel,
   validateModelLibrary,
 } from "./modelLibrary";
-import type { ModelConfigResponse } from "./api";
+import { readCachedHideScrollbars, saveGlobalSettings, type ModelConfigResponse } from "./api";
 
 describe("global settings draft", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    localStorage.removeItem("dragon-next-ui-v1-hide-scrollbars");
+  });
+  it("keeps revision out of editable defaults and field patches", () => {
+    const baseline = settingsDraft({ revision: "r1", ui_scale: 100 });
+    const draft = applySettingsDefaults(baseline, { revision: "defaults", ui_scale: 110 });
+    expect(draft.revision).toBe("r1");
+    expect(settingsPatch({ ...draft, revision: "r2" }, baseline)).toEqual({ ui_scale: 110 });
+  });
+  it("caches scrollbar changes only on PUT success and prefers the server value", async () => {
+    const fetcher = vi.fn()
+      .mockResolvedValueOnce(jsonResponse({ error: "版本冲突" }, 409))
+      .mockResolvedValueOnce(jsonResponse({ ok: true }))
+      .mockResolvedValueOnce(jsonResponse({ ok: true, dragon_hide_scrollbars: false }));
+    vi.stubGlobal("fetch", fetcher);
+    const payload = { dragon_hide_scrollbars: true };
+    const pending = saveGlobalSettings(payload);
+    expect(readCachedHideScrollbars()).toBeUndefined();
+    await expect(pending).rejects.toMatchObject({ status: 409 });
+    expect(readCachedHideScrollbars()).toBeUndefined();
+    await expect(saveGlobalSettings(payload)).resolves.toMatchObject(payload);
+    expect(readCachedHideScrollbars()).toBe(true);
+    await saveGlobalSettings(payload);
+    expect(readCachedHideScrollbars()).toBe(false);
+  });
   it("exposes the tagging retention limit with the backend range", () => {
     const field = SETTINGS_GROUPS.flatMap((group) => group.fields).find(
       ({ key }) => key === "tagging_max_retained_jobs",

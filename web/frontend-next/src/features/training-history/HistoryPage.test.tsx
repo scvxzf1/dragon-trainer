@@ -6,7 +6,7 @@ import { createMemoryRouter, RouterProvider } from "react-router-dom";
 import { jsonResponse } from "../../test/renderInApp";
 import { HistoryPage } from "./HistoryPage";
 import { HistoryDetailPage } from "./HistoryDetailPage";
-import { resetHistorySelection } from "./historyNavigation";
+import { rememberHistoryTask, resetHistorySelection } from "./historyNavigation";
 import { runHistoryDragConfirmation } from "./HistoryDrag";
 import { batchUpdateHistoryTasks } from "./api";
 
@@ -80,8 +80,8 @@ it("refreshes active history only while visible and stops after the task termina
           archived: false,
           log_count: active ? 3 : 8,
           metric_count: active ? 1 : 4,
-        }],
-        total: 1,
+        }, ...(active ? [{ id: "gone", name: "Removed task", job: "training", state: "idle" }] : [])],
+        total: active ? 2 : 1,
         next_cursor: null,
       });
     }
@@ -96,6 +96,9 @@ it("refreshes active history only while visible and stops after the task termina
 
   expect(screen.getByText(/3 日志/)).toBeInTheDocument();
   expect(screen.getByText(/1 指标/)).toBeInTheDocument();
+  fireEvent.click(screen.getByLabelText("选择 Active task"));
+  fireEvent.click(screen.getByLabelText("选择 Removed task"));
+  expect(screen.getByText("已选 2 项")).toBeInTheDocument();
 
   Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
   act(() => document.dispatchEvent(new Event("visibilitychange")));
@@ -110,6 +113,8 @@ it("refreshes active history only while visible and stops after the task termina
   act(() => { vi.advanceTimersByTime(1); });
   await waitFor(() => expect(historyCalls).toBe(2));
   expect(await screen.findByRole("link", { name: /Completed task/ })).toBeInTheDocument();
+  expect(screen.getByText("已选 1 项")).toBeInTheDocument();
+  expect(screen.getByLabelText("选择 Completed task")).toBeChecked();
   expect(screen.queryByText("已刷新历史记录，当前列表已核对。")).not.toBeInTheDocument();
   expect(screen.getByText(/8 日志/)).toBeInTheDocument();
   expect(screen.getByText(/4 指标/)).toBeInTheDocument();
@@ -118,7 +123,7 @@ it("refreshes active history only while visible and stops after the task termina
   expect(historyCalls).toBe(2);
 });
 
-it("pauses automatic refresh while the runtime delete preview is open", async () => {
+it("pauses automatic refresh for batch confirmation and runtime delete preview", async () => {
   vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
   const activeTask = { id: "active-task", name: "Active task", job: "training", state: "running", archived: false };
   let historyCalls = 0;
@@ -143,6 +148,11 @@ it("pauses automatic refresh while the runtime delete preview is open", async ()
   render(<QueryClientProvider client={client}><RouterProvider router={router} /></QueryClientProvider>);
   const user = userEvent.setup();
   await user.click(await screen.findByRole("checkbox", { name: "选择 Active task" }));
+  await user.click(screen.getByRole("button", { name: "归档已选" }));
+  act(() => { vi.advanceTimersByTime(15_000); });
+  expect(historyCalls).toBe(1);
+  expect(screen.getByRole("dialog", { name: "归档历史记录" })).toBeInTheDocument();
+  await user.click(screen.getByRole("button", { name: "取消" }));
   await user.click(screen.getByRole("button", { name: "删除记录及运行目录" }));
   await within(await screen.findByRole("dialog", { name: "彻底删除历史与运行目录" })).findByText("Active task", { selector: "strong" });
   expect(batchPayloads).toEqual([{ action: "delete", task_ids: ["active-task"], delete_runtime_dirs: true, dry_run: true }]);
@@ -154,6 +164,50 @@ it("pauses automatic refresh while the runtime delete preview is open", async ()
   await user.click(screen.getByRole("button", { name: "取消" }));
   act(() => { vi.advanceTimersByTime(15_000); });
   await waitFor(() => expect(historyCalls).toBe(2));
+});
+
+it("keeps individual cleanup failures through invalidation until the result is dismissed", async () => {
+  const task = { id: "one", name: "Run one", job: "training", state: "idle" };
+  const refreshed = deferred<Response>();
+  let reads = 0;
+  let confirmations = 0;
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (url.endsWith("collections/settings")) return jsonResponse({ collection_order: [], config_group_order: {} });
+    if (url.includes("history?")) return ++reads === 1 ? jsonResponse({ tasks: [task] }) : refreshed.promise;
+    if (url.endsWith("history/batch")) {
+      if (JSON.parse(String(init?.body)).dry_run) return jsonResponse({
+        ok: true, dry_run: true, tasks: [task], task_count: 1, blocked: [],
+        runtime_dirs: [{ path: "runs/one", status: "ready" }], runtime_dir_count: 1,
+      });
+      confirmations++;
+      return jsonResponse({
+        ok: true, deleted_task_ids: ["one"], runtime_cleanup_errors: { "runs/one": "目录占用" },
+        cleanup_errors: { "history/one": "历史清理失败" },
+      });
+    }
+    throw new Error(`Unexpected request: ${url}`);
+  });
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const router = createMemoryRouter([{ path: "/history", element: <HistoryPage /> }], {
+    initialEntries: ["/history?layout=list"],
+  });
+  render(<QueryClientProvider client={client}><RouterProvider router={router} /></QueryClientProvider>);
+  fireEvent.click(await screen.findByLabelText("选择 Run one"));
+  fireEvent.click(screen.getByText("删除记录及运行目录"));
+  await screen.findByText("runs/one");
+  fireEvent.click(screen.getByLabelText("我已核对上述列表，并确认永久删除"));
+  fireEvent.click(screen.getByText("确认彻底删除"));
+  await screen.findByText("刷新中");
+  expect(screen.getByText("目录占用")).toBeInTheDocument();
+  await act(async () => refreshed.resolve(jsonResponse({ tasks: [] })));
+  await screen.findByText("没有匹配的历史记录。");
+  const result = screen.getByRole("region", { name: "删除结果" });
+  expect(result).toHaveTextContent("runs/one目录占用");
+  expect(result).toHaveTextContent("history/one历史清理失败");
+  expect(confirmations).toBe(1);
+  fireEvent.click(screen.getByRole("button", { name: "完成" }));
+  expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
 });
 
 it("rejects a captured drag confirmation after its selection scope changes", async () => {
@@ -496,6 +550,62 @@ it("keeps the active collection and selection through a same-scope SPA detail ro
   expect(screen.getByRole("combobox", { name: "任务集合" })).toHaveValue("project");
   expect(screen.getByRole("button", { name: "重命名集合" })).toBeInTheDocument();
   expect(screen.getByRole("button", { name: "移除集合" })).toBeInTheDocument();
+});
+
+it("waits for the restored batch depth before pruning missing IDs on remount", async () => {
+  const first = { id: "first", name: "First", job: "training", state: "idle" };
+  const second = { ...first, id: "second", name: "Second" };
+  let returning = false;
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
+    const url = String(input);
+    if (url.endsWith("collections/settings")) return jsonResponse({ collection_order: [], config_group_order: {} });
+    if (url.includes("cursor=next")) return jsonResponse({ tasks: [second], next_cursor: null });
+    return jsonResponse({ tasks: returning ? [] : [first], next_cursor: "next" });
+  });
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const router = createMemoryRouter([
+    { path: "/history", element: <HistoryPage /> },
+    { path: "/away", element: <p>Away</p> },
+  ], { initialEntries: ["/history?layout=list"] });
+  render(<QueryClientProvider client={client}><RouterProvider router={router} /></QueryClientProvider>);
+  fireEvent.click(await screen.findByLabelText("选择 First"));
+  fireEvent.click(screen.getByText("载入更多记录"));
+  fireEvent.click(await screen.findByLabelText("选择 Second"));
+  expect(screen.getByText("已选 2 项")).toBeInTheDocument();
+  await act(async () => { await router.navigate("/away"); });
+  client.removeQueries({ queryKey: ["training-history"] });
+  returning = true;
+  await act(async () => { await router.navigate("/history?layout=list&depth=2"); });
+  expect(await screen.findByLabelText("选择 Second")).toBeChecked();
+  expect(screen.getByText("已选 1 项")).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "归档已选" })).toBeEnabled();
+});
+
+it("clears remembered return anchors on reset and counts all 25 visible tasks in a single stack", async () => {
+  const tasks = Array.from({ length: 26 }, (_, index) => ({
+    id: String(index + 1), name: `Run ${index + 1}`, job: "training", state: "idle", history_group_key: "group",
+  }));
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL) => String(input).endsWith("collections/settings")
+    ? jsonResponse({ collection_order: [], config_group_order: {} })
+    : jsonResponse({ tasks }));
+  const scroll = vi.fn();
+  Object.defineProperty(HTMLElement.prototype, "scrollIntoView", { configurable: true, value: scroll });
+  rememberHistoryTask("layout=stack", "11");
+  resetHistorySelection();
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const router = createMemoryRouter([{ path: "/history", element: <HistoryPage /> }], {
+    initialEntries: ["/history?layout=stack"],
+  });
+  render(<QueryClientProvider client={client}><RouterProvider router={router} /></QueryClientProvider>);
+  fireEvent.click(await screen.findByLabelText("选择 Run 11"));
+  fireEvent.click(screen.getByLabelText("选择 Run 25"));
+  expect(screen.getByText("其中 0 项不在当前展开页")).toBeInTheDocument();
+  await new Promise(requestAnimationFrame);
+  expect(scroll).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByText("下一页任务"));
+  fireEvent.click(await screen.findByLabelText("选择 Run 26"));
+  expect(screen.getByText("已选 3 项")).toBeInTheDocument();
+  expect(screen.getByText("其中 2 项不在当前展开页")).toBeInTheDocument();
 });
 
 it("drops selection across mounted search scopes and does not restore it on browser back", async () => {

@@ -19,7 +19,7 @@ export function HistoryLogs({ taskId, running = false }: { taskId: string; runni
   const [search, setSearch] = useState("");
   const [match, setMatch] = useState<LogMatch | null>(null);
   const [searching, setSearching] = useState(false);
-  const [searchError, setSearchError] = useState("");
+  const [searchError, setSearchError] = useState<{ message: string; direction: string; cursor: number } | null>(null);
   const searchRequest = useRef<AbortController | null>(null);
   const [jumpValue, setJumpValue] = useState("1");
   const [jumpMode, setJumpMode] = useState("line");
@@ -57,33 +57,38 @@ export function HistoryLogs({ taskId, running = false }: { taskId: string; runni
   useEffect(() => { if (follow && total) jump(total - 1, true); }, [total, follow, height]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => () => searchRequest.current?.abort(), []);
 
-  async function find(direction = "forward") {
+  async function find(direction = "forward", retryCursor?: number) {
     if (!search.trim()) return;
     searchRequest.current?.abort();
     const controller = new AbortController();
     searchRequest.current = controller;
     setSearching(true);
-    setSearchError("");
+    setSearchError(null);
+    const visibleTop = Math.max(0, Math.min(total - 1, base + Math.floor(top / ROW_HEIGHT)));
+    const cursor = retryCursor ?? (match?.match_index == null ? visibleTop
+      : match.match_index + (direction === "forward" ? 1 : -1));
     try {
-      const visibleTop = Math.max(0, Math.min(total - 1, base + Math.floor(top / ROW_HEIGHT)));
-      const cursor = match?.match_index == null ? visibleTop
-        : match.match_index + (direction === "forward" ? 1 : -1);
       const result = await searchLogs(taskId, search, cursor, direction, controller.signal);
       if (controller.signal.aborted) return;
       setMatch(result);
       if (result.match_index !== null) jump(result.match_index);
     } catch (error) {
-      if (!controller.signal.aborted) setSearchError((error as Error).message);
+      if (!controller.signal.aborted) setSearchError({ message: (error as Error).message, direction, cursor });
     } finally { if (!controller.signal.aborted) setSearching(false); }
   }
-  const error = metadata.error?.message || pages.error || searchError;
+  const pageError = metadata.error?.message || pages.error;
+  const error = pageError || searchError?.message;
+  function retry() {
+    if (pageError) setRevision((value) => value + 1);
+    else if (searchError) void find(searchError.direction, searchError.cursor);
+  }
   return <section className="history-log-workspace" aria-label="完整训练日志">
     <div className="history-log-toolbar">
       <form className="history-log-search" onSubmit={(event) => { event.preventDefault(); void find(); }}>
         <div className="history-log-search-field">
           <Search size={14} aria-hidden="true" />
           <input aria-label="搜索全部日志" placeholder="搜索全部日志" maxLength={512} value={search} onChange={(event) => {
-            searchRequest.current?.abort(); setSearching(false); setSearch(event.target.value); setMatch(null); setSearchError("");
+            searchRequest.current?.abort(); setSearching(false); setSearch(event.target.value); setMatch(null); setSearchError(null);
           }} />
         </div>
         <button type="submit" title="搜索全部日志" aria-label="执行全局搜索" disabled={!search.trim() || searching}><CornerDownLeft size={14} /></button>
@@ -99,7 +104,7 @@ export function HistoryLogs({ taskId, running = false }: { taskId: string; runni
         <a className="history-log-download" href={`${logUrl(taskId)}/download`} title="下载完整日志" aria-label="下载完整日志"><Download size={14} /></a>
       </div>
     </div>
-    {error && <div className="history-log-error" role="alert">{error}<button type="button" onClick={() => setRevision((value) => value + 1)}>重试</button></div>}
+    {error && <div className="history-log-error" role="alert">{error}<button type="button" onClick={retry}>重试</button></div>}
     <div className="history-log-viewport" ref={viewport} role="log" aria-live="off" tabIndex={0}
       onWheel={() => setFollow(false)} onPointerDown={() => setFollow(false)} onTouchStart={() => setFollow(false)} onKeyDown={(event) => { if (["ArrowUp", "PageUp", "Home"].includes(event.key)) setFollow(false); }}
       onScroll={(event) => {
