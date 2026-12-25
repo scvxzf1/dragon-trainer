@@ -593,13 +593,19 @@ class FrozenBoundaryPipelineStage(PipelineStage):
         return tuple(full)
 
 
+def _valid_frozen_indices(indices: Any) -> bool:
+    return isinstance(indices, (tuple, list)) and all(
+        type(index) is int and index >= 0 for index in indices
+    )
+
+
 def assert_frozen_boundary_agreement(
     stage: FrozenBoundaryPipelineStage,
     *,
     group: Any = None,
     where: str = "pp_stage_build",
 ) -> None:
-    """Fail closed when the two stages disagree about the frozen slots.
+    """Require one stage per rank and matching frozen slots at every boundary.
 
     An asymmetric override does not raise at runtime -- it deadlocks, because one
     side waits for a send the other never issues.  Comparing the keep-lists across
@@ -614,25 +620,49 @@ def assert_frozen_boundary_agreement(
         tuple(int(i) for i in stage.frozen_input_indices),
         tuple(int(i) for i in stage.frozen_output_indices),
     )
-    gathered: list[Any] = [None] * dist.get_world_size(group)
+    world_size = dist.get_world_size(group)
+    gathered: list[Any] = [None] * world_size
     dist.all_gather_object(gathered, payload, group=group)
-    by_stage = {item[0]: (tuple(item[1]), tuple(item[2])) for item in gathered}
-    for index in sorted(by_stage):
-        if index not in by_stage:
+    by_stage = {}
+    for rank, item in enumerate(gathered):
+        if (
+            not isinstance(item, (tuple, list))
+            or len(item) != 3
+            or type(item[0]) is not int
+            or not _valid_frozen_indices(item[1])
+            or not _valid_frozen_indices(item[2])
+        ):
             raise PipelineParallelError(
                 CODE_FROZEN_BOUNDARY_MISMATCH,
-                f"{where}: stage {index} is missing from the gathered topology "
-                f"{sorted(by_stage)}",
+                f"{where}: invalid frozen boundary payload from rank {rank}, "
+                "expected (stage_index, frozen_input_indices, frozen_output_indices)",
             )
+        index, inputs, outputs = item
+        if index in by_stage:
+            raise PipelineParallelError(
+                CODE_FROZEN_BOUNDARY_MISMATCH,
+                f"{where}: duplicate stage {index} in the gathered topology",
+            )
+        by_stage[index] = (tuple(inputs), tuple(outputs))
+
+    expected = set(range(world_size))
+    actual = by_stage.keys()
+    if actual != expected:
+        raise PipelineParallelError(
+            CODE_FROZEN_BOUNDARY_MISMATCH,
+            f"{where}: invalid gathered topology {sorted(actual)} for world_size={world_size} "
+            f"(missing stages {sorted(expected - actual)}, "
+            f"unexpected stages {sorted(actual - expected)})",
+        )
+
+    for index in range(world_size - 1):
         frozen_out = by_stage[index][1]
-        following = by_stage.get(index + 1)
-        if following is None:
-            continue
-        if frozen_out != following[0]:
+        frozen_in = by_stage[index + 1][0]
+        if frozen_out != frozen_in:
             raise PipelineParallelError(
                 CODE_FROZEN_BOUNDARY_MISMATCH,
                 f"{where}: stage {index} drops gradients for outputs {frozen_out} "
-                f"but stage {index + 1} drops them for inputs {following[0]}; a "
+                f"but stage {index + 1} drops them for inputs {frozen_in}; a "
                 "one-sided override deadlocks instead of raising, so this is "
                 "refused at build time",
             )
