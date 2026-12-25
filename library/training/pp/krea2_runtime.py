@@ -12,6 +12,8 @@ from torch import Tensor
 
 from library.models.krea2_raw.pipeline_parallel import make_krea2_pipeline_plan
 from library.models.krea2_raw.pp_stages import (
+    _FIRST_ONLY_SUBMODULES,
+    _LAST_ONLY_SUBMODULES,
     Krea2FirstStage,
     Krea2LastStage,
     enable_block_probes,
@@ -211,6 +213,38 @@ class Krea2StageLayout:
         }
 
 
+class _StageAdapterOwnership:
+    """Share one adapter selection between the optimizer and checkpoint writer.
+
+    Leave the probe stages' network unset so they cannot re-parse nested
+    txtfusion.*_blocks as main blocks or claim every non-block adapter.
+    """
+
+    def __init__(self, *, adapters: tuple, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self._owned_adapters = adapters
+
+    @property
+    def adapter_modules(self) -> tuple:
+        return self._owned_adapters
+
+    def trainable_parameters(self) -> list:
+        owned = {id(p): p for p in super().trainable_parameters()}
+        for module in self.adapter_modules:
+            for param in module.parameters():
+                if param.requires_grad:
+                    owned[id(param)] = param
+        return list(owned.values())
+
+
+class _Krea2FirstStage(_StageAdapterOwnership, Krea2FirstStage):
+    pass
+
+
+class _Krea2LastStage(_StageAdapterOwnership, Krea2LastStage):
+    pass
+
+
 def build_krea2_stage_module(
     model: Any,
     *,
@@ -272,21 +306,42 @@ def build_krea2_stage_module(
         patch=wire.patch,
         latent_hw=(int(wire.latent_shape[3]), int(wire.latent_shape[4])),
         local_freqs=layout.local_freqs,
-        network=network,
+        adapters=() if network is None else tuple(adapter_modules_for_stage(network, layout)),
     )
-    stage_module = Krea2FirstStage(**kwargs) if layout.is_first else Krea2LastStage(**kwargs)
-    return layout, stage_module
+    stage_type = _Krea2FirstStage if layout.is_first else _Krea2LastStage
+    return layout, stage_type(**kwargs)
 
 
 def adapter_modules_for_stage(network: Any, layout: Krea2StageLayout) -> list:
-    """Adapter modules whose ``lora_name`` falls inside this stage's blocks."""
+    """Resolve each adapter by top-level DiT module or global main block id."""
 
     start, stop = layout.block_range
     selected: list = []
     for module in getattr(network, "unet_loras", []) or []:
         name = str(getattr(module, "lora_name", ""))
-        match = re.search(r"(?:^|_)blocks[_.](\d+)[_.]", name)
-        if match is None or start <= int(match.group(1)) < stop:
+        target = name.replace(".", "_").removeprefix("lora_unet_")
+        root = target.partition("_")[0]
+        if root in _FIRST_ONLY_SUBMODULES:
+            owned = layout.is_first
+        elif root in _LAST_ONLY_SUBMODULES:
+            owned = layout.is_last
+        else:
+            match = re.match(r"blocks_([0-9]+)_\w", target)
+            if match is None:
+                raise PipelineParallelError(
+                    CODE_STAGE_CONTRACT,
+                    f"cannot resolve a Krea-2 stage for adapter {name!r}",
+                )
+            index = int(match.group(1))
+            # The contiguous pipeline plan covers [0, num_blocks) exactly.
+            if not 0 <= index < layout.num_blocks:
+                raise PipelineParallelError(
+                    CODE_STAGE_CONTRACT,
+                    f"Krea-2 adapter {name!r} has block index {index} outside "
+                    f"[0, {layout.num_blocks})",
+                )
+            owned = start <= index < stop
+        if owned:
             selected.append(module)
     return selected
 
@@ -383,7 +438,7 @@ class Krea2PpPlugin(PpFamilyPlugin):
             if name != "blocks":
                 child.to(device)
         if network is not None:
-            keep = {id(m) for m in adapter_modules_for_stage(network, layout)}
+            keep = {id(m) for m in stage_module.adapter_modules}
             for lora in getattr(network, "unet_loras", []) or []:
                 if id(lora) not in keep:
                     lora.to("cpu")
