@@ -328,10 +328,7 @@ def process_batch_inner(
         composer = cached_composer[1]
     else:
         composer = build_loss_composer(args, net_for_loss)
-        try:
-            trainer._cached_loss_composer = (composer_sig, composer)
-        except Exception:
-            pass
+        trainer._cached_loss_composer = (composer_sig, composer)
 
     def _build_loss_ctx(aux: dict) -> LossContext:
         return LossContext(
