@@ -372,17 +372,29 @@ def _checkpoint_epoch_state_entries(args: argparse.Namespace) -> list[tuple[int,
     return entries
 
 
-def _read_checkpoint_train_state(state_dir: str) -> dict[str, Any]:
+def _checkpoint_read_failure(path: str, exc: Exception, errors: list[str] | None) -> None:
+    reason = f"{path} ({type(exc).__name__}: {exc})"
+    logger.warning("auto-resume: skipping unreadable checkpoint candidate %s", reason)
+    if errors is not None:
+        errors.append(reason)
+
+
+def _read_checkpoint_train_state(
+    state_dir: str, *, errors: list[str] | None = None
+) -> dict[str, Any]:
     train_state_file = os.path.join(state_dir, "train_state.json")
-    if not os.path.exists(train_state_file):
-        return {}
     try:
         with open(train_state_file, "r", encoding="utf-8") as f:
             data = json.load(f)
-    except Exception as e:  # noqa: BLE001 - bad state means this candidate is skipped
-        logger.info(f"skip checkpoint state because train_state.json is unreadable: {e}")
+        step = data.get("current_step") if isinstance(data, dict) else None
+        if isinstance(step, bool) or not isinstance(step, (int, str)) or int(step) < 0:
+            raise ValueError("expected a non-negative current_step")
+        return data
+    except FileNotFoundError:
         return {}
-    return data if isinstance(data, dict) else {}
+    except (OSError, ValueError) as exc:
+        _checkpoint_read_failure(train_state_file, exc, errors)
+        return {}
 
 
 def _replace_latest_marker(marker: Path, contents: bytes | None) -> None:
@@ -413,36 +425,37 @@ def _write_checkpoint_latest_state_marker(
     rollback.callback(_replace_latest_marker, marker, previous)
 
 
-def _checkpoint_latest_marker_state_dir(args: argparse.Namespace) -> Optional[str]:
+def _checkpoint_latest_marker_state_dir(
+    args: argparse.Namespace, *, errors: list[str] | None = None
+) -> str | None:
     marker_file = get_checkpoint_latest_state_file(args)
-    if not os.path.exists(marker_file):
-        return None
     try:
         with open(marker_file, "r", encoding="utf-8") as f:
             data = json.load(f)
-    except Exception as e:  # noqa: BLE001 - stale marker should not block fresh runs
-        logger.info(f"skip checkpoint marker because it is unreadable: {e}")
-        return None
-    state_dir = str(data.get("state_dir") or "").strip()
-    if not state_dir:
-        return None
-    state_dir = os.path.abspath(state_dir)
-    output_dir = os.path.abspath(args.output_dir)
-    try:
+        state_dir = data.get("state_dir") if isinstance(data, dict) else None
+        if not isinstance(state_dir, str) or not state_dir.strip():
+            raise ValueError("expected a non-empty state_dir in latest marker")
+        state_dir = os.path.abspath(state_dir.strip())
+        output_dir = os.path.abspath(args.output_dir)
         if os.path.commonpath([output_dir, state_dir]) != output_dir:
-            return None
-    except ValueError:
+            raise ValueError("latest marker points outside output_dir")
+        os.stat(state_dir)
+        return state_dir
+    except FileNotFoundError:
         return None
-    return state_dir if os.path.isdir(state_dir) else None
+    except (OSError, ValueError) as exc:
+        _checkpoint_read_failure(marker_file, exc, errors)
+        return None
 
 
-def _checkpoint_state_candidates(args: argparse.Namespace) -> list[tuple[int, float, str]]:
+def _checkpoint_state_candidates(
+    args: argparse.Namespace, *, errors: list[str] | None = None
+) -> list[tuple[int, float, str]]:
     candidates: list[tuple[int, float, str]] = []
-    marker_state_dir = _checkpoint_latest_marker_state_dir(args)
-    legacy_state_dir = get_checkpoint_state_dir(args)
+    marker_state_dir = _checkpoint_latest_marker_state_dir(args, errors=errors)
     state_dirs = [marker_state_dir] if marker_state_dir else []
-    if os.path.isdir(legacy_state_dir):
-        state_dirs.append(legacy_state_dir)
+    # Probe the sidecar directly: isdir/exists can hide permission errors.
+    state_dirs.append(get_checkpoint_state_dir(args))
 
     seen: set[str] = set()
     for state_dir in state_dirs:
@@ -450,14 +463,19 @@ def _checkpoint_state_candidates(args: argparse.Namespace) -> list[tuple[int, fl
         if state_dir in seen:
             continue
         seen.add(state_dir)
-        data = _read_checkpoint_train_state(state_dir)
-        try:
-            step = int(data.get("current_step"))
-        except (TypeError, ValueError):
+        data = _read_checkpoint_train_state(state_dir, errors=errors)
+        if not data:
             continue
+        step = int(data["current_step"])
         try:
             mtime = os.path.getmtime(os.path.join(state_dir, "train_state.json"))
-        except OSError:
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            logger.warning(
+                "auto-resume: cannot read train_state.json mtime in %s, using 0: %s",
+                state_dir, exc,
+            )
             mtime = 0.0
         candidates.append((step, mtime, state_dir))
     candidates.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
@@ -590,20 +608,34 @@ def _recover_checkpoint_state_dirs(state_dir: str, tmp_dir: str, backup_dir: str
     ckpt_proto.recover_state_dirs(state_dir, tmp_dir, backup_dir)
 
 
-def _checkpoint_network_state_compatible(state_dir: str, network: Any) -> bool:
+def _checkpoint_network_state_compatible(
+    state_dir: str, network: Any, *, errors: list[str] | None = None
+) -> bool:
     model_state_file = os.path.join(state_dir, "model.safetensors")
-    if not os.path.exists(model_state_file):
-        logger.info(
-            f"skip auto-resume because checkpoint model state is missing: {model_state_file}"
-        )
-        return False
     try:
-        from safetensors.torch import load_file
-
-        checkpoint_keys = set(load_file(model_state_file, device="cpu").keys())
-    except Exception as e:  # noqa: BLE001 - corrupted state should not block a fresh run
-        logger.info(f"skip auto-resume because checkpoint model state is unreadable: {e}")
+        os.stat(model_state_file)
+    except FileNotFoundError:
         return False
+    except OSError as exc:
+        _checkpoint_read_failure(model_state_file, exc, errors)
+        return False
+
+    # A broken loader installation is not a bad checkpoint.
+    from safetensors import SafetensorError
+    from safetensors.torch import load_file
+
+    try:
+        checkpoint_keys = set(load_file(model_state_file, device="cpu").keys())
+        if not checkpoint_keys:
+            raise ValueError("empty checkpoint model state")
+    except FileNotFoundError:
+        return False
+    except (OSError, ValueError, EOFError, SafetensorError) as exc:
+        _checkpoint_read_failure(model_state_file, exc, errors)
+        return False
+    except RuntimeError as exc:
+        logger.warning("auto-resume: model loader failed for %s: %s", model_state_file, exc)
+        raise
 
     network_keys = set(network.state_dict().keys())
     normalized_network_keys = {
@@ -612,9 +644,6 @@ def _checkpoint_network_state_compatible(state_dir: str, network: Any) -> bool:
     normalized_checkpoint_keys = {
         key.removeprefix("module.") for key in checkpoint_keys
     } | checkpoint_keys
-    if not normalized_checkpoint_keys:
-        logger.info("skip auto-resume because checkpoint model state is empty")
-        return False
     if normalized_checkpoint_keys.issubset(normalized_network_keys):
         return True
 
@@ -1078,29 +1107,47 @@ class CheckpointSaver:
         already set or no checkpoint exists.
 
         When ``network`` is provided, require the resumable checkpoint's
-        ``model.safetensors`` keys to be compatible before resuming.
+        ``model.safetensors`` keys to be compatible before resuming. Try the
+        other candidate on read failure, but never silently restart after one.
         """
         args = self.args
         if not getattr(args, "checkpointing_epochs", None) or args.resume:
             return
-        candidates = _checkpoint_state_candidates(args)
-        if not candidates:
-            return
-        ckpt_step, _, checkpoint_state_dir = candidates[0]
-        if network is not None and not _checkpoint_network_state_compatible(
-            checkpoint_state_dir, network
-        ):
-            return
-        if ckpt_step < args.max_train_steps:
+        errors: list[str] = []
+        candidates = _checkpoint_state_candidates(args, errors=errors)
+        for ckpt_step, _, checkpoint_state_dir in candidates:
+            model_errors: list[str] = []
+            if network is not None and not _checkpoint_network_state_compatible(
+                checkpoint_state_dir, network, errors=model_errors
+            ):
+                if model_errors:
+                    errors.extend(model_errors)
+                    continue
+                # Preserve the existing stop on missing or incompatible weights.
+                break
+            if ckpt_step >= args.max_train_steps:
+                if not errors:
+                    logger.info(
+                        f"checkpoint already reached max_train_steps "
+                        f"({ckpt_step} >= {args.max_train_steps}), starting fresh"
+                    )
+                break
             args.resume = checkpoint_state_dir
             args.skip_until_initial_step = True
-            logger.info(
-                f"auto-resuming from checkpoint at step {ckpt_step}: {checkpoint_state_dir}"
-            )
-        else:
-            logger.info(
-                f"checkpoint already reached max_train_steps "
-                f"({ckpt_step} >= {args.max_train_steps}), starting fresh"
+            if errors:
+                logger.warning(
+                    "auto-resume: using checkpoint at step %s after read failure: %s",
+                    ckpt_step, checkpoint_state_dir,
+                )
+            else:
+                logger.info(
+                    f"auto-resuming from checkpoint at step {ckpt_step}: {checkpoint_state_dir}"
+                )
+            return
+        if errors:
+            raise RuntimeError(
+                "auto-resume: no usable checkpoint, refusing to start fresh after "
+                "read failure: " + "; ".join(errors)
             )
 
     def save(self, ckpt_name: str, network: Any, steps: int, epoch_no: int) -> None:
