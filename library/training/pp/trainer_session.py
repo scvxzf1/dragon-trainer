@@ -32,12 +32,10 @@ Checkpoint semantics:
 from __future__ import annotations
 
 import gc
-import json
 import logging
 import math
 import time
 import os
-from pathlib import Path
 from dataclasses import dataclass
 from typing import Any
 
@@ -45,18 +43,35 @@ import torch
 import torch.distributed as dist
 
 from library.training.pp.errors import (
-    CODE_BACKEND_MULTIBACKEND_REQUIRED,
-    CODE_CHECKPOINT_INCOMPLETE,
     CODE_CONFIG_INVALID,
     CODE_GRAD_SCALER_MISSING,
     CODE_RESUME_NO_WORK,
     CODE_STAGE_CONTRACT,
-    CODE_WORLD_SIZE_MISMATCH,
     PipelineParallelError,
 )
 from library.training.precision_report import notify as precision_notify, observe as precision_observe
 
 logger = logging.getLogger(__name__)
+
+from library.training.pp.bundle_io import (
+    Path as _bundle_path,
+    _bundle_root,
+    _gather_final_adapter_state,
+    _should_skip_pp_bundle,
+    json as _bundle_json,
+    resume_pp_bundle,
+    save_final_lora,
+    save_pp_bundle,
+)
+
+# Keep the historical module attributes available to callers that patch them.
+Path = _bundle_path
+json = _bundle_json
+_bundle_io_compat_exports = (
+    _bundle_root,
+    _should_skip_pp_bundle,
+    _gather_final_adapter_state,
+)
 
 
 @dataclass(frozen=True)
@@ -645,194 +660,6 @@ def pp_train_step(runtime, inputs, counters: PpLoopCounters, *, scheduler=None) 
         flush=True,
     )
     del prediction
-
-
-def _bundle_root(args, run_id: str, step: int):
-    return os.path.join(str(args.output_dir), "pp_runs", f"{run_id}-step{int(step)}")
-
-
-def _should_skip_pp_bundle(root: str, *, allow_existing: bool, group) -> bool:
-    """Agree before any rank returns or enters the checkpoint save protocol."""
-
-    from library.training.pp.checkpoint_artifacts import manifest_path, stage_path
-    from library.training.pp.trainer_resume import trainer_state_path
-
-    distributed = dist.is_available() and dist.is_initialized()
-    world_size = dist.get_world_size(group) if distributed else 2
-    decision = "save"
-    try:
-        if allow_existing and Path(root).exists():
-            # The manifest is published before the per-rank trainer payloads.
-            required = [manifest_path(root)]
-            for rank in range(world_size):
-                required.extend((stage_path(root, rank), trainer_state_path(root, rank)))
-            missing = [path.name for path in required if not path.is_file()]
-            decision = f"missing {', '.join(missing)}" if missing else "skip"
-    except OSError as exc:
-        decision = f"cannot inspect bundle: {exc}"
-
-    decisions = [decision]
-    if distributed:
-        decisions = [None] * world_size
-        dist.all_gather_object(decisions, decision, group=group)
-    if all(item == "skip" for item in decisions):
-        return True
-    if all(item == "save" for item in decisions):
-        return False
-    raise PipelineParallelError(
-        CODE_CHECKPOINT_INCOMPLETE,
-        f"incomplete PP bundle or inconsistent rank views at {root}: {decisions}",
-    )
-
-
-def save_pp_bundle(args, runtime, *, counters: PpLoopCounters, scheduler, run_id: str, accelerator, family: str = "moss_image", allow_existing: bool = True) -> str:
-    """Save the negotiated PP bundle + trainer-level state; never overwrite."""
-
-    from library.training.pp.checkpoint import save_distributed_checkpoint
-    from library.training.pp.trainer_resume import (
-        capture_trainer_payload,
-        save_trainer_resume,
-    )
-
-    root = _bundle_root(args, run_id, counters.global_step)
-    group = getattr(runtime, "process_group", None) or getattr(runtime, "_group", None)
-    # The decision gather synchronizes both stages before rank 0 creates
-    # the new run root (including its parents) in save_distributed_checkpoint.
-    if _should_skip_pp_bundle(root, allow_existing=allow_existing, group=group):
-        logger.info("PP bundle for step %s already exists at %s; skipping", counters.global_step, root)
-        return str(root)
-    result = save_distributed_checkpoint(
-        root, runtime,
-        step=int(counters.global_step),
-        identity=run_identity(run_id, args),
-        group=group,
-    )
-    payload = capture_trainer_payload(
-        rank=runtime.layout.stage_index,
-        run_id=run_id,
-        family=family,
-        global_step=counters.global_step,
-        effective_step=counters.effective_step,
-        epoch=counters.epoch,
-        batch_index=counters.batch_index,
-        lr_scheduler=scheduler,
-        seed=getattr(args, "seed", None),
-    )
-    save_trainer_resume(root, rank=runtime.layout.stage_index, payload=payload, group=group)
-    # Every rank must have its stage file and trainer payload on disk before the
-    # completeness check / LATEST.json pointer makes the bundle look finished.
-    if dist.is_available() and dist.is_initialized():
-        dist.barrier(group=group)
-    if accelerator.is_main_process:
-        pointer = os.path.join(str(args.output_dir), "pp_runs", "LATEST.json")
-        with open(pointer, "w", encoding="utf-8") as handle:
-            json.dump({"run_id": run_id, "root": str(result.root), "step": int(result.step)}, handle)
-        logger.info("PP bundle saved: %s (step %s)", result.root, result.step)
-    return str(result.root)
-
-
-def resume_pp_bundle(args, runtime, *, scheduler, run_id: str, group=None, family: str = "moss_image"):
-    """Restore the full PP bundle or warm-start from its adapter weights."""
-
-    from library.training.pp.checkpoint import (
-        apply_distributed_checkpoint,
-        load_distributed_checkpoint,
-        prepare_distributed_checkpoint,
-    )
-    from library.training.pp.trainer_resume import (
-        apply_trainer_resume,
-        read_trainer_resume,
-        require_exact_resume_or_opt_in,
-        require_new_warm_start_outputs,
-    )
-
-    root = str(args.resume)
-    mode = require_exact_resume_or_opt_in(root, args, family=family, group=group)
-    if mode == "weights_only":
-        require_new_warm_start_outputs(args, run_id, group=group)
-        state = load_distributed_checkpoint(root, runtime, group=group, weights_only=True)
-        return mode, state, None
-
-    identity = run_identity(run_id, args)
-    state = prepare_distributed_checkpoint(root, runtime, identity=identity, group=group)
-    payload = read_trainer_resume(
-        root,
-        rank=runtime.layout.stage_index,
-        run_id=run_id,
-        family=family,
-        expected_step=int(state.step),
-        expected_seed=args.seed,
-        group=group,
-    )
-    apply_distributed_checkpoint(state, runtime, group=group)
-    apply_trainer_resume(payload, lr_scheduler=scheduler, group=group)
-    return mode, state, payload
-
-
-def _gather_final_adapter_state(runtime) -> dict[str, dict]:
-    """Gather every stage's adapter state onto this rank (CPU tensors)."""
-
-    import torch.distributed as dist
-
-    from library.training.pp.checkpoint_state import stage_adapter_state
-
-    local = stage_adapter_state(runtime.stage_module)
-    if not _distributed():
-        return local
-    gathered: list = [None] * dist.get_world_size()
-    dist.all_gather_object(gathered, local)
-    merged: dict[str, dict] = {}
-    for entry in gathered:
-        for name, state in (entry or {}).items():
-            if name in merged:
-                raise PipelineParallelError(
-                    "pp_checkpoint_state_mismatch",
-                    f"adapter {name!r} is claimed by two stages; the full LoRA "
-                    "output cannot be assembled unambiguously",
-                )
-            merged[name] = state
-    return merged
-
-
-def save_final_lora(trainer, args, runtime, handoff, counters, metadata, minimum_metadata, *, warm_start: bool = False) -> str:
-    """Write the ordinary-format LoRA output (rank 0) from gathered states."""
-
-    from library.training.checkpoints import CheckpointSaver, get_last_ckpt_name
-
-    saver = CheckpointSaver(
-        args=args,
-        accelerator=handoff.accelerator,
-        save_dtype=handoff.save_dtype,
-        metadata=metadata,
-        minimum_metadata=minimum_metadata,
-        get_sai_model_spec_fn=trainer.get_sai_model_spec,
-        current_epoch=counters.epoch,
-        current_step=counters.effective_step,
-        progress_sink=None,
-    )
-    network = handoff.network
-    unwrapped = handoff.accelerator.unwrap_model(network)
-    module_by_name = {lora.lora_name: lora for lora in unwrapped.unet_loras}
-    for name, state in _gather_final_adapter_state(runtime).items():
-        module = module_by_name.get(name)
-        if module is None:
-            raise PipelineParallelError(
-                "pp_checkpoint_state_mismatch",
-                f"gathered adapter {name!r} has no module on rank 0's network",
-            )
-        module.load_state_dict(
-            {key: value.float() for key, value in state.items()}, strict=True
-        )
-    output = os.path.join(args.output_dir, get_last_ckpt_name(args, "." + args.save_model_as))
-    if warm_start:
-        from library.training.pp.trainer_resume import save_warm_start_lora
-
-        save_warm_start_lora(
-            saver, Path(output), network, steps=counters.effective_step, epoch=counters.epoch + 1
-        )
-    else:
-        saver.save_final(network, counters.effective_step, counters.epoch + 1)
-    return output
 
 
 __all__ = [

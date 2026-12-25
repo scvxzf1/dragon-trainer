@@ -105,7 +105,8 @@ def read_config_file_config(config_file: str) -> dict[str, Any] | None:
 def toml_dumps_sorted(data: dict[str, Any]) -> str:
     try:
         return toml.dumps({key: data[key] for key in sorted(data)})
-    except Exception:
+    except (TypeError, ValueError) as exc:
+        LOGGER.warning("Training config TOML serialization failed fallback=json error=%s", type(exc).__name__)
         return json.dumps(data, ensure_ascii=False, indent=2)
 
 

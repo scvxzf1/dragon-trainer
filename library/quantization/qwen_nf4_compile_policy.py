@@ -1,6 +1,7 @@
 """Torch-free, fail-closed contract for the opt-in Qwen NF4 experiment."""
 from collections.abc import Mapping
 
+from library.env import normalize_model_family
 from library.models.family_registry import MODEL_FAMILY_REGISTRY
 
 
@@ -23,9 +24,12 @@ def qwen_nf4_compile_experiment_errors(family, args, *, policy=None):
     values = dict(args) if isinstance(args, Mapping) else vars(args).copy()
     if values.get("qwen_nf4_compile_experiment") is not True:
         return []
-    spec = MODEL_FAMILY_REGISTRY.get(family)
-    if spec is None:
+    # Keep the preflight error-list contract for explicit blanks and unknowns.
+    try:
+        family = normalize_model_family(family)
+    except ValueError:
         return [f"unknown model_family={family!r}"]
+    spec = MODEL_FAMILY_REGISTRY[family]
     from .policy import AQLORA_POLICY
     if policy == AQLORA_POLICY or values.get("mixed_nf4_policy") == AQLORA_POLICY:
         return ["mixed_nf4_policy!=aqlora-nf4-v1 (Qwen compile experiment requires all-linear NF4)"]

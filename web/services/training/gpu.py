@@ -466,13 +466,10 @@ def _query_nvidia_smi(fields: str, *, runner: NvidiaSmiRunner | None = None) -> 
         f"--query-gpu={fields}",
         "--format=csv,noheader,nounits",
     ]
-    if runner is not None:
-        try:
-            output = runner(command)
-        except Exception:  # noqa: BLE001 - probe failures degrade to "unknown"
-            return None
-        return None if output is None else str(output)
     try:
+        if runner is not None:
+            output = runner(command)
+            return None if output is None else str(output)
         proc = subprocess.run(
             command,
             capture_output=True,
@@ -480,7 +477,8 @@ def _query_nvidia_smi(fields: str, *, runner: NvidiaSmiRunner | None = None) -> 
             timeout=5,
             check=False,
         )
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, subprocess.SubprocessError, UnicodeDecodeError) as exc:
+        logger.debug("nvidia-smi query failed fields=%s error=%s", fields, type(exc).__name__)
         return None
     if proc.returncode != 0:
         return None

@@ -576,6 +576,7 @@ describe("training config form domain", () => {
 
   it("preserves compile child values and patches only explicit parent changes", () => {
     const source = {
+      model_family: "anima",
       torch_compile: false,
       compile_block_scope: "resident",
       compile_dynamic_seq: false,

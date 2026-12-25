@@ -5,6 +5,8 @@ from __future__ import annotations
 from pathlib import Path
 import shutil
 
+from library.env import normalize_model_family
+from library.models.family_registry import get_model_family_spec
 from library.models.qwen_image_2_1.cache_policy import validate_cache_policy
 
 
@@ -23,11 +25,19 @@ def snapshot_edit_captions(source: str, resized: str, extension: str) -> None:
 
 
 def uses_qwen_edit(family: str, overrides: dict) -> bool:
-    if family != "qwen_image_2_1":
+    spec = get_model_family_spec(normalize_model_family(family, source="preprocess model_family"))
+    # Only Qwen's paired-reference runner owns this dataset layout. Another
+    # family's Edit support must never dispatch to the Qwen cache writer.
+    if (
+        spec.name != "qwen_image_2_1"
+        or "edit" not in spec.supported_tasks
+        or spec.training_task_key is None
+    ):
         return False
+    explicit_edit = str(overrides.get(spec.training_task_key) or "").strip().lower() == "edit"
     config_path = overrides.get("dataset_config")
     if not config_path:
-        if str(overrides.get("qwen_image_2_1_task") or "").strip().lower() == "edit":
+        if explicit_edit:
             raise ValueError("Qwen Image 2.1 Edit preprocessing requires dataset_config")
         return False
     from library.config.loader import load_user_config
@@ -37,7 +47,6 @@ def uses_qwen_edit(family: str, overrides: dict) -> bool:
         for dataset in config.get("datasets", [])
         for subset in dataset.get("subsets", [])
     ]
-    explicit_edit = str(overrides.get("qwen_image_2_1_task") or "").strip().lower() == "edit"
     if (explicit_edit or any(references)) and (not references or not all(references)):
         raise ValueError("Qwen Image 2.1 Edit preprocessing requires reference_image_dir in every subset")
     return any(references)

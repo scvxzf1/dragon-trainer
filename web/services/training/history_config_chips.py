@@ -7,6 +7,7 @@ preprocess precision, and block-swap transfer dtype.
 
 from __future__ import annotations
 
+import logging
 import tomllib
 from pathlib import Path
 from typing import Any
@@ -15,6 +16,8 @@ from library.training.pp.errors import PipelineParallelError
 from web.services.training.distributed import effective_distributed_mode
 from web.services.training.extra_args import merge_training_extra_args
 from web.services.training.history_cache import file_stat_sig, get_cached_config_chips, set_cached_config_chips
+
+logger = logging.getLogger(__name__)
 
 _KNOWN_VARIANTS = frozenset(
     {
@@ -49,11 +52,12 @@ _EMPTY = {
 
 def history_config_chips_for_task_dir(
     task_dir: Path, *, variant: str = "", legacy_command: list[str] | None = None,
+    metadata_family: str = "",
 ) -> dict[str, str]:
     snapshot = Path(task_dir) / "config.snapshot.toml"
     sig = file_stat_sig(snapshot)
     if sig is None:
-        return dict(_EMPTY)
+        return {**_EMPTY, "model_family": metadata_family}
     command_key = tuple(legacy_command) if legacy_command is not None else None
     cache_key = (str(snapshot), sig, str(variant or ""), command_key)
     cached = get_cached_config_chips(cache_key)
@@ -61,8 +65,12 @@ def history_config_chips_for_task_dir(
         return cached
     try:
         text = snapshot.read_text(encoding="utf-8")
-    except OSError:
-        return dict(_EMPTY)
+    except OSError as exc:
+        logger.debug("History snapshot read failed fallback=metadata error=%s", type(exc).__name__)
+        text = ""
+    # Preserve metadata only when there is no snapshot text to interpret.
+    if not text.strip():
+        return {**_EMPTY, "model_family": metadata_family}
     result = history_config_chips_from_snapshot_text(text, variant=variant, legacy_command=legacy_command)
     set_cached_config_chips(cache_key, result)
     return dict(result)
@@ -76,13 +84,18 @@ def history_config_chips_from_snapshot_text(
         return dict(_EMPTY)
     try:
         data = tomllib.loads(raw)
-    except Exception:
+    except tomllib.TOMLDecodeError as exc:
+        logger.debug("History snapshot parse failed fallback=defaults error=%s", type(exc).__name__)
+        data = None
+    if isinstance(data, dict):
+        flat = _flatten_toml_dict(data)
+        family = _infer_model_family(flat)
+    else:
         data = {}
-    if not isinstance(data, dict):
-        data = {}
-    flat = _flatten_toml_dict(data)
+        flat = {}
+        family = ""
     return {
-        "model_family": _infer_model_family(flat),
+        "model_family": family,
         "training_variant": _infer_training_variant(flat, raw, variant=variant),
         "preprocess_precision": _norm_precision(flat.get("preprocess_precision_preference")),
         "block_swap_precision": _norm_precision(flat.get("block_swap_transfer_dtype")),
@@ -111,7 +124,7 @@ def _flatten_toml_dict(data: dict[str, Any]) -> dict[str, Any]:
     """Root keys win; also merge one-level tables so sectioned snapshots still work."""
     out: dict[str, Any] = {}
     for key, value in data.items():
-        if isinstance(value, dict):
+        if isinstance(value, dict) and key != "model_family":
             for nested_key, nested_val in value.items():
                 out.setdefault(str(nested_key), nested_val)
         else:
@@ -136,10 +149,8 @@ def _infer_model_family(flat: dict[str, Any]) -> str:
     """Resolve the same canonical family values used by the model config UI."""
     from library.models.family_registry import normalize_registered_family
 
-    raw_family = flat.get("model_family")
-    value = "anima" if raw_family is None else str(raw_family).strip().lower()
     try:
-        return normalize_registered_family(value)
+        return normalize_registered_family(flat.get("model_family", "anima"))
     except ValueError:
         return ""
 

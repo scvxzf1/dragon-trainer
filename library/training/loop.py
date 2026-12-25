@@ -37,14 +37,14 @@ from library.training.finite_checks import (
     debug_finite_enabled,
 )
 from library.training.scaler_ownership import (
-    GradFiniteness,
-    inspect_grad_ownership,
+    GradFiniteness,  # noqa: F401 - loop compatibility seam
+    inspect_grad_ownership,  # noqa: F401 - loop compatibility seam
+    log_scaler_owned_overflow,  # noqa: F401 - loop compatibility seam
+    log_skipped_step,  # noqa: F401 - loop compatibility seam
     scaler_present,
-    log_scaler_owned_overflow,
-    log_skipped_step,
 )
 from library.training.gradient_sync import synchronize_optimizer_gradients
-from library.training.method_adapter import MethodAdapter
+from library.training.method_adapter import MethodAdapter  # noqa: F401 - loop compatibility seam
 
 from library.training.stage_schedule import (
     active_subset_indices_for_step,
@@ -68,10 +68,8 @@ from library.training.validation_pacing import epoch_validation_due, step_valida
 from library.training.adaptive_personalization import metrics as personalization_metrics  # noqa: F401 - loop compatibility seam
 from library.training.adaptive_runtime.training_runtime import notify as adaptive_notify
 from library.training.adaptive_runtime.resume_runtime import startup_log
-from library.training.sample_preview_common import should_sample
+from library.training.sample_preview_common import should_sample  # noqa: F401 - loop compatibility seam
 from library.training.precision_report import observe as precision_observe
-
-logger = logging.getLogger(__name__)
 
 from library.training.loop_reporting import (
     _cuda_memory_logs,  # noqa: F401 - public loop re-export
@@ -82,133 +80,29 @@ from library.training.loop_reporting import (
     _run_epoch_validation,  # noqa: F401 - public loop re-export
 )
 
+from library.training.loop_controls import (
+    _async_gradient_sync_for_step,
+    _commit_step_boundary,
+    _gradient_flow_probe_for_step,
+    _guard_nonfinite_grads,
+    _maybe_auto_block_swap,  # noqa: F401 - public loop re-export
+    _maybe_scale_norm,
+    _memory_probe_for_step,
+    _median_positive_finite,  # noqa: F401 - public loop re-export
+    _peak_probe_for_step,
+    _profiler_step_begin,
+    _profiler_step_end as _profiler_step_end_control,
+    _probe_exception_fields,
+    _probe_step,
+    _recent_step_seconds,  # noqa: F401 - public loop re-export
+    _record_recent_step_seconds,
+    _run_sample_with_probe,
+    _sample_at_step,
+    _sample_probe_snapshot,  # noqa: F401 - public loop re-export
+    _step_lr_scheduler,  # noqa: F401 - public loop re-export
+)
 
-def _memory_probe_for_step(trainer, state) -> Any | None:
-    probe = getattr(trainer, "memory_probe", None)
-    if probe is None:
-        return None
-    if not probe.should_record_step(state.global_step):
-        return None
-    return probe
-
-
-def _async_gradient_sync_for_step(trainer, state):
-    """Return the hook-based synchronizer when no adapter adds post-backward grads."""
-    synchronizer = getattr(
-        state.accelerator.unwrap_model(state.network),
-        "_anima_async_gradient_sync",
-        None,
-    )
-    if synchronizer is None or not state.accelerator.sync_gradients:
-        return None
-    if any(
-        type(adapter).after_backward is not MethodAdapter.after_backward
-        for adapter in getattr(trainer, "_adapters", ())
-    ):
-        return None
-    return synchronizer
-
-
-def _peak_probe_for_step(trainer, state) -> Any | None:
-    probe = getattr(trainer, "peak_probe", None)
-    if probe is None:
-        return None
-    if not probe.should_record_step(state.global_step):
-        return None
-    return probe
-
-
-def _gradient_flow_probe_for_step(trainer, state) -> Any | None:
-    probe = getattr(trainer, "gradient_flow_probe", None)
-    if probe is None or not state.accelerator.sync_gradients:
-        return None
-    next_step = state.global_step + 1
-    if not probe.should_record_step(
-        next_step, max_train_steps=state.args.max_train_steps
-    ):
-        return None
-    return probe
-
-
-def _probe_exception_fields(exc: BaseException) -> dict[str, Any]:
-    message = str(exc)
-    return {
-        "exception_type": type(exc).__name__,
-        "exception_message": message[:1000],
-        "is_cuda_oom": "out of memory" in message.lower(),
-    }
-
-
-def _probe_step(probe, state, label: str, **fields: Any) -> None:
-    if probe is None:
-        return
-    probe.snapshot(
-        label,
-        device=state.accelerator.device,
-        step=state.global_step,
-        phase="train",
-        sync_gradients=state.accelerator.sync_gradients,
-        **fields,
-    )
-
-
-def _sample_probe_snapshot(
-    trainer,
-    accelerator,
-    args,
-    epoch,
-    steps: int,
-    label: str,
-    **fields: Any,
-) -> bool:
-    """Record a sampling boundary without changing the sampling path."""
-    probe = getattr(trainer, "memory_probe", None)
-    if probe is None:
-        return False
-    try:
-        scheduled = should_sample(args, epoch, steps)
-    except AttributeError:
-        scheduled = False
-    if not scheduled:
-        return False
-    if not probe.should_record_step(steps):
-        return False
-    probe.snapshot(
-        label,
-        device=accelerator.device,
-        step=steps,
-        phase="sample",
-        sample_epoch=epoch,
-        **fields,
-    )
-    return True
-
-
-def _run_sample_with_probe(trainer, accelerator, args, epoch, steps: int, callback) -> None:
-    probed = _sample_probe_snapshot(
-        trainer, accelerator, args, epoch, steps, "sample_before"
-    )
-    try:
-        callback()
-    except Exception as exc:
-        if probed:
-            _sample_probe_snapshot(
-                trainer,
-                accelerator,
-                args,
-                epoch,
-                steps,
-                "sample_exception",
-                exception_type=type(exc).__name__,
-                exception_message=str(exc)[:1000],
-                is_cuda_oom="out of memory" in str(exc).lower(),
-            )
-        raise
-    else:
-        if probed:
-            _sample_probe_snapshot(
-                trainer, accelerator, args, epoch, steps, "sample_after"
-            )
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -341,62 +235,6 @@ def loader_cursor_payload(state: "LoopState") -> Optional[dict]:
         rank=int(getattr(state.accelerator, "process_index", 0) or 0),
         batches_per_epoch=int(state.batches_per_epoch),
     )
-
-
-def _median_positive_finite(values: deque[float]) -> float | None:
-    finite = sorted(value for value in values if math.isfinite(value) and value > 0)
-    if not finite:
-        return None
-    mid = len(finite) // 2
-    if len(finite) % 2:
-        return finite[mid]
-    return (finite[mid - 1] + finite[mid]) / 2
-
-
-def _record_recent_step_seconds(
-    state: LoopState, step: int, now: float | None = None, *, record: bool = True
-) -> None:
-    """Track seconds-per-step over the last few boundaries.
-
-    ``record=False`` advances the timestamp baseline without appending a sample.
-    A skipped update moves no weights, so its wall time is not a sample of the
-    workload the block-swap policy is trying to measure; skipping the sample keeps
-    ``_recent_step_seconds`` (and therefore ``block_swap_auto`` promotion) free of
-    overflow-driven spikes.
-    """
-    current_step = int(step)
-    current_ts = time.monotonic() if now is None else float(now)
-    if current_step <= 0 or not math.isfinite(current_ts):
-        return
-
-    if not record:
-        state.recent_step_rate_last = (current_ts, current_step)
-        return
-
-    last = state.recent_step_rate_last
-    if last is None:
-        state.recent_step_rate_last = (current_ts, current_step)
-        return
-
-    last_ts, last_step = last
-    if current_step == last_step:
-        return
-    if current_step < last_step or current_ts <= last_ts:
-        state.recent_step_seconds.clear()
-        state.recent_step_rate_last = (current_ts, current_step)
-        return
-
-    step_delta = current_step - last_step
-    seconds_per_step = (current_ts - last_ts) / step_delta
-    if math.isfinite(seconds_per_step) and seconds_per_step > 0:
-        state.recent_step_seconds.append(seconds_per_step)
-    state.recent_step_rate_last = (current_ts, current_step)
-
-
-def _recent_step_seconds(state: LoopState) -> float | None:
-    return _median_positive_finite(state.recent_step_seconds)
-
-
 def build_loop_state(
     trainer,
     *,
@@ -1075,61 +913,6 @@ def _run_epoch_steps(trainer, state: LoopState, epoch: int) -> None:
             return
 
 
-def _guard_nonfinite_grads(
-    accelerator, state: LoopState, network, args
-) -> Optional[GradFiniteness]:
-    """Decide what a non-finite gradient means for this step (findings D1/D2).
-
-    * a ``GradScaler`` owns fp16 overflow: never abort the run, only report it
-      when the debug checks are on (D1 — the old unconditional raise was a false
-      positive);
-    * without a scaler nothing else protects the step, so the update is skipped
-      instead of pushing NaN weights through ``optimizer.step`` (D2).
-
-    Scanning only happens at optimizer boundaries, or on every microstep when the
-    debug checks are enabled (their previous cadence).
-    """
-    debug = debug_finite_enabled(args)
-    # Only the optimizer boundary is judgeable: mid-window gradients are still
-    # accumulating and a transient overflow there must not abort or skip a step.
-    if not accelerator.sync_gradients and not debug:
-        return None
-    # With a scaler the decision is always "let the scaler own it", so scanning
-    # would be pure overhead unless the debug checks asked for the detail.
-    if not debug and scaler_present(accelerator):
-        return None
-    finiteness = inspect_grad_ownership(
-        accelerator, accelerator.unwrap_model(network)
-    )
-    if not finiteness.bad:
-        return finiteness
-    if finiteness.scaler_owned:
-        if debug:
-            log_scaler_owned_overflow(finiteness)
-        return finiteness
-    if not accelerator.sync_gradients:
-        return None
-    log_skipped_step(finiteness)
-    state.nonfinite_grad_skips += 1
-    return finiteness
-
-
-def _commit_step_boundary(trainer, state: LoopState, loss: torch.Tensor) -> None:
-    """Boundary side effects that may only run once a window is **committed**.
-
-    E3: a window that fails (non-finite loss, scaler skip, or D2 guard drop) is
-    replayed before any of this runs, so a failed attempt can never advance the
-    LR scheduler, the adaptive runtime or the precision counters.
-    """
-    _step_lr_scheduler(state, loss)
-    adaptive_notify(trainer, "after_optimizer", state)
-    skipped = bool(getattr(state, "update_skipped", False))
-    precision_observe("optimizer", state)
-    precision_observe("optimizer", state, after=True, skipped=skipped)
-    state.optimizer.zero_grad(set_to_none=True)
-    _maybe_auto_block_swap(state)
-
-
 def _run_step(trainer, state: LoopState, batch) -> torch.Tensor:
     """Run one micro-batch and, at an optimizer boundary, commit its side effects.
 
@@ -1565,87 +1348,8 @@ def _run_microbatch(
     return loss.detach()
 
 
-def _maybe_auto_block_swap(state: LoopState) -> None:
-    """Promote swapped blocks to resident once, at an optimizer boundary.
-
-    Performance-only feature: the promotion runs with cleared gradients and no live
-    graph, so the offloader can migrate residency transactionally. Any failure is
-    logged and training continues with the manual blocks_to_swap.
-
-    The decision needs a measured step time, because the promotion stops once the
-    projected DMA time is already hidden behind compute. When no measurement exists
-    yet (the first boundary has no previous timestamp), the call waits one more
-    boundary instead of promoting blind.
-    """
-    if not getattr(state.args, "block_swap_auto", False):
-        return
-    if getattr(state, "_block_swap_auto_done", False):
-        return
-    now = time.perf_counter()
-    previous = getattr(state, "_block_swap_auto_boundary_at", None)
-    state._block_swap_auto_boundary_at = now
-    step_ms = None
-    recent = _recent_step_seconds(state)
-    if recent:
-        step_ms = float(recent) * 1000.0
-    elif previous is not None:
-        step_ms = (now - previous) * 1000.0
-    if step_ms is None or step_ms <= 0:
-        logger.info(
-            "block_swap_auto: waiting one optimizer boundary for a measured step time"
-        )
-        return
-    state._block_swap_auto_done = True
-    try:
-        from library.runtime.block_swap_auto import maybe_promote
-
-        state._block_swap_auto_plan = maybe_promote(
-            getattr(state, "unet", None),
-            margin_mib=getattr(state.args, "block_swap_vram_margin_mib", None),
-            step_ms=step_ms,
-            dma_ratio_floor=getattr(state.args, "block_swap_auto_stop_ratio", 0.0) or None,
-        )
-    except Exception as exc:  # noqa: BLE001 - a perf feature must not fail a run
-        logger.warning("block_swap_auto promotion failed: %s", exc)
-
-
-def _step_lr_scheduler(state: LoopState, loss: torch.Tensor) -> None:
-    scheduler = state.lr_scheduler
-    inner_scheduler = getattr(scheduler, "scheduler", scheduler)
-    if (
-        getattr(inner_scheduler, "is_loss_aware_lr_scheduler", False)
-        and state.accelerator.sync_gradients
-    ):
-        reduced_loss = state.accelerator.reduce(loss.detach(), reduction="mean")
-        step_loss = float(reduced_loss.float().item())
-        if hasattr(inner_scheduler, "set_step_loss"):
-            inner_scheduler.set_step_loss(step_loss)
-            try:
-                scheduler.step()
-            finally:
-                if hasattr(inner_scheduler, "clear_step_loss"):
-                    inner_scheduler.clear_step_loss()
-            return
-        scheduler.step(loss=step_loss)
-        return
-    scheduler.step()
-
-
-def _profiler_step_begin(state: LoopState) -> None:
-    if (
-        state.profile_range
-        and state.global_step == state.profile_range[0]
-        and not state.profile_started
-    ):
-        state.accelerator.print(f"\n[profiler] starting at step {state.global_step}")
-        torch.cuda.synchronize()
-        torch.cuda.profiler.start()
-        state.profile_started = True
-
-    if state.profile_started:
-        torch.cuda.nvtx.range_push(f"step={state.global_step}")
-
-
+# Source compatibility body for tests that execute this function from the loop
+# AST. The runtime symbol is rebound below to the extracted implementation.
 def _profiler_step_end(state: LoopState) -> None:
     if state.profile_started:
         torch.cuda.nvtx.range_pop()  # close per-step NVTX range
@@ -1675,40 +1379,4 @@ def _profiler_step_end(state: LoopState) -> None:
         os._exit(0)
 
 
-def _maybe_scale_norm(state: LoopState):
-    args = state.args
-    if args.scale_weight_norms:
-        keys_scaled, mean_norm, maximum_norm = state.accelerator.unwrap_model(
-            state.network
-        ).apply_max_norm_regularization(
-            args.scale_weight_norms, state.accelerator.device
-        )
-        max_mean_logs = {
-            "Keys Scaled": keys_scaled,
-            "Average key norm": mean_norm,
-        }
-        return keys_scaled, mean_norm, maximum_norm, max_mean_logs
-    return None, None, None, {}
-
-
-def _sample_at_step(trainer, state: LoopState) -> None:
-    state.optimizer_eval_fn()
-    _run_sample_with_probe(
-        trainer,
-        state.accelerator,
-        state.args,
-        None,
-        state.global_step,
-        lambda: trainer.sample_images(
-            state.accelerator,
-            state.args,
-            None,
-            state.global_step,
-            state.accelerator.device,
-            state.vae,
-            state.tokenizers,
-            state.text_encoder,
-            state.unet,
-            network=state.network,
-        ),
-    )
+_profiler_step_end = _profiler_step_end_control

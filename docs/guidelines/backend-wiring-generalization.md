@@ -28,7 +28,9 @@
 
 - [ ] 注册规范名、别名、任务和各操作的支持范围，区分可配置与可运行。对照 [TopologyCapabilitySpec](../../library/models/capability_specs.py) 核对主干容器、默认与合法深度、交换上限，分别确认 `supports_adaptive_swap_capacity`、`supports_auto_swap_ram_preference` 和 `supports_dynamic_auto_swap`。
 - [ ] 核对拓扑中的 `supports_energy_eq`、`has_vendored_channel_stats` 和 `energy_eq_requires_target_containers`，确认本族校准来源与目标容器要求。按混合 NF4 文件策略核对 `supports_selective_nf4_policy` 和 `supports_all_linear_nf4`。
+- [ ] 在 [quant_checks.py](../../library/training/compat/quant_checks.py) 核对 QTIP 训练预检读取的 `quantization.supports_qtip_runtime`。[Qwen NF4 编译实验](../../library/quantization/qwen_nf4_compile_policy.py) 同时要求 `quantization.mixed_nf4_compile_risk` 和 `topology.supports_all_linear_nf4`，仍限 `qwen_image_2_1`。
 - [ ] 对照 [TextCacheSpec](../../library/models/family_registry.py) 核对 `suffix`、`schema`、`hidden_width`、`quantization_variants`、`supports_pe_cache` 与 `supports_uncond_te`，确认缓存命名和审计能识别同一批产物。
+- [ ] 核对文本缓存命令的分派。[preprocess.py](../../scripts/tasks/preprocess.py) 保留任务入口和 `_preprocess_family_policy`，[preprocess_te.py](../../scripts/tasks/preprocess_te.py) 的 `_run_preprocess_te` 读取 `cache` 插件的 `text_preprocess_spec`，选择通用命令或族专用的 `special_te_runner`。
 - [ ] 注册插件，补齐分派表。核对 `training` 的三个可调用方法 `load_text_encoder()`、`load_vae()`、`default_lora_target_kwargs()`。逐项验证预处理、模型加载、训练、预览与独立推理的可用路径和拒绝路径。
 - [ ] 检查缓存写入与重读、文本 padding、单样本维数、跨族缓存和权重拒绝。新增权重签名时测试主干与辅助层同号、稀疏层和越界层。
 - [ ] 在 [component_preflight.py](../../web/services/config/component_preflight.py) 补齐 `MODEL_COMPONENT_PREFLIGHT_SPECS`。对照 CLI、WebUI 预检和运行时，检查任务、精度、量化、编译、交换与 PP 的组合。
@@ -41,3 +43,80 @@
 - [ ] 验证构造、可训练参数与优化器分组、前向及损失、验证与预览。检查关闭方法时的基线和启用时的实际梯度。
 - [ ] 验证权重保存加载往返、元数据、继续训练与恢复。明确推理和 merge 能力，对不支持的路径补拒绝用例。
 - [ ] 参考 `tests/test_network_registry.py` 验证选择优先级、冲突和权重往返。更新[方法索引](../methods/README.md)或[实验索引](../experimental/README.md)。若影响 ComfyUI 节点，运行或注明待运行 `python tasks.py vendor-sync`，禁止手改 `_vendor/`。
+
+## R32 拆分后的回归检查
+
+重导出可以保留原来的导入路径。要拦截函数内部的调用，补丁须打在调用时查找名称的模块上。以下四例可在仓库根目录用 `python -m pytest --doctest-glob=backend-wiring-generalization.md docs/guidelines/backend-wiring-generalization.md -q` 一起执行。
+
+**显式指定模型族时不读取默认值。** 文本预处理须在备份前拒绝空字符串、空白或未知名称，并保留异常链。生图请求中的同类输入应直接报错，即使全局设置有效。
+
+```pycon
+>>> import pytest
+>>> from unittest.mock import Mock, patch
+>>> from library.models.family_registry import ModelFamilyHandlerError
+>>> from scripts.tasks import preprocess
+>>> from web.services import image_test_service as service
+>>> for family in ("", "\u3000", "unknown_family"):
+...     cfg = {"model_family": family}
+...     with patch.object(preprocess, "_path_overrides_value", return_value=cfg), \
+...          patch.object(preprocess, "_run_caption_backup", side_effect=AssertionError):
+...         with pytest.raises(ModelFamilyHandlerError, match="preprocess model_family") as err:
+...             preprocess._run_preprocess_te({}, [])
+...         assert isinstance(err.value.__cause__, ValueError)
+...     with patch.object(service.settings_service, "get_global_settings", return_value={"model_family": "anima"}) as settings:
+...         with pytest.raises(ValueError, match="image-test config[.]model_family"):
+...             service._resolve_image_test_model_family(cfg)
+...         settings.assert_not_called()
+
+```
+
+**恢复规划。** 用同一个恢复步数对比普通加载器和分阶段加载器。只有前者应调用 `resume_skip_plan` 计算跳批数。
+
+```pycon
+>>> from types import SimpleNamespace as NS
+>>> from library.training import checkpoints, checkpoint_resume
+>>> args = NS(initial_epoch=None, initial_step=4, gradient_accumulation_steps=2,
+...           resume=None, skip_until_initial_step=True, max_train_steps=12)
+>>> with patch.object(checkpoint_resume, "resume_skip_plan", wraps=checkpoints.resume_skip_plan) as skip:
+...     normal = checkpoints.plan_resume_start(args, steps_from_state=None, batches_per_epoch=5, num_processes=2)
+...     staged = checkpoints.plan_resume_start(args, steps_from_state=None, batches_per_epoch=5, num_processes=2, updates_per_epoch=2)
+...     skip.assert_called_once_with(4, 5, 2)
+>>> (normal.epoch_to_start, normal.initial_step, staged.epoch_to_start, staged.initial_step)
+(1, 2, 2, 0)
+
+```
+
+**PP 保存门禁。** 用 `wraps` 保留真实发布逻辑，核对拒绝发生在统一发布入口，且没有写出状态文件。
+
+```pycon
+>>> from pathlib import Path
+>>> from tempfile import TemporaryDirectory
+>>> from library.training.pp.errors import PipelineParallelError
+>>> with TemporaryDirectory() as root, \
+...      patch.object(checkpoint_resume, "publish_state_with_bundle", wraps=checkpoints.publish_state_with_bundle) as publish:
+...     pp = NS(output_dir=root, output_name="demo", pipeline_parallel=True)
+...     with pytest.raises(PipelineParallelError) as err:
+...         checkpoints.save_checkpoint_state(pp, object(), epoch_no=1)
+...     publish.assert_called_once()
+...     assert err.value.code == "pp_accelerate_checkpoint_unsupported"
+...     assert not list(Path(root).iterdir())
+
+```
+
+**单步日志。** 丢弃窗口应跳过显存统计，提交窗口才调用一次。使用 CPU 即可检查调用次数。
+
+```pycon
+>>> from library.training import loop, loop_reporting
+>>> state = NS(args=NS(log_every_n_steps=1, max_train_steps=4), global_step=2, is_tracking=False,
+...            accelerator=NS(device="cpu", sync_gradients=True, unwrap_model=lambda x: x),
+...            progress_bar=Mock(), network=NS(), loss_recorder=NS(moving_average=0.2), recent_step_seconds=[])
+>>> with patch.object(loop_reporting, "_cuda_memory_logs", wraps=loop._cuda_memory_logs) as memory:
+...     for committed in (False, True):
+...         state.window_boundary_committed = committed
+...         loop._log_step(NS(), state, loss=None, step=2, epoch=0, keys_scaled=None,
+...                        mean_norm=None, maximum_norm=None, max_mean_logs={})
+...         assert memory.call_count == int(committed)
+
+```
+
+在 `12962e59` 上，将后三例中 `patch.object` 的首参分别换成 `checkpoints`、`checkpoints`、`loop`，三处拦截次数均为 0。这个限制只涉及这些内部调用。`checkpoints.open` 和 `loop.run_validation` 仍在调用时从原模块取值，见 `tests/test_r32_checkpoint_resume_split.py` 和 `tests/test_r32_loop_reporting_split.py`。

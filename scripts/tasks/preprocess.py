@@ -3,538 +3,183 @@
 from __future__ import annotations
 
 import os
-import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-try:
-    import tomllib
-except ModuleNotFoundError:  # pragma: no cover - Python < 3.11 fallback
-    tomllib = None
-    import toml as _toml  # type: ignore[no-redef]
-else:
-    _toml = None
-
+from . import preprocess_config as _preprocess_config
 from . import preprocess_te as _preprocess_te
 from ._common import PY, ROOT, _path, run
 
-RUNTIME_PREPROCESS_ATTR_KEY = "preprocess"
-CAPTION_SOURCE_MODES = {"auto", "txt", "json", "captions_json"}
-_CAPTION_INDEX_VOCAB = "models/captioners/anima-tagger-v2/vocab.json"
-_PREPROCESS_PRECISION_ALIASES = {
-    "bf16": "bfloat16",
-    "bfloat16": "bfloat16",
-    "fp16": "float16",
-    "float16": "float16",
-    "fp32": "float32",
-    "float32": "float32",
-    "float": "float32",
-}
+RUNTIME_PREPROCESS_ATTR_KEY = _preprocess_config.RUNTIME_PREPROCESS_ATTR_KEY
+CAPTION_SOURCE_MODES = _preprocess_config.CAPTION_SOURCE_MODES
+_CAPTION_INDEX_VOCAB = _preprocess_config._CAPTION_INDEX_VOCAB
+_PREPROCESS_PRECISION_ALIASES = _preprocess_config._PREPROCESS_PRECISION_ALIASES
+_DIFF_OUTPUT_PRESERVATION_FLAGS = _preprocess_config._DIFF_OUTPUT_PRESERVATION_FLAGS
+PreprocessConfigDependencies = _preprocess_config.PreprocessConfigDependencies
+CONFIG_PREPROCESS_SYMBOLS = _preprocess_config.CONFIG_PREPROCESS_SYMBOLS
 
 
-# Subfolders under the source dir are walked by default — matches the
-# `recursive = true` subset default in configs/base.toml. Stems must stay
-# unique across the tree (cache filenames are stem-keyed and flat). Pass
-# `--no_recursive` (or edit configs) to opt out.
+def _preprocess_config_dependencies() -> PreprocessConfigDependencies:
+    return PreprocessConfigDependencies(
+        python=PY,
+        root=ROOT,
+        environ=os.environ,
+        path=_path,
+        run=run,
+        path_overrides_value=_path_overrides_value,
+        load_toml_file=_load_toml_file,
+        exists=lambda value: Path(value).exists(),
+        cmd_caption_index=cmd_caption_index,
+        model_family=_model_family,
+        preprocess_family_policy=_preprocess_family_policy,
+        preprocess_cache_batch_sizes=_preprocess_cache_batch_sizes,
+        preprocess_precision_dtype=_preprocess_precision_dtype,
+        truthy=_truthy,
+        optional_bool=_optional_bool,
+        explicit_caption_source_mode=_explicit_caption_source_mode,
+        caption_source_mode=_caption_source_mode,
+        first_explicit_caption_source_mode=_first_explicit_caption_source_mode,
+        optional_nonnegative_int=_optional_nonnegative_int,
+        keep_tokens_args_for_row=_keep_tokens_args_for_row,
+        positive_int=_positive_int,
+        min_pixels_args=_min_pixels_args,
+        config_min_pixels=_config_min_pixels,
+        reuse_overwrite_args=_reuse_overwrite_args,
+        require_cache_identity_args=_require_cache_identity_args,
+        recursive_args=_recursive_args,
+        path_pattern_args=_path_pattern_args,
+        diff_output_preservation_args=_diff_output_preservation_args,
+        preprocess_settings_from_custom_attributes=_preprocess_settings_from_custom_attributes,
+        resolve_project_path=_resolve_project_path,
+        dataset_path_value=_dataset_path_value,
+        same_path_text=_same_path_text,
+    )
+
+
 def _min_pixels_args() -> list[str]:
-    """``--min_pixels <N>`` derived from the variant TOML's
-    ``drop_lowres_images`` + ``min_pixels`` keys (resolved through the same
-    base → preset → method merge chain training uses, via ``_path_overrides``
-    in scripts/tasks/_common.py).
-
-    Returns ``[]`` when both keys are absent so plain CLI use keeps each
-    script's own argparse default (500_000 = 0.5MP). ``drop_lowres_images
-    = false`` forces ``--min_pixels 0`` even when ``min_pixels`` is set, so
-    the user can flip a single boolean to disable the filter."""
-    from ._common import _path_overrides  # local import: avoids unused circular
-
-    overrides = _path_overrides()
-    if "drop_lowres_images" not in overrides and "min_pixels" not in overrides:
-        return []
-    if overrides.get("drop_lowres_images") is False:
-        return ["--min_pixels", "0"]
-    raw = overrides.get("min_pixels", 500_000)
-    try:
-        n = max(0, int(raw))
-    except (TypeError, ValueError):
-        return []
-    return ["--min_pixels", str(n)]
+    return _preprocess_config._min_pixels_args(deps=_preprocess_config_dependencies())
 
 
 def _config_min_pixels() -> int:
-    """The configured ``min_pixels`` threshold, default 0.5MP."""
-    from ._common import _path_overrides
-
-    raw = _path_overrides().get("min_pixels", 500_000)
-    try:
-        return max(0, int(raw))
-    except (TypeError, ValueError):
-        return 500_000
+    return _preprocess_config._config_min_pixels(deps=_preprocess_config_dependencies())
 
 
 def _resolve_lowres_filter(extra: list[str]) -> tuple[list[str], list[str]]:
-    """Reconcile low-res filtering convenience flags with forwarded args.
-
-    ``--min_pixels`` is authoritative when passed explicitly. ``--no_drop_lowres``
-    keeps every image; ``--drop_lowres`` forces the configured threshold.
-    """
-    cleaned = list(extra)
-    no_drop = "--no_drop_lowres" in cleaned
-    drop = "--drop_lowres" in cleaned
-    cleaned = [arg for arg in cleaned if arg not in ("--no_drop_lowres", "--drop_lowres")]
-
-    if "--min_pixels" in cleaned:
-        return [], cleaned
-    if no_drop:
-        return ["--min_pixels", "0"], cleaned
-    if drop:
-        return ["--min_pixels", str(_config_min_pixels())], cleaned
-    return _min_pixels_args(), cleaned
+    return _preprocess_config._resolve_lowres_filter(extra, deps=_preprocess_config_dependencies())
 
 
-def _truthy(value: Any) -> bool:
-    return str(value).strip().lower() in {"1", "true", "yes", "on"}
+_truthy = _preprocess_config._truthy
 
 
 def _optional_bool(value: Any) -> bool | None:
-    if value is None:
-        return None
-    return _truthy(value)
+    return _preprocess_config._optional_bool(value, deps=_preprocess_config_dependencies())
 
 
 def _caption_source_mode(value: Any = None, prefer_json: Any = None) -> str:
-    raw = str(value or "").strip().lower().replace("-", "_")
-    if raw in CAPTION_SOURCE_MODES:
-        return raw
-    aliases = {
-        "text": "txt",
-        ".txt": "txt",
-        "same_stem_json": "json",
-        ".json": "json",
-        "captions.json": "captions_json",
-        "captions-json": "captions_json",
-        "diffpipeforge": "captions_json",
-    }
-    if raw in aliases:
-        return aliases[raw]
-    return "json" if _truthy(prefer_json) else "auto"
+    return _preprocess_config._caption_source_mode(
+        value, prefer_json, deps=_preprocess_config_dependencies(),
+    )
 
 
-def _explicit_caption_source_mode(value: Any) -> bool:
-    return bool(str(value or "").strip())
+_explicit_caption_source_mode = _preprocess_config._explicit_caption_source_mode
 
 
 def _caption_source_args(value: Any, prefer_json: Any = None) -> list[str]:
-    if not _explicit_caption_source_mode(value):
-        return []
-    return ["--caption_source_mode", _caption_source_mode(value, prefer_json)]
+    return _preprocess_config._caption_source_args(
+        value, prefer_json, deps=_preprocess_config_dependencies(),
+    )
 
 
 def _vocab_pack_args() -> list[str]:
-    """Forward the optional Anima pack only when the merged config selects one."""
-    value = str(_path_overrides_value().get("vocab_pack_path") or "").strip()
-    return ["--vocab_pack_path", value] if value else []
+    return _preprocess_config._vocab_pack_args(deps=_preprocess_config_dependencies())
 
 
-def _first_explicit_caption_source_mode(*values: Any) -> Any:
-    for value in values:
-        if _explicit_caption_source_mode(value):
-            return value
-    return None
-
-
-def _optional_nonnegative_int(value: Any) -> int | None:
-    if value is None or str(value).strip() == "":
-        return None
-    try:
-        return max(0, int(value))
-    except (TypeError, ValueError):
-        return None
+_first_explicit_caption_source_mode = _preprocess_config._first_explicit_caption_source_mode
+_optional_nonnegative_int = _preprocess_config._optional_nonnegative_int
 
 
 def _keep_tokens_args_for_row(row: dict[str, Any]) -> list[str]:
-    env_tokens = os.environ.get("KEEP_TOKENS")
-    tokens = _optional_nonnegative_int(env_tokens) if env_tokens and env_tokens.strip() else _optional_nonnegative_int(row.get("keep_tokens"))
-    separator = os.environ.get("KEEP_TOKENS_SEPARATOR")
-    if separator is None:
-        separator = row.get("keep_tokens_separator")
-    out: list[str] = []
-    if tokens is not None and tokens > 0:
-        out.extend(["--keep_tokens", str(tokens)])
-    separator = str(separator or "").strip()
-    if separator:
-        out.extend(["--keep_tokens_separator", separator])
-    return out
+    return _preprocess_config._keep_tokens_args_for_row(
+        row, deps=_preprocess_config_dependencies(),
+    )
 
 
-def _positive_int(value: Any) -> int | None:
-    if isinstance(value, (list, tuple)):
-        nums = [_positive_int(item) for item in value]
-        nums = [item for item in nums if item is not None]
-        return max(nums) if nums else None
-    try:
-        n = int(value)
-    except (TypeError, ValueError):
-        return None
-    return n if n > 0 else None
-
+_positive_int = _preprocess_config._positive_int
 
 
 def _reuse_overwrite_args(row: dict, *, kind: str) -> list[str]:
-    """Return ``--overwrite`` when policy asks to rebuild VAE or TE.
-
-    Reads row-level overrides first, then global path overrides / env via
-    ``load_path_overrides`` keys if present on the row.
-    """
-    from library.cache_pool.policy import parse_cache_reuse_policy
-
-    # Prefer explicit row flags, then flatten common cfg keys from row.
-    cfg = {}
-    for key in (
-        "reuse_dataset_cache_copy",
-        "reuse_vae_latents",
-        "reuse_text_encoder_cache",
-        "cache_fingerprint_mode",
-        "force_rebuild_preprocess_cache",
-    ):
-        if key in row:
-            cfg[key] = row[key]
-    # Also allow nested settings.
-    settings = row.get("settings") if isinstance(row.get("settings"), dict) else {}
-    for key in list(cfg.keys()) or []:
-        pass
-    for key in (
-        "reuse_dataset_cache_copy",
-        "reuse_vae_latents",
-        "reuse_text_encoder_cache",
-        "cache_fingerprint_mode",
-        "force_rebuild_preprocess_cache",
-    ):
-        if key not in cfg and key in settings:
-            cfg[key] = settings[key]
-    # Fall back to process path overrides (merged training config).
-    try:
-        from library.config.io import load_path_overrides
-    except ImportError:
-        load_path_overrides = None
-    if load_path_overrides is not None:
-        try:
-            overrides = load_path_overrides()
-            if isinstance(overrides, dict):
-                for key in (
-                    "reuse_dataset_cache_copy",
-                    "reuse_vae_latents",
-                    "reuse_text_encoder_cache",
-                    "cache_fingerprint_mode",
-                    "force_rebuild_preprocess_cache",
-                ):
-                    if key not in cfg and key in overrides:
-                        cfg[key] = overrides[key]
-        except (OSError, ValueError, TypeError, KeyError) as exc:
-            print(
-                f"[preprocess] warning: failed to load cache reuse path overrides ({type(exc).__name__})",
-                file=sys.stderr,
-                flush=True,
-            )
-    policy = parse_cache_reuse_policy(cfg)
-    overwrite = []
-    if policy.force_rebuild:
-        overwrite = ["--overwrite"]
-    elif kind == "vae" and not policy.reuse_vae_latents:
-        overwrite = ["--overwrite"]
-    elif kind == "te" and not policy.reuse_text_encoder_cache:
-        overwrite = ["--overwrite"]
-    return [*overwrite, *_require_cache_identity_args(row)]
+    return _preprocess_config._reuse_overwrite_args(
+        row, kind=kind, deps=_preprocess_config_dependencies(),
+    )
 
 
 def _require_cache_identity_args(row: dict) -> list[str]:
-    """Forward --require_cache_identity when the merged config asks for it.
-
-    Lets a run that opts into identity checking also rebuild pre-identity
-    sidecars during preprocessing instead of only rejecting them at training
-    time. Read from the row, then its settings block, then the runtime / base /
-    preset / method override chain (the same sources as the reuse policy).
-    """
-    settings = row.get("settings") if isinstance(row.get("settings"), dict) else {}
-    for source in (row, settings):
-        if "require_cache_identity" in source:
-            return (
-                ["--require_cache_identity"]
-                if _truthy(source["require_cache_identity"])
-                else []
-            )
-    try:
-        overrides = _path_overrides_value()
-    except Exception:  # defensive: overrides are best-effort
-        overrides = {}
-    if "require_cache_identity" in overrides:
-        return (
-            ["--require_cache_identity"]
-            if _truthy(overrides["require_cache_identity"])
-            else []
-        )
-    return []
+    return _preprocess_config._require_cache_identity_args(
+        row, deps=_preprocess_config_dependencies(),
+    )
 
 
 def _preprocess_cache_batch_sizes() -> tuple[int | str, int | str]:
-    from ._common import _path_overrides  # local import: avoids unused circular
-    from library.preprocess.batch_config import resolve_cache_batch_sizes
-
-    return resolve_cache_batch_sizes(_path_overrides())
+    return _preprocess_config._preprocess_cache_batch_sizes(
+        deps=_preprocess_config_dependencies(),
+    )
 
 
 def _preprocess_precision_dtype() -> str:
-    from ._common import _path_overrides  # local import: avoids unused circular
-
-    overrides = _path_overrides()
-    raw = str(overrides.get("preprocess_precision_preference") or "").strip().lower()
-    if not raw:
-        mixed_precision = str(overrides.get("mixed_precision") or "").strip().lower()
-        if mixed_precision == "fp16":
-            raw = "fp16"
-        elif mixed_precision == "no":
-            raw = "fp32"
-        else:
-            raw = "bf16"
-    return _PREPROCESS_PRECISION_ALIASES.get(raw, "bfloat16")
+    return _preprocess_config._preprocess_precision_dtype(
+        deps=_preprocess_config_dependencies(),
+    )
 
 
 def _preprocess_settings_from_custom_attributes(attrs: dict[str, Any]) -> dict[str, Any]:
-    raw = attrs.get(RUNTIME_PREPROCESS_ATTR_KEY) if isinstance(attrs, dict) else None
-    if not isinstance(raw, dict):
-        return {}
-    out: dict[str, Any] = {}
-    for key in ("resolution", "min_bucket_reso", "max_bucket_reso", "bucket_reso_steps"):
-        value = _positive_int(raw.get(key))
-        if value is not None:
-            out[key] = value
-    if "bucket_no_upscale" in raw:
-        out["bucket_no_upscale"] = raw.get("bucket_no_upscale")
-    if "enable_bucket" in raw:
-        out["enable_bucket"] = raw.get("enable_bucket")
-    return out
+    return _preprocess_config._preprocess_settings_from_custom_attributes(
+        attrs, deps=_preprocess_config_dependencies(),
+    )
 
 
 def _resolve_project_path(value: Any) -> Path | None:
-    raw = str(value or "").strip()
-    if not raw:
-        return None
-    path = Path(raw)
-    return path if path.is_absolute() else ROOT / path
+    return _preprocess_config._resolve_project_path(
+        value, deps=_preprocess_config_dependencies(),
+    )
 
 
-def _load_toml_file(path: Path) -> dict[str, Any]:
-    if tomllib is not None:
-        with path.open("rb") as f:
-            return tomllib.load(f)
-    return _toml.load(path)
+_load_toml_file = _preprocess_config._load_toml_file
 
 
 def _dataset_path_value(value: Any, overrides: dict[str, Any]) -> str:
-    text = str(value or "").strip()
-    if not text:
-        return ""
-    try:
-        return text.format_map({key: str(val) for key, val in overrides.items()})
-    except (KeyError, ValueError, IndexError):
-        return text
+    return _preprocess_config._dataset_path_value(
+        value, overrides, deps=_preprocess_config_dependencies(),
+    )
 
 
-def _same_path_text(left: Any, right: Any) -> bool:
-    def normalize(value: Any) -> str:
-        return str(value or "").replace("\\", "/").rstrip("/")
-
-    return bool(normalize(left)) and normalize(left) == normalize(right)
-
-
-def _has_extra_path_override(extra: list[str], *flags: str) -> bool:
-    prefixes = tuple(f"{flag}=" for flag in flags)
-    return any(arg in flags or arg.startswith(prefixes) for arg in extra)
-
-
-_DIFF_OUTPUT_PRESERVATION_FLAGS = (
-    "--diff_output_preservation_trigger",
-    "--diff_output_preservation_class",
-)
+_same_path_text = _preprocess_config._same_path_text
+_has_extra_path_override = _preprocess_config._has_extra_path_override
 
 
 def _split_diff_output_preservation_args(extra: list[str]) -> tuple[list[str], list[str]]:
-    cleaned: list[str] = []
-    dop_args: list[str] = []
-    i = 0
-    while i < len(extra):
-        arg = extra[i]
-        if arg in _DIFF_OUTPUT_PRESERVATION_FLAGS and i + 1 < len(extra):
-            dop_args.extend([arg, extra[i + 1]])
-            i += 2
-        elif any(arg.startswith(f"{flag}=") for flag in _DIFF_OUTPUT_PRESERVATION_FLAGS):
-            dop_args.append(arg)
-            i += 1
-        else:
-            cleaned.append(arg)
-            i += 1
-    return cleaned, dop_args
+    return _preprocess_config._split_diff_output_preservation_args(
+        extra, deps=_preprocess_config_dependencies(),
+    )
 
 
 def _diff_output_preservation_args(explicit_args: list[str]) -> list[str]:
-    if explicit_args:
-        return explicit_args
-
-    from ._common import _path_overrides  # local import: avoids unused circular
-
-    overrides = _path_overrides()
-    out: list[str] = []
-    for key, flag in (
-        ("diff_output_preservation_trigger", "--diff_output_preservation_trigger"),
-        ("diff_output_preservation_class", "--diff_output_preservation_class"),
-    ):
-        value = str(overrides.get(key) or "").strip()
-        if value:
-            out.extend([flag, value])
-    return out
+    return _preprocess_config._diff_output_preservation_args(
+        explicit_args, deps=_preprocess_config_dependencies(),
+    )
 
 
 def _dataset_rows(dataset_config: Any, overrides: dict[str, Any] | None = None) -> list[dict[str, Any]]:
-    overrides = overrides or {}
-    explicit = dataset_config not in (None, "")
-    path = _resolve_project_path(dataset_config)
-    if path is None or not path.is_file():
-        if explicit:
-            raise FileNotFoundError(f"dataset_config does not exist: {path or dataset_config}")
-        return []
-    try:
-        data = _load_toml_file(path)
-    except Exception as exc:  # noqa: BLE001
-        raise RuntimeError(f"could not parse dataset_config {path}: {exc}") from exc
-    datasets = data.get("datasets")
-    if not isinstance(datasets, list):
-        raise TypeError(f"dataset_config.datasets must be a list in {path}")
-    if not datasets:
-        raise ValueError(f"dataset_config contains no datasets: {path}")
-    general = data.get("general") if isinstance(data.get("general"), dict) else {}
-    general_caption_extension = str(general.get("caption_extension") or "").strip()
-    general_prefer_json = _optional_bool(
-        general.get("prefer_json_caption", general.get("prefer_json"))
+    return _preprocess_config._dataset_rows(
+        dataset_config, overrides, deps=_preprocess_config_dependencies(),
     )
-    general_caption_source_mode = str(general.get("caption_source_mode") or "").strip()
-    general_keep_tokens = general.get("keep_tokens")
-    general_keep_tokens_separator = general.get("keep_tokens_separator")
-
-    rows: list[dict[str, Any]] = []
-    fallback_source = str(overrides.get("source_image_dir") or "")
-    fallback_image = str(overrides.get("resized_image_dir") or fallback_source)
-    fallback_cache = str(overrides.get("lora_cache_dir") or "")
-    for dataset in datasets:
-        if not isinstance(dataset, dict):
-            continue
-        subsets = dataset.get("subsets") or []
-        if not isinstance(subsets, list):
-            continue
-        for subset in subsets:
-            if not isinstance(subset, dict):
-                continue
-            attrs = subset.get("custom_attributes")
-            if not isinstance(attrs, dict):
-                attrs = {}
-            image_dir = _dataset_path_value(subset.get("image_dir") or fallback_image, overrides)
-            cache_dir = _dataset_path_value(subset.get("cache_dir") or fallback_cache, overrides)
-            text_cache_dir = (
-                _dataset_path_value(subset.get("text_cache_dir"), overrides)
-                if str(subset.get("text_cache_dir") or "").strip()
-                else ""
-            )
-            cond_cache_dir = (
-                _dataset_path_value(subset.get("cond_cache_dir"), overrides)
-                if str(subset.get("cond_cache_dir") or "").strip()
-                else ""
-            )
-            if attrs.get("source_dir"):
-                source_dir = _dataset_path_value(attrs.get("source_dir"), overrides)
-            elif image_dir and _same_path_text(image_dir, fallback_image):
-                source_dir = _dataset_path_value(fallback_source or image_dir, overrides)
-            else:
-                source_dir = image_dir or _dataset_path_value(fallback_source, overrides)
-            if not image_dir and not source_dir:
-                continue
-            row = dict(dataset)
-            row.pop("subsets", None)
-            row.update(_preprocess_settings_from_custom_attributes(attrs))
-            row.update(
-                {
-                    "source_image_dir": source_dir,
-                    "resized_image_dir": image_dir,
-                    "lora_cache_dir": cache_dir,
-                    "text_cache_dir": text_cache_dir,
-                    "cond_cache_dir": cond_cache_dir,
-                    "recursive": subset.get("recursive", dataset.get("recursive", True)),
-                    "path_pattern": subset.get("path_pattern", dataset.get("path_pattern", "*")),
-                }
-            )
-            prefer_json = _optional_bool(
-                dataset.get(
-                    "prefer_json_caption",
-                    subset.get("prefer_json_caption"),
-                )
-            )
-            if prefer_json is None:
-                prefer_json = general_prefer_json
-            if prefer_json is not None:
-                row["prefer_json_caption"] = prefer_json
-            caption_source_mode = _first_explicit_caption_source_mode(
-                dataset.get("caption_source_mode"),
-                subset.get("caption_source_mode"),
-                general_caption_source_mode,
-            )
-            if caption_source_mode is not None:
-                row["caption_source_mode"] = _caption_source_mode(caption_source_mode, prefer_json)
-            caption_extension = str(
-                dataset.get(
-                    "caption_extension",
-                    subset.get("caption_extension", general_caption_extension),
-                )
-                or ""
-            ).strip()
-            if caption_extension:
-                row["caption_extension"] = caption_extension
-            keep_tokens = subset.get("keep_tokens", dataset.get("keep_tokens", general_keep_tokens))
-            if keep_tokens is not None:
-                row["keep_tokens"] = keep_tokens
-            if "keep_tokens_separator" in subset:
-                row["keep_tokens_separator"] = subset["keep_tokens_separator"]
-            elif "keep_tokens_separator" in dataset:
-                row["keep_tokens_separator"] = dataset["keep_tokens_separator"]
-            elif "keep_tokens_separator" in general:
-                row["keep_tokens_separator"] = general_keep_tokens_separator
-            rows.append(row)
-    if not rows:
-        raise ValueError(f"dataset_config contains no valid dataset subsets: {path}")
-    return rows
 
 
 def _first_dataset_settings(dataset_config: Any) -> dict[str, Any]:
-    explicit = dataset_config not in (None, "")
-    path = _resolve_project_path(dataset_config)
-    if path is None or not path.is_file():
-        if explicit:
-            raise FileNotFoundError(f"dataset_config does not exist: {path or dataset_config}")
-        return {}
-    try:
-        data = _load_toml_file(path)
-    except Exception as exc:  # noqa: BLE001
-        raise RuntimeError(f"could not parse dataset_config {path}: {exc}") from exc
-    datasets = data.get("datasets")
-    if not isinstance(datasets, list):
-        raise TypeError(f"dataset_config.datasets must be a list in {path}")
-    if not datasets:
-        raise ValueError(f"dataset_config contains no datasets: {path}")
-    first = datasets[0] if datasets and isinstance(datasets[0], dict) else {}
-    if not isinstance(first, dict):
-        return {}
-    first = dict(first)
-    first.pop("subsets", None)
-    return first
+    return _preprocess_config._first_dataset_settings(
+        dataset_config, deps=_preprocess_config_dependencies(),
+    )
 
 
 def _preprocess_rows() -> list[dict[str, Any]]:
@@ -859,7 +504,10 @@ def _model_family() -> str:
     try:
         return normalize_model_family(raw, source="preprocess model_family")
     except ValueError as exc:
-        raise ModelFamilyHandlerError(str(exc)) from exc
+        class _PreprocessModelFamilyError(ValueError, ModelFamilyHandlerError):
+            pass
+
+        raise _PreprocessModelFamilyError(str(exc)) from exc
 
 
 def _path_overrides_value() -> dict[str, Any]:
@@ -990,20 +638,9 @@ def cmd_caption_index(extra):
 
 
 def _build_caption_index_best_effort() -> None:
-    """Build caption-index when its optional vocab is already available."""
-    vocab = _path("caption_index_vocab", _CAPTION_INDEX_VOCAB)
-    if not os.path.exists(vocab):
-        print(
-            "  [preprocess] skipping caption-index: tagger vocab not found at "
-            f"{vocab}. Run `python tasks.py download-tagger`, then "
-            "`python tasks.py caption-index` if the selected method needs it."
-        )
-        return
-
-    try:
-        cmd_caption_index([])
-    except (SystemExit, OSError, Exception) as e:  # noqa: BLE001
-        print(f"  [preprocess] caption-index build failed: {e}")
+    return _preprocess_config._build_caption_index_best_effort(
+        deps=_preprocess_config_dependencies(),
+    )
 
 
 def cmd_preprocess(extra):
@@ -1053,217 +690,6 @@ def cmd_preprocess(extra):
 
 
 def cmd_preprocess_config(extra):
-    """Preprocess the exact directories named in a ``--dataset_config`` TOML."""
-    import time
-
-    args = list(extra)
-    cfg_path: str | None = None
-    src_dir: str | None = None
-    vae_path = _path("vae", "models/vae/qwen_image_vae.safetensors")
-    qwen3_path = _path("qwen3", "models/text_encoders/qwen_3_06b_base.safetensors")
-    dit_path = _path(
-        "pretrained_model_name_or_path",
-        "models/diffusion_models/anima-base-v1.0.safetensors",
+    return _preprocess_config.cmd_preprocess_config(
+        extra, deps=_preprocess_config_dependencies(),
     )
-    explicit_dop_args: list[str] = []
-    rest: list[str] = []
-    i = 0
-    while i < len(args):
-        if args[i] == "--dataset_config" and i + 1 < len(args):
-            cfg_path = args[i + 1]
-            i += 2
-        elif args[i] == "--src" and i + 1 < len(args):
-            src_dir = args[i + 1]
-            i += 2
-        elif args[i] == "--vae" and i + 1 < len(args):
-            vae_path = args[i + 1]
-            i += 2
-        elif args[i] == "--qwen3" and i + 1 < len(args):
-            qwen3_path = args[i + 1]
-            i += 2
-        elif args[i] == "--dit" and i + 1 < len(args):
-            dit_path = args[i + 1]
-            i += 2
-        elif args[i] in (
-            "--diff_output_preservation_trigger",
-            "--diff_output_preservation_class",
-        ) and i + 1 < len(args):
-            explicit_dop_args.extend([args[i], args[i + 1]])
-            i += 2
-        elif any(args[i].startswith(f"{flag}=") for flag in _DIFF_OUTPUT_PRESERVATION_FLAGS):
-            explicit_dop_args.append(args[i])
-            i += 1
-        else:
-            rest.append(args[i])
-            i += 1
-    if not cfg_path or not src_dir:
-        raise SystemExit("preprocess-config requires --dataset_config <path> and --src <dir>")
-    policy = _preprocess_family_policy(_model_family())
-    dtype = policy.vae_dtype()
-    vae_batch_size, text_batch_size = _preprocess_cache_batch_sizes()
-
-    last_err: OSError | None = None
-    for attempt in range(10):
-        try:
-            cfg = _load_toml_file(Path(cfg_path))
-            break
-        except PermissionError as e:
-            last_err = e
-            time.sleep(0.2 * (attempt + 1))
-    else:
-        raise SystemExit(
-            f"could not read {cfg_path} after retrying (last error: {last_err}). "
-            "If this persists, exclude the dataset/temp dir from your antivirus."
-        )
-
-    general = cfg.get("general") if isinstance(cfg.get("general"), dict) else {}
-    general_prefer_json = _optional_bool(general.get("prefer_json_caption", general.get("prefer_json")))
-    general_caption_source_mode = str(general.get("caption_source_mode") or "").strip()
-    general_caption_extension = str(general.get("caption_extension") or ".txt").strip() or ".txt"
-    general_keep_tokens = general.get("keep_tokens")
-    general_keep_tokens_separator = general.get("keep_tokens_separator")
-
-    subset_entries: list[dict[str, Any]] = []
-    for dataset in cfg.get("datasets") or []:
-        if not isinstance(dataset, dict):
-            continue
-        for subset in dataset.get("subsets") or []:
-            if not isinstance(subset, dict) or not subset.get("image_dir"):
-                continue
-            prefer_json = _optional_bool(
-                dataset.get(
-                    "prefer_json_caption",
-                    subset.get("prefer_json_caption"),
-                )
-            )
-            if prefer_json is None:
-                prefer_json = general_prefer_json
-            prefer_json = bool(prefer_json)
-            caption_source_mode = _first_explicit_caption_source_mode(
-                dataset.get("caption_source_mode"),
-                subset.get("caption_source_mode"),
-                general_caption_source_mode,
-            )
-            caption_extension = str(
-                dataset.get(
-                    "caption_extension",
-                    subset.get("caption_extension", general_caption_extension),
-                )
-                or ".txt"
-            ).strip() or ".txt"
-            keep_tokens = subset.get("keep_tokens", dataset.get("keep_tokens", general_keep_tokens))
-            if "keep_tokens_separator" in subset:
-                keep_tokens_separator = subset["keep_tokens_separator"]
-            elif "keep_tokens_separator" in dataset:
-                keep_tokens_separator = dataset["keep_tokens_separator"]
-            else:
-                keep_tokens_separator = general_keep_tokens_separator
-            subset_entries.append({
-                "subset": subset,
-                "keep_tokens": keep_tokens,
-                "keep_tokens_separator": keep_tokens_separator,
-                "prefer_json": prefer_json,
-                "caption_source_mode": caption_source_mode,
-                "caption_extension": caption_extension,
-                "recursive": subset.get("recursive", dataset.get("recursive", True)),
-                "path_pattern": subset.get("path_pattern", dataset.get("path_pattern", "*")),
-            })
-    if not subset_entries:
-        raise SystemExit(f"no [[datasets.subsets]] with image_dir in {cfg_path}")
-
-    for entry in subset_entries:
-        sub = entry["subset"]
-        image_dir = sub["image_dir"]
-        latent_cache_dir = str(sub.get("cache_dir") or "").strip()
-        text_cache_dir = str(sub.get("text_cache_dir") or "").strip()
-        if not text_cache_dir:
-            # TE walks the caption-bearing source tree. When no dedicated
-            # cache root exists, redirect its sidecars to the training image
-            # tree, matching the loader's alongside-image lookup.
-            text_cache_dir = latent_cache_dir or str(image_dir)
-        prefer_json = bool(entry["prefer_json"])
-        json_args = ["--prefer_json_caption"] if prefer_json else []
-        source_args = _caption_source_args(entry.get("caption_source_mode"), prefer_json)
-        caption_extension_args = ["--caption_extension", str(entry.get("caption_extension") or ".txt")]
-        keep_tokens_args = _keep_tokens_args_for_row(entry)
-        filter_row = {
-            "recursive": entry.get("recursive", True),
-            "path_pattern": entry.get("path_pattern", "*"),
-        }
-        run(
-            [
-                PY,
-                "-m",
-                "scripts.preprocess.resize_images",
-                "--src",
-                src_dir,
-                "--dst",
-                image_dir,
-                "--no_copy_captions",
-                "--min_pixels",
-                "0",
-                "--bucket_reso_steps",
-                "64",
-                *_recursive_args(filter_row),
-                *_path_pattern_args(filter_row),
-                *rest,
-            ]
-        )
-        run(
-            [
-                PY,
-                "-m",
-                "scripts.preprocess.cache_latents",
-                "--dir",
-                image_dir,
-                *(["--cache_dir", latent_cache_dir] if latent_cache_dir else []),
-                "--vae",
-                vae_path,
-                *policy.config_vae_family_args,
-                "--batch_size",
-                str(vae_batch_size),
-                "--dtype",
-                dtype,
-                "--chunk_size",
-                "64",
-                *_recursive_args(filter_row),
-                *_path_pattern_args(filter_row),
-            ]
-        )
-        if policy.config_te_runner is not None:
-            policy.config_te_runner(
-                {**filter_row, "source_image_dir": src_dir, "text_cache_dir": text_cache_dir,
-                 "prefer_json_caption": prefer_json,
-                 "caption_source_mode": entry.get("caption_source_mode"),
-                 "caption_extension": entry.get("caption_extension"),
-                 "keep_tokens": entry.get("keep_tokens"),
-                 "keep_tokens_separator": entry.get("keep_tokens_separator")},
-                ["--qwen3", qwen3_path, "--min_pixels", "0"],
-            )
-            continue
-        run(
-            [
-                PY,
-                "-m",
-                "scripts.preprocess.cache_text_embeddings",
-                "--dir",
-                src_dir,
-                "--cache_dir",
-                text_cache_dir,
-                "--qwen3",
-                qwen3_path,
-                "--dit",
-                dit_path,
-                "--batch_size",
-                str(text_batch_size),
-                "--dtype",
-                dtype,
-                *source_args,
-                *caption_extension_args,
-                *keep_tokens_args,
-                *json_args,
-                *_diff_output_preservation_args(explicit_dop_args),
-                *_recursive_args(filter_row),
-                *_path_pattern_args(filter_row),
-            ]
-        )

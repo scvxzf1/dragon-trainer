@@ -1,19 +1,38 @@
-"""Anima text / latent strategy factories used by AnimaTrainer.
-
-Family dispatch (stage 6): each ``get_*`` reads ``resolve_model_family(args)``
-and returns the matching Anima or Krea-2-Raw strategy. Anima is the default and
-keeps byte-identical behavior; Krea-2 dispatches to ``library.models.krea2_raw``
-strategies (Qwen3-VL ChatML tokenize/encode + ``_krea2_te`` cache suffix).
-"""
+"""Family dispatch and text / latent strategy factories used by AnimaTrainer."""
 
 from __future__ import annotations
 
+import os
+import sys
+
 import torch
 
-from library import cache_identity as _identity
-from library.anima import strategy as strategy_anima
 from library.env import resolve_model_family
-from library.models.family_registry import get_family_plugin
+from library.models.family_registry import get_family_plugin, get_model_family_spec
+
+
+def __getattr__(name: str):
+    # Preserve the old module attribute without importing the Anima backend
+    # during family validation or non-Anima model loading.
+    if name == "strategy_anima":
+        from library.anima import strategy
+
+        return strategy
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def resolve_training_family(args, *, resolver=None) -> str:
+    """Keep the shared resolver's defaults only for omitted training families."""
+    raw = getattr(args, "model_family", None)
+    if raw is not None and (not isinstance(raw, str) or not raw.strip()):
+        raise ValueError("args.model_family must be a non-empty string")
+    if resolver is None:
+        resolver = resolve_model_family
+    family = resolver(args)
+    # resolve_model_family loads .env and treats an empty string as unset.
+    if raw is None and os.environ.get("ANIMA_MODEL_FAMILY") == "":
+        raise ValueError("ANIMA_MODEL_FAMILY cannot be blank")
+    return family
 
 
 def require_cache_identity(args) -> bool:
@@ -51,7 +70,7 @@ def _qwen_image_2_1_tokenize_strategy(args):
 
 
 def _anima_tokenize_strategy(args):
-    return strategy_anima.AnimaTokenizeStrategy(
+    return sys.modules[__name__].strategy_anima.AnimaTokenizeStrategy(
         qwen3_path=args.qwen3,
         t5_tokenizer_path=args.t5_tokenizer_path,
         qwen3_max_length=args.qwen3_max_token_length,
@@ -60,11 +79,11 @@ def _anima_tokenize_strategy(args):
 
 
 def get_tokenize_strategy(args):
-    return get_family_plugin(resolve_model_family(args), capability="cache").build_tokenize_strategy(args)
+    return get_family_plugin(resolve_training_family(args), capability="cache").build_tokenize_strategy(args)
 
 
 def get_tokenizers(tokenize_strategy):
-    if isinstance(tokenize_strategy, strategy_anima.AnimaTokenizeStrategy):
+    if isinstance(tokenize_strategy, sys.modules[__name__].strategy_anima.AnimaTokenizeStrategy):
         return [tokenize_strategy.qwen3_tokenizer]
     from library.models.krea2_raw.strategy import Krea2TokenizeStrategy
 
@@ -88,29 +107,28 @@ def get_tokenizers(tokenize_strategy):
 
 
 def get_latents_caching_strategy(args):
-    # VAE / latent cache is shared (same AutoencoderKLQwenImage); anima's
-    # caching strategy is family-agnostic.
-    family = resolve_model_family(args)
+    family = resolve_training_family(args)
     return get_family_plugin(family, capability="cache").build_latent_cache_strategy(args)
 
 
 def get_text_encoding_strategy(args):
-    return get_family_plugin(resolve_model_family(args), capability="cache").build_text_encoding_strategy(args)
+    return get_family_plugin(resolve_training_family(args), capability="cache").build_text_encoding_strategy(args)
 
 
 def get_text_encoder_outputs_caching_strategy(args, weight_dtype: torch.dtype):
-    family = resolve_model_family(args)
-    qwen_edit = (
-        family == "qwen_image_2_1"
-        and getattr(args, "qwen_image_2_1_task", "t2i") == "edit"
-    )
-    if qwen_edit and not args.cache_text_encoder_outputs:
-        raise ValueError("Qwen Image 2.1 Edit requires cached Qwen3-VL outputs")
+    family = resolve_training_family(args)
     if not args.cache_text_encoder_outputs:
+        spec = get_model_family_spec(family)
+        # Edit support alone does not imply Qwen's paired Qwen3-VL cache format.
+        if (
+            spec.name == "qwen_image_2_1"
+            and "edit" in spec.supported_tasks
+            and spec.training_task_key is not None
+            and getattr(args, spec.training_task_key, "t2i") == "edit"
+        ):
+            raise ValueError("Qwen Image 2.1 Edit requires cached Qwen3-VL outputs")
         return None
-    return get_family_plugin(resolve_model_family(args), capability="cache").build_text_cache_strategy(
-        args, weight_dtype
-    )
+    return get_family_plugin(family, capability="cache").build_text_cache_strategy(args, weight_dtype)
 
 
 def _z_image_latents_caching_strategy(*args, **kwargs):

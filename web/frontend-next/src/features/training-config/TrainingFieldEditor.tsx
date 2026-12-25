@@ -10,6 +10,7 @@ import { TrainingBlockSwapControl } from "./TrainingBlockSwapControl";
 import { availableFieldOptions, fieldAvailability } from "./fieldCatalog";
 import { FIELD_HELP_SUMMARY_ZH } from "./domain/field-help-summary.js";
 import { FORM_UI_DEFAULTS } from "./domain/defaults.js";
+import { modelFamilyFromValues } from "./domain/model-family.js";
 import { getTrainingFieldLayout, getTrainingGridColumns } from "./trainingFieldLayout";
 
 const TrainingFieldHelpDialog = lazy(() => import("./TrainingFieldHelpDialog").then((module) => ({ default: module.TrainingFieldHelpDialog })));
@@ -45,7 +46,7 @@ export function TrainingFieldEditor({
 }: Props) {
   const [helpField, setHelpField] = useState<TrainingFieldSpec | null>(null);
   const { display: helpDisplay } = useTrainingFieldHelpDisplay();
-  const modelFamily = String(draft.model_family || "anima");
+  const modelFamily = modelFamilyFromValues(draft);
   return (
     <>
     <div
@@ -70,7 +71,7 @@ export function TrainingFieldEditor({
         const availability = fieldAvailability(field.key, draft, method);
         const options = availableFieldOptions(
           field,
-          String(draft.model_family || "anima"),
+          modelFamily,
           draft,
         );
         const controlDisabled = disabled || !availability.enabled;

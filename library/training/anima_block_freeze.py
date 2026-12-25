@@ -11,6 +11,8 @@ from typing import Any
 
 import torch
 
+from library.env import normalize_model_family
+
 
 logger = logging.getLogger(__name__)
 
@@ -56,10 +58,16 @@ def _block_index(lora: torch.nn.Module) -> int | None:
 
 
 def _validate_experiment(args: Any, network: torch.nn.Module, *, fused: bool) -> None:
+    # Resume-time freezing/fusion relies on Anima's blocks.<index> LoRA layout.
+    # supports_anima_selective_lora covers inference filtering only.
     raw_family = getattr(args, "model_family", None)
-    family = "anima" if raw_family is None else str(raw_family).strip()
+    required = "anima_freeze_blocks is only supported for model_family='anima'"
+    try:
+        family = normalize_model_family("anima" if raw_family is None else raw_family)
+    except ValueError as exc:
+        raise ValueError(f"{required}, got {raw_family!r}") from exc
     if family != "anima":
-        raise ValueError("anima_freeze_blocks is only supported for model_family='anima'")
+        raise ValueError(required)
     if str(getattr(args, "network_module", "") or "") != "networks.lora_anima":
         raise ValueError(
             "anima_freeze_blocks requires network_module='networks.lora_anima'"

@@ -48,7 +48,7 @@ python tasks.py lora ... --base_compute w8a16_convrot \
 相关代码：
 
 - `library/runtime/convrot/`（RHT / quant / W8A16 / W8A8 / apply / free_base / gemm / fused / prequant / checks / metadata）
-- `library/training/bootstrap.py::maybe_apply_convrot_base`（compile 前薄钩子）
+- [bootstrap.py](../../library/training/bootstrap.py) 在编译前调用 `TrainingBootstrap.maybe_apply_convrot_base`，实现见 [bootstrap_helpers.py](../../library/training/bootstrap_helpers.py) 的同名函数。
 - `library/training/cli_args.py`（`base_compute` / `convrot_*`）
 - 探针：`scripts/experiments/convrot_{equivalence,checkpoint,short_train,mem_speed,step_profile,export_prequant,fusion_microbench}_probe.py`（export / fusion 脚本名见上；fusion 文件为 `convrot_fusion_microbench.py`）
 - 非 ConvRot 对照：`library/runtime/int8_linear.py`、`block_swap_transfer_dtype=int8`

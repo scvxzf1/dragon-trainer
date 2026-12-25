@@ -38,7 +38,7 @@ CLI 使用 `--base_compute w8a8_fp8` 或 `--base_compute w8a8_mxfp8`。WebUI 和
 
 ## 训练接入与计算原理
 
-在 `network.apply_to` 和可选权重加载之后、块交换建立 CPU 主副本之前，`bootstrap.py` 的 `maybe_apply_fp8_base` 调用 `apply_fp8_to_training_model`。`main_blocks` 选择 Anima、Krea-2 的 `blocks`，Z-Image、MOSS-Image 的 `layers`，以及 Qwen Image 2.1 的 `transformer_blocks`。目标为输入、输出维度均至少 32 的冻结 `nn.Linear`，跳过嵌入、归一化、调制和输出头等路径。各族原有任务、缓存和适配器约束见[多模型支持现状](../multi_model_support.md)。
+在 `network.apply_to` 和可选权重加载之后、块交换建立 CPU 主副本之前，`TrainingBootstrap.maybe_apply_fp8_base` 委托 [bootstrap_helpers.py](../../library/training/bootstrap_helpers.py) 中的同名函数调用 `apply_fp8_to_training_model`。`main_blocks` 选择 Anima、Krea-2 的 `blocks`，Z-Image、MOSS-Image 的 `layers`，以及 Qwen Image 2.1 的 `transformer_blocks`。目标为输入、输出维度均至少 32 的冻结 `nn.Linear`，跳过嵌入、归一化、调制和输出头等路径。各族原有任务、缓存和适配器约束见[多模型支持现状](../multi_model_support.md)。
 
 已挂 LoRA 的层只替换最内层 `org_forward` 指向的底模计算，保留叠加的适配器调用链。其余命中层直接替换为 `Fp8Linear`。若没有可打包层则报错。可核对启动日志 `[fp8]` 和保存的 `ss_fp8_recipe`、`ss_fp8_packed_layers`、`ss_fp8_packed_bytes`。打包字节数只统计载荷，不能据此推算训练峰值显存。
 

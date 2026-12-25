@@ -47,9 +47,6 @@ from web.services.training.storage import (
 
 if TYPE_CHECKING:
     from web.services.training_service import (
-        HISTORY_DIR,
-        MAX_HISTORY_ITEMS,
-        ROOT,
         _absolute_display_path,
         _clean_history_text,
         _default_preprocess_history_name,
@@ -427,10 +424,11 @@ def _history_summary(meta: dict[str, Any], task_dir: Path) -> dict[str, Any]:
         task_dir,
         variant=str(out.get("variant") or ""),
         legacy_command=(command if isinstance(command, list) else []) if legacy_training else None,
+        metadata_family=str(out.get("model_family") or ""),
     )
     if chips["distributed_mode"]:
         out["distributed_mode"] = chips["distributed_mode"]
-    out["model_family"] = chips["model_family"] or str(out.get("model_family") or "")
+    out["model_family"] = chips["model_family"]
     out["training_variant"] = chips["training_variant"]
     out["preprocess_precision"] = chips["preprocess_precision"]
     out["block_swap_precision"] = chips["block_swap_precision"]

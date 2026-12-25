@@ -32,7 +32,7 @@ PP 训练会话（Anima 经 `build_anima_trainer_runtime` 复用本模块 runtim
 > 模式（`w8a16_convrot` / `w8a8_convrot`，含别名 `w8a16` / `w8a8`）时才计入
 > （判定复用 `library.runtime.convrot.checks.normalize_base_compute`，不另抄别名表）；
 > 量化的 `base_compute`（`nf4` / convrot 模式）本身就是一个 marker。
-> ConvRot 的开关语义见 `library/training/bootstrap.py::maybe_apply_convrot_base`（非 convrot
+> ConvRot 的开关语义见 `library/training/bootstrap_helpers.py::maybe_apply_convrot_base`（非 convrot
 > 值直接返回 `False`）。gate / runtime / compat 都调用同一个函数，不存在第二套判定。
 
 ### schedule 只接受 `1f1b`：拒绝发生在 family spec 层
@@ -195,12 +195,12 @@ prediction 是 `policy.prediction_dtype`（fp16）。二者不同，`boundary_me
 | `library/training/compat_matrix.py:368`（`pipeline_parallel_runtime_issue`） | 兼容层预检：家族无运行时 / 契约不成立 | `pipeline_parallel_*`（`key` 恒为 `pipeline_parallel`） |
 | `library/training/cli_entry.py:94` | CLI 预检：家族无运行时、microbatches < stages、world size 不匹配 | `pp_runtime_unavailable` / `pp_microbatches_below_stages` / `pp_world_size_mismatch` |
 | `library/training/cli_entry.py:100`（`require_family_trainer_admission`） | CLI 准入：已接线三族（`anima` / `moss_image` / `krea2_raw`）通过专属参数校验后放行进入 `train_session` 专用 PP 会话；不支持的训练开关或未接线族在加载模型前具名拒绝 | `pp_config_invalid` / `pp_krea2_batch_not_divisible` / `pp_trainer_path_unavailable` |
-| `library/training/bootstrap.py:857`（`setup_optimizer_and_dataloader`） | 绕过分叉点进入 DDP 组装的任何 PP 运行 | `pp_trainer_path_unavailable` |
-| `library/training/bootstrap.py:1075`（`prepare_with_accelerator`） | `accelerator.prepare` 会把整模型包成 DDP | `pp_trainer_path_unavailable` |
-| `library/training/loop.py:626`（`run_training_loop`） | accelerate 训练循环启动 | `pp_trainer_path_unavailable` |
-| `library/training/loop.py:1175`（`_run_microbatch`） | `trainer.process_batch` 会做整模型单卡 forward | `pp_trainer_path_unavailable` |
+| [bootstrap.py](../../library/training/bootstrap.py) 的 `TrainingBootstrap.setup_optimizer_and_dataloader` | 绕过分叉点进入 DDP 组装的任何 PP 运行 | `pp_trainer_path_unavailable` |
+| [bootstrap.py](../../library/training/bootstrap.py) 的 `TrainingBootstrap.prepare_with_accelerator` | `accelerator.prepare` 会把整模型包成 DDP | `pp_trainer_path_unavailable` |
+| [loop.py](../../library/training/loop.py) 的 `run_training_loop` | Accelerate 训练循环启动 | `pp_trainer_path_unavailable` |
+| [loop.py](../../library/training/loop.py) 的 `_run_microbatch` | `trainer.process_batch` 会做整模型单卡 forward | `pp_trainer_path_unavailable` |
 | `library/training/schedulers.py:250` | LR 计划按 world size 翻倍 | 不报错：PP 下 `num_processes` 传 `1` |
-| `library/training/checkpoints.py:629` / `:704` | `accelerator.save_state` 把两 rank 全状态写进一个目录 | `pp_accelerate_checkpoint_unsupported` |
+| [checkpoint_resume.py](../../library/training/checkpoint_resume.py) 的 `publish_state_with_bundle` | 在 `accelerator.save_state` 写入共享目录前调用 `require_accelerate_checkpoint` 拒绝 PP | `pp_accelerate_checkpoint_unsupported` |
 
 所有错误都是 `library.training.pp.errors.PipelineParallelError`（`RuntimeError` 子类），
 带稳定 `code` 字段，不依赖匹配报错文本。

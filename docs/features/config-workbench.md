@@ -36,6 +36,7 @@
 表单按模型族动态过滤字段与枚举：
 - Qwen Image 2.1 暴露 `qwen_image_2_1_task = "t2i" | "edit"`（T2I 允许实验 LoKr/LoHa，Edit 仅 plain LoRA）及预览换块覆盖；
 - MOSS-Image 仅在该族下展示 `max_token_length` 与 `moss_te_quantization`（切换其他模型族时隐藏控件但保留草稿值）；
+- 只有能力目录的 `ui_constraints` 明确支持对应选项时，才可开启 `compile_dynamic_seq` 或 `compile_seq_bands`。若导入的配置已开启不支持的选项，即使 `torch_compile` 关闭，仍可手动关掉该选项。
 - 界面开放选择不等于全部组合已完成真机质量验收，完整边界以 [多模型支持现状](../multi_model_support.md) 为准。
 
 ### 3. 分布式训练卡片与 Pipeline Parallel（PP v0）
@@ -44,7 +45,7 @@
 
 - **三种模式**：**单卡**（单选 GPU）、**数据并行 DDP**（至少两张卡）、**流水线并行 PP**（实验 2-stage 1F1B）。选卡保存在本机设置/浏览器上下文，启动与入队时作为 `gpu_whitelist` 传递（显式选卡索引在 `nvidia-smi` 中不存在时会以 `gpu_whitelist_unauthorized_gpu` 拒绝）。
 - **PP 模型族边界**：当前 **Anima、MOSS-Image、Krea-2** 已接线专用 PP 训练会话（要求 `mixed_precision="fp16"`、plain LoRA、完整磁盘缓存、`gradient_accumulation_steps=1`、普通 `blocks_to_swap=0`）；Z-Image 与 Qwen Image 2.1 仍具名拒绝。
-- **Krea-2 专属 PP 参数**：分布式详情中的「PP 块交换」对应 `pipeline_parallel_blocks_to_swap`（仅 Krea-2 PP 可设非零，编辑时同步更新当前草稿与本机 `[distributed]` 缺省值；设为 `0` 时兼容回退 `KREA2_PP_SWAP_BLOCKS` 环境变量）。Krea-2 的 `pipeline_parallel_microbatches` 必须整除 `train_batch_size` 且不少于 2。详见 [分布式训练卡片说明](../experimental/distributed-training-card.md)。
+- 分布式详情中的「PP 块交换」对应 `pipeline_parallel_blocks_to_swap`。仅当模型族声明 `pipeline_parallel.supports_stage_block_swap=true` 时才允许编辑（当前仅 Krea-2）。选项可用性、参数保存与环境变量回退规则见[分布式训练卡片说明](../experimental/distributed-training-card.md)。
 
 ---
 
