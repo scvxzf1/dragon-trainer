@@ -145,7 +145,9 @@ def _probe_direction(values, packed, backward):
         result = _product(values, packed, backward)
         if not torch.isfinite(result).all().item():
             raise RuntimeError("non-finite scaled_mm result")
-    except Exception as error:
+    except (MemoryError, torch.cuda.OutOfMemoryError):
+        raise
+    except RuntimeError as error:
         direction = "backward" if backward else "forward"
         return f"{direction}: {type(error).__name__}: {error}"
     return None
@@ -165,7 +167,9 @@ def _probe(recipe: str, device: torch.device) -> tuple[bool, str]:
             failures = [reason for reason in attempts if reason]
             if failures:
                 return False, "; ".join(failures)
-    except Exception as error:
+    except (MemoryError, torch.cuda.OutOfMemoryError):
+        raise
+    except RuntimeError as error:
         return False, f"{type(error).__name__}: {error}"
     return True, "forward and backward scaled_mm succeeded"
 
@@ -176,7 +180,9 @@ def probe_fp8_hardware_support(recipe, device=None) -> tuple[bool, str]:
         if target.type == "cuda" and target.index is None and torch.cuda.is_available():
             target = torch.device("cuda", torch.cuda.current_device())
         return _probe(recipe, target)
-    except Exception as error:
+    except (MemoryError, torch.cuda.OutOfMemoryError):
+        raise
+    except RuntimeError as error:
         return False, f"{type(error).__name__}: {error}"
 
 

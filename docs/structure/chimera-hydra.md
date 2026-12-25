@@ -157,17 +157,7 @@ The live diagnostic is per-pool normalized gate entropy in the first 1k steps. T
 
 ## 7. File format — save distills, load re-hydrates
 
-Save (`networks/lora_save.py::chimera_hydra_moe`) runs the OrthoHydra Cayley → Hydra distillation (`_convert_ortho_hydra_to_hydra`: fold $(S_p, S_q, P_\text{bases}, Q_\text{basis}, \lambda)$ into shared `lora_down` + per-expert `lora_ups.{i}`), then defuses the fused attention projections (`_build_hydra_moe_state_dict`: split `qkv_proj` / `kv_proj` into per-component `q/k/v_proj`, cloning shared `lora_down`/`alpha`/`router.*` into each split). The expert axis runs `[content_0 … content_{K_c-1} | freq_0 … freq_{K_f-1}]`. Top-level `freq_router.*` keys flow through both conversion steps unchanged.
-
-The on-disk layout matches the existing HydraLoRA MoE keyspace exactly. The only chimera-specific bits are:
-
-- `router.weight` is $K_c$-narrowed instead of $E$-wide.
-- A top-level `freq_router.{net.0,net.2}.{weight,bias}` block.
-- `ss_use_chimera_hydra = "true"` metadata stamp, plus per-pool sizes and feature dims.
-
-Load (`library/inference/models.py::_is_chimera_moe` → `networks/lora_anima/factory.py`) sniffs `ss_use_chimera_hydra` from metadata, then **overrides** `module_class = HydraLoRAModule` (instead of the Cayley `ChimeraHydraLoRAModule` used at training). The runtime form is `HydraLoRAModule` with `num_experts_content > 0` set: its router is narrowed to $K_c$ and it registers a `_freq_routing_weights` buffer for the network's FreqRouter to write into. The Cayley class is therefore **training-only** — checkpoint resume silently drops the orthogonal parameterization and continues on the distilled form, matching the OrthoHydra → Hydra precedent.
-
-This dual-pool runtime form is detected purely by the metadata stamp: nothing in the safetensors key layout distinguishes a chimera file from a standard hydra-MoE file. The `router.weight.shape[0] = K_c < E` is the only structural difference, and even that is only interpretable in conjunction with `ss_num_experts_content`. The ComfyUI `comfyui-hydralora` node uses the same metadata sniff.
+Saving distills each pool's Cayley factors into separate projections. At load time, the factory checks the Chimera metadata and the dual-A keys identified by [`factory_scan.py`](../../networks/lora_anima/factory_scan.py). See the [ChimeraHydra save format](../experimental/chimera-hydra.md#save-format) for the key layout and loading rules.
 
 ---
 
@@ -234,4 +224,4 @@ The three-axis fields (`use_moe_style` / `route_per_layer` / `router_source`) ar
 3. Two `einsum` folds, two `P_combined` tensors, summed; one `bmm` produces the final delta.
 4. T-LoRA mask on content only; freq branch always full rank.
 5. Per-pool balance loss ($w_c$, $w_f$ independent) prevents one-pool collapse.
-6. Cayley at training, distilled to standard Hydra-MoE layout at save. Loaded as `HydraLoRAModule(num_experts_content > 0)` + a top-level FreqRouter — metadata stamp `ss_use_chimera_hydra` is the only thing that distinguishes a chimera file from a stock hydra-MoE file on disk.
+6. Train with Cayley factors and load the distilled pools into `ChimeraHydraInferenceModule` with a network-level FreqRouter.

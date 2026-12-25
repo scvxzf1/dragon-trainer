@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 from copy import copy
 from dataclasses import dataclass
@@ -27,6 +28,8 @@ from library.models.family_registry import (
     get_model_family_spec,
     normalize_registered_family,
 )
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -79,11 +82,12 @@ def audit_dataset_row_caches(
     mask_config = _resolved_mask_config(row, resolve_path)
 
     # Each row owns its geometry caches. Sidecar contents are always checked.
-    image_size = cache(_image_size)
+    image_size = cache(_audit_image_size)
     select_bucket = _row_bucket_selector(row, family)
 
-    def bucket_reso(image: Path) -> tuple[int, int]:
-        return select_bucket(image_size(image))
+    def bucket_reso(image: Path) -> tuple[int, int] | None:
+        size = image_size(image)
+        return select_bucket(size) if size is not None else None
 
     results: list[dict[str, Any]] = []
     if use_vae_cache or cond_cache_dir is not None or qwen_edit:
@@ -326,7 +330,7 @@ def _edit_infos(
     images: list[Path],
     image_dir: Path,
     resolve_path: Callable[[str], Path],
-    bucket_reso: Callable[[Path], tuple[int, int]],
+    bucket_reso: Callable[[Path], tuple[int, int] | None],
 ) -> tuple[dict[Path, Any], Path]:
     from library.datasets.dreambooth import read_caption
     from library.datasets.qwen_image_edit import inspect_edit_pairs
@@ -344,6 +348,9 @@ def _edit_infos(
         extension = f".{extension}"
     infos: dict[Path, Any] = {}
     for image in images:
+        resolution = bucket_reso(image)
+        if resolution is None:
+            continue
         reference = report.pairs.get(os.fspath(image))
         caption = read_caption(
             os.fspath(image), extension,
@@ -355,7 +362,7 @@ def _edit_infos(
             absolute_path=os.fspath(image),
             reference_image_path=reference,
             caption=caption,
-            bucket_reso=bucket_reso(image),
+            bucket_reso=resolution,
         )
     return infos, reference_root
 
@@ -398,12 +405,13 @@ def _validate_latent(
     strategy,
     flip_aug: bool,
     embedded_alpha: bool,
-    bucket_reso: tuple[int, int],
+    bucket_reso: tuple[int, int] | None,
     image_size: tuple[int, int] | None = None,
 ) -> tuple[str, str]:
-    try:
-        size = image_size or _image_size(image)
-    except Exception:
+    if bucket_reso is None:
+        return "invalid", os.fspath(image)
+    size = image_size or _audit_image_size(image)
+    if size is None:
         return "invalid", os.fspath(image)
     resolution_suffix = f"_{size[0]:04d}x{size[1]:04d}{suffix}"
     path = _mirrored_cache_path(image, resolution_suffix, cache_dir, image_dir)
@@ -429,8 +437,10 @@ def _validate_condition_latent(
     suffix: str,
     strategy,
     flip_aug: bool,
-    bucket_reso: tuple[int, int],
+    bucket_reso: tuple[int, int] | None,
 ) -> tuple[str, str]:
+    if bucket_reso is None:
+        return "invalid", os.fspath(image)
     resolution_suffix = (
         f"_{bucket_reso[0]:04d}x{bucket_reso[1]:04d}{suffix}"
     )
@@ -452,6 +462,15 @@ def _validate_condition_latent(
 def _image_size(image: Path) -> tuple[int, int]:
     with Image.open(image) as opened:
         return opened.size
+
+
+def _audit_image_size(image: Path) -> tuple[int, int] | None:
+    # Cache failed reads per row too. Bucket selection errors must still surface.
+    try:
+        return _image_size(image)
+    except (OSError, EOFError, ValueError, Image.DecompressionBombError) as exc:
+        logger.debug("Cache audit image size probe failed (%s)", type(exc).__name__)
+        return None
 
 
 def _row_bucket_selector(row: dict[str, Any], family: str):

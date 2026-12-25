@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import threading
 from typing import Any, Optional, Union
+
+logger = logging.getLogger(__name__)
 
 
 class BlockSwapProfiler:
@@ -29,9 +32,15 @@ class BlockSwapProfiler:
                     for event in events:
                         self._seq += 1
                         payload = {"seq": self._seq, **event}
-                        f.write(json.dumps(payload, ensure_ascii=False) + "\n")
-        except Exception:
-            return
+                        try:
+                            f.write(json.dumps(payload, ensure_ascii=False) + "\n")
+                        except (TypeError, ValueError) as exc:
+                            logger.debug(
+                                "Block swap profiler write failed for event %d (%s)",
+                                self._seq, type(exc).__name__,
+                            )
+        except OSError as exc:
+            logger.debug("Block swap profiler write failed (%s)", type(exc).__name__)
 
 
 def _resolve_profiler(profile_jsonl: Optional[Union[str, BlockSwapProfiler]]):

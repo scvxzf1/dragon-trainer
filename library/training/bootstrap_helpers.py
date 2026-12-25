@@ -125,8 +125,10 @@ def validate_qwen_dataset_config(args, user_config: dict) -> None:
 
 
 def maybe_enable_fp32_residual(args, unet, *, anima_cls) -> bool:
-    """Enable Anima residual fp32 guards for fp16 mixed precision runs.
+    """Enable native FP16 family guards for fp16 mixed precision runs.
 
+    Anima installs its residual flag here. Other admitted native families are
+    validated by the registry-backed native-family guard dispatcher.
     Must run after adapter apply/load/grad-ckpt and before compile_blocks,
     because dynamo specializes block._forward on the per-module flag.
     """
@@ -138,8 +140,9 @@ def maybe_enable_fp32_residual(args, unet, *, anima_cls) -> bool:
         from library.training.adaptive_runtime.native_family import native_family, execution_guards
 
         family = native_family(resolve_model_family(args))
-        if family == "krea2_raw":
-            # Installed before LoRA org_forward capture in the family loader.
+        # Anima keeps its bootstrap-time residual install below. Other
+        # admitted native families use the registry-backed guard dispatcher.
+        if family != "anima":  # guard-ok: Anima owns the bootstrap-time install below.
             execution_guards(unet, family)
             return True
     if not isinstance(unet, anima_cls):

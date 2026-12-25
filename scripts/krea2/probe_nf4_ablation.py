@@ -50,8 +50,14 @@ from __future__ import annotations
 
 import os
 
-os.environ.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
-os.environ.setdefault("CUDA_VISIBLE_DEVICES", os.environ.get("K2_ABL_GPU", "1"))
+
+def _configure_cuda_environment() -> None:
+    os.environ.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
+    os.environ.setdefault("CUDA_VISIBLE_DEVICES", os.environ.get("K2_ABL_GPU", "1"))
+
+
+if __name__ == "__main__":
+    _configure_cuda_environment()
 
 import json
 import resource
@@ -78,8 +84,6 @@ from networks.lora_anima.config import LoRANetworkCfg  # noqa: E402
 from networks.lora_anima.network import LoRANetwork  # noqa: E402
 from networks.lora_modules.lora import LoRAModule  # noqa: E402
 
-from probe_train import FIXED_SIGMA, PROMPT, gpu_power, make_test_image  # noqa: E402
-
 KREA2_DIT = ROOT / "models" / "diffusion_models" / "krea2_raw_bf16.safetensors"
 KREA2_TE = ROOT / "models" / "text_encoders" / "qwen3vl_4b_bf16.safetensors"
 KREA2_VAE = ROOT / "models" / "vae" / "qwen_image_vae.safetensors"
@@ -89,6 +93,12 @@ LORA_ALPHA = 8.0
 LR = 2e-3
 FINDINGS_DIR = ROOT / "docs" / "findings"
 CKPT_DIR = ROOT / "output" / "tests" / "krea2_ablation"
+
+
+def _probe_train_module():
+    import probe_train
+
+    return probe_train
 
 
 def _env_int(name: str, default: int) -> int:
@@ -141,13 +151,14 @@ def make_network(
 
 def encode_te_vae(img_size, device, dtype, te_device):
     """TE -> hiddens -> free; VAE -> latents -> free. 返回 (hiddens, txtmask, latents_4d)."""
+    probe_train = _probe_train_module()
     cache_path = os.environ.get("K2_ABL_CONDITIONS_CACHE", "") or None
     if cache_path and Path(cache_path).is_file():
         cached = torch.load(cache_path, map_location="cpu", weights_only=True)
         return cached["hiddens"], cached["txtmask"], cached["latents_4d"]
     te_model, tokenizer = load_krea2_text_encoder(str(KREA2_TE), dtype=dtype, device=te_device)
     tok = Krea2TokenizeStrategy()
-    tokens = tok.tokenize([PROMPT])
+    tokens = tok.tokenize([probe_train.PROMPT])
     enc = Krea2TextEncodingStrategy()
     with torch.inference_mode():
         [hiddens, txtmask] = enc.encode_tokens(tok, [te_model], tokens)
@@ -158,7 +169,7 @@ def encode_te_vae(img_size, device, dtype, te_device):
         torch.cuda.empty_cache()
 
     vae = load_vae(str(KREA2_VAE), device=device, dtype=dtype, eval=True)
-    pixels = make_test_image(img_size, device, dtype)
+    pixels = probe_train.make_test_image(img_size, device, dtype)
     with torch.no_grad():
         latents_4d = vae.encode_pixels_to_latents(pixels)
     latents_4d = latents_4d.to("cpu")
@@ -235,7 +246,9 @@ def ref_forward(dit, latents_5d, text_emb, fixed_noise, device, dtype):
     不混入训练轨迹分叉. inference_mode 隔离, 不留计算图.
     """
     b = latents_5d.shape[0]
-    sigma = torch.full((b,), FIXED_SIGMA, device=device, dtype=dtype)
+    sigma = torch.full(
+        (b,), _probe_train_module().FIXED_SIGMA, device=device, dtype=dtype
+    )
     x_t = (1.0 - sigma) * latents_5d + sigma * fixed_noise
     if dit.blocks_to_swap and dit.blocks_to_swap > 0:
         dit.prepare_block_swap_before_forward()
@@ -248,10 +261,11 @@ def train_steps(dit, network, opt, latents_5d, text_emb, fixed_noise, fixed_targ
                 n_steps, device, dtype):
     """跑 n_steps 训练, 返回指标 dict."""
     b = latents_5d.shape[0]
+    fixed_sigma = _probe_train_module().FIXED_SIGMA
     losses, grad_norms, step_times = [], [], []
 
     for step in range(n_steps):
-        sigma = torch.full((b,), FIXED_SIGMA, device=device, dtype=dtype)
+        sigma = torch.full((b,), fixed_sigma, device=device, dtype=dtype)
         x_t = (1.0 - sigma) * latents_5d + sigma * fixed_noise
         target = fixed_target
 
@@ -285,6 +299,8 @@ def train_steps(dit, network, opt, latents_5d, text_emb, fixed_noise, fixed_targ
 
 
 def main() -> int:
+    _configure_cuda_environment()
+    probe_train = _probe_train_module()
     nf4 = _env_bool("K2_ABL_NF4", False)
     swap = _env_int("K2_ABL_SWAP", 0)
     ckpt = _env_bool("K2_ABL_CKPT", False)
@@ -330,7 +346,7 @@ def main() -> int:
         "unckpt_blocks": sorted(unckpt_blocks),
         "compile_blocks": compile_blocks,
         "attn_mode": attn_mode,
-        "fixed_sigma": FIXED_SIGMA,
+        "fixed_sigma": probe_train.FIXED_SIGMA,
         "flow_matching_formula": "x_t=(1-σ)*latent+σ*noise; target=noise-latent; loss=mse(velocity,target); 5D latent (B,C,T=1,H,W)",
         "seed": 123,
     }
@@ -408,7 +424,7 @@ def main() -> int:
 
     torch.cuda.reset_peak_memory_stats()
     torch.cuda.synchronize()
-    power_start = gpu_power()
+    power_start = probe_train.gpu_power()
     rss_before_train = host_rss_gb()
     t_train_start = time.time()
 
@@ -464,7 +480,9 @@ def main() -> int:
 
         # 捕获存盘前 LoRA state + forward 基准 (round-trip 验证)
         pre_sd = {k: v.detach().to("cpu", copy=True) for k, v in network.state_dict().items()}
-        sigma_f = torch.full((b,), FIXED_SIGMA, device=device, dtype=dtype)
+        sigma_f = torch.full(
+            (b,), probe_train.FIXED_SIGMA, device=device, dtype=dtype
+        )
         x_t_f = (1.0 - sigma_f) * latents_5d + sigma_f * fixed_noise
         if dit.blocks_to_swap and dit.blocks_to_swap > 0:
             dit.prepare_block_swap_before_forward()
@@ -516,7 +534,7 @@ def main() -> int:
     alloc_gpu = torch.cuda.memory_allocated() / 1e9
     rss_peak = host_rss_gb()
     avail_after = meminfo_available_gb()
-    power_end = gpu_power()
+    power_end = probe_train.gpu_power()
 
     # === D. 数学偏移已在训练前算好 (ref_velocity: producer→tensor, consumer→dict, None→无 ref) ===
     math_offset = {"has_ref": False}
@@ -561,7 +579,7 @@ def main() -> int:
         },
         "math_impl": {
             "formula": config["flow_matching_formula"],
-            "sigma": FIXED_SIGMA,
+            "sigma": probe_train.FIXED_SIGMA,
             "seed": 123,
             "latent_5d_shape": list(latents_5d.shape),
         },

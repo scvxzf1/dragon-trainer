@@ -352,7 +352,8 @@ class ProgressSink:
 
 def _pid_alive(pid: Optional[int]) -> Optional[bool]:
     """``True``/``False`` if the pid is/isn't running, ``None`` if unknowable."""
-    if not pid:
+    # JSON booleans alias integers, and negative PIDs address process groups.
+    if type(pid) is not int or pid <= 0:
         return None
     try:
         os.kill(pid, 0)
@@ -360,7 +361,8 @@ def _pid_alive(pid: Optional[int]) -> Optional[bool]:
         return False
     except PermissionError:  # exists, owned by someone else
         return True
-    except Exception:
+    except (OSError, OverflowError, ValueError) as exc:
+        logger.debug("progress PID probe failed (%s)", type(exc).__name__)
         return None
     return True
 

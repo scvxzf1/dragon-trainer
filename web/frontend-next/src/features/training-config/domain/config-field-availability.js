@@ -15,6 +15,7 @@ import {
     isFp8BaseCompute,
     isJetfireBaseCompute,
     modelFamilyCapability,
+    modelFamilyFromValues,
     modelFamilyOptionSupported,
     modelFamilyPipelineCapability,
     modelFamilySupportsPipelineParallel,
@@ -247,7 +248,8 @@ export function configFieldAvailability(key, context = {}) {
     const method = String(context.method || 'lora').trim().toLowerCase();
     const adapter = String(context.adapter || 'lora').trim().toLowerCase();
     const baseCompute = String(context.baseCompute || contextValue(context, 'base_compute', 'bf16')).trim().toLowerCase();
-    const modelFamily = normalizeModelFamily(context.modelFamily || contextValue(context, 'model_family') || 'anima');
+    const { modelFamily: rawFamily = modelFamilyFromValues(context.values) } = context;
+    const modelFamily = normalizeModelFamily(rawFamily);
     const familyCapability = modelFamilyCapability(modelFamily);
     const pipelineParallel = pipelineParallelEnabled(context);
     const ui = familyCapability?.ui_constraints;
@@ -266,7 +268,7 @@ export function configFieldAvailability(key, context = {}) {
         const compute = key === 'base_compute';
         const options = compute ? ui?.runtime_base_compute : ui?.selective_checkpoint_modes;
         const fallback = compute ? 'bf16' : 'off';
-        const current = compute ? baseCompute : contextValue(context, key, fallback) || fallback;
+        const current = compute ? baseCompute : contextValue(context, key, fallback);
         if (!Array.isArray(options)) {
             return {
                 enabled: String(current).toLowerCase() !== fallback,
@@ -453,6 +455,13 @@ export function configFieldAvailability(key, context = {}) {
                 && ui.compile_inductor_modes.length === 1
                 ? [ui.compile_inductor_modes[0], `${displayName} 仅支持 ${ui.compile_inductor_modes[0]} Inductor mode。`, 'family-compile-inductor-mode']
                 : null,
+            v100_flash_stability: ui.supports_v100_flash_stability === false
+                ? ['off', `${displayName} 不支持 V100 Flash 稳定性诊断。`, 'family-v100-flash-stability-unsupported']
+                : null,
+            selective_checkpoint: Array.isArray(ui.selective_checkpoint_modes)
+                && ui.selective_checkpoint_modes.length === 1
+                ? [ui.selective_checkpoint_modes[0], `${displayName} 仅支持选择性重算模式 ${ui.selective_checkpoint_modes[0]}。`, 'family-selective-checkpoint-mode']
+                : null,
             cpu_offload_checkpointing: ui.supports_checkpoint_offload === false
                 ? [false, `${displayName} 不支持激活检查点 CPU 卸载。`, 'family-checkpoint-offload-unsupported']
                 : null,
@@ -468,7 +477,7 @@ export function configFieldAvailability(key, context = {}) {
             const currentValue = contextValue(context, key, requiredValue);
             const isCurrentValueFixed = typeof requiredValue === 'boolean'
                 ? normalizeBooleanConfigValue(key, currentValue, false) === requiredValue
-                : String(currentValue ?? requiredValue).trim().toLowerCase() === requiredValue;
+                : String(currentValue ?? '').trim().toLowerCase() === requiredValue;
             return isCurrentValueFixed
                 ? unavailable(reason, code)
                 : { enabled: true, reason: '', code: null };

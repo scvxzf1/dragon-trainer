@@ -51,7 +51,7 @@ With positive `lora_grad_spectral_beta`, the gradient hook defaults to batched F
 
 ## Legacy mechanism
 
-At network build (`networks/lora_anima/factory.py::_load_channel_scales`):
+At network build, [`create_network`](../../networks/lora_anima/factory.py) calls [`_load_channel_scales`](../../networks/lora_anima/factory_scan.py) for the calibration scales.
 
 1. Load the per-module `mean|x|` vector for every adapted Linear that has a calibration entry.
 2. Compute `s = (mean|x|.clamp_min(1e-6))^α`, mean-normalize so `s.mean() == 1`.
@@ -131,7 +131,7 @@ Anima's default 12-epoch OrthoLoRA + T-LoRA stack on diverse multi-artist data s
 
 ## Code
 
-- `networks/lora_anima/factory.py::_load_channel_scales` — calibration load + α-exponentiation.
+- `networks/lora_anima/factory_scan.py::_load_channel_scales` — calibration load + α-exponentiation.
 - `networks/lora_modules/base.py::_absorb_channel_scale` — in-place column scaling + `inv_scale` registration.
 - `networks/lora_modules/custom_autograd.py::ScaledLoRADownProjectFn` — fp32 down-projection that folds `inv_scale` into the weight at the matmul (avoids a bf16 `x * inv_scale` activation).
 - `networks/lora_anima/loading.py` — q/k/v split/refuse handling for `inv_scale`.

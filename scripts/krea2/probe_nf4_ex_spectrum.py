@@ -22,8 +22,14 @@ from __future__ import annotations
 
 import os
 
-os.environ.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
-os.environ.setdefault("CUDA_VISIBLE_DEVICES", os.environ.get("K2_EX_GPU", "1"))
+
+def _configure_cuda_environment() -> None:
+    os.environ.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
+    os.environ.setdefault("CUDA_VISIBLE_DEVICES", os.environ.get("K2_EX_GPU", "1"))
+
+
+if __name__ == "__main__":
+    _configure_cuda_environment()
 
 import json
 import math
@@ -53,8 +59,6 @@ from library.models.krea2_raw.strategy import (  # noqa: E402
 )
 from library.models.krea2_raw.weights import load_krea2_dit  # noqa: E402
 from library.models.qwen_vae import load_vae  # noqa: E402
-from probe_train import PROMPT, make_test_image  # noqa: E402
-
 DEFAULT_DIT = ROOT / "models" / "diffusion_models" / "krea2_raw_bf16.safetensors"
 DEFAULT_NF4 = ROOT / "models" / "diffusion_models" / "krea2_raw_nf4.safetensors"
 DEFAULT_TE = ROOT / "models" / "text_encoders" / "qwen3vl_4b_bf16.safetensors"
@@ -64,6 +68,12 @@ DEFAULT_OUT = ROOT / "output" / "tests" / "krea2_nf4_ex_spectrum.json"
 TARGET_RE = re.compile(
     r"^blocks\.(\d+)\.(attn\.(?:wq|wk|wv|wo)|mlp\.(?:up|down|gate))$"
 )
+
+
+def _probe_train_module():
+    import probe_train
+
+    return probe_train
 
 
 def _env_bool(name: str, default: bool = False) -> bool:
@@ -190,10 +200,11 @@ def _encode_inputs(
     vae_path: Path,
     te_on_cpu: bool,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    probe_train = _probe_train_module()
     te_device = "cpu" if te_on_cpu else str(device)
     te_model, _ = load_krea2_text_encoder(str(te_path), dtype=dtype, device=te_device)
     tokenizer = Krea2TokenizeStrategy()
-    tokens = tokenizer.tokenize([PROMPT])
+    tokens = tokenizer.tokenize([probe_train.PROMPT])
     encoder = Krea2TextEncodingStrategy()
     with torch.inference_mode():
         [hiddens, text_mask] = encoder.encode_tokens(tokenizer, [te_model], tokens)
@@ -203,7 +214,7 @@ def _encode_inputs(
     torch.cuda.empty_cache()
 
     vae = load_vae(str(vae_path), device=device, dtype=dtype, eval=True)
-    pixels = make_test_image(image_size, device, dtype)
+    pixels = probe_train.make_test_image(image_size, device, dtype)
     with torch.inference_mode():
         latents = vae.encode_pixels_to_latents(pixels).cpu()
     del vae, pixels
@@ -417,7 +428,7 @@ def _save_report(
             "seed": config.seed,
             "gpu": os.environ.get("CUDA_VISIBLE_DEVICES"),
             "dtype": str(dtype),
-            "prompt": PROMPT,
+            "prompt": _probe_train_module().PROMPT,
             "dit_path": str(config.dit_path),
             "nf4_path": str(config.nf4_path),
         },
@@ -436,6 +447,7 @@ def _save_report(
 
 
 def main() -> int:
+    _configure_cuda_environment()
     config = _load_config()
     device = torch.device("cuda")
     dtype = torch.bfloat16

@@ -101,7 +101,8 @@ export function configFieldDisclosure(key, context = {}) {
     const catalog = configFieldCatalogEntry(key);
     const method = String(context.method || 'lora').trim().toLowerCase();
     const adapter = String(context.adapter || 'lora').trim().toLowerCase();
-    const modelFamily = normalizeModelFamily(context.modelFamily ?? contextValue(context, 'model_family'));
+    const { modelFamily: rawFamily = contextValue(context, 'model_family') } = context;
+    const modelFamily = normalizeModelFamily(rawFamily);
     const familyCapability = modelFamilyCapability(modelFamily);
     // The NF4 experiment and preview/cache policies belong to the Qwen runtime.
     const isQwen = familyCapability?.name === 'qwen_image_2_1';

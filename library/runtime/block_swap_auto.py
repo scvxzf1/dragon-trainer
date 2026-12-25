@@ -117,7 +117,10 @@ def cuda_free_bytes(device: Any = None) -> Optional[int]:
             return None
         free, _total = torch.cuda.mem_get_info(device)
         return int(free)
-    except Exception:
+    except _memory_errors():
+        raise
+    except (AttributeError, ImportError, OSError, RuntimeError, TypeError, ValueError) as exc:
+        logger.debug("Block swap CUDA free-memory probe failed (%s)", type(exc).__name__)
         return None
 
 
@@ -178,7 +181,10 @@ def measure_link_bytes_per_s(
                 rate = probe_bytes / (elapsed_ms / 1000.0)
                 best = rate if best is None else max(best, rate)
         return best
-    except Exception:
+    except _memory_errors():
+        raise
+    except (AttributeError, ImportError, OSError, RuntimeError, TypeError, ValueError) as exc:
+        logger.debug("Block swap link probe failed (%s)", type(exc).__name__)
         return None
 
 

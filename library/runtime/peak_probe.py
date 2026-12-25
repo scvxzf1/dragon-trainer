@@ -45,11 +45,8 @@ def _jsonable(value: Any) -> Any:
 def _cuda_memory_snapshot(device=None) -> dict[str, Any]:
     try:
         torch_device = torch.device(device) if device is not None else torch.device("cuda")
-    except Exception:
-        return {}
-    if torch_device.type != "cuda" or not torch.cuda.is_available():
-        return {}
-    try:
+        if torch_device.type != "cuda" or not torch.cuda.is_available():
+            return {}
         idx = torch_device.index
         if idx is None:
             idx = torch.cuda.current_device()
@@ -59,7 +56,10 @@ def _cuda_memory_snapshot(device=None) -> dict[str, Any]:
         max_allocated = torch.cuda.max_memory_allocated(idx)
         max_reserved = torch.cuda.max_memory_reserved(idx)
         device_name = torch.cuda.get_device_name(idx)
-    except Exception:
+    except torch.cuda.OutOfMemoryError:
+        raise
+    except (OSError, RuntimeError, TypeError, ValueError) as exc:
+        logger.debug("Peak probe CUDA memory snapshot failed (%s)", type(exc).__name__)
         return {}
     gib = float(1024**3)
     return {

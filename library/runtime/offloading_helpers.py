@@ -22,9 +22,9 @@ def _try_foreach_h2d_copy(
 ) -> bool:
     """Issue one foreach copy when the swap job list is dtype/device compatible."""
 
-    from .offloading import torch
+    from .offloading import torch as offloading_torch
 
-    foreach_copy = getattr(torch, "_foreach_copy_", None)
+    foreach_copy = getattr(offloading_torch, "_foreach_copy_", None)
     if foreach_copy is None or len(dst_tensors) < 2 or len(dst_tensors) != len(src_tensors):
         return False
     for dst, src in zip(dst_tensors, src_tensors):
@@ -35,7 +35,10 @@ def _try_foreach_h2d_copy(
     try:
         foreach_copy(dst_tensors, src_tensors, non_blocking=True)
         return True
-    except Exception:
+    except (MemoryError, torch.cuda.OutOfMemoryError):
+        raise
+    except RuntimeError:
+        # The foreach operation is an optional backend fast path.
         return False
 
 
@@ -218,11 +221,15 @@ def _master_stored_nbytes(master: Any) -> int:
     if callable(stored):
         try:
             return int(stored())
-        except Exception:
+        except (MemoryError, torch.cuda.OutOfMemoryError):
+            raise
+        except (AttributeError, OverflowError, RuntimeError, ValueError):
             return 0
     try:
         return int(getattr(master, "nbytes", 0) or 0)
-    except Exception:
+    except (MemoryError, torch.cuda.OutOfMemoryError):
+        raise
+    except (AttributeError, OverflowError, RuntimeError, ValueError):
         return 0
 
 

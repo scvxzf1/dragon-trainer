@@ -30,7 +30,9 @@
 - [ ] 核对拓扑中的 `supports_energy_eq`、`has_vendored_channel_stats` 和 `energy_eq_requires_target_containers`，确认本族校准来源与目标容器要求。按混合 NF4 文件策略核对 `supports_selective_nf4_policy` 和 `supports_all_linear_nf4`。
 - [ ] 在 [quant_checks.py](../../library/training/compat/quant_checks.py) 核对 QTIP 训练预检读取的 `quantization.supports_qtip_runtime`。[Qwen NF4 编译实验](../../library/quantization/qwen_nf4_compile_policy.py) 同时要求 `quantization.mixed_nf4_compile_risk` 和 `topology.supports_all_linear_nf4`，仍限 `qwen_image_2_1`。
 - [ ] 对照 [TextCacheSpec](../../library/models/family_registry.py) 核对 `suffix`、`schema`、`hidden_width`、`quantization_variants`、`supports_pe_cache` 与 `supports_uncond_te`，确认缓存命名和审计能识别同一批产物。
-- [ ] 核对文本缓存命令的分派。[preprocess.py](../../scripts/tasks/preprocess.py) 保留任务入口和 `_preprocess_family_policy`，[preprocess_te.py](../../scripts/tasks/preprocess_te.py) 的 `_run_preprocess_te` 读取 `cache` 插件的 `text_preprocess_spec`，选择通用命令或族专用的 `special_te_runner`。
+- [ ] 核对 [preprocess.py](../../scripts/tasks/preprocess.py) 的 `_preprocess_family_policy` 在两条文本缓存路径中的分派。
+  - `preprocess-te` 由 [preprocess_te.py](../../scripts/tasks/preprocess_te.py) 的 `_run_preprocess_te` 读取 `cache` 插件的 `text_preprocess_spec`，选择通用命令或族专用的 `special_te_runner`。
+  - `preprocess-config` 由 [preprocess_config.py](../../scripts/tasks/preprocess_config.py) 的 `_run_preprocess_config_entry` 优先调用 `config_te_runner`，未配置时用 `_preprocess_config_te_command` 构建命令。
 - [ ] 注册插件，补齐分派表。核对 `training` 的三个可调用方法 `load_text_encoder()`、`load_vae()`、`default_lora_target_kwargs()`。逐项验证预处理、模型加载、训练、预览与独立推理的可用路径和拒绝路径。
 - [ ] 检查缓存写入与重读、文本 padding、单样本维数、跨族缓存和权重拒绝。新增权重签名时测试主干与辅助层同号、稀疏层和越界层。
 - [ ] 在 [component_preflight.py](../../web/services/config/component_preflight.py) 补齐 `MODEL_COMPONENT_PREFLIGHT_SPECS`。对照 CLI、WebUI 预检和运行时，检查任务、精度、量化、编译、交换与 PP 的组合。
@@ -46,7 +48,7 @@
 
 ## R32 拆分后的回归检查
 
-重导出可以保留原来的导入路径。要拦截函数内部的调用，补丁须打在调用时查找名称的模块上。以下四例可在仓库根目录用 `python -m pytest --doctest-glob=backend-wiring-generalization.md docs/guidelines/backend-wiring-generalization.md -q` 一起执行。
+重导出可以保留原来的导入路径。要拦截函数内部的调用，补丁须打在调用时查找名称的模块上。在仓库根目录运行 `python -m pytest --doctest-glob=backend-wiring-generalization.md docs/guidelines/backend-wiring-generalization.md -q` 可检查本页全部示例。
 
 **显式指定模型族时不读取默认值。** 文本预处理须在备份前拒绝空字符串、空白或未知名称，并保留异常链。生图请求中的同类输入应直接报错，即使全局设置有效。
 
@@ -120,3 +122,25 @@
 ```
 
 在 `12962e59` 上，将后三例中 `patch.object` 的首参分别换成 `checkpoints`、`checkpoints`、`loop`，三处拦截次数均为 0。这个限制只涉及这些内部调用。`checkpoints.open` 和 `loop.run_validation` 仍在调用时从原模块取值，见 `tests/test_r32_checkpoint_resume_split.py` 和 `tests/test_r32_loop_reporting_split.py`。
+
+## R33 拆分后的 Chimera 权重检查
+
+[`factory.py`](../../networks/lora_anima/factory.py) 从 [`factory_scan.py`](../../networks/lora_anima/factory_scan.py) 导入 `_scan_lora_checkpoint_keys`。拦截加载过程中的扫描调用时，补丁打在 `factory._scan_lora_checkpoint_keys` 上。下面分别用内容池和频率池的下投影检查模块归类与秩，再确认加载器会拒绝仅有 Chimera 标记却缺少[双 A 权重键](../experimental/chimera-hydra.md#save-format)的普通 LoRA。
+
+```pycon
+>>> import pytest
+>>> import torch
+>>> from networks.lora_anima import factory
+>>> plain = {"lora_unet_plain.lora_down.weight": torch.zeros(2, 4),
+...          "lora_unet_plain.lora_up.weight": torch.zeros(4, 2)}
+>>> for pool in ("c", "f"):
+...     down = {f"lora_unet_proj.lora_down_{pool}.weight": torch.zeros(3, 4)}
+...     scan = factory._scan_lora_checkpoint_keys({**plain, **down})
+...     assert scan.chimera_dual_a_modules == {"lora_unet_proj"}
+...     assert scan.modules_dim["lora_unet_proj"] == 3
+>>> with pytest.raises(RuntimeError, match="no dual-A chimera keys"):
+...     factory.create_network_from_weights(
+...         1.0, None, None, [], None, weights_sd=plain, for_inference=True,
+...         metadata={"ss_use_chimera_hydra": "true"})
+
+```
