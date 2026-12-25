@@ -6,7 +6,7 @@ async function historyFixture(page: Page) {
   await page.setViewportSize({ width: 1440, height: 1000 });
   await mockWorkspace(page);
   let settings: HistoryCollections = {
-    collection_order: ["Studio", "Archive"],
+    collection_order: ["Studio", "Studio/Studies", "Archive"],
     config_group_order: { Studio: ["a", "b", "unloaded"], Archive: ["c"] },
   };
   const tasks = Array.from({ length: 14 }, (_, i) => ({
@@ -38,6 +38,17 @@ async function historyFixture(page: Page) {
       history_group_key: "c",
       history_source_config_file: "configs/c.toml",
       history_group_label: "Portrait C",
+      job: "training",
+      state: "idle",
+      archived: false,
+    },
+    {
+      id: "d-0",
+      name: "Study run",
+      group: "Studio/Studies",
+      history_group_key: "d",
+      history_source_config_file: "configs/d.toml",
+      history_group_label: "Portrait D",
       job: "training",
       state: "idle",
       archived: false,
@@ -80,6 +91,14 @@ async function historyFixture(page: Page) {
   return { writes, control };
 }
 
+async function openDirectStudio(page: Page) {
+  await page.goto("/next/history?collection=Studio");
+  // The parent aggregates subcollections. Sidebar sorting requires a single collection.
+  const child = page.getByRole("combobox", { name: "二级子集合" });
+  await child.selectOption("direct:Studio");
+  await expect(child).toHaveValue("direct:Studio");
+}
+
 async function drag(page: Page, source: Locator, target: Locator, holdMs = 0) {
   await expect(source).toBeEnabled();
   await target.scrollIntoViewIfNeeded();
@@ -102,13 +121,10 @@ for (const width of [1440, 390]) {
   }, info) => {
     const { writes } = await historyFixture(page);
     await page.setViewportSize({ width, height: 900 });
-    await page.goto("/next/history?collection=Studio");
+    await openDirectStudio(page);
     await expect(page.locator(".history-task-stack")).toHaveCount(2);
     await expect(page.locator(".history-card")).toHaveCount(0);
-    const toggle = page.getByRole("button", {
-      name: "Portrait A 14 条",
-      exact: false,
-    });
+    const toggle = page.getByRole("button", { name: /Portrait A.*14 条/ });
     await toggle.click();
     await expect(toggle).toHaveAttribute("aria-expanded", "true");
     await expect(page.locator(".history-card")).toHaveCount(10);
@@ -137,28 +153,21 @@ for (const width of [1440, 390]) {
   });
 }
 
-test("history pointer sorting persists collections and config order", async ({
+test("history pointer sorting persists config order in the sidebar and stacks", async ({
   page,
 }) => {
   const { writes } = await historyFixture(page);
-  await page.goto("/next/history?collection=Studio");
-  await drag(
-    page,
-    page.locator('[data-history-drag="collection:Studio"] > button.object-row'),
-    page.locator('[data-history-drag="collection:Archive"]'),
-    240,
-  );
-  await expect.poll(() => writes.length).toBe(1);
-  expect(writes[0].body.collection_order).toEqual(["Archive", "Studio"]);
+  await openDirectStudio(page);
   const nav = page.locator(".history-config-groups");
   await drag(
     page,
-    nav.locator("[data-history-drag]").filter({ hasText: "Portrait A" }).locator("button.object-row"),
-    nav.locator("[data-history-drag]").filter({ hasText: "Portrait B" }),
+    nav.getByRole("button", { name: "Portrait A", exact: true }),
+    nav.getByRole("button", { name: "Portrait B", exact: true }),
     240,
   );
-  await expect.poll(() => writes.length).toBe(2);
-  expect(writes[1].body.config_group_order).toEqual({
+  await expect.poll(() => writes.length).toBe(1);
+  expect(writes[0].body.collection_order).toEqual(["Studio", "Studio/Studies", "Archive"]);
+  expect(writes[0].body.config_group_order).toEqual({
     Studio: ["b", "a", "unloaded"],
     Archive: ["c"],
   });
@@ -172,28 +181,30 @@ test("history pointer sorting persists collections and config order", async ({
     stacks.getByRole("button", { name: "拖动配置组 Portrait B", exact: true }),
     stacks.locator("[data-history-drag]").filter({ hasText: "Portrait A" }),
   );
-  await expect.poll(() => writes.length).toBe(3);
-  expect(writes[2].body.config_group_order).toEqual({
+  await expect.poll(() => writes.length).toBe(2);
+  expect(writes[1].body.config_group_order).toEqual({
     Studio: ["a", "b", "unloaded"],
     Archive: ["c"],
   });
+  await expect(page.locator(".history-stack-toggle").first()).toContainText("Portrait A");
 });
 
-test("history keyboard config sorting persists", async ({ page }) => {
-  const { writes } = await historyFixture(page);
-  await page.goto("/next/history?collection=Studio");
+async function dragConfigDownWithKeyboard(page: Page) {
   const nav = page.locator(".history-config-groups");
-  const source = nav.locator("[data-history-drag]").filter({ hasText: "Portrait A" }).locator("button.object-row");
-  const target = nav
-    .locator("[data-history-drag]")
-    .filter({ hasText: "Portrait B" });
+  const source = nav.getByRole("button", { name: "Portrait A", exact: true });
+  const target = nav.locator("[data-history-drag]").filter({ hasText: "Portrait B" });
   await expect(source).toBeEnabled();
-  await source.focus();
   await expect(source).toHaveAttribute("aria-keyshortcuts", "F2");
-  await page.keyboard.press("F2");
+  await source.press("F2");
   await expect(nav.locator('[data-dragging="true"]')).toHaveCount(1);
   await page.keyboard.press("ArrowDown");
   await expect(target).toHaveAttribute("data-over", "true");
+}
+
+test("history keyboard config sorting persists", async ({ page }) => {
+  const { writes } = await historyFixture(page);
+  await openDirectStudio(page);
+  await dragConfigDownWithKeyboard(page);
   await page.keyboard.press("Space");
   await expect.poll(() => writes.length).toBe(1);
   expect(writes[0].body.config_group_order).toEqual({
@@ -202,49 +213,50 @@ test("history keyboard config sorting persists", async ({ page }) => {
   });
 });
 
-test("history sidebar click and keyboard activation still filter", async ({ page }) => {
+test("history collection dropdowns filter parent, child and direct tasks without writes", async ({ page }) => {
   const { writes } = await historyFixture(page);
-  await page.goto("/next/history?collection=Studio");
-  const studio = page.locator('[data-history-drag="collection:Studio"] > button.object-row');
-  const archive = page.locator('[data-history-drag="collection:Archive"] > button.object-row');
-  await archive.click();
-  await expect(archive).toHaveAttribute("data-selected", "true");
-  await studio.focus();
-  await page.keyboard.press("Enter");
-  await expect(studio).toHaveAttribute("data-selected", "true");
-  await archive.focus();
-  await page.keyboard.press("Space");
-  await expect(archive).toHaveAttribute("data-selected", "true");
+  await page.goto("/next/history");
+  const parent = page.getByRole("combobox", { name: "任务集合" });
+  const child = page.getByRole("combobox", { name: "二级子集合" });
+  const stacks = page.locator(".history-stack-toggle");
+  await parent.selectOption("Archive");
+  await expect(stacks).toHaveCount(1);
+  await expect(stacks).toContainText("Portrait C");
+  await parent.press("ArrowUp");
+  await expect(parent).toHaveValue("Studio");
+  await expect(child).toHaveValue("Studio");
+  await expect(stacks).toHaveCount(3);
+  await child.selectOption("Studio/Studies");
+  await expect(stacks).toHaveCount(1);
+  await expect(stacks).toContainText("Portrait D");
+  await child.selectOption("direct:Studio");
+  await expect(stacks).toHaveCount(2);
+  await expect(stacks).toContainText(["Portrait A", "Portrait B"]);
   await expect(page.locator('[data-dragging="true"]')).toHaveCount(0);
   expect(writes).toEqual([]);
 });
 
-test("history drag moves entire config and selected tasks, cancellation is inert", async ({
+test("history menus move an entire config and selected tasks, cancellation is inert", async ({
   page,
 }) => {
   const { writes } = await historyFixture(page);
-  await page.goto("/next/history?collection=Studio");
-  const source = page
+  await openDirectStudio(page);
+  const stack = page
     .locator(".history-task-stack")
-    .getByRole("button", { name: "拖动配置组 Portrait A", exact: true });
-  const target = page.locator('[data-history-drag="collection:Archive"]');
-  await drag(page, source, target);
-  await expect(
-    page.getByRole("dialog", { name: "移动历史记录" }),
-  ).toBeVisible();
-  await page
-    .getByRole("dialog", { name: "移动历史记录" })
-    .getByRole("button", { name: "取消", exact: true })
-    .click();
+    .filter({ hasText: "Portrait A" });
+  const dialog = page.getByRole("dialog", { name: "移动到集合" });
+  async function chooseArchive() {
+    await stack.getByRole("button", { name: "配置组操作" }).click();
+    await page.getByRole("menuitem", { name: /移动本组到集合/ }).click();
+    await dialog.getByRole("button", { name: "Archive", exact: true }).click();
+    await expect(dialog.getByRole("textbox", { name: "目标集合" })).toHaveValue("Archive");
+  }
+  await chooseArchive();
+  await dialog.getByRole("button", { name: "取消", exact: true }).click();
+  await expect(dialog).toHaveCount(0);
   expect(writes).toHaveLength(0);
-  await drag(page, source, target);
-  await expect(
-    page.getByRole("dialog", { name: "移动历史记录" }),
-  ).toBeVisible();
-  await page
-    .getByRole("dialog", { name: "移动历史记录" })
-    .getByRole("button", { name: "确定", exact: true })
-    .click();
+  await chooseArchive();
+  await dialog.getByRole("button", { name: "确认移动" }).click();
   await expect.poll(() => writes.length).toBe(1);
   expect(writes[0].body).toEqual({
     action: "set_group",
@@ -252,66 +264,41 @@ test("history drag moves entire config and selected tasks, cancellation is inert
     task_ids: Array.from({ length: 14 }, (_, i) => `a-${i}`),
   });
   await expect(page.locator(".history-task-stack")).toHaveCount(1);
-  await page.getByRole("button", { name: "全部集合", exact: true }).click();
+  const parent = page.getByRole("combobox", { name: "任务集合" });
+  await parent.selectOption("all");
   await page.getByRole("button", { name: "平铺任务", exact: true }).click();
   await page.getByRole("checkbox", { name: "选择 Run 0", exact: true }).check();
   await page
     .getByRole("checkbox", { name: "选择 Other run", exact: true })
     .check();
-  await drag(
-    page,
-    page.getByRole("button", { name: "拖动任务 Run 0", exact: true }),
-    page.locator('[data-history-drag="collection:"]'),
-  );
-  await expect(
-    page.getByRole("dialog", { name: "移动历史记录" }),
-  ).toBeVisible();
-  await page
-    .getByRole("dialog", { name: "移动历史记录" })
-    .getByRole("button", { name: "确定", exact: true })
-    .click();
+  await page.getByRole("button", { name: "移动到集合", exact: true }).click();
+  await dialog.getByRole("button", { name: "未分类", exact: true }).click();
+  await dialog.getByRole("button", { name: "确认移动" }).click();
   await expect.poll(() => writes.length).toBe(2);
   expect(writes[1].body).toEqual({
     action: "set_group",
     group: "",
     task_ids: ["a-0", "b-0"],
   });
+  await parent.selectOption("");
+  await expect(page.locator(".history-card")).toHaveCount(15);
 });
 
 test("history keyboard drag supports cancel and failed saves retain order", async ({
   page,
 }) => {
   const { writes, control } = await historyFixture(page);
-  await page.goto("/next/history?collection=Studio");
-  const handle = page.locator('[data-history-drag="collection:Studio"] > button.object-row');
-  await handle.focus();
-  await page.keyboard.press("F2");
-  await expect(
-    page.locator('[data-history-drag="collection:Studio"]'),
-  ).toHaveAttribute("data-dragging", "true");
-  await page.keyboard.press("ArrowDown");
-  await expect(
-    page.locator('[data-history-drag="collection:Archive"]'),
-  ).toHaveAttribute("data-over", "true");
+  await openDirectStudio(page);
+  const nav = page.locator(".history-config-groups");
+  await dragConfigDownWithKeyboard(page);
   await page.keyboard.press("Escape");
-  await expect(
-    page.locator('[data-history-drag="collection:Studio"]'),
-  ).toHaveAttribute("data-dragging", "false");
+  await expect(nav.locator('[data-dragging="true"]')).toHaveCount(0);
   expect(writes).toHaveLength(0);
   control.fail = true;
-  await handle.focus();
-  await page.keyboard.press("F2");
-  await expect(
-    page.locator('[data-history-drag="collection:Studio"]'),
-  ).toHaveAttribute("data-dragging", "true");
-  await page.keyboard.press("ArrowDown");
-  await expect(
-    page.locator('[data-history-drag="collection:Archive"]'),
-  ).toHaveAttribute("data-over", "true");
+  await dragConfigDownWithKeyboard(page);
   await page.keyboard.press("Space");
   await expect(page.getByRole("alert")).toContainText("grouping save failed");
   expect(writes).toHaveLength(1);
-  await expect(
-    page.locator(".object-library [data-history-drag]").nth(1),
-  ).toHaveAttribute("data-history-drag", "collection:Studio");
+  await expect(nav.locator("[data-history-drag]")).toContainText(["Portrait A", "Portrait B"]);
+  await expect(page.locator(".history-stack-toggle").first()).toContainText("Portrait A");
 });

@@ -45,7 +45,6 @@ test("history root switch reloads log metadata and the selected page", async ({ 
     defaults: { output_root: "output/runs", ui_scale: 100 },
   });
 
-  await page.addInitScript(() => { window.confirm = () => true; });
   await page.route(
     (url) => url.pathname === "/api/settings/global" ||
       url.pathname === "/api/training/history" ||
@@ -151,6 +150,7 @@ test("history root switch reloads log metadata and the selected page", async ({ 
   await page.goto(`/next/history/${taskId}?view=logs`);
   await expect(page.getByRole("log")).toContainText("history paged log row 800");
   await expect(page.locator(".history-log-footer")).toContainText("共 800 行");
+  await page.getByRole("button", { name: "日志开头" }).click();
   await page.getByLabel("搜索全部日志", { exact: true }).fill("root needle");
   await page.getByLabel("执行全局搜索").click();
   await expect(page.getByText("1 / 2 匹配", { exact: true })).toBeVisible();
@@ -158,10 +158,14 @@ test("history root switch reloads log metadata and the selected page", async ({ 
   await page.getByRole("link", { name: "全局设置", exact: true }).click();
   await page.getByRole("textbox", { name: /历史目录/ }).fill("external-history");
   await page.getByRole("button", { name: "保存设置", exact: true }).click();
-  await expect(page.getByRole("status")).toContainText("现有文件未迁移");
+  const confirm = page.getByRole("dialog", { name: "确认更改目录设置？" });
+  await expect(confirm).toBeVisible();
+  expect(settingsWrites).toHaveLength(0);
+  await confirm.getByRole("button", { name: "确认保存", exact: true }).click();
+  await expect(page.getByRole("status").filter({ hasText: "现有文件未迁移" })).toBeVisible();
 
   await page.getByRole("link", { name: "历史任务", exact: true }).click();
-  await page.getByRole("button", { name: /external-history log task 1 条/ }).click();
+  await expect(page.locator(".history-stack-toggle")).toHaveAttribute("aria-expanded", "true");
   await page.locator("a.history-card-link").filter({ hasText: "external-history log task" }).click();
   await expect(page.getByRole("heading", { name: "external-history log task" })).toBeVisible();
   await page.getByRole("link", { name: "日志", exact: true }).click();
@@ -174,6 +178,7 @@ test("history root switch reloads log metadata and the selected page", async ({ 
   }
   await expect(page.getByRole("log")).toContainText("external-history paged log row 500");
   await expect(page.locator(".history-log-footer")).toContainText("共 500 行");
+  await page.getByRole("button", { name: "日志开头" }).click();
   await page.getByLabel("搜索全部日志", { exact: true }).fill("root needle");
   await page.getByLabel("执行全局搜索").click();
   try {
@@ -196,7 +201,7 @@ test("history root switch reloads log metadata and the selected page", async ({ 
   ]);
   expect(listRoots).toContain("external-history");
   expect(detailRoots).toContain("external-history");
-  expect(settingsWrites).toHaveLength(1);
+  expect(settingsWrites).toEqual([{ history_root: "external-history", revision: "settings-r1" }]);
   expect(mocks.writes).toEqual([]);
   expect(mocks.unhandled).toEqual([]);
 });
