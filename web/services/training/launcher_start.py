@@ -27,7 +27,6 @@ from web.services.training.launcher_runtime import (
     _apply_gpu_whitelist,
     _apply_runtime_env,
     _ensure_training_data_dirs,
-    _load_config_file_config,
     _normalize_gpu_whitelist,
     _prepare_web_runtime_config,
     _resolve_training_runtime_info,
@@ -118,8 +117,10 @@ async def _start_unlocked(
     elif source_config_file and not config_file:
         config_file = source_config_file
     launch_config = load_training_launch_config(config_file, extra_args)
+    if config_file and launch_config is None:
+        raise ValueError(f"训练配置无法读取或解析，已拒绝启动: {Path(config_file).name}")
     distributed_mode = None
-    if launch_config:
+    if launch_config is not None:
         ensure_pipeline_parallel_family_pairing(launch_config)
         if effective_distributed_mode(launch_config) == "pp":
             from library.training.pp.trainer_admission import require_family_trainer_admission
@@ -181,10 +182,7 @@ async def _start_unlocked(
     if active_runtime:
         output_dir = active_runtime["output_dir"]
         sample_dir = active_runtime["sample_dir"]
-        sample_config = _sample_config_from_cfg(
-            _load_config_file_config(active_runtime["runtime_config_file"]),
-            extra_args or [],
-        )
+        sample_config = _sample_config_from_cfg(launch_config, extra_args or [])
         data_dirs = active_runtime["data_dirs"]
     else:
         output_dir, sample_dir, sample_config = _resolve_training_runtime_info(

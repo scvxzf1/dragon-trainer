@@ -16,6 +16,22 @@ globals().update(
 
 # Split: start_preprocess
 
+@pytest.mark.parametrize("content", [None, "[broken\n"])
+def test_start_rejects_unreadable_config_before_launch(tmp_path, monkeypatch, content):
+    from unittest.mock import AsyncMock
+
+    _patch_queue_storage(monkeypatch, tmp_path)
+    svc = TrainingService(web.Application())
+    svc._launch_job = AsyncMock()
+    config = tmp_path / "config.runtime.toml"
+    if content is not None:
+        config.write_text(content, encoding="utf-8")
+    with pytest.raises(ValueError, match="配置无法读取或解析"):
+        asyncio.run(svc.start("lora", "default", ["--pipeline_parallel"], config_file=str(config)))
+    svc._launch_job.assert_not_awaited()
+    assert not (tmp_path / "model_cache").exists()
+
+
 def test_handle_start_converts_plain_config_to_preprocess_train_after(tmp_path, monkeypatch):
     _write_runtime_config_tree(tmp_path)
     _patch_runtime_service_paths(monkeypatch, tmp_path)
@@ -316,6 +332,10 @@ def test_start_training_extra_args_override_accelerate_mixed_precision(tmp_path,
 def test_start_preprocess_keeps_continue_info_for_pending_training(tmp_path, monkeypatch):
     monkeypatch.delenv("ANIMA_ACCELERATE_LAUNCH", raising=False)
     monkeypatch.delenv("ANIMA_ACCELERATE_NUM_PROCESSES", raising=False)
+    monkeypatch.setattr(
+        "web.services.training.gpu._query_nvidia_smi",
+        lambda *args, **kwargs: "0, GPU-0, Test0\n1, GPU-1, Test1",
+    )
     _write_runtime_config_tree(tmp_path)
     _patch_runtime_service_paths(monkeypatch, tmp_path)
     runtime_config = tmp_path / "output" / "runs" / "522-20260523-114514" / "config.runtime.toml"

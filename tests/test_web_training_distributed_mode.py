@@ -4,6 +4,7 @@ import asyncio
 import json
 import tomllib
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -20,7 +21,7 @@ from tests.training_resume_test_support import (
 )
 from web.routes import training as routes
 from web.services import training_service
-from web.services.training import gpu
+from web.services.training import distributed, gpu
 
 
 @pytest.fixture
@@ -103,7 +104,7 @@ def test_batch_modes_apply_overrides_without_inferring_ddp_world_size(tmp_path, 
     assert [item["distributed_mode"] for item in json.loads(queue_file.read_text())["items"]] == expected
 
 
-def test_legacy_queue_and_history_views_leave_saved_modes_intact(tmp_path, app_and_storage):
+def test_legacy_queue_and_history_views_leave_saved_modes_intact(tmp_path, app_and_storage, caplog):
     _, service, queue_file, history_dir = app_and_storage
     config_text = 'model_family = "moss_image"\npipeline_parallel = true\n'
     runtime_config = tmp_path / "config.runtime.toml"
@@ -120,6 +121,7 @@ def test_legacy_queue_and_history_views_leave_saved_modes_intact(tmp_path, app_a
     service._queue = json.loads(original_queue)
     modes = [item.get("distributed_mode") for item in service.get_queue_snapshot()["items"]]
     assert modes == ["pp", "single", "pp", None]
+    assert "removed.toml" in caplog.text
     assert service._queue["items"][0]["distributed_mode"] == "ddp"
     assert queue_file.read_bytes() == original_queue
     runtime_config.write_text(config_text.replace("true", "false"))
@@ -201,3 +203,57 @@ def test_malformed_pipeline_toggle_does_not_get_queued_as_ddp(tmp_path, app_and_
 
     assert service.get_queue_snapshot()["items"] == []
     assert not queue_file.exists()
+
+
+def test_pp_batch_uses_training_override_then_raw_dataset_values(tmp_path, monkeypatch):
+    path = tmp_path / "dataset.toml"
+    monkeypatch.setattr("web.services.config.datasets._dataset_config_path_from_cfg", lambda _: path)
+    cfg = {"dataset_config": str(path), "skip_cache_check": True}
+    path.write_text(
+        '[[datasets]]\nbatch_size = 2\n[[datasets.subsets]]\nimage_dir = "a"\n'
+        '[[datasets]]\nbatch_size = 4\n[[datasets.subsets]]\nimage_dir = "b"\n',
+    )
+    checks = distributed.diagnose_pp_dataset_readiness({**cfg, "train_batch_size": 8})
+    assert not any(c["key"] == "dataset_batch_size_mismatch" for c in checks)
+    assert "8" in next(c["message"] for c in checks if c["key"] == "dataset_batch_size_uniform")
+
+    checks = distributed.diagnose_pp_dataset_readiness(cfg)
+    assert any(c["key"] == "dataset_batch_size_mismatch" and c["level"] == "error" for c in checks)
+    path.write_text('[[datasets]]\nbatch_size = 0\n[[datasets.subsets]]\nimage_dir = "a"\n')
+    checks = distributed.diagnose_pp_dataset_readiness(cfg)
+    assert any(c["key"] == "dataset_batch_size_invalid" for c in checks)
+    assert not any(c["key"] == "dataset_batch_size_uniform" for c in checks)
+
+
+@pytest.mark.parametrize("batch", [0, -2, "bad", True, 1.5])
+def test_pp_invalid_training_batch_is_not_reported_as_one(monkeypatch, batch):
+    monkeypatch.setattr("web.services.config.datasets._dataset_rows_for_estimate",
+                        lambda _: [{"settings": {"batch_size": 1}}])
+    checks = distributed.diagnose_pp_dataset_readiness({"train_batch_size": batch, "skip_cache_check": True})
+    assert any(c["key"] == "dataset_batch_size_invalid" and c["level"] == "error" for c in checks)
+    assert not any(c["key"] == "dataset_batch_size_uniform" for c in checks)
+
+
+@pytest.mark.parametrize("second", [
+    None,
+    {"status": "ready", "buckets": []},
+    {"status": "partial", "buckets": [{"width": 512, "height": 768}]},
+    {"status": "partial", "buckets": [{"width": 1024, "height": 1024}]},
+])
+def test_incomplete_pp_census_does_not_decide_bucket_readiness(monkeypatch, second):
+    first = {"status": "ready", "buckets": [{"width": 1024, "height": 1024}]}
+    monkeypatch.setattr("web.services.config.datasets._dataset_rows_for_estimate", lambda _: [{}, {}])
+    census = iter([first, second])
+    monkeypatch.setattr(distributed, "_census_for_row", lambda *_: next(census))
+    checks = distributed.diagnose_pp_dataset_readiness({"skip_cache_check": True})
+    assert any(c["key"] == "dataset_census_partial" and c["level"] == "warning" for c in checks)
+    assert not {"dataset_bucket_mismatch", "dataset_bucket_uniform"} & {c["key"] for c in checks}
+
+
+@pytest.mark.parametrize("link, key", [("NV4", "comm_path_nvlink"), ("PHB", "comm_path_pcie")])
+def test_topology_does_not_claim_measurements(monkeypatch, link, key):
+    topo = f"GPU0 GPU1 CPU Affinity\nGPU0 X {link} 0-35\nGPU1 {link} X 0-35\n"
+    monkeypatch.setattr(distributed.subprocess, "run", lambda *a, **kw: SimpleNamespace(returncode=0, stdout=topo))
+    check = distributed._pp_comm_path_check([0, 1])
+    assert check["key"] == key and link in check["message"]
+    assert not any(token in check["message"] for token in ("实测", "GB/s", "MB", "%", "瓶颈"))
