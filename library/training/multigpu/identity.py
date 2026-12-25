@@ -251,8 +251,8 @@ def write_runtime_identity(
             error = f"{type(exc).__name__}: {exc}"
             try:
                 target.with_name(target.name + ".tmp").unlink(missing_ok=True)
-            except Exception:
-                pass
+            except OSError as cleanup_exc:
+                logger.debug("failed to unlink temp identity manifest (%s)", type(cleanup_exc).__name__)
 
     # Agree the outcome so every rank takes the same branch: a manifest that only
     # rank 0 knows is missing would leave the others running a run with no
