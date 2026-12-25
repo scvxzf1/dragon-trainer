@@ -80,20 +80,25 @@ def resolve_network_spec(kwargs: Mapping[str, Any]) -> NetworkSpec:
     use_ortho = _parse_bool_flag(kwargs, "use_ortho")
     use_chimera = _parse_bool_flag(kwargs, "use_chimera_hydra")
 
+    selector_matches = [
+        spec
+        for spec in NETWORK_REGISTRY.values()
+        if spec.selector is not None and spec.selector(kwargs)
+    ]
+    if len(selector_matches) > 1:
+        for spec in NETWORK_REGISTRY.values():
+            if spec.validate is not None:
+                spec.validate(kwargs)
+        names = ", ".join(spec.name for spec in selector_matches)
+        raise ValueError(
+            "multiple mutually exclusive network selectors matched: " + names
+        )
+
+    selected_spec = selector_matches[0] if selector_matches else None
     for spec in NETWORK_REGISTRY.values():
-        if spec.name in {
-            "lora",
-            "ortho",
-            "dora",
-            "hydra",
-            "ortho_hydra",
-            "chimera_hydra",
-            "stacked_experts_global_fei",
-        }:
-            continue
         if spec.validate is not None:
             spec.validate(kwargs)
-        if spec.selector is not None and spec.selector(kwargs):
+        if selected_spec is spec:
             return spec
 
     if use_chimera:
