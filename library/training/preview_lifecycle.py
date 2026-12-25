@@ -5,6 +5,9 @@ import logging
 
 import torch
 
+logger = logging.getLogger(__name__)
+_MISSING_PREVIEW_NET = object()
+
 
 def apply_preview_router_conditioning(
     network,
@@ -69,6 +72,21 @@ def reset_network_preview_routing(network, *, include_timestep_mask: bool = Fals
             fn()
 
 
+def _restore_preview_network(dit, previous):
+    try:
+        if getattr(dit, "_preview_network", _MISSING_PREVIEW_NET) is previous:
+            return
+        if previous is _MISSING_PREVIEW_NET:
+            delattr(dit, "_preview_network")
+        else:
+            object.__setattr__(dit, "_preview_network", previous)
+    except (AttributeError, TypeError) as exc:
+        logger.warning(
+            "Cannot restore _preview_network on %s: %s. The preview adapter may remain attached.",
+            type(dit).__name__, exc,
+        )
+
+
 @contextmanager
 def preview_lifecycle(dit, network, *, disable_block_swap=False, swap_context=None):
     """Enter inference once and restore RNG, swap layout and adapter mode.
@@ -81,8 +99,7 @@ def preview_lifecycle(dit, network, *, disable_block_swap=False, swap_context=No
     cuda_rng_state = torch.cuda.get_rng_state() if torch.cuda.is_available() else None
     dit_was_training = getattr(dit, "training", None) if dit is not None else None
     was_training = getattr(network, "training", True)
-    had_preview_net = hasattr(dit, "_preview_network") if dit is not None else False
-    prev_preview_net = getattr(dit, "_preview_network", None) if dit is not None else None
+    prev_preview_net = getattr(dit, "_preview_network", _MISSING_PREVIEW_NET)
     swap_attempted = False
     pause_attempted = False
     pause_completed = False
@@ -98,8 +115,11 @@ def preview_lifecycle(dit, network, *, disable_block_swap=False, swap_context=No
         if dit is not None and network is not None:
             try:
                 object.__setattr__(dit, "_preview_network", network)
-            except Exception:
-                pass
+            except (AttributeError, TypeError) as exc:
+                logger.warning(
+                    "Cannot set _preview_network on %s: %s. Preview may skip adapter routing conditions.",
+                    type(dit).__name__, exc,
+                )
         if swap_context is not None:
             if disable_block_swap:
                 raise ValueError("preview_lifecycle accepts either swap_context or disable_block_swap")
@@ -131,10 +151,7 @@ def preview_lifecycle(dit, network, *, disable_block_swap=False, swap_context=No
                 return None
 
         if dit is not None and network is not None:
-            if had_preview_net:
-                attempt(lambda: object.__setattr__(dit, "_preview_network", prev_preview_net))
-            elif hasattr(dit, "_preview_network"):
-                attempt(lambda: delattr(dit, "_preview_network"))
+            attempt(lambda: _restore_preview_network(dit, prev_preview_net))
         if swap_attempted:
             # A failed pause can have drained/moved blocks before recording its
             # paused marker. Resume if possible, otherwise rebuild training.
