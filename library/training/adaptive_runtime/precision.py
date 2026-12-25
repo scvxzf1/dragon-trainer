@@ -7,8 +7,8 @@ Use representative real activations and validate the assembled model separately.
 from __future__ import annotations
 
 import copy
-from dataclasses import asdict, dataclass
 import math
+from dataclasses import asdict, dataclass
 
 import torch
 from torch.utils._pytree import tree_flatten, tree_map, tree_unflatten
@@ -222,20 +222,18 @@ def resolve_adaptive_precision(args, *, get_capability=None) -> str:
     concrete mode is stored separately so a frozen OOM worker reproduces the
     exact parent decision.  Explicit modes are left untouched.
     """
+    from .training_config import _RESOLVED_MODES, _family_spec, _require_adaptive_mode
+
     requested = str(getattr(args, "adaptive_precision", "off") or "off").strip().lower()
+    if requested != "auto" and requested not in _RESOLVED_MODES:
+        return requested
+    spec = _family_spec(getattr(args, "model_family", None))
+    _require_adaptive_mode(spec, requested)
     if requested != "auto":
         return requested
-    from library.models.family_registry import normalize_registered_family
-
-    family = normalize_registered_family(
-        getattr(args, "model_family", "anima") or "anima",
-        source="adaptive precision model_family", allow_aliases=True,
-    )
     cached_mode = getattr(args, "adaptive_resolved_mode", None)
     cached_candidate = getattr(args, "adaptive_candidate", None)
-    if cached_mode in {"bf16", "native_fp16", "fp16_fp32", "fp32"} and cached_candidate in {
-        "bf16", "fp16", "fp32"
-    }:
+    if cached_mode in _RESOLVED_MODES and cached_candidate in {"bf16", "fp16", "fp32"}:
         # The parent may call this helper again while entering the supervisor.
         # A resolved request is now a frozen decision; do not probe hardware a
         # second time and risk a different device/backend identity.
@@ -262,24 +260,22 @@ def resolve_adaptive_precision(args, *, get_capability=None) -> str:
         if capability is None:
             mixed = str(getattr(args, "mixed_precision", "bf16") or "bf16").strip().lower()
             candidate = {"bf16": "bf16", "fp16": "fp16", "no": "fp32"}.get(mixed, "fp32")
-            fp16_mode = "native_fp16" if family == "anima" else "fp16_fp32"
-            mode = {"bf16": "bf16", "fp16": fp16_mode, "fp32": "fp32"}[candidate]
         else:
             candidate = preferred_candidate(tuple(capability))
-            fp16_mode = "native_fp16" if family == "anima" else "fp16_fp32"
-            mode = {"bf16": "bf16", "fp16": fp16_mode, "fp32": "fp32"}[candidate]
+        mode = spec.adaptive_runtime.auto_fp16_mode if candidate == "fp16" else candidate
+    _require_adaptive_mode(spec, mode)
     args.adaptive_resolved_mode = mode
     args.adaptive_candidate = candidate
     args.mixed_precision = {"bf16": "bf16", "native_fp16": "fp16", "fp16_fp32": "fp16", "fp32": "no"}[mode]
     if mode == "native_fp16":
         args.attn_mode = "torch"
         args.adaptive_resolution_reason = (
-            "Anima FP16 candidate uses native AMP with torch attention; "
+            f"{spec.display_name} FP16 candidate uses native AMP with torch attention; "
             "hardware routing is not numerical or training-quality certification"
         )
     if mode == "fp16_fp32" and getattr(args, "block_swap_restore_mode", None) in {None, "slab"}:
         args.block_swap_restore_mode = "foreach"
-    if mode in {"fp16_fp32", "fp32"} and family in {"krea2_raw", "z_image"}:
+    if mode in {"fp16_fp32", "fp32"} and spec.adaptive_runtime.auto_fp16_mode == "fp16_fp32":
         # Their validated pre-Ampere paths use native SDPA; Flash is BF16-only
         # for Z-Image and the Krea mixed contract intentionally avoids it.
         args.attn_mode = "torch"

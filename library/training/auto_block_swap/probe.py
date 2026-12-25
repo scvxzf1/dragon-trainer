@@ -2,19 +2,37 @@
 
 from __future__ import annotations
 
-import statistics
 import math
+import statistics
 import time
 from pathlib import Path
 
 import torch
 
 from library.env import resolve_model_family
+from library.models.family_registry import dispatch_model_family
+
 from .capacity import loaded_blocks, loaded_model_limit
 from .policy import host_swap_limit
+from .preferences import gpu_reserve_bytes, preference
 from .process import ProbeComplete, write_result
 from .resources import host_memory
-from .preferences import gpu_reserve_bytes, preference
+
+_ALLOW_CAPTION_DROPOUT_IN_PROBE = {
+    "anima": True,
+    "krea2_raw": False,
+    "z_image": False,
+    "qwen_image_2_1": False,
+    "moss_image": False,
+}
+
+
+def _caption_dropout_allowed(family: str) -> bool:
+    return dispatch_model_family(
+        family,
+        operation="AUTO caption dropout policy",
+        handlers=_ALLOW_CAPTION_DROPOUT_IN_PROBE,
+    )
 
 
 def _quant_bytes(state) -> int:
@@ -87,7 +105,7 @@ def check_dataset(args, group, validation_group) -> None:
         )
     if not hasattr(group, "datasets"):
         raise ValueError("AUTO v1 requires the built-in bucketed dataset")
-    if resolve_model_family(args) == "anima" and any(
+    if _caption_dropout_allowed(resolve_model_family(args)) and any(
         getattr(subset, "caption_dropout_rate", 0) > 0
         for dataset in group.datasets
         for subset in getattr(dataset, "subsets", [])

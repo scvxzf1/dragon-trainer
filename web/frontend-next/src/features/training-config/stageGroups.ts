@@ -1,7 +1,7 @@
 import { CONFIG_FIELD_CATALOG, CONFIG_STAGE_META } from "./domain/config-field-catalog.js";
 import { FIELD_OPTION_LABELS } from "./domain/labels-options.js";
 import { resolveConfigAdapterKind } from "./domain/config-field-availability.js";
-import { normalizeModelFamily } from "./domain/model-family.js";
+import { modelFamilyCapability, normalizeModelFamily } from "./domain/model-family.js";
 import type { TrainingDraft, TrainingFieldSpec } from "./trainingForm";
 import { groupResourceFields, resourceSummary } from "./resourceGroups";
 
@@ -246,9 +246,12 @@ export function stageSummary(stage: string, id: string, draft: TrainingDraft): s
   const adapterKind = resolveConfigAdapterKind(draft);
   switch (id) {
     case "models": {
+      const capability = modelFamilyCapability(family);
       const familyLabel = FIELD_OPTION_LABELS.model_family?.[family] || String(draft.model_family || "Anima");
-      const taskPart = family === "qwen_image_2_1"
-        ? ` · ${String(draft.qwen_image_2_1_task || "t2i").toLowerCase() === "edit" ? "Edit" : "T2I"}`
+      const taskKey = capability?.training_task_key;
+      const supportsTaskSummary = Boolean(taskKey && capability?.supported_tasks?.includes("edit"));
+      const taskPart = supportsTaskSummary
+        ? ` · ${String(draft[taskKey!] || "t2i").toLowerCase() === "edit" ? "Edit" : "T2I"}`
         : "";
       const modelStem = shortStem(draft.pretrained_model_name_or_path);
       return `${familyLabel}${taskPart}${modelStem ? ` · ${modelStem}` : ""}`;

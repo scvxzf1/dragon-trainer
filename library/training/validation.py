@@ -21,6 +21,7 @@ from tqdm import tqdm
 
 from library.anima import training as anima_train_utils
 from library.env import resolve_model_family
+from library.models.family_registry import dispatch_model_family
 from library.runtime.device import clean_memory_on_device
 from library.training.cmmd import (
     cmmd_from_pools,
@@ -139,12 +140,23 @@ def run_validation(
 
 def is_cmmd_supported_family(args) -> bool:
     """Return True iff the resolved model family supports CMMD sampling."""
-    family = (
-        resolve_model_family(args)
-        if getattr(args, "model_family", None) is not None
-        else "anima"
+    family = getattr(args, "model_family", None)
+    if family is None:
+        family = "anima"
+    elif family:
+        # The resolver treats an empty string as unset. Let dispatch reject it.
+        family = resolve_model_family(args)
+    return dispatch_model_family(
+        family,
+        operation="CMMD validation",
+        handlers={
+            "anima": True,
+            "krea2_raw": False,
+            "z_image": False,
+            "qwen_image_2_1": False,
+            "moss_image": False,
+        },
     )
-    return family == "anima"
 
 
 def _try_cmmd_validation(

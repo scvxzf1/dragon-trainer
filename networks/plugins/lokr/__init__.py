@@ -170,8 +170,14 @@ def _detect_from_weights(ctx: WeightDetectionContext) -> bool:
         if raw_factor is not None:
             try:
                 ctx.state["lokr_factor_stamp"] = int(float(raw_factor))
-            except (TypeError, ValueError):
-                pass
+            except (TypeError, ValueError) as exc:
+                # Detection runs once per tensor, but the metadata is shared.
+                if not ctx.state.get("lokr_factor_warned"):
+                    logger.warning(
+                        "Ignoring invalid ss_lokr_factor metadata (%s), inferring from weights",
+                        type(exc).__name__,
+                    )
+                    ctx.state["lokr_factor_warned"] = True
     if "lokr_einsum_stamp" not in ctx.state:
         raw_einsum = ctx.metadata.get("ss_lokr_use_einsum")
         if raw_einsum is not None:

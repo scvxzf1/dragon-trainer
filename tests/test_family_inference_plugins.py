@@ -29,19 +29,19 @@ def test_every_family_plugin_builds_identity_checked_runner(family, runner_type)
 
 
 @pytest.mark.parametrize("family", ["z_image", "moss_image"])
-def test_new_standalone_families_publish_single_euler_contract(family):
+def test_new_standalone_families_publish_single_batch_euler_contract(family):
     spec = get_model_family_spec(family)
-    assert spec.supported_inference_modes == frozenset({"single"})
+    assert spec.supported_inference_modes == frozenset({"single", "batch"})
     assert spec.supported_inference_samplers == frozenset({"euler"})
 
 
-def test_only_anima_publishes_legacy_batch_and_interactive_modes():
+def test_only_anima_publishes_interactive_mode():
     assert get_model_family_spec("anima").supported_inference_modes == frozenset(
         {"single", "batch", "interactive"}
     )
     for family in ("krea2_raw", "z_image", "qwen_image_2_1", "moss_image"):
         assert get_model_family_spec(family).supported_inference_modes == frozenset(
-            {"single"}
+            {"single", "batch"}
         )
 
 

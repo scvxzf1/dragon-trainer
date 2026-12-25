@@ -3,7 +3,11 @@ from __future__ import annotations
 
 from collections.abc import Iterator, Mapping
 
-from library.models.family_registry import MODEL_FAMILY_REGISTRY
+from library.models.family_registry import (
+    MODEL_FAMILY_REGISTRY,
+    ModelFamilyHandlerError,
+    dispatch_model_family,
+)
 
 POLICY = 'main-mlp-nf4-v1'
 ALL_LINEAR_POLICY = 'all-linear-nf4-v1'
@@ -53,7 +57,25 @@ def static_mlp_spec(family: str) -> tuple[str, tuple[str, ...]] | None:
     return {"moss_image": ("proj", ("ffn_up_gate", "ffn_down"))}.get(family)
 
 
+def _extra_mlp_paths(family: str) -> tuple[str, ...]:
+    try:
+        return dispatch_model_family(
+            family,
+            operation="static quantization extra MLP paths",
+            handlers={
+                "anima": (),
+                "krea2_raw": (),
+                "z_image": (),
+                "qwen_image_2_1": ("img_mlp.gate_up",),
+                "moss_image": (),
+            },
+        )
+    except ValueError as exc:
+        raise ModelFamilyHandlerError(str(exc)) from exc
+
+
 def static_scope_candidates(paths, family: str, scope: str) -> tuple[str, ...]:
+    extra_mlp_paths = _extra_mlp_paths(family)
     if scope == "all-linear":
         return tuple(sorted(paths))
     if scope not in ("main-blocks", "main-mlp"):
@@ -66,8 +88,7 @@ def static_scope_candidates(paths, family: str, scope: str) -> tuple[str, ...]:
     if scope == "main-mlp" and mlp is None:
         raise ValueError(f"No main-MLP topology for {family!r}")
     mlp_paths = {f"{mlp[0]}.{name}" for name in mlp[1]} if mlp is not None else set()
-    if family == "qwen_image_2_1":
-        mlp_paths.add("img_mlp.gate_up")
+    mlp_paths.update(extra_mlp_paths)
 
     candidates = []
     for path in paths:

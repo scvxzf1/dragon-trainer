@@ -38,7 +38,7 @@ def test_public_edit_args_fail_closed(overrides, message):
 
 @pytest.mark.parametrize("family", ["anima", "krea2_raw", "z_image"])
 def test_qwen_flags_cannot_leak_into_another_family(family):
-    with pytest.raises(SystemExit, match="Qwen task/reference flags"):
+    with pytest.raises(SystemExit, match="does not support these options"):
         prepare_inference_family(_args(), family, "single")
 
 

@@ -10,7 +10,7 @@ from uuid import uuid4
 
 import toml
 
-from library.env import anima_home, resolve_model_family
+from library.env import DEFAULT_MODEL_FAMILY, anima_home, resolve_model_family
 from library.models.family_registry import (
     MODEL_FAMILY_REGISTRY,
     get_model_family_spec,
@@ -131,7 +131,7 @@ def _save_model_configs_locked(data: dict[str, Any], settings_file: Path) -> dic
     next_global = dict(global_section)
     for key in MODEL_PATH_KEYS:
         next_global[key] = default_item[key]
-    if default_item["model_family"] == "anima":
+    if default_item["model_family"] == DEFAULT_MODEL_FAMILY:
         next_global.pop("model_family", None)
     else:
         next_global["model_family"] = default_item["model_family"]

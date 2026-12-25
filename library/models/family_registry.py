@@ -116,11 +116,13 @@ class ModelFamilySpec:
     quantization: QuantizationCapabilitySpec = _DEFAULT_QUANTIZATION
     vram_planner: VramPlannerCapabilitySpec | None = None
     adaptive_runtime: AdaptiveRuntimeCapabilitySpec = _DEFAULT_ADAPTIVE_RUNTIME
+    plugin_module: str | None = None
 
 
 MODEL_FAMILY_REGISTRY: dict[str, ModelFamilySpec] = {
     "anima": ModelFamilySpec(
         name="anima",
+        plugin_module="library.anima.plugin",
         display_name="Anima",
         aliases=frozenset({"anima"}),
         latent_space=ANIMA_F8C16_P2,
@@ -225,6 +227,7 @@ MODEL_FAMILY_REGISTRY: dict[str, ModelFamilySpec] = {
     ),
     "krea2_raw": ModelFamilySpec(
         name="krea2_raw",
+        plugin_module="library.models.krea2_raw.plugin",
         display_name="Krea-2",
         aliases=frozenset({"krea2", "krea2_raw"}),
         latent_space=ANIMA_F8C16_P2,
@@ -311,6 +314,7 @@ MODEL_FAMILY_REGISTRY: dict[str, ModelFamilySpec] = {
     ),
     "z_image": ModelFamilySpec(
         name="z_image",
+        plugin_module="library.models.z_image.plugin",
         display_name="Z-Image",
         aliases=frozenset({"zimage", "z_image"}),
         latent_space=Z_IMAGE_F8C16_P2,
@@ -382,6 +386,7 @@ MODEL_FAMILY_REGISTRY: dict[str, ModelFamilySpec] = {
     ),
     "qwen_image_2_1": ModelFamilySpec(
         name="qwen_image_2_1",
+        plugin_module="library.models.qwen_image_2_1.plugin",
         display_name="Qwen Image 2.1",
         aliases=frozenset({"qwen_image_2_1", "qwen_image_21", "qwen21"}),
         latent_space=QWEN_IMAGE_21_F16C64_P1,
@@ -452,6 +457,7 @@ MODEL_FAMILY_REGISTRY: dict[str, ModelFamilySpec] = {
     ),
     "moss_image": ModelFamilySpec(
         name="moss_image",
+        plugin_module="library.models.moss_image.plugin",
         display_name="MOSS-Image",
         aliases=frozenset({"moss", "moss_image"}),
         latent_space=MOSS_IMAGE_F16C128_P1,
@@ -635,10 +641,12 @@ def model_family_capability_catalog() -> tuple[dict[str, object], ...]:
                 "supports_method_adapters": spec.supports_method_adapters,
                 "plain_lora_only": spec.plain_lora_only,
                 "supported_tasks": sorted(spec.supported_tasks),
+                "training_task_key": spec.training_task_key,
                 "supported_preview_tasks": sorted(spec.supported_preview_tasks),
                 "max_preview_references": spec.max_preview_references,
                 "supported_inference_modes": sorted(spec.supported_inference_modes),
                 "supported_inference_samplers": sorted(spec.supported_inference_samplers),
+                "supported_inference_option_groups": sorted(spec.supported_inference_option_groups),
                 "inference_lora_policy": spec.inference_lora_policy,
                 "image_test_flow_shift_default": spec.image_test_flow_shift_default,
                 "automatic_flow_shift": spec.automatic_flow_shift,

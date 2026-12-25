@@ -602,7 +602,7 @@ def _load_settings(settings_file: Path | None = None, *, raw: dict[str, Any] | N
     # An explicit on-disk ``model_family = "anima"`` also reads back as "" so
     # the env-var override path stays unmasked.
     normalized_family = _normalize_model_family(section.get("model_family"))
-    settings["model_family"] = "" if normalized_family == "anima" else normalized_family
+    settings["model_family"] = "" if normalized_family == env.DEFAULT_MODEL_FAMILY else normalized_family
 
     # 显示当前实际使用的配置根目录（包括环境变量）
     actual_configs_root = settings_file.parent.resolve()

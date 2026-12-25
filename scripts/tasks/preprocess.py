@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -554,6 +556,47 @@ def _preprocess_rows() -> list[dict[str, Any]]:
     ]
 
 
+@dataclass(frozen=True)
+class _PreprocessFamilyPolicy:
+    resize_family_args: tuple[str, ...] = ()
+    config_vae_family_args: tuple[str, ...] = ()
+    vae_dtype_override: str | None = None
+    special_te_runner: Callable[[dict[str, Any], list[str], str | None, str | None], None] | None = None
+    config_te_runner: Callable[[dict[str, Any], list[str]], None] | None = None
+    supports_vocab_pack: bool = False
+
+    def vae_dtype(self) -> str:
+        return self.vae_dtype_override or _preprocess_precision_dtype()
+
+
+def _preprocess_family_policy(family: str) -> _PreprocessFamilyPolicy:
+    """Keep the legacy preprocess-config argv and TE runner separate from normal tasks."""
+    from library.models.family_registry import (
+        ModelFamilyHandlerError,
+        dispatch_model_family,
+    )
+
+    handlers = {
+        "anima": _PreprocessFamilyPolicy(supports_vocab_pack=True),
+        "krea2_raw": _PreprocessFamilyPolicy(),
+        "z_image": _PreprocessFamilyPolicy(),
+        "qwen_image_2_1": _PreprocessFamilyPolicy(
+            resize_family_args=("--model_family", "qwen_image_2_1"),
+            special_te_runner=_run_preprocess_te_qwen_image_2_1,
+        ),
+        "moss_image": _PreprocessFamilyPolicy(
+            config_vae_family_args=("--model_family", "moss_image"),
+            vae_dtype_override="float32",
+            special_te_runner=_run_preprocess_te_moss_image,
+            config_te_runner=_run_preprocess_te_moss_image,
+        ),
+    }
+    try:
+        return dispatch_model_family(family, operation="preprocess", handlers=handlers)
+    except ValueError as exc:
+        raise ModelFamilyHandlerError(str(exc)) from exc
+
+
 def _resize_bucket_args(settings: dict[str, Any] | None = None) -> list[str]:
     """Forward dataset bucket settings to resize_images.py.
 
@@ -575,9 +618,7 @@ def _resize_bucket_args(settings: dict[str, Any] | None = None) -> list[str]:
         merged.update(settings)
         settings = merged
 
-    out: list[str] = []
-    if _model_family() == "qwen_image_2_1":
-        out.extend(["--model_family", "qwen_image_2_1"])
+    out = list(_preprocess_family_policy(_model_family()).resize_family_args)
     mapping = (
         ("resolution", "--resolution"),
         ("min_bucket_reso", "--min_bucket_reso"),
@@ -676,8 +717,9 @@ def _run_preprocess_resize(row: dict[str, Any], extra: list[str], *, copy_captio
 
 
 def _run_preprocess_vae(row: dict[str, Any], extra: list[str]) -> None:
+    family = _model_family()
+    dtype = _preprocess_family_policy(family).vae_dtype()
     vae_batch_size, _ = _preprocess_cache_batch_sizes()
-    dtype = "float32" if _model_family() == "moss_image" else _preprocess_precision_dtype()
     run(
         [
             PY,
@@ -690,7 +732,7 @@ def _run_preprocess_vae(row: dict[str, Any], extra: list[str]) -> None:
             "--vae",
             _path("vae", "models/vae/qwen_image_vae.safetensors"),
             "--model_family",
-            _model_family(),
+            family,
             "--batch_size",
             str(vae_batch_size),
             "--dtype",
@@ -726,24 +768,22 @@ def _run_preprocess_te(
     tag_dropout_rate: str | None = None,
     backup_captions: bool = True,
 ) -> None:
+    from library.models.family_registry import (
+        ModelFamilyHandlerError,
+        get_family_plugin,
+    )
+
+    family = _model_family()
+    policy = _preprocess_family_policy(family)
     if backup_captions:
         _run_caption_backup(row)
-    family = _model_family()
-    from library.models.family_registry import get_family_plugin
 
     plugin = get_family_plugin(family, capability="cache")
     spec = plugin.text_preprocess_spec
     if spec.runner == "special":
-        if family == "qwen_image_2_1":
-            _run_preprocess_te_qwen_image_2_1(
-                row, extra, shuffle_variants, tag_dropout_rate
-            )
-        elif family == "moss_image":
-            _run_preprocess_te_moss_image(
-                row, extra, shuffle_variants, tag_dropout_rate
-            )
-        else:  # pragma: no cover - guarded by plugin metadata
-            raise RuntimeError(f"unsupported special text preprocess family: {family}")
+        if policy.special_te_runner is None:
+            raise ModelFamilyHandlerError(f"unsupported special text preprocess family: {family}")
+        policy.special_te_runner(row, extra, shuffle_variants, tag_dropout_rate)
         return
     _run_preprocess_te_from_plugin(
         row, extra, shuffle_variants, tag_dropout_rate, plugin=plugin
@@ -759,6 +799,7 @@ def _run_preprocess_te_from_plugin(
     plugin,
 ) -> None:
     """Build the common Anima/Krea-2/Z-Image text-cache command."""
+    policy = _preprocess_family_policy(plugin.family)
     spec = plugin.text_preprocess_spec
     if spec.module is None:
         raise RuntimeError(f"text preprocess plugin has no module: {plugin.family}")
@@ -830,7 +871,7 @@ def _run_preprocess_te_from_plugin(
     ]
     if spec.supports_diff_output_preservation:
         optional_args.extend(_diff_output_preservation_args(extra))
-    if plugin.family == "anima":
+    if policy.supports_vocab_pack:
         optional_args.extend(_vocab_pack_args())
     optional_args.extend([*_reuse_overwrite_args(row, kind="te"), *extra])
     cmd.extend(optional_args)
@@ -893,11 +934,15 @@ def _model_family() -> str:
     and runs without the key fall back to anima.
     """
     from library.env import normalize_model_family
+    from library.models.family_registry import ModelFamilyHandlerError
 
     raw = _path_overrides_value().get("model_family")
     if not str(raw or "").strip():
         return "anima"
-    return normalize_model_family(raw, source="preprocess model_family")
+    try:
+        return normalize_model_family(raw, source="preprocess model_family")
+    except ValueError as exc:
+        raise ModelFamilyHandlerError(str(exc)) from exc
 
 
 def _path_overrides_value() -> dict[str, Any]:
@@ -1289,8 +1334,9 @@ def cmd_preprocess_config(extra):
             i += 1
     if not cfg_path or not src_dir:
         raise SystemExit("preprocess-config requires --dataset_config <path> and --src <dir>")
+    policy = _preprocess_family_policy(_model_family())
+    dtype = policy.vae_dtype()
     vae_batch_size, text_batch_size = _preprocess_cache_batch_sizes()
-    dtype = "float32" if _model_family() == "moss_image" else _preprocess_precision_dtype()
 
     last_err: OSError | None = None
     for attempt in range(10):
@@ -1409,7 +1455,7 @@ def cmd_preprocess_config(extra):
                 *(["--cache_dir", latent_cache_dir] if latent_cache_dir else []),
                 "--vae",
                 vae_path,
-                *(["--model_family", "moss_image"] if _model_family() == "moss_image" else []),
+                *policy.config_vae_family_args,
                 "--batch_size",
                 str(vae_batch_size),
                 "--dtype",
@@ -1420,8 +1466,8 @@ def cmd_preprocess_config(extra):
                 *_path_pattern_args(filter_row),
             ]
         )
-        if _model_family() == "moss_image":
-            _run_preprocess_te_moss_image(
+        if policy.config_te_runner is not None:
+            policy.config_te_runner(
                 {**filter_row, "source_image_dir": src_dir, "text_cache_dir": text_cache_dir,
                  "prefer_json_caption": prefer_json,
                  "caption_source_mode": entry.get("caption_source_mode"),

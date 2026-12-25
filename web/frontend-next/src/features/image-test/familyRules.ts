@@ -21,39 +21,6 @@ export type ImageTestFamilyRules = FamilyDefaults & {
   error?: string;
 };
 
-const WEBUI_ATTENTION_MODES = ["flash", "torch", "sdpa", "sageattn", "flex", "xformers"];
-const ANIMA_DEFAULTS: FamilyDefaults = {
-  samplers: ["euler", "er_sde", "lcm"],
-  attentionModes: WEBUI_ATTENTION_MODES,
-  defaultAttentionMode: "flash",
-  automaticFlowShift: false,
-  supportsReferenceEdit: false,
-  maxReferences: 0,
-  supportsLora: true,
-  requiresBf16: false,
-  supportedTextEncoderDtypes: ["same", "bf16", "fp16", "fp32"],
-  flashRuntimeDtypes: null,
-};
-
-const EULER_DEFAULTS = { ...ANIMA_DEFAULTS, samplers: ["euler"] };
-const FAMILY_DEFAULTS: Record<string, FamilyDefaults> = {
-  anima: ANIMA_DEFAULTS,
-  krea2_raw: {
-    ...EULER_DEFAULTS, attentionModes: ["flash", "torch"], defaultAttentionMode: "torch", automaticFlowShift: true,
-  },
-  z_image: {
-    ...EULER_DEFAULTS, attentionModes: ["flash", "torch", "sdpa"],
-  },
-  qwen_image_2_1: {
-    ...EULER_DEFAULTS, attentionModes: ["flash", "torch", "sdpa"], defaultAttentionMode: "torch",
-    automaticFlowShift: true, supportsReferenceEdit: true, maxReferences: 4, requiresBf16: true,
-  },
-  moss_image: {
-    ...EULER_DEFAULTS, attentionModes: ["torch", "sdpa"], defaultAttentionMode: "torch",
-    supportsLora: true, requiresBf16: true, supportedTextEncoderDtypes: ["same", "bf16"],
-  },
-};
-
 const GENERIC_DEFAULTS: FamilyDefaults = {
   samplers: [],
   attentionModes: [],
@@ -67,65 +34,60 @@ const GENERIC_DEFAULTS: FamilyDefaults = {
   flashRuntimeDtypes: null,
 };
 
+// Only preferences and legacy constraints that the inference catalog may omit.
+const FAMILY_PREFERENCES: Record<string, Partial<FamilyDefaults>> = {
+  anima: { defaultAttentionMode: "flash" },
+  krea2_raw: { defaultAttentionMode: "torch", automaticFlowShift: true },
+  z_image: { defaultAttentionMode: "flash" },
+  qwen_image_2_1: {
+    defaultAttentionMode: "torch", automaticFlowShift: true, maxReferences: 4, requiresBf16: true,
+  },
+  moss_image: {
+    defaultAttentionMode: "torch", requiresBf16: true, supportedTextEncoderDtypes: ["same", "bf16"],
+  },
+};
+
 export function normalizeFamilyName(family: unknown) {
-  const name = String(family ?? "").trim().toLowerCase().replaceAll("-", "_");
-  switch (name) {
-    case "krea2": return "krea2_raw";
-    case "zimage": return "z_image";
-    case "qwen21":
-    case "qwen_image_21": return "qwen_image_2_1";
-    case "moss": return "moss_image";
-    default: return name;
-  }
+  return String(family ?? "").trim().toLowerCase().replaceAll("-", "_");
 }
 
 export function resolveImageTestFamilyRules(family: unknown, items?: ModelCapability[]): ImageTestFamilyRules {
-  const capability = normalizeFamilyName(family) ? findModelCapability(items, family) : undefined;
-  const normalizedFamily = normalizeFamilyName(capability?.name ?? family);
-  const fallback = FAMILY_DEFAULTS[normalizedFamily];
-  const status = items === undefined ? "loading" : capability ? "ready" : "unknown_family";
-  const defaults = fallback ?? GENERIC_DEFAULTS;
-  const error = status === "unknown_family"
-    ? `模型族“${normalizedFamily || "（空值）"}”未知或后端能力信息中缺少该条目，无法启动生图测试。`
-    : undefined;
-  if (status !== "ready") {
+  const key = normalizeFamilyName(family);
+  if (items === undefined) return { ...GENERIC_DEFAULTS, normalizedFamily: key, status: "loading" };
+  const capability = key ? findModelCapability(items, key) : undefined;
+  if (!capability) {
     return {
-      ...(status === "unknown_family" ? GENERIC_DEFAULTS : defaults),
-      normalizedFamily,
-      status,
-      error,
+      ...GENERIC_DEFAULTS, normalizedFamily: key, status: "unknown_family",
+      error: `模型族“${key || "（空值）"}”未知或后端能力信息中缺少该条目，无法启动生图测试。`,
     };
   }
-  const readyDefaults = defaults;
-  const supportedAttention = capability!.supported_attention_modes;
+  const normalizedFamily = normalizeFamilyName(capability.name);
+  const defaults = { ...GENERIC_DEFAULTS, ...FAMILY_PREFERENCES[normalizedFamily] };
+  const supportedAttention = capability.supported_attention_modes;
   const attentionModes = Array.isArray(supportedAttention)
     ? [...new Set(supportedAttention)]
     : [];
-  const samplers = capability!.supported_inference_samplers;
-  const supportedPreviewTasks = capability!.supported_preview_tasks;
-  const supportsReferenceEdit = Array.isArray(supportedPreviewTasks)
-    ? supportedPreviewTasks.includes("edit")
-    : false;
-  const inferenceLoraPolicy = capability!.inference_lora_policy;
+  const samplers = capability.supported_inference_samplers;
+  const editGroups = capability.supported_inference_option_groups === undefined
+    ? capability.supported_preview_tasks : capability.supported_inference_option_groups;
+  const supportsReferenceEdit = Array.isArray(editGroups) && editGroups.includes("edit");
+  const inferenceLoraPolicy = capability.inference_lora_policy;
   const supportsLora = typeof inferenceLoraPolicy === "string"
     && !["", "none", "disabled", "unsupported"].includes(inferenceLoraPolicy.trim().toLowerCase());
-  const flashRuntimeDtypes = Object.hasOwn(capability!, "flash_runtime_dtypes")
-    ? capability!.flash_runtime_dtypes ?? null
-    : readyDefaults.flashRuntimeDtypes;
-  const inferenceModes = capability!.supported_inference_modes;
-  const inferenceError = Array.isArray(inferenceModes) && !inferenceModes.includes("single")
-    ? `${capability!.display_name || normalizedFamily} 尚未接入 Web 生图测试。`
+  const inferenceModes = capability.supported_inference_modes;
+  const inferenceError = !Array.isArray(inferenceModes) || !inferenceModes.includes("single")
+    ? `${capability.display_name || normalizedFamily} 尚未接入 Web 生图测试。`
     : undefined;
   return {
-    ...readyDefaults, normalizedFamily, status: "ready", attentionModes,
-    samplers: Array.isArray(samplers) ? samplers : readyDefaults.samplers,
-    defaultAttentionMode: attentionModes.includes(readyDefaults.defaultAttentionMode)
-      ? readyDefaults.defaultAttentionMode : attentionModes[0] || "",
-    automaticFlowShift: capability!.automatic_flow_shift ?? readyDefaults.automaticFlowShift,
+    ...defaults, normalizedFamily, status: "ready", attentionModes,
+    samplers: Array.isArray(samplers) ? samplers : [],
+    defaultAttentionMode: attentionModes.includes(defaults.defaultAttentionMode)
+      ? defaults.defaultAttentionMode : attentionModes[0] || "",
+    automaticFlowShift: capability.automatic_flow_shift ?? defaults.automaticFlowShift,
     supportsReferenceEdit,
-    maxReferences: supportsReferenceEdit ? capability!.max_preview_references ?? readyDefaults.maxReferences : 0,
+    maxReferences: supportsReferenceEdit ? capability.max_preview_references ?? defaults.maxReferences : 0,
     supportsLora,
-    flashRuntimeDtypes,
+    flashRuntimeDtypes: capability.flash_runtime_dtypes ?? null,
     error: inferenceError,
   };
 }
@@ -173,12 +135,13 @@ export function resolveImageTestQwenTask(value: string) {
 export function resolveImageTestConfigDefaults(config: MergedTrainingConfig, rules: ImageTestFamilyRules) {
   const resolution = Number(config.resolution) > 0 ? String(config.resolution) : "1024";
   const precision = String(config.precision_preference ?? "bf16");
+  const defaultSampler = rules.samplers.includes("euler") ? "euler" : rules.samplers[0];
   return {
     width: resolution, height: resolution,
     infer_steps: String(config.sample_steps ?? config.infer_steps ?? 28),
     guidance_scale: String(config.guidance_scale ?? config.cfg_scale ?? 4),
     ...resolveFamilyOptions({
-      sampler: String(config.sample_sampler ?? "euler"),
+      sampler: String(config.sample_sampler ?? defaultSampler ?? ""),
       attn_mode: String(config.attn_mode ?? rules.defaultAttentionMode),
       runtime_dtype: precision,
     }),
