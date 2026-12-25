@@ -28,7 +28,7 @@ import hashlib
 import json
 import logging
 import os
-from typing import Any, Iterable, Mapping, Optional, Sequence
+from typing import Any, Callable, Iterable, Mapping, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -111,10 +111,7 @@ def _tensor_bytes(tensor: Any) -> bytes:
     flat = detached.to("cpu").contiguous().reshape(-1)
     if flat.numel() == 0:
         return b""
-    try:
-        return flat.view(torch.uint8).numpy().tobytes()
-    except Exception:  # pragma: no cover - exotic dtypes without a byte view
-        return flat.to(torch.float32).numpy().tobytes()
+    return flat.view(torch.uint8).numpy().tobytes()
 
 
 def tensor_hash(tensor: Any) -> str:
@@ -136,10 +133,7 @@ def adapter_digest(source: Any) -> dict[str, Any]:
     numel = 0
     for name, tensor in _named_tensors(source):
         tensors[name] = tensor_hash(tensor)
-        try:
-            numel += int(tensor.numel())
-        except Exception:  # pragma: no cover - defensive
-            pass
+        numel += int(tensor.numel())
     aggregate = hashlib.sha256()
     for name in sorted(tensors):
         aggregate.update(f"{name}:{tensors[name]}\n".encode("utf-8"))
@@ -177,13 +171,8 @@ def scaler_state(scaler: Any) -> dict[str, Any]:
             "scale": None if scaler.get("scale") is None else float(scaler["scale"]),
             "growth_tracker": None if growth is None else int(growth),
         }
-    scale: Optional[float] = None
     get_scale = getattr(scaler, "get_scale", None)
-    if callable(get_scale):
-        try:
-            scale = float(get_scale())
-        except Exception:  # pragma: no cover - scaler not initialised yet
-            scale = None
+    scale = float(get_scale()) if callable(get_scale) else None
     # ``torch.amp.GradScaler`` keeps the counter in ``_growth_tracker``; the old
     # public ``growth_tracker`` attribute is gone in current torch, and
     # ``state_dict()["growth_tracker"]`` is the documented view. Read all three, in
@@ -194,10 +183,7 @@ def scaler_state(scaler: Any) -> dict[str, Any]:
     if growth is None:
         state_dict = getattr(scaler, "state_dict", None)
         if callable(state_dict):
-            try:
-                growth = dict(state_dict()).get("growth_tracker")
-            except Exception:  # pragma: no cover - defensive
-                growth = None
+            growth = dict(state_dict()).get("growth_tracker")
     return {
         "present": True,
         "type": type(scaler).__name__,
@@ -218,27 +204,18 @@ def optimizer_step(optimizer: Any) -> Optional[int]:
             return int(value)
     for group in getattr(optimizer, "param_groups", None) or []:
         value = group.get("step")
-        if isinstance(value, bool):
-            continue
-        try:
+        if value is not None and not isinstance(value, bool):
             return int(value)
-        except (TypeError, ValueError):
-            continue
     state_dict = getattr(optimizer, "state_dict", None)
     if callable(state_dict):
-        try:
-            state = dict(state_dict()).get("state") or {}
-        except Exception:  # pragma: no cover - defensive
-            state = {}
+        state = dict(state_dict()).get("state") or {}
         steps = []
         for entry in state.values():
             if not isinstance(entry, Mapping):
                 continue
             value = entry.get("step")
-            try:
+            if value is not None:
                 steps.append(int(value))
-            except (TypeError, ValueError):
-                continue
         if steps:
             return max(steps)
     return None
@@ -250,17 +227,11 @@ def scheduler_lrs(scheduler: Any) -> Optional[list[float]]:
         return None
     get_last_lr = getattr(scheduler, "get_last_lr", None)
     if callable(get_last_lr):
-        try:
-            return [float(value) for value in get_last_lr()]
-        except Exception:  # pragma: no cover - scheduler without a state yet
-            pass
+        return [float(value) for value in get_last_lr()]
     groups = getattr(scheduler, "param_groups", None) or []
     lrs = []
     for group in groups:
-        try:
-            lrs.append(float(group.get("lr")))
-        except (TypeError, ValueError):
-            continue
+        lrs.append(float(group["lr"]))
     return lrs or None
 
 
@@ -288,6 +259,21 @@ def window_counts(source: Any) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
+def _unavailable(exc: Exception, **fields: Any) -> dict[str, Any]:
+    """Keep the error in the rank file and the bundle, even for identical failures."""
+    return {**fields, "status": "unavailable", "error": f"{type(exc).__name__}: {exc}"}
+
+
+def _observe(read_field: Callable[[], Any], **empty: Any) -> Any:
+    """Isolate each observation so a failed read cannot erase other evidence."""
+    try:
+        return read_field()
+    except MemoryError:
+        raise
+    except Exception as exc:
+        return _unavailable(exc, **empty)
+
+
 def build(
     *,
     rank: Optional[int] = None,
@@ -303,13 +289,20 @@ def build(
     return {
         "schema": SCHEMA,
         "rank": None if rank is None else int(rank),
-        "global_step": None if global_step is None else int(global_step),
-        "epoch": None if epoch is None else int(epoch),
-        "adapter": adapter_digest(adapter),
-        "scaler": scaler_state(scaler),
-        "optimizer": {"step": optimizer_step(optimizer)},
-        "scheduler": {"lrs": scheduler_lrs(scheduler)},
-        "window": window_counts(window),
+        "global_step": None if global_step is None else _observe(lambda: int(global_step)),
+        "epoch": None if epoch is None else _observe(lambda: int(epoch)),
+        "adapter": _observe(
+            lambda: adapter_digest(adapter),
+            count=None, numel=None, aggregate=None, tensors={},
+        ),
+        "scaler": _observe(
+            lambda: scaler_state(scaler),
+            present=scaler is not None, type=type(scaler).__name__,
+            scale=None, growth_tracker=None,
+        ),
+        "optimizer": _observe(lambda: {"step": optimizer_step(optimizer)}, step=None),
+        "scheduler": _observe(lambda: {"lrs": scheduler_lrs(scheduler)}, lrs=None),
+        "window": _observe(lambda: window_counts(window)),
     }
 
 
@@ -345,13 +338,27 @@ def build_from_loop_state(
     )
 
 
+_JSON_ERRORS = (TypeError, ValueError, OverflowError, RecursionError)
+
+
 def write(digest: Mapping[str, Any], state_dir: str) -> str:
     """Write this rank's digest file next to the other per-rank artifacts."""
     name = FILE.format(rank=int(digest["rank"]))
     path = os.path.join(state_dir, name)
     tmp = path + ".tmp"
+    payload = dict(digest)
+    try:
+        body = json.dumps(payload, sort_keys=True, indent=1)
+    except _JSON_ERRORS:
+        # Only pay for per-field checks on failure. File I/O errors still propagate.
+        for field in COMPARED_FIELDS:
+            try:
+                json.dumps(payload.get(field), sort_keys=True)
+            except _JSON_ERRORS as exc:
+                payload[field] = _unavailable(exc)
+        body = json.dumps(payload, sort_keys=True, indent=1)
     with open(tmp, "w", encoding="utf-8") as handle:
-        json.dump(dict(digest), handle, sort_keys=True, indent=1)
+        handle.write(body)
         handle.write("\n")
     os.replace(tmp, path)
     return name
@@ -364,10 +371,12 @@ def read(state_dir: str, rank: int) -> Optional[dict[str, Any]]:
     try:
         with open(path, "r", encoding="utf-8") as handle:
             payload = json.load(handle)
-    except (OSError, ValueError) as exc:
+        if not isinstance(payload, dict):
+            raise ValueError("rank digest is not an object")
+    except (OSError, ValueError, RecursionError) as exc:
         logger.warning("%s: rank digest %s is unreadable (%s)", CODE_DIGEST_MISSING, path, exc)
         return None
-    return payload if isinstance(payload, dict) else None
+    return payload
 
 
 def read_all(
@@ -385,19 +394,34 @@ def read_all(
     return digests, missing
 
 
-def _canonical(value: Any) -> str:
-    return json.dumps(value, sort_keys=True, separators=(",", ":"), default=str)
+_REQUIRED_KEYS = {
+    "adapter": ("count", "numel", "aggregate"),
+    "scaler": ("present",),
+    "optimizer": ("step",),
+    "scheduler": ("lrs",),
+    "window": (),
+}
 
 
-def _comparable_window(window: Any) -> dict[str, Any]:
-    """Window counters minus the rank-local observation-only fields."""
-    if not isinstance(window, Mapping):
-        return {}
-    return {
-        key: value
-        for key, value in window.items()
-        if key not in WINDOW_OBSERVATION_ONLY
-    }
+def _comparable(field: str, value: Any) -> Any:
+    """A missing key is different from an explicitly absent optional value."""
+    if field not in _REQUIRED_KEYS:
+        return value
+    if not isinstance(value, Mapping):
+        raise TypeError(f"{field} must be an object")
+    if value.get("status") == "unavailable":
+        return value
+    required = _REQUIRED_KEYS[field]
+    if field == "scaler" and value.get("present"):
+        required += ("type", "scale", "growth_tracker")
+    for key in required:
+        if key not in value:
+            raise KeyError(f"{field}.{key}")
+        if field == "adapter" and value[key] is None:
+            raise ValueError(f"{field}.{key} is null")
+    if field == "window":
+        return {k: v for k, v in value.items() if k not in WINDOW_OBSERVATION_ONLY}
+    return value
 
 
 def compare(
@@ -410,32 +434,33 @@ def compare(
     verifier does not have to diff JSON by hand.
     """
     ranks = [str(rank) for rank in range(max(1, int(world_size)))]
-    present = {str(key): value for key, value in dict(digests).items()}
+    present = {str(key): dict(value) for key, value in digests.items()}
     missing = [int(rank) for rank in ranks if rank not in present]
 
     codes: list[str] = []
     if missing:
         codes.append(CODE_DIGEST_MISSING)
 
-    reference_rank = next((rank for rank in ranks if rank in present), None)
+    unavailable: set[str] = set()
     differences: dict[str, dict[str, Any]] = {}
-    if reference_rank is not None:
-        reference = present[reference_rank]
-        for field in COMPARED_FIELDS:
-            values = {
-                rank: (
-                    _comparable_window(present[rank].get(field))
-                    if field == "window"
-                    else present[rank].get(field)
-                )
-                for rank in ranks
-                if rank in present
-            }
-            canonical = {rank: _canonical(value) for rank, value in values.items()}
-            if len(set(canonical.values())) > 1:
-                differences[field] = values
-        if differences:
-            codes.append(CODE_DIGEST_MISMATCH)
+    for field in COMPARED_FIELDS:
+        values = {}
+        canonical = set()
+        for rank in ranks:
+            if rank not in present:
+                continue
+            try:
+                value = _comparable(field, present[rank][field])
+                canonical.add(json.dumps(value, sort_keys=True, separators=(",", ":")))
+            except (KeyError, *_JSON_ERRORS) as exc:
+                value = present[rank][field] = _unavailable(exc)
+            values[rank] = value
+            if isinstance(value, Mapping) and value.get("status") == "unavailable":
+                unavailable.add(field)
+        if field in unavailable or len(canonical) > 1:
+            differences[field] = values
+    if differences:
+        codes.append(CODE_DIGEST_MISMATCH)
 
     if CODE_DIGEST_MISSING in codes and CODE_DIGEST_MISMATCH in codes:
         message = (
@@ -448,18 +473,15 @@ def compare(
         message = f"rank digests disagree on {sorted(differences)}"
     else:
         message = "all rank digests are bit-identical"
+    if unavailable:
+        message += f" (unavailable evidence: {sorted(unavailable)})"
 
-    # ``None`` means "nothing was compared" (no rank reported a digest at all);
-    # ``False`` means this face of group R disagrees.
-    axes = {
-        axis: (None if reference_rank is None else axis not in differences)
-        for axis in AXES
-    }
+    # A missing rank cannot confirm agreement on any axis.
+    agreement = None if missing else True
+    axes = {axis: False if axis in differences else agreement for axis in AXES}
     # ``global_step``/``epoch`` live outside the four axes but still gate equality.
     position_equal = (
-        None
-        if reference_rank is None
-        else ("global_step" not in differences and "epoch" not in differences)
+        False if "global_step" in differences or "epoch" in differences else agreement
     )
     return {
         "equal": not codes,
