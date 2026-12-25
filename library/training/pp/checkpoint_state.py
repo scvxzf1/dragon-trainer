@@ -73,6 +73,7 @@ KREA2_PP_CHECKPOINT_FORMAT = "krea2-pp-stage-checkpoint"
 #: runtime.  Families without a runtime never save one, so the default is the
 #: historical Anima format.
 _CHECKPOINT_FORMATS_BY_FAMILY = {
+    "anima": PP_CHECKPOINT_FORMAT,
     "moss_image": MOSS_IMAGE_PP_CHECKPOINT_FORMAT,
     "krea2_raw": KREA2_PP_CHECKPOINT_FORMAT,
 }
@@ -83,7 +84,10 @@ def checkpoint_format_for_family(family: str | None) -> str:
 
     if family is None:
         return PP_CHECKPOINT_FORMAT
-    return _CHECKPOINT_FORMATS_BY_FAMILY.get(str(family), PP_CHECKPOINT_FORMAT)
+    key = str(family)
+    if key not in _CHECKPOINT_FORMATS_BY_FAMILY:
+        raise ValueError(f"Unsupported PP checkpoint family: {family!r}")
+    return _CHECKPOINT_FORMATS_BY_FAMILY[key]
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _IDENTITY_KEY_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.\-]{0,63}$")

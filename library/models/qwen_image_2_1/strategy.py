@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import logging
 import os
 from pathlib import Path
 from typing import Any, List, Optional, Union
 
 import torch
 from PIL import Image
-from safetensors import safe_open
+from safetensors import SafetensorError, safe_open
 from safetensors.torch import save_file
+
+logger = logging.getLogger(__name__)
 
 from library.strategies.text import TextEncodingStrategy, TokenizeStrategy
 from library.io.cache import resolve_cache_path
@@ -227,7 +230,7 @@ def _expected_edit_reference_latent_shape(info) -> tuple[int, int, int]:
         try:
             info.edit_reference_size = (width, height)
             info._edit_reference_size_key = (info.reference_image_path, bucket_tuple)
-        except Exception:
+        except (AttributeError, TypeError):
             pass
     space = QWEN_IMAGE_21_F16C64_P1
     stride = space.vae_spatial_compression
@@ -346,7 +349,12 @@ class QwenImage21EditTextCache(QwenImage21TextCache):
                 _, ref_height, ref_width = _expected_edit_reference_latent_shape(info)
                 image_slots = handle.get_tensor("image_slots")
                 return int(image_slots.bool().sum()) == ref_height * ref_width // 4
-        except Exception:
+        except (OSError, SafetensorError, ValueError, KeyError, TypeError) as exc:
+            logger.warning(
+                "Qwen Image 2.1 Edit text cache check failed; treating as miss: %s (%s)",
+                path,
+                exc,
+            )
             return False
 
     def load_outputs_npz(self, path: str) -> List[torch.Tensor]:
@@ -506,7 +514,12 @@ class QwenImage21LatentCache(FamilyLatentCacheStrategy):
                     and metadata.get("edit_condition_fingerprint") == expected
                     and tuple(shape) == expected_shape
                 )
-        except Exception:
+        except (OSError, SafetensorError, ValueError, KeyError, TypeError) as exc:
+            logger.warning(
+                "Qwen Image 2.1 Edit reference latent cache check failed; treating as miss: %s (%s)",
+                path,
+                exc,
+            )
             return False
 
     def load_edit_reference_latent(self, info, subset):
@@ -524,7 +537,7 @@ class QwenImage21LatentCache(FamilyLatentCacheStrategy):
             if not getattr(info, "edit_reference_latent_path", None):
                 try:
                     info.edit_reference_latent_path = path
-                except Exception:
+                except (AttributeError, TypeError):
                     pass
             try:
                 st = os.stat(path)
@@ -552,6 +565,6 @@ class QwenImage21LatentCache(FamilyLatentCacheStrategy):
             if verified_disk_key is not None:
                 try:
                     info._edit_ref_latent_verified_key = verified_disk_key
-                except Exception:
+                except (AttributeError, TypeError):
                     pass
         return latent.float()
