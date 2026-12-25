@@ -216,27 +216,6 @@ class DataManagementService:
                     modified_at=self._modified_at(info.st_mtime), status="ready")
         self._apply_entry_policy(item, path, spec, direct=direct)
         return item
-        access = spec["access"]
-        if access != "cleanup":
-            item["cleanup_reason"] = "该根目录仅允许查看"
-        elif kind == "symlink":
-            item["cleanup_reason"] = "不允许清理符号链接"
-        elif kind == "other":
-            item["cleanup_reason"] = "不支持清理特殊文件"
-        elif root_id in {"project-output", "postprocessed-dataset"}:
-            item.update(cleanup_allowed=True, cleanup_reason="项目生成数据可永久删除")
-        elif root_id == "training-runs":
-            if nested_runtime:
-                item.update(cleanup_allowed=True, cleanup_reason="WebUI runtime 内生成数据可永久删除")
-            elif kind != "directory":
-                item["cleanup_reason"] = "训练运行目录只允许清理目录"
-            elif direct and self._is_runtime_dir(path):
-                item.update(cleanup_allowed=True, cleanup_reason="WebUI runtime 目录可永久删除")
-            else:
-                item["cleanup_reason"] = "缺少 WebUI runtime 标记"
-        else:
-            item["cleanup_reason"] = "该根目录仅允许查看"
-        return item
 
     def _is_nested_in_runtime_dir(self, path: Path, root: Path) -> bool:
         try:

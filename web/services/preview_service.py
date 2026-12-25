@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from pathlib import Path
 from typing import Any
 
 import toml
@@ -148,7 +149,16 @@ def get_preview_settings(
 
 
 def save_preview_settings(data: dict[str, Any]) -> dict[str, Any]:
-    current = _load_settings()
+    from web.services.config.revisioned_text import locked_text_file
+
+    settings_file = _preview_common._settings_file()
+    with locked_text_file(settings_file):
+        return _save_preview_settings_locked(data, settings_file)
+
+
+def _save_preview_settings_locked(data: dict[str, Any], settings_file: Path) -> dict[str, Any]:
+    raw = _load_raw_settings(settings_file)
+    current = _load_settings(raw=raw)
     expected_revision = data.get("revision")
     current_revision = _preview_settings_revision(current)
     if expected_revision is not None and expected_revision != current_revision:
@@ -164,9 +174,8 @@ def save_preview_settings(data: dict[str, Any]) -> dict[str, Any]:
         ),
         "custom_dir": _normalize_preview_dir(data.get("custom_dir", current["custom_dir"]) or "", allow_empty=True),
     }
-    raw = _load_raw_settings()
     raw["preview"] = next_settings
-    atomic_write_text(SETTINGS_FILE, toml.dumps(raw), encoding="utf-8")
+    atomic_write_text(settings_file, toml.dumps(raw), encoding="utf-8")
     return {
         "ok": True,
         "message": "预览图路径设置已保存",
