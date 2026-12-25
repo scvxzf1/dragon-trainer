@@ -4,10 +4,12 @@ from __future__ import annotations
 
 from hashlib import sha256
 import json
+import logging
 import os
 from pathlib import Path
 import re
 import struct
+import sys
 from typing import Any
 import zipfile
 
@@ -17,6 +19,8 @@ from library.models.family_registry import (
     normalize_registered_family,
 )
 from library.models.moss_image.cache_policy import MOSS_CACHE_QUANTIZATIONS
+
+logger = logging.getLogger(__name__)
 
 IMAGE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff", ".avif"})
 CLEANABLE_STATUSES = frozenset({"schema_drifted", "foreign_family", "orphan_no_image"})
@@ -146,18 +150,27 @@ def _read_safetensors_metadata(path: Path) -> tuple[dict[str, str] | None, str |
         if not isinstance(metadata, dict):
             return None, "corrupt_safetensors_header"
         return {str(k): str(v) for k, v in metadata.items()}, None
-    except Exception:
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        # I/O failures must not make a sidecar eligible for schema-drift cleanup.
+        logger.debug("Cache audit reason=corrupt_safetensors_header error=%s", type(exc).__name__)
         return None, "corrupt_safetensors_header"
 
 
 def _check_npz_readable(path: Path) -> str | None:
+    caller_error = sys.exception()
     try:
         with zipfile.ZipFile(path, "r") as zf:
             names = zf.namelist()
             if not any(name.endswith(".npy") for name in names):
                 return "corrupt_npz_header"
         return None
-    except Exception:
+    except (zipfile.BadZipFile, UnicodeDecodeError) as exc:
+        # ZipFile wraps directory read failures, but __context__ can also
+        # be the exception already handled by the caller.
+        cause = exc.__cause__ or exc.__context__
+        if isinstance(exc, zipfile.BadZipFile) and isinstance(cause, OSError) and cause is not caller_error:
+            raise cause from exc
+        logger.debug("Cache audit reason=corrupt_npz_header error=%s", type(exc).__name__)
         return "corrupt_npz_header"
 
 

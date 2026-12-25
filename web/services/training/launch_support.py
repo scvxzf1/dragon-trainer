@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +20,8 @@ from web.services.training.runtime_paths import (
     _resolve_display_path,
     resolve_output_root,
 )
+
+logger = logging.getLogger(__name__)
 
 
 def _load_config_file_config(*args, **kwargs):
@@ -244,7 +247,8 @@ def _resolve_auto_path_config(
         return False
     try:
         cfg = toml.loads(config_path.read_text(encoding="utf-8"))
-    except Exception:
+    except (OSError, UnicodeDecodeError, toml.TomlDecodeError) as exc:
+        logger.warning("Skipping automatic path resolution key=%s error=%s", config_key, type(exc).__name__)
         return False
     value = str(cfg.get(config_key) or "").strip()
     if value.lower() != "auto" and not is_history_path_fn(value):
