@@ -584,9 +584,14 @@ def apply_dataset_preset_to_training_config(
         )
     except toml.TomlDecodeError as exc:
         raise ValueError(f"训练配置 TOML 无法解析: {exc}") from exc
+    raw_family = training_values.get("model_family")
+    if raw_family is None:
+        raw_family = "anima"
+    elif isinstance(raw_family, str) and not raw_family.strip():
+        raise ValueError("训练配置 model_family 不能为空")
     try:
         model_family = normalize_registered_family(
-            training_values.get("model_family") or "anima",
+            raw_family,
             source="训练配置 model_family",
             allow_aliases=True,
         )
@@ -611,7 +616,7 @@ def apply_dataset_preset_to_training_config(
         "prior_loss_weight": compatibility_defaults["prior_loss_weight"],
     }
     values.update(task_values)
-    if str(training_values.get("model_family") or "anima").strip() != model_family:
+    if str(raw_family).strip() != model_family:
         values["model_family"] = model_family
     # Bind stage schedule from dataset preset into the training config so runtime
     # and preflight still see the schedule after apply.
