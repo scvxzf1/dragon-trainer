@@ -22,10 +22,50 @@ from library.datasets.dataset_getitem_sample import (
 from library.datasets.dataset_getitem_stack import assemble_training_example
 
 
+_SHARED_DATALOADER_EPOCH = None
+_SHARED_DATALOADER_STEP = None
+
+
+def register_shared_dataloader_state(epoch, step):
+    """Make collator counters available to forked or spawned workers."""
+    global _SHARED_DATALOADER_EPOCH, _SHARED_DATALOADER_STEP
+    _SHARED_DATALOADER_EPOCH = epoch
+    _SHARED_DATALOADER_STEP = step
+
+
+def register_dataset_dataloader_state(dataset, epoch, step):
+    """Attach counters to DatasetGroup leaves after the first collated batch."""
+    datasets = getattr(dataset, "datasets", None)
+    for member in datasets if datasets is not None else (dataset,):
+        if hasattr(member, "current_epoch") and hasattr(member, "set_current_epoch"):
+            member._dataloader_epoch_ref = epoch
+            member._dataloader_step_ref = step
+
+
+def _sync_dataloader_state(dataset):
+    epoch_ref = getattr(dataset, "_dataloader_epoch_ref", None)
+    step_ref = getattr(dataset, "_dataloader_step_ref", None)
+    if epoch_ref is None:
+        if torch.utils.data.get_worker_info() is None:
+            return
+        epoch_ref = _SHARED_DATALOADER_EPOCH
+        step_ref = _SHARED_DATALOADER_STEP
+    if epoch_ref is None:
+        return
+
+    epoch = int(epoch_ref.value)
+    if dataset.current_epoch != epoch:
+        dataset.set_current_epoch(epoch)
+    step = int(step_ref.value)
+    if dataset.current_step != step:
+        dataset.set_current_step(step)
+
+
 class DatasetGetItemMixin:
     """Mixin implementing training-time ``__getitem__`` assembly."""
 
     def __getitem__(self, index):
+        _sync_dataloader_state(self)
         bucket = self.bucket_manager.buckets[self.buckets_indices[index].bucket_index]
         bucket_batch_size = self.buckets_indices[index].bucket_batch_size
         image_index = self.buckets_indices[index].batch_index * bucket_batch_size

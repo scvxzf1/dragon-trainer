@@ -65,10 +65,20 @@ class FrozenPackedLinear(nn.Module):
         base = F.linear(x, self.weight, self.bias)
         parts = torch.split(base, self.split_sizes, dim=-1)
         weight_parts = torch.split(self.weight, self.split_sizes, dim=0)
+        bias_parts = (
+            torch.split(self.bias, self.split_sizes, dim=0)
+            if self.bias is not None
+            else None
+        )
         outputs = []
-        for part, weight, chain in zip(parts, weight_parts, self._lora_chains):
+        for index, (part, weight, chain) in enumerate(
+            zip(parts, weight_parts, self._lora_chains)
+        ):
             for lora in chain:
-                delta = lora.compute_delta(x, part.dtype, base_output=part, base_weight=weight)
+                kwargs = {"base_output": part, "base_weight": weight}
+                if bias_parts is not None and getattr(lora, "_uses_base_bias", False):
+                    kwargs["base_bias"] = bias_parts[index]
+                delta = lora.compute_delta(x, part.dtype, **kwargs)
                 part = part + delta.to(part.dtype)
             outputs.append(part)
         return tuple(outputs)

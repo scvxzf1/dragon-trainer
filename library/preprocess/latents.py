@@ -14,6 +14,9 @@ from __future__ import annotations
 
 import logging
 import os
+import tempfile
+import zipfile
+import zlib
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -33,6 +36,24 @@ from library.preprocess._dataset import PreprocessStats, group_by_shape, walk_im
 from library.preprocess._progress import ProgressFn
 from library.preprocess.adaptive_batch import AutoBatcher, batch_size_arg, iter_batches
 from library.strategies.latent_geometry import validate_latent_batch_geometry
+
+
+_CORRUPT_NPZ_ERRORS = (EOFError, zipfile.BadZipFile, ValueError, zlib.error)
+
+
+def _warn_corrupt_latent_cache(npz_path: Path, exc: BaseException) -> None:
+    print(
+        f"  ⚠ Corrupt latent cache {npz_path} "
+        f"({type(exc).__name__}: {exc}); rebuilding."
+    )
+
+
+def _latent_cache_exists(npz_path: Path) -> bool:
+    try:
+        npz_path.stat()
+    except FileNotFoundError:
+        return False
+    return True
 
 
 def get_latents_npz_path(
@@ -74,6 +95,7 @@ def _latent_cached(
     *,
     cache_identity: dict | None = None,
     require_cache_identity: bool = False,
+    latent_channels: int | None = None,
 ) -> bool:
     """True iff ``npz_path`` already holds the ``(w, h)`` latent.
 
@@ -81,26 +103,36 @@ def _latent_cached(
     each), so the check is per-resolution, not whole-file existence. A
     truncated / unreadable NPZ counts as not-cached (it'll be re-encoded).
     ``vae_spatial_compression`` converts pixel ``(w,h)`` to latent ``(H,W)``."""
-    if not npz_path.exists():
+    if not _latent_cache_exists(npz_path):
         return False
     key = f"latents_{h // vae_spatial_compression}x{w // vae_spatial_compression}"
     try:
-        with np.load(npz_path) as npz:
-            keys = set(npz.files)
+        with np.load(npz_path, allow_pickle=False) as npz:
             if cache_identity is not None:
                 recorded = _identity.read_npz_stamp(npz)
-        if cache_identity is not None:
-            # A sidecar encoded by a different VAE must be rebuilt even when the
-            # requested resolution key is present.
-            if _identity.evaluate(
-                recorded, cache_identity, require_identity=require_cache_identity
-            ) == "stale":
+                # A sidecar encoded by a different VAE must be rebuilt even
+                # when the requested resolution key is present.
+                if _identity.evaluate(
+                    recorded, cache_identity, require_identity=require_cache_identity
+                ) == "stale":
+                    return False
+                if _identity.compare(recorded, cache_identity) == "absent":
+                    _identity.warn_legacy("VAE latent", npz_path)
+            if key not in npz:
                 return False
-            if _identity.compare(recorded, cache_identity) == "absent":
-                _identity.warn_legacy("VAE latent", npz_path)
-        return key in keys
-    except Exception as exc:  # noqa: BLE001 — unreadable cache must trigger rebuild
-        logger.debug("Latent cache %s unreadable (%s); treating as missing", npz_path, type(exc).__name__)
+            latent = npz[key]
+            expected_hw = (h // vae_spatial_compression, w // vae_spatial_compression)
+            if latent.dtype.kind != "f" or latent.ndim not in (3, 4):
+                return False
+            if tuple(latent.shape[-2:]) != expected_hw:
+                return False
+            if latent_channels is not None and latent.shape[0] != latent_channels:
+                return False
+            if latent.ndim == 4 and latent.shape[1] != 1:
+                return False
+            return bool(np.isfinite(latent).all())
+    except _CORRUPT_NPZ_ERRORS as exc:
+        _warn_corrupt_latent_cache(npz_path, exc)
         return False
 
 
@@ -115,13 +147,15 @@ def count_pending_latents(
     vae_spatial_compression: int = 8,
     cache_identity: dict | None = None,
     require_cache_identity: bool = False,
+    latent_channels: int | None = None,
 ) -> tuple[int, int]:
     """Return ``(pending, total)`` latent caches **without loading the VAE**.
 
     ``pending`` is the number of images whose ``(W, H)`` latent isn't already
     on disk; ``total`` is every enumerated image. Mirrors the per-resolution
     skip in :func:`cache_latents`, so the entry point can skip the (slow) VAE
-    load entirely when ``pending == 0``. Reads only NPZ headers (no decode).
+    load entirely when ``pending == 0``. Reads only the requested latent array,
+    without decoding unrelated resolution keys.
     With ``overwrite`` every enumerated image counts as pending."""
     image_files = walk_images(data_dir, recursive=recursive, pattern=path_pattern)
     if overwrite:
@@ -143,6 +177,7 @@ def count_pending_latents(
                 vae_spatial_compression=vae_spatial_compression,
                 cache_identity=cache_identity,
                 require_cache_identity=require_cache_identity,
+                latent_channels=latent_channels,
             ):
                 pending += 1
     return pending, len(image_files)
@@ -160,6 +195,7 @@ def _decode_batch(
     cache_identity: dict | None = None,
     require_cache_identity: bool = False,
     skip_corrupt: bool = False,
+    latent_channels: int | None = None,
 ) -> tuple[
     list[Path],
     list[tuple[Path, str]],
@@ -191,6 +227,7 @@ def _decode_batch(
             w,
             h,
             vae_spatial_compression=vae_spatial_compression,
+            latent_channels=latent_channels,
             cache_identity=cache_identity,
             require_cache_identity=require_cache_identity,
         ):
@@ -207,6 +244,34 @@ def _decode_batch(
     return skipped, failed, kept, img_batch
 
 
+def _load_previous_latents(npz_path: Path, cache_identity: dict | None) -> dict:
+    if not _latent_cache_exists(npz_path):
+        return {}
+    try:
+        with np.load(npz_path, allow_pickle=False) as npz:
+            previous = _identity.read_npz_stamp(npz)
+            state = (
+                None
+                if cache_identity is None
+                else _identity.compare(previous, cache_identity)
+            )
+            if state == "match" or cache_identity is None:
+                return {key: npz[key] for key in npz.files}
+            if state == "mismatch":
+                print(
+                    f"  VAE identity changed for {npz_path.name}: dropping "
+                    "latents encoded by the previous VAE."
+                )
+            else:
+                print(
+                    f"  Latent cache {npz_path.name} has no matching VAE "
+                    "identity; dropping legacy latent keys."
+                )
+    except _CORRUPT_NPZ_ERRORS as exc:
+        _warn_corrupt_latent_cache(npz_path, exc)
+    return {}
+
+
 def _save_batch(
     items: list[tuple[Path, np.ndarray, tuple[int, int]]],
     *,
@@ -218,30 +283,28 @@ def _save_batch(
     batch don't race. Runs on a worker thread, overlapping the next GPU encode."""
     for npz_path, lat_np, size in items:
         key_reso_suffix = f"_{lat_np.shape[-2]}x{lat_np.shape[-1]}"
-        kwargs: dict = {}
-        if npz_path.exists():
-            with np.load(npz_path) as npz:
-                previous = _identity.read_npz_stamp(npz)
-                stale = (
-                    cache_identity is not None
-                    and _identity.compare(previous, cache_identity) == "mismatch"
-                )
-                if stale:
-                    # Other resolutions in this file came from the previous VAE
-                    # and are equally stale, so they are dropped, not carried.
-                    print(
-                        f"  VAE identity changed for {npz_path.name}: dropping "
-                        "latents encoded by the previous VAE."
-                    )
-                else:
-                    for key in npz.files:
-                        kwargs[key] = npz[key]
+        kwargs = _load_previous_latents(npz_path, cache_identity)
         if cache_identity is not None:
             kwargs[_identity.NPZ_KEY] = _identity.encode_npz(cache_identity)
         kwargs[f"latents{key_reso_suffix}"] = lat_np
         kwargs[f"original_size{key_reso_suffix}"] = np.array(list(size))
         kwargs[f"crop_ltrb{key_reso_suffix}"] = np.array([0, 0, size[0], size[1]])
-        np.savez(npz_path, **kwargs)
+        tmp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                dir=npz_path.parent,
+                prefix=f".{npz_path.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as fh:
+                tmp_path = Path(fh.name)
+                np.savez(fh, **kwargs)
+                fh.flush()
+            os.replace(tmp_path, npz_path)
+        except BaseException:
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
+            raise
 
 
 def _encode_latent_batch(vae, images, encode_fn):
@@ -285,6 +348,7 @@ def cache_latents(  # guard-ok: this focused fix preserves the existing cache or
     longer idles between batches. ``io_workers`` sizes those pools (default
     ``min(8, cpu_count)``). Output is byte-identical to the serial path."""
     batch_size = batch_size_arg(batch_size)
+    latent_channels = latent_spec.latent_channels if latent_spec is not None else None
     image_files = walk_images(data_dir, recursive=recursive, pattern=path_pattern)
     stats = PreprocessStats(seen=len(image_files))
     corrupt: list[tuple[Path, str]] = []
@@ -347,6 +411,7 @@ def cache_latents(  # guard-ok: this focused fix preserves the existing cache or
                 cache_identity,
                 require_cache_identity,
                 skip_corrupt,
+                latent_channels,
             )
         )
         return True

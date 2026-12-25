@@ -192,7 +192,7 @@ class StackedExpertsLoRAModule(BaseLoRAModule):
             lx = lx * self.lambda_layer.to(compute_dtype)
             # T-LoRA is training-only; (1, r) broadcasts over the expert axis.
             if self.training:
-                lx = lx * self._timestep_mask
+                lx = lx * self._timestep_mask.to(lx.dtype)
 
             if self.dropout is not None and self.training:
                 lx = torch.nn.functional.dropout(lx, p=self.dropout)
@@ -218,7 +218,7 @@ class StackedExpertsLoRAModule(BaseLoRAModule):
             )
 
             if self.training:
-                lx = lx * self._timestep_mask
+                lx = lx * self._timestep_mask.to(lx.dtype)
             if self.dropout is not None and self.training:
                 lx = torch.nn.functional.dropout(lx, p=self.dropout)
 

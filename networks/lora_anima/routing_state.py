@@ -113,6 +113,17 @@ def wire_shared_freq_routing_buffers(network) -> None:
     network._shared_freq_routing_weights = canonical
 
 
+def _rebind_timestep_mask_buffers(modules, mask: torch.Tensor) -> None:
+    for module in modules:
+        module_mask = getattr(module, "_timestep_mask", None)
+        if (
+            module_mask is not mask
+            or module_mask.device != mask.device
+            or module_mask.shape != mask.shape
+        ):
+            module._timestep_mask = mask
+
+
 def set_timestep_mask(
     network, timesteps: torch.Tensor, max_timestep: float = 1.0
 ) -> None:
@@ -121,14 +132,20 @@ def set_timestep_mask(
 
     max_rank = network.cfg.lora_dim
     mask = getattr(network, "_shared_timestep_mask", None)
-    if mask is None or mask.device != timesteps.device:
+    expected_shape = (1, max_rank)
+    if (
+        mask is None
+        or mask.device != timesteps.device
+        or mask.shape != expected_shape
+    ):
         mask = torch.zeros(1, max_rank, device=timesteps.device)
         network._shared_timestep_mask = mask
         network._timestep_mask_arange = torch.arange(
             max_rank, device=timesteps.device
         )
-        for lora in network.text_encoder_loras + network.unet_loras:
-            lora._timestep_mask = mask
+    _rebind_timestep_mask_buffers(
+        network.text_encoder_loras + network.unet_loras, mask
+    )
 
     t = timesteps.float().mean()
     frac = ((max_timestep - t) / max_timestep).clamp(min=0.0, max=1.0)
@@ -152,12 +169,16 @@ def set_reft_timestep_mask(
     reft_dim = network.cfg.reft_dim
 
     mask = getattr(network, "_shared_reft_mask", None)
-    if mask is None or mask.device != timesteps.device:
+    expected_shape = (1, reft_dim)
+    if (
+        mask is None
+        or mask.device != timesteps.device
+        or mask.shape != expected_shape
+    ):
         mask = torch.zeros(1, reft_dim, device=timesteps.device)
         network._shared_reft_mask = mask
         network._reft_mask_arange = torch.arange(reft_dim, device=timesteps.device)
-        for reft in refts:
-            reft._timestep_mask = mask
+    _rebind_timestep_mask_buffers(refts, mask)
 
     t = timesteps.float().mean()
     frac = ((max_timestep - t) / max_timestep).clamp(min=0.0, max=1.0)
@@ -167,11 +188,26 @@ def set_reft_timestep_mask(
 
 
 def clear_timestep_mask(network) -> None:
+    """Restore shared masks after the current forward/backward step.
+
+    The in-place fill preserves the shared object, so call this after backward.
+    Clearing between forward and backward can invalidate autograd's saved mask.
+    """
     shared = getattr(network, "_shared_timestep_mask", None)
     if shared is not None:
+        _rebind_timestep_mask_buffers(
+            getattr(network, "text_encoder_loras", [])
+            + getattr(network, "unet_loras", []),
+            shared,
+        )
         shared.fill_(1.0)
     shared_reft = getattr(network, "_shared_reft_mask", None)
     if shared_reft is not None:
+        _rebind_timestep_mask_buffers(
+            getattr(network, "text_encoder_refts", [])
+            + getattr(network, "unet_refts", []),
+            shared_reft,
+        )
         shared_reft.fill_(1.0)
 
 
