@@ -1,10 +1,8 @@
 """Model loading helpers extracted from AnimaTrainer.
 
 Keeps DiT / TE / VAE load order and freeze-merge behavior identical to train.py.
-Family dispatch (stage 6): ``resolve_model_family(args)`` selects Anima
-(Qwen3+T5 cross-attn DiT), Krea-2-Raw (Qwen3-VL single-stream MMDiT), or
-Z-Image (Diffusers flow transformer). Adaptive precision islands are installed
-in each family loader before adapter and offloader setup.
+Model loaders and cache strategies share training family resolution. Adaptive
+precision islands are installed before adapter and offloader setup.
 """
 
 from __future__ import annotations
@@ -14,11 +12,12 @@ from torch import nn
 
 from library.anima import weights as anima_utils
 from library.config.normalize import requires_post_apply_packing
-from library.env import resolve_model_family
+from library.env import normalize_model_family, resolve_model_family
 from library.models import qwen_vae as qwen_image_autoencoder_kl
 from library.models.family_registry import dispatch_model_family, get_model_family_spec
 from library.quantization.training import validate_mixed_nf4_training, validate_qtip_training
 from library.runtime.block_swap_controller import BlockSwapConfig
+from library.training.anima_strategies import resolve_training_family
 from library.training.probes import maybe_probe_components as _maybe_probe_components
 from library.training.train_bootstrap import resolve_block_swap_profile_jsonl
 from library.training.v100_flash import (
@@ -58,15 +57,19 @@ def _probe_block_swap_enabled(
 
 def _install_adaptive_precision(model, args, accelerator, family: str, *, trainer=None) -> None:
     """Install frozen precision islands before adapter/offloader setup."""
+    family = normalize_model_family(family, source="adaptive precision model_family")
     if not _adaptive_islands_enabled(args):
         from library.training.adaptive_runtime.native_runtime import NativeStartupRuntime
         from library.training.adaptive_runtime.native_precision import native_enabled
 
+        if not native_enabled(args):
+            return
         runtime = getattr(trainer, "_adaptive_training_runtime", None)
-        if native_enabled(args) and family == "krea2_raw":
+        if get_model_family_spec(family).adaptive_runtime.native_guard_policy == "krea2_native_guards":
             from library.training.adaptive_runtime.native_family import install_guards
+
             install_guards(model, family)
-        if native_enabled(args) and type(runtime) is NativeStartupRuntime:
+        if type(runtime) is NativeStartupRuntime:
             runtime.capture_model(model)
             runtime.validate_swap_capacity(model, family)
             trainer._native_precision_model = model
@@ -167,7 +170,7 @@ def _load_qwen_image_2_1_vae(args, weight_dtype):
 
 
 def load_target_model(trainer, args, weight_dtype, accelerator, load_qwen3=True, load_vae=True):
-    family = resolve_model_family(args)
+    family = resolve_training_family(args, resolver=resolve_model_family)
     trainer.is_swapping_blocks = (
         args.blocks_to_swap is not None and args.blocks_to_swap > 0
     )
@@ -201,7 +204,7 @@ def load_target_model(trainer, args, weight_dtype, accelerator, load_qwen3=True,
         vae = None
 
     # Return format: (model_type, text_encoders, vae, unet). model_type is the
-    # family name stamped into training metadata (anima | krea2_raw).
+    # family name stamped into training metadata.
     return family, [qwen3_text_encoder], vae, None  # unet loaded lazily
 
 
@@ -225,7 +228,7 @@ def resolve_moss_fusion_args(args):
 def load_unet_lazily(trainer, args, weight_dtype, accelerator, text_encoders) -> tuple[nn.Module, list[nn.Module]]:
     from library.ops.fusion_config import configure_dit_triton_fusion
 
-    family = resolve_model_family(args)
+    family = resolve_training_family(args, resolver=resolve_model_family)
     resolve_fusion_args, loader = dispatch_model_family(
         family,
         operation="training DiT loading",

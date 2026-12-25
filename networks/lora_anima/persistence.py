@@ -23,12 +23,31 @@ from networks.lora_anima.loading import (
 )
 
 
+def _require_checkpoint_family(metadata, model_family, *, checkpoint):
+    from networks.lora_anima.factory import require_adapter_family
+
+    # The shared checker skips comparisons without a target and treats an
+    # empty stamp like a missing one. Only an absent key is a legacy adapter.
+    if "ss_model_family" in metadata:
+        normalize_model_family(metadata["ss_model_family"], source="checkpoint ss_model_family")
+    require_adapter_family(metadata, model_family, checkpoint=checkpoint)
+
+
 def stamp_lora_save_metadata(
     metadata: Dict[str, str],
     cfg: LoRANetworkCfg,
     spec: NetworkSpec,
     network=None,
 ) -> None:
+    # Validate before mutating the caller's metadata. Only a missing family
+    # (None) inherits the legacy checkpoint default, never an explicit blank.
+    raw_family = getattr(cfg, "model_family", None)
+    model_family = normalize_model_family(
+        "anima" if raw_family is None else raw_family,
+        source="LoRA checkpoint model_family",
+    )
+    if "ss_model_family" in metadata:
+        _require_checkpoint_family(metadata, model_family, checkpoint="LoRA save metadata")
     if metadata:
         metadata["ss_network_spec"] = spec.name
 
@@ -194,16 +213,8 @@ def stamp_lora_save_metadata(
             list(cfg.text_encoder_target_replace_modules)
         )
 
-    # Model family stamp (Krea-2-Raw migration). Stamped only for non-anima
-    # families so anima checkpoints stay byte-identical (anima is the implicit
-    # default at load — absence is read as "anima"). The inference loader has
-    # no ``args``; this is the only way it can dispatch DiT / text-encoder /
-    # forward path from the checkpoint alone.
-    raw_family = getattr(cfg, "model_family", None)
-    model_family = normalize_model_family(
-        "anima" if raw_family is None else raw_family,
-        source="LoRA checkpoint model_family",
-    )
+    # Checkpoint format contract: an absent stamp means Anima even if the
+    # runtime default changes. Only Anima owns the 40-block identity below.
     if model_family != "anima":
         metadata["ss_model_family"] = model_family
     elif (
@@ -237,20 +248,18 @@ def load_lora_network_weights(network, file):
 
         from library.anima.compat import validate_adapter_metadata
 
-        weights_sd = load_file(file)
         with safe_open(file, framework="pt") as handle:
             file_metadata = dict(handle.metadata() or {})
         # Resume / warm-start must agree on family before any tensor lands in
         # the network: the cfg family selected the target containers at build
         # time, so a foreign checkpoint can only half-load.
-        from networks.lora_anima.factory import require_adapter_family
-
-        require_adapter_family(
+        _require_checkpoint_family(
             file_metadata,
             getattr(getattr(network, "cfg", None), "model_family", None),
             checkpoint=file,
         )
         validate_adapter_metadata(file_metadata, network)
+        weights_sd = load_file(file)
     else:
         weights_sd = torch.load(file, map_location="cpu")
 
