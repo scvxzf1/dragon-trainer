@@ -133,7 +133,7 @@ class StepExpertLoRAModule(BaseLoRAModule):
                 x_lora.float(), self.lora_down.weight.float()
             )
 
-        lx = lx * self._timestep_mask
+        lx = lx * self._timestep_mask.to(lx.dtype)
 
         if self.dropout is not None:
             lx = torch.nn.functional.dropout(lx, p=self.dropout)
