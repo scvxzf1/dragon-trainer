@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import logging
 import math
 import os
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 from functools import partial
 from typing import Mapping
@@ -173,12 +174,15 @@ def compute_weight_frob_layer_scales(norms: torch.Tensor, power: float) -> torch
 _WHITEN_CPU_BATCH_BYTES = 16 * 1024**2
 _WHITEN_BATCH_BYTES = 64 * 1024**2
 _WHITEN_BACKEND_ENV = "DRAGON_ENERGY_EQ_WHITEN_BACKEND"
+_WHITEN_STATS_ENV = "DRAGON_ENERGY_EQ_WHITEN_STATS"
 
 
 def _whitening_backend() -> str:
     backend = os.getenv(_WHITEN_BACKEND_ENV, "eigh").strip().lower()
-    if backend not in ("eigh", "eigh_fp64", "ns", "svd", "batched_svd"):
-        raise ValueError(f"{_WHITEN_BACKEND_ENV} must be eigh, eigh_fp64, ns, svd or batched_svd, got {backend!r}")
+    if backend not in ("eigh", "eigh_fp64", "eigh_tiered", "ns", "svd", "batched_svd"):
+        raise ValueError(
+            f"{_WHITEN_BACKEND_ENV} must be eigh, eigh_fp64, eigh_tiered, ns, svd or batched_svd, got {backend!r}"
+        )
     return backend
 
 
@@ -214,31 +218,68 @@ def _ns_inv_sqrt(gram: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     return z * scale.rsqrt(), residual < 1e-5
 
 
-def _batched_polar(matrix: torch.Tensor, backend: str) -> torch.Tensor:
+def _gram_polar(
+    matrix: torch.Tensor, backend: str, *, check_residual: bool
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return polar candidates and the batch indices that need a stronger solver."""
+    # Rebuild the Gram from the original gradients and keep the product in FP64.
+    work = matrix.double() if backend == "eigh_fp64" else matrix
     tall = matrix.size(1) > matrix.size(2)
-    wide = matrix.mT if tall else matrix
+    wide = work.mT if tall else work
+    gram = torch.bmm(wide, wide.mT)
     if backend == "eigh_fp64":
-        if wide.device.type == "mps":
-            raise ValueError("eigh_fp64 whitening is not supported on MPS devices")
-        wide64 = wide.double()
-        gram = torch.bmm(wide64, wide64.mT)
-        inverse64, reliable = _eigh_inv_sqrt(gram, rel_tol=1e-11)
-        m64 = matrix.double()
-        polar = (torch.bmm(m64, inverse64) if tall else torch.bmm(inverse64, m64)).to(matrix.dtype)
+        inverse, reliable = _eigh_inv_sqrt(gram, rel_tol=1e-11)
     else:
-        gram = torch.bmm(wide, wide.mT)
         inverse, reliable = _ns_inv_sqrt(gram) if backend == "ns" else _eigh_inv_sqrt(gram)
-        polar = torch.bmm(matrix, inverse) if tall else torch.bmm(inverse, matrix)
-    # A pseudoinverse drops null directions that the original thin SVD
-    # completes. Gather exceptions once per chunk, in the original orientation.
+    polar = (torch.bmm(work, inverse) if tall else torch.bmm(inverse, work)).to(matrix.dtype)
+    if check_residual:
+        # ||I - R G R||_F / ||I||_F checks orthogonality on the small Gram
+        # without another product over the long dimension of the projection.
+        rank = gram.size(-1)
+        identity = torch.eye(rank, dtype=gram.dtype, device=gram.device)
+        residual = torch.baddbmm(identity, torch.bmm(inverse, gram), inverse, alpha=-1)
+        reliable &= torch.linalg.matrix_norm(residual) <= 1e-4 * math.sqrt(rank)
+        reliable &= torch.isfinite(polar.norm(dim=(-2, -1)))
     nonzero = gram.diagonal(dim1=-2, dim2=-1).amax(-1) > 0
-    indices = (nonzero & ~reliable).nonzero(as_tuple=True)[0]
+    return polar, (nonzero & ~reliable).nonzero(as_tuple=True)[0]
+
+
+def _batched_polar(
+    matrix: torch.Tensor, backend: str, stats: Counter[str] | None = None
+) -> torch.Tensor:
+    tiered = backend == "eigh_tiered"
+    if (tiered or backend == "eigh_fp64") and matrix.device.type == "mps":
+        raise ValueError(f"{backend} whitening is not supported on MPS devices")
+    polar, indices = _gram_polar(matrix, backend, check_residual=tiered)
+    fp64_count = matrix.size(0) if backend == "eigh_fp64" else 0
+    if tiered and indices.numel():
+        fp64_count = indices.numel()
+        # A wide projection may fill a chunk by itself. For a full retry,
+        # release the rejected output and avoid a full-size gather and scatter.
+        if fp64_count == matrix.size(0):
+            del polar
+            polar, indices = _gram_polar(matrix, "eigh_fp64", check_residual=True)
+        else:
+            retry, failed = _gram_polar(matrix.index_select(0, indices), "eigh_fp64", check_residual=True)
+            polar.index_copy_(0, indices, retry)
+            del retry
+            indices = indices.index_select(0, failed)
+    # A pseudoinverse drops null directions that the original thin SVD
+    # completes. Keep the original orientation even for a partial retry.
     if indices.numel():
-        polar.index_copy_(0, indices, _svd_polar(matrix.index_select(0, indices)))
+        if tiered and indices.numel() == matrix.size(0):
+            del polar
+            polar = _svd_polar(matrix)
+        else:
+            polar.index_copy_(0, indices, _svd_polar(matrix.index_select(0, indices)))
+    if stats is not None:
+        stats.update(total=matrix.size(0), fp64=fp64_count, svd=indices.numel())
     return polar
 
 
-def _whiten_batch(grad: torch.Tensor, beta: float, backend: str) -> torch.Tensor:
+def _whiten_batch(
+    grad: torch.Tensor, beta: float, backend: str, stats: Counter[str] | None = None
+) -> torch.Tensor:
     """Whiten independent matrices, keeping invalid inputs visible to GradScaler."""
     with torch.autocast(device_type=grad.device.type, enabled=False):
         matrix = grad.float()
@@ -247,7 +288,12 @@ def _whiten_batch(grad: torch.Tensor, beta: float, backend: str) -> torch.Tensor
         # Rescale only extreme magnitudes to keep FP32 sums of squares in range.
         scale = torch.where(active & ((peak < 1e-12) | (peak > 1e12)), peak, 1.0)
         matrix = torch.where(active, matrix, 0.0).div_(scale)
-        polar = _svd_polar(matrix) if backend in ("svd", "batched_svd") else _batched_polar(matrix, backend)
+        if backend in ("svd", "batched_svd"):
+            polar = _svd_polar(matrix)
+        elif stats is None:
+            polar = _batched_polar(matrix, backend)
+        else:
+            polar = _batched_polar(matrix, backend, stats)
         norm = matrix.norm(dim=(-2, -1), keepdim=True)
         polar_norm = polar.norm(dim=(-2, -1), keepdim=True)
         polar.mul_(norm / polar_norm.clamp_min(1e-12))
@@ -276,11 +322,17 @@ def apply_spectral_grad_whitening(grad: torch.Tensor, beta: float) -> torch.Tens
 
 @torch.no_grad()
 def whiten_lora_gradients(loras, beta: float) -> None:
-    """Transform accumulated, synchronized DiT gradients once before clipping."""
+    """Transform synchronized DiT gradients once before clipping.
+
+    DRAGON_ENERGY_EQ_WHITEN_STATS=1 logs per-hook FP64 and SVD usage for
+    the eigh backends. Both percentages use the full matrix count.
+    """
     beta = _spectral_beta(beta)
     if beta == 0:
         return
     backend = _whitening_backend()
+    stats = Counter() if backend.startswith("eigh") and os.getenv(_WHITEN_STATS_ENV) == "1" else None
+    whiten_batch = _whiten_batch if stats is None else partial(_whiten_batch, stats=stats)
     groups = defaultdict(list)
     for lora in loras:
         for projection in (lora.lora_down, lora.lora_up):
@@ -300,9 +352,16 @@ def whiten_lora_gradients(loras, beta: float) -> None:
         chunk_size = max(1, min(64, budget // (8 * 4 * group[0].numel())))
         for start in range(0, len(group), chunk_size):
             chunk = group[start:start + chunk_size]
-            result = _whiten_batch(torch.stack(chunk), beta, backend)
+            result = whiten_batch(torch.stack(chunk), beta, backend)
             torch._foreach_copy_(chunk, result.unbind())
             del result
+    if stats:
+        # Count all submitted matrices, including zero/invalid inputs, as in the A/B probe.
+        total, fp64, svd = stats["total"], stats["fp64"], stats["svd"]
+        logging.getLogger(__name__).info(
+            "whiten backend=%s total=%d fp64=%d (%.2f%%) svd=%d (%.2f%%)",
+            backend, total, fp64, 100 * fp64 / total, svd, 100 * svd / total,
+        )
 
 
 def require_dense_weight(module, name: str) -> torch.Tensor:
