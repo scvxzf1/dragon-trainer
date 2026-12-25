@@ -19,6 +19,7 @@ from library.models.qwen_image_2_1.strategy import (
     QwenImage21EditTextCache, QwenImage21LatentCache,
 )
 from library.datasets.qwen_image_edit import edit_condition_fingerprint
+from web.services.training import distributed
 
 
 def _image(root: Path, name: str = "sample.png") -> Path:
@@ -132,6 +133,117 @@ def test_cache_audit_rejects_partial_runtime_cache(tmp_path: Path):
     ]
 
 
+def _pp_cache_checks(monkeypatch, rows, **config):
+    monkeypatch.setattr("web.services.config.datasets._dataset_rows_for_estimate", lambda cfg: rows)
+    checks = distributed.diagnose_pp_dataset_readiness({
+        "use_vae_cache": True, "use_text_cache": True, **config,
+    })
+    return {check["code"]: check for check in checks if check["code"].startswith("pp_dataset_cache_")}
+
+
+def test_pp_cache_diagnosis_reads_real_counts_and_mask_severity(tmp_path, monkeypatch):
+    image = _image(tmp_path / "images")
+    row = {"image_dir": str(image.parent), "mask_mode": "none"}
+    text_path = image.with_name("sample_anima_te.safetensors")
+    text_path.write_bytes(b"broken")
+    checks = _pp_cache_checks(monkeypatch, [row], skip_cache_check="false")
+    failure = checks["pp_dataset_cache_incomplete"]
+    assert failure["level"] == "error"
+    assert all(part in failure["message"] for part in ("缺失 1", "无效 1", "0/1"))
+    assert "pp_dataset_cache_complete" not in checks
+
+    _latent(image, suffix="_anima.npz")
+    checks = _pp_cache_checks(monkeypatch, [row])
+    assert checks["pp_dataset_cache_incomplete"]["level"] == "error"
+    assert "pp_dataset_cache_complete" not in checks
+    keys = ("prompt_embeds", "attn_mask", "t5_input_ids", "t5_attn_mask", "caption_dropout_rate")
+    save_file({key: torch.zeros(1) for key in keys}, str(text_path))
+    assert _pp_cache_checks(monkeypatch, [row])["pp_dataset_cache_complete"]["level"] == "info"
+    partial = _pp_cache_checks(monkeypatch, [row, {"image_dir": ""}])
+    assert "pp_dataset_cache_complete" not in partial
+    assert any("子集 2" in c["message"] for c in partial.values())
+    row.update(mask_mode="external", mask_dir=str(tmp_path / "masks"))
+    checks = _pp_cache_checks(monkeypatch, [row])
+    assert any(c["level"] == "warning" and "遮罩" in c["message"] for c in checks.values())
+    assert all(c["level"] != "error" for c in checks.values())
+
+
+def test_pp_cache_diagnosis_empty_unchecked_and_skipped(tmp_path, monkeypatch):
+    row = {"image_dir": str(tmp_path), "mask_mode": "none"}
+    checks = _pp_cache_checks(monkeypatch, [row])
+    assert "pp_dataset_cache_complete" not in checks
+    assert any("图片" in c["message"] for c in checks.values())
+    _image(tmp_path)
+    _latent(tmp_path / "sample.png", suffix="_anima.npz")
+    for config in ({"use_text_cache": False, "use_vae_cache": False}, {"use_text_cache": False}):
+        checks = _pp_cache_checks(monkeypatch, [row], **config)
+        assert "pp_dataset_cache_complete" not in checks
+        assert any(c["level"] == "warning" for c in checks.values())
+    missing = {"image_dir": str(tmp_path / "absent")}
+    checks = _pp_cache_checks(monkeypatch, [missing])
+    assert "pp_dataset_cache_complete" not in checks
+    assert any(c["level"] == "warning" for c in checks.values())
+    checks = _pp_cache_checks(monkeypatch, [row], skip_cache_check=True)
+    assert list(checks) == ["pp_dataset_cache_check_skipped"]
+
+
+@pytest.mark.parametrize(
+    "family,latent_suffix,text_suffix",
+    [
+        ("anima", "_anima.npz", "_anima_te.safetensors"),
+        ("krea2_raw", "_anima.npz", "_krea2_te.safetensors"),
+        ("z_image", "_z_image.npz", "_z_image_te.safetensors"),
+        ("qwen_image_2_1", "_qwen_image_2_1.npz", "_qwen_image_2_1_te.safetensors"),
+        ("moss_image", "_moss_image.npz", "_moss_image_te_nf4.safetensors"),
+    ],
+)
+def test_cache_audit_reuses_geometry_within_one_row_only(
+    tmp_path, monkeypatch, family, latent_suffix, text_suffix,
+):
+    from library.datasets.buckets import BucketManager
+
+    images = [_image(tmp_path, f"im-{i}.png") for i in range(3)]
+    cfg = {"model_family": family, "use_vae_cache": True, "use_text_cache": True}
+    row = {
+        "image_dir": str(tmp_path), "cond_cache_dir": str(tmp_path / "conditions"),
+        "settings": {"resolution": 1024}, "mask_mode": "none",
+    }
+    opened, builds, selections = [], [], []
+    image_open, build, select = Image.open, BucketManager.make_buckets, BucketManager.select_bucket
+
+    def count_open(path, *args, **kwargs):
+        opened.append(path)
+        return image_open(path, *args, **kwargs)
+
+    def count_build(manager, **kwargs):
+        builds.append(manager.max_reso)
+        return build(manager, **kwargs)
+
+    def count_select(manager, width, height):
+        selections.append((width, height))
+        return select(manager, width, height)
+
+    monkeypatch.setattr(Image, "open", count_open)
+    monkeypatch.setattr(BucketManager, "make_buckets", count_build)
+    monkeypatch.setattr(BucketManager, "select_bucket", count_select)
+    latent, condition, text = audit_dataset_row_caches(cfg, row, images, resolve_path=Path)
+    assert opened == images
+    assert builds == [(1024, 1024)]
+    assert selections == [(8, 8)]
+    assert Path(latent["missing"][0]).name == f"im-0_0008x0008{latent_suffix}"
+    bucket = "0992x1024" if family == "qwen_image_2_1" else "1008x1024"
+    assert Path(condition["missing"][0]).name == f"im-0_{bucket}{latent_suffix}"
+    assert Path(text["missing"][0]).name == f"im-0{text_suffix}"
+    assert all(len(result["missing"]) == 3 for result in (latent, condition, text))
+
+    Image.new("RGB", (64, 32)).save(images[0])
+    result = audit_dataset_row_caches(cfg, row, images, resolve_path=Path)
+    assert opened == images * 2
+    assert len(builds) == 2
+    assert selections == [(8, 8), (64, 32), (8, 8)]
+    assert Path(result[0]["missing"][0]).name == f"im-0_0064x0032{latent_suffix}"
+
+
 def _edit_audit_fixture(tmp_path: Path):
     image_dir = tmp_path / "images"
     image = _image(image_dir / "nested", "sample.png")
@@ -195,6 +307,24 @@ def test_qwen_edit_cache_audit_accepts_valid_nested_runtime_sidecar(tmp_path: Pa
     for result in results.values():
         assert result["valid"] == result["total"] == 1
         assert result["missing"] == result["invalid"] == []
+
+
+def test_qwen_edit_shares_target_header_across_all_latent_and_text_checks(tmp_path, monkeypatch):
+    cfg, row, image, *_ = _edit_audit_fixture(tmp_path)
+    cfg["use_vae_cache"] = True
+    row["cond_cache_dir"] = str(tmp_path / "conditions")
+    opened = []
+    original = Image.open
+
+    def count_open(path, *args, **kwargs):
+        opened.append(Path(path))
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Image, "open", count_open)
+    results = _edit_results(cfg, row, image)
+    assert opened.count(image) == 1
+    assert results["text_cache"]["valid"] == results["edit_reference_latent_cache"]["valid"] == 1
+    assert len(results["latent_cache"]["missing"]) == len(results["condition_latent_cache"]["missing"]) == 1
 
 
 def test_qwen_edit_cache_audit_missing_directory_is_read_only(tmp_path: Path):

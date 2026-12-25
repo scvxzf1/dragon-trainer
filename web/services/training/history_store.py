@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import shutil
 import time
+from collections.abc import Iterable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -496,6 +497,20 @@ def _linked_preprocess_task_for_training(task: dict[str, Any]) -> dict[str, Any]
     return _history_linked_task_brief(tasks[0])
 
 
+def _preprocess_tasks_by_run(
+    tasks: Iterable[dict[str, Any]],
+) -> dict[str, list[dict[str, Any]]]:
+    """Preserve the snapshot's newest-first order, including archived tasks."""
+    by_run: dict[str, list[dict[str, Any]]] = {}
+    for task in tasks:
+        if str(task.get("job") or "").strip() != "preprocess":
+            continue
+        run_key = _history_delete_run_key(task)
+        if run_key:
+            by_run.setdefault(run_key, []).append(task)
+    return by_run
+
+
 def _linked_preprocess_tasks_for_training(task: dict[str, Any]) -> list[dict[str, Any]]:
     if str(task.get("job") or "").strip() != "training":
         return []
@@ -506,13 +521,10 @@ def _linked_preprocess_tasks_for_training(task: dict[str, Any]) -> list[dict[str
     current_id = str(task.get("id") or "").strip()
     out: list[dict[str, Any]] = []
     seen = {current_id} if current_id else set()
-    for candidate in _list_history_tasks(include_archived=True, limit=0):
+    by_run = _preprocess_tasks_by_run(_list_history_tasks(include_archived=True, limit=0))
+    for candidate in by_run.get(run_key, ()):
         candidate_id = str(candidate.get("id") or "").strip()
         if not candidate_id or candidate_id in seen:
-            continue
-        if str(candidate.get("job") or "").strip() != "preprocess":
-            continue
-        if _history_delete_run_key(candidate) != run_key:
             continue
         out.append(candidate)
         seen.add(candidate_id)
