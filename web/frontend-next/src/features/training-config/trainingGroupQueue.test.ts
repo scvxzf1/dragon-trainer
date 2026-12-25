@@ -1,8 +1,14 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { TrainingConfigGroup } from "../../api/trainingContext";
-import { groupQueueItems, queueableTrainingFiles } from "./trainingGroupQueue";
+import {
+  enqueueTrainingGroup,
+  groupQueueItems,
+  queueableTrainingFiles,
+} from "./trainingGroupQueue";
 
 describe("training group queue entries", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
   const group: TrainingConfigGroup = {
     id: "imported",
     label: "Imported",
@@ -51,5 +57,27 @@ describe("training group queue entries", () => {
         confirm_preprocess: true,
       },
     ]);
+  });
+
+  it("requires explicit acknowledgement of batch enqueue", async () => {
+    const files = queueableTrainingFiles(group);
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(Response.json({ queued_count: 2 })));
+    await expect(
+      enqueueTrainingGroup(group, files, "default", []),
+    ).rejects.toMatchObject({ status: 0, payload: null });
+  });
+
+  it("preserves the queued prefix and failed item on partial rejection", async () => {
+    const files = queueableTrainingFiles(group);
+    const payload = {
+      ok: false,
+      queued_count: 1,
+      requested_count: 2,
+      failures: [{ index: 1, config_file: files[1].path, error: "配置无法冻结" }],
+    };
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(Response.json(payload)));
+    await expect(
+      enqueueTrainingGroup(group, files, "default", []),
+    ).rejects.toMatchObject({ status: 200, payload });
   });
 });

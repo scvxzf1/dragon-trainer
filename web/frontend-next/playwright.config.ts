@@ -18,6 +18,7 @@ export default defineConfig({
     trace: "retain-on-failure",
   },
   webServer: {
+    env: { DRAGON_E2E_ISOLATED: "1" },
     command: `pnpm dev --port ${port} --strictPort`,
     url: `${origin}/next`,
     reuseExistingServer: false,
