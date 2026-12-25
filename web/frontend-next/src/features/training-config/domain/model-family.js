@@ -124,7 +124,8 @@ export function fp8RequiredValue(key, values) {
 
 export function modelFamilyOptionSupported(fieldKey, family, option, context) {
     if (fieldKey === 'auto_block_swap_preference' && option === 'ram') {
-        return isKrea2ModelFamily(family);
+        const cap = modelFamilyCapability(family);
+        return cap?.ui_constraints?.supports_auto_swap_ram_preference === true;
     }
     const capability = modelFamilyCapability(family);
     const value = String(option ?? '').trim();
@@ -154,8 +155,8 @@ export function modelFamilyOptionSupported(fieldKey, family, option, context) {
         return !['attn_mode', 'network_module', 'lora_adapter_kind'].includes(fieldKey);
     }
     // Training previews have their own sampler contract, separate from standalone inference.
-    if (fieldKey === 'sample_sampler' && ['krea2_raw', 'z_image', 'qwen_image_2_1', 'moss_image'].includes(capability.name)) {
-        return lower === 'euler';
+    if (fieldKey === 'sample_sampler' && Array.isArray(ui?.supported_preview_samplers)) {
+        return ui.supported_preview_samplers.includes(lower);
     }
     if (ui) {
         if (fieldKey === 'attn_mode' && Array.isArray(ui.accepted_attention_modes)) {

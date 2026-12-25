@@ -212,7 +212,7 @@ export function configFieldAvailability(key, context = {}) {
     const pipelineParallel = pipelineParallelEnabled(context);
     const ui = familyCapability?.ui_constraints;
 
-    if (modelFamily === 'krea2_raw' && baseCompute === 'nf4'
+    if (ui?.runtime_base_compute?.includes('nf4') && baseCompute === 'nf4'
         && (key === 'pipeline_parallel' || (key === 'base_compute' && pipelineParallel))) {
         return {
             enabled: pipelineParallel,
@@ -310,7 +310,7 @@ export function configFieldAvailability(key, context = {}) {
         return unavailable('当前模型族未声明选择性重算能力。', 'model-family-constraints-missing');
     }
 
-    if (key === 'moss_te_quantization' && modelFamily !== 'moss_image') {
+    if (key === 'moss_te_quantization' && ui?.supports_quantized_text_cache !== true) {
         return {
             ...unavailable('仅用于 MOSS-Image 的冻结文本编码器。', 'moss-te-family'),
             visible: false,
@@ -473,7 +473,7 @@ export function configFieldAvailability(key, context = {}) {
         return unavailable('dynamic 不运行启动候选搜索。', 'startup-swap-disabled');
     }
     if (['auto_block_swap_mode', 'auto_block_swap_interval'].includes(key)
-        && modelFamily !== 'krea2_raw' && !dynamicSwap) {
+        && ui?.supports_dynamic_auto_swap !== true && !dynamicSwap) {
         return unavailable('动态调整当前仅支持 Krea-2。', 'dynamic-swap-family');
     }
     if (BLOCK_SWAP_CHILD_KEYS.has(key)

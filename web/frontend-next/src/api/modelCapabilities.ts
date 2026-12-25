@@ -19,6 +19,12 @@ export type ModelCapabilityUiConstraints = {
   supports_adaptive_swap_capacity?: boolean;
   accepted_attention_modes?: string[];
   supports_stage_block_swap?: boolean;
+  supports_auto_swap_ram_preference?: boolean;
+  supports_dynamic_auto_swap?: boolean;
+  supports_quantized_text_cache?: boolean;
+  text_cache_quantization_variants?: string[];
+  supports_edit_task?: boolean;
+  supported_preview_samplers?: string[];
 };
 
 export type ModelCapabilityPipelineParallel = {
