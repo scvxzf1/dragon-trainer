@@ -1,7 +1,10 @@
 """MOSS text-cache identity and local component resolution."""
 
 import json
+import logging
 from pathlib import Path
+
+logger = logging.getLogger(__name__)
 
 # v2 adds the token cap to the cache identity: MOSS stores real-length states,
 # so a cache built at one max_token_length must not be read by another. v1
@@ -56,6 +59,8 @@ def is_comfy_w4a8(path) -> bool:
     except SafetensorError as exc:
         if "w4a8" in source.name.lower():
             raise ValueError(f"Invalid MOSS W4A8 safetensors file: {source}") from exc
+        # Web preflight relies on the non-W4A8 fallback for ordinary single files.
+        logger.warning("Invalid MOSS safetensors file: %s (%s)", source, exc)
         return False
 
 
