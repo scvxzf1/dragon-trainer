@@ -6,6 +6,7 @@ import {
   deleteStageScheduleStage,
   moveStageScheduleBinding,
   normalizeStageSchedule,
+  remapStageSubsets,
   updateStageScheduleStage,
   validateStageSchedule,
 } from './stageSchedule';
@@ -50,6 +51,15 @@ describe('stage schedule domain model', () => {
     const moved = moveStageScheduleBinding(stages, 1, -1);
     expect(moved.map((stage) => stage.subset_index)).toEqual([1, 0]);
     expect(moved.map((stage) => [stage.start_pct, stage.end_pct])).toEqual([[0, 0.5], [0.5, 1]]);
+  });
+
+  it('remaps repeated bindings in both drag directions without changing stage intervals', () => {
+    const stages = applyStageTemplate(5, 4);
+    const moved = remapStageSubsets(stages, 3, 1)!;
+    expect(moved.map(stage => stage.subset_index)).toEqual([0, 2, 3, 1, 1]);
+    expect(remapStageSubsets(moved, 1, 3)).toEqual(stages);
+    expect(remapStageSubsets(moved, 1, null)).toBeNull();
+    expect(stages).toEqual(applyStageTemplate(5, 4));
   });
 
   it('reports gaps and subset references outside the current dataset', () => {

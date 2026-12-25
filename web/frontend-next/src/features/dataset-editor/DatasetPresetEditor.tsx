@@ -44,7 +44,7 @@ export function DatasetPresetEditor({
   const watchedRows = editor.form.watch('datasets');
   const watchedStageEnabled = editor.form.watch('stage_schedule_enabled');
   const qwenEditEnabled = watchedRows.some((row) => row.edit_role !== 'normal');
-  const busy = editor.command.isPending;
+  const busy = editor.busy;
   const persisted = Boolean(editor.selectedFile);
   const canEdit = Boolean(editor.currentFile) && !editor.readonly;
   const canOpenWorkbench = persisted && !editor.hasUnsavedChanges;
@@ -94,14 +94,8 @@ export function DatasetPresetEditor({
     if (accepted) setNameAction(null);
   }
 
-  if (
-    (!editor.currentFile && editor.selectedPreset.isPending)
-    || (editor.selectedFile && !editor.draftFile && editor.hydratedFile !== editor.selectedFile)
-  ) {
-    return <p className="dataset-empty">正在读取数据集详情</p>;
-  }
-
-  if (editor.selectedPreset.isError && !editor.draftFile) {
+  const needsDetails = editor.selectedFile && editor.hydratedFile !== editor.selectedFile;
+  if (needsDetails && editor.selectedPreset.isError) {
     return (
       <div className="error-panel" role="alert">
         <h2>无法读取数据集详情</h2>
@@ -111,7 +105,7 @@ export function DatasetPresetEditor({
     );
   }
 
-  if (!editor.currentFile) {
+  if (!editor.currentFile && editor.emptyLibrary) {
     return (
       <div className="dataset-editor-empty">
         <h2>暂无可用的数据集预设</h2>
@@ -129,6 +123,8 @@ export function DatasetPresetEditor({
       </div>
     );
   }
+
+  if (!editor.currentFile || needsDetails) return <p className="dataset-empty">正在读取数据集详情</p>;
 
   return (
     <form className="dataset-editor-form" onSubmit={editor.form.handleSubmit(() => editor.save())}>
@@ -167,11 +163,11 @@ export function DatasetPresetEditor({
             >
               {exporting ? '导出中' : '导出'}
             </button>
-            <button type="button" className="secondary-command" onClick={() => openNameDialog('rename')} disabled={!persisted || editor.readonly || busy}>
+            <button type="button" className="secondary-command" onClick={() => openNameDialog('rename')} disabled={!persisted || editor.readonly || busy || editor.remoteChanged}>
               重命名
             </button>
             <button type="button" className="secondary-command" onClick={() => editor.reload()} disabled={!persisted || busy}>重新读取</button>
-            <button type="button" className="secondary-command dataset-delete-inline" onClick={() => setDeleteOpen(true)} disabled={!persisted || editor.readonly || busy}>
+            <button type="button" className="secondary-command dataset-delete-inline" onClick={() => setDeleteOpen(true)} disabled={!persisted || editor.readonly || busy || editor.remoteChanged}>
               删除
             </button>
           </div>
@@ -198,6 +194,12 @@ export function DatasetPresetEditor({
       </div>
 
       {editor.notice ? <p className="dataset-notice" role="status">{editor.notice}</p> : null}
+      {editor.remoteChanged && (
+        <p className="dataset-command-error" role="alert">远端预设已变化，已保留当前草稿。请先另存草稿，或核对后重新读取。</p>
+      )}
+      {editor.selectedPreset.isError && (
+        <p className="dataset-command-error" role="alert">刷新预设失败：{editor.selectedPreset.error.message}</p>
+      )}
       {editor.command.isError ? <p className="dataset-command-error" role="alert">{editor.command.error.message}{editor.saveConflict ? '；请核对后使用“重新读取”' : ''}</p> : null}
       {exportError ? <p className="dataset-command-error" role="alert">{exportError}</p> : null}
 

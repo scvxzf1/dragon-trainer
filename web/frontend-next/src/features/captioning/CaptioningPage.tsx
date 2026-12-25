@@ -32,14 +32,11 @@ export function CaptioningPage({ embeddedBasePath = "/captioning" }: { embeddedB
   const captionViewPath = (name = "") => `${embeddedBasePath}${name ? `/${name}` : ""}${location.search}`;
   function setSelectedJob(jobId: string) {
     setParams((current) => {
-      const next = new URLSearchParams();
-      for (const key of ["dataset", "subset", "source"]) {
-        const value = current.get(key);
-        if (value !== null) next.set(key, value);
-      }
+      const next = new URLSearchParams(current);
       if (jobId) next.set("job", jobId);
+      else next.delete("job");
       return next;
-    }, { replace: true });
+    }, { replace: true, state: location.state });
   }
 
   function setSourceContext(file: string, index: number, source = "source") {
@@ -51,7 +48,7 @@ export function CaptioningPage({ embeddedBasePath = "/captioning" }: { embeddedB
       next.set("source", source);
       next.delete("job");
       return next;
-    }, { replace: true });
+    }, { replace: true, state: location.state });
   }
   const [showJobs, setShowJobs] = useState(false);
   const isEmbedded = embeddedBasePath !== "/captioning";

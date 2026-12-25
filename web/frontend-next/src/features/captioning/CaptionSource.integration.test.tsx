@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { createMemoryRouter, RouterProvider } from "react-router-dom";
 import { afterEach, expect, it, vi } from "vitest";
@@ -41,7 +41,8 @@ function installApi(profileData = profiles) {
       const dataset = url.searchParams.get("file");
       const subset = url.searchParams.get("dataset_index");
       const file = `${dataset === datasetA ? "a" : "b"}-${subset}-${source}.png`;
-      return Response.json({ ok: true, total: 1, images: [{ file, name: file, url: "/api/config/dataset-presets/image?fixture=1" }] });
+      const thumbnail_url = subset === "0" ? "/api/config/dataset-presets/thumbnail?fixture=1" : "https://invalid.example/thumb";
+      return Response.json({ ok: true, total: 1, images: [{ file, name: file, thumbnail_url, url: "/api/config/dataset-presets/image?fixture=1" }] });
     }
     return Response.json({ presets: [] });
   }));
@@ -64,6 +65,24 @@ afterEach(() => {
   cleanup();
   clearCaptionDrafts();
   vi.unstubAllGlobals();
+});
+
+it("uses a validated lazy thumbnail, falls back once and rejects external thumbnails", async () => {
+  installApi();
+  const user = userEvent.setup();
+  renderPage();
+  await user.click(await screen.findByRole("button", { name: "扫描图片" }));
+  const image = await screen.findByRole("img", { name: "a-0-source.png" });
+  expect(image).toHaveAttribute("src", "/api/config/dataset-presets/thumbnail?fixture=1");
+  expect(image).toHaveAttribute("decoding", "async");
+  expect(image).toHaveAttribute("loading", "lazy");
+  fireEvent.error(image);
+  expect(image).toHaveAttribute("src", "/api/config/dataset-presets/image?fixture=1");
+  fireEvent.error(image);
+  expect(screen.getByRole("img", { name: "a-0-source.png" })).toHaveTextContent("图片不可用");
+  await user.selectOptions(screen.getByRole("combobox", { name: "图片组" }), "1");
+  await user.click(await screen.findByRole("button", { name: "扫描图片" }));
+  expect(await screen.findByRole("img", { name: "a-1-source.png" })).toHaveAttribute("src", "/api/config/dataset-presets/image?fixture=1");
 });
 
 it("restores real source draft after visiting providers and prompts", async () => {

@@ -2,7 +2,7 @@ import { useDroppable } from '@dnd-kit/core';
 import { SortableContext, useSortable, verticalListSortingStrategy } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
 import { ArrowDown, ArrowUp, Check, ChevronDown, ChevronRight, GripVertical } from 'lucide-react';
-import { useId, type MouseEvent, type PointerEvent as ReactPointerEvent } from 'react';
+import { useId, useMemo, type MouseEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react';
 
 import {
   datasetMoveTargets,
@@ -121,6 +121,21 @@ export function SortableDatasetGroup({
   onPlacePreset,
 }: Props) {
   const contentId = useId();
+  const { paths, sortableIds, rows } = useMemo(() => {
+    const paths = group.files.map(preset => preset.path);
+    return {
+      paths,
+      sortableIds: paths.map(presetDragId),
+      rows: group.files.map((preset, index) => ({ preset, index })),
+    };
+  }, [group.files]);
+  const targets = useMemo(() => {
+    const destinations = detailedManagement ? datasetMoveTargets(groups, group.id) : [];
+    return {
+      byId: new Map(destinations.map(target => [target.id, target])),
+      options: destinations.map(target => <option key={target.id} value={target.id}>{target.label}</option>),
+    };
+  }, [detailedManagement, groups, group.id]);
   // Temporary expansion must control the actual content visibility, not just
   // the data attribute used for styling and diagnostics.
   const effectiveCollapsed = collapsed && !temporaryExpanded;
@@ -216,15 +231,17 @@ export function SortableDatasetGroup({
         </div>
         </DatasetActionDisclosure>
       </header>
-      <SortableContext items={group.files.map((preset) => presetDragId(preset.path))} strategy={verticalListSortingStrategy}>
+      <SortableContext items={sortableIds} strategy={verticalListSortingStrategy}>
         <div id={contentId} className="dataset-preset-list" hidden={effectiveCollapsed}>
-          {!effectiveCollapsed && group.files.map((preset, index) => (
+          {!effectiveCollapsed && rows.map(({ preset, index }) => (
             <SortablePresetRow
               key={preset.path}
               group={group}
-              groups={groups}
+              targets={targets}
+              paths={paths}
               interaction={interaction}
               preset={preset}
+              sortableId={sortableIds[index]}
               index={index}
               selected={preset.path === selectedFile}
               searchActive={searchActive}
@@ -255,8 +272,10 @@ export function SortableDatasetGroup({
 type PresetRowProps = {
   interaction?: DatasetLibraryInteraction;
   group: DatasetLibraryGroup;
-  groups: DatasetLibraryGroup[];
+  targets: { byId: ReadonlyMap<string, DatasetLibraryGroup>; options: ReactNode };
+  paths: string[];
   preset: DatasetPresetSummary;
+  sortableId: string;
   index: number;
   selected: boolean;
   searchActive: boolean;
@@ -271,8 +290,10 @@ type PresetRowProps = {
 function SortablePresetRow({
   interaction,
   group,
-  groups,
+  targets,
+  paths,
   preset,
+  sortableId,
   index,
   selected,
   searchActive,
@@ -285,15 +306,13 @@ function SortablePresetRow({
 }: PresetRowProps) {
   const sortable = isSortableDatasetPreset(group, preset, searchActive);
   const movable = isMovableDatasetPreset(group, preset);
-  const targets = datasetMoveTargets(groups, group.id);
   const sort = useSortable({
-    id: presetDragId(preset.path),
+    id: sortableId,
     data: { type: 'preset', groupId: group.id, file: preset.path },
     disabled: !sortable || ordering || Boolean(interaction?.selected.size),
   });
   const name = datasetPresetName(preset);
   const subDir = presetRelativeDir(preset.path);
-  const paths = group.files.map((item) => item.path);
   const style = {
     transform: presetDragging ? undefined : CSS.Transform.toString(sort.transform),
     transition: sort.transition,
@@ -373,16 +392,16 @@ function SortablePresetRow({
             className="dataset-move-select"
             aria-label={`移动 ${name} 到分组`}
             value=""
-            disabled={!targets.length || ordering}
+            disabled={!targets.byId.size || ordering}
             onChange={(event) => {
-              const target = groups.find((item) => item.id === event.target.value);
+              const target = targets.byId.get(event.target.value);
               if (target) {
                 onPlacePreset(preset.path, target.id, insertPath(target.files.map((item) => item.path), preset.path));
               }
             }}
           >
             <option value="">移动到…</option>
-            {targets.map((target) => <option key={target.id} value={target.id}>{target.label}</option>)}
+            {targets.options}
           </select>
         </div>
       ) : null}

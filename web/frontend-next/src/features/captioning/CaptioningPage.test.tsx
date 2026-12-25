@@ -46,10 +46,11 @@ it('keeps dataset and subset context while changing the source and creating a jo
     if (url === '/api/captioning/jobs') return new Response(JSON.stringify({ jobs: [] }));
     return new Response(JSON.stringify({ presets: [] }));
   }));
-  const query = new URLSearchParams({ dataset: 'configs/datasets/alpha.toml', subset: '0' }).toString();
+  const query = new URLSearchParams({ dataset: 'configs/datasets/alpha.toml', subset: '0', model_family: 'moss_image' });
+  const state = { returnTo: '/datasets?origin=library' };
   const router = createMemoryRouter([
     { path: '/datasets/workspace/tagging', element: <><CaptioningPage embeddedBasePath="/datasets/workspace/tagging" /><LocationDisplay /></> },
-  ], { initialEntries: [`/datasets/workspace/tagging?${query}`] });
+  ], { initialEntries: [{ pathname: '/datasets/workspace/tagging', search: `?${query}`, state }] });
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const user = userEvent.setup();
   render(<QueryClientProvider client={client}><RouterProvider router={router} /></QueryClientProvider>);
@@ -64,7 +65,11 @@ it('keeps dataset and subset context while changing the source and creating a jo
   expect(router.state.location.search).toContain('dataset=configs%2Fdatasets%2Fnext.toml');
   expect(router.state.location.search).toContain('subset=1');
   expect(router.state.location.search).toContain('source=training');
+  expect(router.state.location.search).toContain('model_family=moss_image');
+  expect(router.state.location.state).toEqual(state);
   await user.click(screen.getByRole('button', { name: '新任务' }));
   await waitFor(() => expect(router.state.location.search).not.toContain('job='));
   expect(router.state.location.search).toContain('source=training');
+  expect(router.state.location.search).toContain('model_family=moss_image');
+  expect(router.state.location.state).toEqual(state);
 });

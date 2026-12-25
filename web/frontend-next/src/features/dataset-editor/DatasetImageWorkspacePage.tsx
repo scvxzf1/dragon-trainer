@@ -35,15 +35,16 @@ export function DatasetImageWorkspacePage() {
   const state = location.state && typeof location.state === 'object'
     ? location.state as { returnTo?: unknown }
     : {};
-  const query = `?${(() => {
+  function workspaceQuery(index: string) {
     const next = new URLSearchParams(params);
     next.set('dataset', file);
-    next.set('subset', String(subset));
-    return next;
-  })()}`;
+    next.set('subset', index);
+    return `?${next}`;
+  }
+  const query = workspaceQuery(String(subset));
   const datasetReturn = typeof state.returnTo === 'string' && /^\/datasets(?:[/?#]|$)/.test(state.returnTo)
     ? state.returnTo : null;
-  const returnTo = datasetReturn || `/datasets?${new URLSearchParams({ dataset: file })}`;
+  const returnTo = datasetReturn || `/datasets${query}`;
 
   function goBack() {
     if (datasetReturn) navigate(-1);
@@ -82,7 +83,7 @@ export function DatasetImageWorkspacePage() {
                 aria-label="切换预览子集"
                 value={subset}
                 onChange={(event) => {
-                  const nextQuery = `?${new URLSearchParams({ dataset: file, subset: event.target.value })}`;
+                  const nextQuery = workspaceQuery(event.target.value);
                   navigate(`/datasets/workspace/${view}${nextQuery}`, { replace: true, state: location.state });
                 }}
               >
