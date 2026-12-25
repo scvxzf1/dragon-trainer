@@ -9,7 +9,7 @@ from typing import Callable, Literal
 
 from library.models.family_registry import dispatch_model_family
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("web.services.config.preflight")
 
 AddCheck = Callable[..., None]
 ResolvePath = Callable[[str], Path]
@@ -80,6 +80,7 @@ def _try_qtip_transformer_header(
     *,
     family: str,
     display_tag: str,
+    log_tag: str | None = None,
     root: Path,
     key: str,
     label: str,
@@ -102,7 +103,7 @@ def _try_qtip_transformer_header(
     except (OSError, SafetensorError) as exc:
         logger.warning(
             "Failed to read %s %s header for QTIP detection (%s)",
-            display_tag,
+            log_tag or display_tag,
             component,
             type(exc).__name__,
         )
@@ -242,6 +243,7 @@ def _check_moss_image_slot(
         if _try_qtip_transformer_header(
             family="moss_image",
             display_tag="MOSS",
+            log_tag="MOSS-Image",
             root=root,
             key=slot.key,
             label=label,
