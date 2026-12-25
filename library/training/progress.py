@@ -14,7 +14,7 @@ line-buffered, main-process only. One event per line:
      "error": ...}
 
 A reader tails the file: missing file = not started; last line ``run_end`` =
-done. Every write is wrapped so a logging failure can never crash training.
+done. Writes tolerate I/O failures but propagate memory and device errors.
 :func:`read_status` is the read side — it digests a whole stream into one
 status dict (step / rate / ETA / last ckpt / terminal status); ``make
 run-status`` (``scripts/run_status.py``) is its CLI.
@@ -26,23 +26,56 @@ import json
 import logging
 import math
 import os
+import re
 import time
 from contextlib import contextmanager
 from typing import Any, Callable, Optional
 
 logger = logging.getLogger(__name__)
 
+_SKIP = object()
+_last_scalar_warning = -math.inf
+_FATAL_DEVICE_ERROR = re.compile(
+    r"out of memory|\bOOM\b|CUDA|device-side assert|illegal memory access|CUBLAS_STATUS|CUDNN_STATUS",
+    re.IGNORECASE,
+)
+
+
+def _is_fatal_scalar_error(exc: Exception) -> bool:
+    if not isinstance(exc, RuntimeError):
+        return False
+    # Recognize typed PyTorch failures even without a message or a torch import.
+    if type(exc).__name__ in ("OutOfMemoryError", "AcceleratorError"):
+        return True
+    return _FATAL_DEVICE_ERROR.search(str(exc)) is not None
+
+
+def _convert_scalar(convert: Callable[..., Any], *args: Any) -> Any:
+    global _last_scalar_warning
+    try:
+        return convert(*args)
+    except (TypeError, ValueError, RuntimeError) as exc:
+        if _is_fatal_scalar_error(exc):
+            raise
+        now = time.monotonic()
+        if now - _last_scalar_warning >= 60:
+            _last_scalar_warning = now
+            logger.warning("Progress scalar conversion failed (%s): %s", type(exc).__name__, exc)
+        return _SKIP
+
+
+def _scalar_item(value: Any, *, require_item: bool = False) -> Any:
+    item = getattr(value, "item", None)
+    if callable(item):
+        return _convert_scalar(item)
+    return _SKIP if require_item else value
+
 
 def _jsonable(value: Any) -> Any:
     """``json.dumps`` ``default`` hook: coerce tensors / numpy scalars to
     plain Python numbers, falling back to ``str`` for anything exotic."""
-    item = getattr(value, "item", None)
-    if callable(item):
-        try:
-            return item()
-        except Exception:
-            pass
-    return str(value)
+    scalar = _scalar_item(value, require_item=True)
+    return str(value) if scalar is _SKIP else scalar
 
 
 def _flatten_logs(logs: dict) -> dict:
@@ -57,22 +90,18 @@ def _flatten_logs(logs: dict) -> dict:
         if isinstance(val, (int, float, bool, str)):
             out[key] = val
         else:
-            item = getattr(val, "item", None)
-            if callable(item):
-                try:
-                    out[key] = item()
-                except Exception:
-                    continue
+            scalar = _scalar_item(val, require_item=True)
+            if scalar is not _SKIP:
+                out[key] = scalar
     _add_progress_aliases(out)
     return out
 
 
 def _number_or_none(value: Any) -> float | None:
-    try:
-        number = float(value)
-    except (TypeError, ValueError):
+    if value is None or value is _SKIP:
         return None
-    return number if math.isfinite(number) else None
+    number = _convert_scalar(float, value)
+    return number if number is not _SKIP and math.isfinite(number) else None
 
 
 def _first_number(logs: dict, keys: tuple[str, ...]) -> float | None:
@@ -122,22 +151,12 @@ def _find_cmmd(logs: dict) -> Optional[float]:
     """
     for key, val in logs.items():
         if key.endswith("_cmmd"):
-            item = getattr(val, "item", None)
-            try:
-                val = item() if callable(item) else val
-            except Exception:
-                return None
-            return _number_or_none(val)
+            return _number_or_none(_scalar_item(val))
     return None
 
 
 def _scalar_number(val: Any) -> Optional[float]:
-    item = getattr(val, "item", None)
-    if callable(item):
-        try:
-            val = item()
-        except Exception:
-            return None
+    val = _scalar_item(val)
     if isinstance(val, bool):
         return None
     return _number_or_none(val)
@@ -237,7 +256,7 @@ class ProgressSink:
             rec = {"ev": ev, "ts": round(time.time() - self._t0, 3)}
             rec.update(fields)
             self._fh.write(json.dumps(rec, default=_jsonable) + "\n")
-        except Exception as exc:  # progress logging must never crash training
+        except (OSError, TypeError, ValueError, OverflowError, RecursionError) as exc:
             logger.debug("progress sink write failed (%s): %s", ev, exc)
 
     # region lifecycle events
@@ -368,14 +387,18 @@ def read_status(path: str, *, rate_window: int = 20) -> dict:
     """
     events: list[dict] = []
     with open(path, "r", encoding="utf-8") as fh:
-        for line in fh:
-            line = line.strip()
+        for line_no, raw_line in enumerate(fh, 1):
+            line = raw_line.strip()
             if not line:
                 continue
             try:
-                events.append(json.loads(line))
-            except Exception:
-                continue  # torn last line on a live stream
+                event = json.loads(line)
+            except json.JSONDecodeError as exc:
+                # An unterminated last line may still be in flight.
+                if raw_line.endswith("\n"):
+                    logger.warning("Skipping malformed progress JSONL at line %d: %s", line_no, exc.msg)
+                continue
+            events.append(event)
     if not events:
         raise ValueError(f"no progress events in {path}")
 
