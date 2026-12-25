@@ -8,25 +8,50 @@ from typing import Optional
 import torch
 
 from library.env import normalize_model_family
-from library.models.family_registry import get_model_family_spec
+from library.models.family_registry import (
+    ModelFamilyHandlerError,
+    dispatch_model_family,
+    get_model_family_spec,
+)
 
 logger = logging.getLogger(__name__)
 
 
 def _default_unet_target_replace_modules(family: str) -> list[str] | None:
-    if family == "z_image":
+    def z_image_targets() -> dict:
         from library.models.z_image.lora_targets import z_image_target_kwargs
 
-        return list(z_image_target_kwargs()["unet_target_replace_modules"])
-    if family == "moss_image":
+        return z_image_target_kwargs()
+
+    def qwen_image_targets() -> dict:
+        from library.models.qwen_image_2_1.lora_targets import (
+            qwen_image_2_1_target_kwargs,
+        )
+
+        return qwen_image_2_1_target_kwargs()
+
+    def moss_image_targets() -> dict:
         from library.models.moss_image.lora_targets import moss_image_target_kwargs
 
-        return list(moss_image_target_kwargs()["unet_target_replace_modules"])
-    if family == "qwen_image_2_1":
-        from library.models.qwen_image_2_1.lora_targets import qwen_image_2_1_target_kwargs
+        return moss_image_target_kwargs()
 
-        return list(qwen_image_2_1_target_kwargs()["unet_target_replace_modules"])
-    return None
+    try:
+        target_factory = dispatch_model_family(
+            family,
+            operation="plain LoRA default targets",
+            handlers={
+                "anima": None,
+                "krea2_raw": None,
+                "z_image": z_image_targets,
+                "qwen_image_2_1": qwen_image_targets,
+                "moss_image": moss_image_targets,
+            },
+        )
+    except ValueError as exc:
+        raise ModelFamilyHandlerError(str(exc)) from exc
+    if target_factory is None:
+        return None
+    return list(target_factory()["unet_target_replace_modules"])
 
 
 def _normalize_lora_weights(raw_paths) -> list[str]:

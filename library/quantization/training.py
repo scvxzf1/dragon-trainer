@@ -1,8 +1,12 @@
 """Fail closed for the initial multi-family mixed NF4 training contract."""
 from collections.abc import Mapping
 
-from .qtip_format import QTIP_RUNTIME_FAMILIES
+from library.models.family_registry import (
+    ModelFamilyHandlerError,
+    dispatch_model_family,
+)
 
+from .qtip_format import QTIP_RUNTIME_FAMILIES
 
 COMPILE_RISK_FAMILIES = {"krea2_raw", "qwen_image_2_1"}
 COMPILE_RISK_MESSAGE = (
@@ -86,6 +90,38 @@ def _common_prequant_bf16_errors(values: Mapping) -> list[str]:
     return errors
 
 
+def _projection_errors(family: str, values: Mapping, *, qtip: bool) -> list[str]:
+    try:
+        check_qwen_projections = dispatch_model_family(
+            family,
+            operation="prequantized training projection checks",
+            handlers={
+                "anima": False,
+                "krea2_raw": False,
+                "z_image": False,
+                "qwen_image_2_1": True,
+                "moss_image": False,
+            },
+        )
+    except ValueError as exc:
+        raise ModelFamilyHandlerError(str(exc)) from exc
+    if not check_qwen_projections:
+        return []
+
+    errors = []
+    if str(values.get("qwen_fused_projections", "off") or "off").lower() != "off":
+        errors.append("qwen_fused_projections=off")
+    disabled_keys = (
+        "qwen_saved_projection_blocks",
+        "qwen_projection_budget_mib",
+        "qwen_segmented_training",
+    )
+    if qtip:
+        disabled_keys += ("qwen_nf4_compile_experiment",)
+    errors.extend(f"{key} disabled" for key in disabled_keys if values.get(key, False))
+    return errors
+
+
 def mixed_nf4_training_errors(family, args, *, allow_compile=False):
     """Shared CPU-only rules for preflight and the model runtime guard."""
     values = dict(args) if isinstance(args, Mapping) else vars(args).copy()
@@ -94,12 +130,7 @@ def mixed_nf4_training_errors(family, args, *, allow_compile=False):
     if get("torch_compile", False) and not (allow_compile and family in COMPILE_RISK_FAMILIES):
         errors.append("torch_compile disabled")
     errors.extend(_non_plain_lora_errors(values, label="Mixed NF4"))
-    if family == "qwen_image_2_1":
-        if str(get("qwen_fused_projections", "off") or "off").lower() != "off":
-            errors.append("qwen_fused_projections=off")
-        for key in ("qwen_saved_projection_blocks", "qwen_projection_budget_mib", "qwen_segmented_training"):
-            if get(key, False):
-                errors.append(f"{key} disabled")
+    errors.extend(_projection_errors(family, values, qtip=False))
     return list(dict.fromkeys(errors))
 
 
@@ -122,17 +153,7 @@ def qtip_training_errors(family, args):
     errors.extend(_non_plain_lora_errors(merged, label="QTIP 1MAD"))
     if str(merged.get("down_init", "kaiming") or "kaiming").strip().lower() == "weight_svd":
         errors.append("down_init!=weight_svd")
-    if family == "qwen_image_2_1":
-        if str(get("qwen_fused_projections", "off") or "off").lower() != "off":
-            errors.append("qwen_fused_projections=off")
-        for key in (
-            "qwen_saved_projection_blocks",
-            "qwen_projection_budget_mib",
-            "qwen_segmented_training",
-            "qwen_nf4_compile_experiment",
-        ):
-            if get(key, False):
-                errors.append(f"{key} disabled")
+    errors.extend(_projection_errors(family, values, qtip=True))
     return list(dict.fromkeys(errors))
 
 
