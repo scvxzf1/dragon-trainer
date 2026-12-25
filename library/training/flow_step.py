@@ -13,6 +13,10 @@ from typing import Any
 import torch
 
 
+LOSS_WEIGHTING_SIGMA_FLOOR = 0.1
+LOSS_WEIGHTING_WEIGHT_MAX = 100.0
+
+
 @dataclass
 class FlowSamplingContext:
     trainer: Any
@@ -51,19 +55,26 @@ def compute_flow_loss_weighting(
 ) -> torch.Tensor:
     """Compute the shared rectified-flow sample weighting from sigma."""
     sigmas_f = sigmas.float()
-    if weighting_scheme == "sigma_sqrt":
-        return sigmas_f.pow(-2.0)
-    if weighting_scheme == "cosmap":
+    # CUDA uses the async assertion path here. Measure its hot-path cost in R39.
+    _check_flow_values(
+        torch.isfinite(sigmas_f).all(), "sigmas must contain only finite values"
+    )
+    scheme = str(weighting_scheme or "").strip().lower()
+    if scheme == "sigma_sqrt":
+        return sigmas_f.clamp_min(LOSS_WEIGHTING_SIGMA_FLOOR).pow(-2.0).clamp_max(
+            LOSS_WEIGHTING_WEIGHT_MAX
+        )
+    if scheme == "cosmap":
         denominator = 1.0 - 2.0 * sigmas_f + 2.0 * sigmas_f.square()
         return 2.0 / (math.pi * denominator)
-    if weighting_scheme == "min_snr":
+    if scheme == "min_snr":
         gamma = 5.0 if min_snr_gamma is None else float(min_snr_gamma)
         sigma_safe = sigmas_f.clamp(1e-6, 1.0 - 1e-6)
         snr = ((1.0 - sigma_safe) / sigma_safe).square()
         return torch.minimum(snr, torch.full_like(snr, gamma)) / snr.clamp_min(
             1e-12
         )
-    if weighting_scheme == "p2":
+    if scheme == "p2":
         sigma_safe = sigmas_f.clamp(1e-6, 1.0 - 1e-6)
         snr = ((1.0 - sigma_safe) / sigma_safe).square()
         return (float(p2_k) + snr).pow(-float(p2_gamma))

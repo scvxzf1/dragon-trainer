@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import math
+import numbers
 from dataclasses import dataclass, field
 from typing import Callable, Optional
 
@@ -198,12 +199,33 @@ def apply_inverted_masked_loss(loss, batch) -> torch.FloatTensor:
 def get_huber_threshold_if_needed(
     args, timesteps: torch.Tensor, noise_scheduler
 ) -> Optional[torch.Tensor]:
-    if args.loss_type == "pseudo_huber":
-        b_size = timesteps.shape[0]
-        return torch.full((b_size,), args.pseudo_huber_c, device=timesteps.device)
-    if not (args.loss_type == "huber" or args.loss_type == "smooth_l1"):
+    if args.loss_type not in ("pseudo_huber", "huber", "smooth_l1"):
         return None
+    if not isinstance(timesteps, torch.Tensor):
+        raise TypeError("timesteps must be a torch.Tensor")
 
+    def validate_positive_finite(name, value) -> float:
+        if isinstance(value, bool) or not isinstance(value, numbers.Real):
+            raise ValueError(f"{name} must be a finite positive number, got {value!r}")
+        value = float(value)
+        if not math.isfinite(value) or value <= 0:
+            raise ValueError(f"{name} must be a finite positive number, got {value!r}")
+        return value
+
+    if args.loss_type == "pseudo_huber":
+        # pseudo_huber_c is timestep-independent, so only batch shape/device matter.
+        pseudo_huber_c = validate_positive_finite("pseudo_huber_c", args.pseudo_huber_c)
+        b_size = timesteps.shape[0]
+        return torch.full((b_size,), pseudo_huber_c, device=timesteps.device)
+
+    finite_timesteps = torch.isfinite(timesteps).all()
+    if finite_timesteps.is_cuda:
+        # CUDA avoids a D2H sync here. Measure this Huber hot path in R39.
+        torch._assert_async(finite_timesteps, "timesteps must contain only finite values")
+    elif not bool(finite_timesteps):
+        raise ValueError("timesteps must contain only finite values")
+    huber_c = validate_positive_finite("huber_c", args.huber_c)
+    huber_scale = validate_positive_finite("huber_scale", args.huber_scale)
     b_size = timesteps.shape[0]
     if args.huber_schedule == "exponential":
         # `timesteps` is σ∈[0,1] — Anima feeds the DiT time arg directly (see
@@ -213,8 +235,8 @@ def get_huber_threshold_if_needed(
         # flat at huber_scale. Drop the divisor so the schedule decays as
         # intended: huber_c**σ · huber_scale, i.e. huber_scale at σ=0 (clean)
         # down to huber_c·huber_scale at σ=1 (noise).
-        alpha = -math.log(args.huber_c)
-        result = torch.exp(-alpha * timesteps) * args.huber_scale
+        alpha = -math.log(huber_c)
+        result = torch.exp(-alpha * timesteps) * huber_scale
     elif args.huber_schedule == "snr":
         if not hasattr(noise_scheduler, "alphas_cumprod"):
             raise NotImplementedError(
@@ -224,11 +246,11 @@ def get_huber_threshold_if_needed(
             noise_scheduler.alphas_cumprod, 0, timesteps.cpu()
         )
         sigmas = ((1.0 - alphas_cumprod) / alphas_cumprod) ** 0.5
-        result = (1 - args.huber_c) / (1 + sigmas) ** 2 + args.huber_c
+        result = (1 - huber_c) / (1 + sigmas) ** 2 + huber_c
         result = result.to(timesteps.device)
     elif args.huber_schedule == "constant":
         result = torch.full(
-            (b_size,), args.huber_c * args.huber_scale, device=timesteps.device
+            (b_size,), huber_c * huber_scale, device=timesteps.device
         )
     else:
         raise NotImplementedError(f"Unknown Huber loss schedule {args.huber_schedule}!")

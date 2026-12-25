@@ -84,7 +84,3 @@ def encoding_profile(args):
 
 def reject_inference(*args, **kwargs):
     raise RuntimeError("MOSS-Image v1 supports training previews; standalone inference is not registered")
-
-
-def reject_pipeline_parallel(*args, **kwargs):
-    raise NotImplementedError("MOSS-Image pipeline parallel is not implemented")
