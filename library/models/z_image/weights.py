@@ -205,6 +205,15 @@ def validate_z_image_single_file(path: str, component: str) -> None:
     raise ValueError(f"Unknown Z-Image component: {component}")
 
 
+def _is_fatal_load_error(exc: BaseException) -> bool:
+    oom_types = (MemoryError, getattr(torch, "OutOfMemoryError", MemoryError))
+    if isinstance(exc, oom_types):
+        return True
+    if isinstance(exc, RuntimeError) and "cuda" in str(exc).lower():
+        return True
+    return False
+
+
 def _from_single_file(model_cls, path: Path, component: str, dtype: torch.dtype):
     validate_z_image_single_file(str(path), component)
     try:
@@ -217,6 +226,14 @@ def _from_single_file(model_cls, path: Path, component: str, dtype: torch.dtype)
             local_files_only=True,
         )
     except Exception as primary_exc:
+        if _is_fatal_load_error(primary_exc):
+            raise
+        logger.warning(
+            "Z-Image %s primary single-file load failed for %s; falling back to state_dict load: %s",
+            component,
+            path,
+            primary_exc,
+        )
         try:
             config = model_cls.load_config(str(CONFIG_ROOT / component))
             model = model_cls.from_config(config)
@@ -264,6 +281,13 @@ def load_z_image_text_encoder(path: str, *, dtype: torch.dtype, device="cpu"):
                 local_files_only=True,
             )
         except Exception as primary_exc:
+            if _is_fatal_load_error(primary_exc):
+                raise
+            logger.warning(
+                "Z-Image text_encoder primary load failed for %s; falling back to state_dict load: %s",
+                checkpoint,
+                primary_exc,
+            )
             try:
                 model = Qwen3Model(config)
                 if not (set(model.state_dict()) & set(state_dict)):
