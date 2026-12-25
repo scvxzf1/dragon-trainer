@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import errno
+import logging
+import os
 from typing import Any
 
 from web.services.training.common import _float_or_none, _format_ts, _safe_task_id
@@ -13,6 +16,15 @@ from web.services.training.constants import (
 )
 from web.services.training.history_meta import _history_task_dir
 from web.services.training.storage import _read_json_object, _write_json_atomic
+
+logger = logging.getLogger(__name__)
+
+
+def _safe_error_detail(exc: Exception, fallback: str) -> str:
+    """Raw exception text can include filenames, command arguments or payloads."""
+    code = exc.errno if isinstance(exc, OSError) else None
+    message = os.strerror(code) if isinstance(code, int) and code in errno.errorcode else fallback
+    return f"{type(exc).__name__}: {message}"
 
 
 def _queue_file():
@@ -70,8 +82,11 @@ def _read_training_queue_state() -> dict[str, Any]:
     if isinstance(backup, dict):
         try:
             _write_json_atomic(_queue_file(), backup)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning(
+                "Training queue restore failed, using backup (%s)",
+                _safe_error_detail(exc, "could not rewrite queue.json"),
+            )
         return backup
     return {}
 
@@ -80,8 +95,12 @@ def _write_training_queue_state(payload: dict[str, Any]) -> None:
     _write_json_atomic(_queue_file(), payload)
     try:
         _write_json_atomic(_queue_backup_file(), payload)
-    except Exception:
-        pass
+    except Exception as exc:
+        # The primary write succeeded. Backup errors must not interrupt stop().
+        logger.warning(
+            "Training queue backup failed (%s)",
+            _safe_error_detail(exc, "could not update queue.json.bak"),
+        )
 
 
 def _queue_backup_file():

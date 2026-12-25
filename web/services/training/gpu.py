@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import subprocess
 from typing import Any, Awaitable, Callable
 
+from web.services.training.service_state import _safe_error_detail
+
+logger = logging.getLogger(__name__)
 
 CreateSubprocessExec = Callable[..., Awaitable[Any]]
 NvidiaSmiRunner = Callable[[list[str]], str | None]
@@ -48,17 +52,18 @@ async def get_gpu_stats(
             stderr=stderr_devnull if stderr_devnull is not None else asyncio.subprocess.DEVNULL,
         )
         stdout, _ = await proc.communicate()
-        rows = parse_gpu_stats_rows(stdout.decode(errors="replace"))
-        selected = normalize_gpu_whitelist(gpu_whitelist)
-        if selected:
-            selected_set = set(selected)
-            rows = [row for row in rows if row["index"] in selected_set]
-        else:
-            rows = rows[:1]
-        return aggregate_gpu_stats_rows(rows)
-    except Exception:
-        pass
-    return {}
+    except (OSError, subprocess.SubprocessError, ValueError, NotImplementedError) as exc:
+        logger.debug("GPU stats unavailable (%s)", _safe_error_detail(exc, "nvidia-smi probe failed"))
+        return {}
+
+    rows = parse_gpu_stats_rows(stdout.decode(errors="replace"))
+    selected = normalize_gpu_whitelist(gpu_whitelist)
+    if selected:
+        selected_set = set(selected)
+        rows = [row for row in rows if row["index"] in selected_set]
+    else:
+        rows = rows[:1]
+    return aggregate_gpu_stats_rows(rows)
 
 
 def parse_gpu_stats_rows(text: str) -> list[dict[str, int]]:

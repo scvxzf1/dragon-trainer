@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 from datetime import datetime
+import logging
 from pathlib import Path
 import re
 from typing import Any, Callable
 
+from web.services.training.service_state import _safe_error_detail
+
+logger = logging.getLogger(__name__)
 
 ResolveDisplayPath = Callable[[str], Path | None]
 DisplayProjectPath = Callable[[str], str]
@@ -187,8 +191,11 @@ def _resume_checkpoint_diagnostic(
         if not path_is_relative_to(output_dir, output_root) and not is_web_runtime_dir(output_dir):
             diagnostic["reason"] = "输出目录存在，但不在当前 WebUI 输出根目录内，也没有 WebUI runtime 标记。"
             return diagnostic
-    except Exception:
-        pass
+    except (OSError, ValueError) as exc:
+        logger.debug(
+            "Resume output location check failed (%s)",
+            _safe_error_detail(exc, "could not validate output root or runtime directory"),
+        )
 
     diagnostic["reason"] = "输出目录里没有完整续训状态目录；旧版本训练完成时 checkpoint-state 可能已被清理，或该配置未写出训练状态。"
     return diagnostic
