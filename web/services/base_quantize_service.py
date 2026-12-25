@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
+from contextlib import suppress
 from datetime import datetime
 import json
 import os
@@ -29,6 +30,8 @@ from web.services import path_safety, settings_service
 from web.services.atomic_io import atomic_write_text
 from web.services.gpu_arbiter import get_gpu_arbiter, resolve_cuda_device_indices
 from web.services.project_python import resolve_web_python_executable
+
+STOP_TIMEOUT_SECONDS = 5
 
 
 class BaseQuantizeService:
@@ -221,8 +224,8 @@ class BaseQuantizeService:
         lease_id = self._gpu_lease_id
         if not lease_id:
             return
-        self._gpu_lease_id = None
         await get_gpu_arbiter(self.app).release(lease_id)
+        self._gpu_lease_id = None
 
     async def _spawn_tracked_process(
         self,
@@ -283,8 +286,10 @@ class BaseQuantizeService:
             self.last_request = last_request
             self._stop_requested = False
             self._job_dir, self._report_path = job_dir, report_path
-            self._monitor_task = asyncio.create_task(
-                self._monitor(action, argv, last_request.get("params") or {}, auto_verify)
+            # Install the cleanup handler before callers can cancel the monitor.
+            self._monitor_task = asyncio.Task(
+                self._monitor(action, argv, last_request.get("params") or {}, auto_verify),
+                loop=asyncio.get_running_loop(), eager_start=True,
             )
             return self.get_status_snapshot()
 
@@ -307,7 +312,7 @@ class BaseQuantizeService:
         )
         if source is not None:
             self._validate_source(source, fmt, family)
-        if hessian is not None and not hessian.is_dir():
+        if action != "verify" and hessian is not None and not hessian.is_dir():
             raise FileNotFoundError("hessian_dir 必须是已存在目录")
         return fmt, family, source, normalized_params, output
 
@@ -388,6 +393,7 @@ class BaseQuantizeService:
 
     async def _monitor(self, action: str, argv: list[str], params: dict[str, Any], auto_verify: bool) -> None:
         try:
+            await asyncio.sleep(0)  # Let the launcher record the task before consuming output.
             code = await self._consume_process()
             if self._stop_requested:
                 self.status = "stopped"
@@ -400,12 +406,11 @@ class BaseQuantizeService:
                 else:
                     self.status = "completed"
             else:
-                self.result = self._last_json_log()
+                if action == "verify":
+                    self.result = self.verify_result
                 if self.result is None:
                     self.status, self.error = "failed", "量化进程完成但未输出有效 result JSON"
                     return
-                if action == "verify":
-                    self.verify_result = self.result
                 if action == "convert" and auto_verify:
                     if self._stop_requested:
                         self.status = "stopped"
@@ -424,7 +429,6 @@ class BaseQuantizeService:
                             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
                         )
                         verify_code = await self._consume_process()
-                        self.verify_result = self._last_json_log()
                         if self._stop_requested:
                             self.status = "stopped"
                         elif verify_code != 0:
@@ -437,43 +441,49 @@ class BaseQuantizeService:
                     self.status = "completed"
         except asyncio.CancelledError:
             self.status = "stopped" if self._stop_requested else "failed"
+            if not self._stop_requested:
+                self.error = "基座量化监控已中断"
             raise
         except Exception as exc:
             self.status = "failed"
             self.error = f"基座量化监控异常: {exc}"
             self.logs.append(self.error)
         finally:
-            process = self.process
-            self.running = False
-            self.finished_at = time.time()
-            self.process = None
-            if process is None or process.returncode is not None:
-                await self._release_gpu_lease()
-            self._persist_history()
-            if self._job_dir:
-                shutil.rmtree(self._job_dir, ignore_errors=True)
-            self._job_dir = None
-            self._report_path = None
-            self._monitor_task = None
+            await asyncio.shield(self._finish_monitor())
+
+    async def _finish_monitor(self) -> None:
+        if self.process is not None and self.process.returncode is None:
+            await self._terminate_process(drain_stdout=True)
+        await self._release_gpu_lease()
+        self.process = None
+        self.running = False
+        self.finished_at = time.time()
+        self._persist_history()
+        if self._job_dir:
+            shutil.rmtree(self._job_dir, ignore_errors=True)
+        self._job_dir = None
+        self._report_path = None
+        self._monitor_task = None
 
     async def _consume_process(self) -> int:
         assert self.process is not None
+        # The UI log spans stages and can wrap. Only this child's output is a result source.
+        result = None
         if self.process.stdout is not None:
             while line := await self.process.stdout.readline():
                 text = line.decode("utf-8", errors="replace").strip()
                 if text:
                     self.logs.append(text)
-        return await self.process.wait()
-
-    def _last_json_log(self) -> dict[str, Any] | None:
-        for line in reversed(self.logs):
-            try:
-                value = json.loads(line)
-                if isinstance(value, dict):
-                    return value
-            except (ValueError, TypeError):
-                continue
-        return None
+                if text.startswith("{"):
+                    with suppress(ValueError):
+                        result = json.loads(text)
+        code = await self.process.wait()
+        if code == 0 and not self._stop_requested:
+            if self.action == "verify":
+                self.verify_result = result if _valid_verify_result(result) else None
+            elif self.action != "plan":
+                self.result = result
+        return code
 
     @staticmethod
     def _read_json(path: Path | None) -> dict[str, Any] | None:
@@ -505,16 +515,27 @@ class BaseQuantizeService:
         if self.process is None or self.process.returncode is not None:
             await self._release_gpu_lease()
 
-    async def _terminate_process(self) -> None:
+    async def _terminate_process(self, *, drain_stdout: bool = False) -> None:
         process = self.process
         if process is None or process.returncode is not None:
             return
-        process.terminate()
-        try:
-            await asyncio.wait_for(process.wait(), timeout=5)
-        except asyncio.TimeoutError:
-            process.kill()
+
+        async def wait_for_exit() -> None:
+            # A failed readline can leave a paused PIPE blocking wait() even after kill.
+            if drain_stdout and isinstance(process.stdout, asyncio.StreamReader):
+                with suppress(OSError, ValueError, RuntimeError):
+                    while await process.stdout.read(65536):
+                        pass
             await process.wait()
+
+        with suppress(ProcessLookupError):
+            process.terminate()
+        try:
+            await asyncio.wait_for(wait_for_exit(), timeout=STOP_TIMEOUT_SECONDS)
+        except asyncio.TimeoutError:
+            with suppress(ProcessLookupError):
+                process.kill()
+            await wait_for_exit()
 
     def _subprocess_env(
         self,
@@ -555,6 +576,16 @@ class BaseQuantizeService:
             atomic_write_text(self._history_path(), json.dumps(self.history, ensure_ascii=False, indent=2))
         except OSError as exc:
             self.logs.append(f"保存量化历史失败: {exc}")
+
+
+def _valid_verify_result(result: dict[str, Any] | None) -> bool:
+    if not result or result.get("ok", True) is not True or result.get("verified", True) is not True:
+        return False
+    # Both converter CLIs report the weight count. Also accept explicit success flags.
+    if "quantized_weights" in result:
+        count = result["quantized_weights"]
+        return type(count) is int and count >= 0
+    return "ok" in result or "verified" in result
 
 
 def _parse_gpu_index(value: Any) -> int | None:

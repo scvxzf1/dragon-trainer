@@ -3,11 +3,16 @@ from __future__ import annotations
 import asyncio
 from functools import wraps
 import json
+import os
 from pathlib import Path
+import signal
+import sys
 from types import SimpleNamespace
 
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
+import pytest
+
 from web.routes import setup_routes
 from web.services import base_quantize_service as service_module
 from web.services.base_quantize_service import BaseQuantizeService
@@ -157,7 +162,9 @@ async def test_plan_convert_auto_verify_verify_and_history(tmp_path, monkeypatch
             report_arg = args[args.index("--report-json") + 1]
             Path(report_arg).write_text('{"planned":true}')
             return _Process(["working"])
-        return _Process(['noise', '{"ok":true}'])
+        if "--verify-only" in args:
+            return _Process(['noise', '{"ok":true}'])
+        return _Process(['{"quantized_weights":3}'])
 
     monkeypatch.setattr(service_module.asyncio, "create_subprocess_exec", fake_exec)
     app = _app(tmp_path)
@@ -175,6 +182,8 @@ async def test_plan_convert_auto_verify_verify_and_history(tmp_path, monkeypatch
         await _wait_idle(app)
         status = await (await client.get("/api/base-quantize/status")).json()
         assert status["status"] == "completed" and status["verify_result"] == {"ok": True}
+        assert status["result"] == {"quantized_weights": 3}
+        assert status["logs"] == ['{"quantized_weights":3}', "noise", '{"ok":true}']
         assert len(calls) == 3
         history = json.loads((tmp_path / ".base-quantize/history.json").read_text())
         assert history[0]["verified"] is True
@@ -185,6 +194,54 @@ async def test_plan_convert_auto_verify_verify_and_history(tmp_path, monkeypatch
         )
         assert verification.status == 200
         await _wait_idle(app)
+        status = await (await client.get("/api/base-quantize/status")).json()
+        assert status["result"] == status["verify_result"] == {"ok": True}
+        assert status["history"][0]["verified"] is True
+
+
+@pytest.mark.parametrize("lines", [[], ["noise", "{bad json", "[]"], ["{}"], ['{"progress":1}'], ['{"verified":false}']])
+@_async_test
+async def test_auto_verify_requires_own_result(tmp_path, monkeypatch, lines):
+    monkeypatch.setattr(service_module.settings_service, "resolve_output_root", lambda: tmp_path)
+    monkeypatch.setattr(service_module, "resolve_web_python_executable", lambda root=None: "python")
+    conversion = '{"quantized_weights":3}'
+
+    async def fake_exec(*args, **kwargs):
+        return _Process(lines if "--verify-only" in args else [conversion])
+
+    monkeypatch.setattr(service_module.asyncio, "create_subprocess_exec", fake_exec)
+    app = _app(tmp_path)
+    svc = app["base_quantize_service"]
+    await svc.start(_payload(_source(tmp_path), output="out.safetensors", auto_verify=True))
+    await _wait_idle(app)
+    assert svc.status == "failed" and "校验" in svc.error
+    assert svc.result == {"quantized_weights": 3} and svc.verify_result is None
+    assert list(svc.logs) == [conversion, *lines]
+    history = json.loads((tmp_path / ".base-quantize/history.json").read_text())
+    assert history[0]["action"] == "convert" and history[0]["verified"] is False
+
+
+@_async_test
+async def test_verify_ignores_missing_hessian_dir_but_convert_checks_it(tmp_path, monkeypatch):
+    monkeypatch.setattr(service_module.settings_service, "resolve_output_root", lambda: tmp_path)
+    monkeypatch.setattr(service_module, "resolve_web_python_executable", lambda root=None: "python")
+
+    async def fake_exec(*args, **kwargs):
+        assert "--verify-only" in args and "--hessian-dir" not in args
+        return _Process(['{"quantized_weights":4,"policy":"qtip"}'])
+
+    monkeypatch.setattr(service_module.asyncio, "create_subprocess_exec", fake_exec)
+    app = _app(tmp_path)
+    svc = app["base_quantize_service"]
+    payload = _payload(_source(tmp_path), format="qtip_1mad", output="out.safetensors",
+                       params={"encoder_mode": "diag_h", "hessian_dir": "missing"})
+    with pytest.raises(FileNotFoundError, match="hessian_dir"):
+        await svc.start(payload)
+    (tmp_path / "out.safetensors").touch()
+    await svc.verify(payload)
+    await _wait_idle(app)
+    assert svc.status == "completed" and svc.history[0]["verified"] is True
+    assert svc.verify_result["quantized_weights"] == 4
 
 
 @_async_test
@@ -234,6 +291,72 @@ async def test_monitor_exception_recovery_and_verify_failure(tmp_path, monkeypat
         status2 = await (await client.get("/api/base-quantize/status")).json()
         assert status2["status"] == "failed"
         assert status2["history"][0]["verified"] is False
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+@_async_test
+async def test_monitor_reaps_before_releasing_lease(tmp_path, monkeypatch, cancel):
+    monkeypatch.setattr(service_module.settings_service, "resolve_output_root", lambda: tmp_path)
+    monkeypatch.setattr(service_module, "resolve_web_python_executable", lambda root=None: "python")
+    app = _app(tmp_path)
+    svc = app["base_quantize_service"]
+    arbiter = service_module.get_gpu_arbiter(app)
+    proc = _Process([])
+    released = []
+    release = arbiter.release
+
+    async def broken_read():
+        raise OSError("read failed")
+
+    async def record_release(lease_id):
+        released.append((svc.process is proc, proc.returncode))
+        return await release(lease_id)
+
+    monkeypatch.setattr(proc.stdout, "readline", broken_read)
+    monkeypatch.setattr(arbiter, "release", record_release)
+    monkeypatch.setattr(service_module.asyncio, "create_subprocess_exec", lambda *a, **kw: asyncio.sleep(0, result=proc))
+    payload = _payload(_source(tmp_path))
+    payload["params"]["score_device"] = "cuda"
+    await svc.plan(payload)
+    if cancel:
+        svc._monitor_task.cancel("monitor interrupted")
+        with pytest.raises(asyncio.CancelledError, match="monitor interrupted"):
+            await _wait_idle(app)
+    else:
+        await _wait_idle(app)
+        assert "read failed" in svc.error
+    assert released == [(True, -15)] and await arbiter.snapshot() == []
+    assert svc.status == "failed" and not svc.running
+    assert svc.process is svc._monitor_task is svc._gpu_lease_id is None
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX signal handling")
+@_async_test
+async def test_monitor_drains_overlong_output_and_kills_unresponsive_child(tmp_path, monkeypatch):
+    script = """
+import signal, sys, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+sys.stdout.write("x" * 300000)
+sys.stdout.flush()
+time.sleep(5)
+"""
+    monkeypatch.setattr(service_module.settings_service, "resolve_output_root", lambda: tmp_path)
+    monkeypatch.setattr(service_module, "resolve_web_python_executable", lambda root=None: sys.executable)
+    monkeypatch.setattr(service_module, "build_converter_argv", lambda **kw: ["-B", "-c", script])
+    monkeypatch.setattr(service_module, "STOP_TIMEOUT_SECONDS", 0.2)
+    app = _app(tmp_path)
+    svc = app["base_quantize_service"]
+    await svc.plan(_payload(_source(tmp_path)))
+    child = svc.process
+    try:
+        await _wait_idle(app)
+        assert child.returncode == -signal.SIGKILL
+        assert svc.status == "failed" and "监控" in svc.error
+        assert svc.process is None and not svc.running
+    finally:
+        if child.returncode is None:
+            child.kill()
+            await child.communicate()
 
 
 @_async_test
