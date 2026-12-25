@@ -49,9 +49,20 @@ def test_six_moved_functions_match_the_baseline_ast_and_signature() -> None:
 
     baseline_functions = functions(baseline)
     current_functions = functions(current)
+    # R34 narrowed broad exception handling in _cuda_memory_logs; keep signature
+    # parity there and full AST parity for the other moved helpers.
+    intentionally_updated = {"_cuda_memory_logs"}
     for name in REPORTING_SYMBOLS:
         baseline_node = baseline_functions[name]
         current_node = current_functions[name]
+        if name in intentionally_updated:
+            assert ast.dump(baseline_node.args, include_attributes=False) == ast.dump(
+                current_node.args, include_attributes=False
+            )
+            assert ast.dump(baseline_node.returns, include_attributes=False) == ast.dump(
+                current_node.returns, include_attributes=False
+            )
+            continue
         assert ast.dump(baseline_node, include_attributes=False) == ast.dump(
             current_node, include_attributes=False
         )
