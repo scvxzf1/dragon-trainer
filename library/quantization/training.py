@@ -174,11 +174,12 @@ def validate_qtip_training(model, args):
 def validate_mixed_nf4_training(model, args):
     """Validate before installing precision, attention, checkpoint or swap hooks."""
     family = getattr(model, "_mixed_nf4_family", None)
+    spec = MODEL_FAMILY_REGISTRY.get(family)
     values = dict(args) if isinstance(args, Mapping) else vars(args)
     experiment = values.get("qwen_nf4_compile_experiment") is True
     if experiment:
         from .qwen_nf4_compile_policy import qwen_nf4_compile_experiment_errors
-        if family != "qwen_image_2_1":
+        if spec is None or not spec.topology.supports_all_linear_nf4:
             raise ValueError("Qwen NF4 compile experiment requires actual mixed NF4 weights")
         policy = getattr(model, "_mixed_nf4_policy", None)
         errors = qwen_nf4_compile_experiment_errors(family, args, policy=policy)

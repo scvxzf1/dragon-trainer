@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Mapping
 
-from library.models.family_registry import get_model_family_spec
+from library.models.family_registry import ModelFamilySpec, get_model_family_spec
 from library.training.compat.policy import (
     TrainingCompatIssue,
     _CompatBuilder,
@@ -181,7 +181,7 @@ def _check_fp16_inner_path_flags(
     out: _CompatBuilder,
     config: Mapping[str, Any] | object,
     *,
-    family_name: str,
+    spec: ModelFamilySpec | None,
     nf4_active: bool,
     cuda_available: bool | None,
     device_capability: tuple[int, int] | None,
@@ -202,6 +202,13 @@ def _check_fp16_inner_path_flags(
     5. warning: ``krea2_attn_fp16`` with ``attn_mode=flash`` or non-bf16
        compute, where the runtime never reads the switch (dead switch).
     """
+    if spec is None:
+        raise ValueError("Missing model family capability spec")
+    family_name = spec.name
+    supports_sm7x_nf4_dir1 = bool(
+        spec.vram_planner is not None
+        and spec.vram_planner.supports_sm7x_nf4_dir1
+    )
     nf4_dir1 = _bool_value(_get(config, "nf4_dir1", False), False)
     attn_fp16 = _bool_value(_get(config, "krea2_attn_fp16", False), False)
     # 双关也不是无事可做：Krea-2 + NF4 在 sm<80 上用默认 bf16 时，每个 bf16 GEMM
@@ -211,7 +218,7 @@ def _check_fp16_inner_path_flags(
     if (
         not nf4_dir1
         and not attn_fp16
-        and (family_name != "krea2_raw" or not nf4_active)
+        and (not supports_sm7x_nf4_dir1 or not nf4_active)
     ):
         return
     capability = _normalized_capability(device_capability)
@@ -291,7 +298,7 @@ def _check_fp16_inner_path_flags(
             "NF4 Linear to accelerate under current base_compute. Drop the flag "
             "or switch to nf4.",
         )
-    if attn_fp16 and family_name != "krea2_raw" and "krea2_attn_fp16" not in blocked:
+    if attn_fp16 and not supports_sm7x_nf4_dir1 and "krea2_attn_fp16" not in blocked:
         out.warning(
             "krea2_attn_fp16_ignored",
             "krea2_attn_fp16",
@@ -304,7 +311,7 @@ def _check_fp16_inner_path_flags(
     supported_architecture = verdict == "ok" and not blocked
     if (
         supported_architecture
-        and family_name == "krea2_raw"
+        and supports_sm7x_nf4_dir1
         and nf4_active
         and nf4_dir1 != attn_fp16
         # Never recommend the attention switch when the current attention
@@ -346,7 +353,7 @@ def _check_fp16_inner_path_flags(
     # krea2_nf4_fp16_grad_underflow_20261108.md 的 35.65% 梯度偏差否决。
     if (
         supported_architecture
-        and family_name == "krea2_raw"
+        and supports_sm7x_nf4_dir1
         and nf4_active
         and not nf4_dir1
         and not attn_fp16

@@ -17,6 +17,13 @@ from .policy import ANIMA_SELECTIVE_POLICY, AQLORA_POLICY, FAMILIES, POLICY, aql
 from library.models.family_registry import MODEL_FAMILY_REGISTRY
 
 
+def _mixed_nf4_family_spec(family):
+    spec = MODEL_FAMILY_REGISTRY.get(family)
+    if spec is None or family not in FAMILIES:
+        raise ValueError('Unsupported mixed NF4 family')
+    return spec
+
+
 def _model_inventory(model, paths, *, conversion, prefix=''):
     params = dict(model.named_parameters())
     state = model.state_dict()
@@ -213,9 +220,10 @@ def save_mixed_nf4_state_dict(
     aqlora_metadata=None,
 ):
     """Publish canonical mixed NF4 from a raw, CPU safetensors state map."""
+    spec = _mixed_nf4_family_spec(family)
     if Path(path).expanduser().exists():
         raise FileExistsError(f'Refusing to overwrite: {path}')
-    if family == 'anima' and policy == POLICY:
+    if spec.topology.supports_selective_nf4_policy and policy == POLICY:
         policy = ANIMA_SELECTIVE_POLICY
     result = _write_mixed_nf4_state_dict(
         state_dict,
@@ -249,10 +257,11 @@ def save_mixed_nf4(
     aqlora_plan=None,
 ):
     """Quantize CPU BF16 weights without changing the source model."""
+    spec = _mixed_nf4_family_spec(family)
     if Path(path).expanduser().exists():
         raise FileExistsError(f'Refusing to overwrite: {path}')
     policy = POLICY if policy is None else policy
-    if family == 'anima' and policy == POLICY:
+    if spec.topology.supports_selective_nf4_policy and policy == POLICY:
         policy = ANIMA_SELECTIVE_POLICY
     serialized_state = {
         prefix + key: value
@@ -260,9 +269,6 @@ def save_mixed_nf4(
     }
     aqlora_metadata = None
     if policy == AQLORA_POLICY:
-        spec = MODEL_FAMILY_REGISTRY.get(family)
-        if spec is None or family not in FAMILIES:
-            raise ValueError('Unsupported mixed NF4 family')
         scope = spec.topology.aqlora_default_scope if aqlora_scope is None else aqlora_scope
         if scope is None:
             raise ValueError(f'AQLoRA is unsupported for family: {family}')
