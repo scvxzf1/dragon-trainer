@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from copy import copy
+from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
 from types import SimpleNamespace
@@ -21,10 +22,34 @@ from library.io.cache_names import pe_cache_suffix, text_cache_suffix
 from library.datasets.buckets import BucketManager
 from library.datasets.qwen_image_geometry import align_qwen_bucket_manager, align_qwen_resolution
 from library.models.family_registry import (
+    dispatch_model_family,
     get_family_plugin,
     get_model_family_spec,
     normalize_registered_family,
 )
+
+
+@dataclass(frozen=True)
+class _CacheAuditPolicy:
+    resolve_qwen3: bool = False
+    align_bucket_manager: Callable[[BucketManager], None] | None = None
+    align_resolution: Callable[[tuple[int, int]], tuple[int, int]] | None = None
+
+
+_CACHE_AUDIT_POLICIES = {
+    "anima": _CacheAuditPolicy(),
+    "krea2_raw": _CacheAuditPolicy(),
+    "z_image": _CacheAuditPolicy(),
+    "qwen_image_2_1": _CacheAuditPolicy(
+        align_bucket_manager=align_qwen_bucket_manager,
+        align_resolution=align_qwen_resolution,
+    ),
+    "moss_image": _CacheAuditPolicy(resolve_qwen3=True),
+}
+
+
+def _cache_audit_policy(family: str) -> _CacheAuditPolicy:
+    return dispatch_model_family(family, operation="cache audit", handlers=_CACHE_AUDIT_POLICIES)
 
 
 def audit_dataset_row_caches(
@@ -103,9 +128,11 @@ def audit_dataset_row_caches(
         )
 
     if use_text_cache:
+        # Only resolve paths for plugins that expect them. Others receive the raw config value.
+        resolve_encoder = _cache_audit_policy(family).resolve_qwen3
         text_strategy = _text_strategy(
             family, skip_check, cfg=cfg,
-            moss_encoder_path=_optional_path(cfg.get("qwen3"), resolve_path) if family == "moss_image" else None,
+            moss_encoder_path=_optional_path(cfg.get("qwen3"), resolve_path) if resolve_encoder else None,
         )
         if qwen_edit:
             edit_infos, _reference_root = _edit_infos(
@@ -285,9 +312,11 @@ def _cache_weight_dtype(cfg: dict[str, Any]):
 
 
 def _is_qwen_edit(cfg: dict[str, Any], family: str) -> bool:
-    return family == "qwen_image_2_1" and str(
-        cfg.get("qwen_image_2_1_task") or cfg.get("task") or "t2i"
-    ).strip().lower() == "edit"
+    spec = get_model_family_spec(family)
+    if "edit" not in spec.supported_tasks or not spec.training_task_key:
+        return False
+    task = cfg.get(spec.training_task_key) or cfg.get("task") or "t2i"
+    return str(task).strip().lower() == "edit"
 
 
 def _edit_infos(
@@ -426,7 +455,7 @@ def _image_size(image: Path) -> tuple[int, int]:
 
 def _row_bucket_selector(row: dict[str, Any], family: str):
     """Mirror DatasetBucketsMixin, sharing managers only for equivalent settings."""
-    qwen = family == "qwen_image_2_1"
+    policy = _cache_audit_policy(family)
     settings = row.get("settings") if isinstance(row.get("settings"), dict) else {}
 
     @cache
@@ -438,8 +467,8 @@ def _row_bucket_selector(row: dict[str, Any], family: str):
             reso_steps=_positive_int(settings.get("bucket_reso_steps"), 64),
         )
         manager.make_buckets(constant_token_buckets=True)
-        if qwen:
-            align_qwen_bucket_manager(manager)
+        if policy.align_bucket_manager:
+            policy.align_bucket_manager(manager)
         return manager
 
     @cache
@@ -451,7 +480,7 @@ def _row_bucket_selector(row: dict[str, Any], family: str):
         elif settings and not _bool_value(settings.get("bucket_no_upscale"), False):
             bucket, _resized, _error = manager_for(resolution).select_bucket(*size)
             return bucket
-        return align_qwen_resolution(size) if qwen else size
+        return policy.align_resolution(size) if policy.align_resolution else size
 
     return select
 
