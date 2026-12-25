@@ -66,6 +66,9 @@ class PipelineParallelFamilySpec:
     trainer_wired: bool = False
     supports_stage_block_swap: bool = False
     requires_batch_divisible_by_microbatches: bool = False
+    checkpoint_format: str | None = None
+    trainer_resume_format: str | None = None
+    stage_class_path: str | None = None
 
     @property
     def runtime_available(self) -> bool:
@@ -224,6 +227,9 @@ MODEL_FAMILY_REGISTRY: dict[str, ModelFamilySpec] = {
             runtime_backend=PIPELINE_PARALLEL_RUNTIME_BACKEND_1F1B,
             trainer_wired=True,
             requires_batch_divisible_by_microbatches=True,
+            checkpoint_format="anima-pp-stage-checkpoint",
+            trainer_resume_format="anima_pp_trainer_resume",
+            stage_class_path="library.anima.pipeline_parallel:AnimaBlockStage",
         ),
     ),
     "krea2_raw": ModelFamilySpec(
@@ -315,6 +321,9 @@ MODEL_FAMILY_REGISTRY: dict[str, ModelFamilySpec] = {
             trainer_wired=True,
             supports_stage_block_swap=True,
             requires_batch_divisible_by_microbatches=True,
+            checkpoint_format="krea2-pp-stage-checkpoint",
+            trainer_resume_format="krea2_raw_pp_trainer_resume",
+            stage_class_path="library.models.krea2_raw.pipeline_parallel:Krea2BlockStage",
         ),
     ),
     "z_image": ModelFamilySpec(
@@ -390,6 +399,7 @@ MODEL_FAMILY_REGISTRY: dict[str, ModelFamilySpec] = {
             supported_stages=frozenset({2}),
             supported_schedules=frozenset({"1f1b"}),
             supported_splits=frozenset({"balanced"}),
+            stage_class_path="library.models.z_image.pipeline_parallel:ZImageBlockStage",
         ),
     ),
     "qwen_image_2_1": ModelFamilySpec(
@@ -540,6 +550,9 @@ MODEL_FAMILY_REGISTRY: dict[str, ModelFamilySpec] = {
             runtime_backend=PIPELINE_PARALLEL_RUNTIME_BACKEND_1F1B,
             trainer_wired=True,
             requires_batch_divisible_by_microbatches=True,
+            checkpoint_format="moss-image-pp-stage-checkpoint",
+            trainer_resume_format="moss_image_pp_trainer_resume",
+            stage_class_path="library.models.moss_image.pipeline_parallel:MossImageBlockStage",
         ),
     ),
 }

@@ -10,6 +10,7 @@ families without a wired runtime stay fail-closed via ``family_registry`` and
 from __future__ import annotations
 
 from dataclasses import dataclass
+import importlib
 from typing import Any, Mapping
 
 from torch import nn
@@ -380,26 +381,18 @@ def build_pipeline_block_stage(
 ) -> tuple[PipelinePlan, BorrowedBlockStage]:
     """Build one family-specific borrowing wrapper from registry topology."""
 
-    from library.anima.pipeline_parallel import AnimaBlockStage
-    from library.models.krea2_raw.pipeline_parallel import Krea2BlockStage
-    from library.models.moss_image.pipeline_parallel import MossImageBlockStage
-    from library.models.z_image.pipeline_parallel import ZImageBlockStage
-
     canonical, pipeline_spec = _pipeline_spec(family)
     family_spec = get_model_family_spec(canonical)
-    stage_type = dispatch_model_family(
-        canonical,
-        operation="pipeline block stage",
-        handlers={
-            "anima": AnimaBlockStage,
-            "krea2_raw": Krea2BlockStage,
-            "z_image": ZImageBlockStage,
-            "moss_image": MossImageBlockStage,
-            "qwen_image_2_1": lambda *_args, **_kwargs: (_ for _ in ()).throw(
-                NotImplementedError("Qwen Image 2.1 pipeline parallel is not implemented")
-            ),
-        },
-    )
+    if not pipeline_spec.stage_class_path:
+        raise NotImplementedError(
+            f"{family_spec.display_name} pipeline parallel stage class is not configured"
+        )
+    module_name, sep, attr_name = pipeline_spec.stage_class_path.partition(":")
+    if not sep or not module_name or not attr_name:
+        raise ValueError(
+            f"Invalid stage_class_path={pipeline_spec.stage_class_path!r} for model_family={canonical!r}"
+        )
+    stage_type = getattr(importlib.import_module(module_name), attr_name)
     blocks = getattr(model, pipeline_spec.block_container, None)
     if not isinstance(blocks, nn.ModuleList):
         raise TypeError(

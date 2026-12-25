@@ -38,9 +38,14 @@ from .errors import (
 
 
 def trainer_resume_format(family: str) -> str:
-    """The per-family resume format stamp (contract §4)."""
+    """The per-family resume format stamp (contract §4), sourced from family_registry."""
+    from library.models.family_registry import get_model_family_spec
 
-    return f"{str(family)}_pp_trainer_resume"
+    spec = get_model_family_spec(str(family))
+    pipeline = spec.pipeline_parallel
+    if pipeline is None or not pipeline.trainer_resume_format:
+        raise ValueError(f"Unsupported PP trainer resume family: {family!r}")
+    return pipeline.trainer_resume_format
 
 
 def _family_of(args) -> str:

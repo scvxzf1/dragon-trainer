@@ -72,11 +72,17 @@ KREA2_PP_CHECKPOINT_FORMAT = "krea2-pp-stage-checkpoint"
 #: family -> checkpoint format for every family that publishes a stage-local PP
 #: runtime.  Families without a runtime never save one, so the default is the
 #: historical Anima format.
-_CHECKPOINT_FORMATS_BY_FAMILY = {
-    "anima": PP_CHECKPOINT_FORMAT,
-    "moss_image": MOSS_IMAGE_PP_CHECKPOINT_FORMAT,
-    "krea2_raw": KREA2_PP_CHECKPOINT_FORMAT,
-}
+def _checkpoint_formats_from_registry() -> dict[str, str]:
+    from library.models.family_registry import MODEL_FAMILY_REGISTRY
+
+    return {
+        name: spec.pipeline_parallel.checkpoint_format
+        for name, spec in MODEL_FAMILY_REGISTRY.items()
+        if spec.pipeline_parallel is not None and spec.pipeline_parallel.checkpoint_format
+    }
+
+
+_CHECKPOINT_FORMATS_BY_FAMILY = _checkpoint_formats_from_registry()
 
 
 def checkpoint_format_for_family(family: str | None) -> str:
@@ -85,9 +91,10 @@ def checkpoint_format_for_family(family: str | None) -> str:
     if family is None:
         return PP_CHECKPOINT_FORMAT
     key = str(family)
-    if key not in _CHECKPOINT_FORMATS_BY_FAMILY:
+    formats = _checkpoint_formats_from_registry()
+    if key not in formats:
         raise ValueError(f"Unsupported PP checkpoint family: {family!r}")
-    return _CHECKPOINT_FORMATS_BY_FAMILY[key]
+    return formats[key]
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _IDENTITY_KEY_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.\-]{0,63}$")
