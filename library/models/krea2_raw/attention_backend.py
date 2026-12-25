@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 from collections.abc import Callable
+from threading import Lock
 
 import torch
 import torch.nn.functional as F
@@ -35,6 +36,21 @@ _ATTN_FP16_ENABLED = False
 
 #: 严格模式：强制 EFFICIENT、失败时带完整张量诊断抛错，用于定位静默回退。
 _ATTN_STRICT = os.environ.get("K2_ATTN_STRICT") == "1"
+
+_WARNED_SDPA_FALLBACKS: set[str] = set()
+_SDPA_WARNING_LOCK = Lock()
+
+
+def _is_oom(exc: BaseException) -> bool:
+    return isinstance(exc, torch.OutOfMemoryError) or "out of memory" in str(exc).lower()
+
+
+def _warn_sdpa_fallback_once(path: str, exc: RuntimeError) -> None:
+    with _SDPA_WARNING_LOCK:
+        if path in _WARNED_SDPA_FALLBACKS:
+            return
+        _WARNED_SDPA_FALLBACKS.add(path)
+    logger.warning("Krea-2 SDPA fallback %s (%s: %s)", path, type(exc).__name__, str(exc))
 
 
 def _attn_diag(q, k, v, mask, gqa, scale) -> str:
@@ -257,7 +273,10 @@ def _cudnn_attention(
             output = F.scaled_dot_product_attention(
                 q, k, v, attn_mask=mask, scale=scale, enable_gqa=gqa
             )
-    except (RuntimeError, NotImplementedError):
+    except (RuntimeError, NotImplementedError) as exc:
+        if _is_oom(exc):
+            raise
+        _warn_sdpa_fallback_once("cuDNN -> EFFICIENT/MATH", exc)
         # cuDNN attention is sm80+ only, so a Volta (sm70) run always lands here.
         # An *unconstrained* SDPA on that hardware picks MATH, which materialises
         # the full [H, L, L] score matrix -- at the 4032-token bucket that is
@@ -385,7 +404,10 @@ def _cudnn_attention(
                 output = F.scaled_dot_product_attention(
                     q, k, v, attn_mask=mask, scale=scale, enable_gqa=gqa
                 )
-        except (RuntimeError, NotImplementedError):
+        except (RuntimeError, NotImplementedError) as fallback_exc:
+            if _is_oom(fallback_exc):
+                raise
+            _warn_sdpa_fallback_once("EFFICIENT/MATH -> default SDPA", fallback_exc)
             output = F.scaled_dot_product_attention(
                 q, k, v, attn_mask=mask, scale=scale, enable_gqa=gqa
             )
@@ -428,6 +450,8 @@ def _fp16_attention(
                     q16, k16, v16, attn_mask=mask, scale=scale, enable_gqa=gqa
                 )
         except Exception as exc:
+            if _is_oom(exc):
+                raise
             raise RuntimeError(
                 "K2_ATTN_STRICT: EFFICIENT_ATTENTION unavailable for these inputs\n  "
                 + _attn_diag(q16, k16, v16, mask, gqa, scale)
