@@ -416,9 +416,9 @@ def test_adapter_modules_for_stage_filters_by_block_range() -> None:
         {
             "unet_loras": [
                 _Fake("lora_unet_blocks_0_attn_wq"),
-                _Fake("lora_unet_blocks_12_mlp_down"),
-                _Fake("lora_unet_blocks_13_attn_wq"),
-                _Fake("lora_unet_blocks_27_mlp_up"),
+                _Fake("lora_unet_blocks_1_mlp_down"),
+                _Fake("lora_unet_blocks_2_attn_wq"),
+                _Fake("lora_unet_blocks_3_mlp_up"),
                 _Fake("lora_unet_txtfusion_fc"),
             ]
         },
@@ -427,19 +427,26 @@ def test_adapter_modules_for_stage_filters_by_block_range() -> None:
     wire = _tiny_wire(model)
     from library.training.pp.krea2_runtime import build_krea2_stage_module
 
-    layout, _ = build_krea2_stage_module(
+    layout0, _ = build_krea2_stage_module(
         model, stage_index=0, stages=2, wire=wire
     )
-    picked = [m.lora_name for m in adapter_modules_for_stage(network, layout)]
-    start, stop = layout.block_range
-    for name in picked:
+    layout1, _ = build_krea2_stage_module(
+        model, stage_index=1, stages=2, wire=wire
+    )
+    picked0 = [m.lora_name for m in adapter_modules_for_stage(network, layout0)]
+    picked1 = [m.lora_name for m in adapter_modules_for_stage(network, layout1)]
+    start, stop = layout0.block_range
+    for name in picked0:
         match = __import__("re").search(r"(?:^|_)blocks[_.](\d+)[_.]", name)
         if match is not None:
             assert start <= int(match.group(1)) < stop, name
-    # a name that carries no block index is kept (caller decides)
-    assert "lora_unet_txtfusion_fc" in picked
-    # the far end of the model must be filtered out on this stage
-    assert "lora_unet_blocks_27_mlp_up" not in picked
+    # first-only non-block submodule belongs strictly to stage 0 (never both stages)
+    assert "lora_unet_txtfusion_fc" in picked0
+    assert "lora_unet_txtfusion_fc" not in picked1
+    assert set(picked0).isdisjoint(picked1)
+    # the far end of the model must be filtered out on stage 0
+    assert "lora_unet_blocks_3_mlp_up" not in picked0
+    assert "lora_unet_blocks_3_mlp_up" in picked1
 
 
 def test_stage_exposes_checkpoint_contract() -> None:
