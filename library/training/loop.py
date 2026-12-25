@@ -1647,8 +1647,8 @@ def _profiler_step_end(state: LoopState) -> None:
         if callable(flush_block_swap_profile):
             try:
                 flush_block_swap_profile(blocking=True)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("block swap profiler flush failed (%s: %s)", type(exc).__name__, exc)
         state.accelerator.print(f"\n[profiler] stopped at step {state.global_step}")
         state.accelerator.print(
             "[profiler] open the .nsys-rep with the Nsight Systems GUI\n"
