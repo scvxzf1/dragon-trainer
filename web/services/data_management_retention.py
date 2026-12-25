@@ -51,11 +51,11 @@ STATE_DIR_NAMES = frozenset({
     "scheduler", "scheduler_state", "lr_scheduler", "rng_state", "random_states",
     "zero_pp", "fsdp_state", "accelerator_state",
 })
-STATE_FILE_TOKENS = (
-    "optimizer", "optim_state", "scheduler", "lr_scheduler", "grad_scaler", "scaler",
-    "rng_state", "random_states", "random_state", "trainer_state", "train_state",
-    "accelerator_state", "fsdp_state", "zero_pp", "state_dict",
+# Only the complete names of resume payloads are evidence of ownership.
+STATE_FILE_RE = re.compile(
+    r"(?:optimizer|scheduler)(?:_[0-9]+)?\.bin|scaler\.pt|random_states_[0-9]+\.pkl"
 )
+FINAL_RE = re.compile(r"(?:^|[_ .-])(?:final|best|last|ema)(?:[_ .-]|$)", re.IGNORECASE)
 
 PROGRESS_RE = re.compile(
     r"(?:^|[^a-z0-9])(step|epoch|iter|iteration|ckpt|checkpoint|save)[-_ .]?(\d{1,9})(?![0-9])",
@@ -146,7 +146,7 @@ def _matches_patterns(name: str, patterns: tuple[str, ...]) -> bool:
 
 
 def _is_state_file(lowered_name: str) -> bool:
-    return any(token in lowered_name for token in STATE_FILE_TOKENS)
+    return STATE_FILE_RE.fullmatch(lowered_name) is not None
 
 
 def _is_state_dir(name: str) -> bool:
@@ -165,7 +165,8 @@ def _is_analysis_dir(name: str) -> bool:
 
 
 def _is_encoder_cache_file(name: str) -> bool:
-    return bool(re.search(r"_(?:te|pe)(?:_(?:nf4|bf16|auto|w4a8))?\.safetensors$", name))
+    return bool(re.search(r"_(?:te|pe)(?:_(?:nf4|bf16|auto|w4a8))?\.safetensors$", name)
+                and not FINAL_RE.search(name))
 
 
 def _is_cache_path(name: str, directory_parts: tuple[str, ...]) -> bool:
@@ -189,8 +190,6 @@ def classify_file(name: str, directory_parts: tuple[str, ...] = ()) -> tuple[str
     ext = _extension(name)
     if ext in PROTECTED_EXTS:
         return ROLE_PROTECTED, None
-    if _is_state_file(lowered):
-        return ROLE_STATE, None
     if ext in CACHE_EXTS:
         if _is_cache_path(name, directory_parts):
             return ROLE_CACHE, None
@@ -201,14 +200,19 @@ def classify_file(name: str, directory_parts: tuple[str, ...] = ()) -> tuple[str
         return ROLE_OTHER, None
     if ext in ANALYSIS_EXTS:
         return ROLE_ANALYSIS, None
+    if ext in WEIGHT_EXTS and FINAL_RE.search(name):
+        return ROLE_FINAL, None
+    if _is_state_file(lowered):
+        return ROLE_STATE, None
     if ext in WEIGHT_EXTS:
-        stem = os.path.splitext(lowered)[0]
-        if re.search(r"(?:^|[_ .-])(final|best|last|ema)(?:[_ .-]|$)", stem):
-            return ROLE_FINAL, None
         progress = progress_of(name)
-        if progress is None:
-            return ROLE_FINAL, None
-        return ROLE_CHECKPOINT, progress
+        if progress is not None:
+            return ROLE_CHECKPOINT, progress
+        # Unmarked binary containers can be arbitrary user data. Keep them
+        # even if final-weight protection is off, and never count them as weights.
+        if ext in {".bin", ".pt", ".pth"}:
+            return ROLE_OTHER, None
+        return ROLE_FINAL, None
     return ROLE_OTHER, None
 
 
@@ -339,51 +343,40 @@ class _Budget:
 
 
 def _atomic_dir_stats(path: Path, budget: _Budget, *, state_bundle: bool = False) -> tuple[int, bool]:
-    """Return byte size plus whether an atomic directory is safe to erase.
-
-    State, checkpoint and cache directories are candidates for whole-directory
-    deletion. Any nested directory, symlink, protected summary artifact or
-    unknown regular file makes that candidate fail closed. A user weight or a
-    binary research artifact must never become deletable merely because its
-    parent is named cache.
-    """
+    """Return size and whether a checkpoint or state bundle contains foreign entries."""
     total = 0
     has_foreign = False
-    stack = [path]
-    seen = 0
-    while stack:
-        current = stack.pop()
-        try:
-            with os.scandir(current) as children:
-                for child in children:
-                    seen += 1
-                    if seen > MAX_ATOMIC_ENTRIES:
-                        budget.truncated = True
-                        return total, True
-                    try:
-                        info = child.stat(follow_symlinks=False)
-                    except OSError:
-                        has_foreign = True
-                        continue
-                    if stat.S_ISLNK(info.st_mode):
-                        has_foreign = True
-                        continue
-                    if stat.S_ISDIR(info.st_mode):
-                        # Nested directories need their own explicit scan and
-                        # ownership classification; never erase them as a side
-                        # effect of a generic parent directory name.
-                        has_foreign = True
-                        continue
-                    if stat.S_ISREG(info.st_mode):
-                        total += int(info.st_size)
-                        ext = _extension(child.name)
-                        resume_metadata = state_bundle and child.name == "train_state.json"
-                        known_state_model = state_bundle and child.name == "model.safetensors"
-                        known_payload = known_state_model or _is_state_file(child.name.casefold())
-                        if not resume_metadata and (ext in PROTECTED_EXTS or not known_payload):
-                            has_foreign = True
-        except OSError:
-            has_foreign = True
+    has_state = False
+    has_model = False
+    has_metadata = False
+    try:
+        with os.scandir(path) as children:
+            for seen, child in enumerate(children, start=1):
+                if seen > MAX_ATOMIC_ENTRIES:
+                    budget.truncated = True
+                    return total, True
+                try:
+                    info = child.stat(follow_symlinks=False)
+                except OSError:
+                    has_foreign = True
+                    continue
+                if not stat.S_ISREG(info.st_mode):
+                    has_foreign = True
+                    continue
+                total += int(info.st_size)
+                if state_bundle and child.name == "train_state.json":
+                    has_metadata = True
+                elif state_bundle and child.name == "model.safetensors":
+                    has_model = True
+                elif _is_state_file(child.name.casefold()):
+                    has_state = True
+                else:
+                    has_foreign = True
+    except OSError:
+        has_foreign = True
+    # A directory suffix alone cannot turn a standalone model into resume state.
+    if has_model and not (has_metadata and has_state):
+        has_foreign = True
     return total, has_foreign
 
 
@@ -574,7 +567,10 @@ def _apply_safety_lock(records: list[Record], actions: dict[str, tuple[str, str]
                        policy: RetentionPolicy) -> None:
     if not policy.ensure_at_least_one_weight:
         return
-    weights = [record for record in records if record.role in {ROLE_CHECKPOINT, ROLE_FINAL}]
+    weights = [
+        record for record in records
+        if record.kind == "file" and not record.has_foreign and record.role in {ROLE_CHECKPOINT, ROLE_FINAL}
+    ]
     if not weights:
         return
     if any(actions.get(record.relative_path, ("keep", ""))[0] == "keep" for record in weights):
@@ -754,7 +750,7 @@ class DataManagementRetentionService:
         policy = RetentionPolicy.from_payload(policy_payload)
         spec, scope = self._scope(root_id, dirs)
         excludes = self._normalize_excludes(exclude_units)
-        report = self._build(spec, scope, policy, excludes)
+        report, _ = self._build(spec, scope, policy, excludes)
         root = spec.get("path")
         return {
             "ok": True,
@@ -787,7 +783,7 @@ class DataManagementRetentionService:
             raise DataManagementError("已有清理操作正在进行", 409)
         try:
             with data_cleanup_lease():
-                report = self._build(spec, scope, policy, excludes)
+                report, plan = self._build(spec, scope, policy, excludes)
                 current = sorted(
                     item["relative_path"]
                     for group in report["groups"]
@@ -796,11 +792,10 @@ class DataManagementRetentionService:
                 )
                 if plan_revision != report["plan_revision"] or expected != current:
                     raise DataManagementError("策略结果已变化，请重新预览", 409)
-                if not current:
+                if not current or plan is None:
                     return {"ok": True, "dry_run": False, "deleted": [], "missing": [],
                             "blocked": report["blocked"], "errors": {},
                             "message": "当前策略下没有需要清理的检查点"}
-                plan = self.base._plan(spec["id"], current, limit=MAX_RETENTION_ITEMS)
                 result = self.base._execute_plan(plan)
                 result["blocked"] = _dedupe_blocked(report["blocked"] + list(result.get("blocked") or []))
                 result["message"] = (
@@ -829,6 +824,7 @@ class DataManagementRetentionService:
 
     def _scope(self, root_id: Any, dirs: Any) -> tuple[dict[str, Any], list[tuple[str, Path]]]:
         spec = self.base._cleanup_spec(root_id)
+        self.base._validate_root(spec)
         if not isinstance(dirs, list) or not dirs:
             raise DataManagementError("请先选择要应用策略的实验目录", 400)
         if len(dirs) > MAX_SCOPE_DIRS:
@@ -880,8 +876,10 @@ class DataManagementRetentionService:
             raise DataManagementError("选择的目录互相嵌套，请只保留最外层目录", 400)
         return spec, filtered
 
-    def _build(self, spec: dict[str, Any], scope: list[tuple[str, Path]],
-               policy: RetentionPolicy, exclude_units: frozenset[str] = frozenset()) -> dict[str, Any]:
+    def _build(
+        self, spec: dict[str, Any], scope: list[tuple[str, Path]],
+        policy: RetentionPolicy, exclude_units: frozenset[str] = frozenset(),
+    ) -> tuple[dict[str, Any], dict[str, Any] | None]:
         records, scan = scan_scope(scope)
         units: dict[str, list[Record]] = {}
         for record in records:
@@ -912,7 +910,9 @@ class DataManagementRetentionService:
              "exclude_units": sorted(exclude_units)},
             sort_keys=True, ensure_ascii=False,
         ).encode("utf-8")).hexdigest()[:24]
-        plan_revision = self._apply_server_plan(spec, groups, blocked, digest)
+        # Keep the exact server snapshot behind the revision out of the public report.
+        plan = self._apply_server_plan(spec, groups, blocked)
+        plan_revision = _revision_token(digest, plan["plan_revision"] if plan is not None else "empty")
         summary = self._summary(scope, scan, groups, blocked)
         return {
             "scope": {
@@ -925,10 +925,10 @@ class DataManagementRetentionService:
             "summary": summary,
             "blocked": blocked,
             "plan_revision": plan_revision,
-        }
+        }, plan
 
     def _apply_server_plan(self, spec: dict[str, Any], groups: list[dict[str, Any]],
-                           blocked: list[dict[str, str]], digest: str) -> str:
+                           blocked: list[dict[str, str]]) -> dict[str, Any] | None:
         candidates = [
             item["relative_path"] for group in groups
             for item in group["items"] if item["action"] == "delete"
@@ -939,10 +939,12 @@ class DataManagementRetentionService:
                 "请缩小范围或提高保留数量", 400)
         if not candidates:
             blocked[:] = _dedupe_blocked(blocked)
-            return _revision_token(digest, "empty")
+            return None
         plan = self.base._plan(spec["id"], candidates, limit=MAX_RETENTION_ITEMS)
-        allowed = {item["relative_path"] for item in plan["items"]}
+        if plan["spec"]["path"] != spec["path"] or plan["names"] != candidates:
+            raise DataManagementError("清理路径已变化，请重新预览", 409)
         reasons = {item["relative_path"]: item["reason"] for item in plan["blocked"]}
+        allowed = {item["relative_path"] for item in plan["items"]} - reasons.keys()
         for group in groups:
             for item in group["items"]:
                 rel = item["relative_path"]
@@ -954,7 +956,7 @@ class DataManagementRetentionService:
                 blocked.append({"relative_path": rel, "reason": reason})
             _refresh_group_counts(group)
         blocked[:] = _dedupe_blocked(blocked)
-        return _revision_token(digest, str(plan["plan_revision"]))
+        return plan
 
     @staticmethod
     def _summary(scope: list[tuple[str, Path]], scan: dict[str, Any],

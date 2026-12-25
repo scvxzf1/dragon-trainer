@@ -4,6 +4,7 @@ import asyncio
 import json
 from pathlib import Path
 
+import pytest
 import toml
 
 import library.env as library_env
@@ -18,6 +19,97 @@ class _JsonRequest:
 
     async def json(self) -> dict[str, object]:
         return self._payload
+
+
+@pytest.fixture
+def local_settings(tmp_path, monkeypatch):
+    settings = tmp_path / "configs" / "web-ui-settings.toml"
+    settings.parent.mkdir()
+    monkeypatch.setattr(library_env, "project_root", lambda: tmp_path)
+    monkeypatch.setattr(settings_service, "ROOT", tmp_path)
+    monkeypatch.setattr(settings_service, "SETTINGS_FILE", settings)
+    return settings
+
+
+@pytest.mark.parametrize("save", [
+    settings_service.save_global_settings,
+    settings_service.save_training_policy,
+    settings_service.save_distributed_settings,
+])
+def test_corrupt_settings_are_never_overwritten(local_settings, save):
+    original = b'[preview]\ntraining_dir = "keep"\n[global\n'
+    local_settings.write_bytes(original)
+    with pytest.raises(ValueError, match="TOML"):
+        save({})
+    assert local_settings.read_bytes() == original
+
+
+@pytest.mark.parametrize(("content", "message"), [
+    ("[global\n", "TOML"),
+    ("global = 2", "global"),
+    ("[global]\noutput_root = 42", "输出文件夹"),
+    ('[global]\noutput_root = ""', "输出文件夹不能为空"),
+    ('[global]\noutput_root = "../outside"', "输出文件夹不能包含"),
+])
+def test_invalid_persisted_output_root_blocks_resolution_and_save(local_settings, content, message):
+    local_settings.write_text(content, encoding="utf-8")
+    with pytest.raises(ValueError, match=message):
+        settings_service.resolve_output_root()
+    with pytest.raises(ValueError, match=message):
+        settings_service.save_global_settings({"ui_scale": 120})
+    assert local_settings.read_text(encoding="utf-8") == content
+
+
+def test_corrupt_settings_make_training_cleanup_root_unavailable(local_settings, tmp_path):
+    from web.services.data_management_retention import DataManagementRetentionService
+    from web.services.data_management_service import DataManagementError
+
+    fallback = tmp_path / "output" / "runs"
+    fallback.mkdir(parents=True)
+    local_settings.write_text('[global]\noutput_root = "../outside"\n', encoding="utf-8")
+    service = DataManagementRetentionService({})
+    with pytest.raises(DataManagementError, match="根目录暂时不可用") as failure:
+        service.preview("training-runs", ["."], {})
+    assert failure.value.status == 503
+
+
+def test_corrupt_project_override_blocks_dynamic_resolution_with_separate_home(tmp_path, monkeypatch):
+    monkeypatch.setattr(library_env, "project_root", lambda: tmp_path)
+    monkeypatch.setattr(settings_service, "ROOT", tmp_path / "runtime")
+    paths = tmp_path / ".anima-webui-settings.toml"
+    paths.write_bytes(b"[paths\n")
+    with pytest.raises(ValueError, match="TOML"):
+        settings_service.resolve_output_root()
+    with pytest.raises(ValueError, match="TOML"):
+        settings_service.save_global_settings({"ui_scale": 120})
+    assert not (tmp_path / "configs" / "web-ui-settings.toml").exists()
+
+
+@pytest.mark.parametrize("corrupt", ["target", "paths"])
+def test_settings_migration_checks_both_files_before_writing(local_settings, tmp_path, corrupt):
+    local_settings.write_text('[global]\noutput_root = "custom/runs"\n', encoding="utf-8")
+    target = tmp_path / "next" / "web-ui-settings.toml"
+    target.parent.mkdir()
+    paths = tmp_path / ".anima-webui-settings.toml"
+    target.write_text('[preview]\ncustom_dir = "keep"\n', encoding="utf-8")
+    paths.write_text('[paths]\nhistory_root = "history"\n', encoding="utf-8")
+    (target if corrupt == "target" else paths).write_bytes(b"[broken\n")
+    before = {path: path.read_bytes() for path in (local_settings, target, paths)}
+    if corrupt == "paths":
+        with pytest.raises(ValueError, match="TOML"):
+            settings_service.resolve_output_root()
+    with pytest.raises(ValueError, match="TOML"):
+        settings_service.save_global_settings({"configs_root": "next"})
+    assert all(path.read_bytes() == original for path, original in before.items())
+
+
+def test_missing_settings_and_absent_output_root_still_use_defaults(local_settings, tmp_path):
+    expected = tmp_path / "output" / "runs"
+    assert settings_service.resolve_output_root() == expected
+    local_settings.write_text('[preview]\ncustom_dir = "keep"\n', encoding="utf-8")
+    assert settings_service.resolve_output_root() == expected
+    settings_service.save_global_settings({"ui_scale": 120})
+    assert toml.loads(local_settings.read_text(encoding="utf-8"))["preview"]["custom_dir"] == "keep"
 
 
 def test_save_global_settings_moves_to_new_configs_root_and_preserves_preview_section(tmp_path, monkeypatch):
