@@ -22,7 +22,7 @@ def _enabled(value):
 def _number(value, default=0):
     try:
         return float(value) if value is not None else float(default)
-    except (ValueError, TypeError):
+    except (OverflowError, ValueError, TypeError):
         return float("nan")
 
 
@@ -95,7 +95,8 @@ def check_moss_training_contract(out, config, *, energy_eq_enabled=False):  # gu
 
     for key in (
         "torch_compile", "compile_dynamic_seq", "compile_seq_bands",
-        "cpu_offload_checkpointing", "unsloth_offload_checkpointing", "auto_block_swap",
+        "activation_offload", "cpu_offload_checkpointing", "unsloth_offload_checkpointing",
+        "auto_block_swap",
         "network_train_text_encoder_only", "train_llm_adapter", "weighted_captions",
         "cache_llm_adapter_outputs", "xformers", "mem_eff_attn",
         "use_ip_adapter", "use_easycontrol", "use_byg", "use_lokr", "use_loha", "use_glora",
@@ -166,7 +167,7 @@ def check_moss_training_contract(out, config, *, energy_eq_enabled=False):  # gu
     swap = _number(_get(config, "blocks_to_swap"))
     reject("blocks_to_swap", not (0 <= swap <= max_swap and float(swap).is_integer()),
            f"requires an integer blocks_to_swap between 0 and {max_swap}.")
-    reject("gradient_checkpointing", swap > 0 and not _enabled(_get(config, "gradient_checkpointing", True)),
+    reject("gradient_checkpointing", swap > 0 and not _enabled(_get(config, "gradient_checkpointing", False)),
            "requires gradient_checkpointing=true when blocks_to_swap is enabled.")
     rows = list(_dataset_rows(config))
     for key in ("caption_dropout_rate", "caption_dropout_every_n_epochs"):
