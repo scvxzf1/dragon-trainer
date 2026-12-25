@@ -35,15 +35,14 @@ Reuse, and why each piece is reused
   is no previous checkpoint to preserve and nothing to roll back.  Its
   ``agree_any`` agreement is also accelerate-bound, while PP checkpointing runs on
   a plain ``torch.distributed`` group.
-* **``multigpu.assert_scaler_symmetry`` is deliberately not reused.**  Under PP the
-  fp16 *scale* may legitimately differ per rank; what must agree is the **skip
-  decision**, otherwise one half of the model steps and the other does not.  That
-  is :data:`~library.training.pp.errors.CODE_SCALER_DECISION_ASYMMETRY`.
+* **``multigpu.assert_scaler_symmetry`` is deliberately not reused.**  Only the
+  last PP stage owns the GradScaler.  Exact resume requires every stage to agree
+  on the PP transaction's scale, growth tracker and last skip decision.
 
 Everything is fail-closed: a changed block range, stage count, rank count,
 schedule, latent shape, run identity or artifact byte, a missing manifest or
-artifact, a step disagreement and a skip-decision disagreement all raise a named
-``pp_checkpoint_*`` error on every rank.
+artifact, a step disagreement and an fp16 state disagreement all raise a named
+``pp_*`` error on every rank.
 """
 
 from __future__ import annotations
@@ -79,6 +78,7 @@ from .checkpoint_state import (
     content_hash_file,
     topology_digest,
 )
+from .checkpoint_validation import validate_pp_growth_tracker, validate_pp_scale
 from .errors import (
     CODE_CHECKPOINT_IDENTITY_MISMATCH,
     CODE_CHECKPOINT_INCOMPLETE,
@@ -365,11 +365,11 @@ def save_distributed_checkpoint(
        existing path) and the **first gather** tells every rank the verdict;
     2. :func:`_write_stage_outcome` -- each rank captures and writes *its own*
        artifact and reports ``{step, sha256, identity, topology, scale,
-       last_skip}`` or its error;
+       growth_tracker, last_skip}`` or its error;
     3. :func:`_require_agreed_save` -- the second gather turns a rank-local failure
        into an agreed, named failure, and the group must agree on the step counter,
-       the run identity and the skip decision (the fp16 *scale* may differ per rank
-       by design);
+       the run identity and the skip decision.  Scale and growth tracker are
+       recorded per rank and checked for agreement on exact resume;
     4. :func:`_publish_manifest_agreed` -- only then does rank 0 publish the
        manifest, and the third gather releases the group only once the manifest
        exists (or the publish failure is agreed).
@@ -578,16 +578,27 @@ def prepare_distributed_checkpoint(
             f"({sorted(str(value) for value in steps)}); the pipeline cannot resume "
             "at two different steps",
         )
-    skips = {entry["last_skip"] for entry in outcomes}
-    if not weights_only and len(skips) != 1:
-        # The fp16 *scale* may legitimately differ per rank; the skip decision may
-        # not, or one half of the model resumes on a different schedule.
-        raise PipelineParallelError(
-            CODE_SCALER_DECISION_ASYMMETRY,
-            "the ranks loaded different GradScaler skip decisions "
-            f"({sorted(str(value) for value in skips)}); one half of the model may "
-            "have stepped while the other did not",
-        )
+    if not weights_only:
+        skips = {entry["last_skip"] for entry in outcomes}
+        if len(skips) != 1:
+            raise PipelineParallelError(
+                CODE_SCALER_DECISION_ASYMMETRY,
+                "the ranks loaded different GradScaler skip decisions "
+                f"({sorted(str(value) for value in skips)}); one half of the model may "
+                "have stepped while the other did not",
+            )
+        # Every stage unscales by the same factor and advances its PP growth
+        # tracker locally. A different counter would shift the next scale change.
+        for field, validate in (
+            ("scale", validate_pp_scale),
+            ("growth_tracker", validate_pp_growth_tracker),
+        ):
+            values = [validate(entry.get(field)) for entry in outcomes]
+            if len(set(values)) != 1:
+                raise PipelineParallelError(
+                    CODE_SCALER_DECISION_ASYMMETRY,
+                    f"the ranks loaded different PP {field} values {values}",
+                )
     assert state is not None  # guaranteed by the zero-error agreement above
     # C3, phase 1: pure local validation (no mutation, no collective inside the
     # try) -- every rank reports its verdict, and only an all-rank agreement
