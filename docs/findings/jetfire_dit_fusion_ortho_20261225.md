@@ -112,3 +112,19 @@ timeout 60 "$PY" tasks.py vendor-sync --check
 [实测] `gradients.json` 记录首步 AdamW 更新前 392 份梯度拼接结果。两对相对 L2（分母为 A 的 L2）6.156% / 6.157%，余弦 0.99845 / 0.99847，同臂两次相对 L2 为 0.848% / 0.854%。采用常规非确定性后端，未设梯度等价容差。[未验证] 长训质量、其他分辨率、卡型及其余四族。
 
 证据根 `output/runs/wave2-anima-gpu-20261225/`，复现参数 `launch.py A_A1 A_B1 A_B2 A_A2`。根下 `plan.txt`、`env_snapshot.json`、`inputs.sha256`、`summary.json`，各进程下 `gate.jsonl`、`card.jsonl`、`model/probe.snapshot.toml`、`runtime.json`、`train.log`、`ops.jsonl`、`steps.jsonl`、`progress.jsonl`、`exit.json`、`audit.json` 与 `model/probe.safetensors`。
+
+## 2026-12-25 · R35 上游移植补记
+
+[源码诊断] R35（`c0701999`）在 `library/quantization/jetfire_triton.py` 修复了融合 LoRA 反向在特定非连续布局下重复物化 dY 的问题。新增的 `_lora_grad_matrix` 先将 dY 展平一次，随后由底层反向、LoRA 上投影梯度和权重梯度共享同一矩阵，并按保存的 hidden shape 还原形状。R35 回归覆盖常规与 H/W 交换的非连续布局、常驻与 provider、预量化与非预量化路径，梯度保持逐位一致。
+
+[诊断] SM86 双开步时相对单开变慢 `2.28%` 的主因收窄为融合拆分。首步计数显示，原本 `112` 次合并残差/归一化被拆成 `168` 次 Jetfire Norm 加 `56` 次 GELU 量化。该结论解释了调用数增加与整步回退的对应关系，不能替代单算子耗时剖析。
+
+[R35 回归] GA102 回归记录为 `162 passed, 2 skipped`。该项结果仅作 R35 历史回归记录，GA102 步时仍待单独复测。
+
+## R2 边界审计与 CPU 断言
+
+[断言 1] `_lora_grad_matrix`（源码 `library/quantization/jetfire_triton.py:669-671`）必须保持 dY 的 dtype 与 device，单维 dY 要变为一行矩阵，末维为零时仍保留展平后的行数。`tests/test_r35_jetfire_fusion_perf.py::test_flat_lora_hidden_gradient_with_frozen_up` 的 `width=0` 分支覆盖空特征轴，`test_fused_lora_shares_flattened_gradient` 的 H/W 交换分支覆盖非连续布局，并以精确梯度比较确认结果。
+
+[断言 2] 共享的 dY 还必须同时满足 LoRA 隐藏梯度恢复为 `ctx.hidden_shape`、底层输入梯度恢复为 `grad_output.shape[:-1] + (in_features,)`，且 dY 只产生一个共享展平载体。对应源码为 `674-691`、`754-767` 和 `857-898`，现有 CPU 用例以 `torch.testing.assert_close(..., rtol=0, atol=0)` 及 data pointer 断言覆盖 resident、provider、prequantized 和 standalone 路径。
+
+[ROI 排序] 优先级最高是非连续 dY 的单次展平，它避免按输出元素规模重复复制。其次是空特征轴和已扁平 LoRA 分支的形状恢复，它们防止边界输入触发 `reshape(-1, 0)` 歧义或错误还原。dtype/device 由输入张量同设备契约保持，跨设备输入仍交由 PyTorch matmul 立即报错。
