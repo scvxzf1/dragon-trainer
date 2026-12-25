@@ -14,10 +14,13 @@ import torch
 from .lora import LoRAModule
 from .weight_access import is_nf4_weight, materialize_module_weight
 
+_DENSE_NORM_CHUNK_ROWS = 1024
+
 
 class DoRALoRAModule(LoRAModule):
     supports_conv2d = True
     supports_packed_qkv = True
+    _uses_base_bias = True
 
     def __init__(
         self,
@@ -76,6 +79,51 @@ class DoRALoRAModule(LoRAModule):
 
     def _delta_weight(self, multiplier: Optional[float] = None) -> torch.Tensor:
         return super().get_weight(multiplier=multiplier)
+
+    def _merged_weight_norm(self, base_weight: torch.Tensor) -> torch.Tensor:
+        """Compute detached row norms without materializing a dense FP32 merge."""
+
+        is_dense_linear = (
+            base_weight.ndim == 2
+            and isinstance(self.lora_down, torch.nn.Linear)
+            and isinstance(self.lora_up, torch.nn.Linear)
+        )
+        if (
+            is_dense_linear
+            and base_weight.shape[0] > _DENSE_NORM_CHUNK_ROWS
+        ):
+            with torch.no_grad():
+                device = base_weight.device
+                down = self.lora_down.weight.detach().to(
+                    device=device, dtype=torch.float32
+                )
+                if self._has_channel_scale:
+                    down = down * self.inv_scale.to(
+                        device=device, dtype=torch.float32
+                    ).unsqueeze(0)
+                up = self.lora_up.weight.detach().to(
+                    device=device, dtype=torch.float32
+                )
+                norm = torch.empty(
+                    base_weight.shape[0], device=device, dtype=torch.float32
+                )
+                for start in range(0, base_weight.shape[0], _DENSE_NORM_CHUNK_ROWS):
+                    end = min(start + _DENSE_NORM_CHUNK_ROWS, base_weight.shape[0])
+                    delta_chunk = (up[start:end] @ down) * float(self.scale)
+                    merged_chunk = base_weight[start:end].to(
+                        device=device, dtype=torch.float32
+                    ) + delta_chunk
+                    norm[start:end] = torch.linalg.norm(
+                        merged_chunk, dim=1
+                    ).clamp_min(1e-6)
+                return norm.detach()
+
+        with torch.no_grad():
+            delta_weight = self._delta_weight(multiplier=1.0).to(
+                device=base_weight.device, dtype=torch.float32
+            )
+            merged = base_weight.to(torch.float32) + delta_weight
+            return self._compute_weight_norm(merged).detach()
 
     def _nf4_merged_norm(self, org_forwarded: torch.Tensor) -> torch.Tensor:
         """Compute ``||W + a U D||`` without materializing the NF4 matrix.
@@ -266,9 +314,13 @@ class DoRALoRAModule(LoRAModule):
         delta_out: torch.Tensor,
         merged_norm: torch.Tensor,
         output_dtype: torch.dtype,
+        *,
+        base_bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
         is_conv2d = isinstance(self.lora_down, torch.nn.Conv2d)
-        bias = getattr(self.org_module_ref[0], "bias", None)
+        bias = base_bias
+        if bias is None:
+            bias = getattr(self.org_module_ref[0], "bias", None)
         base_without_bias = base_output
         if bias is not None:
             base_without_bias = base_output - self._view_output_channel_param(
@@ -302,14 +354,9 @@ class DoRALoRAModule(LoRAModule):
         if self._nf4_base:
             merged_norm = self._nf4_merged_norm(org_forwarded).detach()
         else:
-            merged_norm = self._compute_weight_norm(
-                self.org_module_ref[0].weight.to(
-                    device=org_forwarded.device, dtype=torch.float32
-                )
-                + self._delta_weight(multiplier=1.0).to(
-                    device=org_forwarded.device, dtype=torch.float32
-                )
-            ).detach()
+            merged_norm = self._merged_weight_norm(
+                self.org_module_ref[0].weight.to(device=org_forwarded.device)
+            )
         edit = self._scaled_edit(org_forwarded, delta_out, merged_norm, org_forwarded.dtype)
         adapted = org_forwarded + edit
         if self.multiplier == 1:
@@ -324,6 +371,7 @@ class DoRALoRAModule(LoRAModule):
         *,
         base_output: torch.Tensor | None = None,
         base_weight: torch.Tensor | None = None,
+        base_bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if not self.enabled or self._fused or self.multiplier == 0:
             if base_output is None:
@@ -337,11 +385,14 @@ class DoRALoRAModule(LoRAModule):
 
         delta_out = self._low_rank_output(x)
 
-        delta_weight = self._delta_weight(multiplier=1.0).to(
-            device=base_output.device, dtype=torch.float32
+        merged_norm = self._merged_weight_norm(
+            base_weight.to(device=base_output.device)
         )
-        merged_norm = self._compute_weight_norm(
-            base_weight.to(device=base_output.device, dtype=torch.float32) + delta_weight
-        ).detach()
-        edit = self._scaled_edit(base_output, delta_out, merged_norm, output_dtype)
+        edit = self._scaled_edit(
+            base_output,
+            delta_out,
+            merged_norm,
+            output_dtype,
+            base_bias=base_bias,
+        )
         return (edit * self.multiplier).to(output_dtype)
