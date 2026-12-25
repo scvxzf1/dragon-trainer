@@ -6,6 +6,7 @@ import asyncio
 import json
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -147,6 +148,46 @@ def test_directory_changes_invalidate_previous_cleanup_preview(tmp_path: Path, m
         service.cleanup("postprocessed-dataset", ["resized"], ["resized"], refreshed["plan_revision"], True)
 
 
+@pytest.mark.parametrize("failure", [FileNotFoundError, PermissionError])
+def test_fingerprint_failure_never_authorizes_directory_removal(tmp_path, monkeypatch, failure):
+    service, _, post = _service(tmp_path, monkeypatch)
+    target = post / "resized"
+    target.mkdir()
+    (target / "keep.bin").write_bytes(b"keep")
+    preview = service.preview_cleanup("postprocessed-dataset", ["resized"])
+
+    def fail_child_scan(path):
+        assert path == target
+        raise failure("child unavailable")
+
+    monkeypatch.setattr(service, "_fingerprint_tree", fail_child_scan)
+    result = service.cleanup("postprocessed-dataset", ["resized"], ["resized"], preview["plan_revision"], True)
+    assert result["deleted"] == result["missing"] == []
+    assert result["blocked"][0]["relative_path"] == "resized"
+    assert (target / "keep.bin").read_bytes() == b"keep"
+
+
+def test_missing_target_is_skipped_even_if_recreated(tmp_path, monkeypatch):
+    service, _, post = _service(tmp_path, monkeypatch)
+    target = post / "file.bin"
+    target.write_bytes(b"old")
+    preview = service.preview_cleanup("postprocessed-dataset", [target.name])
+    revalidate = service._revalidate_target
+
+    def replace_during_check(spec, path, expected):
+        path.unlink()
+        try:
+            return revalidate(spec, path, expected)
+        finally:
+            path.write_bytes(b"new")
+
+    monkeypatch.setattr(service, "_revalidate_target", replace_during_check)
+    result = service.cleanup("postprocessed-dataset", [target.name], [target.name], preview["plan_revision"], True)
+    assert result["missing"] == [target.name]
+    assert result["deleted"] == []
+    assert target.read_bytes() == b"new"
+
+
 def test_scan_is_recursive_complete_and_cached_until_refresh(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     service, _, post = _service(tmp_path, monkeypatch)
     (post / "a").mkdir()
@@ -189,6 +230,57 @@ def test_active_training_blocks_postprocessed_cleanup(tmp_path: Path, monkeypatc
     preview = service.preview_cleanup("postprocessed-dataset", ["resized"])
     assert preview["blocked"]
     assert "训练或预处理" in preview["blocked"][0]["reason"]
+
+
+def test_cleanup_worker_reads_queue_without_normalizing_it(tmp_path, monkeypatch):
+    service, runs, _ = _service(tmp_path, monkeypatch)
+    run = _runtime_dir(runs)
+    training = service.app["training_service"]
+    items = [{"state": "queued", "runtime_info": {"run_dir": str(run)}}]
+    training._queue = {"items": items}
+
+    def mutating_getter():
+        training._queue["items"] = []
+        return []
+
+    training._queue_items = mutating_getter
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        preview = executor.submit(service.preview_cleanup, "training-runs", [run.name]).result(timeout=5)
+    assert training._queue["items"] is items
+    assert "队列" in preview["blocked"][0]["reason"]
+
+
+@pytest.mark.parametrize("queue", [None, {}, {"items": None}, {"items": [None]}, {"items": [{}]}])
+def test_unreadable_queue_blocks_cleanup(tmp_path, monkeypatch, queue):
+    service, runs, _ = _service(tmp_path, monkeypatch)
+    run = _runtime_dir(runs)
+    training = service.app["training_service"]
+    training._queue = queue
+    training._queue_items = lambda: []
+    preview = service.preview_cleanup("training-runs", [run.name])
+    assert "无法可靠读取训练队列" in preview["blocked"][0]["reason"]
+
+
+def test_queue_read_error_during_execution_blocks_target(tmp_path, monkeypatch):
+    service, runs, _ = _service(tmp_path, monkeypatch)
+    run = _runtime_dir(runs)
+    preview = service.preview_cleanup("training-runs", [run.name])
+    execute = service._execute_plan
+
+    class UnreadableQueue:
+        @property
+        def _queue(self):
+            raise RuntimeError("queue unavailable")
+
+    def lose_queue_before_execution(plan):
+        service.app["training_service"] = UnreadableQueue()
+        return execute(plan)
+
+    monkeypatch.setattr(service, "_execute_plan", lose_queue_before_execution)
+    result = service.cleanup("training-runs", [run.name], [run.name], preview["plan_revision"], True)
+    assert result["deleted"] == []
+    assert "无法可靠读取训练队列" in result["blocked"][0]["reason"]
+    assert run.is_dir()
 
 
 def test_project_output_is_cleanup_root_and_accepts_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):

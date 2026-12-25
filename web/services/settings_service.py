@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import os
 import re
+import tomllib
 from pathlib import Path
 from typing import Any
 
 import toml
 
+from library import env
 from library.env import (
     anima_home,
     get_configs_root,
@@ -24,6 +26,10 @@ ROOT = anima_home()
 
 
 def _default_settings_file() -> Path:
+    # ANIMA_HOME may differ from the project root used by the env resolver.
+    paths_file = env._webui_paths_file()
+    if paths_file != ROOT / ".anima-webui-settings.toml":
+        _read_path_settings(paths_file)
     return get_webui_settings_file()
 
 
@@ -372,16 +378,18 @@ def save_global_settings(data: dict[str, Any]) -> dict[str, Any]:
 
 
 def _save_global_settings_locked(data: dict[str, Any], current_settings_file: Path) -> dict[str, Any]:
-    current = _load_settings(current_settings_file)
+    current_raw = _load_raw_settings(current_settings_file)
+    current = _load_settings(current_settings_file, raw=current_raw)
     output_root = _normalize_output_root(
-        str(data.get("output_root", current["output_root"]) or DEFAULT_OUTPUT_ROOT),
+        data.get("output_root", current["output_root"]),
         allow_empty=False,
     )
-    current_raw = _load_raw_settings(current_settings_file)
-    current_section = current_raw.get("global") if isinstance(current_raw.get("global"), dict) else {}
+    current_section = current_raw.get("global", {})
     target_settings_file = _settings_file_for_payload(data, current_settings_file)
-    target_raw = _load_raw_settings(target_settings_file)
-    target_section = target_raw.get("global") if isinstance(target_raw.get("global"), dict) else {}
+    target_raw = current_raw
+    if target_settings_file != current_settings_file:
+        target_raw = _load_raw_settings(target_settings_file)
+    target_section = target_raw.get("global", {})
     defaults = _default_global_settings(settings_file=target_settings_file)
     next_global = {
         **target_section,
@@ -548,21 +556,16 @@ def display_path(path: Path) -> str:
         return str(path.resolve())
 
 
-def _load_settings(settings_file: Path | None = None) -> dict[str, Any]:
+def _load_settings(settings_file: Path | None = None, *, raw: dict[str, Any] | None = None) -> dict[str, Any]:
     settings_file = settings_file or Path(SETTINGS_FILE)
     defaults = _default_global_settings(settings_file=settings_file)
-    raw = _load_raw_settings(settings_file)
-    section = raw.get("global", {}) if isinstance(raw, dict) else {}
-    if not isinstance(section, dict):
-        return defaults
+    if raw is None:
+        raw = _load_raw_settings(settings_file)
+    section = raw.get("global", {})
     settings = {**defaults, "ui_shortcuts": _normalize_ui_shortcuts(raw.get("ui_shortcuts"))}
-    try:
-        settings["output_root"] = _normalize_output_root(
-            str(section.get("output_root", defaults["output_root"]) or ""),
-            allow_empty=False,
-        )
-    except ValueError:
-        settings["output_root"] = defaults["output_root"]
+    settings["output_root"] = _normalize_output_root(
+        section.get("output_root", defaults["output_root"]), allow_empty=False,
+    )
     for key in GLOBAL_MODEL_PATH_KEYS:
         if key in section:
             settings[key] = _normalize_global_model_path(section.get(key)) or defaults.get(key, "")
@@ -627,15 +630,29 @@ def _load_settings(settings_file: Path | None = None) -> dict[str, Any]:
     return settings
 
 
-def _load_raw_settings(settings_file: Path | None = None) -> dict[str, Any]:
-    settings_file = settings_file or Path(SETTINGS_FILE)
-    if not settings_file.exists():
-        return {}
+def _read_settings_toml(path: Path) -> dict[str, Any] | None:
+    """Only a missing file permits initialization from defaults."""
     try:
-        raw = toml.loads(settings_file.read_text(encoding="utf-8"))
-    except toml.TomlDecodeError:
-        return {}
-    return raw if isinstance(raw, dict) else {}
+        return tomllib.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (tomllib.TOMLDecodeError, UnicodeDecodeError):
+        raise ValueError("设置文件 TOML 格式损坏，请修复后重试") from None
+    except OSError:
+        raise ValueError("设置文件读取失败，请检查后重试") from None
+
+
+def _load_raw_settings(settings_file: Path | None = None) -> dict[str, Any]:
+    # The environment resolver tolerates unreadable overrides and may select
+    # the default file. Do not authorize deletion or writes on that fallback.
+    _read_path_settings()
+    raw = _read_settings_toml(settings_file or Path(SETTINGS_FILE)) or {}
+    section = raw.get("global", {})
+    if not isinstance(section, dict):
+        raise ValueError("设置文件的 [global] 必须是 TOML 表")
+    if "output_root" in section:
+        _normalize_output_root(section["output_root"], allow_empty=False)
+    return raw
 
 
 def _default_global_settings(*, settings_file: Path | None = None) -> dict[str, Any]:
@@ -682,7 +699,9 @@ def _normalize_global_model_path(value: Any) -> str:
 
 
 def _normalize_output_root(value: str, *, allow_empty: bool) -> str:
-    clean = str(value or "").replace("\\", "/").strip()
+    if not isinstance(value, str) or "\x00" in value:
+        raise ValueError("输出文件夹必须是有效路径字符串")
+    clean = value.replace("\\", "/").strip()
     if not clean:
         if allow_empty:
             return ""
@@ -692,7 +711,7 @@ def _normalize_output_root(value: str, *, allow_empty: bool) -> str:
         raise ValueError("输出文件夹不能包含 ..")
     if path.is_absolute():
         return path.resolve().as_posix()
-    return path.as_posix().lstrip("/").rstrip("/") or DEFAULT_OUTPUT_ROOT
+    return path.as_posix().lstrip("/").rstrip("/")
 
 
 def _resolve_output_root(value: str) -> Path:
@@ -801,19 +820,27 @@ def _settings_file_for_configs_root(value: Any) -> Path:
     return configs_dir / "web-ui-settings.toml"
 
 
+def _read_path_settings(path: Path | None = None) -> dict[str, Any] | None:
+    raw = _read_settings_toml(path or ROOT / ".anima-webui-settings.toml")
+    if raw is None:
+        return None
+    paths = raw.get("paths", {})
+    if not isinstance(paths, dict):
+        raise ValueError("设置文件的 [paths] 必须是 TOML 表")
+    for key in (*GLOBAL_CONFIG_PATH_KEYS, "settings_file"):
+        if key in paths:
+            value = paths[key]
+            if not isinstance(value, str) or "\x00" in value:
+                raise ValueError(f"路径设置 {key} 必须是有效路径字符串")
+            _normalize_config_path(value)
+    return raw
+
+
 def _save_path_overrides(path_values: dict[str, Any]) -> None:
     """保存 configs/history/queue root 到项目根目录的专用配置文件。"""
     webui_paths_file = ROOT / ".anima-webui-settings.toml"
-
-    raw: dict[str, Any] = {}
-    if webui_paths_file.exists():
-        try:
-            raw = toml.loads(webui_paths_file.read_text(encoding="utf-8"))
-        except toml.TomlDecodeError:
-            raw = {}
-
-    if "paths" not in raw or not isinstance(raw["paths"], dict):
-        raw["paths"] = {}
+    raw = _read_path_settings() or {}
+    raw.setdefault("paths", {})
 
     for key, value in path_values.items():
         if key not in {"configs_root", "history_root", "queue_root"}:
@@ -830,14 +857,10 @@ def _save_path_overrides(path_values: dict[str, Any]) -> None:
 
 def _load_path_overrides() -> dict[str, str]:
     """Return raw path overrides separately from their resolved values."""
-    webui_paths_file = ROOT / ".anima-webui-settings.toml"
-    if not webui_paths_file.exists():
+    raw = _read_path_settings()
+    if raw is None:
         return {key: "" for key in GLOBAL_CONFIG_PATH_KEYS}
-    try:
-        raw = toml.loads(webui_paths_file.read_text(encoding="utf-8"))
-    except toml.TomlDecodeError:
-        raw = {}
-    paths = raw.get("paths") if isinstance(raw.get("paths"), dict) else {}
+    paths = raw.get("paths", {})
     overrides = {
         key: _normalize_config_path(paths.get(key)) if key in paths else ""
         for key in GLOBAL_CONFIG_PATH_KEYS

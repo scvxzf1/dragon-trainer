@@ -74,6 +74,38 @@ def test_named_checkpoint_roles_and_encoder_cache_files_are_classified():
         assert classify_file(name)[0] == "data_cache"
 
 
+def test_state_names_cannot_claim_weights_or_unknown_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    service, runs = _service(tmp_path, monkeypatch)
+    unit = _unit(runs, "exp")
+    exports = ["run_state_dict_final.safetensors", "run_scheduler_final.safetensors",
+               "optimizer_best_step1000.pt", "state_dict.safetensors"]
+    for name in exports:
+        (unit / name).write_bytes(b"weight")
+        assert classify_file(name) == ("final_weight", None)
+    assert classify_file("run_optimizer_step100.safetensors") == ("checkpoint", 100)
+    assert classify_file("optimizer_notes.blob") == ("other", None)
+    state = _unit(unit, "run-state")
+    (state / "optimizer.bin").write_bytes(b"state")
+    (state / exports[0]).write_bytes(b"weight")
+    loose = _unit(unit, "another-state")
+    (loose / "model.safetensors").write_bytes(b"weight")
+    bundle = _unit(unit, "resume-state")
+    (bundle / "model.safetensors").write_bytes(b"model")
+    (bundle / "train_state.json").write_bytes(b"{}")
+    (bundle / "optimizer.bin").write_bytes(b"optimizer")
+    for name in ("scheduler.bin", "scaler.pt", "random_states_1.pkl"):
+        (unit / name).write_bytes(b"state")
+
+    preview = service.preview("project-output", ["runs/exp"], {})
+    expected = ["runs/exp/scheduler.bin", "runs/exp/scaler.pt", "runs/exp/random_states_1.pkl",
+                "runs/exp/resume-state"]
+    result = service.cleanup("project-output", ["runs/exp"], {}, expected, preview["plan_revision"], True)
+    assert sorted(result["deleted"]) == sorted(expected)
+    assert all((unit / name).is_file() for name in exports)
+    assert (state / exports[0]).is_file()
+    assert (loose / "model.safetensors").is_file()
+
+
 def test_training_runs_root_scope_accepts_empty_root_and_rejects_unmarked_dirs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     service, runs = _service(tmp_path, monkeypatch)
     response = service.preview("training-runs", ["."], {})
@@ -185,6 +217,25 @@ def test_safety_lock_keeps_one_weight_without_a_final_export(tmp_path: Path, mon
                     if item["action"] == "keep" and item["role"] in {"checkpoint", "final_weight"}]
     assert len(kept_weights) == 1
     assert kept_weights[0]["reason"].startswith("保底安全锁")
+
+
+@pytest.mark.parametrize("protect_final", [True, False])
+def test_safety_lock_requires_a_weight_file(tmp_path, monkeypatch, protect_final):
+    service, runs = _service(tmp_path, monkeypatch)
+    unit = _unit(runs, "exp")
+    (unit / "lora-step100.safetensors").write_bytes(b"only weight")
+    foreign = _unit(unit, "checkpoint-500")
+    (foreign / "unknown.blob").write_bytes(b"unknown")
+    (unit / "research.bin").write_bytes(b"unknown")
+    (unit / "checkpoint-600").mkdir()
+
+    preview = service.preview("project-output", ["runs/exp"], {
+        "mode": "delete_all_checkpoints", "keep_final_weights": protect_final,
+    })
+    actions = _decisions(preview, "runs/exp")
+    assert actions["lora-step100.safetensors"] == "keep"
+    assert actions["checkpoint-500"] == "keep"
+    assert actions["research.bin"] == "keep"
 
 
 def test_optimizer_states_and_patterns_are_honoured(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -453,6 +504,57 @@ def test_more_than_batch_limit_is_rejected_without_truncating_group(tmp_path: Pa
         })
     assert len(list(unit.glob("*.safetensors"))) == 402
 
+
+
+def test_retention_executes_the_snapshot_bound_to_the_revision(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    service, runs = _service(tmp_path, monkeypatch)
+    unit = _unit(runs, "exp")
+    target = unit / "optimizer.bin"
+    target.write_bytes(b"old")
+    preview = service.preview("project-output", ["runs/exp"], {})
+    original_plan = service.base._plan
+    calls = 0
+
+    def replace_after_plan(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        plan = original_plan(*args, **kwargs)
+        if calls == 1:
+            target.write_bytes(b"replacement")
+        return plan
+
+    monkeypatch.setattr(service.base, "_plan", replace_after_plan)
+    result = service.cleanup("project-output", ["runs/exp"], {}, ["runs/exp/optimizer.bin"],
+                             preview["plan_revision"], True)
+    assert result["deleted"] == []
+    assert result["blocked"]
+    assert target.read_bytes() == b"replacement"
+    assert calls == 1
+
+
+def test_retention_never_expands_a_partially_blocked_plan(tmp_path, monkeypatch):
+    service, runs = _service(tmp_path, monkeypatch)
+    active = _unit(runs, "active")
+    idle = _unit(runs, "idle")
+    for unit in (active, idle):
+        (unit / "optimizer.bin").write_bytes(b"state")
+    training = service.app["training_service"]
+    training._queue = {"items": [{"state": "queued", "run_dir": str(active)}]}
+    dirs = ["runs/active", "runs/idle"]
+    preview = service.preview("project-output", dirs, {})
+    assert _decisions(preview, "runs/active")["optimizer.bin"] == "keep"
+    assert preview["summary"]["delete_count"] == 1
+    execute = service.base._execute_plan
+
+    def release_before_execution(plan):
+        training._queue = {"items": []}
+        return execute(plan)
+
+    monkeypatch.setattr(service.base, "_execute_plan", release_before_execution)
+    expected = ["runs/idle/optimizer.bin"]
+    result = service.cleanup("project-output", dirs, {}, expected, preview["plan_revision"], True)
+    assert result["deleted"] == expected
+    assert (active / "optimizer.bin").read_bytes() == b"state"
 
 
 def test_execution_rejects_target_changed_after_plan_build(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):

@@ -24,6 +24,7 @@ from library.env import (
 )
 from web.services import settings_service
 from web.services.data_cleanup_gate import data_cleanup_lease
+from web.services.training.constants import QUEUE_TERMINAL_STATES
 
 MAX_CLEANUP_ITEMS = 32
 ACTIVE_TRAINING_STATES = frozenset({"running", "preprocessing", "compiling", "stopping"})
@@ -598,6 +599,34 @@ class DataManagementService:
                 pass
         return paths
 
+    @staticmethod
+    def _active_queue_items(training: Any) -> list[dict[str, Any]] | None:
+        # _queue_items() and get_queue_snapshot() both normalize live state.
+        # A cleanup worker may only copy the queue and the references it reads.
+        try:
+            queue = getattr(training, "_queue", None)
+            items = queue.get("items") if isinstance(queue, dict) else None
+            if not isinstance(items, list):
+                return None
+            active = []
+            for entry in list(items):
+                if not isinstance(entry, dict):
+                    return None
+                item = dict(entry)
+                state = str(item.get("state") or item.get("status") or "").strip().lower()
+                if state in QUEUE_TERMINAL_STATES:
+                    continue
+                if state not in {"queued", "running"}:
+                    return None
+                runtime = item.get("runtime_info", {})
+                if not isinstance(runtime, dict):
+                    return None
+                item["runtime_info"] = dict(runtime)
+                active.append(item)
+            return active
+        except Exception:  # guard-ok: None 会让调用方报告队列不可读并阻止清理，空队列返回 []
+            return None
+
     def _active_blockers(self, targets: list[Path], root_id: str, *, inspect_unknown: bool = True) -> list[dict[str, str]]:
         blocked: list[dict[str, str]] = []
         try:
@@ -637,25 +666,12 @@ class DataManagementService:
             if root_id == "training-runs" and state in ACTIVE_TRAINING_STATES and not current_paths:
                 blocked.extend({"relative_path": relative(target), "reason": "当前训练状态活跃，无法可靠确认运行目录"} for target in targets)
 
-            queue_items: list[dict[str, Any]] = []
-            queue_inspection_failed = False
-            queue_getter = getattr(training, "_queue_items", None)
-            if callable(queue_getter):
-                try:
-                    queue_items = list(queue_getter())
-                except Exception:
-                    queue_inspection_failed = True
-            elif isinstance(getattr(training, "_queue", None), dict):
-                queue_items = list(training._queue.get("items") or [])
-            else:
-                queue_inspection_failed = True
-            if queue_inspection_failed and inspect_unknown:
+            queue_items = self._active_queue_items(training)
+            if queue_items is None and inspect_unknown:
                 blocked.extend({"relative_path": relative(target), "reason": "无法可靠读取训练队列引用"} for target in targets)
-            for item in queue_items:
-                if not isinstance(item, dict) or str(item.get("state") or item.get("status") or "").lower() not in {"queued", "running"}:
-                    continue
+            for item in queue_items or ():
                 item_paths: list[Path] = []
-                runtime_info = item.get("runtime_info") if isinstance(item.get("runtime_info"), dict) else {}
+                runtime_info = item["runtime_info"]
                 for key in ("run_dir", "training_output_dir", "output_dir", "runtime_config_file"):
                     item_paths.extend(self._known_paths(runtime_info.get(key)))
                     item_paths.extend(self._known_paths(item.get(key)))
@@ -711,7 +727,7 @@ class DataManagementService:
             raise DataManagementError("该数据根目录暂时不可用", 503)
         root = root.resolve()
         try:
-            root.lstat()
+            root_stat = root.lstat()
         except FileNotFoundError:
             raise DataManagementError("清理根目录不存在", 503)
         except OSError as exc:
@@ -719,7 +735,7 @@ class DataManagementService:
         targets: list[Path] = []
         items_out: list[dict[str, Any]] = []
         blocked: list[dict[str, str]] = []
-        target_states: list[tuple[str, dict[str, Any]]] = []
+        target_states: dict[str, dict[str, Any]] = {}
         for name in names:
             candidate = root / name
             try:
@@ -736,73 +752,38 @@ class DataManagementService:
                 spec,
                 direct=spec["id"] == "training-runs" and len(Path(name).parts) == 1,
             )
-            target_stat: os.stat_result | None = None
-            if entry["status"] == "ready":
-                try:
-                    target_stat = candidate.lstat()
-                except FileNotFoundError:
-                    entry.update(status="missing", kind="missing")
-                except OSError:
-                    entry.update(status="unavailable", cleanup_allowed=False,
-                                 cleanup_reason="条目状态暂时不可用")
-            if entry["status"] == "ready" and entry["cleanup_allowed"] and entry["kind"] in {"directory", "file"}:
-                try:
-                    snapshot = self._snapshot_tree(candidate)
-                    if entry["kind"] == "directory":
-                        entry.update(size_bytes=snapshot["size_bytes"], file_count=snapshot["file_count"],
-                                     directory_count=snapshot["directory_count"])
-                    target_states.append((name, snapshot))
-                except OSError:
-                    entry.update(status="unavailable", cleanup_allowed=False,
-                                 cleanup_reason="删除前目录签名不可用")
             if entry["status"] == "missing":
                 blocked.append({"relative_path": name, "reason": "条目不存在"})
                 continue
             if not entry["cleanup_allowed"]:
                 blocked.append({"relative_path": name, "reason": entry["cleanup_reason"]})
                 continue
+            try:
+                snapshot = self._snapshot_tree(candidate)
+            except OSError:
+                blocked.append({"relative_path": name, "reason": "删除前目录签名不可用"})
+                continue
+            expected_type = stat.S_ISDIR if entry["kind"] == "directory" else stat.S_ISREG
+            if not expected_type(snapshot["mode"]):
+                blocked.append({"relative_path": name, "reason": "条目类型已变化，请重新预览"})
+                continue
+            target_states[name] = snapshot
             targets.append(candidate)
             items_out.append({
                 "relative_path": name, "name": name, "path": self._display_path(candidate),
-                "kind": entry["kind"], "size_bytes": entry["size_bytes"],
-                "modified_at": entry["modified_at"],
+                "kind": entry["kind"], "size_bytes": snapshot["size_bytes"],
+                "modified_at": self._modified_at(snapshot["top_mtime"]),
             })
         blocked.extend(self._active_blockers(targets, spec["id"]))
-        try:
-            root_stat = root.stat()
-            revision_parts = [spec["id"], str(root_stat.st_mtime_ns), str(root_stat.st_ctime_ns)]
-            state_by_name = dict(target_states)
-            for target in targets:
-                try:
-                    target_stat = target.lstat()
-                    relative_path = target.relative_to(root).as_posix()
-                    state = state_by_name.get(relative_path)
-                    state_token = ""
-                    if state is not None:
-                        state_token = (
-                            f":files={state['file_count']}:dirs={state['directory_count']}"
-                            f":bytes={state['size_bytes']}:mtime_max={state['latest_mtime_ns']}"
-                            f":mtime_sum={state['mtime_sum_ns']}:ctime_sum={state['ctime_sum_ns']}"
-                        )
-                    revision_parts.append(
-                        f"target:{relative_path}:{target_stat.st_ino}:{target_stat.st_mtime_ns}:"
-                        f"{target_stat.st_ctime_ns}:{target_stat.st_size}{state_token}"
-                    )
-                except FileNotFoundError:
-                    revision_parts.append(f"target:{target.relative_to(root).as_posix()}:missing")
-            blocker_keys = sorted(
-                f"{item.get('relative_path', '')}:{item.get('reason', '')}"
-                for item in blocked
-            )
-            for blocker in blocker_keys:
-                revision_parts.append(f"blocker:{blocker}")
-            plan_revision = "v1:" + ":".join(revision_parts)
-        except (OSError, DataManagementError) as exc:
-            if isinstance(exc, DataManagementError):
-                raise
-            raise DataManagementError("清理计划暂时不可用", 503) from exc
+        # Bind the revision to the same no-follow manifests used for per-item revalidation.
+        revision_parts = [spec["id"], str(root_stat.st_dev), str(root_stat.st_ino),
+                          str(root_stat.st_mtime_ns), str(root_stat.st_ctime_ns)]
+        for name, snapshot in target_states.items():
+            revision_parts.append(f"target:{name}:{snapshot['tree_hash']}")
+        revision_parts.extend(sorted(f"blocker:{item['relative_path']}:{item['reason']}" for item in blocked))
+        plan_revision = "v1:" + ":".join(revision_parts)
         return {"spec": spec, "names": names, "items": items_out, "targets": targets,
-                "target_states": dict(target_states), "blocked": blocked, "plan_revision": plan_revision}
+                "target_states": target_states, "blocked": blocked, "plan_revision": plan_revision}
 
     @staticmethod
     def _snapshot_tree(path: Path) -> dict[str, Any]:
@@ -812,9 +793,6 @@ class DataManagementService:
         file_count = 1 if stat.S_ISREG(root_info.st_mode) else 0
         directory_count = 0
         size_bytes = int(root_info.st_size) if file_count else 0
-        latest_mtime_ns = int(root_info.st_mtime_ns)
-        mtime_sum_ns = latest_mtime_ns
-        ctime_sum_ns = int(root_info.st_ctime_ns)
         stack: list[tuple[Path, str, os.stat_result]] = [(path, ".", root_info)]
         while stack:
             current, relative, info = stack.pop()
@@ -828,9 +806,6 @@ class DataManagementService:
                 for child in children:
                     child_info = child.stat(follow_symlinks=False)
                     child_rel = f"{relative}/{child.name}" if relative != "." else child.name
-                    latest_mtime_ns = max(latest_mtime_ns, int(child_info.st_mtime_ns))
-                    mtime_sum_ns += int(child_info.st_mtime_ns)
-                    ctime_sum_ns += int(child_info.st_ctime_ns)
                     if stat.S_ISDIR(child_info.st_mode):
                         directory_count += 1
                         stack.append((Path(child.path), child_rel, child_info))
@@ -844,8 +819,7 @@ class DataManagementService:
                             size_bytes += int(child_info.st_size)
         return {
             "file_count": file_count, "directory_count": directory_count, "size_bytes": size_bytes,
-            "latest_mtime_ns": latest_mtime_ns, "mtime_sum_ns": mtime_sum_ns,
-            "ctime_sum_ns": ctime_sum_ns, "dev": int(root_info.st_dev), "ino": int(root_info.st_ino),
+            "top_mtime": root_info.st_mtime, "dev": int(root_info.st_dev), "ino": int(root_info.st_ino),
             "mode": int(root_info.st_mode), "top_ctime_ns": int(root_info.st_ctime_ns),
             "top_size": int(root_info.st_size),
             "tree_hash": hashlib.sha256("\n".join(sorted(tokens)).encode("utf-8")).hexdigest(),
@@ -857,32 +831,38 @@ class DataManagementService:
         return str(cls._snapshot_tree(path)["tree_hash"])
 
     def _revalidate_target(self, spec: dict[str, Any], target: Path,
-                           expected: dict[str, Any] | None = None) -> None:
-        """Repeat the no-symlink and in-root check immediately before deletion."""
+                           expected: dict[str, Any] | None = None) -> bool:
+        """Return False only if the target itself was missing at lstat."""
         root = spec["path"]
         if not isinstance(root, Path):
             raise DataManagementError("清理根目录暂时不可用", 503)
-        root = root.resolve()
+        if not expected or not expected.get("tree_hash"):
+            raise DataManagementError("缺少清理快照，请重新预览", 409)
         try:
+            if spec["id"] == "training-runs" and self._resolve_output_root() != root:
+                raise DataManagementError("清理根目录已变化，请重新预览", 409)
             if target.resolve(strict=False) != target or self._has_symlink_component(root, target):
                 raise DataManagementError("删除前路径安全检查失败", 409)
-            info = target.lstat()
-            if expected is not None:
-                actual = {
-                    "dev": int(info.st_dev), "ino": int(info.st_ino),
-                    "mode": int(info.st_mode), "top_ctime_ns": int(info.st_ctime_ns),
-                    "top_size": int(info.st_size),
-                }
-                if any(actual[key] != expected.get(key) for key in actual):
-                    raise DataManagementError("条目在清理前已变化，请重新预览", 409)
-                if expected.get("tree_hash") and self._fingerprint_tree(target) != expected["tree_hash"]:
-                    raise DataManagementError("目录内容在清理前已变化，请重新预览", 409)
+            try:
+                info = target.lstat()
+            except FileNotFoundError:
+                return False
+            if not stat.S_ISDIR(info.st_mode) and not stat.S_ISREG(info.st_mode):
+                raise DataManagementError("删除前条目类型不受支持", 409)
+            actual = {
+                "dev": int(info.st_dev), "ino": int(info.st_ino),
+                "mode": int(info.st_mode), "top_ctime_ns": int(info.st_ctime_ns),
+                "top_size": int(info.st_size),
+            }
+            if any(actual[key] != expected.get(key) for key in actual):
+                raise DataManagementError("条目在清理前已变化，请重新预览", 409)
+            if self._fingerprint_tree(target) != expected["tree_hash"]:
+                raise DataManagementError("目录内容在清理前已变化，请重新预览", 409)
         except FileNotFoundError:
-            return
-        except OSError as exc:
+            raise DataManagementError("目录内容在清理前已变化，请重新预览", 409) from None
+        except (OSError, RuntimeError, ValueError) as exc:
             raise DataManagementError("删除前路径检查暂时不可用", 503) from exc
-        if not stat.S_ISDIR(info.st_mode) and not stat.S_ISREG(info.st_mode):
-            raise DataManagementError("删除前条目类型不受支持", 409)
+        return True
 
     def _execute_plan(self, plan: dict[str, Any]) -> dict[str, Any]:
         """Delete the allowed targets of a validated plan.
@@ -893,32 +873,31 @@ class DataManagementService:
         """
         deleted: list[str] = []
         missing: list[str] = []
-        blocked: list[dict[str, str]] = []
+        blocked = list(plan["blocked"])
+        blocked_paths = {entry["relative_path"] for entry in blocked}
         errors: dict[str, str] = {}
         for item, target in zip(plan["items"], plan["targets"], strict=True):
+            if item["relative_path"] in blocked_paths:
+                continue
             try:
                 latest_blockers = self._active_blockers([target], plan["spec"]["id"])
                 if latest_blockers:
                     blocked.extend(latest_blockers)
                     continue
                 expected_state = plan.get("target_states", {}).get(item["relative_path"])
-                self._revalidate_target(plan["spec"], target, expected_state)
-                if not target.exists():
+                if not self._revalidate_target(plan["spec"], target, expected_state):
                     missing.append(item["relative_path"])
                     continue
                 if plan["spec"]["id"] == "training-runs" and len(Path(item["relative_path"]).parts) == 1:
                     from library.cache_pool.gc import safe_rmtree_run_dir
 
                     safe_rmtree_run_dir(target)
+                elif item["kind"] == "directory":
+                    shutil.rmtree(target)
                 else:
-                    if target.is_dir():
-                        shutil.rmtree(target)
-                    else:
-                        target.unlink()
+                    target.unlink()
                 deleted.append(item["relative_path"])
                 self._invalidate_cache(target)
-            except FileNotFoundError:
-                missing.append(item["relative_path"])
             except DataManagementError as exc:
                 blocked.append({"relative_path": item["relative_path"], "reason": exc.message})
             except (OSError, RuntimeError, ValueError):
