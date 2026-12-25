@@ -15,12 +15,23 @@ from safetensors.torch import save_file
 
 from library import train_util
 from library.env import resolve_model_family, resolve_under_home
-from library.models.family_registry import dispatch_model_family
+from library.models.family_registry import (
+    ModelFamilyHandlerError,
+    dispatch_model_family,
+)
 
 logger = logging.getLogger(__name__)
 
 _CACHE_SCHEMA = "1"
 _DEFAULT_CACHE_DIR = "post_image_dataset/sample-prompt-te"
+
+SAMPLE_PROMPT_CACHE_RESTORE_POLICIES: dict[str, bool] = {
+    "anima": True,
+    "krea2_raw": True,
+    "z_image": True,
+    "qwen_image_2_1": False,  # Preview conditions include reference images.
+    "moss_image": True,
+}
 
 
 def _json(value: Any) -> str:
@@ -209,8 +220,16 @@ def load_sample_prompt_cache(args, *, cache_root=None):
 
 
 def restore_sample_prompt_cache(trainer, args, *, cache_root=None) -> bool:
-    # Qwen preview conditions include reference images; never reuse text-only caches.
-    if resolve_model_family(args) == "qwen_image_2_1":
+    operation = "sample prompt text-cache restore"
+    try:
+        allow_restore = dispatch_model_family(
+            resolve_model_family(args),
+            operation=operation,
+            handlers=SAMPLE_PROMPT_CACHE_RESTORE_POLICIES,
+        )
+    except ValueError as exc:
+        raise ModelFamilyHandlerError(f"{operation}: {exc}") from exc
+    if not allow_restore:
         return False
     cached = load_sample_prompt_cache(args, cache_root=cache_root)
     if cached is None:
