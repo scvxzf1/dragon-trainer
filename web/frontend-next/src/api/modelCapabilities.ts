@@ -1,27 +1,86 @@
 import { useQuery } from "@tanstack/react-query";
 import { apiRequest } from "./client";
+import { configureModelFamilyCapabilities } from "../features/training-config/domain/model-family.js";
+
+export const modelCapabilitiesQueryKey = ["model-capabilities"] as const;
+
+export type ModelCapabilityUiConstraints = {
+  torch_compile?: boolean;
+  compile_dynamic_seq?: boolean;
+  compile_seq_bands?: boolean;
+  compile_inductor_modes?: string[];
+  allows_cudagraphs?: boolean;
+  runtime_base_compute?: string[];
+  mixed_precisions?: string[];
+  block_swap_transfer_dtypes?: string[];
+  selective_checkpoint_modes?: string[];
+  supports_checkpoint_offload?: boolean;
+  supports_v100_flash_stability?: boolean;
+  supports_adaptive_swap_capacity?: boolean;
+  accepted_attention_modes?: string[];
+  supports_stage_block_swap?: boolean;
+};
+
+export type ModelCapabilityPipelineParallel = {
+  configurable: boolean;
+  runtime_available: boolean;
+  runtime_backend: string | null;
+  trainer_wired: boolean;
+  supports_stage_block_swap: boolean;
+  requires_batch_divisible_by_microbatches: boolean;
+  block_container: string;
+  default_num_blocks: number;
+  known_num_blocks: number[];
+  stages: number[];
+  schedules: string[];
+  splits: string[];
+};
 
 export type ModelCapability = {
   name: string;
   display_name: string;
   aliases: string[];
+  latent_cache_suffix?: string;
+  pixel_alignment?: number;
+  text_cache_suffix?: string;
+  text_cache_schema?: string;
+  block_container?: string;
+  default_num_blocks?: number;
+  max_blocks_to_swap?: number;
   supported_tasks?: string[];
   supported_network_specs?: string[] | null;
+  supports_method_adapters?: boolean;
   plain_lora_only?: boolean;
   supported_preview_tasks?: string[];
   max_preview_references?: number;
   supported_inference_modes?: string[];
   supported_inference_samplers?: string[];
+  inference_lora_policy?: string;
   supported_attention_modes?: string[];
+  supported_attention_aliases?: Record<string, string>;
   image_test_flow_shift_default?: number;
   automatic_flow_shift?: boolean;
   flash_runtime_dtypes?: string[] | null;
+  ui_constraints?: ModelCapabilityUiConstraints;
+  pipeline_parallel?: ModelCapabilityPipelineParallel | null;
 };
+
+export function fetchModelCapabilities(signal?: AbortSignal) {
+  return apiRequest<{ items: ModelCapability[] }>("/api/config/model-families", { signal });
+}
+
+export function configureModelCapabilities(payload: { items: ModelCapability[] }) {
+  if (payload.items.length) {
+    configureModelFamilyCapabilities(payload);
+  }
+  return payload;
+}
 
 export function useModelCapabilities(enabled = true) {
   return useQuery({
-    queryKey: ["model-capabilities"],
-    queryFn: ({ signal }) => apiRequest<{ items: ModelCapability[] }>("/api/config/model-families", { signal }),
+    queryKey: modelCapabilitiesQueryKey,
+    queryFn: ({ signal }) => fetchModelCapabilities(signal),
+    select: configureModelCapabilities,
     retry: false,
     enabled,
   });

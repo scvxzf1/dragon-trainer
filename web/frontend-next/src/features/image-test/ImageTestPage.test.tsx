@@ -32,7 +32,34 @@ function apiFetcher(
 }
 
 function modelCapability(family: string): ModelCapability {
-  return { name: family, display_name: family, aliases: [] };
+  const name = ({
+    krea2: "krea2_raw",
+    zimage: "z_image",
+    "qwen21": "qwen_image_2_1",
+    moss: "moss_image",
+  } as Record<string, string>)[family] || family;
+  const attention = name === "anima"
+    ? ["flash", "torch", "mem_efficient", "sageattn", "flex", "xformers", "sdpa"]
+    : name === "moss_image" ? ["torch", "sdpa"] : ["flash", "torch", "sdpa"];
+  const qwen = name === "qwen_image_2_1";
+  return {
+    name,
+    display_name: name,
+    aliases: [],
+    supported_inference_modes: ["single"],
+    supported_inference_samplers: name === "anima" ? ["euler", "er_sde", "lcm"] : ["euler"],
+    supported_attention_modes: attention,
+    supported_preview_tasks: qwen ? ["t2i", "edit"] : ["t2i"],
+    max_preview_references: qwen ? 4 : 0,
+    supported_tasks: qwen ? ["t2i", "edit"] : ["t2i"],
+    supported_network_specs: qwen ? ["lora", "loha", "lokr"] : null,
+    supports_method_adapters: name === "anima",
+    inference_lora_policy: name === "anima" || name === "krea2_raw" ? "existing" : "plain_single",
+    automatic_flow_shift: name === "krea2_raw" || qwen,
+    flash_runtime_dtypes: name === "krea2_raw"
+      ? ["fp16", "bf16"]
+      : name === "z_image" || qwen ? ["bf16"] : null,
+  };
 }
 
 it("starts inference with a saved merged configuration", async () => {
@@ -60,11 +87,11 @@ it("starts inference with a saved merged configuration", async () => {
   expect(screen.getByRole("alert")).toHaveTextContent("采样器值“er_sde”");
   expect(screen.getByRole("button", { name: "开始生成" })).toBeDisabled();
   const attention = screen.getByLabelText("注意力后端") as HTMLSelectElement;
-  expect(Array.from(attention.options, (option) => option.value)).toEqual(["sdpa", "flash", "torch"]);
+  expect(Array.from(attention.options, (option) => option.value)).toEqual(["flash", "torch", "sdpa"]);
   await user.selectOptions(screen.getByLabelText("采样器"), "euler");
   await user.selectOptions(screen.getByLabelText("注意力后端"), "torch");
   expect(screen.getByLabelText("采样器")).toBeDisabled();
-  expect(Array.from(attention.options, (option) => option.value)).toEqual(["flash", "torch"]);
+  expect(Array.from(attention.options, (option) => option.value)).toEqual(["flash", "torch", "sdpa"]);
   await user.type(screen.getByLabelText("正向提示词"), "test prompt");
   await user.click(screen.getByRole("button", { name: "开始生成" }));
   await waitFor(() => expect(fetcher).toHaveBeenCalledWith("/api/image-test/start", expect.objectContaining({ method: "POST" })));
@@ -288,12 +315,18 @@ it.each(["", "2"])("blocks stale HTTP-success GPU snapshots for selection %s unt
 
 const QWEN_CAPABILITY: ModelCapability = {
   name: "qwen_image_2_1", display_name: "Qwen Image 2.1", aliases: ["qwen21"],
-  supported_inference_samplers: ["euler"], supported_attention_modes: ["torch", "mem_efficient"],
+  supported_inference_modes: ["single"], supported_inference_samplers: ["euler"],
+  supported_attention_modes: ["flash", "torch", "sdpa"], supported_preview_tasks: ["t2i", "edit"],
+  supported_tasks: ["t2i", "edit"], supported_network_specs: ["lora", "loha", "lokr"],
+  inference_lora_policy: "plain_single", flash_runtime_dtypes: ["bf16"],
   automatic_flow_shift: true, max_preview_references: 3,
 };
 const MOSS_CAPABILITY: ModelCapability = {
   name: "moss_image", display_name: "MOSS-Image", aliases: ["moss"],
+  supported_inference_modes: ["single"],
   supported_inference_samplers: ["euler"], supported_attention_modes: ["sdpa", "torch"],
+  supported_preview_tasks: ["t2i"], supported_tasks: ["t2i"], supported_network_specs: ["lora"],
+  inference_lora_policy: "plain_single", flash_runtime_dtypes: null,
   automatic_flow_shift: false, max_preview_references: 0,
 };
 
@@ -324,6 +357,45 @@ it("keeps unknown families explicit and preserves option selections for validati
   });
   const payload = buildImageTestStartPayload(draft, {}, mossRules.normalizedFamily, mossRules);
   expect(payload).toMatchObject({ sampler: "lcm", attn_mode: "flash", runtime_dtype: "fp32", text_encoder_dtype: "fp16", moss_te_quantization: "int8" });
+});
+
+it("derives rules for a newly registered family and validates Flash runtime dtypes", () => {
+  const future: ModelCapability = {
+    name: "future_image", display_name: "Future Image", aliases: ["future"],
+    supported_inference_modes: ["single"], supported_inference_samplers: ["euler"],
+    supported_attention_modes: ["flash", "mem_efficient"], supported_preview_tasks: ["t2i"],
+    supported_tasks: ["t2i"], inference_lora_policy: "plain_single",
+    flash_runtime_dtypes: ["bf16"],
+  };
+  const rules = resolveImageTestFamilyRules("future", [future]);
+  expect(rules).toMatchObject({ status: "ready", normalizedFamily: "future_image", supportsLora: true });
+  expect(rules.attentionModes).toEqual(["flash", "mem_efficient"]);
+  expect(validateImageTestDraft({ ...IMAGE_TEST_DEFAULT_DRAFT, attn_mode: "flash", runtime_dtype: "fp16" }, rules))
+    .toEqual(expect.arrayContaining([expect.stringContaining("FlashAttention"), expect.stringContaining("fp16")]));
+});
+
+it("fails closed for empty catalogs and explicit empty capability sets", () => {
+  const emptyCatalog = resolveImageTestFamilyRules("anima", []);
+  expect(emptyCatalog.status).toBe("unknown_family");
+  expect(emptyCatalog.samplers).toEqual([]);
+  expect(emptyCatalog.attentionModes).toEqual([]);
+
+  const emptyCapability = resolveImageTestFamilyRules("anima", [{
+    ...modelCapability("anima"), supported_inference_samplers: [], supported_attention_modes: [],
+    flash_runtime_dtypes: [],
+  }]);
+  expect(emptyCapability.status).toBe("ready");
+  expect(emptyCapability.samplers).toEqual([]);
+  expect(emptyCapability.attentionModes).toEqual([]);
+  expect(emptyCapability.flashRuntimeDtypes).toEqual([]);
+  expect(validateImageTestDraft(IMAGE_TEST_DEFAULT_DRAFT, emptyCapability)).toEqual(expect.arrayContaining([
+    expect.stringContaining("采样器"), expect.stringContaining("注意力后端"),
+  ]));
+});
+
+it("keeps Anima mem_efficient in the backend-derived attention choices", () => {
+  const rules = resolveImageTestFamilyRules("anima", [modelCapability("anima")]);
+  expect(rules.attentionModes).toContain("mem_efficient");
 });
 
 function restoreSelectedDraft(draft: Partial<ImageTestDraft> = {}, dirtyFields: ImageTestStringField[] = []) {
@@ -363,7 +435,7 @@ it("preserves unsupported Qwen selections and blocks until the user corrects the
   expect(screen.getByRole("button", { name: "开始生成" })).toBeDisabled();
   await userEvent.selectOptions(screen.getByLabelText("采样器"), "euler");
   await userEvent.selectOptions(screen.getByLabelText("推理精度"), "bf16");
-  await waitFor(() => expect(selectValues("注意力后端")).toEqual(["flash", "torch"]));
+  await waitFor(() => expect(selectValues("注意力后端")).toEqual(["flash", "torch", "sdpa"]));
   expect(screen.getByLabelText("注意力后端")).toHaveValue("flash");
   await userEvent.selectOptions(screen.getByLabelText("注意力后端"), "torch");
 
@@ -445,7 +517,7 @@ it.each(["nf4", "bf16"])("preserves unsupported MOSS selections until corrected,
 
   const field = await screen.findByLabelText("MOSS 文本编码器精度");
   await waitFor(() => expect(field).toHaveValue(configuredQuantization ?? "nf4"));
-  expect(selectValues("注意力后端")).toEqual(["flash", "torch", "sdpa"]);
+  expect(selectValues("注意力后端")).toEqual(["flash", "sdpa", "torch"]);
   expect(screen.getByLabelText("注意力后端")).toHaveValue("flash");
   expect(selectValues("采样器")).toEqual(["lcm", "euler"]);
   expect(screen.getByLabelText("采样器")).toBeEnabled();

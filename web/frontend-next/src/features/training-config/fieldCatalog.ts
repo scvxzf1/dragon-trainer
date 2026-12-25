@@ -17,12 +17,15 @@ import {
   resolveConfigAdapterKind,
 } from "./domain/config-field-availability.js";
 import {
-  configureModelFamilyCapabilities,
   modelFamilyCapability,
   modelFamilyOptionSupported,
   normalizeModelFamily,
 } from "./domain/model-family.js";
-import { apiRequest } from "../../api/client";
+import {
+  configureModelCapabilities,
+  fetchModelCapabilities,
+  modelCapabilitiesQueryKey,
+} from "../../api/modelCapabilities";
 import { isScopeHiddenInApplicable } from "./fieldHierarchy";
 import {
   sameTrainingValue,
@@ -37,6 +40,8 @@ export type FieldAvailability = {
   reason: string;
   code: string | null;
 };
+
+export { modelCapabilitiesQueryKey };
 
 const HIDDEN_AVAILABILITY_CODES = new Set([
   "method-context",
@@ -147,11 +152,8 @@ export function fieldsForConfig(
 }
 
 export async function fetchFieldCapabilities(signal?: AbortSignal) {
-  const payload = await apiRequest<{ items: unknown[] }>(
-    "/api/config/model-families",
-    { signal },
-  );
-  configureModelFamilyCapabilities(payload);
+  const payload = await fetchModelCapabilities(signal);
+  configureModelCapabilities(payload);
   return payload;
 }
 
