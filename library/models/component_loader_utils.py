@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import json
+import logging
 from pathlib import Path
 from typing import Any
 
 import torch
+
+logger = logging.getLogger(__name__)
 
 
 def resolve_hf_component_dir(path: str | Path, component: str) -> Path | None:
@@ -24,7 +27,9 @@ def resolve_hf_component_dir(path: str | Path, component: str) -> Path | None:
     return None
 
 
-def read_hf_config(path: str | Path, component: str = "text_encoder") -> dict[str, Any] | None:
+def read_hf_config(
+    path: str | Path, component: str = "text_encoder", *, strict: bool = False
+) -> dict[str, Any] | None:
     """Parse ``config.json`` from a local HF directory or component subdirectory."""
     component_dir = resolve_hf_component_dir(path, component=component)
     config_file = (
@@ -32,20 +37,42 @@ def read_hf_config(path: str | Path, component: str = "text_encoder") -> dict[st
         if component_dir is not None
         else Path(path).expanduser() / "config.json"
     )
-    if not config_file.is_file():
+    try:
+        raw = config_file.read_text(encoding="utf-8")
+    except (FileNotFoundError, NotADirectoryError, IsADirectoryError):
+        return None
+    except OSError as exc:
+        logger.warning("Failed to read HF config %s: %s", config_file, exc)
+        if strict:
+            raise ValueError(f"Unreadable HF config {config_file}: {exc}") from exc
         return None
     try:
-        data = json.loads(config_file.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        data = json.loads(raw)
+    except ValueError as exc:
+        logger.warning("Failed to parse HF config %s: %s", config_file, exc)
+        if strict:
+            raise ValueError(f"Corrupt HF config {config_file}: {exc}") from exc
         return None
-    return data if isinstance(data, dict) else None
+    if not isinstance(data, dict):
+        logger.warning(
+            "HF config %s must be a JSON object, got %s",
+            config_file,
+            type(data).__name__,
+        )
+        if strict:
+            raise ValueError(
+                f"Invalid HF config {config_file}: expected JSON object, "
+                f"got {type(data).__name__}"
+            )
+        return None
+    return data
 
 
 def read_hf_quantization_config(
-    path: str | Path, component: str = "text_encoder"
+    path: str | Path, component: str = "text_encoder", *, strict: bool = False
 ) -> dict[str, Any] | None:
     """Return non-empty ``quantization_config`` from top-level or nested ``text_config``."""
-    cfg = read_hf_config(path, component=component)
+    cfg = read_hf_config(path, component=component, strict=strict)
     if not cfg:
         return None
     qcfg = cfg.get("quantization_config")
@@ -59,9 +86,11 @@ def read_hf_quantization_config(
     return None
 
 
-def is_prequantized_hf_dir(path: str | Path, component: str = "text_encoder") -> bool:
+def is_prequantized_hf_dir(
+    path: str | Path, component: str = "text_encoder", *, strict: bool = False
+) -> bool:
     """Return True if ``path`` points to a local HF dir carrying ``quantization_config``."""
-    return read_hf_quantization_config(path, component=component) is not None
+    return read_hf_quantization_config(path, component=component, strict=strict) is not None
 
 
 def is_quantized_hf_model(model: Any) -> bool:
