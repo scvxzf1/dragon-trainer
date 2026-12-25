@@ -189,6 +189,14 @@ def _row_batch_size(row: dict[str, Any], cfg: dict[str, Any]) -> int:
         return 1
 
 
+def _row_image_dir(row: dict[str, Any], resolve_path: Any) -> Path | None:
+    directory = str(row.get("image_dir") or row.get("source_dir") or "").strip()
+    if not directory:
+        return None
+    path = resolve_path(directory)
+    return path if path.is_dir() else None
+
+
 def _census_for_row(
     row: dict[str, Any],
     cfg: dict[str, Any],
@@ -196,17 +204,18 @@ def _census_for_row(
 ) -> dict[str, Any] | None:
     """Bucket census for one dataset subset row (read-only, reuse estimate_buckets)."""
 
+    from web.services.config.common import _bool_value
     from web.services.config.estimate_buckets import inspect_estimate_buckets
 
-    image_dir = resolve_path(str(row.get("image_dir") or row.get("source_dir") or ""))
-    if not image_dir.is_dir():
+    image_dir = _row_image_dir(row, resolve_path)
+    if image_dir is None:
         return None
     settings = row.get("settings") if isinstance(row.get("settings"), dict) else {}
     family = str(cfg.get("model_family") or "anima")
     return inspect_estimate_buckets(
         image_dir,
-        recursive=bool(row.get("recursive", True)),
-        path_pattern=str(row.get("path_pattern") or "") or None,
+        recursive=_bool_value(row.get("recursive"), True),
+        path_pattern=str(row.get("path_pattern") or "*"),
         available=True,
         source_settings=settings,
         model_family=family,
@@ -221,22 +230,83 @@ def _cache_checks_for_row(
     """Latent / TE cache completeness audit for one row (reuse cache_audit)."""
 
     from web.services.config.cache_audit import audit_dataset_row_caches
+    from web.services.config.common import _bool_value
     from web.services.config.dataset_media import _dataset_image_files
     from web.services.config.metadata import DATASET_IMAGE_EXTS
 
-    image_dir = resolve_path(str(row.get("image_dir") or row.get("source_dir") or ""))
-    if not image_dir.is_dir():
+    image_dir = _row_image_dir(row, resolve_path)
+    if image_dir is None:
         return []
-    try:
-        images = _dataset_image_files(
-            image_dir,
-            set(DATASET_IMAGE_EXTS),
-            recursive=bool(row.get("recursive", True)),
-            path_pattern=str(row.get("path_pattern") or "") or None,
-        )
-    except ValueError:
-        return []
+    images = _dataset_image_files(
+        image_dir,
+        DATASET_IMAGE_EXTS,
+        recursive=_bool_value(row.get("recursive"), True),
+        path_pattern=str(row.get("path_pattern") or "*"),
+    )
     return audit_dataset_row_caches(cfg, row, images, resolve_path=resolve_path)
+
+
+def _pp_cache_checks(
+    rows: list[dict[str, Any]], cfg: dict[str, Any], resolve_path: Any,
+) -> list[dict[str, str]]:
+    from web.services.config.common import _bool_value
+
+    if _bool_value(cfg.get("skip_cache_check")):
+        return [_pp_check(
+            "info", "dataset_cache_check_skipped",
+            "skip_cache_check=true，本轮跳过缓存完整性核对。",
+        )]
+
+    errors: list[str] = []
+    warnings: list[str] = []
+    unchecked: list[str] = []
+    for index, row in enumerate(rows, start=1):
+        prefix = f"子集 {index}"
+        try:
+            results = _cache_checks_for_row(row, cfg, resolve_path)
+        except (OSError, ValueError):
+            errors.append(f"{prefix} 图片或缓存配置无法读取")
+            continue
+        if any(result["total"] <= 0 for result in results):
+            errors.append(f"{prefix} 没有可核对的训练图片")
+            continue
+        kinds = {result["kind"] for result in results}
+        if not {"latent_cache", "text_cache"}.issubset(kinds):
+            unchecked.append(prefix)
+        for result in results:
+            valid, total = result["valid"], result["total"]
+            missing, invalid = len(result["missing"]), len(result["invalid"])
+            if not missing and not invalid and valid == total:
+                continue
+            detail = (
+                f"{prefix} {result['label']} 有效 {valid}/{total}"
+                f"（缺失 {missing}，无效 {invalid}）"
+            )
+            only_missing = missing and not invalid and valid + missing == total
+            if only_missing and result.get("missing_level") == "warning":
+                warnings.append(detail)
+            else:
+                errors.append(detail)
+
+    checks = []
+    if errors:
+        checks.append(_pp_check(
+            "error", "dataset_cache_incomplete",
+            "缓存不完整：" + "；".join(errors[:5]) + "。请核对数据集并补齐预处理缓存。",
+        ))
+    if warnings:
+        checks.append(_pp_check(
+            "warning", "dataset_cache_warning",
+            "；".join(warnings[:5]) + "。缺失遮罩的图片会按全 1 mask 训练。",
+        ))
+    if unchecked:
+        checks.append(_pp_check(
+            "warning", "dataset_cache_unchecked",
+            "、".join(unchecked[:5]) + " 未完整执行 latent / TE 缓存核对，请检查图片目录与缓存开关。",
+        ))
+    return checks or [_pp_check(
+        "info", "dataset_cache_complete", "所有子集的 latent / TE 缓存完整。",
+    )]
 
 
 def diagnose_pp_dataset_readiness(cfg: dict[str, Any]) -> list[dict[str, str]]:
@@ -325,37 +395,7 @@ def diagnose_pp_dataset_readiness(cfg: dict[str, Any]) -> list[dict[str, str]]:
             f"各子集 batch_size 一致（{sorted(batch_sizes)[0] if batch_sizes else 1}）。",
         ))
 
-    # 缓存完整：latent 与 TE 缓存由现有 cache_audit 逐图核对。
-    if not cfg.get("skip_cache_check"):
-        missing_summary: list[str] = []
-        for index, row in enumerate(rows, start=1):
-            results = _cache_checks_for_row(row, cfg, _resolve_project_path)
-            for result in results:
-                missing = int(result.get("missing_count") or 0)
-                if missing:
-                    missing_summary.append(
-                        f"子集 {index} {result.get('label') or result.get('kind')} 缺 {missing}"
-                    )
-        if missing_summary:
-            checks.append(_pp_check(
-                "error",
-                "dataset_cache_incomplete",
-                "缓存不完整（必败）：PP 只服务缓存好的固定形状数据。"
-                + "；".join(missing_summary[:5])
-                + "。请先补齐预处理缓存。",
-            ))
-        else:
-            checks.append(_pp_check(
-                "info",
-                "dataset_cache_complete",
-                "抽样图片的 latent / TE 缓存完整。",
-            ))
-    else:
-        checks.append(_pp_check(
-            "info",
-            "dataset_cache_check_skipped",
-            "skip_cache_check=true，本轮跳过缓存完整性核对。",
-        ))
+    checks.extend(_pp_cache_checks(rows, cfg, _resolve_project_path))
     return checks
 
 

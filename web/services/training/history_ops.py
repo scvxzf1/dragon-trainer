@@ -41,6 +41,7 @@ from web.services.training.history_runtime import (
     _resolve_display_path,
     _runtime_meta,
 )
+from web.services.training.history_store import _preprocess_tasks_by_run
 from web.services.training.launch_support import (
     _continue_lora_history_meta,
     _write_config_snapshot,
@@ -193,6 +194,7 @@ def _plan_history_delete(self, task_ids: list[str], *, delete_runtime_dirs: bool
         str(task.get("id") or ""): task
         for task in _list_history_tasks(include_archived=True, limit=0)
     }
+    preprocess_by_run = _preprocess_tasks_by_run(tasks_by_id.values())
     selected: list[dict[str, Any]] = []
     seen: set[str] = set()
     blocked: list[dict[str, str]] = []
@@ -201,11 +203,15 @@ def _plan_history_delete(self, task_ids: list[str], *, delete_runtime_dirs: bool
         if not task:
             blocked.append({"id": task_id, "reason": "任务不存在"})
             continue
-        for linked_id in _history_task_ids_for_delete(task_id):
-            if linked_id in seen:
-                continue
-            linked = tasks_by_id.get(linked_id)
-            if linked:
+        if task_id not in seen:
+            selected.append(task)
+            seen.add(task_id)
+        if str(task.get("job") or "").strip() != "training":
+            continue
+        # Multiple training tasks can share a run. Expand its links only once.
+        for linked in preprocess_by_run.pop(_history_delete_run_key(task), ()):
+            linked_id = str(linked.get("id") or "").strip()
+            if linked_id and linked_id not in seen:
                 selected.append(linked)
                 seen.add(linked_id)
     if self.status == "running" and self.current_task_id in seen:
@@ -213,11 +219,8 @@ def _plan_history_delete(self, task_ids: list[str], *, delete_runtime_dirs: bool
 
     runtime_dirs: list[dict[str, str]] = []
     if delete_runtime_dirs:
-        run_keys = {
-            _history_delete_run_key(task)
-            for task in selected
-            if _history_delete_run_key(task)
-        }
+        run_keys = {_history_delete_run_key(task) for task in selected}
+        run_keys.discard("")
         for candidate in tasks_by_id.values():
             candidate_id = str(candidate.get("id") or "")
             if not candidate_id or candidate_id in seen:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from functools import cache
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable, Iterable
@@ -50,6 +51,13 @@ def audit_dataset_row_caches(
     skip_check = _bool_value(cfg.get("skip_cache_check"), False)
     mask_config = _resolved_mask_config(row, resolve_path)
 
+    # Each row owns its geometry caches. Sidecar contents are always checked.
+    image_size = cache(_image_size)
+    select_bucket = _row_bucket_selector(row, family)
+
+    def bucket_reso(image: Path) -> tuple[int, int]:
+        return select_bucket(image_size(image))
+
     results: list[dict[str, Any]] = []
     if _cache_flag(cfg, "use_vae_cache", "cache_latents_to_disk"):
         latent_strategy = _latent_strategy(family, skip_check)
@@ -67,7 +75,8 @@ def audit_dataset_row_caches(
                     strategy=latent_strategy,
                     flip_aug=_bool_value(row.get("flip_aug"), False),
                     embedded_alpha=mask_config.mode == "embedded",
-                    bucket_reso=_bucket_reso(image, row, family),
+                    bucket_reso=bucket_reso(image),
+                    image_size=image_size(image),
                 ),
             )
         )
@@ -87,7 +96,7 @@ def audit_dataset_row_caches(
                     suffix=family_spec.latent_space.cache_suffix,
                     strategy=latent_strategy,
                     flip_aug=_bool_value(row.get("flip_aug"), False),
-                    bucket_reso=_bucket_reso(image, row, family),
+                    bucket_reso=bucket_reso(image),
                 ),
             )
         )
@@ -106,7 +115,9 @@ def audit_dataset_row_caches(
             from library.models.qwen_image_2_1.strategy import QwenImage21EditTextCache
 
             text_strategy = QwenImage21EditTextCache(True, 1, skip_check)
-            edit_infos, _reference_root = _edit_infos(cfg, row, images, image_dir, resolve_path)
+            edit_infos, _reference_root = _edit_infos(
+                cfg, row, images, image_dir, resolve_path, bucket_reso,
+            )
             results.append(
                 _audit_files(
                     "text_cache",
@@ -286,6 +297,7 @@ def _edit_infos(
     images: list[Path],
     image_dir: Path,
     resolve_path: Callable[[str], Path],
+    bucket_reso: Callable[[Path], tuple[int, int]],
 ) -> tuple[dict[Path, Any], Path]:
     reference_root = resolve_path(str(row.get("reference_image_dir") or ""))
     report = inspect_edit_pairs(
@@ -311,7 +323,7 @@ def _edit_infos(
             absolute_path=os.fspath(image),
             reference_image_path=reference,
             caption=caption,
-            bucket_reso=_bucket_reso(image, row, cfg.get("model_family") or "anima"),
+            bucket_reso=bucket_reso(image),
         )
     return infos, reference_root
 
@@ -355,10 +367,10 @@ def _validate_latent(
     flip_aug: bool,
     embedded_alpha: bool,
     bucket_reso: tuple[int, int],
+    image_size: tuple[int, int] | None = None,
 ) -> tuple[str, str]:
     try:
-        with Image.open(image) as opened:
-            size = opened.size
+        size = image_size or _image_size(image)
     except Exception:
         return "invalid", os.fspath(image)
     resolution_suffix = f"_{size[0]:04d}x{size[1]:04d}{suffix}"
@@ -405,37 +417,48 @@ def _validate_condition_latent(
     return ("valid" if valid else "invalid"), os.fspath(path)
 
 
+def _image_size(image: Path) -> tuple[int, int]:
+    with Image.open(image) as opened:
+        return opened.size
+
+
+def _row_bucket_selector(row: dict[str, Any], family: str):
+    """Mirror DatasetBucketsMixin, sharing managers only for equivalent settings."""
+    qwen = family == "qwen_image_2_1"
+    settings = row.get("settings") if isinstance(row.get("settings"), dict) else {}
+
+    @cache
+    def manager_for(resolution: int) -> BucketManager:
+        manager = BucketManager(
+            max_reso=(resolution, resolution),
+            min_size=_positive_int(settings.get("min_bucket_reso"), 256),
+            max_size=max(resolution, _positive_int(settings.get("max_bucket_reso"), 2048)),
+            reso_steps=_positive_int(settings.get("bucket_reso_steps"), 64),
+        )
+        manager.make_buckets(constant_token_buckets=True)
+        if qwen:
+            align_qwen_bucket_manager(manager)
+        return manager
+
+    @cache
+    def select(size: tuple[int, int]) -> tuple[int, int]:
+        # Without an explicit resolution, different images can need different managers.
+        resolution = _positive_int(settings.get("resolution"), max(size))
+        if not _bool_value(settings.get("enable_bucket"), True):
+            size = (resolution, resolution)
+        elif settings and not _bool_value(settings.get("bucket_no_upscale"), False):
+            bucket, _resized, _error = manager_for(resolution).select_bucket(*size)
+            return bucket
+        return align_qwen_resolution(size) if qwen else size
+
+    return select
+
+
 def _bucket_reso(
     image: Path, row: dict[str, Any], model_family: str = "anima"
 ) -> tuple[int, int]:
-    """Mirror DatasetBucketsMixin for raw image dirs when preprocess settings exist."""
-
-    with Image.open(image) as opened:
-        width, height = opened.size
-    qwen = normalize_registered_family(model_family, allow_aliases=True) == "qwen_image_2_1"
-    settings = row.get("settings") if isinstance(row.get("settings"), dict) else {}
-    if not settings:
-        return align_qwen_resolution((width, height)) if qwen else (width, height)
-    resolution = _positive_int(settings.get("resolution"), max(width, height))
-    if not _bool_value(settings.get("enable_bucket"), True):
-        return align_qwen_resolution((resolution, resolution)) if qwen else (resolution, resolution)
-    if _bool_value(settings.get("bucket_no_upscale"), False):
-        return align_qwen_resolution((width, height)) if qwen else (width, height)
-    min_size = _positive_int(settings.get("min_bucket_reso"), 256)
-    max_size = _positive_int(settings.get("max_bucket_reso"), max(resolution, 2048))
-    max_size = max(max_size, resolution)
-    steps = _positive_int(settings.get("bucket_reso_steps"), 64)
-    manager = BucketManager(
-        max_reso=(resolution, resolution),
-        min_size=min_size,
-        max_size=max_size,
-        reso_steps=steps,
-    )
-    manager.make_buckets(constant_token_buckets=True)
-    if qwen:
-        align_qwen_bucket_manager(manager)
-    bucket, _resized, _error = manager.select_bucket(width, height)
-    return bucket
+    family = normalize_registered_family(model_family, allow_aliases=True)
+    return _row_bucket_selector(row, family)(_image_size(image))
 
 
 def _positive_int(value: Any, fallback: int) -> int:

@@ -284,6 +284,53 @@ def test_history_batch_delete_rejects_plan_changed_after_preview(tmp_path, monke
     assert (history_dir / first_id).exists()
     assert (history_dir / later_id).exists()
 
+
+def test_delete_preview_indexes_archived_preprocess_once_per_request(tmp_path, monkeypatch):
+    from web.services.training import history_store
+
+    history_dir = tmp_path / "history"
+    training_ids = [f"training-{index}" for index in range(8)]
+    for index, task_id in enumerate(training_ids):
+        run = tmp_path / f"run-{index // 2}"
+        _write_group_task(history_dir, task_id, history_meta={"run_dir": str(run)})
+        _write_group_task(
+            history_dir, f"prep-{index}", job="preprocess", archived=True,
+            started_at=1000 + index, history_meta={"run_dir": str(run / "training_output")},
+        )
+    _write_group_task(history_dir, "unrelated", job="preprocess", archived=True)
+    monkeypatch.setattr(training_service, "HISTORY_DIR", history_dir)
+    svc = TrainingService(web.Application())
+    calls = []
+    original = history_store._list_history_tasks
+
+    def counted_list(**kwargs):
+        calls.append(kwargs)
+        return original(**kwargs)
+
+    monkeypatch.setattr(history_store, "_list_history_tasks", counted_list)
+    monkeypatch.setattr(training_service, "_list_history_tasks", counted_list)
+    payload = {"action": "delete", "dry_run": True, "task_ids": training_ids}
+    plan = svc.batch_update_history_tasks(payload)
+    assert calls == [{"include_archived": True, "limit": 0}]
+    assert plan["blocked"] == []
+    assert plan["task_count"] == 16
+    assert [item["id"] for item in plan["tasks"]] == [
+        task_id
+        for index in range(0, 8, 2)
+        for task_id in (f"training-{index}", f"prep-{index + 1}", f"prep-{index}", f"training-{index + 1}")
+    ]
+
+    _write_group_task(
+        history_dir, "prep-new", job="preprocess", archived=True,
+        history_meta={"run_dir": str(tmp_path / "run-0")},
+    )
+    svc.status, svc.current_task_id = "running", "prep-new"
+    updated = svc.batch_update_history_tasks(payload)
+    assert len(calls) == 2
+    assert updated["task_count"] == 17
+    assert [item["id"] for item in updated["blocked"]] == ["prep-new"]
+
+
 def test_history_batch_delete_accepts_matching_expected_plan(tmp_path, monkeypatch):
     history_dir = tmp_path / "history"
     output_root = tmp_path / "runs"

@@ -11,7 +11,9 @@ import asyncio
 import json
 import re
 import time
+from contextlib import suppress
 from typing import Any
+from weakref import WeakValueDictionary
 
 from web.services.training.anomalies import (
     _message_with_error_hint,
@@ -37,6 +39,9 @@ from web.services.training.live_utils import (
 )
 from web.services.gpu_arbiter import get_gpu_arbiter
 from web.services.training.task_lifecycle import cancel_run_tasks, track_run_task
+
+_WS_SEND_TIMEOUT = 0.25
+
 
 def get_status_snapshot(self) -> dict[str, Any]:
     last_log_id = self._log_records[-1]["id"] if self._log_records else 0
@@ -303,43 +308,57 @@ async def _tail_progress_jsonl(self, generation: int | None = None) -> None:
     if generation == self._run_generation:
         await self._ingest_progress_jsonl(final=True)
 
-async def _ingest_progress_jsonl(self, *, final: bool = False) -> None:
-    path = self._progress_jsonl_path
-    if path is None or not path.exists():
-        return
-    lock = self._progress_jsonl_lock
-    if lock is None:
-        self._progress_jsonl_lock = asyncio.Lock()
-        lock = self._progress_jsonl_lock
-    async with lock:
-        try:
-            size = path.stat().st_size
-            if size < self._progress_jsonl_offset:
+def _read_progress_lines(self) -> list[bytes]:
+    with self._progress_jsonl_path.open("rb") as stream:
+        offset = self._progress_jsonl_offset
+        if offset:
+            # Compare the last committed bytes in case a truncated file has
+            # already grown past the previous offset between polls.
+            tail = getattr(self, "_progress_jsonl_tail", b"")
+            size = stream.seek(0, 2)
+            stream.seek(offset - len(tail))
+            if size < offset or stream.read(len(tail)) != tail:
                 self._progress_jsonl_offset = 0
-            with path.open("r", encoding="utf-8") as f:
-                f.seek(self._progress_jsonl_offset)
-                lines = f.readlines()
-                self._progress_jsonl_offset = f.tell()
+                stream.seek(0)
+        return stream.readlines()
+
+
+async def _ingest_progress_jsonl(self, *, final: bool = False) -> None:
+    if self._progress_jsonl_path is None:
+        return
+    if self._progress_jsonl_lock is None:
+        self._progress_jsonl_lock = asyncio.Lock()
+    # The final drain must also wait for delivery of a poll's last event.
+    async with self._progress_jsonl_lock:
+        try:
+            lines = _read_progress_lines(self)
         except OSError:
             return
 
-    for raw in lines:
-        line = raw.strip()
-        if not line:
-            continue
-        try:
-            event = json.loads(line)
-        except json.JSONDecodeError:
-            if final:
-                self._remember_log("log", f"[progress.jsonl] 无法解析: {line[:200]}")
-            continue
-        if not isinstance(event, dict):
-            continue
-        key = _progress_event_key(event)
-        if key in self._progress_jsonl_seen:
-            continue
-        self._progress_jsonl_seen.add(key)
+        for raw in lines:
+            if not final and not raw.endswith(b"\n"):
+                break
+            if raw.strip():
+                await _consume_progress_line(self, raw, final=final)
+            self._progress_jsonl_offset += len(raw)
+            self._progress_jsonl_tail = raw[-64:]
+
+
+async def _consume_progress_line(self, raw: bytes, *, final: bool) -> None:
+    try:
+        event = json.loads(raw.decode("utf-8"))
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        if final:
+            line = raw.decode("utf-8", errors="replace").strip()
+            self._remember_log("log", f"[progress.jsonl] 无法解析: {line[:200]}")
+        return
+    if not isinstance(event, dict):
+        return
+    key = _progress_event_key(event)
+    if key not in self._progress_jsonl_seen:
         await self._handle_progress_jsonl_event(event)
+        self._progress_jsonl_seen.add(key)
+
 
 async def _handle_progress_jsonl_event(self, event: dict[str, Any]) -> None:
     ev = str(event.get("ev") or "").strip()
@@ -530,13 +549,29 @@ async def _broadcast_progress(self, msg: dict[str, Any]) -> None:
     self._latest_progress = dict(payload)
     await self._broadcast(payload)
 
-async def _broadcast(self, msg: dict):
-    import json
+
+async def _broadcast(self, msg: dict) -> None:
+    clients = tuple(self._ws_clients)
+    if not clients:
+        return
     data = json.dumps(_json_safe_training_payload(msg), ensure_ascii=False)
-    dead = set()
-    for ws in self._ws_clients:
-        try:
-            await ws.send_str(data)
-        except (ConnectionResetError, RuntimeError):
-            dead.add(ws)
-    self._ws_clients -= dead
+    # Overlapping broadcasts serialize only on the same socket. A lock lives
+    # just as long as its senders, including waiters, even after unsubscribe.
+    if not hasattr(self, "_ws_send_locks"):
+        self._ws_send_locks = WeakValueDictionary()
+
+    async def send(ws):
+        lock = self._ws_send_locks.setdefault(ws, asyncio.Lock())
+        async with lock:
+            if ws not in self._ws_clients:
+                return
+            try:
+                async with asyncio.timeout(_WS_SEND_TIMEOUT):
+                    await ws.send_str(data)
+            except Exception:  # guard-ok: 广播任务取消时连接仍归订阅路由所有，仅发送失败才退订。
+                self._ws_clients.discard(ws)
+                with suppress(Exception):
+                    async with asyncio.timeout(_WS_SEND_TIMEOUT):
+                        await ws.close()
+
+    await asyncio.gather(*(send(ws) for ws in clients))
