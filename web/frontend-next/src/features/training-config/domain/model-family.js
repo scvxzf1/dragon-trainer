@@ -1,3 +1,5 @@
+import { normalizeBooleanConfigValue } from './config-field-types.js';
+
 export const FALLBACK_MODEL_FAMILIES = Object.freeze([
     {
         name: 'moss_image',
@@ -272,8 +274,24 @@ function qwenSupportedNetworkSpecs(capability) {
     }
     // Older capability payloads only exposed plain_lora_only. Keep that
     // contract conservative until the backend publishes explicit variants.
-    if (capability?.plain_lora_only === true) return ['lora'];
-    return ['lora', 'loha', 'lokr'];
+    return ['lora'];
+}
+
+function qwenTaskSupported(capability, task) {
+    return capability?.name === 'qwen_image_2_1' && ['t2i', 'edit'].includes(task)
+        && (!Array.isArray(capability.supported_tasks) || capability.supported_tasks.includes(task));
+}
+
+function qwenVariantSupported(capability, context, variant) {
+    if (taskFromContext(context) !== 't2i' || !qwenTaskSupported(capability, 't2i')) {
+        return variant === 'lora';
+    }
+    return qwenSupportedNetworkSpecs(capability).includes(variant);
+}
+
+export function pipelineParallelEnabled(context) {
+    return context?.pipelineParallel === true
+        || normalizeBooleanConfigValue('pipeline_parallel', (context?.values ?? context)?.pipeline_parallel);
 }
 
 export function isJetfireBaseCompute(value) {
@@ -300,14 +318,29 @@ export function modelFamilyOptionSupported(fieldKey, family, option, context) {
     const value = String(option ?? '').trim();
     const lower = value.toLowerCase();
     const ui = capability?.ui_constraints || null;
+    const compute = context?.baseCompute ?? (context?.values ?? context)?.base_compute;
+    if (fieldKey === 'pipeline_parallel' && String(compute).trim().toLowerCase() === 'nf4') {
+        return ['false', 'off', '0'].includes(lower);
+    }
     if (isFp8BaseCompute(context?.values?.base_compute)) {
         const required = fp8RequiredValue(fieldKey, context.values);
         if (required !== undefined && lower !== String(required)) return false;
     }
-    if (fieldKey === 'base_compute' && (lower === 'w8a8_jetfire' || isFp8BaseCompute(lower))) {
-        return Array.isArray(ui?.runtime_base_compute) && ui.runtime_base_compute.includes(lower);
+    if (fieldKey === 'base_compute') {
+        if (lower === 'nf4' && pipelineParallelEnabled(context)) return false;
+        return Array.isArray(ui?.runtime_base_compute)
+            ? ui.runtime_base_compute.includes(lower) : lower === 'bf16';
     }
-    if (!capability) return true;
+    if (fieldKey === 'selective_checkpoint') {
+        return Array.isArray(ui?.selective_checkpoint_modes)
+            ? ui.selective_checkpoint_modes.includes(lower) : lower === 'off';
+    }
+    if (fieldKey === 'qwen_image_2_1_task') {
+        return qwenTaskSupported(capability, lower);
+    }
+    if (!capability) {
+        return !['attn_mode', 'network_module', 'lora_adapter_kind'].includes(fieldKey);
+    }
     if (ui) {
         if (fieldKey === 'attn_mode' && Array.isArray(ui.accepted_attention_modes)) {
             return ui.accepted_attention_modes.includes(lower);
@@ -321,15 +354,8 @@ export function modelFamilyOptionSupported(fieldKey, family, option, context) {
         if (fieldKey === 'dora_wd' && capability.plain_lora_only === true) {
             return ['false', 'off', '0'].includes(lower);
         }
-        if (fieldKey === 'selective_checkpoint'
-            && Array.isArray(ui.selective_checkpoint_modes)) {
-            return ui.selective_checkpoint_modes.includes(lower);
-        }
         if (capability.name === 'krea2_raw' && fieldKey === 'v100_flash_stability' && ui.supports_v100_flash_stability === false) {
             return lower === 'off';
-        }
-        if (fieldKey === 'base_compute' && Array.isArray(ui.runtime_base_compute)) {
-            return ui.runtime_base_compute.includes(lower);
         }
     }
     if (capability.name === 'moss_image') {
@@ -350,25 +376,17 @@ export function modelFamilyOptionSupported(fieldKey, family, option, context) {
     if (fieldKey === 'attn_mode') {
         return (capability.supported_attention_modes || []).includes(lower);
     }
-    if (fieldKey === 'qwen_image_2_1_task') {
-        const supportedTasks = Array.isArray(capability.supported_tasks)
-            ? capability.supported_tasks
-            : capability.name === 'qwen_image_2_1' ? ['t2i', 'edit'] : [];
-        return supportedTasks.includes(value.toLowerCase());
-    }
     if (capability.name === 'qwen_image_2_1') {
-        const task = taskFromContext(context);
-        if (fieldKey === 'lora_adapter_kind') {
-            const supportedSpecs = qwenSupportedNetworkSpecs(capability);
-            return (task === 'edit' ? ['lora'] : supportedSpecs).includes(value.toLowerCase());
-        }
+        if (fieldKey === 'lora_adapter_kind') return qwenVariantSupported(capability, context, lower);
         if (fieldKey === 'network_module') return value === 'networks.lora_anima';
         if (fieldKey === 'use_moe_style') return ['false', 'none', 'off', '0'].includes(value.toLowerCase());
         if (fieldKey === 'router_source') return value.toLowerCase() === 'none';
         if (fieldKey === 'route_per_layer') return ['false', 'off', '0'].includes(value.toLowerCase());
         if (fieldKey === 'dora_wd' || fieldKey === 'use_ortho') return ['false', 'off', '0'].includes(value.toLowerCase());
-        if (fieldKey === 'use_loha') return ['false', 'off', '0'].includes(value.toLowerCase()) || (task === 't2i' && ['true', 'on', '1'].includes(value.toLowerCase()));
-        if (fieldKey === 'use_lokr') return ['false', 'off', '0'].includes(value.toLowerCase()) || (task === 't2i' && ['true', 'on', '1'].includes(value.toLowerCase()));
+        if (fieldKey === 'use_loha' || fieldKey === 'use_lokr') {
+            return ['false', 'off', '0'].includes(lower)
+                || (['true', 'on', '1'].includes(lower) && qwenVariantSupported(capability, context, fieldKey.slice(4)));
+        }
     }
     // Variant selection is open; concrete network/forward contracts validate execution.
     return true;

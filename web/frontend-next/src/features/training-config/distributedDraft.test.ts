@@ -47,8 +47,22 @@ describe("distributed card values", () => {
     ).pipeline_parallel_blocks_to_swap).toBe(0);
   });
 
-  it("uses machine defaults only when the configuration has no value", () => {
-    expect(effectiveDistributedSettings({}, {}, defaults).pipeline_parallel_blocks_to_swap).toBe(4);
+  it.each(["anima", "moss_image", "future_family", undefined])(
+    "ignores the Krea-2 machine swap default for %s and keeps imported values", (model_family) => {
+      const config = { model_family };
+      expect(effectiveDistributedSettings({}, config, defaults).pipeline_parallel_blocks_to_swap).toBe(0);
+      expect(pipelineSettingsOnEnable(config, {}, {}, defaults).pipeline_parallel_blocks_to_swap).toBe(0);
+      expect(effectiveDistributedSettings(
+        { ...config, pipeline_parallel_blocks_to_swap: 2 }, {}, defaults,
+      ).pipeline_parallel_blocks_to_swap).toBe(2);
+    },
+  );
+
+  it("uses the edited family when applying the machine preference", () => {
+    const krea = { model_family: "krea2" };
+    const anima = { model_family: "anima" };
+    expect(pipelineSettingsOnEnable(krea, anima, anima, defaults).pipeline_parallel_blocks_to_swap).toBe(4);
+    expect(pipelineSettingsOnEnable(anima, krea, krea, defaults).pipeline_parallel_blocks_to_swap).toBe(0);
   });
 
   it("diagnoses draft family, PP, and admission scalar edits without exposing paths", () => {

@@ -90,6 +90,7 @@ const NUMBER_CONFIG_KEYS = new Set([
 ]);
 
 function booleanLiteral(value) {
+    if (value === undefined) return null;
     if (typeof value === 'boolean') return value;
     if (value === 1 || value === 0) return value === 1;
     const text = String(value ?? '').trim().toLowerCase();

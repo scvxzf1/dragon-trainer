@@ -1,12 +1,14 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { fp8FieldAvailability } from "./domain/config-field-availability.js";
+import { configFieldAvailability } from "./domain/config-field-availability.js";
 import {
   fetchDistributedDiagnosis,
   fetchDistributedSettings,
   saveDistributedSettings,
 } from "./distributedApi";
 import type { DistributedSettingsPayload } from "./distributedApi";
-import { distributedDiagnosisOverrides, effectiveDistributedSettings, pipelineSettingsOnEnable } from "./distributedDraft";
+import {
+  distributedDiagnosisOverrides, effectiveDistributedSettings, pipelineSettingsOnEnable, supportsPipelineSwap,
+} from "./distributedDraft";
 import {
   normalizeDistributedMode,
   ppWiredForFamily,
@@ -73,7 +75,7 @@ export function useDistributedCard({ state, open }: Props) {
     ? `模型族 ${family} 尚未接入流水线并行（仅 anima / moss_image / krea2_raw 支持）`
     : device.devices.length < 2
       ? "流水线并行至少需要两张 GPU"
-      : fp8FieldAvailability("pipeline_parallel", { values: draft })?.reason ?? "";
+      : configFieldAvailability("pipeline_parallel", { values: draft, modelFamily: family }).reason;
   const ppAvailable = !ppBlockedReason;
 
   function changeMode(next: DistributedMode) {
@@ -91,8 +93,9 @@ export function useDistributedCard({ state, open }: Props) {
         pipeline_parallel_microbatches: initial.pipeline_parallel_microbatches,
         pipeline_parallel_schedule: initial.pipeline_parallel_schedule,
         pipeline_parallel_split: initial.pipeline_parallel_split,
-        pipeline_parallel_blocks_to_swap:
-          initial.pipeline_parallel_blocks_to_swap,
+        ...(supportsPipelineSwap(family)
+          ? { pipeline_parallel_blocks_to_swap: initial.pipeline_parallel_blocks_to_swap }
+          : {}),
       }));
       settingsSave.mutate({
         mode: "pp",
@@ -120,6 +123,7 @@ export function useDistributedCard({ state, open }: Props) {
       | "pipeline_parallel_blocks_to_swap",
     raw: string,
   ) {
+    if (key === "pipeline_parallel_blocks_to_swap" && !supportsPipelineSwap(family)) return;
     const value = Number.parseInt(raw, 10);
     // The swap count accepts 0; stage/microbatch counts must stay >= 1.
     const min = key === "pipeline_parallel_blocks_to_swap" ? 0 : 1;

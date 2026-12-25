@@ -1,4 +1,5 @@
 import type { DistributedSettings } from "./distributedApi";
+import { configFieldAvailability } from "./domain/config-field-availability.js";
 
 type Values = Record<string, unknown>;
 const PP_KEYS = [
@@ -6,6 +7,12 @@ const PP_KEYS = [
   "pipeline_parallel_schedule", "pipeline_parallel_split",
   "pipeline_parallel_blocks_to_swap",
 ] as const;
+
+export function supportsPipelineSwap(modelFamily: unknown) {
+  return configFieldAvailability("pipeline_parallel_blocks_to_swap", {
+    modelFamily, pipelineParallel: true,
+  }).enabled;
+}
 
 export function effectiveDistributedSettings(
   draft: Values, merged: Values | undefined, defaults: DistributedSettings | undefined,
@@ -18,7 +25,9 @@ export function effectiveDistributedSettings(
     pipeline_parallel_microbatches: number("pipeline_parallel_microbatches", 4),
     pipeline_parallel_schedule: String(values.pipeline_parallel_schedule ?? defaults?.pipeline_parallel_schedule ?? "1f1b"),
     pipeline_parallel_split: String(values.pipeline_parallel_split ?? defaults?.pipeline_parallel_split ?? "balanced"),
-    pipeline_parallel_blocks_to_swap: number("pipeline_parallel_blocks_to_swap", 0),
+    pipeline_parallel_blocks_to_swap: supportsPipelineSwap(values.model_family)
+      ? number("pipeline_parallel_blocks_to_swap", 0)
+      : Number(values.pipeline_parallel_blocks_to_swap ?? 0),
   };
 }
 
@@ -26,7 +35,7 @@ export function pipelineSettingsOnEnable(
   draft: Values, baseline: Values, merged: Values | undefined,
   defaults: DistributedSettings | undefined,
 ) {
-  const explicit = { ...merged };
+  const explicit: Values = { ...merged, model_family: draft.model_family ?? merged?.model_family };
   for (const key of PP_KEYS) {
     if (draft[key] !== baseline[key]) explicit[key] = draft[key];
   }

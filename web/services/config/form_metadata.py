@@ -17,16 +17,16 @@ FIELD_HELP: dict[str, dict[str, str]] = {
         "ko": "LoRA 네트워크 구현의 Python 모듈 경로.",
     },
     "use_timestep_mask": {
-        "en": "Enable T-LoRA: effective rank varies with denoising timestep via power-law schedule. Default (anima mode) is full rank at high noise, reduced at low noise; paper mode inverts that schedule.",
-        "ko": "T-LoRA 활성화: 디노이징 타임스텝에 따라 유효 랭크 변동. 기본(anima)은 높은 노이즈에서 전체 랭크, 낮은 노이즈에서 축소; paper 모드는 반대.",
+        "en": "Enable T-LoRA during training. Set min_rank and alpha_rank_scale to control how the effective rank varies with the denoising timestep.",
+        "ko": "학습 시 T-LoRA를 활성화합니다. min_rank와 alpha_rank_scale로 디노이징 타임스텝에 따른 유효 랭크 변화를 조정합니다.",
     },
     "timestep_mask_mode": {
-        "en": "T-LoRA rank schedule direction under Anima t∈[0,1] (t=0 noise, t=1 clean). 'anima' = full rank at noise end (default). 'paper' = inverted (Soboleva et al.; min_rank at high noise).",
-        "ko": "T-LoRA 랭크 스케줄 방향(Anima t∈[0,1], t=0 노이즈, t=1 클린). 'anima' = 노이즈 끝 전체 랭크(기본). 'paper' = 반전(Soboleva 등; 고노이즈에서 min_rank).",
+        "en": "[Retired] The trainer ignores this legacy key. Use min_rank and alpha_rank_scale for T-LoRA.",
+        "ko": "[사용 종료] 학습기는 이 이전 키를 무시합니다. T-LoRA에는 min_rank와 alpha_rank_scale을 사용하세요.",
     },
     "timestep_mask_at_inference": {
-        "en": "Reapply the T-LoRA rank mask at eval/inference every denoise step (paper-faithful). Default off keeps train-only full-rank inference and static merge. When on, checkpoints refuse static merge and load as dynamic hooks.",
-        "ko": "평가/추론 시 매 디노이즈 스텝에 T-LoRA 랭크 마스크 재적용(논문 충실). 기본 off는 학습 전용·전체 랭크 추론·정적 병합 유지. on이면 정적 병합 거부 및 동적 훅 로드.",
+        "en": "[Retired] T-LoRA applies the timestep mask during training. The trainer ignores this legacy inference switch.",
+        "ko": "[사용 종료] T-LoRA는 학습 시 타임스텝 마스크를 적용합니다. 학습기는 이 이전 추론 설정을 무시합니다.",
     },
     "use_ortho": {
         "en": "Enable OrthoLoRA: SVD-based orthogonal parameterization of the update matrix (linear layers only). Regularizes toward structured updates; saved as plain LoRA via thin SVD at checkpoint time.",
@@ -175,8 +175,8 @@ FIELD_HELP: dict[str, dict[str, str]] = {
     },
     # Performance
     "attn_mode": {
-        "en": "Attention backend. flash4: FlashAttention-4 (Linux, fastest). flash: FlashAttention-2. flex: PyTorch flex attention (cross-platform).",
-        "ko": "어텐션 백엔드. flash4: FlashAttention-4 (Linux, 최속). flash: FlashAttention-2. flex: PyTorch flex attention (크로스 플랫폼).",
+        "en": "Choose an attention backend supported by the model family. torch and sdpa use PyTorch SDPA. Select flash for FlashAttention where available. The legacy flash4 option is unsupported.",
+        "ko": "모델 계열에서 지원하는 어텐션 백엔드를 선택합니다. torch와 sdpa는 PyTorch SDPA를 사용합니다. 지원되는 경우 flash로 FlashAttention을 선택하세요. 이전 flash4 옵션은 지원되지 않습니다.",
     },
     "v100_flash_stability": {
         "en": "V100 Flash diagnostic mode. off keeps full Flash; hybrid routes cross-attention through Torch SDPA; safe enables fail-fast finite checks. Flash remains diagnostic-only until strict validation passes.",
@@ -203,8 +203,8 @@ FIELD_HELP: dict[str, dict[str, str]] = {
         "ko": "[실험적] 양방향 Block INT8의 dY 양자화에만 상태 없는 Philox 확률적 반올림을 사용합니다. 기본값은 꺼짐이며, 순전파 활성값과 정적 가중치는 최근접 반올림을 유지합니다.",
     },
     "jetfire_fused_nonlinear": {
-        "en": "[Experimental] Fuse normalization, modulation and MLP activations into 32x32 block-INT8 inputs on all five model families. The WebUI enables fusion when switching to Jetfire and respects saved settings on load. The CLI default is off.",
-        "ko": "[실험적] 다섯 모델 제품군 모두에서 정규화, 변조 및 MLP 활성 함수를 32x32 블록 INT8 입력으로 융합합니다. WebUI에서 Jetfire로 전환하면 자동으로 켜지고, 설정을 열 때는 저장된 값을 따릅니다. CLI 기본값은 꺼짐입니다.",
+        "en": "[Experimental] Fuse normalization, modulation and MLP activations into 32x32 block-INT8 inputs on all five model families. Switching to Jetfire in the WebUI normally enables fusion. For Anima and Z-Image in eager mode (torch_compile=false) with DiT norm fusion (dit_triton_fusion=auto, all or a list containing norm), the WebUI leaves this choice manual. Loading a config preserves the saved value. The CLI default is off.",
+        "ko": "[실험적] 다섯 모델 계열에서 정규화, 변조 및 MLP 활성 함수를 32x32 블록 INT8 입력으로 융합합니다. WebUI에서 Jetfire로 전환하면 일반적으로 켜집니다. Anima와 Z-Image의 eager 모드(torch_compile=false)에서 DiT norm 융합(dit_triton_fusion이 auto, all 또는 norm을 포함한 목록)을 사용하면 수동 선택을 유지합니다. 설정을 열 때는 저장된 값을 따릅니다. CLI 기본값은 꺼짐입니다.",
     },
     "dit_triton_fusion": {
         "en": "Eager DiT Triton fusion for training and inference: off (default), auto (no packing), all, or a comma-separated subset of norm, act, rope, pack. MOSS-specific settings take priority.",
@@ -237,6 +237,14 @@ FIELD_HELP: dict[str, dict[str, str]] = {
     "gradient_checkpointing": {
         "en": "Recompute activations during backward pass instead of storing them. Trades compute for VRAM. Essential for low-VRAM setups.",
         "ko": "역전파 시 활성값을 저장 대신 재계산. 연산으로 VRAM 절약. 저사양 필수.",
+    },
+    "selective_checkpoint": {
+        "en": "Select which DiT activations to recompute during backward. The default is off. Anima supports selective modes including every_other and mlp_only. Krea-2 supports only off and every_other. Other families require off. For selective recomputation, disable gradient_checkpointing, cpu_offload_checkpointing and unsloth_offload_checkpointing.",
+        "ko": "역전파 중 다시 계산할 DiT 활성값을 선택합니다. 기본값은 off입니다. Anima는 every_other, mlp_only 등 여러 모드를 지원합니다. Krea-2는 off와 every_other만 지원하며 다른 계열은 off를 사용합니다. 선택적 재계산을 사용하려면 gradient_checkpointing, cpu_offload_checkpointing, unsloth_offload_checkpointing을 끄세요.",
+    },
+    "selective_checkpoint_blocks": {
+        "en": "For peak_blocks_* modes, specify DiT block indices as a comma-separated list or range such as 25-27. Empty or auto selects the last three blocks.",
+        "ko": "peak_blocks_* 모드에서 DiT 블록 번호를 쉼표로 구분하거나 25-27과 같은 범위로 입력하세요. 빈 값 또는 auto는 마지막 세 블록을 선택합니다.",
     },
     "unsloth_offload_checkpointing": {
         "en": "Offload gradient checkpoints to CPU RAM. Further VRAM reduction at cost of speed. Requires gradient_checkpointing=true.",
@@ -307,16 +315,16 @@ FIELD_HELP: dict[str, dict[str, str]] = {
         "ko": "모델 패밀리 블록 분할 정책입니다. balanced는 연속 범위를 사용하며 Krea-2는 13/15, Anima와 Z-Image는 균등 분할로 시작합니다.",
     },
     "torch_compile": {
-        "en": "Enable torch.compile for the forward pass. Faster training after initial compilation. Best with static_token_count=true.",
-        "ko": "torch.compile 활성화. 초기 컴파일 후 학습 속도 향상. static_token_count=true와 함께 사용 권장.",
+        "en": "Enable torch.compile for supported DiT blocks on Anima, Krea-2 or Qwen Image 2.1. Use eager mode on Z-Image and MOSS-Image.",
+        "ko": "Anima, Krea-2 또는 Qwen Image 2.1에서 지원하는 DiT 블록에 torch.compile을 적용합니다. Z-Image와 MOSS-Image에서는 eager 모드를 사용하세요.",
     },
     "compile_mode": {
-        "en": "'blocks': compile each DiT block individually (default). 'full': compile entire model as one graph for cross-block memory optimization. Full mode is incompatible with gradient checkpointing and block swap.",
-        "ko": "'blocks': 각 DiT 블록을 개별 컴파일 (기본값). 'full': 전체 모델을 하나의 그래프로 컴파일하여 블록 간 메모리 최적화. full 모드는 gradient checkpointing 및 block swap과 호환 불가.",
+        "en": "[Deprecated] Legacy compilation setting. Use torch_compile and the model family's supported compile_inductor_mode.",
+        "ko": "[지원 중단] 이전 컴파일 설정입니다. torch_compile과 모델 계열에서 지원하는 compile_inductor_mode를 사용하세요.",
     },
     "trim_crossattn_kv": {
-        "en": "Remove zero-padding from cross-attention KV for efficiency. Flash4 applies LSE correction to maintain correct softmax.",
-        "ko": "효율을 위해 크로스 어텐션 KV에서 제로 패딩 제거. Flash4는 정확한 softmax를 위해 LSE 보정 적용.",
+        "en": "[Retired] Anima requires full text padding for cross-attention. The trainer ignores this legacy trimming option.",
+        "ko": "[사용 종료] Anima의 크로스 어텐션에는 전체 텍스트 패딩이 필요합니다. 학습기는 이 이전 패딩 제거 설정을 무시합니다.",
     },
     "cache_llm_adapter_outputs": {
         "en": "Cache the LLM adapter layer outputs to disk. Avoids recomputing text encoder projections each epoch.",
@@ -331,8 +339,8 @@ FIELD_HELP: dict[str, dict[str, str]] = {
         "ko": "혼합 정밀도 모드. bf16: 최신 GPU 권장. fp16: bf16 미지원 구형 GPU용.",
     },
     "static_token_count": {
-        "en": "Fixed 4096 token count for all batches. Gives torch.compile a single static shape — no recompilation across aspect ratios.",
-        "ko": "모든 배치에 4096 토큰 고정. torch.compile에 단일 정적 셰이프 제공 — 화면비별 재컴파일 없음.",
+        "en": "[Deprecated] Legacy fixed token count. Constant-token buckets use native sizes of 4032 or 4200 tokens.",
+        "ko": "[지원 중단] 이전 고정 토큰 수 설정입니다. 고정 토큰 버킷은 4032 또는 4200 토큰의 기본 크기를 사용합니다.",
     },
     "vae_chunk_size": {
         "en": "VAE decoding chunk size. Larger = faster but more VRAM. 64 is a good balance.",
@@ -485,6 +493,8 @@ FORM_GROUPS = {
         "compile_dynamic_seq",
         "compile_seq_bands",
         "gradient_checkpointing",
+        "selective_checkpoint",
+        "selective_checkpoint_blocks",
         "unsloth_offload_checkpointing",
         "blocks_to_swap",
         "block_swap_transfer_dtype",

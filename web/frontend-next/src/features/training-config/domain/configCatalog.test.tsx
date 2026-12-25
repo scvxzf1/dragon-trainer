@@ -5,6 +5,8 @@ import { fieldAvailability, fieldsForConfig } from "../fieldCatalog";
 import { TrainingFieldEditor } from "../TrainingFieldEditor";
 import { configFieldAvailability } from "../domain/config-field-availability.js";
 import { configFieldDisclosure } from "../domain/config-field-disclosure-rules.js";
+import { normalizeBooleanConfigValue } from "../domain/config-field-types.js";
+import { draftFromMerged, trainingPatchValues } from "../trainingForm";
 import { FIELD_HELP_SUMMARY_ZH } from "./field-help-summary.js";
 // @ts-expect-error Legacy domain JS modules do not yet ship TypeScript declarations.
 import { FIELD_OPTIONS } from "./labels-options.js";
@@ -15,6 +17,29 @@ import { NETWORK_ARG_FIELD_MAP } from "./defaults.js";
 import { FORM_UI_PERSIST_DEFAULT_FIELDS, NETWORK_ARG_FIELD_SPECS } from "./defaults.js";
 
 afterEach(cleanup);
+
+it("uses declared true defaults only for missing booleans in sparse configs", () => {
+  const keys = [
+    "gradient_checkpointing", "reuse_dataset_cache_copy", "reuse_vae_latents",
+    "reuse_text_encoder_cache", "use_vae_cache", "use_text_cache", "drop_lowres_images",
+    "content_router_layer_norm", "freq_router_layer_norm", "enable_bucket",
+    "network_train_unet_only", "dataloader_pin_memory", "persistent_data_loader_workers",
+    "vae_disable_cache", "torch_compile",
+  ];
+  for (const key of keys) {
+    expect(displayConfigValue(key, {}), key).toBe(true);
+    expect(normalizeBooleanConfigValue(key, undefined, false), key).toBe(false);
+    for (const value of ["", false, "false", 0]) {
+      expect(displayConfigValue(key, { [key]: value }), key).toBe(false);
+    }
+  }
+  const fields = fieldsForConfig({});
+  const baseline = draftFromMerged({}, fields);
+  expect(baseline).toMatchObject({ torch_compile: true, gradient_checkpointing: true });
+  expect(trainingPatchValues(baseline, baseline, fields)).toEqual({});
+  expect(trainingPatchValues({ ...baseline, torch_compile: false }, baseline, fields))
+    .toEqual({ torch_compile: false });
+});
 
 it("gates shared Triton fusion and superseded MOSS fusion", () => {
   for (const [context, code] of [

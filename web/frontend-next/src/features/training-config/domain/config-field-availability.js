@@ -19,6 +19,7 @@ import {
     modelFamilyPipelineCapability,
     modelFamilySupportsPipelineParallel,
     normalizeModelFamily,
+    pipelineParallelEnabled,
 } from './model-family.js';
 
 const CONVROT_FIELD_KEYS = new Set([
@@ -118,6 +119,9 @@ const FAMILY_CAPABILITY_FIELD_KEYS = new Set([
     'network_module',
     'lora_adapter_kind',
     'attn_mode',
+    'selective_checkpoint_blocks',
+    'krea2_attn_fp16',
+    ...CONVROT_FIELD_KEYS,
 ]);
 
 function unavailable(reason, code) {
@@ -203,10 +207,40 @@ export function configFieldAvailability(key, context = {}) {
     const method = String(context.method || 'lora').trim().toLowerCase();
     const adapter = String(context.adapter || 'lora').trim().toLowerCase();
     const baseCompute = String(context.baseCompute || contextValue(context, 'base_compute', 'bf16')).trim().toLowerCase();
-    const modelFamily = normalizeModelFamily(context.modelFamily || 'anima');
+    const modelFamily = normalizeModelFamily(context.modelFamily || contextValue(context, 'model_family') || 'anima');
     const familyCapability = modelFamilyCapability(modelFamily);
-    const pipelineParallel = context.pipelineParallel === true
-        || toggleEnabled(context, 'pipeline_parallel');
+    const pipelineParallel = pipelineParallelEnabled(context);
+    const ui = familyCapability?.ui_constraints;
+
+    if (modelFamily === 'krea2_raw' && baseCompute === 'nf4'
+        && (key === 'pipeline_parallel' || (key === 'base_compute' && pipelineParallel))) {
+        return {
+            enabled: pipelineParallel,
+            reason: 'Krea-2 的 NF4 与流水线并行互斥，请关闭流水线并行或切换为 BF16。',
+            code: 'nf4-pipeline-parallel',
+        };
+    }
+    if (key === 'base_compute' || key === 'selective_checkpoint') {
+        const compute = key === 'base_compute';
+        const options = compute ? ui?.runtime_base_compute : ui?.selective_checkpoint_modes;
+        const fallback = compute ? 'bf16' : 'off';
+        const current = compute ? baseCompute : contextValue(context, key, fallback) || fallback;
+        if (!Array.isArray(options)) {
+            return {
+                enabled: String(current).toLowerCase() !== fallback,
+                reason: `模型族 ${modelFamily} 未声明 ${key} 能力，请使用 ${fallback}。`,
+                code: familyCapability ? 'model-family-constraints-missing' : 'model-family-unknown',
+            };
+        }
+    }
+
+    if (key === 'qwen_image_2_1_task' && modelFamily === 'qwen_image_2_1'
+        && !modelFamilyOptionSupported(key, modelFamily, contextValue(context, key, 't2i'))) {
+        return {
+            enabled: true, code: 'qwen-task-unsupported',
+            reason: '当前 Qwen 任务不受支持，请选择已声明的训练任务。',
+        };
+    }
 
     if (key !== 'moss_triton_fusion' || modelFamily === 'moss_image' || choiceEnabled(contextValue(context, key))) {
         const fp8 = fp8FieldAvailability(key, context);
@@ -264,6 +298,16 @@ export function configFieldAvailability(key, context = {}) {
             `未识别模型族 ${modelFamily}；请选择已注册模型族后再编辑该能力字段。`,
             'model-family-unknown',
         );
+    }
+    if (key === 'nf4_dir1' && !modelFamilyOptionSupported('base_compute', modelFamily, 'nf4')) {
+        return {
+            enabled: toggleEnabled(context, key),
+            code: familyCapability ? 'nf4-model-family' : 'model-family-unknown',
+            reason: '当前模型族未声明 NF4 支持，请关闭 NF4 内层 FP16 GEMM。',
+        };
+    }
+    if (key === 'selective_checkpoint_blocks' && !Array.isArray(ui?.selective_checkpoint_modes)) {
+        return unavailable('当前模型族未声明选择性重算能力。', 'model-family-constraints-missing');
     }
 
     if (key === 'moss_te_quantization' && modelFamily !== 'moss_image') {
@@ -356,7 +400,6 @@ export function configFieldAvailability(key, context = {}) {
         );
     }
 
-    const ui = familyCapability?.ui_constraints || null;
     if (ui) {
         const displayName = familyCapability?.display_name || modelFamily;
         const fixedByUi = {
@@ -503,11 +546,16 @@ export function configFieldAvailability(key, context = {}) {
         return unavailable(`请先启用${cacheParent[1]}。`, cacheParent[2]);
     }
 
-    if (CONVROT_FIELD_KEYS.has(key) && !['w8a16_convrot', 'w8a8_convrot'].includes(baseCompute)) {
-        return unavailable(
-            `当前基础计算类型为 ${baseCompute}；ConvRot 仅适用于 W8A16 或 W8A8。请先切换基础计算类型。`,
-            'convrot-base-compute',
-        );
+    if (CONVROT_FIELD_KEYS.has(key)) {
+        if (!['w8a16_convrot', 'w8a8_convrot'].includes(baseCompute)) {
+            return unavailable(
+                `当前基础计算类型为 ${baseCompute}；ConvRot 仅适用于 W8A16 或 W8A8。请先切换基础计算类型。`,
+                'convrot-base-compute',
+            );
+        }
+        if (!modelFamilyOptionSupported('base_compute', modelFamily, baseCompute)) {
+            return unavailable('当前模型族未声明该 ConvRot 路径支持。', 'convrot-model-family');
+        }
     }
     if (JETFIRE_FIELD_KEYS.has(key)) {
         if (!isJetfireBaseCompute(baseCompute)) {
