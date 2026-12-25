@@ -1,0 +1,406 @@
+"""Quantization, EnergyEq, QTIP, FP8, Jetfire, and disk-slab compat checks."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any, Mapping
+
+from library.config.normalize import FP8_BASE_RECIPES
+from library.models.family_registry import ModelFamilySpec
+from library.training.compat.policy import (
+    _CompatBuilder,
+    _bool_value,
+    _get,
+)
+
+def _loads_mixed_nf4_weights(config: Mapping[str, Any] | object, family: str) -> bool:
+    """Return whether the configured checkpoint is a pre-quantized mixed-NF4 file.
+
+    Mirrors ``library/quantization/training.py`` (a mixed-NF4 model is BF16-only)
+    without materializing weights: only the safetensors header is inspected.
+    Missing/unreadable paths count as "not mixed NF4" so preflight stays usable
+    for not-yet-downloaded checkpoints; the loader still validates later.
+    """
+
+    path = _get(config, "pretrained_model_name_or_path", None)
+    if not path:
+        return False
+    from safetensors import SafetensorError
+
+    try:
+        from library.quantization.format import inspect_mixed_nf4
+
+        return inspect_mixed_nf4(str(path), family=family) is not None
+    except (OSError, ValueError, SafetensorError):
+        return False
+
+
+def _loads_family_nf4_weights(config: Mapping[str, Any] | object, family: str) -> bool:
+    """Detect legacy Anima and self-contained Krea weights outside the shared manifest."""
+    path = _get(config, "pretrained_model_name_or_path")
+    if not path or family not in {"anima", "krea2_raw"}:
+        return False
+    from safetensors import SafetensorError, safe_open
+
+    try:
+        with safe_open(str(Path(path).expanduser()), framework="np") as checkpoint:
+            metadata = checkpoint.metadata() or {}
+        return "anima.mixed_nf4.manifest" in metadata or metadata.get("krea2_nf4_format") == "krea2_raw_nf4"
+    except (OSError, ValueError, SafetensorError):
+        return False
+
+
+def _inspect_qtip_weights_manifest(config: Mapping[str, Any] | object) -> tuple[dict | None, str | None]:
+    path = _get(config, "pretrained_model_name_or_path", None)
+    if not path:
+        return None, None
+    from safetensors import SafetensorError
+
+    try:
+        target = Path(str(path)).expanduser()
+        if not target.is_file() or target.suffix.lower() != ".safetensors":
+            return None, None
+    except (OSError, ValueError):
+        return None, None
+
+    try:
+        from library.quantization.qtip_format import inspect_qtip_checkpoint
+
+        return inspect_qtip_checkpoint(str(target), family=None), None
+    except ValueError as exc:
+        if "QTIP" in str(exc):
+            return None, str(exc)
+        return None, None
+    except (OSError, SafetensorError):
+        return None, None
+
+
+def _check_energy_eq(out: _CompatBuilder, config, family: str) -> bool:
+    """Check effective network arguments before model load, including packed checkpoints."""
+    keys = ("lora_safe_channel_scaling", "lora_layer_wfrob_power", "lora_grad_spectral_beta")
+    if not any(_get(config, key) is not None for key in keys):
+        return False
+    from library.training.pp.errors import PipelineParallelError
+    from networks.lora_anima.energy_eq import EnergyEq
+    from networks.registry import resolve_network_spec
+
+    try:
+        energy_eq = EnergyEq.from_kwargs(config)
+        if not energy_eq.safe_channel_scaling:
+            return False
+        spec = resolve_network_spec(config)
+        energy_eq.validate_options(config, family, spec.module_class)
+        if energy_eq.layer_wfrob_power and (
+            _loads_family_nf4_weights(config, family)
+            or _loads_mixed_nf4_weights(config, family)
+            or _inspect_qtip_weights_manifest(config)[0] is not None
+        ):
+            raise ValueError("lora_layer_wfrob_power requires dense Linear weights (NF4/QTIP detected)")
+    except (TypeError, ValueError, PipelineParallelError) as exc:
+        out.error("lora_energy_eq_contract", "lora_safe_channel_scaling", str(exc))
+        return False
+    return True
+
+
+def _check_qtip_checkpoint_compat(
+    out: _CompatBuilder,
+    config: Mapping[str, Any] | object,
+    spec: ModelFamilySpec,
+) -> None:
+    manifest, invalid_reason = _inspect_qtip_weights_manifest(config)
+    if invalid_reason is not None:
+        out.error(
+            "qtip_invalid_checkpoint",
+            "pretrained_model_name_or_path",
+            f"Invalid QTIP 1MAD checkpoint: {invalid_reason}.",
+        )
+        return
+    if manifest is None:
+        return
+    if manifest["family"] != spec.name:
+        out.error(
+            "qtip_family_mismatch",
+            "pretrained_model_name_or_path",
+            f"QTIP 1MAD checkpoint belongs to family={manifest['family']!r}, "
+            f"not {spec.name!r}.",
+        )
+        return
+    from library.quantization.qtip_format import QTIP_RUNTIME_FAMILIES
+    from library.quantization.training import qtip_training_errors
+
+    if spec.name not in QTIP_RUNTIME_FAMILIES:
+        out.error(
+            "qtip_unsupported_family",
+            "pretrained_model_name_or_path",
+            f"{spec.display_name} does not support pre-quantized QTIP 1MAD training weights yet.",
+        )
+        return
+    errors = qtip_training_errors(spec.name, config)
+    if errors:
+        field = (
+            "block_swap_transfer_dtype"
+            if str(_get(config, "base_compute", "bf16") or "bf16").strip().lower() == "bf16"
+            and str(_get(config, "block_swap_transfer_dtype", "bf16") or "bf16").strip().lower() != "bf16"
+            else (
+                "base_compute"
+                if str(_get(config, "base_compute", "bf16") or "bf16").strip().lower() != "bf16"
+                else "pretrained_model_name_or_path"
+            )
+        )
+        out.error(
+            "qtip_training_contract",
+            field,
+            f"{spec.display_name} pre-quantized QTIP 1MAD weights require: "
+            + "; ".join(errors) + ".",
+        )
+
+
+def _check_family_base_compute(
+    out: _CompatBuilder,
+    config: Mapping[str, Any] | object,
+    spec: ModelFamilySpec,
+    base_compute: str | None,
+) -> None:
+    if base_compute is None:
+        return
+    if base_compute not in spec.quantization.runtime_base_compute:
+        out.error(
+            f"{spec.name}_base_compute",
+            "base_compute",
+            f"{spec.display_name} has no runtime NF4/ConvRot base quantization; "
+            "use base_compute=bf16, w8a8_jetfire, w8a8_fp8 or w8a8_mxfp8 (pre-quantized "
+            "mixed-NF4 weights load only with base_compute=bf16).",
+        )
+    elif (
+        str(_get(config, "base_compute", "bf16") or "bf16").strip().lower() != "bf16"
+        and (_loads_mixed_nf4_weights(config, spec.name)
+             or (base_compute in FP8_BASE_RECIPES and _loads_family_nf4_weights(config, spec.name)))
+    ):
+        out.error(
+            f"{spec.name}_mixed_nf4_base_compute",
+            "base_compute",
+            f"{spec.display_name} pre-quantized mixed-NF4 weights require "
+            f"base_compute=bf16 and cannot be combined with base_compute={base_compute}.",
+        )
+
+
+def _check_fp8_compat(
+    out: _CompatBuilder,
+    config: Mapping[str, Any] | object,
+    spec: ModelFamilySpec,
+    base_compute: str,
+    *,
+    block_swap_enabled: bool,
+    transfer_dtype: str,
+    torch_compile: bool,
+    pipeline_parallel: bool,
+    dit_fusion: str,
+    moss_fusion: str,
+) -> None:
+    from library.ops.fusion_config import (
+        dit_triton_fusion_mode,
+        effective_moss_fusion_flags,
+    )
+
+    def reject(key, detail, *, field=None):
+        out.error(f"fp8_{key}", field or key, f"base_compute={base_compute} {detail}.")
+
+    if spec.name not in {"z_image", "qwen_image_2_1"}:
+        _check_family_base_compute(out, config, spec, base_compute)
+    if str(_get(config, "mixed_precision", "bf16")).strip().lower() != "bf16" or _bool_value(_get(config, "full_fp16")):
+        reject("mixed_precision", "requires mixed_precision=bf16 and full_fp16=false")
+    if torch_compile:
+        reject("torch_compile", "requires torch_compile=false")
+    if pipeline_parallel:
+        reject("pipeline_parallel", "does not support pipeline_parallel")
+    if block_swap_enabled and transfer_dtype != "bf16":
+        reject("block_swap_transfer_dtype", "requires block_swap_transfer_dtype=bf16 when swapping blocks")
+    if dit_fusion == "off":
+        try:
+            dit_fusion = dit_triton_fusion_mode()
+        except ValueError as exc:
+            reject("dit_triton_fusion", str(exc))
+            dit_fusion = None
+    if dit_fusion and dit_fusion != "off":
+        reject("dit_triton_fusion", "requires dit_triton_fusion and DRAGON_DIT_TRITON_FUSION to be off")
+    if moss_fusion != "off":
+        reject("moss_triton_fusion", "requires moss_triton_fusion=off")
+    elif spec.name == "moss_image" and dit_fusion == "off":
+        try:
+            if any(effective_moss_fusion_flags()):
+                reject("moss_triton_fusion", "requires MOSS_TRITON_FUSION=off")
+        except ValueError as exc:
+            reject("moss_triton_fusion", str(exc))
+    if _get(config, "nf4_prequantized_path") or _bool_value(_get(config, "nf4_dir1")):
+        reject("nf4", "cannot be combined with nf4_prequantized_path or nf4_dir1", field="base_compute")
+    if _get(config, "convrot_prequant_path") or _get(config, "convrot_weight_source") == "prequant_checkpoint":
+        reject("convrot", "cannot use ConvRot pre-quantized weights", field="base_compute")
+
+    arguments = _get(config, "network_args") or ()
+    if isinstance(arguments, Mapping):
+        options = arguments
+    else:
+        options = {}
+        for item in arguments:
+            key, sep, value = str(item).partition("=")
+            if sep:
+                options[key.strip().lower()] = value
+
+    def enabled(key):
+        return _bool_value(_get(config, key)) or _bool_value(options.get(key))
+
+    if any(enabled(key) for key in ("dora", "dora_wd", "use_dora")):
+        reject("dora", "does not support DoRA adapters", field="dora_wd")
+    if any(enabled(key) for key in ("train_base", "unfreeze_base", "unfrozen")):
+        reject("train_base", "requires frozen DiT base weights")
+
+
+def _check_jetfire_compat(
+    out: _CompatBuilder,
+    config: Mapping[str, Any] | object,
+    *,
+    active: bool,
+    block_swap_enabled: bool,
+    transfer_dtype: str,
+    torch_compile: bool,
+) -> None:
+    for key, choices in (
+        ("jetfire_mode", ("bidirectional_int8", "forward_int8_backward_bf16")),
+        ("jetfire_scope", ("main_blocks", "mlp", "all")),
+        ("jetfire_backward_scale", ("fp32", "e8m0")),
+    ):
+        value = _get(config, key, choices[0])
+        if value not in choices:
+            out.error(f"invalid_{key}", key, f"Expected {' | '.join(choices)}, got {value!r}.")
+    for key in ("jetfire_stochastic_rounding", "jetfire_fused_nonlinear"):
+        value = _get(config, key, False)
+        if not isinstance(value, bool):
+            out.error(f"invalid_{key}", key, f"Expected a boolean, got {value!r}.")
+    if not active:
+        return
+    if transfer_dtype in {"int8", "int8_linear", "i8"}:
+        out.error(
+            "jetfire_block_swap_int8_mutex", "block_swap_transfer_dtype",
+            "base_compute=w8a8_jetfire is incompatible with block_swap_transfer_dtype=int8. "
+            "Use block_swap_transfer_dtype=bf16 with Jetfire.",
+        )
+    if block_swap_enabled and transfer_dtype in {"fp8_e4m3", "float8_e4m3", "float8_e4m3fn", "e4m3"}:
+        out.error(
+            "jetfire_block_swap_fp8_mutex", "block_swap_transfer_dtype",
+            "FP8 block-swap transfer would alter Jetfire's packed codes and scale bits. "
+            "Use block_swap_transfer_dtype=bf16 with Jetfire.",
+        )
+    if torch_compile:
+        out.warning(
+            "jetfire_torch_compile", "torch_compile",
+            "Jetfire with torch_compile=True is unverified. Use eager mode for the initial run.",
+        )
+
+
+def _check_block_swap_disk_slab_compat(
+    out: _CompatBuilder,
+    config: Mapping[str, Any] | object,
+    *,
+    block_swap_enabled: bool,
+    restore_mode: str,
+    transfer_dtype: str,
+    base_compute: str | None,
+    adaptive_precision: str,
+) -> None:
+    from library.runtime.block_swap_config import (
+        normalize_block_swap_disk_evict_page_cache,
+        normalize_block_swap_disk_ring_size,
+        resolve_block_swap_disk_slab_dir,
+    )
+
+    for key, normalize in (
+        ("block_swap_disk_ring_size", normalize_block_swap_disk_ring_size),
+        ("block_swap_disk_evict_page_cache", normalize_block_swap_disk_evict_page_cache),
+    ):
+        value = _get(config, key, None)
+        if value is None or (isinstance(value, str) and not value.strip()):
+            continue
+        try:
+            normalize(value)
+        except ValueError as exc:
+            out.error(f"invalid_{key}", key, str(exc))
+
+    try:
+        disk_slab_dir = resolve_block_swap_disk_slab_dir(
+            _get(config, "block_swap_disk_slab_dir", None)
+        )
+    except ValueError as exc:
+        out.error("invalid_block_swap_disk_slab_dir", "block_swap_disk_slab_dir", str(exc))
+        return
+
+    if not disk_slab_dir:
+        return
+
+    if _bool_value(_get(config, "auto_block_swap")) and _get(config, "auto_block_swap_mode") == "dynamic":
+        out.error(
+            "block_swap_disk_slab_dynamic", "auto_block_swap_mode",
+            "Disk slab offloading does not support dynamic auto_block_swap.",
+        )
+
+    if not block_swap_enabled:
+        out.warning(
+            "block_swap_disk_slab_ignored",
+            "block_swap_disk_slab_dir",
+            "block_swap_disk_slab_dir is set, but blocks_to_swap=0 so disk slab offloading will not activate.",
+        )
+        return
+
+    if restore_mode != "slab" or adaptive_precision == "fp16_fp32":
+        out.error(
+            "block_swap_disk_slab_restore_mode",
+            "block_swap_restore_mode",
+            "block_swap_disk_slab_dir requires block_swap_restore_mode='slab' "
+            "(and cannot be used with adaptive_precision='fp16_fp32').",
+        )
+
+    if transfer_dtype != "bf16":
+        out.error(
+            "block_swap_disk_slab_transfer_dtype",
+            "block_swap_transfer_dtype",
+            "block_swap_disk_slab_dir currently requires block_swap_transfer_dtype='bf16'.",
+        )
+
+    if base_compute is not None and base_compute not in {"bf16", "none", "off"}:
+        out.warning(
+            "block_swap_disk_slab_non_bf16_base",
+            "block_swap_disk_slab_dir",
+            f"block_swap_disk_slab_dir is running with base_compute={base_compute!r}; "
+            "packed non-BF16 / int8 blocks automatically fall back to CPU RAM while uniform BF16 slabs offload to disk.",
+        )
+
+    _warn_disk_slab_storage(out, config, disk_slab_dir)
+
+
+def _warn_disk_slab_storage(out: _CompatBuilder, config: Mapping[str, Any] | object, disk_slab_dir: str) -> None:
+    if disk_slab_dir == "source":
+        src_path = str(_get(config, "pretrained_model_name_or_path", "") or "").strip()
+        if not src_path:
+            out.warning(
+                "block_swap_disk_slab_experimental",
+                "block_swap_disk_slab_dir",
+                "block_swap_disk_slab_dir='source' uses zero-write direct pread from "
+                "pretrained_model_name_or_path (.safetensors), but no source path is currently set; "
+                "requires fast NVMe storage.",
+            )
+            return
+        out.warning(
+            "block_swap_disk_slab_experimental",
+            "block_swap_disk_slab_dir",
+            "Experimental zero-write disk slab mode ('source') streams immutable blocks directly "
+            "from source .safetensors via preadv into the pinned ring with zero temp disk writes; "
+            "requires fast NVMe storage — SATA SSDs severely bottleneck step throughput.",
+        )
+        return
+
+    out.warning(
+        "block_swap_disk_slab_experimental",
+        "block_swap_disk_slab_dir",
+        "Experimental disk slab offloading direct-preads matching blocks from source .safetensors first "
+        "and lazily writes a temp slab file under block_swap_disk_slab_dir only for fallback blocks; "
+        "requires fast NVMe storage — SATA SSDs severely bottleneck step throughput.",
+    )
