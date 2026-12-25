@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -214,8 +215,8 @@ def _reuse_overwrite_args(row: dict, *, kind: str) -> list[str]:
             cfg[key] = settings[key]
     # Fall back to process path overrides (merged training config).
     try:
-        from scripts.tasks._common import load_path_overrides  # type: ignore
-    except Exception:
+        from library.config.io import load_path_overrides
+    except ImportError:
         load_path_overrides = None
     if load_path_overrides is not None:
         try:
@@ -230,8 +231,12 @@ def _reuse_overwrite_args(row: dict, *, kind: str) -> list[str]:
                 ):
                     if key not in cfg and key in overrides:
                         cfg[key] = overrides[key]
-        except Exception:
-            pass
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            print(
+                f"[preprocess] warning: failed to load cache reuse path overrides ({type(exc).__name__})",
+                file=sys.stderr,
+                flush=True,
+            )
     policy = parse_cache_reuse_policy(cfg)
     overwrite = []
     if policy.force_rebuild:

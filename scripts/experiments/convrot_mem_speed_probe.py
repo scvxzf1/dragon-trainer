@@ -54,9 +54,8 @@ def _host_rss_bytes() -> int:
                 # e.g. "VmRSS:\t123456 kB"
                 parts = line.split()
                 return int(parts[1]) * 1024
-    except Exception:
-        pass
-    # Portable fallback: peak resident set (Linux KiB, macOS bytes — document as peak).
+    except (OSError, ValueError, IndexError):
+        pass  # /proc/self/status unavailable on non-Linux hosts; fall back to ru_maxrss.
     usage = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     if sys.platform == "darwin":
         return int(usage)
@@ -439,8 +438,8 @@ def run_case(
         elapsed = 0.0
         try:
             torch.cuda.synchronize()
-        except Exception:
-            pass
+        except RuntimeError as exc:
+            print(f"[{label}] warning: cuda synchronize after error failed ({type(exc).__name__})", flush=True)
 
     try:
         peak = int(torch.cuda.max_memory_allocated())
@@ -553,8 +552,8 @@ def run_case(
     ):
         try:
             anima.offloader.thread_pool.shutdown(wait=False)
-        except Exception:
-            pass
+        except (RuntimeError, OSError) as exc:
+            print(f"[{label}] warning: offloader shutdown failed ({type(exc).__name__})", flush=True)
 
     del anima, network, optim, params, model_inputs, target
     import gc
@@ -563,8 +562,8 @@ def run_case(
     torch.cuda.empty_cache()
     try:
         torch.cuda.synchronize()
-    except Exception:
-        pass
+    except RuntimeError as exc:
+        print(f"[{label}] warning: cuda synchronize during cleanup failed ({type(exc).__name__})", flush=True)
     return payload
 
 
@@ -879,8 +878,11 @@ def main() -> int:
                 "blocks_to_swap_grid": swap_values,
                 "results": list(by_label.values()),
             }
-        except Exception:
-            pass
+        except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError) as exc:
+            print(
+                f"warning: failed to merge existing {args.json_out} ({type(exc).__name__}); overwriting with current results",
+                flush=True,
+            )
     args.json_out.write_text(json.dumps(payload, indent=2), encoding="utf-8")
     print(f"wrote {args.json_out}", flush=True)
     return 0

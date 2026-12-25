@@ -126,8 +126,12 @@ def cmd_test_turbo(extra):
                 f"[test-turbo] per-step-expert checkpoint: pinning "
                 f"--infer_steps {K} (= trained head count)."
             )
-    except Exception:
-        pass
+    except (OSError, ValueError, TypeError, RuntimeError) as exc:
+        print(
+            f"[test-turbo] warning: failed to inspect per-step-expert metadata ({type(exc).__name__})",
+            file=sys.stderr,
+            flush=True,
+        )
     base = _override_arg(base, "--infer_steps", infer_steps)
     base = _override_arg(base, "--guidance_scale", "1.0")
     run(

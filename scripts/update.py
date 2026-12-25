@@ -48,8 +48,8 @@ for _stream in (sys.stdout, sys.stderr):
     if hasattr(_stream, "reconfigure"):
         try:
             _stream.reconfigure(encoding="utf-8", errors="replace")
-        except Exception:
-            pass
+        except (OSError, ValueError, AttributeError):
+            pass  # Stream cannot be reconfigured before logging is initialized.
 
 ROOT = Path(__file__).resolve().parent.parent
 REPO = "sorryhyun/anima_lora"

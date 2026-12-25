@@ -391,12 +391,15 @@ def main() -> None:
             log.info(f"{run_dir.name}: no gaps_per_sample.npz; skipping")
             continue
         if args.skip_main_npz_fei:
+            import pickle
             try:
                 with np.load(run_dir / "gaps_per_sample.npz", allow_pickle=True) as z:
                     if "fei_low" in z.files:
                         continue
-            except Exception:
-                pass
+            except (OSError, ValueError, KeyError, EOFError, pickle.UnpicklingError) as exc:
+                log.warning(
+                    f"{run_dir.name}: failed to inspect gaps_per_sample.npz ({type(exc).__name__}); treating as eligible"
+                )
         eligible.append((run_dir, rj, mf))
 
     if not eligible:

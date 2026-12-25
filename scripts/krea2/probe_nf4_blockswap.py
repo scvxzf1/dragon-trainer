@@ -90,8 +90,8 @@ def meminfo_available_gb() -> float:
             for line in f:
                 if line.startswith("MemAvailable:"):
                     return int(line.split()[1]) / (1024 * 1024)
-    except Exception:
-        pass
+    except (OSError, ValueError, IndexError):
+        pass  # /proc/meminfo unavailable; return sentinel -1.0.
     return -1.0
 
 

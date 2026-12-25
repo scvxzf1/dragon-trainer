@@ -561,8 +561,12 @@ def main():
         if dist.is_initialized():
             try:
                 dist.destroy_process_group()
-            except Exception:
-                pass
+            except (RuntimeError, OSError) as exc:
+                print(
+                    f"[pp_v0_bench] warning: destroy_process_group failed ({type(exc).__name__})",
+                    file=sys.stderr,
+                    flush=True,
+                )
 
 
 if __name__ == "__main__":
