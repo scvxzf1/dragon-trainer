@@ -16,7 +16,7 @@ export function TrainingDevices({ state, details = false }: Props) {
     <section className="training-devices training-devices-details" aria-label="设备与并行设置">
       <details>
         <summary>多卡与分布式训练</summary>
-        <div className="training-device-detail"><strong>当前设备</strong><span>{pipeline ? "流水线并行（不可用）" : device.summary}</span></div>
+        <div className="training-device-detail"><strong>当前设备</strong><span>{device.summary}</span></div>
         <div className="training-device-heading">
           <strong>并行模式</strong>
           <div className="training-device-modes" role="group" aria-label="训练并行模式">
@@ -46,7 +46,7 @@ export function TrainingDevices({ state, details = false }: Props) {
           {device.issue}
           {device.issue.startsWith("已选设备不可用") && <button type="button" disabled={busy} onClick={device.resetSelection}>清除失效选择</button>}
         </p>}
-        <p className="training-device-detail training-device-unavailable"><span>流水线并行（实验）</span><small>请在下方「分布式训练」卡片选择流水线并行；未接线模型族会被拦截，admission 在训练入口兜底。</small></p>
+        <p className="training-device-detail"><span>流水线并行（实验）</span><small>可在「训练设备与并行」卡片为 Anima、Krea-2 或 MOSS-Image 选择双卡流水线并行。</small></p>
       </details>
     </section>
   );
@@ -80,7 +80,7 @@ export function TrainingDevices({ state, details = false }: Props) {
         {device.issue}
         {device.issue.startsWith("已选设备不可用") && <button type="button" disabled={busy} onClick={device.resetSelection}>清除失效选择</button>}
       </p>}
-      {pipeline && <p className="form-error" role="alert">当前配置启用了尚未接入主训练入口的流水线并行。请选择单卡或数据并行后保存。</p>}
+      {state.pipelineUnavailable && <p className="form-error" role="alert">当前模型族尚未接入流水线并行。请选择单卡或数据并行后保存。</p>}
     </section>
   );
 }

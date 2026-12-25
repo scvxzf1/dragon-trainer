@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { availableFieldOptions, fieldAvailability, fieldsForConfig } from "../fieldCatalog";
-import { modelFamilyOptionSupported } from "../domain/model-family.js";
+import {
+  configureModelFamilyCapabilities, FALLBACK_MODEL_FAMILIES, modelFamilyOptionSupported,
+} from "../domain/model-family.js";
 import { draftFromMerged, trainingPatchValues } from "../trainingForm";
 
 const field = (key: string) => {
@@ -8,6 +10,78 @@ const field = (key: string) => {
   if (!spec) throw new Error(`Missing training field: ${key}`);
   return spec;
 };
+
+describe("incomplete family contracts", () => {
+  it("offers only conservative defaults for unknown families and missing UI constraints", () => {
+    try {
+      configureModelFamilyCapabilities([{ name: "krea2_raw" }, { name: "anima", ui_constraints: {} }]);
+      for (const model_family of ["future_family", "krea2_raw", "anima"]) {
+        const values = { model_family };
+        for (const [key, fallback, invalid] of [
+          ["base_compute", "bf16", "nf4"], ["selective_checkpoint", "off", "mlp_only"],
+        ]) {
+          expect(availableFieldOptions(field(key), model_family)).toEqual([fallback]);
+          expect(fieldAvailability(key, values, "lora").enabled).toBe(false);
+          expect(fieldAvailability(key, { ...values, [key]: invalid }, "lora")).toMatchObject({
+            enabled: true, reason: expect.stringContaining(fallback),
+          });
+        }
+        expect(fieldAvailability("convrot_scope", { ...values, base_compute: "w8a8_convrot" }, "lora").enabled)
+          .toBe(false);
+        expect(fieldAvailability("nf4_dir1", { ...values, base_compute: "nf4" }, "lora").enabled).toBe(false);
+        expect(fieldAvailability("selective_checkpoint_blocks", { ...values, selective_checkpoint: "mlp_only" }, "lora").enabled)
+          .toBe(false);
+      }
+    } finally {
+      configureModelFamilyCapabilities(FALLBACK_MODEL_FAMILIES);
+    }
+  });
+
+  it("only offers declared variants for Qwen T2I and keeps the task selector correctable", () => {
+    const family = "qwen_image_2_1";
+    const adapter = field("lora_adapter_kind");
+    expect(availableFieldOptions(adapter, family)).toEqual(["lora", "loha", "lokr"]);
+    expect(fieldAvailability("qwen_image_2_1_task", {
+      model_family: family, qwen_image_2_1_task: "future_task",
+    }, "lora")).toMatchObject({ enabled: true, code: "qwen-task-unsupported" });
+    for (const qwen_image_2_1_task of ["edit", "future_task", ""]) {
+      const values = { model_family: family, qwen_image_2_1_task };
+      expect(availableFieldOptions(adapter, family, values)).toEqual(["lora"]);
+      expect(availableFieldOptions(field("qwen_image_2_1_task"), family, values)).toEqual(["t2i", "edit"]);
+      expect(modelFamilyOptionSupported("use_lokr", family, "true", { values })).toBe(false);
+    }
+    try {
+      configureModelFamilyCapabilities([{ name: family }]);
+      expect(availableFieldOptions(adapter, family)).toEqual(["lora"]);
+      expect(modelFamilyOptionSupported("use_loha", family, "true")).toBe(false);
+    } finally {
+      configureModelFamilyCapabilities(FALLBACK_MODEL_FAMILIES);
+    }
+  });
+});
+
+describe("Krea-2 NF4 and pipeline parallelism", () => {
+  it.each([true, "true"])("gates either direction and keeps imported conflicts editable (PP=%s)", (pipeline_parallel) => {
+    const nf4 = { model_family: "krea2", base_compute: "nf4" };
+    const pp = { model_family: "krea2", base_compute: "bf16", pipeline_parallel };
+    expect(fieldAvailability("pipeline_parallel", nf4, "lora")).toMatchObject({
+      enabled: false, reason: expect.stringContaining("NF4"),
+    });
+    expect(modelFamilyOptionSupported("pipeline_parallel", "krea2", "true", { values: nf4 })).toBe(false);
+    expect(modelFamilyOptionSupported("pipeline_parallel", "krea2", "false", { values: nf4 })).toBe(true);
+    expect(availableFieldOptions(field("base_compute"), "krea2", pp)).not.toContain("nf4");
+    expect(availableFieldOptions(field("base_compute"), "krea2", { ...pp, pipeline_parallel: "false" }))
+      .toContain("nf4");
+    expect(fieldAvailability("pipeline_parallel", { ...pp, pipeline_parallel: false }, "lora").enabled).toBe(true);
+    const imported = Object.freeze({ ...nf4, pipeline_parallel });
+    for (const key of ["pipeline_parallel", "base_compute"]) {
+      expect(fieldAvailability(key, imported, "lora")).toMatchObject({
+        visible: true, enabled: true, reason: expect.stringMatching(/NF4.*流水线并行/),
+      });
+    }
+    expect(availableFieldOptions(field("base_compute"), "krea2", imported)).toContain("bf16");
+  });
+});
 
 describe("Jetfire family constraints", () => {
   it.each(["anima", "krea2_raw", "z_image", "qwen_image_2_1", "moss_image"])("offers the canonical Jetfire option for %s", (family) => {

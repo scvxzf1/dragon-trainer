@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { trainingContextKeys } from "../../api/trainingContext";
 import type { TrainingConfigGroup } from "../../api/trainingContext";
 import { useTrainingContext } from "../../app/useTrainingContext";
@@ -18,6 +18,7 @@ import {
   saveTrainingConfigAs,
   saveTrainingConfigPatch,
   trainingConfigKeys,
+  type RawTrainingConfigResponse,
 } from "./api";
 import {
   fieldsForConfig,
@@ -55,6 +56,17 @@ type ContextRefresh = {
   rawUpdateCount: number;
   mergedUpdateCount: number;
 };
+type TrainingSource = {
+  file: string;
+  preset: string;
+};
+type TrainingSnapshot = {
+  source: TrainingSource;
+  raw: RawTrainingConfigResponse;
+  mergedConfig: Record<string, unknown>;
+  baseline: TrainingDraft;
+};
+
 export const GROUPS = [
   ["input", "输入准备"],
   ["method", "方法配置"],
@@ -67,7 +79,6 @@ export function useTrainingWorkspace() {
   const guiding = useGuideActive();
   const queryClient = useQueryClient();
   const context = useTrainingContext({ deferFallback: true });
-  const deviceState = useTrainingDevices();
   const capabilities = useQuery({
     queryKey: ["training-config", "capabilities"],
     queryFn: ({ signal }) => fetchFieldCapabilities(signal),
@@ -79,12 +90,12 @@ export function useTrainingWorkspace() {
     queryFn: ({ signal }) => fetchRawTrainingConfig(selectedFile!.path, signal),
     enabled: Boolean(selectedFile),
   });
-  const [baseline, setBaseline] = useState<TrainingDraft>({});
+  const [snapshot, setSnapshot] = useState<TrainingSnapshot | null>(null);
+  const activeSnapshot = useRef<TrainingSnapshot | null>(null);
+  const baseline = snapshot?.baseline ?? {};
   const [draft, setDraft] = useState<TrainingDraft>({});
   const pipelineRequested = draft.pipeline_parallel === true || draft.pipeline_parallel === "true";
-  // PP 入口已按族接线（t1 后端 admission 兜底）：仅未接线族仍拦截启动。
-  const pipelineUnavailable = pipelineRequested
-    && !ppWiredForFamily(String(draft.model_family || context.mergedConfig?.model_family || "anima"));
+  const deviceState = useTrainingDevices(pipelineRequested);
   const [hydratedKey, setHydratedKey] = useState("");
   const [saveAsOpen, setSaveAsOpen] = useState(false);
   const [notice, setNotice] = useState("");
@@ -101,12 +112,31 @@ export function useTrainingWorkspace() {
   const validatingContextSwitchRef = useRef(false);
   const [validatingContextSwitch, setValidatingContextSwitch] = useState(false);
   const [contextRefresh, setContextRefresh] = useState<ContextRefresh | null>(null);
-  const mergedConfig = context.mergedConfig || {};
-  const fields = useMemo(
-    () => fieldsForConfig(mergedConfig),
-    [context.mergedConfig],
-  );
   const hydrationKey = `${selectedFile?.path || ""}\0${context.selectedPreset}`;
+  const hydrated = hydratedKey === hydrationKey;
+  const mergedConfig = (hydrated && snapshot ? snapshot.mergedConfig : context.mergedConfig) || {};
+  const fields = useMemo(() => fieldsForConfig(mergedConfig), [mergedConfig]);
+  const pipelineUnavailable = pipelineRequested
+    && !ppWiredForFamily(String(draft.model_family || mergedConfig.model_family || "anima"));
+  const pipelineField = pipelineRequested
+    ? fieldAvailability("pipeline_parallel", draft, selectedFile?.method || "lora") : null;
+  const pipelineConflict = pipelineField?.code === "nf4-pipeline-parallel" ? pipelineField.reason : "";
+
+  useLayoutEffect(() => {
+    activeSnapshot.current = hydrated ? snapshot : null;
+    return () => { activeSnapshot.current = null; };
+  }, [hydrated, snapshot]);
+
+  // A new hydration gets a distinct source even when switching away and back.
+  function isCurrentSource(source: TrainingSource) {
+    const { configFile, preset } = useTrainingContextStore.getState();
+    return activeSnapshot.current?.source === source && configFile === source.file && preset === source.preset;
+  }
+
+  function isCurrentSnapshot(submitted: TrainingSnapshot) {
+    return activeSnapshot.current === submitted && isCurrentSource(submitted.source);
+  }
+
   const rawState = queryClient.getQueryState(trainingConfigKeys.raw(selectedFile?.path || ""));
   const mergedState = queryClient.getQueryState(
     trainingContextKeys.merged(selectedFile?.path || "", context.selectedPreset),
@@ -140,10 +170,7 @@ export function useTrainingWorkspace() {
     Boolean(context.selectedFileId && !context.selectedFileAvailable) ||
     (!context.listsPending &&
       !context.presets.includes(context.selectedPreset));
-  const ownKeys = useMemo(
-    () => rawConfigOwnKeys(rawQuery.data?.content || ""),
-    [rawQuery.data?.content],
-  );
+  const ownKeys = useMemo(() => rawConfigOwnKeys(snapshot?.raw.content || ""), [snapshot]);
   useUnsavedChangesGuard(
     dirty || Boolean(rawMode) || promptsOpen || saveAsOpen,
     UNSAVED_MESSAGE,
@@ -154,6 +181,8 @@ export function useTrainingWorkspace() {
       !selectedFile ||
       !context.selectedFileAvailable ||
       !rawQuery.data ||
+      rawQuery.error ||
+      context.mergedConfigError ||
       context.isPending ||
       context.mergedConfigIsFetching ||
       rawQuery.isFetching ||
@@ -163,20 +192,29 @@ export function useTrainingWorkspace() {
     )
       return;
     const next = draftFromMerged(mergedConfig, fields);
-    setBaseline(next);
+    setSnapshot({
+      source: { file: selectedFile.path, preset: context.selectedPreset },
+      raw: rawQuery.data,
+      mergedConfig,
+      baseline: next,
+    });
     setDraft(next);
     setHydratedKey(hydrationKey);
     setNotice("");
   }, [
     context.isPending,
+    context.mergedConfigError,
     context.mergedConfigIsFetching,
     contextRefreshPending,
     context.listsRefetching,
     context.selectedFileAvailable,
+    context.selectedPreset,
+    fields,
     hydratedKey,
     hydrationKey,
     mergedConfig,
     rawQuery.data,
+    rawQuery.error,
     rawQuery.isFetching,
     selectedFile,
   ]);
@@ -237,78 +275,86 @@ export function useTrainingWorkspace() {
     mutationFn: () => previewTrainingConfigPatch(selectedFile!.path, changes),
   });
   const save = useMutation({
-    mutationFn: (submitted: TrainingDraft) =>
-      saveTrainingConfigPatch(
-        selectedFile!.path,
-        trainingPatchValues(submitted, baseline, fields, mergedConfig),
-        rawQuery.data?.revision,
-      ),
-    onSuccess: async (result, submitted) => {
-      setBaseline({ ...submitted });
+    mutationFn: async (submitted: TrainingDraft) => {
+      if (!snapshot || !isCurrentSnapshot(snapshot)) throw new Error("配置已切换，请重新保存");
+      const values = trainingPatchValues(submitted, snapshot.baseline, fields, snapshot.mergedConfig);
+      const result = await saveTrainingConfigPatch(snapshot.source.file, values, snapshot.raw.revision);
+      return { result, snapshot, values };
+    },
+    onSuccess: async ({ result, snapshot, values }, submitted) => {
+      const { file, preset } = snapshot.source;
+      if (!isCurrentSnapshot(snapshot) || result.file !== file) return;
       setNotice(result.message || "训练配置已保存");
       preview.reset();
       preflight.reset();
-      queryClient.setQueryData(trainingConfigKeys.raw(selectedFile!.path), {
-        file: selectedFile!.path,
-        content: result.content,
-        revision: result.revision,
-        meta: rawQuery.data!.meta,
+      const rawKey = trainingConfigKeys.raw(file);
+      const raw = {
+        ...snapshot.raw, content: result.content, revision: result.revision ?? snapshot.raw.revision,
+      };
+      queryClient.setQueryData(rawKey, raw);
+      await invalidateTrainingQueries(queryClient, file, preset);
+      if (!isCurrentSnapshot(snapshot)) return;
+
+      // An external edit may have landed between PATCH and the normalization fetch.
+      const refreshed = queryClient.getQueryState<RawTrainingConfigResponse>(rawKey);
+      const merged = queryClient.getQueryState<Record<string, unknown>>(
+        trainingContextKeys.merged(file, preset),
+      );
+      const normalized = refreshed?.status === "success" && refreshed.data?.revision === raw.revision
+        && merged?.status === "success" ? merged.data : undefined;
+      const next = normalized ? draftFromMerged(normalized, fieldsForConfig(normalized)) : submitted;
+      setSnapshot({
+        ...snapshot, raw, baseline: next,
+        mergedConfig: normalized ?? { ...snapshot.mergedConfig, ...values },
       });
-      await invalidateTrainingQueries(
-        queryClient,
-        selectedFile!.path,
-        context.selectedPreset,
-      );
-      const normalized = queryClient.getQueryData<Record<string, unknown>>(
-        trainingContextKeys.merged(selectedFile!.path, context.selectedPreset),
-      );
-      if (normalized) {
-        const next = draftFromMerged(normalized, fieldsForConfig(normalized));
-        setBaseline(next);
-        setDraft((current) =>
-          JSON.stringify(current) === JSON.stringify(submitted)
-            ? next
-            : current,
-        );
-      }
+      setDraft((current) => JSON.stringify(current) === JSON.stringify(submitted) ? next : current);
     },
     retry: false,
   });
   const saveConflict = save.error instanceof ApiError && save.error.status === 409;
   async function reloadConflictedConfig() {
+    if (!snapshot) return;
     if (!(await confirm({
       title: "重新加载配置？",
       message: "重新加载会放弃当前未保存的配置修改。是否继续？",
       confirmLabel: "放弃并重新加载",
       danger: true,
     }))) return;
+    if (!isCurrentSnapshot(snapshot)) return;
+    const { file, preset } = snapshot.source;
     await Promise.all([
-      queryClient.refetchQueries({ queryKey: trainingConfigKeys.raw(selectedFile!.path) }),
-      queryClient.refetchQueries({ queryKey: trainingContextKeys.merged(selectedFile!.path, context.selectedPreset) }),
+      queryClient.refetchQueries({ queryKey: trainingConfigKeys.raw(file) }),
+      queryClient.refetchQueries({ queryKey: trainingContextKeys.merged(file, preset) }),
     ]);
+    if (!isCurrentSnapshot(snapshot)) return;
     setHydratedKey("");
     save.reset();
   }
   const saveAs = useMutation({
     mutationFn: async (name: string) => {
+      if (patch.error) throw new Error(patch.error);
+      if (!snapshot || !isCurrentSnapshot(snapshot)) throw new Error("配置已切换，请重新另存");
       const target = importedTrainingPath(name);
       if (!target) throw new Error("请输入有效配置名称");
       const patched = await previewTrainingConfigPatch(
-        selectedFile!.path,
+        snapshot.source.file,
         changes,
       );
       const saved = await saveTrainingConfigAs(target, patched.content);
-      return { ...saved, file: target };
+      return { ...saved, file: target, snapshot };
     },
     onSuccess: async (result) => {
+      if (!isCurrentSnapshot(result.snapshot)) return;
       setSaveAsOpen(false);
       setNotice(result.message || "训练配置已另存");
       await queryClient.invalidateQueries({
         queryKey: trainingContextKeys.files(),
       });
+      if (!isCurrentSnapshot(result.snapshot)) return;
       context.selectConfigFile(result.file);
       setHydratedKey("");
     },
+    retry: false,
   });
   const preflight = useMutation({
     mutationFn: () =>
@@ -361,9 +407,12 @@ export function useTrainingWorkspace() {
   ) {
     if (busy || saveConflict || patch.error || (dirty && locked)) return;
     if (action !== "prompts" && deviceState.issue) return;
-    if ((action === "start" || action === "queue") && pipelineUnavailable) return;
+    if ((action === "start" || action === "queue") && (pipelineUnavailable || pipelineConflict)) return;
     try {
-      if (dirty) await save.mutateAsync({ ...draft });
+      if (dirty) {
+        const { snapshot, result } = await save.mutateAsync({ ...draft });
+        if (!isCurrentSource(snapshot.source) || result.file !== snapshot.source.file) return;
+      }
       if (action === "preflight") preflight.mutate();
       else if (action === "prompts") setPromptsOpen(true);
       else setLaunchMode(action);
@@ -527,6 +576,7 @@ export function useTrainingWorkspace() {
     queryClient,
     deviceState,
     pipelineUnavailable,
+    pipelineConflict,
     context,
     capabilities,
     selectedFile,

@@ -230,6 +230,9 @@ export function TrainingCommands({
     restoreDefaultsBlocked,
   } = state;
   const canSave = dirty && !locked && !busy && !saveConflict && !patch.error;
+  const canSaveAs = Boolean(selectedFile) && !busy && !patch.error;
+  const launchIssue = state.deviceState.issue || state.pipelineConflict ||
+    (state.pipelineUnavailable ? "当前配置的流水线并行尚未接入主训练入口" : "");
   const saveConfig = () => save.mutate({ ...draft });
   const bindings = usePageShortcuts({
     'training_config.save': canSave && saveConfig,
@@ -269,7 +272,7 @@ export function TrainingCommands({
                 saveAs.reset();
                 setSaveAsOpen(true);
               }}
-              disabled={!selectedFile || busy}
+              disabled={!canSaveAs}
             >
               <Files size={15} /> 另存配置
             </CommandMenuItem>
@@ -344,8 +347,8 @@ export function TrainingCommands({
             className="training-queue-command"
             aria-label={dirty ? "保存并入队" : "加入队列"}
             onClick={() => beforeAction("queue")}
-            disabled={commandBlocked || Boolean(state.deviceState.issue) || state.pipelineUnavailable}
-            title={state.deviceState.issue || (state.pipelineUnavailable ? "当前配置的流水线并行尚未接入主训练入口" : undefined)}
+            disabled={commandBlocked || Boolean(launchIssue)}
+            title={launchIssue || undefined}
           >
             <ListPlus size={16} />
             <span>{dirty ? "保存并入队" : "加入队列"}</span>
@@ -355,8 +358,8 @@ export function TrainingCommands({
             className="primary-command training-start-command"
             aria-label={dirty ? "保存并启动" : "立即启动"}
             onClick={() => beforeAction("start")}
-            disabled={commandBlocked || Boolean(state.deviceState.issue) || state.pipelineUnavailable}
-            title={state.deviceState.issue || (state.pipelineUnavailable ? "当前配置的流水线并行尚未接入主训练入口" : undefined)}
+            disabled={commandBlocked || Boolean(launchIssue)}
+            title={launchIssue || undefined}
           >
             <Play size={16} />
             <span>{dirty ? "保存并启动" : "立即启动"}</span>
@@ -364,6 +367,7 @@ export function TrainingCommands({
         </div>
       </div>
       <TrainingLaunchAvailability state={state} />
+      {state.pipelineConflict && <p className="form-error" role="alert">{state.pipelineConflict}</p>}
       {notice ? (
         <p className="training-notice" role="status">
           {notice}
