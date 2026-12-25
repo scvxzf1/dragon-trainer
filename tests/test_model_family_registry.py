@@ -346,7 +346,6 @@ def test_family_plugin_loader_fails_closed_for_incomplete_plugin(monkeypatch) ->
         text_preprocess_spec = family_plugins.TextPreprocessSpec(runner="module")
 
     monkeypatch.delitem(family_plugins._PLUGINS, "z_image", raising=False)
-    monkeypatch.setitem(family_plugins._PLUGIN_MODULES, "z_image", "test.plugin")
     monkeypatch.setattr(
         family_plugins.importlib,
         "import_module",
