@@ -22,10 +22,13 @@ wired MOSS path used before the generalization.
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 
 import torch
 from torch import Tensor
+
+logger = logging.getLogger(__name__)
 
 from .errors import (
     CODE_CONFIG_INVALID,
@@ -410,6 +413,48 @@ def anima_padding_mask(latents: Tensor) -> Tensor:
 
 
 
+def _require_krea2_text_bundle(batch) -> tuple[Tensor, Tensor]:
+    """Validate cached Krea-2 ``[hiddens, mask]`` without silent axis guesses."""
+
+    conds = batch.get("text_encoder_outputs_list") if isinstance(batch, dict) else None
+    if not conds or len(conds) < 2 or conds[0] is None or conds[1] is None:
+        raise PipelineParallelError(
+            CODE_CONFIG_INVALID,
+            "the Krea-2 PP trainer path serves the cached text-encoder "
+            "configuration only; this batch arrived without cached "
+            "[hiddens, mask] (rebuild the Krea-2 text cache)",
+        )
+    hiddens, mask = conds[0], conds[1]
+    if hiddens.ndim != 4:
+        raise PipelineParallelError(
+            CODE_CONFIG_INVALID,
+            "Krea-2 cached text hiddens must be 4D (B, L_txt, layers, hidden); "
+            f"got shape={tuple(int(v) for v in hiddens.shape)}",
+        )
+    if mask.ndim != 2:
+        raise PipelineParallelError(
+            CODE_CONFIG_INVALID,
+            "Krea-2 cached text mask must be 2D (B, L_txt); "
+            f"got shape={tuple(int(v) for v in mask.shape)}",
+        )
+    if hiddens.shape[0] != mask.shape[0] or hiddens.shape[1] != mask.shape[1]:
+        raise PipelineParallelError(
+            CODE_CONFIG_INVALID,
+            "Krea-2 cached text hiddens and mask disagree on (B, L_txt): "
+            f"hiddens={tuple(int(v) for v in hiddens.shape)}, "
+            f"mask={tuple(int(v) for v in mask.shape)}",
+        )
+    return hiddens, mask
+
+
+def _is_contiguous_prefix_mask(mask: Tensor, valid: int) -> bool:
+    """Return True iff every True entry lies strictly before ``valid``."""
+
+    if valid >= mask.shape[1]:
+        return True
+    return not bool(mask[:, valid:].any().item())
+
+
 class Krea2TrainerAdapter:
     """The Krea-2 trainer adapter: the single-stream MMDiT 1F1B runtime.
 
@@ -463,16 +508,9 @@ class Krea2TrainerAdapter:
                 "configuration; the first batch has no latents",
             )
         wire = self.wire_latents(latents)
-        conds = batch.get("text_encoder_outputs_list")
-        if not conds or len(conds) < 2 or conds[0] is None:
-            raise PipelineParallelError(
-                CODE_CONFIG_INVALID,
-                "the Krea-2 PP trainer path serves the cached text-encoder "
-                "configuration; the first batch has no cached "
-                "[hiddens, mask] (rebuild the Krea-2 text cache)",
-            )
-        # hiddens: (B, L_txt, 12, 2560) -> L_txt is dim -2, never trimmed.
-        max_text_tokens = int(conds[0].shape[-2])
+        hiddens, _mask = _require_krea2_text_bundle(batch)
+        # hiddens: (B, L_txt, 12, 2560) -> L_txt is dim 1 (dim -2 is 12 layers).
+        max_text_tokens = int(hiddens.shape[1])
         return tuple(int(v) for v in wire.shape), max_text_tokens
 
     def prepare_conditions(self, trainer, args, batch, *, accelerator, weight_dtype, text_encoding_strategy=None):
@@ -482,14 +520,7 @@ class Krea2TrainerAdapter:
         consumes the boolean tensor directly.
         """
 
-        conds = batch.get("text_encoder_outputs_list", None)
-        if not conds or len(conds) < 2 or conds[0] is None:
-            raise PipelineParallelError(
-                CODE_CONFIG_INVALID,
-                "the Krea-2 PP trainer path serves the cached text-encoder "
-                "configuration only; this batch arrived without cached "
-                "[hiddens, mask] (rebuild the Krea-2 text cache)",
-            )
+        raw_hiddens, raw_mask = _require_krea2_text_bundle(batch)
         rates = batch.get("caption_dropout_rates", None) if isinstance(batch, dict) else None
         if rates is not None and any(float(rate or 0.0) > 0.0 for rate in rates):
             raise PipelineParallelError(
@@ -498,19 +529,24 @@ class Krea2TrainerAdapter:
                 "(the unconditional cache and per-stage dropout contract would "
                 "need an explicit contract); disable caption dropout",
             )
-        hiddens = conds[0].to(accelerator.device, dtype=weight_dtype)
-        mask = conds[1].to(accelerator.device)
+        hiddens = raw_hiddens.to(accelerator.device, dtype=weight_dtype)
+        mask = raw_mask.to(accelerator.device)
         # Krea-2's mask is True=valid (the opposite of Anima's attention-sink
-        # padding), so the trailing padded columns are fully masked out and can
-        # be dropped without changing the numerics.  The on-disk cache pads to
-        # the bucket length (512 here) while a real caption is far shorter, and
-        # carrying the padding costs 512/4864 = 10.5% of every activation --
-        # measured as the 304 MiB request that OOM'd on the 16 GB card.
+        # padding), so trailing padded columns can be dropped only when every
+        # row keeps all valid tokens in a contiguous prefix.
         if mask.numel() and mask.dtype == torch.bool:
             valid = int(mask.sum(dim=1).max().item())
             if 0 < valid < hiddens.shape[1]:
-                hiddens = hiddens[:, :valid].contiguous()
-                mask = mask[:, :valid].contiguous()
+                if _is_contiguous_prefix_mask(mask, valid):
+                    hiddens = hiddens[:, :valid].contiguous()
+                    mask = mask[:, :valid].contiguous()
+                else:
+                    logger.warning(
+                        "Krea-2 text mask is not a contiguous prefix (max valid=%d, "
+                        "seq=%d); keeping full sequence to avoid dropping valid tokens",
+                        valid,
+                        int(hiddens.shape[1]),
+                    )
         return {"context": hiddens, "mask": mask}
 
     def finalize_conditions(self, latents: Tensor, conditions: dict) -> dict:
