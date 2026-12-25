@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { parse as parseToml } from "smol-toml";
 // @ts-expect-error Vitest runs under Node; the frontend app tsconfig omits Node types.
 import { readFileSync } from "node:fs";
@@ -6,6 +6,7 @@ import { readFileSync } from "node:fs";
 import {
   draftFromMerged,
   importedTrainingPath,
+  inspectRawConfigOwnKeys,
   linkedTrainingPatch,
   rawConfigOwnKeys,
   TRAINING_FIELDS,
@@ -255,7 +256,6 @@ describe("training config form domain", () => {
     expect(sameTrainingValue("1.0", 1, "number")).toBe(true);
     expect(sameTrainingValue("", 0, "number")).toBe(false);
     expect(sameTrainingValue('[ "keep" ]', '["keep"]', "json")).toBe(true);
-    expect(sameTrainingValue("[", "[]", "json")).toBe(false);
     expect(
       trainingPatchValues(
         { network_args: '[ "keep" ]' },
@@ -263,6 +263,21 @@ describe("training config form domain", () => {
         [{ key: "network_args", kind: "json", label: "Args", group: "method" }],
       ),
     ).toEqual({});
+  });
+
+  it("reports malformed JSON and keeps it dirty even when both values match", () => {
+    const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      expect(sameTrainingValue("", "", "json")).toBe(true);
+      expect(warning).not.toHaveBeenCalled();
+      expect(sameTrainingValue("[", "[", "json")).toBe(false);
+      expect(sameTrainingValue("[", "[]", "json")).toBe(false);
+      expect(warning).toHaveBeenCalledWith(
+        expect.stringContaining("JSON 比较失败"),
+      );
+    } finally {
+      warning.mockRestore();
+    }
   });
   it("uses catalog defaults without writing unedited keys", () => {
     const baseline = draftFromMerged({
@@ -466,6 +481,30 @@ describe("training config form domain", () => {
     expect(importedTrainingPath("../escape")).toBe(
       "configs/imported/escape.toml",
     );
+  });
+
+  it("distinguishes empty TOML from parse errors without claiming failed fields are absent", () => {
+    expect(inspectRawConfigOwnKeys(" \n")).toEqual({
+      keys: new Set(),
+      status: "empty",
+    });
+    expect(inspectRawConfigOwnKeys('output_name = "run"')).toMatchObject({
+      status: "parsed",
+      keys: new Set(["output_name"]),
+    });
+
+    const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const failed = inspectRawConfigOwnKeys('output_name = "');
+      expect(failed.status).toBe("parse-error");
+      expect(failed.keys).toEqual(new Set());
+      expect(failed.errorMessage).toEqual(expect.any(String));
+      expect(warning).toHaveBeenCalledWith(
+        expect.stringContaining("TOML 解析失败"),
+      );
+    } finally {
+      warning.mockRestore();
+    }
   });
 
   it("keeps resolvable conflicts visible while disabling their controls", () => {

@@ -49,18 +49,21 @@ export function sameTrainingValue(
   b: TrainingDraft[string],
   kind?: TrainingFieldKind,
 ) {
-  if (Object.is(a, b)) return true;
-  if (kind === "number" && a !== "" && b !== "") return Number(a) === Number(b);
+  if (Object.is(a, b) && (a === undefined || a === null || a === "")) return true;
   if (kind === "json") {
     try {
       return (
         JSON.stringify(JSON.parse(String(a))) ===
         JSON.stringify(JSON.parse(String(b)))
       );
-    } catch {
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      console.warn(`[training-form] JSON 比较失败，按已修改处理：${message}`);
       return false;
     }
   }
+  if (Object.is(a, b)) return true;
+  if (kind === "number" && a !== "" && b !== "") return Number(a) === Number(b);
   return false;
 }
 
@@ -148,18 +151,36 @@ export function trainingPatchValues(
 }
 
 
-export function rawConfigOwnKeys(content: string) {
+export type RawConfigOwnKeysStatus = "empty" | "parsed" | "parse-error";
+
+export type RawConfigOwnKeysResult = {
+  keys: Set<string>;
+  status: RawConfigOwnKeysStatus;
+  errorMessage?: string;
+};
+
+export function inspectRawConfigOwnKeys(content: string): RawConfigOwnKeysResult {
+  if (!content.trim()) return { keys: new Set(), status: "empty" };
   try {
-    return new Set(
-      Object.entries(parse(content))
-        .filter(
-          ([, value]) => typeof value !== "object" || Array.isArray(value),
-        )
-        .map(([key]) => key),
-    );
-  } catch {
-    return new Set<string>();
+    return {
+      keys: new Set(
+        Object.entries(parse(content))
+          .filter(
+            ([, value]) => typeof value !== "object" || Array.isArray(value),
+          )
+          .map(([key]) => key),
+      ),
+      status: "parsed",
+    };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    console.warn(`[training-form] TOML 解析失败，显式字段归属不可用：${message}`);
+    return { keys: new Set(), status: "parse-error", errorMessage: message };
   }
+}
+
+export function rawConfigOwnKeys(content: string) {
+  return inspectRawConfigOwnKeys(content).keys;
 }
 
 export function importedTrainingPath(name: string) {
