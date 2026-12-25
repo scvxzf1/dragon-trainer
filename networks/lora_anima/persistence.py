@@ -199,8 +199,9 @@ def stamp_lora_save_metadata(
     # default at load — absence is read as "anima"). The inference loader has
     # no ``args``; this is the only way it can dispatch DiT / text-encoder /
     # forward path from the checkpoint alone.
+    raw_family = getattr(cfg, "model_family", None)
     model_family = normalize_model_family(
-        getattr(cfg, "model_family", "anima") or "anima",
+        "anima" if raw_family is None else raw_family,
         source="LoRA checkpoint model_family",
     )
     if model_family != "anima":

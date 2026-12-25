@@ -66,8 +66,9 @@ def audit_dataset_row_caches(
     cache_dir = _optional_path(row.get("cache_dir"), resolve_path)
     text_cache_dir = _optional_path(row.get("text_cache_dir"), resolve_path) or cache_dir
     cond_cache_dir = _optional_path(row.get("cond_cache_dir"), resolve_path)
+    raw_family = cfg.get("model_family")
     family = normalize_registered_family(
-        cfg.get("model_family") or "anima",
+        "anima" if raw_family is None else raw_family,
         allow_aliases=True,
     )
     family_spec = get_model_family_spec(family)

@@ -506,8 +506,9 @@ class LoRANetworkCfg:
         if not text_encoder_target_replace_modules:
             text_encoder_target_replace_modules = None
 
+        raw_family = kwargs.get("model_family")
         model_family = normalize_model_family(
-            kwargs.get("model_family") or "anima", source="LoRA network model_family"
+            "anima" if raw_family is None else raw_family, source="LoRA network model_family"
         )
 
         # adaln convenience knobs: train_adaln adds the adaln_up_{branch}
@@ -1084,6 +1085,6 @@ class LoRANetworkCfg:
             unet_target_replace_modules=unet_target_replace_modules,
             text_encoder_target_replace_modules=text_encoder_target_replace_modules,
             model_family=normalize_model_family(
-                model_family or "anima", source="checkpoint model_family"
+                "anima" if model_family is None else model_family, source="checkpoint model_family"
             ),
         )

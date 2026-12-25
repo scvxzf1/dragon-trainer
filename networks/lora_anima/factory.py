@@ -73,7 +73,12 @@ def _load_channel_scales(
             metadata = handle.metadata() or {}
             # The original MOSS calibration harness emits unstamped files.
             if "ss_model_family" in metadata:
-                require_adapter_family(metadata, kwargs.get("model_family") or "anima", checkpoint=str(stats_path))
+                raw_family = kwargs.get("model_family")
+                require_adapter_family(
+                    metadata,
+                    "anima" if raw_family is None else raw_family,
+                    checkpoint=str(stats_path),
+                )
             raw_stats = {name: handle.get_tensor(name) for name in handle.keys()}
     elif not stats_path.is_file():
         raise FileNotFoundError(
@@ -334,8 +339,9 @@ def create_network(
     if "network_alpha" not in validation_kwargs and network_alpha is not None:
         validation_kwargs["network_alpha"] = network_alpha
     spec = resolve_network_spec(validation_kwargs)
+    raw_family = kwargs.get("model_family")
     model_family = normalize_model_family(
-        kwargs.get("model_family") or "anima", source="LoRA network model_family"
+        "anima" if raw_family is None else raw_family, source="LoRA network model_family"
     )
     family_spec = get_model_family_spec(model_family)
     if (
