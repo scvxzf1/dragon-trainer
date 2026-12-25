@@ -67,6 +67,26 @@ def test_accepts_dataset_dir_with_images(tmp_path: Path) -> None:
     assert "可用" in checks[0]["message"]
 
 
+def test_nested_dataset_respects_recursive_and_path_pattern(tmp_path: Path) -> None:
+    nested = tmp_path / "group" / "nested"
+    nested.mkdir(parents=True)
+    Image.new("RGB", (8, 8)).save(nested / "sample.PNG")
+    subset = {"image_dir": str(tmp_path)}
+    cfg = {"datasets": [{"path_pattern": "group/*", "subsets": [subset]}]}
+
+    assert _levels(_run(cfg)) == ["ok"]
+    subset["recursive"] = False
+    assert _levels(_run(cfg)) == ["error"]
+    subset.update(recursive=True, path_pattern="other/*")
+    assert _levels(_run(cfg)) == ["error"]
+
+
+def test_avif_only_source_is_not_a_training_dataset(tmp_path: Path) -> None:
+    (tmp_path / "sample.avif").touch()
+
+    assert _levels(_run({"source_image_dir": str(tmp_path)})) == ["error"]
+
+
 def test_falls_back_to_source_image_dir_when_no_datasets(tmp_path: Path) -> None:
     """没有内联 datasets 时检查 source_image_dir（预处理源）。"""
     dataset = tmp_path / "src"

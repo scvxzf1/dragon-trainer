@@ -22,6 +22,9 @@ import toml
 
 from library.config.normalize import parse_bool
 from library.models.family_registry import normalize_registered_family
+from web.services.config.common import _bool_value
+from web.services.config.dataset_media import _dataset_image_files
+from web.services.config.metadata import DATASET_IMAGE_EXTS
 from web.services.config.preflight_tasks import task_check_config, training_task_summary
 
 from web.services.config.preflight_compat import (
@@ -41,6 +44,7 @@ from web.services.config.preflight_nf4 import check_mixed_nf4
 from web.services.config.preflight_stage_schedule import check_stage_schedule
 from web.services.config.dataset_rows import (
     _dataset_path_value,
+    _normalize_path_pattern,
     merge_stage_schedule_from_dataset_config,
 )
 from web.services.config.schema_gate import validate_config_mapping
@@ -99,17 +103,14 @@ from web.services.config.preflight_runtime import (
 # Keep facade-filled placeholders re-exported for monkeypatch / legacy sync.
 from web.services.config.preflight_runtime import (  # noqa: F401
     LOGGER,
-    _bool_value,
     _caption_detection_counts_text,
     _count_source_images,
     _dataset_config_path_from_cfg,
-    _dataset_image_files,
     _dataset_rows_for_estimate,
     _display_settings_path,
     _is_blank_output_name,
     _nl_tag_mix_caption_counts,
     _nl_tag_mix_enabled,
-    _normalize_path_pattern,
     _normalize_trigger_clone,
     _positive_int_or_none,
     apply_auto_data_dirs,
@@ -237,15 +238,8 @@ def _check_dataset_image_dirs(cfg: dict, add, *, runtime_config: bool = False) -
     空的，预处理会生成 0 张缓存，直到 ``train_session`` 才报 ``No data found``
     ——错误信息指向训练侧，排查成本高。
 
-    这里在预检就把「目录不存在」和「目录存在但没有图片」两种必然失败拦下。
-    只在没有任何可用目录时报错，避免 ``dataset_config`` 指向外部文件、图片由
-    预处理另行生成的合法用法被误伤。
+    内联目录按子集的递归和路径筛选规则检查。外部配置的源目录由数据集行检查。
     """
-    image_suffixes = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".avif"}
-    checked: set[str] = set()
-    missing: list[tuple[str, Path]] = []
-    empty: list[tuple[str, Path]] = []
-
     # 只读配置里声明的**原始**数据集目录。不要用 dataset_rows：那里已经过
     # apply_auto_data_dirs 派生（例如 source=.../resized 会派生出
     # .../resized_resized），预检阶段该派生目录必然还不存在，会全部误报。
@@ -260,7 +254,7 @@ def _check_dataset_image_dirs(cfg: dict, add, *, runtime_config: bool = False) -
             _validate_external_dataset_config(resolved_dataset_config, add)
             return
 
-    raw_dirs: list[str] = []
+    raw_dirs: list[tuple[str, dict]] = []
     for dataset in cfg.get("datasets") or []:
         if not isinstance(dataset, dict):
             continue
@@ -273,45 +267,51 @@ def _check_dataset_image_dirs(cfg: dict, add, *, runtime_config: bool = False) -
                     subset, cfg, runtime_config=runtime_config
                 )
                 if resolved:
-                    raw_dirs.append(resolved)
+                    raw_dirs.append((resolved, {**dataset, **subset}))
         elif dataset.get("image_dir"):
-            raw_dirs.append(_dataset_path_value(dataset["image_dir"], cfg))
+            raw_dirs.append((_dataset_path_value(dataset["image_dir"], cfg), dataset))
     if not raw_dirs and cfg.get("source_image_dir"):
-        raw_dirs.append(_dataset_path_value(cfg["source_image_dir"], cfg))
+        raw_dirs.append((_dataset_path_value(cfg["source_image_dir"], cfg), cfg))
 
-    for raw_in in raw_dirs:
-        raw = raw_in.strip()
-        if not raw or raw in checked:
+    checked: set[tuple[str, bool, str]] = set()
+    failed = False
+    for raw, options in raw_dirs:
+        recursive = _bool_value(options.get("recursive"), True)
+        pattern = _normalize_path_pattern(options.get("path_pattern", cfg.get("path_pattern")))
+        scan = (raw, recursive, pattern)
+        if not raw or scan in checked:
             continue
-        checked.add(raw)
+        checked.add(scan)
         path = _resolve_project_path(raw)
         if not path.exists():
-            missing.append((raw, path))
+            add(
+                "error",
+                "datasets",
+                f"数据集图片目录不存在: {raw}"
+                "（config_file 覆盖启动时容易漏掉数据目录，会静默继承 base.toml 的默认值）",
+                path,
+            )
+            failed = True
             continue
         if not path.is_dir():
             add("error", "datasets", f"数据集图片目录不是目录: {raw}", path)
+            failed = True
             continue
-        if not any(
-            item.is_file() and item.suffix.lower() in image_suffixes
-            for item in path.iterdir()
-        ):
-            empty.append((raw, path))
-
-    for raw, path in missing:
-        add(
-            "error",
-            "datasets",
-            f"数据集图片目录不存在: {raw}"
-            "（config_file 覆盖启动时容易漏掉数据目录，会静默继承 base.toml 的默认值）",
-            path,
-        )
-
-    if empty and not missing:
-        for raw, path in empty:
+        try:
+            images = _dataset_image_files(
+                path, DATASET_IMAGE_EXTS, recursive=recursive, path_pattern=pattern
+            )
+        except ValueError as exc:
+            add("error", "datasets", str(exc), path)
+            failed = True
+            continue
+        if not any(image.is_file() for image in images):
             add("error", "datasets", f"数据集图片目录里没有图片: {raw}", path)
+            failed = True
 
-    if checked and not missing and not empty:
-        add("ok", "datasets", f"数据集图片目录可用（{len(checked)} 个）")
+    if checked and not failed:
+        count = len({raw for raw, _, _ in checked})
+        add("ok", "datasets", f"数据集图片目录可用（{count} 个）")
 
 
 def preflight_training_config(
@@ -614,7 +614,7 @@ def preflight_training_config(
         )
     try:
         dataset_rows = _dataset_rows_for_estimate(cfg)
-    except (ValueError, OSError) as exc:
+    except (ValueError, OSError, OverflowError) as exc:
         dataset_rows = []
         add("error", "dataset_config", f"数据集配置校验失败: {exc}")
     _check_core_training_semantics(cfg, add, dataset_rows=dataset_rows)
@@ -671,7 +671,7 @@ def preflight_training_config(
         check_file("dataset_config", "数据集配置", (".toml",))
 
     _check_dataset_source_paths(cfg, add, dataset_rows=dataset_rows)
-    _check_dataset_bucket_settings(cfg, add, dataset_rows=dataset_rows)
+    _check_dataset_bucket_settings(task_cfg, add, dataset_rows=dataset_rows)
     _check_dataset_paths(
         cfg, add, check_runtime_dirs=runtime_config, dataset_rows=dataset_rows
     )
