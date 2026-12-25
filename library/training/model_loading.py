@@ -221,6 +221,10 @@ def load_target_model(trainer, args, weight_dtype, accelerator, load_qwen3=True,
     return family, [qwen3_text_encoder], vae, None  # unet loaded lazily
 
 
+def _default_fusion_args(args):
+    return args
+
+
 def resolve_moss_fusion_args(args):
     """Keep global RoPE/packing out of a MOSS-specific mode, including env overrides."""
     from copy import copy
@@ -238,20 +242,19 @@ def load_unet_lazily(trainer, args, weight_dtype, accelerator, text_encoders) ->
     from library.ops.fusion_config import configure_dit_triton_fusion
 
     family = resolve_model_family(args)
-    if family == "moss_image":
-        args = resolve_moss_fusion_args(args)
-    configure_dit_triton_fusion(getattr(args, "dit_triton_fusion", "off"))
-    loader = dispatch_model_family(
+    resolve_fusion_args, loader = dispatch_model_family(
         family,
         operation="training DiT loading",
         handlers={
-            "anima": _load_anima_dit,
-            "krea2_raw": _load_krea2_dit,
-            "z_image": _load_z_image_dit,
-            "qwen_image_2_1": _load_qwen_image_2_1_dit,
-            "moss_image": _load_moss_dit,
+            "anima": (_default_fusion_args, _load_anima_dit),
+            "krea2_raw": (_default_fusion_args, _load_krea2_dit),
+            "z_image": (_default_fusion_args, _load_z_image_dit),
+            "qwen_image_2_1": (_default_fusion_args, _load_qwen_image_2_1_dit),
+            "moss_image": (resolve_moss_fusion_args, _load_moss_dit),
         },
     )
+    args = resolve_fusion_args(args)
+    configure_dit_triton_fusion(getattr(args, "dit_triton_fusion", "off"))
     model, loaded_text_encoders = loader(trainer, args, weight_dtype, accelerator, text_encoders)
     validate_qtip_training(model, args)
     if getattr(model, "_qtip_family", None) is not None and (

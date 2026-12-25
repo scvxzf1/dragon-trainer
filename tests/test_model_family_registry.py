@@ -288,6 +288,41 @@ def test_family_plugin_loader_is_lazy_and_registered() -> None:
         get_family_plugin("unknown_family")
 
 
+@pytest.mark.parametrize("cached", [False, True])
+def test_family_plugin_requires_full_registry_coverage(monkeypatch, cached) -> None:
+    from library.models import family_plugins
+
+    monkeypatch.setattr(family_plugins, "_PLUGINS", {})
+    if cached:
+        family_plugins.get_family_plugin("anima")
+    _register_third_family(monkeypatch)
+
+    with pytest.raises(ModelFamilyHandlerError, match="missing=third_model"):
+        family_plugins.get_family_plugin("anima", capability="cache")
+
+
+@pytest.mark.parametrize("family", MODEL_FAMILY_REGISTRY)
+def test_live_vae_uses_family_cache_plugin(monkeypatch, family) -> None:
+    from unittest.mock import Mock
+
+    from library.models import family_registry
+    from library.training.trainer_network_mixin import TrainerNetworkMixin
+
+    spec = get_model_family_spec(family).latent_space
+    latents = torch.zeros(1, spec.latent_channels, 1, 1)
+    encode = Mock(return_value=latents)
+    lookup = Mock(return_value=SimpleNamespace(encode_vae=encode))
+    monkeypatch.setattr(family_registry, "get_family_plugin", lookup)
+    size = spec.vae_spatial_compression
+    vae, images = object(), torch.zeros(1, 3, size, size)
+
+    args = SimpleNamespace(model_family=family)
+    result = TrainerNetworkMixin().encode_images_to_latents(args, vae, images)
+    lookup.assert_called_once_with(family, capability="cache")
+    encode.assert_called_once_with(vae, images)
+    assert result is latents
+
+
 def test_family_plugins_declare_text_preprocess_contracts() -> None:
     from library.models.family_plugins import get_family_plugin
 
