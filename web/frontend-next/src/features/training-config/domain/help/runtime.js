@@ -112,7 +112,8 @@ export const FIELD_HELP_RUNTIME_ZH = {
       { title: '面积归一化方式', paragraphs: ['mask_loss_normalize 默认按整图平均；设为 foreground_mean 时按前景蒙版面积归一化，空蒙版自动回退防除零。'] },
     ],
     constraints: [
-      { text: 'Qwen-Image 2.1（文生图/编辑）与 MOSS-Image 目前不支持 masked_loss。', families: ['qwen_image_2_1', 'moss_image'] },
+      { text: 'Qwen-Image 2.1（文生图/编辑）的 masked_loss 属于 C1（未验证）。预检在 warn（默认）或 allow 下仅告警，在 strict 下拦截。按区域加权需要有效蒙版，未提供蒙版时按整图取平均。', families: ['qwen_image_2_1'] },
+      { text: 'MOSS-Image 目前不支持 masked_loss。', families: ['moss_image'] },
     ],
   },
   mixed_precision: {
