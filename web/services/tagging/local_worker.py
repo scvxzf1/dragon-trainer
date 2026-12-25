@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import json
+import logging
 import os
 import signal
 import sys
@@ -11,6 +12,8 @@ from pathlib import Path
 from typing import Any, TextIO
 
 from .local_worker_protocol import PROTOCOL_VERSION, encode_event, safe_error, sanitize_result
+
+logger = logging.getLogger(__name__)
 
 
 class _EventWriter:
@@ -147,8 +150,11 @@ def run() -> int:
             if tagger is not None:
                 try:
                     _close_tagger(tagger)
-                except Exception:  # noqa: BLE001 - process exit is authoritative cleanup
-                    pass
+                except (OSError, RuntimeError) as exc:
+                    logger.debug(
+                        "Failed to close local tagger at worker exit (%s)",
+                        type(exc).__name__,
+                    )
 
 
 def main() -> None:

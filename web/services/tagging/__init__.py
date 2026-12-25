@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
 from typing import Any
 
@@ -35,6 +36,8 @@ from .provider_registry import list_provider_types
 from .providers.factory import get_tagger
 from .settings import get_public_settings, load_settings, save_settings
 from .tag_dictionary import TagDictionaryService
+
+logger = logging.getLogger(__name__)
 
 
 class TaggingService:
@@ -190,8 +193,11 @@ class TaggingService:
                     if callable(close):
                         try:
                             close()
-                        except Exception:  # noqa: BLE001 - test cleanup is best effort
-                            pass
+                        except (OSError, RuntimeError) as exc:
+                            logger.debug(
+                                "Failed to close local tagger after provider test (%s)",
+                                type(exc).__name__,
+                            )
         client = OpenAICompatibleClient(settings)
         if str(mode or "ping").lower() == "actual":
             return await client.actual()
