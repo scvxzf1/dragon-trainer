@@ -922,51 +922,64 @@ def test_preflight_checks_manual_network_weights_before_launch(
     assert "LoKr 权重需要当前变体为 lokr" in weight_checks[-1]["message"]
 
 
-def test_preflight_rejects_max_bucket_below_resolution(tmp_path: Path, monkeypatch):
-    """resolution > max_bucket_reso 应在启动前报错，避免预处理中途 assert。"""
-    configs, dataset_path = _write_minimal_config_tree(tmp_path)
-    source_dir = tmp_path / "image_dataset" / "hires"
-    source_dir.mkdir(parents=True)
-    Image.new("RGB", (64, 64), color=(10, 20, 30)).save(source_dir / "sample.png")
-    dataset_path.write_text(
-        "\n".join(
-            [
-                "[[datasets]]",
-                "resolution = 1536",
-                "min_bucket_reso = 256",
-                "max_bucket_reso = 1024",
-                "enable_bucket = true",
-                "",
-                "[[datasets.subsets]]",
-                'image_dir = "post_image_dataset/hires_resized"',
-                'cache_dir = "post_image_dataset/hires_lora"',
-                'custom_attributes = {source_dir = "image_dataset/hires"}',
-            ]
-        ),
+def test_preflight_warns_max_bucket_below_resolution(tmp_path: Path, monkeypatch):
+    _write_selected_checkpoint_preflight_config(
+        tmp_path, monkeypatch, ['dataset_config = "configs/datasets/lora.toml"']
+    )
+    (tmp_path / "configs/datasets/lora.toml").write_text(
+        "[[datasets]]\nresolution = 1536\nmin_bucket_reso = 256\nmax_bucket_reso = 1024\n"
+        '[[datasets.subsets]]\nimage_dir = "image_dataset/selected"\n',
         encoding="utf-8",
     )
-    _patch_config_service_paths(monkeypatch, tmp_path)
 
     result = config_service.preflight_training_config(
-        "lora",
-        "default",
-        "imported",
-        config_file="configs/imported/lora.toml",
+        "lora", "default", "imported", config_file="configs/imported/selected.toml"
     )
 
-    bucket_checks = [
-        item
-        for item in result["checks"]
-        if item["key"] in {"dataset_bucket", "dataset_1_bucket"}
-        or item["key"].endswith("_bucket")
-    ]
-    assert result["ok"] is False
-    assert any(
-        "max_bucket_reso" in item.get("message", "")
-        for item in result.get("errors") or []
+    assert result["ok"] is True
+    (warning,) = [item for item in result["warnings"] if item["key"] == "dataset_bucket"]
+    assert "max_bucket_reso=1024" in warning["message"]
+    assert "自动抬升" in warning["message"] and "1536" in warning["message"]
+
+
+def test_preflight_reports_invalid_bucket_values_before_defaults(tmp_path: Path, monkeypatch):
+    _write_selected_checkpoint_preflight_config(
+        tmp_path, monkeypatch, ['dataset_config = "configs/datasets/lora.toml"']
     )
-    assert bucket_checks
-    assert bucket_checks[-1]["level"] == "error"
+    (tmp_path / "configs/datasets/lora.toml").write_text(
+        '[general]\nresolution = "bad"\n[[datasets]]\nmin_bucket_reso = 0\n'
+        '[[datasets.subsets]]\nimage_dir = "image_dataset/selected"\n'
+        'custom_attributes = { preprocess = { max_bucket_reso = "invalid" } }\n',
+        encoding="utf-8",
+    )
+
+    result = config_service.preflight_training_config(
+        "lora", "default", "imported", config_file="configs/imported/selected.toml"
+    )
+
+    errors = {item["key"]: item["message"] for item in result["errors"]}
+    for field in ("resolution", "min_bucket_reso", "max_bucket_reso"):
+        assert f"{field} 必须是正整数" in errors[f"dataset_bucket_{field}"]
+
+
+def test_bucket_checks_distinguish_missing_invalid_and_inverted_limits():
+    checks = []
+    config_service._check_dataset_bucket_settings(
+        {},
+        lambda level, key, message: checks.append((level, key)),
+        dataset_rows=[
+            {"settings": {"resolution": "1024", "max_bucket_reso": 1024.0}},
+            {"settings": {"min_bucket_reso": "bad", "max_bucket_reso": 512.5}},
+            {"settings": {"resolution": 512, "min_bucket_reso": 768, "max_bucket_reso": 512}},
+            {"settings": {"resolution": True}},
+        ],
+    )
+    assert checks == [
+        ("error", "dataset_2_bucket_min_bucket_reso"),
+        ("error", "dataset_2_bucket_max_bucket_reso"),
+        ("error", "dataset_3_bucket_minmax"),
+        ("error", "dataset_4_bucket_resolution"),
+    ]
 
 
 def test_preflight_rejects_source_dir_with_only_cache_sidecars(
@@ -1409,6 +1422,16 @@ def test_preflight_runtime_config_reports_caption_source_detection(
     assert caption_check["level"] == "ok"
     assert "DiffPipeForge captions.json 1 张" in caption_check["message"]
     assert "共 2 条标注" in caption_check["message"]
+
+
+def test_empty_training_directory_has_no_caption_success(tmp_path: Path):
+    checks = []
+    config_service._check_training_images(
+        {},
+        lambda level, key, *args: checks.append((level, key)),
+        dataset_rows=[{"image_dir": str(tmp_path)}],
+    )
+    assert checks == [("error", "training_images")]
 
 
 def test_runtime_preflight_checks_nested_training_images_and_cache_sidecars(

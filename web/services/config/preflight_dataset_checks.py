@@ -7,7 +7,8 @@ from typing import Any
 
 from web.services.config.cache_audit import audit_dataset_row_caches
 from library.preprocess.captions import normalize_caption_source_mode, read_caption_source_from_dirs
-from web.services.config.metadata import DATASET_IMAGE_EXTS
+from web.services.config.common import _positive_int_or_none
+from web.services.config.metadata import DATASET_IMAGE_EXTS, RUNTIME_PREPROCESS_ATTR_KEY
 from web.services.config.preflight_runtime import (
     _bool_value,
     _caption_detection_counts_text,
@@ -33,11 +34,10 @@ def _check_training_images(
             "source_dir": str(cfg.get("source_image_dir") or ""),
             "image_dir": str(cfg.get("resized_image_dir") or cfg.get("source_image_dir") or ""),
         }]
-    image_exts = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
     all_missing_captions: list[str] = []
     detected_caption_modes: dict[str, int] = {}
     detected_caption_total = 0
-    checked_groups = 0
+    sampled_images = 0
     for idx, row in enumerate(rows, start=1):
         image_dir = _resolve_project_path(str(row.get("image_dir") or row.get("source_dir") or ""))
         source_dir = _resolve_project_path(str(row.get("source_dir") or ""))
@@ -57,13 +57,12 @@ def _check_training_images(
         )
         if not image_dir.is_dir():
             continue
-        checked_groups += 1
         key = "training_images" if idx == 1 else f"dataset_{idx}_training_images"
         label = "缩放图像目录" if idx == 1 else f"第 {idx} 组缩放图像目录"
         try:
             images = _dataset_image_files(
                 image_dir,
-                image_exts,
+                DATASET_IMAGE_EXTS,
                 recursive=recursive,
                 path_pattern=path_pattern,
             )
@@ -74,6 +73,7 @@ def _check_training_images(
             add("error", key, f"{label}里没有可训练图片，请先预处理生成训练图", image_dir)
             continue
         for image in images[:50]:
+            sampled_images += 1
             source = read_caption_source_from_dirs(
                 image,
                 [source_dir, image.parent],
@@ -88,7 +88,7 @@ def _check_training_images(
                     detected_caption_modes.get(source.detected_mode, 0) + 1
                 )
                 detected_caption_total += len(source.caption_texts())
-    if checked_groups == 0:
+    if sampled_images == 0:
         return
     if all_missing_captions:
         sample = ", ".join(all_missing_captions[:3])
@@ -288,51 +288,73 @@ def _check_cache_sidecar_pattern(
             add("warning", item_key, f"第 {idx} 组{missing_message}", cache_dir)
 
 
+def _declared_bucket_settings(cfg: dict[str, Any]) -> list[dict[str, Any]]:
+    """Read the effective declarations before dataset row normalization replaces invalid values."""
+    general = cfg.get("general") if isinstance(cfg.get("general"), dict) else {}
+    settings = []
+    datasets = cfg.get("datasets")
+    if not isinstance(datasets, list):
+        return settings
+    for dataset in datasets:
+        if not isinstance(dataset, dict):
+            continue
+        defaults = {**general, **dataset}
+        subsets = dataset.get("subsets")
+        if not isinstance(subsets, list) or not subsets:
+            settings.append(defaults)
+            continue
+        for subset in subsets:
+            attrs = subset.get("custom_attributes") if isinstance(subset, dict) else None
+            raw = attrs.get(RUNTIME_PREPROCESS_ATTR_KEY) if isinstance(attrs, dict) else None
+            settings.append({**defaults, **raw} if isinstance(raw, dict) else defaults)
+    return settings
+
+
 def _check_dataset_bucket_settings(
     cfg: dict[str, Any],
     add,
     *,
     dataset_rows: list[dict[str, Any]] | None = None,
 ) -> None:
-    """Catch impossible preprocess bucket params before launch.
-
-    BucketManager asserts max_bucket_reso >= resolution. Leaving the UI default
-    max_bucket_reso=1024 while raising resolution (e.g. 1536) used to hard-crash
-    resize mid-preprocess.
-    """
-    rows = _dataset_rows_for_estimate(cfg) if dataset_rows is None else dataset_rows
-    if not rows:
-        return
-    for idx, row in enumerate(rows, start=1):
-        settings = row.get("settings") if isinstance(row.get("settings"), dict) else {}
-        if not settings:
-            continue
-        try:
-            resolution = int(settings.get("resolution") or 0)
-        except (TypeError, ValueError):
-            resolution = 0
-        try:
-            min_bucket = int(settings.get("min_bucket_reso") or 0)
-        except (TypeError, ValueError):
-            min_bucket = 0
-        try:
-            max_bucket = int(settings.get("max_bucket_reso") or 0)
-        except (TypeError, ValueError):
-            max_bucket = 0
-        if resolution <= 0:
+    """Validate explicit bucket values and explain automatic preprocessing adjustments."""
+    settings_rows = _declared_bucket_settings(cfg)
+    if not settings_rows:
+        rows = _dataset_rows_for_estimate(cfg) if dataset_rows is None else dataset_rows
+        settings_rows = [row.get("settings") for row in rows]
+    for idx, settings in enumerate(settings_rows, start=1):
+        if not isinstance(settings, dict):
             continue
         key = "dataset_bucket" if idx == 1 else f"dataset_{idx}_bucket"
         label = "数据集" if idx == 1 else f"第 {idx} 组数据集"
-        if max_bucket > 0 and max_bucket < resolution:
+        values: dict[str, int] = {}
+        for field in ("resolution", "min_bucket_reso", "max_bucket_reso"):
+            if field not in settings:
+                continue
+            raw = settings[field]
+            if isinstance(raw, bool) or (isinstance(raw, float) and not raw.is_integer()):
+                value = None
+            else:
+                value = _positive_int_or_none(raw)
+            if value is None:
+                add("error", f"{key}_{field}", f"{label} 的 {field} 必须是正整数")
+            else:
+                values[field] = value
+
+        resolution = values.get("resolution")
+        min_bucket = values.get("min_bucket_reso")
+        max_bucket = values.get("max_bucket_reso")
+        if max_bucket is None:
+            continue
+        if resolution is not None and max_bucket < resolution:
             add(
-                "error",
+                "warning",
                 key,
                 (
                     f"{label} 的 max_bucket_reso={max_bucket} 小于 resolution={resolution}；"
-                    "预处理会失败。请把 max_bucket_reso 调到 ≥ resolution（通常直接填 resolution）"
+                    f"预处理会把 max_bucket_reso 自动抬升至 {resolution}"
                 ),
             )
-        if min_bucket > 0 and max_bucket > 0 and max_bucket < min_bucket:
+        if min_bucket is not None and max_bucket < min_bucket:
             add(
                 "error",
                 f"{key}_minmax",
