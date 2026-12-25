@@ -179,7 +179,7 @@ def test_refused_epoch_never_advances_latest(tmp_path, monkeypatch, failure):
     assert (state / "old").exists()
 
 
-@pytest.mark.parametrize("previous", [None, b'{"epoch": 1}\n'])
+@pytest.mark.parametrize("previous", [None, b'{"epoch": 1}\n', b'{"epoch": 2}\n'])
 def test_latest_rolls_back_on_publish_verdict(tmp_path, monkeypatch, previous):
     args = _args(tmp_path)
     marker = Path(ckpt.get_checkpoint_latest_state_file(args))
@@ -192,8 +192,15 @@ def test_latest_rolls_back_on_publish_verdict(tmp_path, monkeypatch, previous):
         save(target)
         ckpt._write_rank_cursor(target, {"rank": 1, "epoch": 2})
 
+    agreements = []
+
     def reject_publish(accelerator, **flags):
-        if "publish_failed" in flags:
+        agreements.append(dict(flags))
+        # Both protocol agreements carry the fixed key set.  The latest marker
+        # is written only after the state and bundle have been published. The
+        # second agreement is the publish verdict, even when a stale marker has
+        # the same epoch as the checkpoint being saved.
+        if len(agreements) == 2:
             assert json.loads(marker.read_bytes())["epoch"] == 2
             return protocol.agreement_flags(publish_failed=True)
         return protocol.agreement_flags(**flags)
@@ -205,6 +212,70 @@ def test_latest_rolls_back_on_publish_verdict(tmp_path, monkeypatch, previous):
         ckpt.save_checkpoint_state(args, accelerator, epoch_no=2)
     assert (marker.read_bytes() if marker.exists() else None) == previous
     assert not Path(ckpt.get_checkpoint_state_dir(args, 2)).exists()
+    assert agreements == [
+        {"publish_failed": False, "save_state_failed": False},
+        {"publish_failed": False},
+    ]
+
+
+def test_multirank_success_keeps_fixed_agreement_keys_and_publishes_marker(
+    tmp_path, monkeypatch
+):
+    _accept_all_equal(monkeypatch)
+    args = _args(tmp_path)
+    accelerator = _SaveAccelerator(world=2)
+    save = accelerator.save_state
+    from library.training.multigpu import agreement as agreement_mod
+
+    agreements = []
+
+    def save_with_peer(target):
+        save(target)
+        ckpt._write_rank_cursor(target, {"rank": 1, "epoch": 2})
+
+    def record_agreement(accelerator, flags):
+        agreements.append(dict(flags))
+        return dict(flags)
+
+    accelerator.save_state = save_with_peer
+    monkeypatch.setattr(agreement_mod, "agree_any", record_agreement)
+
+    ckpt.save_checkpoint_state(args, accelerator, epoch_no=2)
+
+    assert [tuple(flags) for flags in agreements] == [
+        protocol.AGREEMENT_KEYS,
+        protocol.AGREEMENT_KEYS,
+    ]
+    marker = Path(ckpt.get_checkpoint_latest_state_file(args))
+    assert json.loads(marker.read_bytes())["epoch"] == 2
+    assert Path(ckpt.get_checkpoint_state_dir(args, 2)).is_dir()
+
+
+def test_multirank_capture_failure_keeps_fixed_keys_and_refuses_publish(
+    tmp_path, monkeypatch
+):
+    _accept_all_equal(monkeypatch)
+    args = _args(tmp_path)
+    accelerator = _SaveAccelerator(world=2, fail_save=True)
+    from library.training.multigpu import agreement as agreement_mod
+
+    agreements = []
+
+    def record_agreement(accelerator, flags):
+        agreements.append(dict(flags))
+        return dict(flags)
+
+    monkeypatch.setattr(agreement_mod, "agree_any", record_agreement)
+
+    with pytest.raises(protocol.CheckpointPublishError, match="failed before publish"):
+        ckpt.save_checkpoint_state(args, accelerator, epoch_no=2)
+
+    assert [tuple(flags) for flags in agreements] == [
+        protocol.AGREEMENT_KEYS,
+        protocol.AGREEMENT_KEYS,
+    ]
+    assert not Path(ckpt.get_checkpoint_state_dir(args, 2)).exists()
+    assert not Path(ckpt.get_checkpoint_latest_state_file(args)).exists()
 
 
 def test_state_without_a_reported_cursor_cannot_be_exact(tmp_path, monkeypatch):
@@ -595,7 +666,6 @@ def test_resume_counter_equals_the_real_first_batch_index(tmp_path):
     carries local index 4 — which is what the loop's counter must start at
     (t3 F-T3-2 measured counter 3 vs real index 4).
     """
-    import torch
     from library.training.multigpu import noise_fixture as fx
 
     accelerator, loader = _real_loader(12)
