@@ -410,7 +410,21 @@ def _resolve_artifact(
         )
     live_rank = _resolve_rank(rank, group)
     entry = _rank_entry(manifest, live_rank)
-    path = root_path / str(entry["file"])
+    path = stage_path(root_path, live_rank)
+    raw_file = entry.get("file")
+    # Match the literal basename before normalization can hide path components.
+    if not isinstance(raw_file, str) or raw_file != path.name:
+        raise PipelineParallelError(
+            CODE_CHECKPOINT_IDENTITY_MISMATCH,
+            f"rank {live_rank} invalid manifest file {raw_file!r}, expected {path.name!r}",
+        )
+    try:
+        path.resolve().relative_to(root_path.resolve())
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise PipelineParallelError(
+            CODE_CHECKPOINT_IDENTITY_MISMATCH,
+            f"rank {live_rank} manifest file {raw_file!r} must resolve within the run root",
+        ) from exc
     if not path.is_file():
         raise PipelineParallelError(
             CODE_CHECKPOINT_INCOMPLETE,
