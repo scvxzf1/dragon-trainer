@@ -7,10 +7,12 @@ from typing import Mapping, TypeVar
 
 from library.config.normalize import FP8_BASE_RECIPES
 from library.models.capability_specs import (
+    AdaptiveRuntimeCapabilitySpec,
     AttentionCapabilitySpec,
     CompileCapabilitySpec,
     QuantizationCapabilitySpec,
     TopologyCapabilitySpec,
+    VramPlannerCapabilitySpec,
 )
 from library.models.latent_space import (
     ANIMA_F8C16_P2,
@@ -80,6 +82,7 @@ _DEFAULT_ATTENTION = AttentionCapabilitySpec(
 )
 _DEFAULT_COMPILE = CompileCapabilitySpec(supported=False)
 _DEFAULT_QUANTIZATION = QuantizationCapabilitySpec()
+_DEFAULT_ADAPTIVE_RUNTIME = AdaptiveRuntimeCapabilitySpec()
 
 
 @dataclass(frozen=True)
@@ -111,6 +114,8 @@ class ModelFamilySpec:
     attention: AttentionCapabilitySpec = _DEFAULT_ATTENTION
     compile_spec: CompileCapabilitySpec = _DEFAULT_COMPILE
     quantization: QuantizationCapabilitySpec = _DEFAULT_QUANTIZATION
+    vram_planner: VramPlannerCapabilitySpec | None = None
+    adaptive_runtime: AdaptiveRuntimeCapabilitySpec = _DEFAULT_ADAPTIVE_RUNTIME
 
 
 MODEL_FAMILY_REGISTRY: dict[str, ModelFamilySpec] = {
@@ -180,6 +185,31 @@ MODEL_FAMILY_REGISTRY: dict[str, ModelFamilySpec] = {
             supports_checkpoint_offload=True,
             supports_v100_flash_stability=True,
         ),
+        vram_planner=VramPlannerCapabilitySpec(
+            per_block_bf16_gib=0.135,
+            non_block_bf16_gib=0.35,
+            act_base_ckpt_on_gib=2.55,
+            act_extra_ckpt_off_gib=2.80,
+            default_attn_mode="flash",
+            eager_fusion_speedup=1.22,
+            jetfire_speedup=1.08,
+            swap_step_penalty=0.025,
+            jetfire_prefers_unfused_nonlinear_on_eager=True,
+        ),
+        adaptive_runtime=AdaptiveRuntimeCapabilitySpec(
+            supported=True,
+            auto_fp16_mode="native_fp16",
+            supports_native_fp16=True,
+            native_guard_policy="anima_fp32_residual",
+            fp32_buffer_names=frozenset({
+                "pos_embedder.seq",
+                "pos_embedder.dim_spatial_range",
+                "pos_embedder.dim_temporal_range",
+                "_mod_guidance_delta",
+                "_mod_guidance_schedule",
+                "_mod_guidance_final_w",
+            }),
+        ),
         pipeline_parallel=PipelineParallelFamilySpec(
             block_container="blocks",
             default_num_blocks=28,
@@ -243,6 +273,25 @@ MODEL_FAMILY_REGISTRY: dict[str, ModelFamilySpec] = {
             supports_checkpoint_offload=False,
             supports_v100_flash_stability=False,
         ),
+        vram_planner=VramPlannerCapabilitySpec(
+            per_block_bf16_gib=0.840,
+            non_block_bf16_gib=1.30,
+            act_base_ckpt_on_gib=2.90,
+            act_extra_ckpt_off_gib=5.50,
+            default_attn_mode="flash",
+            eager_fusion_speedup=1.25,
+            jetfire_speedup=1.18,
+            swap_step_penalty=0.055,
+            supports_sm7x_nf4_dir1=True,
+            supports_runtime_nf4=True,
+        ),
+        adaptive_runtime=AdaptiveRuntimeCapabilitySpec(
+            supported=True,
+            auto_fp16_mode="fp16_fp32",
+            fp16_attention_modes=frozenset({"torch"}),
+            supports_native_fp16=True,
+            native_guard_policy="krea2_native_guards",
+        ),
         pipeline_parallel=PipelineParallelFamilySpec(
             block_container="blocks",
             default_num_blocks=28,
@@ -304,6 +353,23 @@ MODEL_FAMILY_REGISTRY: dict[str, ModelFamilySpec] = {
             selective_checkpoint_modes=frozenset({"off"}),
             supports_checkpoint_offload=False,
             supports_v100_flash_stability=False,
+        ),
+        vram_planner=VramPlannerCapabilitySpec(
+            per_block_bf16_gib=0.370,
+            non_block_bf16_gib=0.70,
+            act_base_ckpt_on_gib=2.60,
+            act_extra_ckpt_off_gib=3.80,
+            default_attn_mode="flash",
+            eager_fusion_speedup=1.20,
+            jetfire_speedup=1.10,
+            swap_step_penalty=0.040,
+            jetfire_prefers_unfused_nonlinear_on_eager=True,
+            supports_non_bf16_adaptive_fp16_fp32=True,
+        ),
+        adaptive_runtime=AdaptiveRuntimeCapabilitySpec(
+            supported=True,
+            auto_fp16_mode="fp16_fp32",
+            fp16_attention_modes=frozenset({"torch", "sdpa"}),
         ),
         pipeline_parallel=PipelineParallelFamilySpec(
             block_container="layers",
@@ -370,6 +436,18 @@ MODEL_FAMILY_REGISTRY: dict[str, ModelFamilySpec] = {
             supports_checkpoint_offload=False,
             supports_v100_flash_stability=False,
         ),
+        vram_planner=VramPlannerCapabilitySpec(
+            per_block_bf16_gib=0.560,
+            non_block_bf16_gib=1.30,
+            act_base_ckpt_on_gib=3.10,
+            act_extra_ckpt_off_gib=4.80,
+            default_attn_mode="flash",
+            eager_fusion_speedup=1.30,
+            jetfire_speedup=1.15,
+            swap_step_penalty=0.045,
+            edit_act_overhead_gib=1.20,
+        ),
+        adaptive_runtime=_DEFAULT_ADAPTIVE_RUNTIME,
         pipeline_parallel=None,
     ),
     "moss_image": ModelFamilySpec(
@@ -413,6 +491,18 @@ MODEL_FAMILY_REGISTRY: dict[str, ModelFamilySpec] = {
             supports_checkpoint_offload=False,
             supports_v100_flash_stability=False,
         ),
+        vram_planner=VramPlannerCapabilitySpec(
+            per_block_bf16_gib=0.200,
+            non_block_bf16_gib=0.80,
+            act_base_ckpt_on_gib=2.60,
+            act_extra_ckpt_off_gib=4.20,
+            default_attn_mode="torch",
+            eager_fusion_speedup=1.45,
+            jetfire_speedup=1.16,
+            swap_step_penalty=0.030,
+            planner_forces_eager_fusion_off=True,
+        ),
+        adaptive_runtime=_DEFAULT_ADAPTIVE_RUNTIME,
         pipeline_parallel=PipelineParallelFamilySpec(
             block_container="layers",
             default_num_blocks=42,

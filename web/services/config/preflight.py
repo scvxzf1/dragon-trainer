@@ -15,6 +15,7 @@ imported directly without pulling in the facade cycle.
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from typing import Any
 
@@ -129,6 +130,7 @@ from web.services.config.preflight_runtime import (  # noqa: F401
     save_raw_file,
 )
 
+logger = logging.getLogger(__name__)
 
 __all__ = [
     "preflight_training_config",
@@ -470,8 +472,12 @@ def preflight_training_config(
                 except ValueError as exc:
                     if "QTIP" in str(exc):
                         return
-                except (OSError, SafetensorError):
-                    pass
+                except (OSError, SafetensorError) as exc:
+                    logger.warning(
+                        "Failed to read Z-Image %s header for QTIP detection (%s)",
+                        component,
+                        type(exc).__name__,
+                    )
             from library.models.z_image.weights import (
                 ZImageCheckpointError,
                 validate_z_image_single_file,
@@ -542,8 +548,12 @@ def preflight_training_config(
                 except ValueError as exc:
                     if "QTIP" in str(exc):
                         return
-                except (OSError, SafetensorError):
-                    pass
+                except (OSError, SafetensorError) as exc:
+                    logger.warning(
+                        "Failed to read MOSS-Image %s header for QTIP detection (%s)",
+                        component,
+                        type(exc).__name__,
+                    )
             if component == "text_encoder":
                 from library.models.moss_image.cache_policy import is_comfy_w4a8
 

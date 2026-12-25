@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import inspect
 import ipaddress
+import logging
 import os
 import shutil
 import socket
@@ -33,6 +34,8 @@ from .model_assets import (
     validate_download_url,
     _huggingface_token,
 )
+
+logger = logging.getLogger(__name__)
 
 MAX_REDIRECTS = 3
 DOWNLOAD_CHUNK_SIZE = 1024 * 1024
@@ -464,10 +467,19 @@ class ModelDownloadService:
                 job.state = "canceled"
                 job.finished_at = time.time()
                 break
-        try:
-            task.exception()
-        except (asyncio.CancelledError, Exception):
-            pass
+        _log_download_task_failure(task, logger)
+
+
+def _log_download_task_failure(task: asyncio.Task[Any], task_logger: logging.Logger) -> None:
+    try:
+        failure = task.exception()
+    except asyncio.CancelledError:
+        return
+    except Exception as exc:  # noqa: BLE001 - report unexpected callback failures without task data
+        task_logger.warning("Failed to retrieve download task exception (%s)", type(exc).__name__)
+    else:
+        if isinstance(failure, Exception):
+            task_logger.warning("Background download task failed (%s)", type(failure).__name__)
 
 
 def _prepare_stage(path: Path) -> None:

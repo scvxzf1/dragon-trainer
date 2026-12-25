@@ -11,29 +11,59 @@ from library.models.family_registry import MODEL_FAMILY_REGISTRY, normalize_regi
 
 
 @dataclass(frozen=True)
+class TopologyMatchRule:
+    depth_field: str | None = None
+    legacy_arch_keys: tuple[str, ...] = ()
+    legacy_base_names: tuple[str, ...] = ()
+    container_signatures: tuple[tuple[str, str | None], ...] = ()
+    component_prefixes: tuple[str, ...] = ()
+
+
+# Unique containers win in declaration order. Shared containers use sorted layer names first.
+_FAMILY_TOPOLOGY_RULES = {
+    "qwen_image_2_1": TopologyMatchRule(container_signatures=(("transformer_blocks", None),)),
+    "moss_image": TopologyMatchRule(component_prefixes=("proj_q", "proj_k", "proj_v", "proj_o")),
+    "z_image": TopologyMatchRule(
+        container_signatures=(("noise_refiner", "refiner"), ("context_refiner", "refiner")),
+        component_prefixes=("attention_to_", "feed_forward_w"),
+    ),
+    "anima": TopologyMatchRule(
+        depth_field="ss_anima_num_blocks",
+        legacy_arch_keys=("ss_anima_arch",),
+        legacy_base_names=("anima",),
+        container_signatures=(("llm_adapter_blocks", "llm_adapter"),),
+        component_prefixes=("mlp_layer", "self_attn_", "cross_attn_"),
+    ),
+    "krea2_raw": TopologyMatchRule(
+        component_prefixes=("mlp_gate", "mlp_up", "mlp_down", "attn_wq", "attn_wk", "attn_wv", "attn_wo"),
+    ),
+}
+# The scoring windows in layers.py are calibrated only for these layouts.
+_HEURISTIC_SUPPORTED_LAYOUTS = frozenset({("anima", 28)})
+
+
+@dataclass(frozen=True)
 class _ContainerSignature:
     family: str
     auxiliary_branch: str | None = None
 
 
-# Unique containers win in this order, even when the file also has shared containers.
-_CONTAINER_SIGNATURES = {
-    "transformer_blocks": _ContainerSignature("qwen_image_2_1"),
-    "noise_refiner": _ContainerSignature("z_image", "refiner"),
-    "context_refiner": _ContainerSignature("z_image", "refiner"),
-    "llm_adapter_blocks": _ContainerSignature("anima", "llm_adapter"),
-}
-_COMPONENT_SIGNATURES = {
-    "blocks": {
-        "anima": ("mlp_layer", "self_attn_", "cross_attn_"),
-        "krea2_raw": ("mlp_gate", "mlp_up", "mlp_down", "attn_wq", "attn_wk", "attn_wv", "attn_wo"),
-    },
-    "layers": {
-        "moss_image": ("proj_q", "proj_k", "proj_v", "proj_o"),
-        "z_image": ("attention_to_", "feed_forward_w"),
-    },
-}
-_DEPTH_FIELDS = {"anima": "ss_anima_num_blocks"}
+def _index_signatures():
+    containers: dict[str, _ContainerSignature] = {}
+    components: dict[str, dict[str, tuple[str, ...]]] = {}
+    for family, rule in _FAMILY_TOPOLOGY_RULES.items():
+        spec = MODEL_FAMILY_REGISTRY.get(family)
+        if spec is None:
+            raise ValueError(f"Unregistered topology signature family: {family}")
+        for container, branch in rule.container_signatures:
+            containers[container] = _ContainerSignature(family, branch)
+        if rule.component_prefixes:
+            components.setdefault(spec.topology.block_container, {})[family] = rule.component_prefixes
+    # Keep shared containers in lexical order without reordering their family prefixes.
+    return containers, dict(sorted(components.items()))
+
+
+_CONTAINER_SIGNATURES, _COMPONENT_SIGNATURES = _index_signatures()
 _LAYER = re.compile(
     r"(" + "|".join(map(re.escape, (*_CONTAINER_SIGNATURES, *_COMPONENT_SIGNATURES))) + r")_(\d{1,9})_(.+)"
 )
@@ -47,8 +77,7 @@ class Topology:
 
     @property
     def heuristic_supported(self) -> bool:
-        # The scoring windows in layers.py are calibrated only for this layout.
-        return self.family == "anima" and self.depth == 28
+        return (self.family, self.depth) in _HEURISTIC_SUPPORTED_LAYOUTS
 
 
 def _normalize_component(component: str) -> str:
@@ -101,20 +130,36 @@ def _resolve_depth(
     return depth if depth in known and last < depth else None
 
 
+def _legacy_architecture(metadata: Mapping[str, str]) -> tuple[str, str]:
+    for family, rule in _FAMILY_TOPOLOGY_RULES.items():
+        for key in rule.legacy_arch_keys:
+            if value := metadata.get(key):
+                return family, value
+    return "unknown", ""
+
+
 def resolve_topology(metadata: Mapping[str, str], keys: Iterable[str]) -> Topology:
     names = {_normalize_component(key.split(".", 1)[0]) for key in keys}
     matches = [match for name in sorted(names) if (match := _LAYER.fullmatch(name))]
     stamp = metadata.get("ss_model_family", "").strip()
-    architecture = metadata.get("modelspec.architecture") or metadata.get("ss_anima_arch", "")
-    declared = {name: metadata.get(key, "").strip() for name, key in _DEPTH_FIELDS.items()}
+    legacy_family, legacy_arch = _legacy_architecture(metadata)
+    architecture = metadata.get("modelspec.architecture") or legacy_arch
+    declared = {
+        name: metadata.get(rule.depth_field, "").strip()
+        for name, rule in _FAMILY_TOPOLOGY_RULES.items()
+        if rule.depth_field
+    }
     family = registered_family(stamp) if stamp else architecture_family(architecture)
     base_model = metadata.get("ss_base_model_version", "")
     if family == "unknown":
         family = architecture_family(base_model)
     if not stamp and family == "unknown":
-        if declared["anima"] or metadata.get("ss_anima_arch") or base_model.strip().lower() == "anima":
-            family = "anima"
-        elif not architecture:
+        base_name = base_model.strip().lower()
+        for name, rule in _FAMILY_TOPOLOGY_RULES.items():
+            if declared.get(name) or name == legacy_family or base_name in rule.legacy_base_names:
+                family = name
+                break
+        if family == "unknown" and not architecture:
             family = _infer_family(matches)
     spec = MODEL_FAMILY_REGISTRY.get(family)
     if not spec:

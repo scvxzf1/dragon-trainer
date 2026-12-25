@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 from collections import deque
+import logging
 import os
 from pathlib import Path, PureWindowsPath
 from typing import Any
 
 from library.env import anima_home
 from web.services.model_config_service import ModelConfigFileError, get_model_configs
+
+logger = logging.getLogger(__name__)
 
 MODEL_SUFFIXES = frozenset({".safetensors", ".bin", ".pt", ".pth", ".ckpt", ".gguf"})
 MODEL_PATH_KEYS = ("pretrained_model_name_or_path", "qwen3", "vae")
@@ -177,8 +180,8 @@ def _collect_locate_roots(hint_dir: str | None) -> list[Path]:
                 candidates.append(hint_path)
                 if hint_path.parent != hint_path and not _is_broad_top_dir(hint_path.parent) and hint_path.parent.is_dir():
                     candidates.append(hint_path.parent)
-        except (ValueError, OSError, RuntimeError):
-            pass
+        except (ValueError, OSError, RuntimeError) as exc:
+            logger.debug("Skipping invalid model directory hint (%s)", type(exc).__name__)
     for root in _model_roots():
         if root.is_dir():
             candidates.append(root)

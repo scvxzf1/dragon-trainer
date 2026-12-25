@@ -7,6 +7,7 @@ imported directly without pulling in the legacy facade.
 
 from __future__ import annotations
 
+import logging
 from functools import wraps
 from pathlib import Path
 from typing import Any
@@ -19,6 +20,8 @@ from web.services.config import common as _config_common
 from web.services.config.metadata import (
     HIDDEN_CONFIG_FILES,
 )
+
+logger = logging.getLogger(__name__)
 
 ROOT = Path(__file__).resolve().parents[3]
 CONFIGS_DIR = get_configs_root()
@@ -135,8 +138,8 @@ def list_methods() -> list[str]:
                 name = path.stem
                 if name and name not in found:
                     found.append(name)
-    except OSError:
-        pass
+    except OSError as exc:
+        logger.warning("Failed to scan methods directory (%s)", type(exc).__name__)
     # known only orders; missing files must not appear as ghosts.
     ordered = [name for name in known if name in found]
     extras = [name for name in found if name not in known]

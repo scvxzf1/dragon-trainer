@@ -67,3 +67,37 @@ class QuantizationCapabilitySpec:
     selective_checkpoint_modes: frozenset[str] = frozenset({"off"})
     supports_checkpoint_offload: bool = False
     supports_v100_flash_stability: bool = False
+
+
+@dataclass(frozen=True)
+class VramPlannerCapabilitySpec:
+    """Calibrated memory and speed estimates and planner-specific patch policies."""
+
+    per_block_bf16_gib: float
+    non_block_bf16_gib: float
+    act_base_ckpt_on_gib: float
+    act_extra_ckpt_off_gib: float
+    default_attn_mode: str = "torch"
+    eager_fusion_speedup: float = 1.0
+    jetfire_speedup: float = 1.0
+    swap_step_penalty: float = 0.045
+    edit_act_overhead_gib: float = 0.0
+    # MOSS uses its own Triton switch and always disables generic DiT fusion.
+    planner_forces_eager_fusion_off: bool = False
+    jetfire_prefers_unfused_nonlinear_on_eager: bool = False
+    supports_sm7x_nf4_dir1: bool = False
+    supports_runtime_nf4: bool = False
+    supports_non_bf16_adaptive_fp16_fp32: bool = False
+
+
+@dataclass(frozen=True)
+class AdaptiveRuntimeCapabilitySpec:
+    """Adaptive precision selection and native AMP guard requirements."""
+
+    supported: bool = False
+    auto_fp16_mode: str | None = None
+    # Additional restrictions for FP16/FP32 islands in supported families only.
+    fp16_attention_modes: frozenset[str] = frozenset()
+    supports_native_fp16: bool = False
+    native_guard_policy: str | None = None
+    fp32_buffer_names: frozenset[str] = frozenset()

@@ -8,6 +8,7 @@ fixed here so adding a configured path cannot silently add a new delete target.
 from __future__ import annotations
 
 import hashlib
+import logging
 import os
 from datetime import datetime, timezone
 from pathlib import Path, PureWindowsPath
@@ -25,6 +26,8 @@ from library.env import (
 from web.services import settings_service
 from web.services.data_cleanup_gate import data_cleanup_lease
 from web.services.training.constants import QUEUE_TERMINAL_STATES
+
+logger = logging.getLogger(__name__)
 
 MAX_CLEANUP_ITEMS = 32
 ACTIVE_TRAINING_STATES = frozenset({"running", "preprocessing", "compiling", "stopping"})
@@ -574,8 +577,8 @@ class DataManagementService:
                     # Runtime payloads use the project's display-path convention.
                     path = self._project_root() / path
                 paths.append(path.resolve())
-            except (OSError, RuntimeError, ValueError):
-                pass
+            except (OSError, RuntimeError, ValueError) as exc:
+                logger.debug("Skipping runtime path that failed normalization (%s)", type(exc).__name__)
         return paths
 
     @staticmethod
