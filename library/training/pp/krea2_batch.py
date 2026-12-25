@@ -2,8 +2,13 @@
 
 
 def batch_divisibility_message(batch: int, microbatches: int) -> str | None:
-    if microbatches > 0 and batch % microbatches == 0:
+    if batch > 0 and microbatches > 0 and batch % microbatches == 0:
         return None
+    if batch <= 0:
+        return (
+            f"Train batch size must be a positive integer; got {batch}. "
+            "Two-stage PP requires train_batch_size / dataset batch_size >= 2."
+        )
     message = (
         f"train batch size {batch} is not divisible by "
         f"pipeline_parallel_microbatches={microbatches}; PP v0 freezes the "
