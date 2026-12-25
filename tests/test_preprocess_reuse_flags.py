@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import pytest
 
+from library.models import family_registry
+from scripts.tasks import _common
 from scripts.tasks import preprocess as preprocess_task
 
 
@@ -156,7 +158,7 @@ def test_te_dispatches_to_anima_script_by_default(monkeypatch):
     monkeypatch.setattr(preprocess_task, "_caption_extension_args_for_row", lambda row: [])
     monkeypatch.setattr(preprocess_task, "_diff_output_preservation_args", lambda extra: [])
     monkeypatch.setattr(preprocess_task, "_truthy", lambda v: bool(v))
-    monkeypatch.setattr(preprocess_task, "_model_family", lambda: "anima")
+    monkeypatch.setattr(preprocess_task, "_path_overrides_value", lambda: {})
     monkeypatch.setattr(preprocess_task, "_run_caption_backup", lambda row: None)
 
     row = {"source_image_dir": "image_dataset", "lora_cache_dir": "post_image_dataset/lora"}
@@ -172,5 +174,49 @@ def test_preprocess_model_family_rejects_unknown_value(monkeypatch):
         lambda: {"model_family": "unknown"},
     )
 
-    with pytest.raises(ValueError, match="preprocess model_family"):
+    with pytest.raises(family_registry.ModelFamilyHandlerError, match="preprocess model_family") as exc:
         preprocess_task._model_family()
+    assert isinstance(exc.value.__cause__, ValueError)
+
+
+@pytest.mark.parametrize(
+    "entry", [preprocess_task.cmd_preprocess, preprocess_task.cmd_preprocess_vae]
+)
+@pytest.mark.parametrize("family", ["", "  \t", "unknown"])
+def test_invalid_family_stops_before_dataset_discovery(monkeypatch, entry, family):
+    monkeypatch.setattr(_common, "_path_overrides", lambda: {"model_family": family})
+    monkeypatch.setattr(preprocess_task, "_preprocess_rows", lambda: pytest.fail("unexpected dataset lookup"))
+    monkeypatch.setattr(preprocess_task, "run", lambda cmd: pytest.fail("launch attempted"))
+
+    with pytest.raises(family_registry.ModelFamilyHandlerError, match="preprocess model_family") as exc:
+        entry([])
+    assert repr(family) in str(exc.value)
+    assert isinstance(exc.value.__cause__, ValueError)
+
+
+@pytest.mark.parametrize(
+    ("reuse_key", "vae_count", "te_count"),
+    [("reuse_vae_latents", 0, 1), ("reuse_text_encoder_cache", 1, 0)],
+)
+def test_family_alias_preserves_per_cache_reuse_overrides(monkeypatch, reuse_key, vae_count, te_count):
+    commands = []
+    monkeypatch.setattr(_common, "_path_overrides", lambda: {"model_family": "  KrEa2  "})
+    monkeypatch.setattr("library.config.io.load_path_overrides", lambda: {})
+    monkeypatch.setattr(preprocess_task, "run", commands.append)
+    monkeypatch.setattr(preprocess_task, "_run_caption_backup", lambda row: pytest.fail("unexpected backup"))
+    row = {
+        "source_image_dir": "source",
+        "resized_image_dir": "resized",
+        "lora_cache_dir": "cache",
+        "settings": {"reuse_vae_latents": False, "reuse_text_encoder_cache": False},
+        reuse_key: True,
+    }
+
+    preprocess_task._run_preprocess_vae(row, [])
+    preprocess_task._run_preprocess_te(row, [], backup_captions=False)
+
+    vae, te = commands
+    assert vae[vae.index("--model_family") + 1] == "krea2_raw"
+    assert "scripts.krea2.preprocess_te_cache" in te
+    assert vae.count("--overwrite") == vae_count
+    assert te.count("--overwrite") == te_count
