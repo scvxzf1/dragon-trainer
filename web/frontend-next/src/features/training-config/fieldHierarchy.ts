@@ -1,6 +1,6 @@
 import { normalizeBooleanConfigValue } from "./domain/config-field-types.js";
 import { JETFIRE_FIELD_KEYS } from "./domain/config-field-availability.js";
-import { isJetfireBaseCompute, modelFamilyCapability, modelFamilyOptionSupported, normalizeModelFamily } from "./domain/model-family.js";
+import { isJetfireBaseCompute, modelFamilyCapability, modelFamilyOptionSupported } from "./domain/model-family.js";
 import type { FieldAvailability } from "./fieldCatalog";
 import {
   sameTrainingValue,
@@ -152,37 +152,27 @@ export function isScopeHiddenInApplicable(
 ): boolean {
   const { key, kind } = field;
   if (!sameTrainingValue(draft[key], baseline[key], kind)) return false;
-  const family = normalizeModelFamily(draft.model_family || "anima");
-
   if (key === "precision_preference") return true;
   if (key === "use_custom_down_autograd" && !boolVal(key, draft)) return true;
   if (PIPELINE_TOPOLOGY_KEYS.has(key) && !boolVal("pipeline_parallel", draft)) return true;
+
+  const family = String(draft.model_family || "anima");
+  const capability = modelFamilyCapability(family);
+  const ui = capability?.ui_constraints;
   if (key === "cache_llm_adapter_outputs") {
-    // The catalog's method-adapter flag does not describe LLM output caching.
-    return family !== "anima" && (family !== "moss_image" || !boolVal(key, draft));
+    // Only Anima consumes this cache. MOSS rejects an imported true value.
+    return capability?.name !== "anima" && !(capability?.name === "moss_image" && boolVal(key, draft));
   }
   if (
     key === "v100_flash_stability"
-    && modelFamilyCapability(family)?.ui_constraints?.supports_v100_flash_stability === false
+    && ui?.supports_v100_flash_stability === false
     && strVal(draft[key], "off") === "off"
   ) return true;
-  if (
-    key === "compile_dynamic_seq"
-    && modelFamilyCapability(family)?.ui_constraints?.compile_dynamic_seq === false
-    && !boolVal(key, draft)
-  ) {
-    return true;
-  }
-  if (
-    key === "compile_seq_bands"
-    && modelFamilyCapability(family)?.ui_constraints?.compile_seq_bands === false
-    && !boolVal(key, draft)
-  ) {
-    return true;
+  if (key === "compile_dynamic_seq" || key === "compile_seq_bands") {
+    return ui?.[key] !== true && !boolVal(key, draft);
   }
   if ((key === "krea2_attn_fp16" || key === "nf4_dir1") && !boolVal(key, draft)) {
-    const computeModes = modelFamilyCapability(family)?.ui_constraints?.runtime_base_compute;
-    return Array.isArray(computeModes) ? !computeModes.includes("nf4") : family !== "krea2_raw";
+    return !modelFamilyOptionSupported("base_compute", family, "nf4");
   }
   if (JETFIRE_FIELD_KEYS.has(key) && !modelFamilyOptionSupported("base_compute", family, "w8a8_jetfire")) {
     return true;

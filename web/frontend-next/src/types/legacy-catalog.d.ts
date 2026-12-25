@@ -87,6 +87,7 @@ declare module "*domain/model-family.js" {
   export function isKrea2ModelFamily(value: unknown): boolean;
   export function modelFamilyCapability(value: unknown): import("../api/modelCapabilities").ModelCapability | null;
   export function modelFamilyPipelineCapability(value: unknown): import("../api/modelCapabilities").ModelCapabilityPipelineParallel | null;
+  export function modelFamilySupportsPipelineParallel(value: unknown): boolean;
   export function modelFamilyOptionSupported(
     key: string,
     family: string,

@@ -1,6 +1,6 @@
 import { ChevronDown, ChevronRight, Cpu, RefreshCw } from "lucide-react";
 import { useId, useState } from "react";
-import { isKrea2ModelFamily } from "./domain/model-family.js";
+import { modelFamilyPipelineCapability } from "./domain/model-family.js";
 import type { useTrainingWorkspace } from "./useTrainingWorkspace";
 import { useDistributedCard } from "./useDistributedCard";
 import { DISTRIBUTED_MODES, checkBadge, diagnosisSummary } from "./distributedDiagnosis";
@@ -18,7 +18,7 @@ export function TrainingDistributedCard({ state }: Props) {
   const expanded = manualOpen ?? defaultExpanded;
   const card = useDistributedCard({ state, open: expanded });
   const panelId = useId();
-  const isKrea2 = isKrea2ModelFamily(card.family);
+  const supportsStageSwap = modelFamilyPipelineCapability(card.family)?.supports_stage_block_swap === true;
   const summaryTone = card.issue
     ? "danger"
     : card.diagnosis
@@ -156,13 +156,13 @@ export function TrainingDistributedCard({ state }: Props) {
                 onChange={(event) => card.updatePpNumber("pipeline_parallel_microbatches", event.target.value)}
               />
             </label>
-            <label title={!isKrea2 ? "PP 块交换仅适用于 Krea-2 模型族" : undefined}>
+            <label title={!supportsStageSwap ? "PP 块交换仅适用于 Krea-2 模型族" : undefined}>
               <span>PP 块交换</span>
               <input
                 type="number"
                 min={0}
                 value={card.settings?.pipeline_parallel_blocks_to_swap ?? 0}
-                disabled={card.busy || card.settingsSaving || !isKrea2}
+                disabled={card.busy || card.settingsSaving || !supportsStageSwap}
                 onChange={(event) => card.updatePpNumber("pipeline_parallel_blocks_to_swap", event.target.value)}
               />
             </label>

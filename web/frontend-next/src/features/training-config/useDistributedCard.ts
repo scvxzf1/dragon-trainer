@@ -1,5 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { configFieldAvailability } from "./domain/config-field-availability.js";
+import { modelFamilyCapabilities, normalizeModelFamily } from "./domain/model-family.js";
 import {
   fetchDistributedDiagnosis,
   fetchDistributedSettings,
@@ -23,6 +24,16 @@ type Props = {
   open: boolean;
 };
 
+function unwiredPipelineReason(family: string) {
+  const supported = modelFamilyCapabilities()
+    .filter((item) => item.pipeline_parallel?.runtime_available === true)
+    .map((item) => item.name);
+  const reason = `模型族 ${family} 尚未接入流水线并行`;
+  // A negative wiring diagnosis takes precedence over an advertised runtime.
+  if (!supported.length || supported.includes(normalizeModelFamily(family))) return reason;
+  return `${reason}（仅 ${supported.join(" / ")} 支持）`;
+}
+
 export function useDistributedCard({ state, open }: Props) {
   const guiding = useGuideActive();
   const queryClient = useQueryClient();
@@ -31,6 +42,7 @@ export function useDistributedCard({ state, open }: Props) {
   const draft = state.draft;
   const pipeline = draft.pipeline_parallel === true || draft.pipeline_parallel === "true";
   const mode: DistributedMode = pipeline ? "pp" : normalizeDistributedMode(device.selection.mode);
+  // Sparse legacy drafts hydrate a missing family as "". Match useTrainingWorkspace.
   const family = String(draft.model_family || state.mergedConfig?.model_family || "anima");
 
   const settingsQuery = useQuery({
@@ -72,7 +84,7 @@ export function useDistributedCard({ state, open }: Props) {
 
   const wiredFamilies = diagnosisQuery.data?.wired_families;
   const ppBlockedReason = !ppWiredForFamily(family, wiredFamilies)
-    ? `模型族 ${family} 尚未接入流水线并行（仅 anima / moss_image / krea2_raw 支持）`
+    ? unwiredPipelineReason(family)
     : device.devices.length < 2
       ? "流水线并行至少需要两张 GPU"
       : configFieldAvailability("pipeline_parallel", { values: draft, modelFamily: family }).reason;

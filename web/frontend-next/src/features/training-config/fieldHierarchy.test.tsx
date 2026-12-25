@@ -1,14 +1,133 @@
-import { cleanup, render, screen, within } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { cleanup, render, renderHook, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, it, vi } from "vitest";
 import { partitionClusterFields } from "./fieldHierarchy";
+import { configureModelFamilyCapabilities, FALLBACK_MODEL_FAMILIES } from "./domain/model-family.js";
 import { fieldAvailability, fieldsForConfig, filterTrainingFields, resolveEffectiveTrainingMethod } from "./fieldCatalog";
 import { groupStageFields, stageSummary } from "./stageGroups";
 import { resourceSummary } from "./resourceGroups";
 import { TrainingStageFields } from "./TrainingResourceGroups";
 import { draftFromMerged, type TrainingDraft } from "./trainingForm";
+import { ppWiredForFamily } from "./distributedDiagnosis";
+import { TrainingDistributedCard } from "./TrainingDistributedCard";
+import { useDistributedCard } from "./useDistributedCard";
 
 afterEach(cleanup);
+
+function card(draft: TrainingDraft, mergedConfig: Record<string, unknown> = {}) {
+  type CardState = Parameters<typeof useDistributedCard>[0]["state"];
+  const devices = [{ id: "0", name: "A" }, { id: "1", name: "B" }];
+  const deviceState = {
+    gpuIds: ["0"], devices, selection: { mode: "single", devices: devices.slice(0, 1) }, query: { isFetching: false },
+  };
+  return {
+    open: false,
+    state: { draft, mergedConfig, context: { selectedPreset: "default" }, deviceState } as CardState,
+  };
+}
+
+it("refreshes the PP hint from registered runtimes and resolves sparse drafts like the workspace", () => {
+  const client = new QueryClient();
+  client.setQueryData(["distributed-settings"], {});
+  const sixth = { name: "sixth_image", pipeline_parallel: { runtime_available: true } };
+  try {
+    const { result, rerender } = renderHook(useDistributedCard, {
+      initialProps: card({ model_family: "" }),
+      wrapper: ({ children }) => <QueryClientProvider client={client}>{children}</QueryClientProvider>,
+    });
+    expect(result.current).toMatchObject({ family: "anima", ppAvailable: true });
+    configureModelFamilyCapabilities([...FALLBACK_MODEL_FAMILIES, sixth]);
+    rerender(card({ model_family: "" }, { model_family: "z_image" }));
+    expect(result.current).toMatchObject({
+      family: "z_image", ppAvailable: false,
+      ppBlockedReason: "模型族 z_image 尚未接入流水线并行（仅 anima / krea2_raw / moss_image / sixth_image 支持）",
+    });
+    configureModelFamilyCapabilities([sixth, { name: "other", pipeline_parallel: { runtime_available: "true" } }]);
+    rerender(card({ model_family: "unknown" }, { model_family: "anima" }));
+    expect(result.current.ppBlockedReason).toBe("模型族 unknown 尚未接入流水线并行（仅 sixth_image 支持）");
+    configureModelFamilyCapabilities([{ name: "other" }]);
+    rerender(card({ model_family: "unknown" }));
+    expect(result.current.ppBlockedReason).toBe("模型族 unknown 尚未接入流水线并行");
+  } finally {
+    configureModelFamilyCapabilities(FALLBACK_MODEL_FAMILIES);
+    client.clear();
+  }
+});
+
+it("uses the live PP catalog without a diagnosis and keeps imported swap counts when support changes", () => {
+  const client = new QueryClient();
+  client.setQueryData(["distributed-settings"], { pipeline_parallel_blocks_to_swap: 4 });
+  const pipeline = { configurable: true, runtime_available: true, supports_stage_block_swap: true };
+  const sixth = { name: "sixth_image", aliases: ["sixth_alias"], pipeline_parallel: pipeline };
+  const family = " SIXTH-ALIAS ";
+  const editor = (model_family: string) => (
+    <QueryClientProvider client={client}>
+      <TrainingDistributedCard state={card({ model_family, pipeline_parallel: true, pipeline_parallel_blocks_to_swap: 7 }).state} />
+    </QueryClientProvider>
+  );
+  try {
+    configureModelFamilyCapabilities([...FALLBACK_MODEL_FAMILIES, sixth]);
+    expect(ppWiredForFamily(family, [])).toBe(true);
+    expect(ppWiredForFamily(family, [{
+      family: sixth.name, display_name: "Sixth", wired: false, runtime_backend: null, stages: [2], schedules: ["1f1b"],
+    }])).toBe(false);
+    const view = render(editor(family));
+    const swap = () => screen.getByRole("spinbutton", { name: "PP 块交换" });
+    expect(screen.getByRole("button", { name: /流水线并行/ })).toBeEnabled();
+    expect(swap()).toBeEnabled();
+    expect(swap()).toHaveValue(7);
+
+    configureModelFamilyCapabilities([
+      { ...sixth, pipeline_parallel: { ...pipeline, supports_stage_block_swap: false } },
+      { name: "krea2_raw", pipeline_parallel: { ...pipeline, runtime_available: false, supports_stage_block_swap: false } },
+      { name: "other", pipeline_parallel: { ...pipeline, configurable: false } },
+    ]);
+    expect(ppWiredForFamily("krea2_raw")).toBe(false);
+    expect(ppWiredForFamily("other")).toBe(false);
+    expect(ppWiredForFamily("anima")).toBe(false);
+    for (const name of [family, "krea2_raw", "unknown"]) {
+      view.rerender(editor(name));
+      expect(swap()).toBeDisabled();
+      expect(swap()).toHaveValue(7);
+      expect(swap().closest("label")).toHaveAttribute("title", "PP 块交换仅适用于 Krea-2 模型族");
+    }
+  } finally {
+    configureModelFamilyCapabilities(FALLBACK_MODEL_FAMILIES);
+    client.clear();
+  }
+});
+
+it("requires declared NF4 and compile capabilities in applicable view, preserving corrections", () => {
+  const sixth = {
+    name: "sixth_image", aliases: ["sixth_alias"],
+    ui_constraints: {
+      runtime_base_compute: ["bf16", "nf4"], compile_dynamic_seq: true, compile_seq_bands: false,
+      supports_quantized_text_cache: true,
+    },
+  };
+  const defaults = {
+    nf4_dir1: false, krea2_attn_fp16: false, compile_dynamic_seq: false, compile_seq_bands: false,
+    cache_llm_adapter_outputs: true,
+  };
+  const fields = fieldsForConfig(defaults).filter(({ key }) => Object.hasOwn(defaults, key));
+  const applicable = (model_family: string, overrides: TrainingDraft = {}) => {
+    const draft = { model_family, ...defaults, ...overrides };
+    return filterTrainingFields(fields, draft, draft, "", "applicable", "lora").map(({ key }) => key).sort();
+  };
+  try {
+    configureModelFamilyCapabilities([...FALLBACK_MODEL_FAMILIES, sixth]);
+    expect(applicable(" SIXTH-ALIAS ")).toEqual(["compile_dynamic_seq", "krea2_attn_fp16", "nf4_dir1"]);
+    expect(applicable("unknown")).toEqual([]);
+    expect(applicable("unknown", { nf4_dir1: true, compile_seq_bands: true })).toEqual(["compile_seq_bands", "nf4_dir1"]);
+    configureModelFamilyCapabilities([{ name: "krea2_raw" }]);
+    expect(applicable("krea2_raw")).toEqual([]);
+    expect(applicable("anima")).toEqual([]);
+    expect(applicable("moss_image")).toEqual([]);
+  } finally {
+    configureModelFamilyCapabilities(FALLBACK_MODEL_FAMILIES);
+  }
+});
 
 it("keeps edited Qwen sample swap counts visible when preview returns to inherit", () => {
   const fields = fieldsForConfig({}).filter(({ key }) => ["qwen_sample_swap_mode", "qwen_sample_blocks_to_swap"].includes(key));
