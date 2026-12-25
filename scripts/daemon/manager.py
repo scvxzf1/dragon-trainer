@@ -16,6 +16,7 @@ from __future__ import annotations
 import logging
 import os
 import queue
+import subprocess
 import threading
 import time
 from typing import Optional
@@ -288,8 +289,13 @@ class JobManager:
         if popen is not None:
             try:
                 popen.wait(timeout=5)
-            except Exception:  # noqa: BLE001
-                pass
+            except subprocess.TimeoutExpired as exc:
+                logger.warning(
+                    "Job process did not exit within 5s after stop or completion (%s)",
+                    type(exc).__name__,
+                )
+            except OSError as exc:
+                logger.warning("Failed to reap job process (%s)", type(exc).__name__)
         self._popens.pop(job.id, None)
         self._finalize_from_exit(job, popen)
 

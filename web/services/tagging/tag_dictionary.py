@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import os
 import sqlite3
 import threading
@@ -19,7 +20,9 @@ import aiohttp
 from library.env import anima_home
 from web.services.atomic_io import atomic_write_text
 
-from .download_jobs import _PublicOnlyResolver
+from .download_jobs import _log_download_task_failure, _PublicOnlyResolver
+
+logger = logging.getLogger(__name__)
 
 SOURCE_NAME = "ffdkj/Danbooru Tag Chinese-English Translation Table"
 SOURCE_COMMIT = "bc2953723a76e1841e9564297c6812723223ecb0"
@@ -331,10 +334,7 @@ class TagDictionaryService:
                 job.state = "canceled"
                 job.finished_at = time.time()
                 break
-        try:
-            task.exception()
-        except (asyncio.CancelledError, Exception):
-            pass
+        _log_download_task_failure(task, logger)
 
     @staticmethod
     def _check_cancel(job: _DownloadJob) -> None:

@@ -12,11 +12,14 @@ queue if neither is available (e.g. CPU-only CI).
 
 from __future__ import annotations
 
+import logging
 import shutil
 import subprocess
 from typing import Optional
 
-from library.runtime.proc import no_window_kwargs
+from library.runtime.proc import no_window_kwargs  # guard-ok: daemon module
+
+logger = logging.getLogger("anima.daemon")
 
 
 def gpu_pids() -> Optional[set[int]]:
@@ -70,8 +73,8 @@ def _gpu_mem_nvml() -> Optional[tuple[int, int]]:
     finally:
         try:
             pynvml.nvmlShutdown()
-        except Exception:
-            pass
+        except Exception as exc:  # noqa: BLE001 - preserve the probe outcome during cleanup
+            logger.debug("nvmlShutdown failed after memory probe (%s)", type(exc).__name__)
 
 
 def _gpu_mem_smi() -> Optional[tuple[int, int]]:
@@ -131,8 +134,8 @@ def _gpu_pids_nvml() -> Optional[set[int]]:
     finally:
         try:
             pynvml.nvmlShutdown()
-        except Exception:
-            pass
+        except Exception as exc:  # noqa: BLE001 - preserve the probe outcome during cleanup
+            logger.debug("nvmlShutdown failed after PID probe (%s)", type(exc).__name__)
 
 
 def _gpu_pids_smi() -> Optional[set[int]]:
