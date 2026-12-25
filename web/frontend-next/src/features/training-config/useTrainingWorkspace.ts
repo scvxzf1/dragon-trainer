@@ -34,7 +34,7 @@ import {
 import {
   draftFromMerged,
   importedTrainingPath,
-  rawConfigOwnKeys,
+  inspectRawConfigOwnKeys,
   trainingPatchValues,
   sameTrainingValue,
   restoreKnownFormDefaults,
@@ -184,7 +184,16 @@ export function useTrainingWorkspace() {
     Boolean(context.selectedFileId && !context.selectedFileAvailable) ||
     (!context.listsPending &&
       !context.presets.includes(context.selectedPreset));
-  const ownKeys = useMemo(() => rawConfigOwnKeys(snapshot?.raw.content || ""), [snapshot]);
+  const rawConfigOwnership = useMemo(
+    () => inspectRawConfigOwnKeys(snapshot?.raw.content || ""),
+    [snapshot],
+  );
+  const ownKeys = useMemo(
+    () => rawConfigOwnership.status === "parse-error"
+      ? new Set(fields.map((field) => field.key))
+      : rawConfigOwnership.keys,
+    [fields, rawConfigOwnership],
+  );
   useUnsavedChangesGuard(
     dirty || Boolean(rawMode) || promptsOpen || saveAsOpen,
     UNSAVED_MESSAGE,
@@ -622,6 +631,7 @@ export function useTrainingWorkspace() {
     changes,
     dirty,
     ownKeys,
+    rawConfigOwnership,
     preview,
     save,
     saveConflict,
