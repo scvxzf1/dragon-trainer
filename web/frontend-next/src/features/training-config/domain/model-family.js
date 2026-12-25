@@ -59,6 +59,10 @@ export function normalizeModelFamily(value) {
     return canonicalByAlias.get(normalized) || normalized;
 }
 
+export function modelFamilyCapabilities() {
+    return [...capabilityByFamily.values()];
+}
+
 export function modelFamilyCapability(value) {
     return capabilityByFamily.get(normalizeModelFamily(value)) || null;
 }

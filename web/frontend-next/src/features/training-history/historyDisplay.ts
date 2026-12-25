@@ -1,5 +1,6 @@
 import type { HistoryTaskSummary } from "./api";
 import { historyConfigKey, historyConfigLabel } from "./historyOrder";
+import { modelFamilyCapability, normalizeModelFamily } from "../training-config/domain/model-family.js";
 
 export function formatHistoryConfigDisplay(raw: string) {
   const path = raw.replace(/^(source|legacy|task):/, "").replaceAll("\\", "/");
@@ -9,18 +10,18 @@ export function formatHistoryConfigDisplay(raw: string) {
 export const historyStateFilterLabel = (state: string) => ({ idle: "完成", running: "运行中", error: "异常", interrupted: "已中断" })[state] ?? state;
 export const historyArchivedFilterLabel = (value: string) => ({ active: "未归档", archived: "已归档", all: "全部" })[value] ?? value;
 
-const MODEL_FAMILY_SHORT_LABELS: Record<string, string> = {
-  anima: "Anima",
-  krea2_raw: "Krea-2",
-  z_image: "Z-Image",
-  qwen_image_2_1: "Qwen 2.1",
-  moss_image: "MOSS",
-};
+function legacyModelFamilyShortLabel(displayName: string): string {
+  if (displayName === "Qwen Image 2.1") return "Qwen 2.1";
+  if (displayName === "MOSS-Image") return "MOSS";
+  return displayName;
+}
 
 export function formatModelFamilyBadge(family: string | undefined | null): string {
-  const key = String(family || "").trim();
+  const key = normalizeModelFamily(family);
   if (!key) return "";
-  return MODEL_FAMILY_SHORT_LABELS[key] ?? key;
+  const capability = modelFamilyCapability(key);
+  const displayName = String(capability?.display_name || "").trim();
+  return displayName ? legacyModelFamilyShortLabel(displayName) : key;
 }
 
 export function formatCompactHistoryTime(value: unknown): string {

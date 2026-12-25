@@ -80,6 +80,7 @@ declare module "*domain/model-family.js" {
     aliases: string[];
   }[];
   export function configureModelFamilyCapabilities(payload: unknown): unknown[];
+  export function modelFamilyCapabilities(): import("../api/modelCapabilities").ModelCapability[];
   export function normalizeModelFamily(value: unknown): string;
   export function isFp8BaseCompute(value: unknown): boolean;
   export function isJetfireBaseCompute(value: unknown): boolean;
