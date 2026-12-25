@@ -121,7 +121,13 @@ def pipeline_parallel_enabled(config: Mapping[str, Any] | object) -> bool:
 def family_runtime_backend(config: Mapping[str, Any] | object) -> tuple[str, str | None]:
     """``(canonical family, runtime_backend)`` for this config."""
 
-    family = str(_get(config, "model_family", "anima") or "anima")
+    # The training CLI uses None for an omitted --model_family.
+    raw_family = _get(config, "model_family")
+    family = "anima" if raw_family is None else str(raw_family)
+    if not family.strip():
+        raise PipelineParallelError(
+            CODE_CONFIG_INVALID, "pipeline_parallel model_family must not be empty"
+        )
     try:
         canonical = normalize_registered_family(
             family,
@@ -154,9 +160,9 @@ def require_pipeline_runtime(
     holds in *this* environment (``torch.distributed.pipelining`` importable).
     """
 
+    _, backend = family_runtime_backend(config)
     validate_family_config(config, world_size=world_size)
     runtime = _runtime_config(config)
-    _, backend = family_runtime_backend(config)
     if backend != PIPELINE_PARALLEL_RUNTIME_BACKEND_1F1B:
         raise PipelineParallelError(
             CODE_RUNTIME_UNAVAILABLE,
