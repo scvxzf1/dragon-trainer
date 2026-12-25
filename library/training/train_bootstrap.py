@@ -105,6 +105,12 @@ def decode_deferred_samples_safely(
         logger.error(f"Failed to decode deferred sample images during cleanup: {exc}")
 
 
+def _warn_sample_prompts_import(symbol: str, exc: ImportError) -> None:
+    # A missing export can append the local module path to the import error.
+    reason = str(exc).removesuffix(f" ({exc.path})")
+    logger.warning("Could not import library.env.%s for sample_prompts: %s", symbol, reason)
+
+
 def resolve_sample_prompts_path(value: str | None) -> str | None:
     """Resolve a sample_prompts path against cwd, configs root, or project root.
 
@@ -126,27 +132,40 @@ def resolve_sample_prompts_path(value: str | None) -> str | None:
     if normalized == "configs" or normalized.startswith("configs/"):
         try:
             from library.env import get_configs_root
-        except Exception:  # noqa: BLE001 - best-effort path resolve
-            get_configs_root = None  # type: ignore[assignment]
-        if get_configs_root is not None:
+        except ImportError as exc:
+            _warn_sample_prompts_import("get_configs_root", exc)
+        else:
             rel = "" if normalized == "configs" else normalized[len("configs/") :]
             candidate = get_configs_root() / rel
             try:
                 if candidate.is_file():
                     return str(candidate)
-            except OSError:
+            except (FileNotFoundError, NotADirectoryError):
                 pass
+            except OSError as exc:
+                logger.warning(
+                    "Could not check sample_prompts under configs root (%s): %s",
+                    type(exc).__name__,
+                    exc.strerror or exc,
+                )
 
     try:
         from library.env import project_root
-    except Exception:  # noqa: BLE001 - best-effort path resolve
+    except ImportError as exc:
+        _warn_sample_prompts_import("project_root", exc)
         return None
     try:
         candidate = project_root() / raw
         if candidate.is_file():
             return str(candidate)
-    except OSError:
+    except (FileNotFoundError, NotADirectoryError):
         return None
+    except OSError as exc:
+        logger.warning(
+            "Could not check sample_prompts under project root (%s): %s",
+            type(exc).__name__,
+            exc.strerror or exc,
+        )
     return None
 
 
