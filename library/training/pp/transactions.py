@@ -28,18 +28,25 @@ scaler itself, so the policy is not re-implemented from scratch.
 
 from __future__ import annotations
 
+import logging
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
-from typing import Any, Iterable, Sequence
+from typing import Any
 
 import torch
 import torch.distributed as dist
 from torch import Tensor
+
+from library.training.scaler_ownership import is_bulk_op_compatibility_error
 
 from .errors import (
     CODE_GRAD_SCALER_MISSING,
     CODE_SCALER_DECISION_ASYMMETRY,
     PipelineParallelError,
 )
+
+logger = logging.getLogger(__name__)
+_warned_foreach_fallbacks: set[str] = set()
 
 
 def _distributed() -> bool:
@@ -54,6 +61,27 @@ def _all_reduce_sum(value: int, *, group: Any = None) -> int:
     return int(tensor.item())
 
 
+def _warn_foreach_fallback(op: str, reason: str) -> None:
+    if op in _warned_foreach_fallbacks:
+        return
+    _warned_foreach_fallbacks.add(op)
+    logger.warning(
+        "PP %s falling back to per-tensor operations: %s", op, reason.partition("\n")[0]
+    )
+
+
+def _gradient_foreach(op: str, grads: list[Tensor]) -> Callable | None:
+    foreach = getattr(torch, op, None)
+    if foreach is None:
+        _warn_foreach_fallback(op, "operator unavailable")
+        return None
+    dtype, device = grads[0].dtype, grads[0].device
+    if any(g.dtype != dtype or g.device != device for g in grads):
+        _warn_foreach_fallback(op, "mixed gradient dtypes or devices")
+        return None
+    return foreach
+
+
 def gradients_have_nonfinite(gradients: Iterable[Tensor | None]) -> bool:
     """Whether any gradient holds inf/NaN, in as few device syncs as possible.
 
@@ -65,13 +93,17 @@ def gradients_have_nonfinite(gradients: Iterable[Tensor | None]) -> bool:
     grads = [grad for grad in gradients if grad is not None]
     if not grads:
         return False
-    foreach_norm = getattr(torch, "_foreach_norm", None)
+    foreach_norm = _gradient_foreach("_foreach_norm", grads)
     if foreach_norm is not None:
         try:
             norms = foreach_norm(grads, 2.0, dtype=torch.float32)
-        except (RuntimeError, TypeError):  # pragma: no cover - backend dependent
-            norms = None
-        if norms is not None:
+        except (RuntimeError, TypeError) as exc:
+            # Reject even compatibility messages that mention CUDA or OOM.
+            message = str(exc).lower()
+            if "cuda" in message or "oom" in message or not is_bulk_op_compatibility_error(exc):
+                raise
+            _warn_foreach_fallback("_foreach_norm", f"{type(exc).__name__}: {exc}")
+        else:
             stacked = torch.stack([norm.detach() for norm in norms])
             return not bool(torch.isfinite(stacked).all().item())
     return any(not bool(torch.isfinite(grad.detach()).all().item()) for grad in grads)
@@ -88,13 +120,12 @@ def divide_gradients(gradients: Iterable[Tensor | None], scale: float) -> None:
     present = [grad for grad in gradients if grad is not None]
     if not present:
         return
-    foreach_mul = getattr(torch, "_foreach_mul_", None)
+    foreach_mul = _gradient_foreach("_foreach_mul_", present)
     if foreach_mul is not None:
-        try:
-            foreach_mul(present, 1.0 / float(scale))
-            return
-        except (RuntimeError, TypeError):
-            pass
+        # A failing in-place kernel may already have unscaled some gradients.
+        # Never retry after dispatch, even for a compatibility error.
+        foreach_mul(present, 1.0 / float(scale))
+        return
     for grad in present:
         grad.div_(scale)
 
