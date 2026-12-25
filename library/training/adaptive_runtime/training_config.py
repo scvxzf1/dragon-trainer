@@ -98,11 +98,21 @@ def configuration_errors(config, *, world_size=1):
                 "base_compute": "bf16",
                 "network_module": "networks.lora_anima", "lora_adapter_kind": "lora",
                 "network_train_unet_only": True, "gradient_checkpointing": True,
-                "selective_checkpoint": "off", "block_swap_transfer_dtype": "bf16",
-                "max_data_loader_n_workers": 0}
+                "selective_checkpoint": "off", "block_swap_transfer_dtype": "bf16"}
     for name, value in required.items():
         if get(name, value) != value:
             errors.append(f"FP16/FP32 training requires {name}={value!r}")
+    workers = get("max_data_loader_n_workers", 0)
+    if type(workers) is not int or workers < 0:
+        errors.append("max_data_loader_n_workers must be a nonnegative integer")
+    elif workers > 0:
+        # Retry/resume cannot restore worker-local RNG or prefetched batches.
+        # The supervisor clears adaptive_oom_retry in children. checkpointing_epochs can auto-resume.
+        for key in ("adaptive_oom_retry_resume", "adaptive_oom_retry", "_adaptive_training_worker",
+                    "resume", "checkpointing_epochs"):
+            if get(key):
+                errors.append(f"FP16/FP32 training with {key} requires max_data_loader_n_workers=0")
+                break
     swap_active = int(get("blocks_to_swap", 0) or 0) > 0 or bool(get("adaptive_oom_retry", False))
     if swap_active and get("block_swap_restore_mode", "foreach") != "foreach":
         errors.append("FP16/FP32 training requires block_swap_restore_mode='foreach'")
