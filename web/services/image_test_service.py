@@ -9,13 +9,13 @@ import asyncio
 from collections import deque
 from contextlib import suppress
 from datetime import datetime
-import math
+import math as math
 import os
 from pathlib import Path
 import stat as stat_module
 import time
 from typing import Any
-from urllib.parse import quote, unquote, urlparse
+from urllib.parse import quote, unquote as unquote, urlparse as urlparse
 
 from aiohttp import web
 
@@ -36,6 +36,21 @@ from web.services import config_service, settings_service
 from web.services import path_safety
 from web.services.image_listing import select_recent_files
 from web.services.image_size import probe_image_size
+from web.services.image_test_options import (
+    _build_selective_lora_argv,
+    _is_image_test_weight_file_name_only,
+    _normalize_attention_mode,
+    _normalize_bool,
+    _normalize_choice,
+    _normalize_float,
+    _normalize_image_test_gpu_selection,
+    _normalize_image_test_weight_value,
+    _normalize_optional_int,
+    _normalize_positive_int,
+    _parse_image_test_references,
+    _request_summary,
+    _validate_sampling_options,
+)
 from web.services.preview_service import DEFAULT_INFERENCE_DIR
 from web.services.data_cleanup_gate import guard_data_launch
 from web.services.gpu_arbiter import get_gpu_arbiter, resolve_env_gpu_indices
@@ -321,21 +336,7 @@ def _normalize_image_test_request(
     lora_multiplier = _normalize_float(payload.get("lora_multiplier"), default=1.0, label="LoRA 强度")
     runtime_dtype = _normalize_runtime_dtype(payload.get("runtime_dtype"), cfg)
     text_encoder_dtype = _normalize_text_encoder_dtype(payload.get("text_encoder_dtype"))
-    if sampler not in family_spec.supported_inference_samplers:
-        supported = ", ".join(
-            "Euler" if value == "euler" else value
-            for value in sorted(family_spec.supported_inference_samplers)
-        )
-        raise ValueError(
-            f"{family_spec.display_name} 推理不支持采样器 {sampler!r}；"
-            f"当前仅支持 {supported}"
-        )
-    if family_spec.automatic_flow_shift and not math.isclose(
-        flow_shift, family_spec.image_test_flow_shift_default, rel_tol=0.0, abs_tol=1e-9
-    ):
-        raise ValueError(
-            f"{family_spec.display_name} 使用自动 mu shift；请勿设置 Anima Flow Shift"
-        )
+    _validate_sampling_options(family_spec, sampler, flow_shift)
     weight_path_raw = str(payload.get("weight_path") or "").strip()
     family_options = _normalize_image_test_family_options(
         payload,
@@ -346,26 +347,7 @@ def _normalize_image_test_request(
         width=width,
         height=height,
     )
-    if attn_mode not in family_spec.supported_attention_modes:
-        raise ValueError(
-            f"{family_spec.display_name} 注意力后端不支持 {attn_mode!r}"
-        )
-    if family_spec.sdpa_aliases_to_torch and attn_mode == "sdpa":
-        attn_mode = "torch"
-    if (
-        attn_mode == "flash"
-        and family_spec.flash_runtime_dtypes is not None
-        and runtime_dtype not in family_spec.flash_runtime_dtypes
-    ):
-        dtype_order = ("fp16", "bf16")
-        supported_dtypes = " 或 ".join(
-            [value for value in dtype_order if value in family_spec.flash_runtime_dtypes]
-            + sorted(family_spec.flash_runtime_dtypes - set(dtype_order))
-        )
-        raise ValueError(
-            f"{family_spec.display_name} FlashAttention 仅支持 "
-            f"{supported_dtypes} 推理精度"
-        )
+    attn_mode = _normalize_attention_mode(family_spec, attn_mode, runtime_dtype)
     device, gpu_index, gpu_label = _normalize_image_test_gpu_selection(
         payload.get("gpu_index"),
         available_gpus=available_gpus,
@@ -481,21 +463,6 @@ def _normalize_image_test_family_options(
             height=height,
         )
     return {}
-
-
-def _parse_image_test_references(payload: dict[str, Any]) -> list[str]:
-    reference = payload.get("reference_image")
-    if reference is not None and not isinstance(reference, str):
-        raise ValueError("reference_image 须为参考图路径字符串")
-    reference = (reference or "").strip()
-    references = payload.get("reference_images", [])
-    if reference and references:
-        raise ValueError("reference_image 与 reference_images 不能同时设置")
-    if not isinstance(references, list) or any(
-        not isinstance(path, str) or not path.strip() for path in references
-    ):
-        raise ValueError("reference_images 须为参考图路径列表，且每项为非空字符串")
-    return [reference] if reference else references
 
 
 def _normalize_qwen_image_test_options(
@@ -669,36 +636,6 @@ def _image_test_global_model_settings() -> dict[str, Any]:
     return payload
 
 
-def _normalize_image_test_gpu_selection(
-    value: Any,
-    *,
-    available_gpus: list[dict[str, Any]] | None = None,
-) -> tuple[str | None, int | None, str]:
-    raw = "" if value is None else str(value).strip().lower()
-    if not raw or raw in {"auto", "default"}:
-        return None, None, "自动"
-    try:
-        index = int(raw)
-    except ValueError as exc:
-        raise ValueError("GPU 选择不合法") from exc
-    if index < 0:
-        raise ValueError("GPU 选择不合法")
-    matched = None
-    if available_gpus is not None:
-        matched = next(
-            (
-                item
-                for item in available_gpus
-                if int(item.get("index", -1)) == index
-            ),
-            None,
-        )
-        if matched is None:
-            raise ValueError(f"当前未检测到 GPU {index}")
-    label = str((matched or {}).get("label") or f"GPU {index}")
-    return "cuda", index, label
-
-
 def _resolve_image_test_weight_path(
     value: str,
     *,
@@ -767,22 +704,6 @@ def _image_test_weight_allowlist(
         seen.add(key)
         out.append(Path(key))
     return out
-
-
-def _normalize_image_test_weight_value(value: str) -> str:
-    clean = str(value or "").strip().strip('"').strip("'").strip()
-    if clean.startswith("file://"):
-        parsed = urlparse(clean)
-        clean = unquote(parsed.path or "")
-        if clean.startswith("/") and len(clean) >= 4 and clean[2] == ":":
-            clean = clean[1:]
-    else:
-        clean = unquote(clean)
-    return clean.replace("\\", "/").strip()
-
-
-def _is_image_test_weight_file_name_only(path: Path) -> bool:
-    return not path.is_absolute() and len(path.parts) == 1
 
 
 def _resolve_image_test_weight_by_name(
@@ -995,43 +916,6 @@ def _build_generation_command(request: dict[str, Any]) -> list[str]:
     ]
 
 
-def _request_summary(request: dict[str, Any]) -> dict[str, Any]:
-    return {
-        "prompt": request["prompt"],
-        "negative_prompt": request["negative_prompt"],
-        "width": request["width"],
-        "height": request["height"],
-        "infer_steps": request["infer_steps"],
-        "guidance_scale": request["guidance_scale"],
-        "flow_shift": request["flow_shift"],
-        "sampler": request["sampler"],
-        "attn_mode": request["attn_mode"],
-        "model_family": request["model_family"],
-        "runtime_dtype": request["runtime_dtype"],
-        "text_encoder_dtype": request["text_encoder_dtype"],
-        "device": request["device"],
-        "gpu_index": request["gpu_index"],
-        "gpu_label": request["gpu_label"],
-        "seed": request["seed"],
-        "weight_path": request["weight_path"],
-        "lora_multiplier": request["lora_multiplier"],
-        "anima_selective_lora": request["anima_selective_lora"],
-        "anima_selective_preset": request["anima_selective_preset"],
-        "anima_selective_strength": request["anima_selective_strength"],
-        "anima_selective_blocks": request["anima_selective_blocks"],
-        "anima_selective_block_count": len(request["anima_selective_blocks"]),
-        "anima_selective_block_strengths": {
-            block: request["anima_selective_block_strengths"].get(block, 0.0)
-            for block in request["anima_selective_blocks"]
-        },
-        **{
-            key: request[key]
-            for key in ("qwen_image_2_1_task", "reference_images", "moss_te_quantization")
-            if key in request
-        },
-    }
-
-
 def _normalize_runtime_dtype(value: Any, cfg: dict[str, Any]) -> str:
     raw = str(value or "").strip()
     if raw:
@@ -1047,73 +931,6 @@ def _normalize_text_encoder_dtype(value: Any) -> str:
     if not raw:
         return normalize_text_encoder_dtype("same")
     return _normalize_choice(raw, ALLOWED_TEXT_ENCODER_DTYPES, "文本编码器精度")
-
-
-def _normalize_bool(value: Any) -> bool:
-    if isinstance(value, bool):
-        return value
-    return str(value or "").strip().lower() in {"1", "true", "yes", "on"}
-
-
-def _build_selective_lora_argv(request: dict[str, Any]) -> list[str]:
-    if not request.get("anima_selective_lora"):
-        return []
-    argv = [
-        "--anima_selective_lora",
-        "--anima_selective_preset",
-        str(request["anima_selective_preset"]),
-    ]
-    if float(request.get("anima_selective_strength", 1.0) or 1.0) != 1.0:
-        argv.extend([
-            "--anima_selective_strength",
-            str(request["anima_selective_strength"]),
-        ])
-    argv.append("--anima_selective_block_strengths")
-    argv.extend(
-        f"{block}={request['anima_selective_block_strengths'].get(block, 0.0):.2f}"
-        for block in request.get("anima_selective_block_strengths", {})
-    )
-    return argv
-
-
-def _normalize_choice(value: Any, allowed: set[str], label: str) -> str:
-    normalized = str(value or "").strip().lower()
-    if normalized not in allowed:
-        raise ValueError(f"{label} 不支持: {value}")
-    return normalized
-
-
-def _normalize_positive_int(value: Any, *, default: int, label: str) -> int:
-    raw = "" if value is None else str(value).strip()
-    if not raw:
-        return default
-    try:
-        parsed = int(raw)
-    except ValueError as exc:
-        raise ValueError(f"{label} 必须是整数") from exc
-    if parsed <= 0:
-        raise ValueError(f"{label} 必须大于 0")
-    return parsed
-
-
-def _normalize_optional_int(value: Any) -> int | None:
-    raw = "" if value is None else str(value).strip()
-    if not raw:
-        return None
-    try:
-        return int(raw)
-    except ValueError as exc:
-        raise ValueError("随机种子必须是整数") from exc
-
-
-def _normalize_float(value: Any, *, default: float, label: str) -> float:
-    raw = "" if value is None else str(value).strip()
-    if not raw:
-        return default
-    try:
-        return float(raw)
-    except ValueError as exc:
-        raise ValueError(f"{label} 必须是数字") from exc
 
 
 def _resolve_save_dir(value: str) -> Path:
