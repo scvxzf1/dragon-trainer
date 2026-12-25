@@ -61,6 +61,7 @@
 
 - `tasks.py` / `scripts/tasks/` / `scripts/experimental_tasks/`：CLI 任务注册表与实现。
 - `train.py` / `library/training/`：统一训练入口与编排（bootstrap、loop、compat_matrix、optimizer、checkpoint、loss、adaptive_runtime、multigpu）。
+- `library/training/compat_matrix.py` 保留 `check_training_compat()` 统一入口；`library/training/compat/` 分管降级策略（`policy.py`）、量化与能量均衡（`quant_checks.py`）、内层 FP16（`fp16_inner.py`）、Qwen Image 2.1（`qwen_contract.py`）及 Krea-2 / Z-Image（`family_contracts.py`）契约。
 - `library/training/pp/`：多模型共享双卡 1F1B 流水线并行（PP v0）runtime、门禁（`gate.py`）、族适配器与分 rank checkpoint。
 - `inference.py` / `library/inference/`：独立推理入口、采样、adapter 加载、Spectrum、DCW、SMC-CFG、DirectEdit。
 - `library/models/family_registry.py`：**单一模型族事实源**（当前注册 5 族：`anima`、`krea2_raw`、`z_image`、`qwen_image_2_1`、`moss_image`），完整边界以 [`docs/multi_model_support.md`](docs/multi_model_support.md) 为准：
@@ -73,6 +74,7 @@
 - `library/preprocess/` & `preprocess/`：resize、VAE/TE/PE sidecar 缓存与打标预处理。
 - `networks/`：LoRA 三轴路由家族、`plugins/`（LoHa/LoKr/VeRA/GLoRA）与 `methods/`（IP-Adapter/EasyControl/Soft Tokens/BYG 等）；修改前必读 [`networks/CLAUDE.md`](networks/CLAUDE.md)。
 - `web/`：aiohttp 后端（`routes/`、`services/`）与 `frontend-next/` React/Vite 工作台（构建发布至 `web/static/dragon-next/`）。
+- `web/services/config/preflight.py` 编排训练预检，调用 `web/services/config/component_preflight.py::run_model_component_preflight` 按族检查 DiT、文本编码器与 VAE；新增模型族须补齐 `MODEL_COMPONENT_PREFLIGHT_SPECS`。
 - `custom_nodes/`：ComfyUI 节点（`_vendor/` 由 `python tasks.py vendor-sync` 从 live 源码生成）。
 - `configs/`、`tests/`、`bench/`、`docs/`、`_archive/docs/`：配置、测试、基准实验、活跃文档树与历史归档。
 
@@ -137,6 +139,7 @@
 ## 完成前检查
 
 - `git diff --check` 对本次修改路径干净，未误碰任何用户数据目录。
+- 模型族能力目录 `model_family_capability_catalog()` 变更后，用 `python scripts/generate_model_family_snapshot.py` 重新生成前端离线快照，运行 `python scripts/generate_model_family_snapshot.py --check` 校验一致性。禁止手改 `model-family-snapshot.generated.js`。
 - 用户可见命令、配置 schema、WebUI 表单/帮助与单一文档事实源保持同步，无悬空死链。
 - 涉及 live `library/` 或 `networks/` 且影响 ComfyUI 节点时，执行或说明 `python tasks.py vendor-sync`。
 - 最终回复用简短中文说明改了什么、实际验证了什么，明确区分“实现完成”与“待验收项”。

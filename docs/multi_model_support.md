@@ -2,7 +2,7 @@
 
 状态：稳定架构说明
 适用版本：当前 `dev` / `main` 工作树
-相关代码：`library/models/family_registry.py`、`library/training/compat_matrix.py`、`library/training/moss_compat.py`、`library/training/pp/`、`library/models/<family>/`
+相关代码：`library/models/family_registry.py`、`library/models/capability_specs.py`、`library/models/family_plugins.py`、`library/training/compat_matrix.py`、`library/training/compat/`、`library/training/moss_compat.py`、`library/training/pp/`、`library/models/<family>/`
 
 本文是仓库多模型能力边界、跨族隔离契约与耦合现状的**唯一文档事实源**。其他文档（`AGENTS.md`、根 `README.md`、各功能与配置页）仅作摘要引用；若发生冲突，以实时源码（`MODEL_FAMILY_REGISTRY` 与兼容门禁）及本文为准。
 
@@ -22,7 +22,24 @@
 - 独立 CLI 推理的 `single` 与 `batch`（`--mode batch --from_file`）已覆盖全部 5 个模型族：Anima 保留 `library/inference/batch_runner.py` 向量化分组路径，`krea2_raw` / `z_image` / `qwen_image_2_1`（仅 T2I）/ `moss_image` 通过 `library/inference/family_batch.py` 共享 TE → DiT → VAE 三阶段隔离执行器（`--infer_batch_size 1`）；`interactive` 仍仅 Anima 支持，走入口内 legacy `process_interactive`。
 - WebUI 模型选择下拉框暴露全部 5 个模型族。能力目录接口 `/api/config/model-families` 向前端暴露 `supported_inference_modes`、`supported_inference_samplers`、`supported_attention_modes`、`inference_lora_policy`、`image_test_flow_shift_default`、`automatic_flow_shift` 与 `flash_runtime_dtypes`，`web/services/image_test_service.py` 与 Next `ImageTestPage` 均据此按族动态约束采样器、注意力后端、精度、`flow_shift`、plain LoRA（`z_image` / `moss_image` / `qwen_image_2_1` 均为 `plain_single` 单权重契约）、Qwen T2I/Edit 参考图（1–4 张）与 MOSS `moss_te_quantization`（`nf4`/`bf16`/`auto`）；Qwen T2I、Qwen Edit 双参考图与 MOSS-Image T2I 已在 GA102 20GB 上通过隔离 WebUI 在线 HTTP + 真实权重端到端验收（记录见 [五模型族审计与验收 §10](findings/five_family_model_audit_20261210.md)）。
 - Anima、Krea-2 与 Z-Image 的 `supported_network_specs=None` 表示接口层允许尝试网络变体（不套用“非 Anima 仅 plain LoRA”白名单），不代表所有变体组合已完成长训质量验收；`supports_method_adapters=False` 仍拦截 IP-Adapter、EasyControl、BYG 等依赖专属训练 hook 的方法。
-- 五族的非流水线 plain DiT LoRA 均可显式启用能量均衡。层均衡要求稠密底模，安全通道缩放要求本族校准。详见[配置示例](methods/channel_scaling.md#opt-in-energy-equalization)与[跨族折叠和 CPU 验收](findings/energy_eq_multi_family_20261225.md)。
+
+### 拓扑与文本缓存能力
+
+`ModelFamilySpec.topology` 采用 [TopologyCapabilitySpec](../library/models/capability_specs.py)，`text_cache` 采用 [TextCacheSpec](../library/models/family_registry.py)。下表按注册表列出各字段生效的范围。
+
+| 能力字段 | 启用的模型族 | 使用边界 |
+| --- | --- | --- |
+| `supports_energy_eq` | 全部五族 | 非流水线 plain DiT LoRA 可显式启用能量均衡，层均衡要求稠密底模。见[配置示例](methods/channel_scaling.md#opt-in-energy-equalization)与[跨族折叠和 CPU 验收](findings/energy_eq_multi_family_20261225.md) |
+| `has_vendored_channel_stats` | 仅 Anima | 启用能量均衡且 `channel_scaling_alpha > 0` 时，其余四族须通过 `lora_channel_stats_path` 提供本族校准统计 |
+| `energy_eq_requires_target_containers` | 除 Anima 外的四族 | 能量均衡要求 `unet_target_replace_modules` 指定 DiT 目标容器 |
+| `supports_adaptive_swap_capacity` | Anima、Krea-2、Z-Image | 支持自适应换块容量探测，按实际主干块数计算上限 |
+| `supports_auto_swap_ram_preference`、`supports_dynamic_auto_swap` | 仅 Krea-2 | 启用 `auto_block_swap` 时，分别控制 `auto_block_swap_preference="ram"` 与 `auto_block_swap_mode="dynamic"` |
+| `supports_selective_nf4_policy` | 仅 Anima | 允许混合 NF4 文件的 `anima-selective-mlp-nf4-v1` 策略，运行时仍拒绝 `base_compute="nf4"` |
+| `supports_all_linear_nf4` | 仅 Qwen Image 2.1 | 允许混合 NF4 文件的 `all-linear-nf4-v1` 策略 |
+| `quantization_variants` | 仅 MOSS-Image 非空 | TE 缓存区分 `nf4`、`bf16`、`auto`、`w4a8`。其中 `w4a8` 由权重自动识别，`moss_te_quantization` 只接受前三项 |
+| `supports_pe_cache`、`supports_uncond_te` | 仅 Anima | 缓存审计分别识别 PE 缓存和全局无条件文本缓存 `_anima_uncond_te.safetensors` |
+
+`model_family_capability_catalog()` 在 `ui_constraints` 中按原名发布上述三个换块字段，并从 `quantization_variants` 派生 `supports_quantized_text_cache` 和 `text_cache_quantization_variants`。表中其余字段供后端使用。
 
 ## Pipeline Parallel（PP v0）现状与契约
 
@@ -42,7 +59,7 @@
 ## 跨族路由、精度与缓存隔离契约
 
 ### 1. 预处理先行与训练加载路由
-- `train.py` 保留 `AnimaTrainer` 兼容门面，底层由 `library/training/model_loading.py` 与 `batch_step.py::_get_noise_pred_and_target` 按 `model_family` 全覆盖分派。
+- `train.py` 保留 `AnimaTrainer` 兼容门面。`library/training/model_loading.py` 按需通过 `training` 插件能力加载文本编码器和 VAE，DiT 仍由 `load_unet_lazily()` 按族分派。`batch_step.py::_get_noise_pred_and_target` 使用 `flow` 能力。
 - **Anima 变体门禁**：`library/anima/compat.py::require_training_compatibility` 对 28 层保留 `legacy_28` 兼容放行，仅对 40 层等新变体应用严格配置分类器。Anima 的 `attn_mode="flex"` 不使用 cross-attention padding 掩码，保留 max-padded 文本的 softmax sinks。
 - **强制磁盘缓存**：`library/training/train_session.py` 要求训练启动前已由 `preprocess` 生成完整的 latent 与 text cache；常规缓存齐备且不开启采样预览或 CMMD 时，`train.py` 跳过加载文本编码器与 VAE。
 - **采样批次块交换生命周期**：训练预览在一批样张进出时统一切换块交换并恢复 adapter 状态与 RNG（见 [采样生命周期验收](findings/sampling_batch_lifecycle_20261002.md)）；通用预览 VAE 分块解码策略 `sample_vae_decode` 覆盖全部 5 个模型族（见 [训练预览显存策略](configuration/sample-preview-memory.md)）。
@@ -82,7 +99,7 @@
 | `krea2_raw` | 5D `(B, 16, 1, H/8, W/8)` | `_anima.npz`（共用 Qwen VAE 空间） | `_krea2_te.safetensors` (`krea2_te_v1`, width=2560) |
 | `z_image` | 5D `(B, 16, 1, H/8, W/8)` | `_z_image.npz`（Flux 仿射 `(x-0.1159)*0.3611`） | `_z_image_te.safetensors` (`z_image_te_v1`, 512 tokens) |
 | `qwen_image_2_1` | 4D `[B, 64, H/16, W/16]` | `_qwen_image_2_1.npz`（64ch RGBA VAE 逐通道归一化） | `_qwen_image_2_1_te.safetensors` (`qwen_image_2_1_te_v1`, width=4096) |
-| `moss_image` | 4D `[B, 128, H/16, W/16]` | `_moss_image.npz`（stride 16 packed BN） | `_moss_image_te_{nf4,bf16,auto,w4a8}.safetensors` (`moss_image_te_v2`，含 `max_text_tokens` 真实长度) |
+| `moss_image` | 4D `[B, 128, H/16, W/16]` | `_moss_image.npz`（stride 16 packed BN） | `_moss_image_te_{nf4,bf16,auto,w4a8}.safetensors` (`moss_image_te_v2`，按真实长度缓存，`max_text_tokens` 记录上限) |
 
 LoRA checkpoint 通过 `ss_model_family` metadata stamp（未标记旧权重视为 `anima`）由 `networks/lora_anima/factory.py::require_adapter_family` 在加载张量前严格校验，防止跨族“零模块命中却静默放行”。
 
@@ -115,9 +132,9 @@ LoRA checkpoint 通过 `ss_model_family` metadata stamp（未标记旧权重视�
 
 | 区域 | 当前事实 | 维护要求 |
 | --- | --- | --- |
-| Family Registry | 静态注册 5 个模型族，`dispatch_model_family` 强制全覆盖 | 新增或扩展模型族必须补齐全部 handler、前端 `model-family.js` 离线目录与 fail-closed 测试 |
-| 训练辅助层 | `model_loading.py`、`noise_target.py`、`train_session.py` 仍含显式模型族分支 | 新模型族走显式分支与专属 `family.py` 校验，不得伪装成 Anima 5D 布局或借用 Anima fallback |
-| 兼容门禁 | `compat_matrix.py` + `moss_compat.py` + `pp/gate.py` 共享 CLI/WebUI 预检 | 不支持的能力必须明确拒绝或纳入经审计的 `compat_unverified_policy` 分类，禁止无声忽略 |
+| Family Registry | 静态注册 5 个模型族，`dispatch_model_family` 强制全覆盖 | 补齐全部 handler 与 fail-closed 测试；能力目录变更后按[接线规范](guidelines/backend-wiring-generalization.md)重新生成并校验前端快照 |
+| 训练辅助层 | `training` 能力提供 `load_text_encoder()`、`load_vae()` 和 `default_lora_target_kwargs()`，独立推理挂载 plain LoRA 时也复用默认目标 | 新族须补齐插件契约和 DiT 加载分派，不得伪装成 Anima 5D 布局或借用 Anima fallback |
+| 兼容门禁 | CLI 与 WebUI 共用 `compat_matrix.py::check_training_compat`，分项检查见 `compat/`、`moss_compat.py` 与 `pp/gate.py` | 仅按 `compat/policy.py` 的审计分类降级；WebUI 组件检查另须覆盖 [component_preflight.py](../web/services/config/component_preflight.py) 中的 `MODEL_COMPONENT_PREFLIGHT_SPECS` |
 | 推理与预览 | Anima、Krea-2、Qwen、Z-Image、MOSS 各有族 runner；通用入口只通过插件构建并调用 `validate/prepare/generate_latent/save_output` | 新族必须补齐插件与 runner 方法面；`supported_inference_modes` 为空时必须拒绝，不得借用 Anima 采样器 |
 
 相关核心回归测试：`tests/test_model_family_registry.py`、`tests/test_model_family_fail_closed.py`、`tests/test_adapter_family_isolation.py`、`tests/test_pipeline_parallel_multimodel.py`、`tests/test_compat_unverified_policy.py`。

@@ -28,7 +28,12 @@
 
 ### 2. 五模型族动态披露
 
-工作台支持全部五个注册模型族（`anima`、`krea2_raw`、`z_image`、`qwen_image_2_1`、`moss_image`），表单字段与枚举按 `GET /api/config/model-families`（及同构离线目录 `domain/model-family.js`）动态过滤：
+训练表单与缓存审计共用模型族注册表生成的快照，无需在前端分别维护五族清单。`scripts/generate_model_family_snapshot.py` 从 `model_family_capability_catalog()` 生成 `model-family-snapshot.generated.js`。
+
+- [model-family.js](../../web/frontend-next/src/features/training-config/domain/model-family.js) 导入并重新导出快照中的 `FALLBACK_MODEL_FAMILIES`，用它初始化能力目录。`GET /api/config/model-families` 加载成功后，表单改用在线目录；请求失败时保留已有目录。
+- [cacheAuditTypes.ts](../../web/frontend-next/src/features/data-management/cacheAuditTypes.ts) 从 `FALLBACK_MODEL_FAMILIES` 提取 `name` 与 `display_name` 生成 `CACHE_FAMILIES`，这份映射不随表单的在线请求更新。
+
+表单按模型族动态过滤字段与枚举：
 - Qwen Image 2.1 暴露 `qwen_image_2_1_task = "t2i" | "edit"`（T2I 允许实验 LoKr/LoHa，Edit 仅 plain LoRA）及预览换块覆盖；
 - MOSS-Image 仅在该族下展示 `max_token_length` 与 `moss_te_quantization`（切换其他模型族时隐藏控件但保留草稿值）；
 - 界面开放选择不等于全部组合已完成真机质量验收，完整边界以 [多模型支持现状](../multi_model_support.md) 为准。
@@ -50,7 +55,7 @@
 WebUI 预检查、启动/入队确认与 CLI `train.py` 共用 `library/training/compat_matrix.py::check_training_compat`：
 - **默认 `warn` 档**：WebUI 表单未暴露 `compat_unverified_policy` 字段，启动沿用默认 `warn`——仅将已审计“代码生效但缺真机验收”的 7 个 C1 组合降级为带 `[unverified 未验证]` 标记的 warning（记录到启动日志与 checkpoint metadata `ss_compat_unverified_*`）。
 - **硬拦截不变**：输入错误、互斥冲突（如 selective checkpoint × full checkpoint、普通 `blocks_to_swap` × PP）以及放行即下游报错的 C2-raise / C3 组合在任何档位均为 error，阻止启动。CLI/TOML 如需复现旧版严格拦截可设 `compat_unverified_policy = "strict"`，详见 [模型训练能力与兼容预检策略](../configuration/model-training-capabilities.md#兼容预检策略--compat_unverified_policy)。
-- **冻结 runtime 直训特例**：仅当冻结 runtime 配置的 VAE/text 缓存逐图有效、latent identity 匹配且不开启采样预览/CMMD 时，预检允许跳过缺失但实际不会加载的 VAE 路径；常规需要预处理的配置仍要求 VAE 路径存在。
+- **冻结 runtime 直训特例**：仅适用于启用 PP 且模型族声明 `supports_stage_block_swap=true` 的 WebUI 冻结 runtime 文件（当前仅 Krea-2，无需实际换块）。须启用 latent 和文本缓存，不跳过缓存检查，并关闭采样预览和 CMMD。至少有一个数据集、各数据集的两项缓存检查均为 `ok` 且逐图 latent 校验通过时，预检才将 `vae` 错误降为 `info`。
 
 ### 2. NF4 编译风险确认与附加参数边界
 
