@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { availableFieldOptions, fieldAvailability, fieldsForConfig } from "../fieldCatalog";
+import { memoryPresets } from "../memoryOptimization";
 import { configFieldAvailability } from "../domain/config-field-availability.js";
 import { configFieldDisclosure } from "../domain/config-field-disclosure-rules.js";
 import { FIELD_OPTION_LABELS, FIELD_OPTIONS } from "../domain/labels-options.js";
@@ -20,11 +21,25 @@ describe("training guard parity", () => {
     expect(modelFamilyFromValues({})).toBe("anima");
     expect(modelFamilyFromValues({ model_family: "" })).toBe("");
     expect(modelFamilyFromValues({ model_family: "future_family" })).toBe("future_family");
+    expect(configFieldAvailability("attn_mode", {}).enabled).toBe(true);
+    for (const modelFamily of ["", null, false, 0]) {
+      const context = { modelFamily, values: { model_family: "anima" } };
+      expect(configFieldAvailability("attn_mode", context)).toMatchObject({ enabled: false, code: "model-family-unknown" });
+      expect(configFieldDisclosure("vocab_pack_path", context).visible).toBe(false);
+    }
     for (const model_family of ["", "   ", "future_family"]) {
+      expect(configFieldAvailability("attn_mode", { values: { model_family } }), model_family)
+        .toMatchObject({ enabled: false, code: "model-family-unknown" });
       expect(fieldAvailability("attn_mode", { model_family }, "lora"), model_family)
         .toMatchObject({ enabled: false, code: "model-family-unknown" });
       expect(availableFieldOptions(field("attn_mode"), model_family), model_family).toEqual([]);
     }
+  });
+
+  it("allows the full checkpoint preset to fill a missing single-choice mode", () => {
+    const draft = { model_family: "z_image", cpu_offload_checkpointing: false, unsloth_offload_checkpointing: false };
+    const preset = memoryPresets(draft, "lora").find(({ id }) => id === "full-checkpoint");
+    expect(preset).toMatchObject({ reason: undefined, applied: { selective_checkpoint: "off" } });
   });
 
   it("derives cache controls from the registered capability and disables unknown families", () => {
@@ -129,6 +144,33 @@ describe("catalog-driven training fields", () => {
         expect(fieldAvailability(key, { model_family: "unknown" }, "lora"), key)
           .toMatchObject({ visible: false, enabled: false });
       }
+    } finally {
+      configureModelFamilyCapabilities(FALLBACK_MODEL_FAMILIES);
+    }
+  });
+
+  it.each([
+    ["v100_flash_stability", "safe", "family-v100-flash-stability-unsupported"],
+    ["selective_checkpoint", "every_other", "family-selective-checkpoint-mode"],
+  ])("keeps %s in sync with catalog options while allowing imported conflicts", (key, conflict, code) => {
+    const family = { name: "sixth_image", display_name: "Sixth Image", aliases: ["sixth_alias"] };
+    const values = { model_family: "sixth-alias", [key]: "off" };
+    try {
+      configureModelFamilyCapabilities([{ ...family, ui_constraints: {
+        supports_v100_flash_stability: false, selective_checkpoint_modes: ["off"],
+      } }]);
+      expect(availableFieldOptions(field(key), values.model_family)).toEqual(["off"]);
+      expect(fieldAvailability(key, values, "lora")).toMatchObject({
+        enabled: false, code, reason: expect.stringContaining(family.display_name),
+      });
+      for (const value of [conflict, null, undefined, "", false, 0]) {
+        expect(fieldAvailability(key, { ...values, [key]: value }, "lora"), String(value))
+          .toMatchObject({ enabled: true, code: null });
+      }
+      configureModelFamilyCapabilities([{ ...family, ui_constraints: {
+        supports_v100_flash_stability: true, selective_checkpoint_modes: ["off", "every_other"],
+      } }]);
+      expect(fieldAvailability(key, values, "lora").enabled).toBe(true);
     } finally {
       configureModelFamilyCapabilities(FALLBACK_MODEL_FAMILIES);
     }
@@ -245,6 +287,8 @@ describe("incomplete family contracts", () => {
             enabled: true, reason: expect.stringContaining(fallback),
           });
         }
+        expect(fieldAvailability("selective_checkpoint", { ...values, selective_checkpoint: false }, "lora").enabled)
+          .toBe(true);
         expect(fieldAvailability("convrot_scope", { ...values, base_compute: "w8a8_convrot" }, "lora").enabled)
           .toBe(false);
         expect(fieldAvailability("nf4_dir1", { ...values, base_compute: "nf4" }, "lora").enabled).toBe(false);
