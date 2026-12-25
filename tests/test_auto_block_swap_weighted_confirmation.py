@@ -60,8 +60,21 @@ def _run_confirmation(tmp_path, confirmed):
     return args, lambda: calibrate(args, tmp_path, runner=runner)
 
 
-@pytest.mark.parametrize("seconds,accepted", [(9, True), (11, True), (8.9, False), (11.1, False), (0, False), (float('nan'), False), (float('inf'), False)])
-def test_confirmation_timing_drift_fails_closed(tmp_path, seconds, accepted):
+@pytest.mark.parametrize(
+    "seconds,accepted,stable",
+    [
+        (9, True, True),
+        (11, True, True),
+        (8.9, True, False),
+        (11.1, True, False),
+        (0, False, False),
+        (float("nan"), False, False),
+        (float("inf"), False, False),
+    ],
+)
+def test_confirmation_timing_drift_reports_without_blocking_safe_runs(
+    tmp_path, seconds, accepted, stable, caplog
+):
     args, run = _run_confirmation(tmp_path, seconds)
     if accepted:
         assert run() == 0
@@ -69,23 +82,23 @@ def test_confirmation_timing_drift_fails_closed(tmp_path, seconds, accepted):
         with pytest.raises(RuntimeError, match="confirmation"):
             run()
     summary = json.loads((tmp_path / "summary.json").read_text())
-    assert summary["confirmation_timing"]["stable"] is accepted
+    assert summary["confirmation_timing"]["stable"] is stable
     assert summary["confirmation_timing"]["limit"] == 0.10
     assert summary["confirmation_timing"]["candidate_seconds"] == 10
     assert (summary.get("status") == "selected") is accepted
+    if accepted and not stable:
+        assert "continuing training" in caplog.text
     assert not hasattr(args, "_auto_swap_resolved")
 
 
-def test_confirmation_failure_does_not_resolve_parent_configuration(tmp_path, monkeypatch):
+def test_confirmation_timing_warning_resolves_parent_configuration(tmp_path, monkeypatch):
     args, run = _run_confirmation(tmp_path / "probe", 15)
     args.auto_block_swap = True
     args.output_dir = str(tmp_path)
     args.blocks_to_swap = 8
     monkeypatch.setattr(coordinator, "_validate_launch", lambda _: None)
     monkeypatch.setattr(coordinator, "run_calibration", lambda *_: run())
-    with pytest.raises(RuntimeError, match="timing drift"):
-        coordinator.calibrate_if_requested(args)
-    assert args.blocks_to_swap == 8
-    assert not getattr(args, "_auto_swap_resolved", False)
-    failure_path, = (tmp_path / "auto-block-swap").glob("calibration-*/failure.json")
-    assert json.loads(failure_path.read_text())["status"] == "failed"
+    coordinator.calibrate_if_requested(args)
+    assert args.blocks_to_swap == 0
+    assert getattr(args, "_auto_swap_resolved", False)
+    assert json.loads((tmp_path / "probe" / "summary.json").read_text())["status"] == "selected"

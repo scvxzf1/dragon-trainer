@@ -146,6 +146,9 @@ def run_calibration(args, directory: Path, *, runner=run_process) -> int:
         raise RuntimeError("AUTO block-swap confirmation has invalid timing; refusing to start training")
     drift = confirmed.seconds / chosen.seconds - 1
     report["confirmation_timing"] = {
+        # A faster confirmation is not a reason to refuse a resource-safe
+        # training run. Keep the timing-stability field descriptive and use the
+        # positive drift limit as a warning only.
         "stable": abs(drift) <= CONFIRMATION_TIMING_DRIFT_LIMIT or math.isclose(
             abs(drift), CONFIRMATION_TIMING_DRIFT_LIMIT, rel_tol=1e-12
         ),
@@ -156,7 +159,15 @@ def run_calibration(args, directory: Path, *, runner=run_process) -> int:
     }
     write_result(directory / "summary.json", report)
     if not report["confirmation_timing"]["stable"]:
-        raise RuntimeError("AUTO block-swap confirmation timing drift exceeded 10%; refusing to start training")
+        logger.warning(
+            "AUTO block-swap confirmation timing drift exceeded %.0f%% "
+            "(candidate=%.6fs, confirmation=%.6fs, drift=%+.2f%%); "
+            "resource checks passed, continuing training",
+            CONFIRMATION_TIMING_DRIFT_LIMIT * 100,
+            chosen.seconds,
+            confirmed.seconds,
+            drift * 100,
+        )
     report.update(
         {"status": "selected", "selected_blocks": selected, "seed": args.seed}
     )

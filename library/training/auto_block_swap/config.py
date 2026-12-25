@@ -9,6 +9,7 @@ import math
 from pathlib import Path
 from types import SimpleNamespace
 
+from library.config.normalize import parse_bool
 from library.env import resolve_model_family
 
 
@@ -90,7 +91,10 @@ def configuration_errors(config, *, world_size: int = 1) -> list[str]:
     if mode == "dynamic":
         if family != "krea2_raw":
             errors.append("Dynamic AUTO currently supports Krea-2 only")
-        if get("compile_block_scope", "resident") != "resident":
+        if (
+            parse_bool(get("torch_compile", False))
+            and get("compile_block_scope", "resident") != "resident"
+        ):
             errors.append("Dynamic AUTO requires resident compile scope")
         try:
             if not 4 <= int(get("auto_block_swap_interval", 8)) <= 256:

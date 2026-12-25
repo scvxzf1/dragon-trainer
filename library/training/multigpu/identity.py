@@ -433,20 +433,20 @@ def record_or_fail(
         error = f"build failed: {type(exc).__name__}: {exc}"
         payload = {"process_index": int(getattr(accelerator, "process_index", 0) or 0)}
 
-    if error is None:
-        summaries = collect_rank_summaries(accelerator, payload)
-    if error is not None:
-        # Still enter the agreement with the same collective every rank uses, so
-        # peers do not wait for a rank that already gave up.
-        from library.training.multigpu.agreement import agree_any
+    # Every rank must negotiate the build result before any rank enters the
+    # all_gather below. A rank that skipped this agreement after a local build
+    # failure would pair its peer's all_gather with its own later collective.
+    from library.training.multigpu.agreement import agree_any
 
-        failed = agree_any(accelerator, {"identity_build_failed": True})[
-            "identity_build_failed"
-        ]
-        if failed:
-            raise IdentityRecordError(
-                f"{IDENTITY_WRITE_FAILED}: {error}"
-            )
+    build_failed = agree_any(
+        accelerator, {"identity_build_failed": error is not None}
+    )["identity_build_failed"]
+    if build_failed:
+        raise IdentityRecordError(
+            f"{IDENTITY_WRITE_FAILED}: "
+            f"{error or 'a peer rank failed to build the identity payload'}"
+        )
+    summaries = collect_rank_summaries(accelerator, payload)
     return write_runtime_identity(
         accelerator, payload, target, per_rank_summaries=summaries
     )

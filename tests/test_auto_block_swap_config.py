@@ -239,12 +239,24 @@ def test_manual_mode_does_not_probe(monkeypatch):
 
 @pytest.mark.parametrize("update", [
     {"model_family": "anima"}, {"model_family": "z_image"},
-    {"compile_block_scope": "all"}, {"auto_block_swap_interval": 3},
+    {"compile_block_scope": "all", "torch_compile": True},
+    {"auto_block_swap_interval": 3},
     {"auto_block_swap_interval": 257}, {"auto_block_swap_interval": "bad"},
 ])
 def test_dynamic_contract_rejects_unsupported_modes(update):
     values = {"model_family": "krea2_raw", "auto_block_swap_mode": "dynamic", **update}
     assert configuration_errors(args(**values))
+
+
+def test_dynamic_all_scope_is_allowed_without_torch_compile():
+    assert not configuration_errors(
+        args(
+            model_family="krea2_raw",
+            auto_block_swap_mode="dynamic",
+            compile_block_scope="all",
+            torch_compile=False,
+        )
+    )
 
 
 def test_dynamic_cli_preserves_startup_default():
