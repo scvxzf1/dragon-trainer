@@ -154,15 +154,20 @@ def test_residual_rejects_bad_factors_despite_healthy_spectrum(monkeypatch):
     assert torch.equal(result, batch)
 
 
-def test_default_and_disabled_do_not_opt_in(monkeypatch):
+def test_default_is_tiered_and_explicit_overrides_remain(monkeypatch):
     monkeypatch.delenv(eq._WHITEN_BACKEND_ENV, raising=False)
     grad = torch.tensor([[1.0, 0.25, 0.0], [0.001, 0.0, 0.001]])
-    assert eq._whitening_backend() == "eigh"
+    assert eq._whitening_backend() == "eigh_tiered"
     default = eq.apply_spectral_grad_whitening(grad, 0.35)
-    monkeypatch.setenv(eq._WHITEN_BACKEND_ENV, "eigh")
-    assert torch.equal(default, eq.apply_spectral_grad_whitening(grad, 0.35))
-    assert torch.equal(default, eq._whiten_batch(grad.unsqueeze(0), 0.35, "batched_svd")[0])
     monkeypatch.setenv(eq._WHITEN_BACKEND_ENV, "eigh_tiered")
+    assert torch.equal(default, eq.apply_spectral_grad_whitening(grad, 0.35))
+    for configured, backend in (
+        ("eigh", "eigh"),
+        (" EIGH_FP64 ", "eigh_fp64"),
+        ("EIGH_TIERED", "eigh_tiered"),
+    ):
+        monkeypatch.setenv(eq._WHITEN_BACKEND_ENV, configured)
+        assert eq._whitening_backend() == backend
     assert eq.apply_spectral_grad_whitening(grad, 0) is grad
 
 

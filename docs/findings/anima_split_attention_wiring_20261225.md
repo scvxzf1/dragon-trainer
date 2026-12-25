@@ -193,3 +193,17 @@ done
 [实测] 六进程均退出 0，尝试 / 有效 / 跳步 144 / 144 / 0，loss 0.08552–0.40608，每份 840 张量全有限、280/280 up 非零。无 OOM、超时或剔除，保留跨 epoch 与 D2_OSSO 第 19 步 S 的 1533.84 ms。稳态 257 次采样，1710–1935 MHz、213.71–334.32 W、42–59 °C、利用率 0–100%。[未验证] 确定性梯度及 RNG 逐位等价、efficient / cuDNN、其他回退组合、长训和其他卡型。历史回放收益未在本次两轮整步中稳定复现。
 
 证据根 `output/runs/wave2-anima-gpu-20261225/`，复现参数 `launch.py D1_OSSO D1_SOOS D2_OSSO D2_SOOS D3_OSSO D3_SOOS`。根下 `plan.txt`、`env_snapshot.json`、`inputs.sha256`、`summary.json`，各进程下 `gate.jsonl`、`card.jsonl`、`model/probe.snapshot.toml`、`runtime.json`、`train.log`、`ops.jsonl`、`steps.jsonl`、`progress.jsonl`、`exit.json`、`audit.json` 与 `model/probe.safetensors`。
+
+## 2026-12-25 · R35 上游移植补记
+
+[源码诊断] R35（`c0701999`）收窄了 `library/anima/models.py` 的 SAC 缓存策略，使模式只包住 SDPA 调用，并保留原有 dispatcher 的后端选择。这样消掉了每块 `10/12` 次无谓的转置/视图回调，同时继续缓存自注意力 SDPA 的返回值。
+
+[分析] 该接线带来的理论节省约 `39 ms`。它与历史整步样本的标准差区间 `30.6–189.5 ms` 重叠，因此现有历史数据不足以把这项节省识别为稳定的端到端步时收益。当前 SM86 三组整步结果仍按上文记录，未连续达到步时门槛。
+
+## R2 边界审计与 CPU 断言
+
+[断言 3] 缓存只应在 `cache_sdpa`、训练态和启用梯度三个条件同时满足时进入，且 `attn_mode` 只能是 `torch` 或 `mem_efficient`。源码位置为 `library/anima/models.py:819-825`。`test_split_attention_policy_skips_layout_views`、`test_cached_flash_backward_reuses_storage_and_matches_recompute` 和 `test_wrapped_sdpa_keeps_unmasked_padding_and_strided_values` 分别覆盖单次保存/复用、dtype 与布局一致性、wrapper 及未屏蔽 padding。
+
+[代码一致性修正] `library/anima/models.py:642-651` 有两个分支。内建 `F.scaled_dot_product_attention` 可被 `TorchFunctionMode` 拦截时，SAC 只包住 SDPA 调用。TorchFunction 被禁用或 SDPA 被 Python wrapper 替换时，fallback 会在 dispatcher 外保留 `self_sdpa_mode`，这是兼容性保护，不能表述为所有路径都只包住 SDPA。`test_cached_flash_when_torch_function_is_disabled` 与 wrapper 用例覆盖这两个 fallback 边界。
+
+[ROI 排序] 首要断言是保存与重算必须命中同一个 SDPA backend，并且只发生一次保存和一次复用。其次是 wrapper、TorchFunction 禁用和 strided V 的兼容性，它们决定优化是否会静默退化。理论 `39 ms` 节省仍需独立 GPU 步时数据确认，不能由这些 CPU 断言外推。

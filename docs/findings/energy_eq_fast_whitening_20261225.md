@@ -1,9 +1,9 @@
 # Track H · LoRA 谱梯度白化的批量极分解
 
-状态：CPU 单测与微基准通过；五族 SM86 实测完成（默认保持 FP32 `eigh`；新增 opt-in `eigh_fp64` 在 Anima 上白化加速 `2.75×` / 整步 `-175 ms`，在 Z-Image / MOSS / Qwen 2.1 上降至 `0.00%` SVD 回退，Krea-2 大宽矩阵在 SM86 FP64 下较慢故默认维持 `eigh`）。
+状态：CPU 单测与微基准通过；R35 GA102 实测表明 `eigh_tiered` 在病态工况明显胜出、良态接近 `eigh`，综合结果支持 R36 将其设为默认后端。尚未完成多种子 400+ 步长训画质验收；历史五族 SM86 结果保留如下。
 2026-12-24（纽约），`codex/wave3-fast-whitening`，基线 `5fee2585`。L1 单算子、L2 五族小模型训练钩子、L3 单线程 CPU 微基准。
 
-[Track F 记录](moss_anima_energy_equalization_20261211.md)中，Anima 的 Eq 相对 Layer 每步多 514.83 ms，首步记录到 392 次 FP32 薄 SVD。本次只测白化钩子，默认选 Gram-`eigh`。两种批量方案的计时范围重叠，`eigh` 在中等条件数下更接近 SVD，较少依赖回退。
+[Track F 记录](moss_anima_energy_equalization_20261211.md)中，Anima 的 Eq 相对 Layer 每步多 514.83 ms，首步记录到 392 次 FP32 薄 SVD。早期记录默认选 Gram-`eigh`，R36 改为分层 `eigh_tiered`，先走 FP32 `eigh`，只对未通过残差检查的子批升级 FP64，再对剩余失败项使用薄 SVD。
 
 ## 实现和数值边界
 
@@ -11,7 +11,7 @@
 
 对矮胖矩阵 $G=U\Sigma V^T$，$C=GG^T=U\Sigma^2 U^T$，满行秩时 $Q=C^{-1/2}G=UV^T$。高瘦矩阵取 $C=G^TG$，右乘逆平方根。输出为 $(1-\beta)G+\beta\lVert G\rVert_F Q/\lVert Q\rVert_F$。只有极因子项事先匹配范数，混合后范数随谱变化。
 
-- `DRAGON_ENERGY_EQ_WHITEN_BACKEND=eigh` 为默认后端。Gram 把条件数平方，仅当 $\lambda_{min}>10^{-4}\lambda_{max}$ 时采用特征分解结果。
+- `DRAGON_ENERGY_EQ_WHITEN_BACKEND=eigh_tiered` 为默认后端。Gram 把条件数平方，先按 $\lambda_{min}>10^{-4}\lambda_{max}$ 采用 FP32 特征分解，对残差不合格的子批使用 FP64 `eigh`，仍失败的项再使用薄 SVD。`eigh`、`eigh_fp64` 和 `eigh_tiered` 均可通过环境变量显式选择。
 - `ns` 用最大绝对行和 $s$ 归一化，$Y=C/s, Z=I$。做 7 次 $T=(3I-ZY)/2, Y\gets YT, Z\gets TZ$，取 $Z/\sqrt{s}$。$ZY-I$ 的最大绝对元素须小于 `1e-5`。
 - 两种批量方案都将同一块中未达标的非零矩阵按原朝向合并做一次薄 SVD。秩亏时伪逆会舍弃零奇异值方向，原 SVD 会补齐这些方向，旧测试要求抬升它们。`svd` 显式逐矩阵运行，作为对照。
 - 每块最多 64 个矩阵，按 8 份同形 FP32 缓冲估算，CPU 16 MiB，其他设备 64 MiB。下限为单矩阵，求解器工作区另计。极小或极大输入用最大绝对值缩放并还原。零梯度、零极因子、含 NaN/Inf 或写回溢出的矩阵保留原值，原有非有限检查仍能看到异常。
@@ -44,7 +44,7 @@ Intel Xeon E5-2686 v4，Python 3.13.18，PyTorch 2.12.0+cu130，seed 42。每层
 
 条件数 100 位于阈值附近，FP32 舍入会影响回退选择。[单测](../../tests/test_fast_spectral_whitening.py)另核对非有限值批内隔离、极端量级、FP16/BF16、梯度引用、分块、条件数及有效秩。[方法入口](../methods/channel_scaling.md)和[基准脚本](../../bench/energy_equalization/bench_fast_whitening.py)提供开关与复现方式。
 
-## 复现与下一轮 SM86
+## 复现与历史 SM86
 
 `PY` 指向项目 Python。下列三条命令均退出 0，四个测试文件 144 项通过，vendor 一致。另跑 [Track G](energy_eq_multi_family_20261225.md) 的注册与持久化、族适配、训练兼容三组 363 项通过，合计 478 项旧契约和 29 项新增测试。
 
@@ -58,7 +58,7 @@ timeout 60 "$PY" tasks.py vendor-sync --check
 待 GPU 窗口按项目门控选卡，`GPU_UUID` 指定所选卡，`EQ_TOML` 指向已准备的 Track F B_Eq 配置（BF16 eager、rank/alpha 16、层幂 0.5、β=0.35、seed 42、同一缓存），`RUN_ROOT` 指向新的实验目录。逐臂运行以下生产入口。
 
 ```bash
-for backend in svd eigh ns
+for backend in svd eigh eigh_tiered ns
 do
   CUDA_VISIBLE_DEVICES="${GPU_UUID:?}" OMP_NUM_THREADS=4 MKL_NUM_THREADS=1 MAX_JOBS=2 \
     DRAGON_ENERGY_EQ_WHITEN_BACKEND="$backend" timeout 300 "$PY" train.py \
@@ -67,7 +67,7 @@ do
 done
 ```
 
-复用 Track F 的同步计时探针，预热 1–4 步，保留 5–12 步，补测 Layer 对照。核对真实梯度的 SVD 回退比例、`eigh` 和动态索引同步成本、有效更新、loss、导出一致性及峰值 allocated/reserved。
+复用 Track F 的同步计时探针，预热 1–4 步，保留 5–12 步，补测 Layer 对照。核对真实梯度的 SVD 回退比例、`eigh_tiered` 和动态索引同步成本、有效更新、loss、导出一致性及峰值 allocated/reserved。
 
 ## SM86 生产路径实测（Wave 4 Track J）
 
@@ -83,7 +83,7 @@ done
 
 关键结论：
 
-- 相比逐层 `Eq_svd`，默认 `Eq_eigh` 将白化子阶段从 `654.05 ms` 降至 `217.29 ms`（**`3.01×`**），整步时间缩短 **`413.53 ms`**（相对 `Layer` 的增量由 `+631.35 ms / +69.24%` 降至 `+217.82 ms / +23.89%`），峰值 allocated 零额外增长（`5330.20 MiB`）。`Eq_ns` 白化子阶段为 `281.07 ms`（`2.33×`），整步缩短 `336.16 ms`。
+- 相比逐层 `Eq_svd`，历史 `Eq_eigh` 基线将白化子阶段从 `654.05 ms` 降至 `217.29 ms`（**`3.01×`**），整步时间缩短 **`413.53 ms`**（相对 `Layer` 的增量由 `+631.35 ms / +69.24%` 降至 `+217.82 ms / +23.89%`），峰值 allocated 零额外增长（`5330.20 MiB`）。`Eq_ns` 白化子阶段为 `281.07 ms`（`2.33×`），整步缩短 `336.16 ms`。
 - 12 步 loss 差异极小：`max|Eq_svd - Eq_eigh| = 1.282e-4`（末步 `7.235e-6`），`max|Eq_svd - Eq_ns| = 1.281e-4`（末步 `7.018e-6`）。
 - 真实 Anima LoRA 梯度条件数显著差于合成正态矩阵：`Eq_eigh` 有 `3734/4704`（79.38%）触发批量 SVD 回退，`Eq_ns` 有 `4508/4704`（95.83%）触发回退；即便如此，分块批量回退仍显著快于 392 次逐层 SVD。
 - 本轮未包含 400+ 步长训画质/CMMD 评估，仅覆盖 SM86 单卡短窗口性能与数值一致性。
@@ -102,7 +102,7 @@ done
 关键结论：
 
 - **数值一致性**：`anima_eigh` vs `anima_batched_svd` 的 12 步 `max|Δloss| = 1.006e-4`（末步 `7.883e-6`）；`moss_eigh` vs `moss_batched_svd` 的 8 步 `max|Δloss| = 1.189e-4`（末步 `1.901e-5`）。四份 `probe.safetensors` 全部 0 非有限张量、Anima `280/280` 与 MOSS `168/168` `lora_up` 非零（注：Anima 通用探针未按融合 `qkv_proj`/`kv_proj` 拆键映射且 Anima checkpoint 默认不写 `ss_model_family`，退出码为 1 但训练、保存与独立权重校验均完整通过）。
-- **保持 `eigh` 为默认后端**：低回退率 MOSS 42L 上 `eigh` 白化子阶段比 `batched_svd` 快 **`5.37×`**（`41.07` vs `220.50 ms`，整步快 `189.08 ms`）；即便在 `79.29%` 极端回退率的 Anima 28L 上，`eigh` 的白化子阶段（`221.04 ms`）仍快于 `batched_svd`（`239.87 ms`），整步时间窗口基本重叠。`batched_svd` 保留为显式环境变量对比选项，不作为默认。
+- **Wave 5 当时保持 `eigh` 为默认后端**：低回退率 MOSS 42L 上 `eigh` 白化子阶段比 `batched_svd` 快 **`5.37×`**（`41.07` vs `220.50 ms`，整步快 `189.08 ms`）；即便在 `79.29%` 极端回退率的 Anima 28L 上，`eigh` 的白化子阶段（`221.04 ms`）仍快于 `batched_svd`（`239.87 ms`），整步时间窗口基本重叠。该历史结论已由 R35 GA102 分层实测覆盖，`batched_svd` 仍保留为显式环境变量对比选项。
 - CPU 单线程微基准（Intel Xeon E5-2686 v4，合成 392 矩阵，6 轮中位）：`eigh 219.34 ms`、`ns 221.41 ms`、`legacy 635.32 ms`、`batched_svd 663.94 ms`（`rel_L2=0`）、`svd 686.50 ms`。
 
 ## Anima 回退根因诊断与 `eigh_fp64` 五族 SM86 实测（Wave 6 Track O / P）
@@ -115,7 +115,7 @@ Gram 矩阵平方了条件数，在 Anima 第 2/6/10 步共 `1176` 个真实梯�
 
 | FP32 阈值 (`λ_min/λ_max`) | 通过比例 | `max_rel_err` | `p99_rel_err` |
 | --- | ---: | ---: | ---: |
-| `> 1e-4`（现默认） | 17.01% (`200/1176`) | `1.304e-3` | `7.884e-4` |
+| `> 1e-4`（tiered 首层） | 17.01% (`200/1176`) | `1.304e-3` | `7.884e-4` |
 | `> 1e-5` | 42.09% (`495/1176`) | `1.144e-2` | `6.865e-3` |
 | `> 1e-6` | 59.78% (`703/1176`) | `8.550e-2` | `6.499e-2` |
 | `> 1e-7` | 70.07% (`824/1176`) | `3.375e-1` | `1.732e-1` |
@@ -137,7 +137,20 @@ Gram 矩阵平方了条件数，在 Anima 第 2/6/10 步共 `1176` 个真实梯�
 
 ¹ 三族 `eigh` 基线取自 Wave 5 Track M2（`channel_scaling_alpha=0.0`），`eigh_fp64` 取自 Wave 6 Track P（启用 `calibrate_channel_stats.py` 生成的 RMS 校准三元联合均衡，`channel_scaling_alpha=1.0`）。
 
-### 3. 默认后端决策与后续高 ROI 方向
+### 3. Wave 6 的历史默认后端决策
 
-- **默认维持 `eigh`（FP32）**：Krea-2 的 MLP 矩阵宽达 `16384`，在消费级 SM86（FP64 吞吐为 FP32 的 1/64）上全量 FP64 `bmm` 反而比 FP32 `eigh` 慢一倍（`151.98` vs `76.11 ms`），而其回退率本就仅 `0.83%`。Anima / MOSS / Z-Image 用户可显式设置 `DRAGON_ENERGY_EQ_WHITEN_BACKEND=eigh_fp64` 获取 `1.44×–2.75×` 白化加速与更低精度误差。
-- **后续方向**：分级回退（FP32 `eigh` → 仅对未过 `1e-4` 门限的子批升 FP64 `eigh` → 仍未过再退 FP32 `svd`），有望同时取得 Krea-2 的 `~76 ms` 与 Anima 的 `~82 ms`。
+- Wave 6 当时维持 `eigh`（FP32），原因是 Krea-2 的 MLP 矩阵宽达 `16384`，在消费级 SM86 上全量 FP64 `bmm` 反而比 FP32 `eigh` 慢一倍。分级回退是后续方向，已在 R35 实现并由 GA102 表验证。
+
+## R36 默认切换与 R35 GA102 实测
+
+R35 在 GA102 上完成 `eigh_tiered`、FP32 `eigh` 与 FP64 `eigh` 的白化子阶段对比。形状按模型族实测矩阵给出，`20% 病态` 表示合成批中约五分之一矩阵进入病态分层路径。以下数值沿用 R35 实测记录，本轮无 GPU，未重复测量。
+
+| 模型族 | 矩阵形状 | 工况 | `eigh_tiered` ms | `eigh` ms | `eigh_fp64` ms | SVD 回退 | 结果 |
+| --- | --- | --- | ---: | ---: | ---: | ---: | --- |
+| Anima | `[28,64,2048]` | 良态 | 2.44 | **2.17** | 6.16 | 0 | tiered 接近 `eigh` |
+| Anima | `[28,64,2048]` | 20% 病态 | **5.14** | 10.77 | 5.41 | 5 | tiered 胜过 `eigh`，接近 FP64 |
+| MOSS-Image | `[42,64,3072]` | 20% 病态 | **6.37** | 14.96 | 10.32 | 8 | tiered 胜过两种全量 `eigh` |
+| Krea-2 | `[28,128,16384]` | 良态 | 13.79 | **13.31** | 77.84 | 0 | tiered 与 `eigh` 同量级 |
+| Krea-2 | `[28,128,16384]` | 20% 病态 | **34.74** | 38.14 | 77.56 | 5 | tiered 胜过 `eigh` 与 FP64 |
+
+GA102 表覆盖静态白化子阶段，不能替代生产训练验收。尚未跑多种子 400+ 步长训画质验收，R36 默认切换仍需上卡完成画质、loss 漂移、显存与真实训练稳定性复核。

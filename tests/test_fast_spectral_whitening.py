@@ -9,6 +9,7 @@ from networks.lora_anima import energy_eq as eq
 
 @pytest.fixture(autouse=True)
 def _default_backend(monkeypatch):
+    # Exercise the implementation default in tests that do not select a backend.
     monkeypatch.delenv("DRAGON_ENERGY_EQ_WHITEN_BACKEND", raising=False)
 
 
@@ -51,7 +52,21 @@ def test_random_polar_and_blend_match_thin_svd(rank, tall, beta):
         assert (result.norm() / original.double().norm() - 1).abs() < 2e-6
 
 
-@pytest.mark.parametrize("backend", ["eigh", "eigh_fp64", "ns"])
+@pytest.mark.parametrize(
+    "grad",
+    [
+        torch.ones(3),
+        torch.ones(1, 2, 3),
+        torch.ones(2, 2, dtype=torch.int64),
+    ],
+    ids=["vector", "rank3", "integer"],
+)
+def test_active_whitening_requires_2d_floating_matrix(grad):
+    with pytest.raises(ValueError, match="floating-point matrix"):
+        eq.apply_spectral_grad_whitening(grad, 0.35)
+
+
+@pytest.mark.parametrize("backend", ["eigh", "eigh_fp64", "eigh_tiered", "ns"])
 @pytest.mark.parametrize("rank", [16, 64])
 @pytest.mark.parametrize("tall", [False, True])
 def test_only_unsafe_spectra_need_svd(monkeypatch, backend, rank, tall):
@@ -70,10 +85,11 @@ def test_only_unsafe_spectra_need_svd(monkeypatch, backend, rank, tall):
     if tall:
         matrices = [g.T.contiguous() for g in matrices]
     loras = [_lora(a, b) for a, b in zip(matrices[::2], matrices[1::2], strict=True)]
-    # Matrix 1 (logspace(0, -3)) is solved directly in FP64 by eigh_fp64 (7.45e-9 vs FP64 SVD);
-    # the remaining ill-conditioned/rank-deficient matrices fall back to FP32 _svd_polar.
+    # Matrix 1 (logspace(0, -3)) is solved directly in FP64 by the FP64-aware
+    # backends (7.45e-9 vs FP64 SVD). The remaining unsafe matrices fall back
+    # to FP32 _svd_polar.
     expected = [
-        _reference(g, 0.35, double=(backend == "eigh_fp64" and i == 1))
+        _reference(g, 0.35, double=(backend in ("eigh_fp64", "eigh_tiered") and i == 1))
         for i, g in enumerate(matrices)
     ]
     calls = []
@@ -85,9 +101,10 @@ def test_only_unsafe_spectra_need_svd(monkeypatch, backend, rank, tall):
 
     monkeypatch.setattr(torch.linalg, "svd", record_svd)
     eq.whiten_lora_gradients(loras, 0.35)
-    # With rel_tol=1e-11, eigh_fp64 accurately solves logspace(0, -3) (Gram ratio 1e-6)
-    # and falls back only on logspace(0, -6), outer, and rank-deficient matrices (3 total).
-    expected_fallbacks = 3 if backend == "eigh_fp64" else 4
+    # With rel_tol=1e-11, the FP64-aware backends accurately solve logspace(0, -3)
+    # (Gram ratio 1e-6) and fall back only on logspace(0, -6), outer, and
+    # rank-deficient matrices (3 total).
+    expected_fallbacks = 3 if backend in ("eigh_fp64", "eigh_tiered") else 4
     assert calls == [(expected_fallbacks, *matrices[0].shape)]
     for result, ref in zip(matrices, expected, strict=True):
         assert result.isfinite().all()
