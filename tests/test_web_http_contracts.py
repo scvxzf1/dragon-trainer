@@ -7,8 +7,10 @@ import json
 from typing import Any
 
 from aiohttp import web
+import pytest
 
 from web.routes import config as config_routes
+from web.routes import config_datasets
 from web.routes import image_test as image_test_routes
 from web.routes import preview as preview_routes
 from web.routes import settings as settings_routes
@@ -82,6 +84,35 @@ def test_http_training_queue_contract():
     assert "failure_policy" in payload
     assert "summary" in payload
     assert set(payload["summary"]) >= {"total", "queued", "running", "done", "error", "canceled"}
+
+
+@pytest.mark.parametrize(("handler", "field", "invalid"), [
+    (training_routes.handle_start, "confirmed", "false"),
+    (training_routes.handle_start, "confirm_preprocess", 1),
+    (training_routes.handle_preprocess, "train_after", "false"),
+    (training_routes.handle_preprocess, "confirmed", 0),
+    (training_routes.handle_preprocess, "confirm_preprocess", None),
+    (training_routes.handle_queue_start, "confirmed", []),
+    (training_routes.handle_queue_post, "confirm_train_after", "false"),
+    (training_routes.handle_queue_batch_start, "confirm_preprocess", {}),
+    (training_routes.handle_queue_batch_start, "confirm_train_after", 1),
+])
+def test_http_training_rejects_non_boolean_flags_before_preflight(monkeypatch, handler, field, invalid):
+    def unexpected_preflight(*args, **kwargs):
+        pytest.fail("非法确认字段不应进入预检")
+
+    monkeypatch.setattr(training_routes, "preflight_training_config", unexpected_preflight)
+    item = {"variant": "lora", "confirm_preprocess": True, "confirm_train_after": True, field: invalid}
+    payload = {"items": [item]} if handler is training_routes.handle_queue_batch_start else item
+    request = _FakeRequest(app={"training_service": _FakeTrainingService()}, payload=payload)
+    response = asyncio.run(handler(request))
+    assert response.status == 400
+    result = _json_payload(response)
+    assert result["ok"] is False
+    assert field in result["error"]
+    if "items" in payload:
+        assert result["failed_index"] == 0
+        assert result["failed_item"] == payload["items"][0]
 
 
 def test_http_preflight_contract(monkeypatch):
@@ -384,6 +415,28 @@ def test_http_image_test_delete_service_missing_is_503():
 
     assert response.status == 503
     assert _json_payload(response)["ok"] is False
+
+
+@pytest.mark.parametrize(("handler", "service_name", "default"), [
+    (config_routes.handle_dataset_preset_put, "save_dataset_preset", True),
+    (config_routes.handle_dataset_preset_import, "import_dataset_preset", False),
+])
+def test_http_dataset_preset_strict_overwrite(monkeypatch, handler, service_name, default):
+    calls = []
+
+    def save(*args, overwrite, **kwargs):
+        calls.append(overwrite)
+        return {"ok": True}
+
+    monkeypatch.setattr(config_datasets, service_name, save)
+    for invalid in ("false", 0, 1, None, [], {}):
+        response = asyncio.run(handler(_FakeRequest(payload={"overwrite": invalid})))
+        assert response.status == 400
+        assert "overwrite" in _json_payload(response)["error"]
+    assert calls == []
+    for payload in ({}, {"overwrite": True}, {"overwrite": False}):
+        assert asyncio.run(handler(_FakeRequest(payload=payload))).status == 200
+    assert calls == [default, True, False]
 
 
 def test_http_config_methods_envelope(monkeypatch):

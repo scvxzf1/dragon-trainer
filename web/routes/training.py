@@ -4,13 +4,48 @@ from __future__ import annotations
 
 import asyncio
 import json
-
-from urllib.parse import quote
+from urllib.parse import quote as quote
 
 from aiohttp import web
-from web.routes.training_history_list import history_list_response
+
 from web.routes.training_artifacts import handle_history_artifact_manifest
-from web.routes.training_queue_commands import queue_command_response
+from web.routes.training_history import (
+    _positive_query_int as _positive_query_int,
+    _timeline_task_ids_from_query as _timeline_task_ids_from_query,
+    handle_config_group_timeline,
+    handle_history_artifact,
+    handle_history_batch,
+    handle_history_collection_settings_get,
+    handle_history_collection_settings_put,
+    handle_history_delete,
+    handle_history_detail,
+    handle_history_list,
+    handle_history_log_download,
+    handle_history_log_search,
+    handle_history_logs,
+    handle_history_resume_options,
+    handle_history_update,
+    history_list_response as history_list_response,
+)
+from web.routes.training_queue_commands import (
+    _parse_strict_bool,
+    handle_queue_abort_after_current,
+    handle_queue_cancel,
+    handle_queue_cancel_all,
+    handle_queue_cancel_waiting,
+    handle_queue_clear,
+    handle_queue_clear_canceled,
+    handle_queue_clear_completed,
+    handle_queue_clear_error,
+    handle_queue_force_abort,
+    handle_queue_move,
+    handle_queue_pause,
+    handle_queue_resume,
+    handle_queue_retry,
+    handle_queue_settings,
+    handle_queue_status,
+    queue_command_response as queue_command_response,
+)
 
 from library.runtime.launch import resolve_training_world_size_for_gpu_selection
 from web.services.config_service import is_web_runtime_config, preflight_training_config
@@ -202,12 +237,12 @@ async def handle_start(request: web.Request) -> web.Response:
     extra_args = data.get("extra_args", [])
     gpu_whitelist = data.get("gpu_whitelist")
     config_file = str(data.get("config_file") or "").strip() or None
-    confirmed = bool(data.get("confirmed", False))
-    confirm_preprocess = bool(data.get("confirm_preprocess", False))
     continue_info = _continue_lora_info_from_request(data)
     if _is_cli_only_spd(variant, methods_subdir):
         return web.json_response({"ok": False, "error": _cli_only_spd_message()}, status=400)
     try:
+        confirmed = _parse_strict_bool(data, "confirmed")
+        confirm_preprocess = _parse_strict_bool(data, "confirm_preprocess")
         preflight = preflight_training_config(
             variant,
             preset,
@@ -289,9 +324,16 @@ async def handle_resume(request: web.Request) -> web.Response:
     except ValueError as e:
         return web.json_response({"ok": False, "error": str(e)}, status=400)
     except OSError as e:
-        return web.json_response({"ok": False, "error": f"删除运行缓存失败: {e}"}, status=500)
+        return web.json_response({"ok": False, "error": f"恢复训练失败: {e}"}, status=500)
     except RuntimeError as e:
         return web.json_response({"ok": False, "error": str(e)}, status=409)
+
+
+def _preprocess_confirmed(data: dict, *, default: bool = False) -> bool:
+    # 两个兼容字段都要校验，避免 or 短路跳过非法值。
+    confirm_preprocess = _parse_strict_bool(data, "confirm_preprocess", default=default)
+    confirm_train_after = _parse_strict_bool(data, "confirm_train_after")
+    return confirm_preprocess or confirm_train_after
 
 
 async def handle_preprocess(request: web.Request) -> web.Response:
@@ -301,12 +343,12 @@ async def handle_preprocess(request: web.Request) -> web.Response:
     preset = data.get("preset", "default")
     methods_subdir = data.get("methods_subdir", "gui-methods")
     extra_args = data.get("extra_args", [])
-    train_after = bool(data.get("train_after", False))
-    confirmed = bool(data.get("confirmed", False))
-    confirm_train_after = bool(
-        data.get("confirm_train_after", False)
-        or data.get("confirm_preprocess", False)
-    )
+    try:
+        train_after = _parse_strict_bool(data, "train_after")
+        confirmed = _parse_strict_bool(data, "confirmed")
+        confirm_train_after = _preprocess_confirmed(data)
+    except ValueError as e:
+        return web.json_response({"ok": False, "error": str(e)}, status=400)
     gpu_whitelist = data.get("gpu_whitelist")
     config_file = str(data.get("config_file") or "").strip() or None
     continue_info = _continue_lora_info_from_request(data)
@@ -497,11 +539,6 @@ async def handle_gpus(request: web.Request) -> web.Response:
     return web.json_response({"ok": True, **await svc.gpu_inventory(force=request.query.get("refresh") == "1")})
 
 
-async def handle_queue_status(request: web.Request) -> web.Response:
-    svc = request.app["training_service"]
-    return web.json_response(svc.get_queue_snapshot())
-
-
 async def handle_queue_post(request: web.Request) -> web.Response:
     data = await request.json()
     if isinstance(data.get("items"), list):
@@ -522,16 +559,13 @@ async def _handle_queue_start_data(request: web.Request, data: dict) -> web.Resp
     extra_args = data.get("extra_args", [])
     gpu_whitelist = data.get("gpu_whitelist")
     config_file = str(data.get("config_file") or "").strip() or None
-    confirmed = bool(data.get("confirmed", False))
-    confirm_preprocess = bool(
-        data.get("confirm_preprocess", False)
-        or data.get("confirm_train_after", False)
-    )
     start_paused = bool(data.get("start_paused", False))
     continue_info = _continue_lora_info_from_request(data)
     if _is_cli_only_spd(variant, methods_subdir):
         return web.json_response({"ok": False, "error": _cli_only_spd_message()}, status=400)
     try:
+        confirmed = _parse_strict_bool(data, "confirmed")
+        confirm_preprocess = _preprocess_confirmed(data)
         preflight = preflight_training_config(
             variant,
             preset,
@@ -621,6 +655,7 @@ async def _handle_queue_batch_start_data(request: web.Request, data: dict) -> we
             }, status=400)
         item_extra_args = raw.get("extra_args")
         try:
+            confirm_preprocess = _preprocess_confirmed(raw, default=True)
             preflight = preflight_training_config(
                 variant,
                 preset,
@@ -639,10 +674,6 @@ async def _handle_queue_batch_start_data(request: web.Request, data: dict) -> we
             }, status=400)
         remaining, extra_args = acknowledge_request_risks(raw, preflight, item_extra_args)
         requires_preprocess = not config_file or not is_web_runtime_config(config_file)
-        confirm_preprocess = bool(
-            raw.get("confirm_preprocess", True)
-            or raw.get("confirm_train_after", False)
-        )
         if not remaining.get("ok", False):
             if not (requires_preprocess and confirm_preprocess and _preflight_allows_preprocess(remaining)):
                 return web.json_response({
@@ -670,330 +701,6 @@ async def _handle_queue_batch_start_data(request: web.Request, data: dict) -> we
             start_paused=start_paused,
         ))
     except (FileNotFoundError, ValueError) as e:
-        return web.json_response({"ok": False, "error": str(e)}, status=400)
-
-
-async def handle_queue_resume(request: web.Request) -> web.Response:
-    svc = request.app["training_service"]
-    data = await request.json()
-    task_id = str(data.get("task_id") or "").strip()
-    checkpoint = str(data.get("checkpoint") or "").strip()
-    duration_overrides = data.get("duration_overrides")
-    gpu_whitelist = data.get("gpu_whitelist")
-    if not task_id:
-        return web.json_response({"ok": False, "error": "缺少 task_id"}, status=400)
-    try:
-        return web.json_response(await svc.enqueue_resume_from_history_task(
-            task_id,
-            checkpoint or None,
-            duration_overrides=duration_overrides,
-            gpu_whitelist=gpu_whitelist,
-        ))
-    except FileNotFoundError as e:
-        return web.json_response({"ok": False, "error": str(e)}, status=404)
-    except ValueError as e:
-        return web.json_response({"ok": False, "error": str(e)}, status=400)
-
-
-async def handle_queue_move(request: web.Request) -> web.Response:
-    svc = request.app["training_service"]
-    data = await request.json()
-    direction = str(data.get("direction") or "").strip()
-    if direction not in {"up", "down", "top", "bottom"}:
-        return web.json_response({"ok": False, "error": "direction 必须是 up、down、top 或 bottom"}, status=400)
-    try:
-        return web.json_response(await svc.move_queue_item(request.match_info["item_id"], direction))
-    except ValueError as e:
-        return web.json_response({"ok": False, "error": str(e)}, status=400)
-
-
-async def handle_queue_retry(request: web.Request) -> web.Response:
-    svc = request.app["training_service"]
-    try:
-        return web.json_response(await svc.retry_queue_item(request.match_info["item_id"]))
-    except FileNotFoundError as e:
-        return web.json_response({"ok": False, "error": str(e)}, status=404)
-    except ValueError as e:
-        return web.json_response({"ok": False, "error": str(e)}, status=400)
-
-
-async def handle_queue_cancel_waiting(request: web.Request) -> web.Response:
-    return await queue_command_response(request, "cancel_waiting_queue_items")
-
-
-async def handle_queue_cancel_all(request: web.Request) -> web.Response:
-    return await queue_command_response(request, "cancel_all_queue_items")
-
-
-async def handle_queue_abort_after_current(request: web.Request) -> web.Response:
-    return await queue_command_response(request, "abort_queue_after_current")
-
-
-async def handle_queue_force_abort(request: web.Request) -> web.Response:
-    return await queue_command_response(request, "force_abort_queue")
-
-
-async def handle_queue_clear(request: web.Request) -> web.Response:
-    return await queue_command_response(request, "clear_finished_queue_items")
-
-
-async def handle_queue_clear_completed(request: web.Request) -> web.Response:
-    return await queue_command_response(request, "clear_completed_queue_items")
-
-
-async def handle_queue_clear_canceled(request: web.Request) -> web.Response:
-    return await queue_command_response(request, "clear_canceled_queue_items")
-
-
-async def handle_queue_clear_error(request: web.Request) -> web.Response:
-    return await queue_command_response(request, "clear_error_queue_items")
-
-
-async def handle_queue_settings(request: web.Request) -> web.Response:
-    svc = request.app["training_service"]
-    data = await request.json()
-    paused = data.get("paused") if "paused" in data else None
-    failure_policy = data.get("failure_policy") if "failure_policy" in data else None
-    auto_retry = data.get("auto_retry") if "auto_retry" in data else None
-    max_attempts = data.get("max_attempts") if "max_attempts" in data else None
-    retry_backoff_sec = data.get("retry_backoff_sec") if "retry_backoff_sec" in data else None
-    try:
-        return web.json_response(await svc.set_queue_settings(
-            paused=bool(paused) if paused is not None else None,
-            failure_policy=str(failure_policy) if failure_policy is not None else None,
-            auto_retry=bool(auto_retry) if auto_retry is not None else None,
-            max_attempts=int(max_attempts) if max_attempts is not None else None,
-            retry_backoff_sec=float(retry_backoff_sec) if retry_backoff_sec is not None else None,
-        ))
-    except ValueError as e:
-        return web.json_response({"ok": False, "error": str(e)}, status=400)
-
-
-async def handle_queue_cancel(request: web.Request) -> web.Response:
-    svc = request.app["training_service"]
-    try:
-        data = await request.json()
-    except Exception:
-        data = {}
-    try:
-        return web.json_response(await svc.cancel_queue_item(
-            request.match_info["item_id"],
-            delete_runtime=bool(data.get("delete_runtime")),
-        ))
-    except FileNotFoundError as e:
-        return web.json_response({"ok": False, "error": str(e)}, status=404)
-    except ValueError as e:
-        return web.json_response({"ok": False, "error": str(e)}, status=400)
-    except OSError as e:
-        return web.json_response({"ok": False, "error": f"删除运行缓存失败: {e}"}, status=500)
-
-
-async def handle_queue_pause(request: web.Request) -> web.Response:
-    svc = request.app["training_service"]
-    data = await request.json()
-    paused = bool(data.get("paused", False))
-    return web.json_response(await svc.set_queue_paused(paused))
-
-
-async def handle_history_list(request: web.Request) -> web.Response:
-    return await history_list_response(request)
-
-
-async def handle_history_batch(request: web.Request) -> web.Response:
-    svc = request.app["training_service"]
-    try:
-        data = await request.json()
-        return web.json_response(svc.batch_update_history_tasks(data))
-    except FileNotFoundError as e:
-        return web.json_response({"ok": False, "error": str(e)}, status=404)
-    except RuntimeError as e:
-        return web.json_response({"ok": False, "error": str(e)}, status=409)
-    except ValueError as e:
-        return web.json_response({"ok": False, "error": str(e)}, status=400)
-
-
-async def handle_history_collection_settings_get(request: web.Request) -> web.Response:
-    svc = request.app["training_service"]
-    return web.json_response(svc.get_history_collection_settings())
-
-
-async def handle_history_collection_settings_put(request: web.Request) -> web.Response:
-    svc = request.app["training_service"]
-    try:
-        data = await request.json()
-        return web.json_response(svc.save_history_collection_settings(data))
-    except ValueError as e:
-        return web.json_response({"ok": False, "error": str(e)}, status=400)
-    except OSError as e:
-        return web.json_response({"ok": False, "error": f"保存集合设置失败: {e}"}, status=500)
-
-
-def _positive_query_int(value) -> int | None:
-    try:
-        number = int(str(value or "").strip())
-    except ValueError:
-        return None
-    return number if number > 0 else None
-
-
-async def handle_history_detail(request: web.Request) -> web.Response:
-    svc = request.app["training_service"]
-    task_id = request.match_info["task_id"]
-    try:
-        payload = svc.get_history_task(task_id)
-        include_logs = str(request.query.get("include_logs") or "1").lower() not in {"0", "false", "no"}
-        if not include_logs:
-            payload["logs"] = []
-            limits = payload.setdefault("limits", {})
-            limits["logs_returned"] = 0
-            limits["logs_truncated"] = bool(limits.get("logs_total"))
-        return web.json_response(payload)
-    except FileNotFoundError as e:
-        return web.json_response({"ok": False, "error": str(e)}, status=404)
-    except ValueError as e:
-        return web.json_response({"ok": False, "error": str(e)}, status=400)
-
-
-async def handle_history_logs(request: web.Request) -> web.Response:
-    svc = request.app["training_service"]
-    task_id = request.match_info["task_id"]
-    offset_value = request.query.get("offset")
-    try:
-        offset = int(offset_value) if offset_value is not None else None
-        limit = _positive_query_int(request.query.get("limit"))
-        if offset is not None and offset < 0:
-            raise ValueError("日志偏移量不能小于 0")
-        return web.json_response(await asyncio.to_thread(svc.get_history_log_page, task_id, offset=offset, limit=limit))
-    except FileNotFoundError as e:
-        return web.json_response({"ok": False, "error": str(e)}, status=404)
-    except ValueError as e:
-        return web.json_response({"ok": False, "error": str(e)}, status=400)
-
-
-async def handle_history_log_search(request: web.Request) -> web.Response:
-    svc = request.app["training_service"]
-    task_id = request.match_info["task_id"]
-    try:
-        cursor = int(request.query.get("cursor") or 0)
-        return web.json_response(await asyncio.to_thread(svc.find_history_log_match,
-            task_id,
-            query=request.query.get("query") or "",
-            cursor=cursor,
-            direction=request.query.get("direction") or "forward",
-        ))
-    except FileNotFoundError as e:
-        return web.json_response({"ok": False, "error": str(e)}, status=404)
-    except ValueError as e:
-        return web.json_response({"ok": False, "error": str(e)}, status=400)
-
-
-async def handle_history_log_download(request: web.Request) -> web.StreamResponse:
-    svc = request.app["training_service"]
-    task_id = request.match_info["task_id"]
-    try:
-        path = svc.get_history_log_path(task_id)
-    except FileNotFoundError as e:
-        return web.json_response({"ok": False, "error": str(e)}, status=404)
-    except ValueError as e:
-        return web.json_response({"ok": False, "error": str(e)}, status=400)
-    headers = {
-        "Content-Disposition": f"attachment; filename*=UTF-8''{quote(f'{task_id}.logs.jsonl')}",
-    }
-    return web.FileResponse(path, headers=headers)
-
-
-async def handle_history_artifact(request: web.Request) -> web.StreamResponse:
-    svc = request.app["training_service"]
-    task_id = request.match_info["task_id"]
-    artifact_key = request.match_info["artifact_key"]
-    try:
-        path = svc.get_history_artifact_path(task_id, artifact_key)
-    except FileNotFoundError as e:
-        return web.json_response({"ok": False, "error": str(e)}, status=404)
-    except ValueError as e:
-        return web.json_response({"ok": False, "error": str(e)}, status=400)
-    disposition = "attachment" if str(request.query.get("download") or "").lower() in {"1", "true", "yes"} else "inline"
-    headers = {
-        "Content-Disposition": f"{disposition}; filename*=UTF-8''{quote(path.name)}",
-        "Content-Type": "text/plain; charset=utf-8",
-    }
-    return web.FileResponse(path, headers=headers)
-
-
-async def handle_config_group_timeline(request: web.Request) -> web.Response:
-    svc = request.app["training_service"]
-    methods_subdir = str(request.query.get("methods_subdir") or "").strip()
-    variant = str(request.query.get("variant") or "").strip()
-    preset = str(request.query.get("preset") or "default").strip() or "default"
-    group_key = str(request.query.get("group_key") or "").strip()
-    include_archived = str(request.query.get("include_archived") or "0").lower() in {"1", "true", "yes"}
-    task_ids = _timeline_task_ids_from_query(request)
-    if not task_ids and not group_key and (not methods_subdir or not variant):
-        return web.json_response({"ok": False, "error": "缺少 group_key 或 methods_subdir/variant"}, status=400)
-    try:
-        return web.json_response(svc.get_config_group_timeline(
-            methods_subdir,
-            variant,
-            preset,
-            group_key=group_key,
-            include_archived=include_archived,
-            task_ids=task_ids,
-        ))
-    except FileNotFoundError as e:
-        return web.json_response({"ok": False, "error": str(e)}, status=404)
-    except ValueError as e:
-        return web.json_response({"ok": False, "error": str(e)}, status=400)
-
-
-def _timeline_task_ids_from_query(request: web.Request) -> list[str]:
-    values: list[str] = []
-    for key in ("task_id", "task_ids"):
-        values.extend(request.query.getall(key, []))
-    out: list[str] = []
-    seen: set[str] = set()
-    for value in values:
-        for part in str(value or "").split(","):
-            task_id = part.strip()
-            if not task_id or task_id in seen:
-                continue
-            out.append(task_id)
-            seen.add(task_id)
-    return out
-
-
-async def handle_history_resume_options(request: web.Request) -> web.Response:
-    svc = request.app["training_service"]
-    task_id = request.match_info["task_id"]
-    try:
-        return web.json_response(svc.get_resume_options(task_id))
-    except FileNotFoundError as e:
-        return web.json_response({"ok": False, "error": str(e)}, status=404)
-    except ValueError as e:
-        return web.json_response({"ok": False, "error": str(e)}, status=400)
-
-
-async def handle_history_update(request: web.Request) -> web.Response:
-    svc = request.app["training_service"]
-    task_id = request.match_info["task_id"]
-    try:
-        data = await request.json()
-        return web.json_response(svc.update_history_task(task_id, data))
-    except FileNotFoundError as e:
-        return web.json_response({"ok": False, "error": str(e)}, status=404)
-    except ValueError as e:
-        return web.json_response({"ok": False, "error": str(e)}, status=400)
-
-
-async def handle_history_delete(request: web.Request) -> web.Response:
-    svc = request.app["training_service"]
-    task_id = request.match_info["task_id"]
-    try:
-        return web.json_response(svc.delete_history_task(task_id))
-    except FileNotFoundError as e:
-        return web.json_response({"ok": False, "error": str(e)}, status=404)
-    except RuntimeError as e:
-        return web.json_response({"ok": False, "error": str(e)}, status=409)
-    except ValueError as e:
         return web.json_response({"ok": False, "error": str(e)}, status=400)
 
 

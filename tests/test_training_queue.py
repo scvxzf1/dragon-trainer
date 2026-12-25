@@ -24,6 +24,9 @@ class _FakeJsonRequest:
     async def json(self):
         return self._payload
 
+    async def read(self):
+        return json.dumps(self._payload).encode()
+
 
 def _patch_queue_paths(tmp_path: Path, monkeypatch):
     queue_dir = tmp_path / "queue"
@@ -1817,6 +1820,45 @@ def test_handle_queue_resume_uses_history_checkpoint_service():
     assert payload["checkpoint"] == "state-dir"
     assert payload["duration_overrides"] == {"max_train_epochs": 1}
     assert payload["gpu_whitelist"] == [1]
+
+
+def test_queue_cancel_validates_body_before_canceling():
+    from unittest.mock import AsyncMock
+
+    from aiohttp.test_utils import make_mocked_request
+
+    service = AsyncMock()
+    service.cancel_queue_item.return_value = {"ok": True}
+
+    async def cancel(body):
+        payload = AsyncMock()
+        payload.readany.side_effect = (body, b"")
+        request = make_mocked_request(
+            "DELETE", "/api/training/queue/q1", match_info={"item_id": "q1"},
+            payload=payload, client_max_size=64,
+        )
+        request.app["training_service"] = service
+        return await training_routes.handle_queue_cancel(request)
+
+    for body in (
+        b"{", b" ", b"\xff", b'{"x":NaN}', b"[]", b"null", b"0", b"false", b'""',
+        b'{"delete_runtime":"false"}', b'{"delete_runtime":1}', b'{"delete_runtime":null}',
+    ):
+        response = asyncio.run(cancel(body))
+        assert response.status == 400, body
+        assert json.loads(response.text)["ok"] is False
+    with pytest.raises(web.HTTPRequestEntityTooLarge) as exc:
+        asyncio.run(cancel(b"x" * 65))
+    assert exc.value.status == 413
+    service.cancel_queue_item.assert_not_called()
+
+    for body, expected in (
+        (b"", False), (b"{}", False),
+        (b'{"delete_runtime":false}', False), (b'{"delete_runtime":true}', True),
+    ):
+        assert asyncio.run(cancel(body)).status == 200
+        service.cancel_queue_item.assert_awaited_once_with("q1", delete_runtime=expected)
+        service.cancel_queue_item.reset_mock()
 
 
 def test_queue_management_routes_call_service():
