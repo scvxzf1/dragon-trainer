@@ -17,6 +17,7 @@ import voluptuous
 from voluptuous import (
     Any,
     ExactSequence,
+    Invalid,
     MultipleInvalid,
     Object,
     Required,
@@ -171,7 +172,7 @@ class ConfigSanitizer:
         try:
             Schema(klass)(value)
             return (value, value)
-        except Exception:
+        except Invalid:
             return ConfigSanitizer.__validate_and_convert_twodim(klass, value)
 
     # subset schema

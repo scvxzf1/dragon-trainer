@@ -108,5 +108,5 @@ def get_git_revision_hash() -> str:
             .decode("ascii")
             .strip()
         )
-    except Exception:
+    except (OSError, subprocess.SubprocessError, UnicodeError):
         return "(unknown)"
