@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from pathlib import Path
 from typing import Any
 
 from library.training.pp.errors import PipelineParallelError
@@ -52,9 +53,13 @@ def _display_project_path(*args, **kwargs):
 
 
 def _planned_mode(config_file: str, extra_args: list[str] | None, fallback: Any) -> str:
+    if not config_file:
+        return effective_distributed_mode({}, fallback)
     try:
         config = load_training_launch_config(config_file, extra_args)
-        return effective_distributed_mode(config or {}, fallback)
+        if config is None:
+            raise ValueError(f"训练配置快照无法读取或解析，已拒绝入队: {Path(config_file).name}")
+        return effective_distributed_mode(config, fallback)
     except PipelineParallelError as exc:
         raise ValueError(str(exc)) from exc
 

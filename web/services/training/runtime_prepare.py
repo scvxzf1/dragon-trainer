@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import shutil
+from pathlib import Path
 from typing import Any
 
 from library.preprocess.captions import CAPTION_SOURCE_CAPTIONS_JSON
@@ -12,13 +13,13 @@ from web.services.training.runtime_common import (
     _dataset_rows_for_estimate,
     _default_preprocess_precision_preference,
     _ensure_runtime_dir_layout,
-    _load_config_file_config,
     _normalize_path_pattern,
     _normalize_trigger_clone,
     _sample_config_from_cfg,
     apply_auto_data_dirs,
     apply_global_model_path_defaults,
     load_merged_config,
+    read_config_file_config,
     toml_dumps_sorted,
 )
 from web.services.training.runtime_paths import (
@@ -43,6 +44,13 @@ _bind_subset_to_cache_pool = _runtime_datasets._bind_subset_to_cache_pool
 _runtime_row_semantics = _runtime_datasets._runtime_row_semantics
 
 
+def _require_training_config(config_file: str) -> dict[str, Any]:
+    cfg = read_config_file_config(config_file)
+    if cfg is None:
+        raise ValueError(f"训练配置无法读取或解析: {Path(config_file).name}")
+    return cfg
+
+
 def _resolve_training_runtime_info(
     variant: str,
     preset: str,
@@ -50,16 +58,11 @@ def _resolve_training_runtime_info(
     extra_args: list[str],
     config_file: str | None = None,
 ) -> tuple[str, str, dict[str, Any]]:
-    output_dir = "output/ckpt"
-    cfg: dict[str, Any] = {}
-    try:
-        if config_file:
-            cfg = _load_config_file_config(config_file)
-        else:
-            cfg = load_merged_config(variant, preset, methods_subdir)
-        output_dir = str(cfg.get("output_dir") or output_dir)
-    except Exception:
-        pass
+    cfg = (
+        _require_training_config(config_file)
+        if config_file else load_merged_config(variant, preset, methods_subdir)
+    )
+    output_dir = str(cfg.get("output_dir") or "output/ckpt")
 
     for idx, arg in enumerate(extra_args):
         if arg == "--output_dir" and idx + 1 < len(extra_args):
@@ -81,7 +84,7 @@ def _ensure_training_data_dirs(
     config_file: str | None = None,
 ) -> dict[str, str]:
     if config_file:
-        cfg = apply_auto_data_dirs(_load_config_file_config(config_file), create=True)
+        cfg = apply_auto_data_dirs(_require_training_config(config_file), create=True)
     else:
         cfg = apply_auto_data_dirs(load_merged_config(variant, preset, methods_subdir), create=True)
     return {
@@ -101,17 +104,15 @@ def _prepare_web_runtime_config(
 ) -> dict[str, Any]:
     source_path = _resolve_display_path(source_config_file or "") if source_config_file else None
     if source_config_file and (source_path is None or not _path_exists(source_path) or not source_path.is_file()):
-        raise FileNotFoundError(f"训练配置不存在: {source_config_file}")
+        raise FileNotFoundError(f"训练配置不存在: {Path(source_config_file).name}")
 
     stem_source = source_path.stem if source_path is not None else variant
     run_stem = _safe_run_stem(stem_source or variant or "run")
 
+    source_cfg = _require_training_config(source_config_file) if source_config_file else {}
     fallback_cfg = load_merged_config(variant, preset, methods_subdir)
     cfg = dict(fallback_cfg)
-    if source_path is not None:
-        source_cfg = _load_config_file_config(_display_settings_path(source_path))
-        if source_cfg:
-            cfg.update(source_cfg)
+    cfg.update(source_cfg)
     cfg = apply_global_model_path_defaults(cfg, fallback=fallback_cfg)
     from web.services.training.extra_args import merge_training_extra_args
 

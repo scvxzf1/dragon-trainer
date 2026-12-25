@@ -384,6 +384,30 @@ def test_prepare_web_runtime_config_fills_blank_model_paths_from_global_settings
     assert original_cfg["vae"] == ""
 
 
+@pytest.mark.parametrize("content", [None, "[broken\n"])
+def test_unreadable_snapshot_does_not_enter_queue(tmp_path, monkeypatch, content):
+    queue = _patch_queue_paths(tmp_path, monkeypatch)
+    service = TrainingService(web.Application())
+    config = tmp_path / "config.runtime.toml"
+    if content is not None:
+        config.write_text(content, encoding="utf-8")
+    with pytest.raises(ValueError, match="快照无法读取或解析"):
+        asyncio.run(service.enqueue_training(
+            "lora", "default", config_file=str(config), requires_preprocess=False, start_paused=True,
+        ))
+    assert service.get_queue_snapshot()["items"] == []
+    assert not (queue / "queue.json").exists()
+
+
+def test_planned_mode_allows_absent_snapshot_and_empty_toml(tmp_path):
+    from web.services.training.queue_enqueue import _planned_mode
+
+    assert _planned_mode("", [], "single") == "single"
+    config = tmp_path / "empty.toml"
+    config.touch()
+    assert _planned_mode(str(config), [], None) == "ddp"
+
+
 def test_enqueue_training_freezes_runtime_config_while_running(tmp_path, monkeypatch):
     _patch_queue_paths(tmp_path, monkeypatch)
     monkeypatch.setattr(training_gpu, "query_gpu_identities", lambda *args, **kwargs: {1: {"uuid": "GPU-1", "name": "Fake"}})

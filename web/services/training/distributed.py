@@ -18,16 +18,19 @@
 
 from __future__ import annotations
 
+import logging
 import subprocess
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
+from web.services.training.common import _int_or_none
 from web.services.training.gpu import (
     classify_pp_hardware_risks,
     query_gpu_hardware_snapshot,
 )
 
+LOGGER = logging.getLogger(__name__)
 DISTRIBUTED_MODES = ("single", "ddp", "pp")
 #: 旧队列/旧设置缺省兼容：无模式字段时按 DDP 处理。
 DEFAULT_DISTRIBUTED_MODE = "ddp"
@@ -75,9 +78,18 @@ def item_distributed_mode(item: dict[str, Any] | None) -> str:
             stat = path.stat()
             version = (stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size)
             return _frozen_item_mode(path, version, tuple(extra_args), stored)
-    except (OSError, ValueError):
-        pass
+    except (OSError, ValueError) as exc:
+        _warn_snapshot_fallback(config_file, type(exc).__name__)
     return stored
+
+
+@lru_cache(maxsize=256)
+def _warn_snapshot_fallback(config_file: str, reason: str) -> None:
+    # 旧队列轮询不能被已清理的快照阻断，也不要每次轮询重复告警。
+    LOGGER.warning(
+        "队列快照 %s 无法核实分布式模式（%s），仅按队列记录或默认模式展示",
+        Path(config_file).name, reason,
+    )
 
 
 @lru_cache(maxsize=2048)
@@ -93,8 +105,9 @@ def _frozen_item_mode(
         config = load_training_launch_config(str(path), list(extra_args))
         if config is not None:
             return effective_distributed_mode(config, stored)
-    except (ValueError, PipelineParallelError):
-        pass
+        _warn_snapshot_fallback(str(path), "配置无法读取或解析")
+    except (ValueError, PipelineParallelError) as exc:
+        _warn_snapshot_fallback(str(path), type(exc).__name__)
     return stored
 
 
@@ -176,17 +189,70 @@ def _pp_check(
     return payload
 
 
-def _row_batch_size(row: dict[str, Any], cfg: dict[str, Any]) -> int:
-    """Per-subset batch size (settings → row → cfg train_batch_size → 1)."""
+def _row_batch_size(row: dict[str, Any], cfg: dict[str, Any]) -> int | None:
+    """Match prefer_train_batch_size=True without coercing invalid input to 1."""
 
-    settings = row.get("settings") if isinstance(row.get("settings"), dict) else {}
-    value = row.get("batch_size", settings.get("batch_size"))
+    value = cfg.get("train_batch_size")
     if value in (None, ""):
-        value = cfg.get("train_batch_size")
-    try:
-        return max(1, int(value or 1))
-    except (TypeError, ValueError):
-        return 1
+        settings = row.get("settings") if isinstance(row.get("settings"), dict) else {}
+        value = row.get("batch_size", settings.get("batch_size", 1))
+    batch = _int_or_none(value)
+    return batch if batch is not None and batch > 0 else None
+
+
+def _pp_dataset_rows(cfg: dict[str, Any]) -> list[dict[str, Any]]:
+    from web.services.config.datasets import (
+        _dataset_config_path_from_cfg,
+        _dataset_rows_for_estimate,
+        _dataset_rows_from_config,
+    )
+
+    if not cfg.get("dataset_config"):
+        return _dataset_rows_for_estimate(cfg)
+
+    import toml
+
+    path = _dataset_config_path_from_cfg(cfg)
+    if path is None:
+        raise ValueError("数据集配置路径无效")
+    data = toml.loads(path.read_text(encoding="utf-8"))
+    rows = _dataset_rows_from_config(data, cfg)
+    # 编辑器会把非法 batch_size 归一为 1。没有训练覆盖时，诊断须保留原值。
+    if cfg.get("train_batch_size") in (None, ""):
+        general = data.get("general") if isinstance(data.get("general"), dict) else {}
+        batches = (
+            dataset.get("batch_size", general.get("batch_size", 1))
+            for dataset in data["datasets"] for _ in dataset["subsets"]
+        )
+        for row, batch in zip(rows, batches, strict=True):
+            row["batch_size"] = batch
+    return rows
+
+
+def _invalid_batch_check(field: str = "train_batch_size") -> dict[str, str]:
+    return _pp_check("error", "dataset_batch_size_invalid", f"{field} 必须为正整数。")
+
+
+def _pp_batch_check(rows: list[dict[str, Any]], cfg: dict[str, Any]) -> dict[str, str]:
+    sizes: set[int] = set()
+    for index, row in enumerate(rows, start=1):
+        batch = _row_batch_size(row, cfg)
+        if batch is None:
+            if cfg.get("train_batch_size") not in (None, ""):
+                return _invalid_batch_check()
+            return _invalid_batch_check(f"子集 {index} 的 batch_size")
+        sizes.add(batch)
+    if len(sizes) > 1:
+        return _pp_check(
+            "error",
+            "dataset_batch_size_mismatch",
+            "多子集 batch_size 不一致（必败）："
+            + "、".join(str(value) for value in sorted(sizes))
+            + "。PP wire 按固定 batch 构建缓冲，请统一各子集 batch_size。",
+        )
+    return _pp_check(
+        "info", "dataset_batch_size_uniform", f"各子集生效的 batch_size 一致（{next(iter(sizes))}）。",
+    )
 
 
 def _row_image_dir(row: dict[str, Any], resolve_path: Any) -> Path | None:
@@ -315,11 +381,16 @@ def diagnose_pp_dataset_readiness(cfg: dict[str, Any]) -> list[dict[str, str]]:
     全部复用现有实现（estimate_buckets census + cache_audit），只读。
     """
 
-    from web.services.config.datasets import _dataset_rows_for_estimate
     from web.services.config.preflight_runtime import _resolve_project_path
 
     checks: list[dict[str, str]] = []
-    rows = _dataset_rows_for_estimate(cfg)
+    try:
+        rows = _pp_dataset_rows(cfg)
+    except (OSError, ValueError):
+        return [_pp_check(
+            "warning", "dataset_config_unreadable",
+            "数据集配置无法读取或解析，未能核对 PP 分桶、批大小和缓存。",
+        )]
     if not rows:
         checks.append(_pp_check(
             "info",
@@ -332,16 +403,24 @@ def diagnose_pp_dataset_readiness(cfg: dict[str, Any]) -> list[dict[str, str]]:
     union_buckets: set[tuple[int, int]] = set()
     partial = False
     missing_dirs = 0
-    for index, row in enumerate(rows, start=1):
-        census = _census_for_row(row, cfg, _resolve_project_path)
+    for row in rows:
+        try:
+            census = _census_for_row(row, cfg, _resolve_project_path)
+        except (OSError, ValueError):
+            partial = True
+            continue
         if census is None:
             missing_dirs += 1
             continue
-        if census.get("status") != "ready":
+        if (
+            census.get("status") != "ready" or not census.get("buckets")
+            or census.get("unreadable_count") or census.get("unscanned_count")
+        ):
             partial = True
-        for bucket in census.get("buckets") or []:
+            continue
+        for bucket in census["buckets"]:
             union_buckets.add((int(bucket["width"]), int(bucket["height"])))
-    if len(rows) < 2:
+    if len(rows) < 2 and not (missing_dirs or partial):
         checks.append(_pp_check(
             "info",
             "dataset_single_subset",
@@ -353,7 +432,13 @@ def diagnose_pp_dataset_readiness(cfg: dict[str, Any]) -> list[dict[str, str]]:
             "dataset_dir_missing",
             f"{missing_dirs} 个子集目录不存在或不可读，桶一致性检测不完整。",
         ))
-    if len(union_buckets) > 1:
+    if partial or missing_dirs:
+        checks.append(_pp_check(
+            "warning",
+            "dataset_census_partial",
+            "桶统计不完整，无法判断 PP 单桶约束。请检查子集目录、图片可读性和扫描范围。",
+        ))
+    elif len(union_buckets) > 1:
         sample = "、".join(f"{w}x{h}" for w, h in sorted(union_buckets)[:5])
         checks.append(_pp_check(
             "error",
@@ -368,33 +453,8 @@ def diagnose_pp_dataset_readiness(cfg: dict[str, Any]) -> list[dict[str, str]]:
             "dataset_bucket_uniform",
             f"所有子集桶一致（{width}x{height}），满足 PP 单桶 wire 约束。",
         ))
-    if partial:
-        checks.append(_pp_check(
-            "warning",
-            "dataset_census_partial",
-            "桶统计不完整（存在不可读/未扫描图片），桶一致性结论可能有偏差。",
-        ))
 
-    # batch_size 一致：PP wire batch 是固定的，多子集不同 batch_size 必败。
-    batch_sizes = {
-        _row_batch_size(row, cfg)
-        for row in rows
-    }
-    if len(batch_sizes) > 1:
-        checks.append(_pp_check(
-            "error",
-            "dataset_batch_size_mismatch",
-            "多子集 batch_size 不一致（必败）："
-            + "、".join(str(value) for value in sorted(batch_sizes))
-            + "。PP wire 按固定 batch 构建缓冲，请统一各子集 batch_size。",
-        ))
-    else:
-        checks.append(_pp_check(
-            "info",
-            "dataset_batch_size_uniform",
-            f"各子集 batch_size 一致（{sorted(batch_sizes)[0] if batch_sizes else 1}）。",
-        ))
-
+    checks.append(_pp_batch_check(rows, cfg))
     checks.extend(_pp_cache_checks(rows, cfg, _resolve_project_path))
     return checks
 
@@ -459,11 +519,9 @@ def _parse_topology_pairs(text: str) -> list[tuple[int, int, str]]:
 def _pp_comm_path_check(
     device_indices: list[int] | None = None,
 ) -> dict[str, str] | None:
-    """Report the GPU-to-GPU link NCCL will use for stage-to-stage traffic.
+    """Report GPU topology without predicting NCCL routing or performance.
 
-    NCCL already degrades on its own (NVLink -> PCIe P2P -> host bounce), so this
-    row is informational: it tells the operator what to expect and never blocks a
-    run.  Returns ``None`` when the topology cannot be read at all.
+    Returns ``None`` when the topology cannot be read at all.
 
     ``device_indices`` are PCI-bus ordinals -- the same namespace the launch path
     uses (``CUDA_DEVICE_ORDER=PCI_BUS_ID`` + ``CUDA_VISIBLE_DEVICES``), so they can
@@ -503,15 +561,13 @@ def _pp_comm_path_check(
         return _pp_check(
             "info",
             "comm_path_nvlink",
-            f"通信路径：检测到 NVLink（{shown}）。stage 间 p2p 会走 NVLink，"
-            "实测约 87 GB/s；每步通信仅约 16 MB、占比 ~0.002%，不构成瓶颈。",
+            f"GPU 拓扑检测到 NVLink（{shown}）。实际通信路径和带宽需在运行时确认。",
         )
     shown = "、".join(f"GPU{a}<->GPU{b} {link}" for a, b, link in pairs[:4])
     return _pp_check(
         "info",
         "comm_path_pcie",
-        f"通信路径：未检测到 NVLink（{shown}）。NCCL 会自动回退到 PCIe P2P 或经 host 中转，"
-        "不会阻断训练；实测带宽从 87 GB/s 压到 5.6 GB/s 时每步约慢 1%。",
+        f"GPU 拓扑未检测到 NVLink（{shown}）。实际通信路径和带宽需在运行时确认。",
     )
 
 
@@ -583,6 +639,9 @@ def diagnose_pp_config(
     enabled = pipeline_parallel_enabled(cfg)
     if not enabled:
         return checks
+    # 微批检查和 admission 会把 0 当成 1；先拒绝非法的显式训练 batch。
+    if _row_batch_size({}, cfg) is None:
+        return [_invalid_batch_check()]
 
     try:
         validate_pipeline_parallel_config(cfg, world_size=world_size)
@@ -675,7 +734,9 @@ def diagnose_distributed_training(
         except Exception as exc:  # noqa: BLE001
             checks.append(_pp_check("error", "diagnosis_error", f"PP 配置诊断异常：{exc}"))
         try:
-            checks.extend(diagnose_pp_dataset_readiness(cfg))
+            for check in diagnose_pp_dataset_readiness(cfg):
+                if check not in checks:
+                    checks.append(check)
         except Exception as exc:  # noqa: BLE001
             checks.append(_pp_check("error", "diagnosis_error", f"PP 数据集诊断异常：{exc}"))
 

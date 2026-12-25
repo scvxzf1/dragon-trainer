@@ -18,6 +18,30 @@ from web.services.config import (
 from web.services.config.preflight import _check_dataset_image_dirs
 from web.services.config.preflight_history import _check_output_dir_history_reuse
 from web.services.model_config_service import ModelConfigFileError
+from web.services.training import runtime_prepare
+
+
+def test_runtime_config_read_failure_precedes_fallback_and_directory_creation(tmp_path, monkeypatch):
+    source = tmp_path / "broken.toml"
+    source.write_text("[broken\n", encoding="utf-8")
+    monkeypatch.setattr(runtime_prepare, "load_merged_config", lambda *_: pytest.fail("unexpected fallback"))
+    args = ("lora", "default", "gui-methods")
+    with pytest.raises(ValueError, match="broken.toml"):
+        runtime_prepare._resolve_training_runtime_info(*args, ["--output_dir=other"], str(source))
+    with pytest.raises(ValueError, match="broken.toml"):
+        runtime_prepare._ensure_training_data_dirs(*args, config_file=str(source))
+    with pytest.raises(ValueError, match="broken.toml"):
+        runtime_prepare._prepare_web_runtime_config(*args, source_config_file=str(source))
+    assert list(tmp_path.iterdir()) == [source]
+
+
+def test_runtime_config_empty_toml_accepts_cli_output_dir(tmp_path):
+    source = tmp_path / "empty.toml"
+    source.touch()
+    output, sample, _ = runtime_prepare._resolve_training_runtime_info(
+        "lora", "default", "gui-methods", ["--output_dir=other"], str(source),
+    )
+    assert (output, sample) == ("other", "other/sample")
 
 
 def test_global_settings_corruption_is_reported_with_path(tmp_path, monkeypatch):
