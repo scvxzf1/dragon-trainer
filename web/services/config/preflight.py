@@ -7,6 +7,7 @@ Compatibility facade. Implementation lives in:
 - ``preflight_compat``: checkpoint / network / sample / preprocess env checks
 - ``preflight_history``: history output-dir reuse checks
 - ``preflight_dataset_checks``: dataset image / source / cache checks
+- ``component_preflight``: declarative per-family model component specs
 
 This module is loaded by ``web.services.config_service`` as part of the
 compatibility facade.  It keeps facade access lazy so the module can also be
@@ -22,10 +23,8 @@ from typing import Any
 import toml
 
 from library.config.normalize import parse_bool
-from library.models.family_registry import (
-    dispatch_model_family,
-    normalize_registered_family,
-)
+from library.models.family_registry import normalize_registered_family
+from web.services.config.component_preflight import run_model_component_preflight
 from web.services.config.common import _bool_value
 from web.services.config.dataset_media import _dataset_image_files
 from web.services.config.metadata import DATASET_IMAGE_EXTS
@@ -417,193 +416,6 @@ def preflight_training_config(
             for pattern in (*_WEIGHT_FILE_GLOBS, *_WEIGHT_INDEX_GLOBS)
         )
 
-    def check_model_component_source(
-        key: str,
-        label: str,
-        component: str,
-        suffixes: tuple[str, ...] = (".safetensors", ".pt", ".pth", ".bin", ".ckpt"),
-    ) -> None:
-        raw = cfg.get(key)
-        if not raw:
-            add("error", key, f"{label} 未填写")
-            return
-        root = _resolve_project_path(str(raw))
-        if not root.exists():
-            add("error", key, f"{label} 不存在", root)
-            return
-        if root.is_file():
-            if suffixes and root.suffix.lower() not in suffixes:
-                add("warning", key, f"{label} 后缀不是常见格式 {', '.join(suffixes)}", root)
-                return
-            add("ok", key, f"{label} 存在", root)
-            return
-        if not root.is_dir():
-            add("error", key, f"{label} 既不是文件也不是目录", root)
-            return
-        path = root / component if (root / component).is_dir() else root
-        if (path / "config.json").is_file() or _dir_has_weights(path):
-            add("ok", key, f"{label} 组件目录存在", path)
-            return
-        add("error", key, f"{label} 目录缺少 config.json 或权重文件", root)
-
-    def check_diffusers_component(key: str, label: str, component: str) -> None:
-        check_model_component_source(key, label, component)
-
-    def check_z_image_component(key: str, label: str, component: str) -> None:
-        raw = cfg.get(key)
-        if not raw:
-            add("error", key, f"{label} 未填写")
-            return
-        root = _resolve_project_path(str(raw))
-        if not root.exists():
-            add("error", key, f"{label} 不存在", root)
-            return
-        if root.is_dir():
-            check_model_component_source(key, label, component)
-        elif root.is_file():
-            if component == "transformer":
-                from safetensors import SafetensorError
-                from library.quantization.qtip_format import inspect_qtip_checkpoint
-
-                try:
-                    if inspect_qtip_checkpoint(root, family="z_image") is not None:
-                        add("ok", key, f"{label} Z-Image QTIP 1MAD 预量化权重存在且格式匹配", root)
-                        return
-                except ValueError as exc:
-                    if "QTIP" in str(exc):
-                        return
-                except (OSError, SafetensorError) as exc:
-                    logger.warning(
-                        "Failed to read Z-Image %s header for QTIP detection (%s)",
-                        component,
-                        type(exc).__name__,
-                    )
-            from library.models.z_image.weights import (
-                ZImageCheckpointError,
-                validate_z_image_single_file,
-            )
-
-            try:
-                validate_z_image_single_file(str(root), component)
-                add("ok", key, f"{label} Z-Image 单文件存在且格式匹配", root)
-            except ZImageCheckpointError as exc:
-                add("warning", key, f"{label} 单文件非标准格式，将按通用权重尝试加载: {exc}", root)
-        else:
-            add("error", key, f"{label} 既不是文件也不是目录", root)
-            return
-
-        if component == "text_encoder":
-            from library.models.z_image.weights import resolve_z_image_tokenizer_path
-
-            # Keep the user-facing path here. Resolving a ComfyUI ``models``
-            # symlink first loses the sibling ``comfy/text_encoders`` tree.
-            tokenizer = Path(resolve_z_image_tokenizer_path(str(raw)))
-            has_config = (tokenizer / "tokenizer_config.json").is_file()
-            has_vocab = (tokenizer / "tokenizer.json").is_file() or (
-                (tokenizer / "vocab.json").is_file()
-                and (tokenizer / "merges.txt").is_file()
-            )
-            if not has_config or not has_vocab:
-                add(
-                    "error",
-                    "z_image_tokenizer",
-                    "Z-Image Qwen3 缺少 tokenizer 资源",
-                    tokenizer,
-                )
-            else:
-                add(
-                    "ok",
-                    "z_image_tokenizer",
-                    "Z-Image tokenizer 资源存在",
-                    tokenizer,
-                )
-
-        if component == "transformer" and "turbo" in root.name.casefold():
-            add(
-                "warning",
-                "z_image_variant",
-                "检测到 Z-Image Turbo 蒸馏模型；可以加载训练，但标准 LoRA 训练会改变其少步蒸馏特性，基础版更适合作为通用训练底模",
-                root,
-            )
-
-    def check_moss_image_component(key: str, label: str, component: str) -> None:
-        """Validate one MOSS component across Diffusers/HF directories and single files."""
-        raw = cfg.get(key)
-        if not raw:
-            add("error", key, f"{label} 未填写")
-            return
-        root = _resolve_project_path(str(raw))
-        if not root.exists():
-            add("error", key, f"{label} 不存在", root)
-            return
-        if root.is_file():
-            if component == "transformer":
-                from safetensors import SafetensorError
-                from library.quantization.qtip_format import inspect_qtip_checkpoint
-
-                try:
-                    if inspect_qtip_checkpoint(root, family="moss_image") is not None:
-                        add("ok", key, f"{label} MOSS QTIP 1MAD 预量化权重存在且格式匹配", root)
-                        return
-                except ValueError as exc:
-                    if "QTIP" in str(exc):
-                        return
-                except (OSError, SafetensorError) as exc:
-                    logger.warning(
-                        "Failed to read MOSS-Image %s header for QTIP detection (%s)",
-                        component,
-                        type(exc).__name__,
-                    )
-            if component == "text_encoder":
-                from library.models.moss_image.cache_policy import is_comfy_w4a8
-
-                try:
-                    if is_comfy_w4a8(root):
-                        label = f"{label} ComfyUI Qwen3.5 W4A8"
-                except (OSError, ValueError) as exc:
-                    add("error", key, str(exc), root)
-                    return
-            add("ok", key, f"{label} 单文件存在", root)
-            path = root
-        elif root.is_dir():
-            component_dir = root / component
-            path = component_dir if component_dir.is_dir() else root
-            if not (path / "config.json").is_file() and not _dir_has_weights(path):
-                add("error", key, f"{label} 目录缺少 config.json 或权重文件", root)
-                return
-            add("ok", key, f"{label} MOSS 组件存在", path)
-        else:
-            add("error", key, f"{label} 既不是文件也不是目录", root)
-            return
-
-        if component != "text_encoder":
-            return
-        from library.models.moss_image.cache_policy import resolve_tokenizer_path
-
-        try:
-            tokenizer = Path(resolve_tokenizer_path(str(root)))
-        except FileNotFoundError:
-            tokenizer = (root.parent if root.is_file() else root) / "tokenizer"
-        has_config = (tokenizer / "tokenizer_config.json").is_file()
-        has_vocab = (tokenizer / "tokenizer.json").is_file() or (
-            (tokenizer / "vocab.json").is_file()
-            and (tokenizer / "merges.txt").is_file()
-        )
-        if not has_config or not has_vocab:
-            add(
-                "error",
-                "moss_image_tokenizer",
-                "MOSS Qwen3.5 缺少分词器，请检查相邻 tokenizer 目录或 ComfyUI/comfy/text_encoders/qwen35_tokenizer",
-                tokenizer,
-            )
-        else:
-            add(
-                "ok",
-                "moss_image_tokenizer",
-                "MOSS tokenizer 资源存在",
-                tokenizer,
-            )
-
     family_valid = True
     raw_family = cfg.get("model_family")
     try:
@@ -644,53 +456,14 @@ def preflight_training_config(
     )
     _check_no_dataset_regularization_config(cfg, add)
     _check_output_dir_history_reuse(cfg, add)
-    def check_generic_components() -> None:
-        check_model_component_source(
-            "pretrained_model_name_or_path",
-            "基础 DiT 模型",
-            "transformer",
-            (".safetensors", ".pt", ".pth", ".ckpt"),
-        )
-        check_model_component_source(
-            "qwen3",
-            "Qwen3 文本编码器",
-            "text_encoder",
-            (".safetensors", ".pt", ".pth", ".bin"),
-        )
-        check_model_component_source(
-            "vae",
-            "VAE 模型",
-            "vae",
-            (".safetensors", ".pt", ".pth", ".ckpt"),
-        )
-
-    def check_z_image_components() -> None:
-        check_z_image_component(
-            "pretrained_model_name_or_path", "基础 DiT 模型", "transformer"
-        )
-        check_z_image_component("qwen3", "Qwen3 文本编码器", "text_encoder")
-        check_z_image_component("vae", "VAE 模型", "vae")
-
-    def check_moss_image_components() -> None:
-        check_moss_image_component(
-            "pretrained_model_name_or_path", "基础 DiT 模型", "transformer"
-        )
-        check_moss_image_component("qwen3", "Qwen3 文本编码器", "text_encoder")
-        check_moss_image_component("vae", "VAE 模型", "vae")
-
     if family_valid:
-        component_checker = dispatch_model_family(
+        run_model_component_preflight(
             family,
-            operation="model component preflight",
-            handlers={
-                "anima": check_generic_components,
-                "krea2_raw": check_generic_components,
-                "z_image": check_z_image_components,
-                "qwen_image_2_1": check_generic_components,
-                "moss_image": check_moss_image_components,
-            },
+            cfg,
+            add=add,
+            resolve_path=_resolve_project_path,
+            dir_has_weights=_dir_has_weights,
         )
-        component_checker()
     if cfg.get("pretrained_model_name_or_path"):
         check_mixed_nf4(
             cfg,
