@@ -43,7 +43,11 @@ function renderWorkspace() {
   };
 }
 
-function createFetchMock(includeSecondConfig = false, locateKey?: string) {
+function createFetchMock(
+  includeSecondConfig = false,
+  locateKey?: string,
+  initialMerged: Record<string, unknown> = {},
+) {
   let content = 'output_name = "dragon-run"\nmax_train_steps = 1600\n';
   let merged = {
     output_name: "dragon-run",
@@ -55,6 +59,7 @@ function createFetchMock(includeSecondConfig = false, locateKey?: string) {
     train_batch_size: 1,
     dataset_config: "configs/datasets/alpha.toml",
     gradient_checkpointing: true,
+    ...initialMerged,
   } as Record<string, unknown>;
   const fetchMock = vi.fn(
     async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -71,6 +76,7 @@ function createFetchMock(includeSecondConfig = false, locateKey?: string) {
             },
             { name: "anima" },
             { name: "z_image" },
+            { name: "qwen_image_2_1" },
           ],
         });
       if (url === "/api/settings/model-configs")
@@ -363,6 +369,27 @@ describe("TrainingWorkspace", () => {
     expect(screen.getByLabelText("参数视图")).toHaveValue("applicable");
   });
 
+  it("locates preview text-cache preflight errors at the text-cache setting", async () => {
+    vi.stubGlobal("fetch", createFetchMock(false, "preview_text_cache", {
+      model_family: "qwen_image_2_1",
+      sample_at_first: true,
+      use_text_cache: false,
+    }));
+    const user = userEvent.setup();
+    renderWorkspace();
+    await user.click(screen.getByRole("tab", { name: "训练计划" }));
+    await screen.findByLabelText("输出名称");
+    await user.click(screen.getByRole("button", { name: "预检" }));
+    const locate = await screen.findByRole("button", { name: "定位 preview_text_cache" });
+    await user.click(locate);
+
+    expect(document.getElementById("training-tab-input")).toHaveAttribute("data-active", "true");
+    expect(await screen.findByLabelText("使用文本缓存")).toBeVisible();
+    expect(screen.getByLabelText("使用文本缓存")).not.toBeChecked();
+    expect(screen.getByLabelText("参数视图")).toHaveValue("all");
+    expect(screen.getByLabelText("搜索参数")).toHaveValue("use_text_cache");
+  });
+
   it("saves boolean field edits as JSON booleans through the workspace handler", async () => {
     const fetchMock = createFetchMock();
     vi.stubGlobal("fetch", fetchMock);
@@ -371,15 +398,15 @@ describe("TrainingWorkspace", () => {
 
     const vaeCache = await screen.findByLabelText("使用 VAE 缓存");
     await waitFor(() => expect(vaeCache).toBeEnabled());
-    expect(vaeCache).not.toBeChecked();
-    await user.click(vaeCache);
     expect(vaeCache).toBeChecked();
+    await user.click(vaeCache);
+    expect(vaeCache).not.toBeChecked();
 
     await user.click(screen.getByRole("button", { name: "保存配置" }));
     await waitFor(() => expect(screen.getByText("保存成功")).toBeInTheDocument());
 
     const values = requestBody(fetchMock, "/api/config/raw", "PATCH").values;
-    expect(values).toHaveProperty("use_vae_cache", true);
+    expect(values).toHaveProperty("use_vae_cache", false);
     expect(typeof values.use_vae_cache).toBe("boolean");
   });
 

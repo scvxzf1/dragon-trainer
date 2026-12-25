@@ -1129,7 +1129,10 @@ def _check_qwen_image_2_1_contract(out: _CompatBuilder, config, *,
     sampling = any(_bool_value(_get(config, key)) if key == "sample_at_first"
                    else _int_value(_get(config, key)) > 0
                    for key in ("sample_at_first", "sample_every_n_steps", "sample_every_n_epochs"))
-    forbid("preview_text_cache", sampling and not _bool_value(_get(config, "cache_text_encoder_outputs")),
+    text_cache_enabled = _get(
+        config, "use_text_cache", _get(config, "cache_text_encoder_outputs")
+    )
+    forbid("preview_text_cache", sampling and not _bool_value(text_cache_enabled),
            f"{family} preview requires cached text encoder outputs")
     forbid("layer_start", _get(config, "layer_start") is not None or _get(config, "layer_end") is not None,
            f"{family} layer-range targeting is not implemented")

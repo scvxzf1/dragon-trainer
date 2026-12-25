@@ -100,7 +100,7 @@
    - Z-Image/Qwen/Anima/Krea-2 的预量化 `main-mlp-nf4-v1` 混合文件仅限 BF16 eager + full checkpoint，不等同于开放通用 `base_compute="nf4"`。
    - `train_session.py` 在 `resolve_mixed_precision` 改写精度后必须调用 `recheck_compat_after_precision_resolve` 二次门禁，防止 `sm<80` 自动降为 `fp16` 后绕过 BF16-only 约束。
 8. **Pipeline Parallel（PP v0）边界**：`library/training/pp/gate.py` 是唯一门禁；当前 `anima`、`krea2_raw`、`moss_image` 已启用 `torch_pipelining_1f1b` 专用训练会话（2 stages、1F1B、`mixed_precision="fp16"` + GradScaler、禁用量化与普通 `blocks_to_swap`；仅 Krea-2 PP 支持专属 `pipeline_parallel_blocks_to_swap` 且要求 `train_batch_size` 整除微批数），其余族与 Accelerate DDP 内部路径严格 fail-closed。
-9. **兼容预检策略（`compat_unverified_policy`）**：`library/training/compat_matrix.py::check_training_compat` 默认 `warn`（仅降级已审计的 7 个 C1 code 并打日志/metadata `ss_compat_unverified_*`）；`allow` 仅额外放行 14 个本族未读取的 C2-ignored no-op 键；`C2-raise`、`C3`、输入校验与语义冲突在三档恒为 error。改动降级面必须同步 [`docs/findings/compat_unverified_policy_20261109.md`](docs/findings/compat_unverified_policy_20261109.md) 与 `tests/test_compat_unverified_policy.py`。
+9. **兼容预检策略（`compat_unverified_policy`）**：`library/training/compat_matrix.py::check_training_compat` 默认 `warn`（仅降级已审计的 7 个 C1 code 并打日志/metadata `ss_compat_unverified_*`）；`allow` 仅额外放行 13 个本族未读取的 C2-ignored no-op 键；`C2-raise`、`C3`、输入校验与语义冲突在三档恒为 error。改动降级面必须同步 [`docs/findings/compat_unverified_policy_20261109.md`](docs/findings/compat_unverified_policy_20261109.md) 与 `tests/test_compat_unverified_policy.py`。
 10. **LoRA 路由、Attention、Mask 与 Merge**：
     - LoRA 路由仅由三轴（`use_moe_style`、`route_per_layer`、`router_source`）与新 metadata stamp 表达，不恢复旧 `ss_use_hydra` fallback。
     - 全局 FEI（`route_per_layer=False, router_source="fei"`）每步由 `network.set_fei(z_t)` 计算并按引用共享；T-LoRA 时间步 mask 同样通过单步共享 buffer 更新，不穿透 Linear 签名。

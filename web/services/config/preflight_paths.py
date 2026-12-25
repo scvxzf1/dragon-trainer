@@ -89,9 +89,24 @@ def _load_training_config_for_web_run(
     source = _config_file_path(config_file)
     if source is not None:
         try:
-            cfg.update(expand_env_vars_in_obj(toml.loads(source.read_text(encoding="utf-8"))))
+            selected_config = expand_env_vars_in_obj(
+                toml.loads(source.read_text(encoding="utf-8"))
+            )
         except toml.TomlDecodeError as exc:
             raise ValueError(f"训练配置 TOML 解析失败: {config_file}") from exc
+        from library.config import schema as config_schema
+        from web.services.config.schema_gate import ensure_schema_populated
+
+        ensure_schema_populated()
+        text_cache_override = None
+        has_text_cache_override = False
+        for key, value in selected_config.items():
+            if config_schema.resolve_alias(key) == "use_text_cache":
+                text_cache_override = value
+                has_text_cache_override = True
+        if has_text_cache_override:
+            selected_config["use_text_cache"] = text_cache_override
+        cfg.update(selected_config)
     cfg = apply_global_model_path_defaults(cfg, fallback=fallback_cfg)
     return apply_auto_data_dirs(cfg)
 

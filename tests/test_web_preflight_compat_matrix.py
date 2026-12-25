@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from tests.web_config_test_support import _write_selected_checkpoint_preflight_config
 from web.services import config_service
 
@@ -83,6 +85,40 @@ def test_preflight_rejects_qwen_register_tokens_before_network_creation(
         "num_registers" in message
         for message in _messages(result, "errors", "network_module")
     )
+
+
+@pytest.mark.parametrize(
+    ("cache_lines", "expects_preview_error"),
+    [
+        (["use_text_cache = true"], False),
+        (["use_text_cache = false"], True),
+        (["cache_text_encoder_outputs = true"], False),
+        (["cache_text_encoder_outputs = false"], True),
+        (["cache_text_encoder_outputs_to_disk = false"], True),
+        (["cache_text_encoder_outputs = true", "use_text_cache = false"], True),
+    ],
+)
+def test_qwen_preview_preflight_uses_canonical_text_cache_setting(
+    tmp_path: Path, monkeypatch, cache_lines: list[str], expects_preview_error: bool
+) -> None:
+    _write_selected_checkpoint_preflight_config(
+        tmp_path,
+        monkeypatch,
+        [
+            'model_family = "qwen_image_2_1"',
+            "sample_at_first = true",
+            *cache_lines,
+        ],
+    )
+    base_config = tmp_path / "configs" / "base.toml"
+    base_config.write_text(
+        base_config.read_text(encoding="utf-8") + "\nuse_text_cache = true\n",
+        encoding="utf-8",
+    )
+
+    result = _preflight()
+
+    assert bool(_messages(result, "errors", "preview_text_cache")) is expects_preview_error
 
 
 def test_preflight_uses_shared_matrix_for_block_swap_soft_tokens_and_functional_loss(
