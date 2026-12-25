@@ -198,7 +198,7 @@ export type MemoryPipelineNode = {
 };
 
 export function memoryPipelineNodes(draft: TrainingDraft, warnings: MemoryWarningItem[]): MemoryPipelineNode[] {
-  const family = normalizeModelFamily(draft.model_family || "anima");
+  const family = normalizeModelFamily(draft.model_family ?? "anima");
   const capability = modelFamilyCapability(family);
   const enabled = (key: string) => normalizeBooleanConfigValue(key, draft[key]);
   const warnKeys = new Set(warnings.map((item) => item.key));
@@ -217,6 +217,7 @@ export function memoryPipelineNodes(draft: TrainingDraft, warnings: MemoryWarnin
   const blocks = Number(draft.blocks_to_swap || 0);
   const transfer = String(draft.block_swap_transfer_dtype || "bf16");
   const compile = enabled("torch_compile");
+  const unknownFamily = !capability;
   const compileUnsupported = capability?.ui_constraints?.torch_compile === false;
   const batch = Number(draft.train_batch_size || 1);
   const accum = Number(draft.gradient_accumulation_steps || 1);
@@ -270,14 +271,16 @@ export function memoryPipelineNodes(draft: TrainingDraft, warnings: MemoryWarnin
         ? "active"
         : "muted";
 
-  const compileValue = compile ? "已开启" : compileUnsupported ? "该族不支持" : "关闭";
-  const compileDetail = compile
+  const compileValue = unknownFamily ? "能力未知" : compile ? "已开启" : compileUnsupported ? "该族不支持" : "关闭";
+  const compileDetail = unknownFamily
+    ? "未注册模型族，无法确认 torch.compile 支持"
+    : compile
     ? `范围 ${String(draft.compile_block_scope || "resident")}`
     : compileUnsupported
       ? `${capability?.display_name || family} 固定 Eager`
       : "Eager 执行";
   const compileStatus: MemoryPipelineNode["status"] =
-    warnKeys.has("torch_compile") ? "warning" : compile ? "active" : "muted";
+    warnKeys.has("torch_compile") || unknownFamily ? "warning" : compile ? "active" : "muted";
 
   return [
     {
@@ -343,7 +346,8 @@ export type MemoryRelationHint = {
 
 /** Contextual cross-field coupling rules surfaced directly inside active groups & presets. */
 export function memoryRelationHints(draft: TrainingDraft): Record<string, MemoryRelationHint[]> {
-  const family = normalizeModelFamily(draft.model_family || "anima");
+  const family = normalizeModelFamily(draft.model_family ?? "anima");
+  const capability = modelFamilyCapability(family);
   const enabled = (key: string) => normalizeBooleanConfigValue(key, draft[key]);
   const compute = String(draft.base_compute || "bf16").toLowerCase();
   const transfer = String(draft.block_swap_transfer_dtype || "bf16").toLowerCase();
@@ -354,6 +358,9 @@ export function memoryRelationHints(draft: TrainingDraft): Record<string, Memory
   const fp8 = isFp8BaseCompute(compute);
   const convrot = compute.includes("convrot");
   const pipeline = enabled("pipeline_parallel");
+  const compileUsesResidentBlocksOnly = capability?.ui_constraints?.torch_compile === true
+    && capability?.ui_constraints?.compile_dynamic_seq === false
+    && capability?.ui_constraints?.compile_seq_bands === false;
 
   const byGroup: Record<string, MemoryRelationHint[]> = {};
   const add = (groupId: string, hint: MemoryRelationHint) => {
@@ -425,7 +432,7 @@ export function memoryRelationHints(draft: TrainingDraft): Record<string, Memory
         text: "INT8 压缩传输减半 PCIe 流量与主机内存，建议保持 fused 恢复模式；约带来轻微量化偏移。",
       });
     }
-    if (family === "qwen_image_2_1") {
+    if (capability?.name === "qwen_image_2_1") {
       add("residency", {
         parentKey: "blocks_to_swap",
         targetKey: "gradient_checkpointing",
@@ -454,13 +461,13 @@ export function memoryRelationHints(draft: TrainingDraft): Record<string, Memory
     });
   }
 
-  if (enabled("torch_compile") && swapActive && family === "krea2_raw") {
+  if (enabled("torch_compile") && swapActive && compileUsesResidentBlocksOnly) {
     add("compile", {
       parentKey: "torch_compile",
       targetKey: "compile_block_scope",
       targetLabel: FIELD_LABEL_ZH.compile_block_scope,
       relation: "paired",
-      text: "Krea-2 叠加块交换与编译时仅常驻块走编译图，建议保持 compile_block_scope=resident。",
+      text: `${capability?.display_name || family} 叠加块交换与编译时仅常驻块走编译图，建议保持 compile_block_scope=resident。`,
     });
   }
 
