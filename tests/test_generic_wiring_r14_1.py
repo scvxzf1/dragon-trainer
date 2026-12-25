@@ -103,10 +103,12 @@ def test_lora_rejects_unhandled_family(unhandled_family):
 
 
 @pytest.mark.parametrize("scope", ["main-mlp", "main-blocks", "all-linear"])
-def test_static_scope_rejects_unhandled_family(unhandled_family, scope):
-    family, match = unhandled_family
-    with pytest.raises(family_registry.ModelFamilyHandlerError, match=match):
-        policy.static_scope_candidates([], family, scope)
+def test_static_scope_rejects_unregistered_and_reads_registry_for_sixth_family(monkeypatch, scope):
+    with pytest.raises(family_registry.ModelFamilyHandlerError, match="Unknown model_family"):
+        policy.static_scope_candidates([], "unregistered_family", scope)
+    sixth = replace(family_registry.MODEL_FAMILY_REGISTRY["anima"], name="sixth_family")
+    monkeypatch.setitem(family_registry.MODEL_FAMILY_REGISTRY, sixth.name, sixth)
+    assert policy.static_scope_candidates([], sixth.name, scope) == ()
 
 
 def test_training_rejects_unhandled_family(unhandled_family):

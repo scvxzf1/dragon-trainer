@@ -15,24 +15,16 @@ from library.quantization.qtip_hessian import QTIP_ENCODER_MODES
 BASE_QUANT_FORMATS: tuple[str, ...] = ("qtip_1mad", "mixed_nf4")
 BASE_QUANT_ACTIONS: tuple[str, ...] = ("plan", "convert", "verify")
 
-_QTIP_SOURCE_KINDS = {
-    "krea2_raw": ["file"],
-    "qwen_image_2_1": ["file"],
-    "z_image": ["file", "dir"],
-    "moss_image": ["dir"],
-}
-
 
 def _catalog_data() -> tuple[list[dict[str, Any]], list[str]]:
     qtip_families = sorted(QTIP_RUNTIME_FAMILIES)
     mixed_families = [
         family for family, spec in MODEL_FAMILY_REGISTRY.items()
-        # guard-ok: MOSS-Image has no mixed-NF4 converter by contract.
-        if spec.topology.mixed_nf4_mlp_spec is not None and family != "moss_image"
+        if spec.topology.mixed_nf4_mlp_spec is not None and spec.quantization.supports_mixed_nf4_export
     ]
     qtip_capabilities = {
         family: {
-            "source_kinds": list(_QTIP_SOURCE_KINDS[family]),
+            "source_kinds": list(MODEL_FAMILY_REGISTRY[family].quantization.qtip_export_source_kinds),
             "default_aqlora_scope": "main-blocks",
         }
         for family in qtip_families

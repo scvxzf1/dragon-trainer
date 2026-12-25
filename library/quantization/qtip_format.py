@@ -15,7 +15,10 @@ from .format import DTYPES
 
 QTIP_MANIFEST_KEY = "diffusion.qtip_1mad.manifest"
 QTIP_AQLORA_POLICY = "aqlora-qtip-1mad-v1"
-QTIP_RUNTIME_FAMILIES = frozenset({"krea2_raw", "z_image", "qwen_image_2_1", "moss_image"})
+QTIP_RUNTIME_FAMILIES = frozenset(
+    name for name, spec in MODEL_FAMILY_REGISTRY.items()
+    if spec.quantization.supports_qtip_runtime
+)
 
 _BLOCK = 64
 _MAX_HEADER_BYTES = 64 * 1024 * 1024

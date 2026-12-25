@@ -2,13 +2,17 @@
 from collections.abc import Mapping
 
 from library.models.family_registry import (
+    MODEL_FAMILY_REGISTRY,
     ModelFamilyHandlerError,
     dispatch_model_family,
 )
 
 from .qtip_format import QTIP_RUNTIME_FAMILIES
 
-COMPILE_RISK_FAMILIES = {"krea2_raw", "qwen_image_2_1"}
+COMPILE_RISK_FAMILIES = frozenset(
+    name for name, spec in MODEL_FAMILY_REGISTRY.items()
+    if spec.quantization.mixed_nf4_compile_risk
+)
 COMPILE_RISK_MESSAGE = (
     "默认 Mixed NF4 + torch.compile 路径未通过完整权重数值验收；Qwen-Image 2.1 默认路径已观察到梯度差异，"
     "受验联合策略需显式启用 qwen_nf4_compile_experiment。"

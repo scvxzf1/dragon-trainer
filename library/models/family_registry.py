@@ -186,6 +186,7 @@ MODEL_FAMILY_REGISTRY: dict[str, ModelFamilySpec] = {
             ),
             supports_checkpoint_offload=True,
             supports_v100_flash_stability=True,
+            supports_mixed_nf4_export=True,
         ),
         vram_planner=VramPlannerCapabilitySpec(
             per_block_bf16_gib=0.135,
@@ -275,6 +276,10 @@ MODEL_FAMILY_REGISTRY: dict[str, ModelFamilySpec] = {
             selective_checkpoint_modes=frozenset({"off", "every_other"}),
             supports_checkpoint_offload=False,
             supports_v100_flash_stability=False,
+            supports_qtip_runtime=True,
+            qtip_export_source_kinds=("file",),
+            supports_mixed_nf4_export=True,
+            mixed_nf4_compile_risk=True,
         ),
         vram_planner=VramPlannerCapabilitySpec(
             per_block_bf16_gib=0.840,
@@ -357,6 +362,9 @@ MODEL_FAMILY_REGISTRY: dict[str, ModelFamilySpec] = {
             selective_checkpoint_modes=frozenset({"off"}),
             supports_checkpoint_offload=False,
             supports_v100_flash_stability=False,
+            supports_qtip_runtime=True,
+            qtip_export_source_kinds=("file", "dir"),
+            supports_mixed_nf4_export=True,
         ),
         vram_planner=VramPlannerCapabilitySpec(
             per_block_bf16_gib=0.370,
@@ -440,6 +448,11 @@ MODEL_FAMILY_REGISTRY: dict[str, ModelFamilySpec] = {
             selective_checkpoint_modes=frozenset({"off"}),
             supports_checkpoint_offload=False,
             supports_v100_flash_stability=False,
+            supports_qtip_runtime=True,
+            qtip_export_source_kinds=("file",),
+            supports_mixed_nf4_export=True,
+            mixed_nf4_compile_risk=True,
+            mixed_nf4_extra_mlp_paths=("img_mlp.gate_up",),
         ),
         vram_planner=VramPlannerCapabilitySpec(
             per_block_bf16_gib=0.560,
@@ -496,6 +509,9 @@ MODEL_FAMILY_REGISTRY: dict[str, ModelFamilySpec] = {
             selective_checkpoint_modes=frozenset({"off"}),
             supports_checkpoint_offload=False,
             supports_v100_flash_stability=False,
+            supports_qtip_runtime=True,
+            qtip_export_source_kinds=("dir",),
+            supports_mixed_nf4_export=False,
         ),
         vram_planner=VramPlannerCapabilitySpec(
             per_block_bf16_gib=0.200,

@@ -58,20 +58,10 @@ def static_mlp_spec(family: str) -> tuple[str, tuple[str, ...]] | None:
 
 
 def _extra_mlp_paths(family: str) -> tuple[str, ...]:
-    try:
-        return dispatch_model_family(
-            family,
-            operation="static quantization extra MLP paths",
-            handlers={
-                "anima": (),
-                "krea2_raw": (),
-                "z_image": (),
-                "qwen_image_2_1": ("img_mlp.gate_up",),
-                "moss_image": (),
-            },
-        )
-    except ValueError as exc:
-        raise ModelFamilyHandlerError(str(exc)) from exc
+    spec = MODEL_FAMILY_REGISTRY.get(family)
+    if spec is None:
+        raise ModelFamilyHandlerError(f"Unknown model_family={family!r} for static quantization extra MLP paths")
+    return spec.quantization.mixed_nf4_extra_mlp_paths
 
 
 def static_scope_candidates(paths, family: str, scope: str) -> tuple[str, ...]:

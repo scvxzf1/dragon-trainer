@@ -67,6 +67,11 @@ class QuantizationCapabilitySpec:
     selective_checkpoint_modes: frozenset[str] = frozenset({"off"})
     supports_checkpoint_offload: bool = False
     supports_v100_flash_stability: bool = False
+    supports_qtip_runtime: bool = False
+    qtip_export_source_kinds: tuple[str, ...] = ()
+    supports_mixed_nf4_export: bool = False
+    mixed_nf4_compile_risk: bool = False
+    mixed_nf4_extra_mlp_paths: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
