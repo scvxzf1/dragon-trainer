@@ -226,6 +226,59 @@ def test_tagging_settings_persist_bounded_log_retention(tmp_path, monkeypatch) -
     assert clamped["log_retention_lines"] == memory_log.MAX_LOG_RETENTION_LINES
 
 
+@pytest.mark.parametrize("damaged", [
+    b"", b"\xff", b"[private-value", b"tagging = 1", b"[unknown]", b"[tagging]\nmodel = []",
+])
+def test_damaged_legacy_settings_block_save_and_profile_creation(tmp_path, monkeypatch, damaged):
+    from web.services.tagging import profiles
+
+    _patch_settings_paths(tmp_path, monkeypatch)
+    settings.SETTINGS_FILE.parent.mkdir(parents=True)
+    settings.SETTINGS_FILE.write_bytes(damaged)
+    with pytest.raises(ValueError, match="设置文件"):
+        settings.save_settings({"model": "new", "api_key": "new"})
+    with pytest.raises(ValueError, match="设置文件"):
+        profiles.create_profile({"name": "new"})
+    assert settings.SETTINGS_FILE.read_bytes() == damaged
+    assert not settings.SECRETS_FILE.exists()
+    assert not profiles.profiles_file().exists()
+
+
+@pytest.mark.parametrize("damaged", [
+    b"\xff", b"[private-value", b"[presets]", b"presets = [1]", b"[[presets]]\nid = 'broken'",
+])
+def test_damaged_prompt_presets_are_not_reinitialized(tmp_path, monkeypatch, damaged):
+    _patch_settings_paths(tmp_path, monkeypatch)
+    path = prompt_presets._presets_file()
+    path.parent.mkdir(parents=True)
+    path.write_bytes(damaged)
+    with pytest.raises(ValueError, match="提示词预设文件") as error:
+        prompt_presets.create_prompt_preset({"name": "new", "system_prompt": "s", "user_prompt": "u"})
+    assert "private-value" not in str(error.value)
+    assert path.read_bytes() == damaged
+
+
+def test_prompt_presets_validate_and_preserve_records_after_100(tmp_path, monkeypatch):
+    _patch_settings_paths(tmp_path, monkeypatch)
+    path = prompt_presets._presets_file()
+    path.parent.mkdir(parents=True)
+    entries = [
+        {"id": str(i), "name": str(i), "system_prompt": "s", "user_prompt": "u"} for i in range(101)
+    ]
+    damaged = toml.dumps({"presets": [*entries, entries[0]]}).encode()
+    path.write_bytes(damaged)
+    with pytest.raises(ValueError, match="重复"):
+        prompt_presets.delete_prompt_preset("0")
+    assert path.read_bytes() == damaged
+    path.write_text(toml.dumps({"presets": entries}), encoding="utf-8")
+    with pytest.raises(ValueError, match="最多"):
+        prompt_presets.create_prompt_preset(entries[0])
+    prompt_presets.update_prompt_preset("100", {"name": "last"})
+    saved = prompt_presets.list_prompt_presets()["presets"]
+    assert [item["id"] for item in saved] == [item["id"] for item in entries]
+    assert saved[-1]["name"] == "last"
+
+
 def test_prompt_preset_crud_uses_separate_captioning_file(tmp_path, monkeypatch) -> None:
     _patch_settings_paths(tmp_path, monkeypatch)
 
@@ -245,6 +298,7 @@ def test_prompt_preset_crud_uses_separate_captioning_file(tmp_path, monkeypatch)
 
     deleted = prompt_presets.delete_prompt_preset(preset_id)
     assert deleted["presets"] == []
+    assert prompt_presets.list_prompt_presets()["presets"] == []
 
 
 def test_tagging_service_exposes_animalorastudio_builtin_system_prompt_templates(

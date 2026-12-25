@@ -9,8 +9,10 @@ returned by :func:`get_public_settings`.
 
 from __future__ import annotations
 
+import math
 import os
 from pathlib import Path
+import tomllib
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -78,9 +80,16 @@ def load_settings() -> dict[str, Any]:
 def _load_legacy_settings() -> dict[str, Any]:
     """Load and normalize the original single-provider settings file."""
 
-    raw = _read_toml(SETTINGS_FILE)
-    section = raw.get("tagging") if isinstance(raw.get("tagging"), dict) else raw
-    values = {**DEFAULT_SETTINGS, **(section if isinstance(section, dict) else {})}
+    raw = _read_toml(SETTINGS_FILE, "打标设置文件")
+    section = {}
+    if raw is not None:
+        section = raw.get("tagging", raw)
+        if ("tagging" in raw and len(raw) != 1) or not isinstance(section, dict) or not section:
+            raise ValueError("打标设置文件结构无效")
+        _validate_stored_fields(section, DEFAULT_SETTINGS, "打标设置文件")
+        if section.get("provider", "openai_compatible") != "openai_compatible":
+            raise ValueError("打标设置文件接入类型无效")
+    values = {**DEFAULT_SETTINGS, **section}
     env_base = _first_env(_ENV_BASE_URL)
     env_model = _first_env(_ENV_MODEL)
     if env_base:
@@ -133,9 +142,8 @@ def _get_legacy_api_key() -> str:
     env_key = _first_env(_ENV_KEY)
     if env_key:
         return env_key
-    raw = _read_toml(SECRETS_FILE)
-    section = raw.get("secrets") if isinstance(raw.get("secrets"), dict) else raw
-    return str(section.get("api_key") or "").strip() if isinstance(section, dict) else ""
+    raw = _read_secrets()
+    return raw.get("secrets", raw).get("api_key", "").strip()
 
 
 def normalize_settings(values: dict[str, Any] | None) -> dict[str, Any]:
@@ -220,12 +228,60 @@ def _first_env(names: tuple[str, ...]) -> str:
     return ""
 
 
-def _read_toml(path: Path) -> dict[str, Any]:
+def _store_exists(path: Path, label: str) -> bool:
+    # is_file() alone also returns False for directories and dangling links.
     try:
-        raw = toml.loads(Path(path).read_text(encoding="utf-8")) if Path(path).is_file() else {}
-    except (OSError, toml.TomlDecodeError):
-        return {}
-    return raw if isinstance(raw, dict) else {}
+        path.lstat()
+        if not path.is_file():
+            raise ValueError(f"{label}不是可读文件")
+    except FileNotFoundError:
+        return False
+    except OSError:
+        raise ValueError(f"无法读取{label}") from None
+    return True
+
+
+def _read_toml(path: Path, label: str) -> dict[str, Any] | None:
+    """Only an absent store permits initialization. Never expose TOML contents."""
+    if not _store_exists(path, label):
+        return None
+    try:
+        raw = tomllib.loads(path.read_text(encoding="utf-8"))
+    except OSError:
+        raise ValueError(f"无法读取{label}") from None
+    except (ValueError, RecursionError):
+        raise ValueError(f"{label} TOML 格式损坏") from None
+    if not raw:
+        raise ValueError(f"{label}为空或结构无效")
+    return raw
+
+
+def _validate_stored_fields(values: dict[str, Any], schema: dict[str, Any], label: str) -> None:
+    """Reject fields that form normalization would silently discard or coerce."""
+    for key, value in values.items():
+        expected = schema.get(key)
+        if isinstance(expected, float):
+            try:
+                valid = type(value) in (int, float) and math.isfinite(value)
+            except OverflowError:
+                valid = False
+        elif isinstance(expected, list):
+            valid = isinstance(value, list) and all(isinstance(item, str) for item in value)
+        else:
+            valid = expected is not None and type(value) is type(expected)
+        if not valid:
+            raise ValueError(f"{label}字段格式无效")
+
+
+def _read_secrets() -> dict[str, Any]:
+    raw = _read_toml(SECRETS_FILE, "打标凭据文件") or {}
+    profiles = raw.get("profiles", {})
+    if not isinstance(profiles, dict):
+        raise ValueError("打标凭据文件 profiles 节格式无效")
+    for section in (raw, raw.get("secrets", {}), *profiles.values()):
+        if not isinstance(section, dict) or not isinstance(section.get("api_key", ""), str):
+            raise ValueError("打标凭据文件结构无效")
+    return raw
 
 
 def _write_toml(path: Path, payload: dict[str, Any]) -> None:
@@ -243,6 +299,9 @@ def _save_with_secret(
 ) -> None:
     """Called under the profile write lock, including for legacy settings."""
 
+    # Public projections read credentials too. Fail before committing config
+    # even when the request doesn't update a key.
+    _read_secrets()
     clear = _as_bool(changes.get("clear_api_key"), False)
     candidate = str(changes.get("api_key") or "").strip()
     if not clear and not candidate:
@@ -271,14 +330,7 @@ def _write_secret(value: str, *, profile_id: str | None = None) -> None:
 
     target = Path(SECRETS_FILE)
     with locked_text_file(target):
-        # The tolerant settings reader would turn a read/parse failure into an
-        # empty store and overwrite unrelated credentials on the next write.
-        try:
-            raw = toml.loads(target.read_text(encoding="utf-8"))
-        except FileNotFoundError:
-            raw = {}
-        except (OSError, ValueError):
-            raise ValueError("无法读取打标凭据文件") from None
+        raw = _read_secrets()
 
         if profile_id is None:
             raw.pop("api_key", None)

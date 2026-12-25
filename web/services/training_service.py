@@ -7,6 +7,7 @@ from __future__ import annotations
 # ruff: noqa: F401
 
 import asyncio
+import logging
 import re
 from collections import deque
 from pathlib import Path
@@ -24,6 +25,8 @@ from web.services.training.gpu_snapshot import GpuSnapshotCache
 from web.services.training.live_utils import _json_safe_training_payload
 
 load_dotenv()
+
+logger = logging.getLogger(__name__)
 
 METRIC_RE = re.compile(
     r"(?:loss[:/]?\s*(?P<loss>[\d.]+))"
@@ -43,6 +46,8 @@ def reload_runtime_storage_state(service: TrainingService | None) -> None:
     service._queue_retry_backoff_sec = float(service._queue.get("retry_backoff_sec", 0.0) or 0.0)
 
 class TrainingService:
+    training_policy_error: str = ""
+
     def __init__(self, app: web.Application):
             self.app = app
             self.process: asyncio.subprocess.Process | None = None
@@ -105,14 +110,14 @@ class TrainingService:
                 # Seed in-memory defaults from global training_policy only when
                 # queue.json did not specify those runtime keys (policy default
                 # vs queue runtime override). Present keys always win.
-                if "auto_retry" not in (self._queue or {}):
-                    self._queue_auto_retry = bool(policy.get("auto_retry", False))
-                if "max_attempts" not in (self._queue or {}):
-                    self._queue_max_attempts = int(policy.get("max_attempts") or 1)
-                if "retry_backoff_sec" not in (self._queue or {}):
-                    self._queue_retry_backoff_sec = float(policy.get("retry_backoff_sec") or 0.0)
-            except Exception:
-                pass
+                self._queue_auto_retry, self._queue_max_attempts, self._queue_retry_backoff_sec = (
+                    bool(self._queue.get("auto_retry", policy.get("auto_retry", False))),
+                    int(self._queue.get("max_attempts", policy.get("max_attempts")) or 1),
+                    float(self._queue.get("retry_backoff_sec", policy.get("retry_backoff_sec")) or 0.0),
+                )
+            except Exception as exc:
+                self.training_policy_error = "训练策略初始化失败，保留队列已有设置及默认值"
+                logger.warning("%s (training_policy: %s)", self.training_policy_error, type(exc).__name__)
             self._queue_dispatch_wake_handle = None
             self._gpu_lease_id: str | None = None
             self._launch_lock = asyncio.Lock()
@@ -128,6 +133,14 @@ class TrainingService:
 
     def unsubscribe(self, ws: web.WebSocketResponse):
             self._ws_clients.discard(ws)
+
+    def get_status_snapshot(self) -> dict[str, Any]:
+            from web.services.training.live_monitor import get_status_snapshot
+
+            snapshot = get_status_snapshot(self)
+            if self.training_policy_error:
+                snapshot["training_policy_error"] = self.training_policy_error
+            return snapshot
 
     def get_metrics_history(self, *, include_all: bool = False) -> list[dict]:
             items = self._metrics_history if include_all else self._metrics_history[-500:]
@@ -241,7 +254,6 @@ class TrainingService:
         'get_history_task_summary': 'history',
         'get_queue_snapshot': 'queue',
         'get_resume_options': 'history',
-        'get_status_snapshot': 'live_monitor',
         'list_history_tasks': 'history',
         'save_history_collection_settings': 'history',
         'update_history_task': 'history',

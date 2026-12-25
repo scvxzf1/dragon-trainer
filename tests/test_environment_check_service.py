@@ -3,8 +3,10 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
+import pytest
 import toml
 
+from library import env
 from web.services import environment_check_service as env_service
 from web.services import project_python
 from web.services import settings_service
@@ -102,6 +104,7 @@ def test_run_environment_check_reports_configured_model_paths(tmp_path: Path, mo
     model_checks = [item for item in result["checks"] if item["key"].startswith("model_")]
     assert len(model_checks) == 3
     assert all(item["level"] == "ok" for item in model_checks)
+    assert {item["source"] for item in model_checks} == {"configs/base.toml"}
     assert any(group["key"] == "model_paths" for group in result["groups"])
 
 
@@ -159,6 +162,69 @@ def test_run_environment_check_uses_external_global_model_paths(tmp_path: Path, 
     assert model_checks["model_pretrained_model_name_or_path"]["level"] == "ok"
     assert model_checks["model_qwen3"]["level"] == "ok"
     assert model_checks["model_vae"]["level"] == "ok"
+    assert {item["source"] for item in model_checks.values()} == {"external-configs/web-ui-settings.toml"}
+
+
+@pytest.mark.parametrize(("failure", "source"), [
+    ("overrides", ".anima-webui-settings.toml"),
+    ("global", "get_global_settings"),
+    ("configs_root", "get_configs_root"),
+    ("settings_file", "get_webui_settings_file"),
+    ("web", "external/web-ui-settings.toml"),
+    ("base", "external/base.toml"),
+    ("unreadable", "external/base.toml"),
+    ("structure", "external/web-ui-settings.toml"),
+])
+def test_environment_config_errors_cannot_pass_using_project_defaults(tmp_path, monkeypatch, failure, source):
+    monkeypatch.setattr(env, "project_root", lambda: tmp_path)
+    monkeypatch.setattr(env_service, "ROOT", tmp_path)
+    monkeypatch.setattr(settings_service, "ROOT", tmp_path)
+    monkeypatch.setattr(env_service, "_run_cmd", lambda *_: (True, "ok"))
+    monkeypatch.setattr(env_service, "_probe_imports", lambda _: {
+        "modules": {key: {"ok": True} for key in env_service.CORE_IMPORT_MODULES},
+    })
+    monkeypatch.setattr(env_service, "PROJECT_FILE_CHECKS", ())
+    monkeypatch.setattr(env_service, "venv_python_path", lambda: Path(sys.executable))
+    (tmp_path / "configs").mkdir()
+    (tmp_path / "model.pt").touch()
+    (tmp_path / "configs" / "base.toml").write_text(
+        toml.dumps({key: "model.pt" for key, _, _ in env_service.MODEL_PATH_CHECKS}), encoding="utf-8"
+    )
+    external = tmp_path / "external"
+    external.mkdir()
+    web_file = external / "web-ui-settings.toml"
+    monkeypatch.setattr(settings_service, "SETTINGS_FILE", web_file)
+
+    def fail():
+        raise OSError("private-value")
+
+    if failure == "overrides":
+        (tmp_path / ".anima-webui-settings.toml").write_text("[private-value", encoding="utf-8")
+    elif failure == "global":
+        monkeypatch.setattr(settings_service, "get_global_settings", fail)
+    elif failure == "configs_root":
+        monkeypatch.setattr(env, "get_configs_root", fail)
+    elif failure == "settings_file":
+        monkeypatch.setattr(env, "get_webui_settings_file", fail)
+    elif failure == "unreadable":
+        (external / "base.toml").mkdir()
+    elif failure == "structure":
+        web_file.write_text('global = "private-value"', encoding="utf-8")
+    else:
+        path = web_file if failure == "web" else external / "base.toml"
+        path.write_text("[private-value", encoding="utf-8")
+
+    result = run_environment_check()
+    group = "web_runtime" if failure == "overrides" else "model_paths"
+    errors = [item for item in result["errors"] if item["group"] == group]
+    assert not result["ok"]
+    assert len(errors) == 1 and source in errors[0]["source"]
+    assert "private-value" not in str(result)
+    assert not any(c["group"] == "model_paths" and c["level"] == "ok" for c in result["checks"])
+    if failure == "configs_root":
+        assert any(c["key"] == "effective_configs_root" for c in result["errors"])
+    if failure == "overrides":
+        assert "effective_roots" not in result["platform"]
 
 
 def test_preflight_preprocess_ok_when_files_present(tmp_path: Path, monkeypatch):
