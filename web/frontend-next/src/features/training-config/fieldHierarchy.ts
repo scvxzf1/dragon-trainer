@@ -157,8 +157,9 @@ export function isScopeHiddenInApplicable(
   if (key === "precision_preference") return true;
   if (key === "use_custom_down_autograd" && !boolVal(key, draft)) return true;
   if (PIPELINE_TOPOLOGY_KEYS.has(key) && !boolVal("pipeline_parallel", draft)) return true;
-  if (key === "cache_llm_adapter_outputs" && family !== "anima" && (family !== "moss_image" || !boolVal(key, draft))) {
-    return true;
+  if (key === "cache_llm_adapter_outputs") {
+    // The catalog's method-adapter flag does not describe LLM output caching.
+    return family !== "anima" && (family !== "moss_image" || !boolVal(key, draft));
   }
   if (
     key === "v100_flash_stability"
@@ -179,8 +180,9 @@ export function isScopeHiddenInApplicable(
   ) {
     return true;
   }
-  if ((key === "krea2_attn_fp16" || key === "nf4_dir1") && family !== "krea2_raw" && !boolVal(key, draft)) {
-    return true;
+  if ((key === "krea2_attn_fp16" || key === "nf4_dir1") && !boolVal(key, draft)) {
+    const computeModes = modelFamilyCapability(family)?.ui_constraints?.runtime_base_compute;
+    return Array.isArray(computeModes) ? !computeModes.includes("nf4") : family !== "krea2_raw";
   }
   if (JETFIRE_FIELD_KEYS.has(key) && !modelFamilyOptionSupported("base_compute", family, "w8a8_jetfire")) {
     return true;

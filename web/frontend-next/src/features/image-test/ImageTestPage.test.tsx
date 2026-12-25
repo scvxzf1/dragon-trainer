@@ -1,7 +1,7 @@
 import { cleanup, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, it, vi } from "vitest";
-import type { ModelCapability } from "../../api/modelCapabilities";
+import { capabilityLabels, type ModelCapability } from "../../api/modelCapabilities";
 import { jsonResponse, renderInApp } from "../../test/renderInApp";
 import { buildImageTestStartPayload, normalizeFamilyName, resolveImageTestFamilyRules, resolveImageTestConfigDefaults, resolveImageTestOptions, validateImageTestDraft } from "./familyRules";
 import { ImageTestPage } from "./ImageTestPage";
@@ -155,8 +155,8 @@ it("keeps restored inputs when configuration and option lists resolve later", as
   resolveWeights(jsonResponse({ weights: [{ file: "lora.safetensors", abs_path: "/models/lora.safetensors", name: "LoRA" }] }));
   await screen.findByRole("option", { name: "Test" });
   await waitFor(() => expect(screen.getByLabelText("GPU")).toHaveValue("2"));
+  await waitFor(() => expect(screen.getByLabelText("宽度")).toHaveValue(512));
   expect(screen.getByLabelText("正向提示词")).toHaveValue("restored prompt");
-  expect(screen.getByLabelText("宽度")).toHaveValue(512);
   expect(screen.getByLabelText("GPU")).toHaveValue("2");
   expect(screen.getByPlaceholderText("可选；从列表选择或输入路径")).toHaveValue("/models/lora.safetensors");
   expect(screen.getByLabelText("时间范围")).toHaveValue("14");
@@ -374,6 +374,53 @@ it("derives rules for a newly registered family and validates Flash runtime dtyp
     .toEqual(expect.arrayContaining([expect.stringContaining("FlashAttention"), expect.stringContaining("fp16")]));
 });
 
+it("resolves a sixth family's catalog alias and uses its own inference defaults", () => {
+  const sixth: ModelCapability = {
+    name: "sixth_image", display_name: "Sixth Image", aliases: ["sixth_alias"],
+    supported_inference_modes: ["single"], supported_inference_samplers: ["custom_sampler"],
+    supported_attention_modes: ["custom_attention"],
+  };
+  const catalog = ["anima", "krea2_raw", "z_image", "qwen_image_2_1", "moss_image"].map(modelCapability);
+  catalog.push(sixth);
+  const rules = resolveImageTestFamilyRules("  SIXTH-ALIAS  ", catalog);
+  expect(rules).toEqual(resolveImageTestFamilyRules("sixth-image", catalog));
+  expect(rules).toMatchObject({
+    status: "ready", normalizedFamily: "sixth_image", supportsLora: false, supportsReferenceEdit: false,
+    samplers: ["custom_sampler"], attentionModes: ["custom_attention"],
+  });
+  const defaults = resolveImageTestConfigDefaults({}, rules);
+  expect(defaults).toMatchObject({ sampler: "custom_sampler", attn_mode: "custom_attention" });
+  expect(validateImageTestDraft({ ...IMAGE_TEST_DEFAULT_DRAFT, ...defaults }, rules)).toEqual([]);
+  expect(resolveImageTestFamilyRules(" ", catalog).status).toBe("unknown_family");
+});
+
+it("derives the experimental T2I label from tasks and network specs", () => {
+  const expected = ["普通文生图", "编辑训练", "LoRA / LoHa / LoKr（仅 T2I 实验）"];
+  expect(capabilityLabels(QWEN_CAPABILITY)).toEqual(expected);
+  expect(capabilityLabels({ ...QWEN_CAPABILITY, name: "sixth_image" })).toEqual(expected);
+  expect(capabilityLabels({ ...QWEN_CAPABILITY, supported_tasks: ["edit"] })).toEqual(["编辑训练"]);
+  expect(capabilityLabels({ ...MOSS_CAPABILITY, plain_lora_only: true })).toEqual(["普通文生图", "仅支持 LoRA"]);
+  for (const name of ["anima", "krea2_raw", "z_image"]) {
+    expect(capabilityLabels(modelCapability(name))).toEqual(["普通文生图"]);
+  }
+});
+
+it.each([
+  { groups: [], preview: ["edit"], allowed: false },
+  { groups: ["other"], preview: ["edit"], allowed: false },
+  { groups: ["edit"], preview: ["t2i"], allowed: true },
+  { groups: undefined, preview: ["edit"], allowed: true },
+])("uses inference groups $groups before preview tasks $preview for reference editing", ({ groups, preview, allowed }) => {
+  const rules = resolveImageTestFamilyRules("qwen21", [{
+    ...QWEN_CAPABILITY, supported_inference_option_groups: groups, supported_preview_tasks: preview,
+  }]);
+  expect(rules.supportsReferenceEdit).toBe(allowed);
+  expect(rules.maxReferences).toBe(allowed ? 3 : 0);
+  const draft = { ...IMAGE_TEST_DEFAULT_DRAFT, qwen_image_2_1_task: "edit", reference_images: ["ref.png"] };
+  const payload = buildImageTestStartPayload(draft, {}, rules.normalizedFamily, rules);
+  expect(payload.reference_images).toEqual(allowed ? draft.reference_images : undefined);
+});
+
 it("fails closed for empty catalogs and explicit empty capability sets", () => {
   const emptyCatalog = resolveImageTestFamilyRules("anima", []);
   expect(emptyCatalog.status).toBe("unknown_family");
@@ -391,6 +438,37 @@ it("fails closed for empty catalogs and explicit empty capability sets", () => {
   expect(validateImageTestDraft(IMAGE_TEST_DEFAULT_DRAFT, emptyCapability)).toEqual(expect.arrayContaining([
     expect.stringContaining("采样器"), expect.stringContaining("注意力后端"),
   ]));
+});
+
+it("requires the catalog to advertise single-image inference and its options", () => {
+  const anima = modelCapability("anima");
+  for (const modes of [undefined, [], ["batch"]]) {
+    const rules = resolveImageTestFamilyRules("anima", [{ ...anima, supported_inference_modes: modes }]);
+    expect(validateImageTestDraft(IMAGE_TEST_DEFAULT_DRAFT, rules)).toEqual([expect.stringContaining("尚未接入")]);
+  }
+  const incomplete = resolveImageTestFamilyRules("anima", [{
+    ...anima, supported_inference_samplers: undefined, supported_attention_modes: undefined,
+  }]);
+  expect(incomplete.samplers).toEqual([]);
+  expect(incomplete.attentionModes).toEqual([]);
+});
+
+it.each([
+  ["supported_inference_samplers", "采样器"],
+  ["supported_attention_modes", "注意力后端"],
+])("blocks generation when only %s is explicitly empty", async (key, label) => {
+  restoreSelectedDraft();
+  const fetcher = apiFetcher(
+    { model_family: "anima", sample_sampler: "euler", attn_mode: "torch" },
+    [{ ...modelCapability("anima"), [key]: [] }],
+  );
+  vi.stubGlobal("fetch", fetcher);
+  renderInApp(<ImageTestPage />);
+  await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent(`${label}值`));
+  const button = screen.getByRole("button", { name: "开始生成" });
+  expect(button).toBeDisabled();
+  await userEvent.click(button);
+  expect(fetcher).not.toHaveBeenCalledWith("/api/image-test/start", expect.anything());
 });
 
 it("keeps Anima mem_efficient in the backend-derived attention choices", () => {

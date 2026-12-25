@@ -25,6 +25,7 @@ import {
   configureModelCapabilities,
   fetchModelCapabilities,
   modelCapabilitiesQueryKey,
+  type ModelCapability,
 } from "../../api/modelCapabilities";
 import { isScopeHiddenInApplicable } from "./fieldHierarchy";
 import {
@@ -163,7 +164,13 @@ export function fieldAvailability(
   method: string,
 ): FieldAvailability {
   const normalizedFamily = normalizeModelFamily(values.model_family || "anima");
-  if (key === "qwen_image_2_1_task" && normalizedFamily !== "qwen_image_2_1") {
+  const familyCapability: Partial<ModelCapability> | null = modelFamilyCapability(normalizedFamily);
+  // An explicit null means this family has no task selector. Older catalogs omit the key.
+  const taskKey = familyCapability?.training_task_key;
+  if (
+    key === "qwen_image_2_1_task"
+    && (taskKey === undefined ? normalizedFamily !== "qwen_image_2_1" : taskKey !== key)
+  ) {
     return {
       visible: false,
       enabled: false,
@@ -173,7 +180,6 @@ export function fieldAvailability(
   }
   const effectiveMethod = resolveEffectiveTrainingMethod(values, method);
   const adapter = resolveConfigAdapterKind(values);
-  const familyCapability = modelFamilyCapability(normalizedFamily);
   const context = {
     values,
     method: effectiveMethod,
