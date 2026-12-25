@@ -2,7 +2,7 @@
 
 状态：已实现（默认 warn，可 strict 回退 / allow 显式放开；第 2 轮按 t5 评审拆分 C2 子类）
 适用版本：2026-11-09，隔离工作树 `krea2-compat-relax`（分支 `codex/compat-unverified-relax`）
-相关代码：`library/training/compat_matrix.py`、`library/training/cli_args.py`、
+相关代码：`library/training/compat_matrix.py`、[library/training/compat/policy.py](../../library/training/compat/policy.py)、`library/training/cli_args.py`、
 `library/training/metadata.py`、`web/services/config/preflight_compat.py`
 关联文档：[逐条审计](compat_unverified_audit_20261109.md)、
 [多模型支持](../multi_model_support.md)、
@@ -217,10 +217,9 @@ anima/krea2 装配（`library/training/model_loading.py` 仅两处 `enable_selec
 - **F8（deferred，由 t6 承接）**：WebUI 暂无 `compat_unverified_policy` 表单字段；
   当前入口是 CLI `--compat_unverified_policy` 与 TOML 键，WebUI 沿用默认 `warn`。
   用户文档与 WebUI 入口由 t6 补齐，本文件不先行改写。
-- **F9（deferred）**：`compat_matrix.py` 已约 1364 行，超过 AGENTS.md「已超 1000 行
-  不再承载新业务」的软约束。下轮应把分类表 + 策略解析 + `_CompatBuilder` 的策略分支
-  搬到 `library/training/compat_policy.py`，让 `check_training_compat` 只保留 facade；
-  本轮受 inScope（6 条真实路径）限制未拆。
+- **F9（后续已完成）**：审计时暂缓拆分的策略分类表、`resolve_unverified_policy()` 与
+  `_CompatBuilder` 已等价迁至 `library/training/compat/policy.py`。
+  `compat_matrix.py::check_training_compat` 仍是共享入口，三档策略的默认值、降级范围与硬错误边界均未变。
 - **O1（deferred）**：汇总日志在 `extra_args`、bootstrap 与 WebUI 预检各打一次，
   建议保留 `check_training_compat` 内的一次、其余降为 debug 或按 (policy, code 集合) 去重。
 - **O3（deferred）**：`qwen_image_2_1_mixed_precision_nf4` 的 safetensors 头探测目前只被

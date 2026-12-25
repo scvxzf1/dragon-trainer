@@ -12,6 +12,7 @@ type FamilyDefaults = {
   supportsLora: boolean;
   requiresBf16: boolean;
   supportedTextEncoderDtypes: readonly string[];
+  textEncoderQuantization: { label: string; options: readonly string[] } | null;
   flashRuntimeDtypes: readonly string[] | null;
 };
 
@@ -31,8 +32,12 @@ const GENERIC_DEFAULTS: FamilyDefaults = {
   supportsLora: false,
   requiresBf16: false,
   supportedTextEncoderDtypes: ["same", "bf16", "fp16", "fp32"],
+  textEncoderQuantization: null,
   flashRuntimeDtypes: null,
 };
+
+// W4A8 is detected from the weights. The request accepts only these manual choices.
+const MANUAL_TE_QUANTIZATIONS = ["nf4", "bf16", "auto"] as const;
 
 // Only preferences and legacy constraints that the inference catalog may omit.
 const FAMILY_PREFERENCES: Record<string, Partial<FamilyDefaults>> = {
@@ -44,6 +49,7 @@ const FAMILY_PREFERENCES: Record<string, Partial<FamilyDefaults>> = {
   },
   moss_image: {
     defaultAttentionMode: "torch", requiresBf16: true, supportedTextEncoderDtypes: ["same", "bf16"],
+    textEncoderQuantization: { label: "MOSS 文本编码器量化", options: MANUAL_TE_QUANTIZATIONS },
   },
 };
 
@@ -63,6 +69,10 @@ export function resolveImageTestFamilyRules(family: unknown, items?: ModelCapabi
   }
   const normalizedFamily = normalizeFamilyName(capability.name);
   const defaults = { ...GENERIC_DEFAULTS, ...FAMILY_PREFERENCES[normalizedFamily] };
+  const ui = capability.ui_constraints;
+  const legacyQuantization = defaults.textEncoderQuantization;
+  const supportsQuantization = ui?.supports_quantized_text_cache ?? Boolean(legacyQuantization);
+  const variants = ui?.text_cache_quantization_variants ?? legacyQuantization?.options;
   const supportedAttention = capability.supported_attention_modes;
   const attentionModes = Array.isArray(supportedAttention)
     ? [...new Set(supportedAttention)]
@@ -87,6 +97,10 @@ export function resolveImageTestFamilyRules(family: unknown, items?: ModelCapabi
     supportsReferenceEdit,
     maxReferences: supportsReferenceEdit ? capability.max_preview_references ?? defaults.maxReferences : 0,
     supportsLora,
+    textEncoderQuantization: supportsQuantization === true ? {
+      label: legacyQuantization?.label ?? "文本编码器量化",
+      options: MANUAL_TE_QUANTIZATIONS.filter((value) => Array.isArray(variants) && variants.includes(value)),
+    } : null,
     flashRuntimeDtypes: capability.flash_runtime_dtypes ?? null,
     error: inferenceError,
   };
@@ -106,7 +120,7 @@ export function resolveImageTestOptions(draft: ImageTestDraft, rules: ImageTestF
   return {
     ...resolveFamilyOptions(draft),
     text_encoder_dtype: draft.text_encoder_dtype,
-    ...(rules.normalizedFamily === "moss_image" ? { moss_te_quantization: draft.moss_te_quantization } : {}),
+    ...(rules.textEncoderQuantization ? { moss_te_quantization: draft.moss_te_quantization } : {}),
   };
 }
 
@@ -124,7 +138,9 @@ export function validateImageTestDraft(draft: ImageTestDraft, rules: ImageTestFa
     check("FlashAttention 推理精度", draft.runtime_dtype, rules.flashRuntimeDtypes);
   }
   check("文本编码器精度", draft.text_encoder_dtype, rules.supportedTextEncoderDtypes);
-  if (rules.normalizedFamily === "moss_image") check("MOSS 文本编码器量化", draft.moss_te_quantization, ["nf4", "bf16", "auto"]);
+  if (rules.textEncoderQuantization) {
+    check(rules.textEncoderQuantization.label, draft.moss_te_quantization, rules.textEncoderQuantization.options);
+  }
   return errors;
 }
 
@@ -147,12 +163,12 @@ export function resolveImageTestConfigDefaults(config: MergedTrainingConfig, rul
     }),
     text_encoder_dtype: String(config.text_encoder_dtype ?? "same"),
     qwen_image_2_1_task: resolveImageTestQwenTask(String(config.qwen_image_2_1_task ?? "t2i").toLowerCase()),
-    moss_te_quantization: String(config.moss_te_quantization ?? "nf4"),
+    moss_te_quantization: String(config.moss_te_quantization ?? rules.textEncoderQuantization?.options[0] ?? "nf4"),
   };
 }
 
 export function buildImageTestStartPayload(
-  draft: ImageTestDraft, config: MergedTrainingConfig, family: string, rules: ImageTestFamilyRules,
+  draft: ImageTestDraft, config: MergedTrainingConfig, _family: string, rules: ImageTestFamilyRules,
 ) {
   const { qwen_image_2_1_task, reference_images, moss_te_quantization, ...fields } = draft;
   const task = resolveImageTestQwenTask(qwen_image_2_1_task);
@@ -163,7 +179,6 @@ export function buildImageTestStartPayload(
     flow_shift: configuredFlowShift.trim() ? configuredFlowShift : "",
     weight_path: rules.supportsLora ? draft.weight_path : "",
     ...(rules.supportsReferenceEdit ? { qwen_image_2_1_task: task, ...(task === "edit" ? { reference_images } : {}) } : {}),
-    ...(family === "moss_image" ? { moss_te_quantization } : {}),
     config,
   };
 }

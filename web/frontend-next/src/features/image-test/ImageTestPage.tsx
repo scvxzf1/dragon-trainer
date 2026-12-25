@@ -52,7 +52,7 @@ export function ImageTestPage() {
   const family = config.data?.model_family ?? "";
   const capabilityItems = config.data ? capabilities.data?.items : undefined;
   const rules = useMemo(() => resolveImageTestFamilyRules(family, capabilityItems), [family, capabilityItems]);
-  const { normalizedFamily } = rules;
+  const { normalizedFamily, textEncoderQuantization } = rules;
   const effectiveOptions = resolveImageTestOptions(draft, rules);
   const runtimeDtypes = rules.requiresBf16 ? ["bf16"] : IMAGE_TEST_RUNTIME_DTYPES;
   const draftIssues = validateImageTestDraft(draft, rules);
@@ -155,8 +155,10 @@ export function ImageTestPage() {
             onBusyChange={setRefBusy} maxReferences={rules.maxReferences} />
           {referenceIssue && <p role="alert" className="tool-error">{referenceIssue}</p>}
         </div>}
-        {normalizedFamily === "moss_image" && <label className="tool-field">MOSS 文本编码器精度<select value={draft.moss_te_quantization} onChange={(event) => update("moss_te_quantization", event.target.value)}>
-          {optionsWithCurrent(["nf4", "bf16", "auto"], draft.moss_te_quantization).map((value) => <option key={value}>{value}</option>)}
+        {textEncoderQuantization && <label className="tool-field">{textEncoderQuantization.label}<select value={draft.moss_te_quantization} onChange={(event) => update("moss_te_quantization", event.target.value)}>
+          {optionsWithCurrent(textEncoderQuantization.options, draft.moss_te_quantization).map((value) => (
+            <option key={value} disabled={!textEncoderQuantization.options.includes(value)}>{value}</option>
+          ))}
         </select></label>}
         <label className="tool-field">GPU<select value={draft.gpu_index} onChange={(event) => update("gpu_index", event.target.value)}><option value="">自动</option>{draft.gpu_index && !selectedGpuExists && <option value={draft.gpu_index}>GPU {draft.gpu_index}（不可用）</option>}{gpus.data?.gpus?.map((gpu, index) => <option key={index} value={String(gpu.index ?? index)}>{String(gpu.name || `GPU ${index}`)}</option>)}</select></label>
         <label className="tool-field tool-field-wide">LoRA 权重路径<input list="image-test-weights" disabled={!rules.supportsLora} value={rules.supportsLora ? draft.weight_path : ""} onChange={(event) => update("weight_path", event.target.value)} placeholder={rules.supportsLora ? "可选；从列表选择或输入路径" : "当前模型族暂不支持加载 LoRA"} /><datalist id="image-test-weights">{weights.data?.weights?.map((weight) => <option value={weight.abs_path || weight.file} key={weight.file}>{weight.name}</option>)}</datalist></label>
