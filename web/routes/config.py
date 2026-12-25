@@ -4,11 +4,40 @@ from __future__ import annotations
 
 import asyncio
 from hashlib import sha256
-from urllib.parse import quote
+from urllib.parse import quote as quote
 
 from aiohttp import web
+
+from web.routes.config_datasets import (
+    handle_data_dirs_suggest,
+    handle_dataset_preset_apply,
+    handle_dataset_preset_delete,
+    handle_dataset_preset_import,
+    handle_dataset_preset_put,
+    handle_dataset_preset_read,
+    handle_dataset_preset_save_as,
+    handle_dataset_presets_diagnose,
+    handle_dataset_presets_list,
+    handle_datasets_get,
+    handle_datasets_put,
+    handle_datasets_suggest,
+)
+from web.routes.config_file_groups import (
+    handle_config_group_lock,
+    handle_config_lock,
+    handle_file_group_create,
+    handle_file_group_delete,
+    handle_file_group_export,
+    handle_file_group_move_file,
+    handle_file_group_place,
+    handle_file_group_reorder_file,
+    handle_file_group_reorder_group,
+    handle_file_group_update,
+    handle_file_groups,
+    handle_files,
+)
 from web.services.config.revisioned_text import RevisionConflictError, text_revision
-from web.services.config.raw_files import load_raw_file, load_raw_file_snapshot
+from web.services.config.raw_files import load_raw_file as load_raw_file, load_raw_file_snapshot
 
 from library.models.family_registry import model_family_capability_catalog
 from web.services.config.dataset_cover import dataset_cover
@@ -16,24 +45,25 @@ from web.services.config.dataset_preview_thumbnail import (
     parse_thumbnail_size,
     render_dataset_preview_thumbnail,
 )
+# 同名别名保留拆分前可从本模块导入的服务函数。
 from web.services.config_service import (
-    apply_dataset_preset_to_training_config,
-    create_config_file_group,
-    delete_dataset_preset,
+    apply_dataset_preset_to_training_config as apply_dataset_preset_to_training_config,
+    create_config_file_group as create_config_file_group,
+    delete_dataset_preset as delete_dataset_preset,
     delete_raw_file,
-    delete_config_file_group,
-    diagnose_dataset_presets,
+    delete_config_file_group as delete_config_file_group,
+    diagnose_dataset_presets as diagnose_dataset_presets,
     estimate_training_steps,
-    export_config_file_group_archive,
+    export_config_file_group_archive as export_config_file_group_archive,
     get_config_file_meta,
     get_field_help,
     get_groups,
-    import_dataset_preset,
-    load_dataset_editor,
+    import_dataset_preset as import_dataset_preset,
+    load_dataset_editor as load_dataset_editor,
     load_sample_prompts_file,
-    list_config_file_groups,
-    list_config_files,
-    list_dataset_presets,
+    list_config_file_groups as list_config_file_groups,
+    list_config_files as list_config_files,
+    list_dataset_presets as list_dataset_presets,
     list_dataset_preset_images,
     list_methods,
     list_output_runs,
@@ -41,7 +71,7 @@ from web.services.config_service import (
     list_variants,
     load_merged_config,
     _load_training_config_for_web_run,
-    load_dataset_preset,
+    load_dataset_preset as load_dataset_preset,
     load_output_run_config,
     patch_raw_file_values,
     preview_raw_file_patch,
@@ -49,21 +79,21 @@ from web.services.config_service import (
     restore_system_presets,
     resolve_dataset_preview_image,
     save_raw_file,
-    save_dataset_editor,
-    save_dataset_preset,
-    save_dataset_preset_as,
+    save_dataset_editor as save_dataset_editor,
+    save_dataset_preset as save_dataset_preset,
+    save_dataset_preset_as as save_dataset_preset_as,
     save_output_run_config_as,
     save_sample_prompts_file,
-    set_user_file_lock,
-    set_user_group_lock,
-    move_config_file_to_group,
-    place_config_file_group,
-    place_config_file_in_group,
-    rename_config_file_group,
-    reorder_config_file_group,
-    reorder_config_file_in_group,
-    suggest_data_dirs,
-    suggest_dataset_dirs,
+    set_user_file_lock as set_user_file_lock,
+    set_user_group_lock as set_user_group_lock,
+    move_config_file_to_group as move_config_file_to_group,
+    place_config_file_group as place_config_file_group,
+    place_config_file_in_group as place_config_file_in_group,
+    rename_config_file_group as rename_config_file_group,
+    reorder_config_file_group as reorder_config_file_group,
+    reorder_config_file_in_group as reorder_config_file_in_group,
+    suggest_data_dirs as suggest_data_dirs,
+    suggest_dataset_dirs as suggest_dataset_dirs,
 )
 
 
@@ -238,177 +268,6 @@ async def handle_steps(request: web.Request) -> web.Response:
                 **options,
             )
         )
-    except Exception as e:
-        return web.json_response({"ok": False, "error": str(e)}, status=400)
-
-
-async def handle_data_dirs_suggest(request: web.Request) -> web.Response:
-    source_image_dir = request.query.get("source_image_dir", "")
-    inspect = str(request.query.get("inspect", "")).strip().lower() in {"1", "true", "yes", "on"}
-    try:
-        result = await asyncio.to_thread(suggest_data_dirs, source_image_dir, inspect=inspect)
-        status = 200 if result.get("ok") else 400
-        return web.json_response(result, status=status)
-    except Exception as e:
-        return web.json_response({"ok": False, "error": str(e)}, status=400)
-
-
-async def handle_datasets_get(request: web.Request) -> web.Response:
-    variant = request.query.get("variant", "lora")
-    preset = request.query.get("preset", "default")
-    methods_subdir = request.query.get("methods_subdir", "gui-methods")
-    config_file = request.query.get("config_file")
-    dataset_config = request.query.get("dataset_config")
-    try:
-        return web.json_response(
-            load_dataset_editor(
-                variant,
-                preset,
-                methods_subdir,
-                config_file=config_file,
-                dataset_config=dataset_config,
-            )
-        )
-    except Exception as e:
-        return web.json_response({"ok": False, "error": str(e)}, status=400)
-
-
-async def handle_datasets_put(request: web.Request) -> web.Response:
-    data = await request.json()
-    variant = data.get("variant", "lora")
-    preset = data.get("preset", "default")
-    methods_subdir = data.get("methods_subdir", "gui-methods")
-    datasets = data.get("datasets", [])
-    defaults = data.get("defaults", {})
-    config_values = data.get("config_values", {})
-    train_file = data.get("train_file")
-    train_content = data.get("train_content")
-    prefer_existing_dataset_config = data.get("prefer_existing_dataset_config", True)
-    if not isinstance(datasets, list):
-        return web.json_response({"ok": False, "error": "datasets 必须是数组"}, status=400)
-    try:
-        return web.json_response(save_dataset_editor(
-            variant,
-            preset,
-            methods_subdir,
-            datasets,
-            defaults=defaults if isinstance(defaults, dict) else {},
-            config_values=config_values if isinstance(config_values, dict) else {},
-            train_file=train_file,
-            train_content=train_content,
-            prefer_existing_dataset_config=bool(prefer_existing_dataset_config),
-        ))
-    except Exception as e:
-        return web.json_response({"ok": False, "error": str(e)}, status=400)
-
-
-async def handle_datasets_suggest(request: web.Request) -> web.Response:
-    data = await request.json()
-    source_dirs = data.get("source_dirs", [])
-    if not isinstance(source_dirs, list):
-        return web.json_response({"ok": False, "error": "source_dirs 必须是数组"}, status=400)
-    try:
-        result = suggest_dataset_dirs([str(item or "") for item in source_dirs])
-        status = 200 if result.get("ok") else 400
-        return web.json_response(result, status=status)
-    except Exception as e:
-        return web.json_response({"ok": False, "error": str(e)}, status=400)
-
-
-async def handle_dataset_presets_list(request: web.Request) -> web.Response:
-    try:
-        return web.json_response(list_dataset_presets())
-    except Exception as e:
-        return web.json_response({"ok": False, "error": str(e)}, status=400)
-
-
-async def handle_dataset_presets_diagnose(request: web.Request) -> web.Response:
-    file = request.query.get("file", "")
-    try:
-        result = diagnose_dataset_presets(file)
-        status = 200 if result.get("ok") else 400
-        return web.json_response(result, status=status)
-    except Exception as e:
-        return web.json_response({"ok": False, "error": str(e)}, status=400)
-
-
-async def handle_dataset_preset_read(request: web.Request) -> web.Response:
-    file = request.query.get("file", "")
-    try:
-        return web.json_response(load_dataset_preset(file))
-    except Exception as e:
-        return web.json_response({"ok": False, "error": str(e)}, status=400)
-
-
-async def handle_dataset_preset_put(request: web.Request) -> web.Response:
-    data = await request.json()
-    datasets = data.get("datasets", [])
-    defaults = data.get("defaults", {})
-    overwrite = data.get("overwrite", True)
-    if not isinstance(datasets, list):
-        return web.json_response({"ok": False, "error": "datasets 必须是数组"}, status=400)
-    try:
-        return web.json_response(save_dataset_preset(
-            str(data.get("file") or ""),
-            datasets,
-            defaults if isinstance(defaults, dict) else {},
-            overwrite=bool(overwrite),
-            stage_schedule_enabled=data.get("stage_schedule_enabled"),
-            stage_schedule=data.get("stage_schedule"),
-            expected_revision=data.get("revision"),
-        ))
-    except RevisionConflictError as e:
-        return web.json_response({"ok": False, "error": str(e)}, status=409)
-    except Exception as e:
-        return web.json_response({"ok": False, "error": str(e)}, status=400)
-
-
-async def handle_dataset_preset_save_as(request: web.Request) -> web.Response:
-    data = await request.json()
-    datasets = data.get("datasets", [])
-    defaults = data.get("defaults", {})
-    if not isinstance(datasets, list):
-        return web.json_response({"ok": False, "error": "datasets 必须是数组"}, status=400)
-    try:
-        return web.json_response(save_dataset_preset_as(
-            str(data.get("name") or data.get("file") or ""),
-            datasets,
-            defaults if isinstance(defaults, dict) else {},
-            stage_schedule_enabled=data.get("stage_schedule_enabled"),
-            stage_schedule=data.get("stage_schedule"),
-        ))
-    except Exception as e:
-        return web.json_response({"ok": False, "error": str(e)}, status=400)
-
-
-async def handle_dataset_preset_import(request: web.Request) -> web.Response:
-    data = await request.json()
-    try:
-        return web.json_response(import_dataset_preset(
-            str(data.get("name") or data.get("file") or ""),
-            str(data.get("content") or ""),
-            overwrite=bool(data.get("overwrite", False)),
-        ))
-    except Exception as e:
-        return web.json_response({"ok": False, "error": str(e)}, status=400)
-
-
-async def handle_dataset_preset_delete(request: web.Request) -> web.Response:
-    file = request.query.get("file", "")
-    try:
-        return web.json_response(delete_dataset_preset(file))
-    except Exception as e:
-        return web.json_response({"ok": False, "error": str(e)}, status=400)
-
-
-async def handle_dataset_preset_apply(request: web.Request) -> web.Response:
-    data = await request.json()
-    try:
-        return web.json_response(apply_dataset_preset_to_training_config(
-            str(data.get("dataset_file") or data.get("file") or ""),
-            str(data.get("train_file") or ""),
-            data.get("train_content"),
-        ))
     except Exception as e:
         return web.json_response({"ok": False, "error": str(e)}, status=400)
 
@@ -680,132 +539,6 @@ async def handle_sample_prompts_put(request: web.Request) -> web.Response:
         return web.json_response({"ok": False, "error": str(e)}, status=400)
 
 
-async def handle_config_lock(request: web.Request) -> web.Response:
-    data = await request.json()
-    file_path = data.get("file", "")
-    locked = bool(data.get("locked", False))
-    if not file_path:
-        return web.json_response({"ok": False, "error": "缺少 file 参数"}, status=400)
-    ok, msg, meta = set_user_file_lock(file_path, locked)
-    if ok:
-        return web.json_response({"ok": True, "file": file_path, "locked": locked, "message": msg, "meta": meta})
-    return web.json_response({"ok": False, "error": msg, "meta": meta}, status=400)
-
-
-async def handle_config_group_lock(request: web.Request) -> web.Response:
-    data = await request.json()
-    group_id = data.get("group", "")
-    locked = bool(data.get("locked", False))
-    if not group_id:
-        return web.json_response({"ok": False, "error": "缺少 group 参数"}, status=400)
-    ok, msg, group = set_user_group_lock(group_id, locked)
-    if ok:
-        return web.json_response({"ok": True, "group": group_id, "locked": locked, "message": msg, "meta": group})
-    return web.json_response({"ok": False, "error": msg, "meta": group}, status=400)
-
-
-async def handle_file_group_create(request: web.Request) -> web.Response:
-    data = await request.json()
-    ok, msg, group = create_config_file_group(data.get("label", ""), data.get("kind", "training"))
-    if ok:
-        return web.json_response({"ok": True, "message": msg, "group": group})
-    return web.json_response({"ok": False, "error": msg, "group": group}, status=400)
-
-
-async def handle_file_group_update(request: web.Request) -> web.Response:
-    group_id = request.match_info["group_id"]
-    data = await request.json()
-    ok, msg, group = rename_config_file_group(group_id, data.get("label", ""))
-    if ok:
-        return web.json_response({"ok": True, "message": msg, "group": group})
-    return web.json_response({"ok": False, "error": msg, "group": group}, status=400)
-
-
-async def handle_file_group_delete(request: web.Request) -> web.Response:
-    group_id = request.match_info["group_id"]
-    ok, msg = delete_config_file_group(group_id)
-    if ok:
-        return web.json_response({"ok": True, "message": msg})
-    return web.json_response({"ok": False, "error": msg}, status=400)
-
-
-async def handle_file_group_move_file(request: web.Request) -> web.Response:
-    data = await request.json()
-    ok, msg, group = move_config_file_to_group(data.get("file", ""), data.get("group", ""))
-    if ok:
-        return web.json_response({"ok": True, "message": msg, "group": group})
-    return web.json_response({"ok": False, "error": msg, "group": group}, status=400)
-
-
-async def handle_file_group_place(request: web.Request) -> web.Response:
-    data = await request.json()
-    target = str(data.get("target") or "").strip().lower()
-    if target == "file":
-        ok, msg, group = place_config_file_in_group(
-            data.get("file", ""),
-            data.get("group", ""),
-            data.get("index"),
-            data.get("anchor"),
-            data.get("position"),
-            data.get("order"),
-        )
-    elif target == "group":
-        ok, msg, group = place_config_file_group(
-            data.get("group", ""),
-            data.get("scope", ""),
-            data.get("index"),
-        )
-    else:
-        ok, msg, group = False, "target 必须是 file 或 group", None
-    if ok:
-        return web.json_response({"ok": True, "message": msg, "group": group})
-    return web.json_response({"ok": False, "error": msg, "group": group}, status=400)
-
-
-async def handle_file_group_reorder_file(request: web.Request) -> web.Response:
-    data = await request.json()
-    ok, msg, group = reorder_config_file_in_group(
-        data.get("file", ""),
-        data.get("group", ""),
-        data.get("direction", ""),
-    )
-    if ok:
-        return web.json_response({"ok": True, "message": msg, "group": group})
-    return web.json_response({"ok": False, "error": msg, "group": group}, status=400)
-
-
-async def handle_file_group_reorder_group(request: web.Request) -> web.Response:
-    data = await request.json()
-    ok, msg, group = reorder_config_file_group(
-        data.get("group", ""),
-        data.get("direction", ""),
-    )
-    if ok:
-        return web.json_response({"ok": True, "message": msg, "group": group})
-    return web.json_response({"ok": False, "error": msg, "group": group}, status=400)
-
-
-async def handle_file_group_export(request: web.Request) -> web.StreamResponse:
-    group_id = request.match_info["group_id"]
-    kind = request.query.get("kind", "training")
-    try:
-        archive = export_config_file_group_archive(group_id, kind=kind)
-    except FileNotFoundError as e:
-        return web.json_response({"ok": False, "error": str(e)}, status=404)
-    except Exception as e:
-        return web.json_response({"ok": False, "error": str(e)}, status=400)
-
-    filename = archive["filename"]
-    headers = {
-        "Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename)}",
-    }
-    return web.Response(
-        body=archive["content"],
-        headers=headers,
-        content_type="application/zip",
-    )
-
-
 async def handle_restore_system(request: web.Request) -> web.Response:
     data = await request.json()
     files = data.get("files")
@@ -818,18 +551,6 @@ async def handle_restore_system(request: web.Request) -> web.Response:
     result = restore_system_presets(files)
     status = 200 if result.get("ok") else 400
     return web.json_response(result, status=status)
-
-
-async def handle_files(request: web.Request) -> web.Response:
-    return web.json_response(list_config_files())
-
-
-async def handle_file_groups(request: web.Request) -> web.Response:
-    kind = request.query.get("kind", "training")
-    try:
-        return web.json_response(list_config_file_groups(kind=kind))
-    except ValueError as e:
-        return web.json_response({"ok": False, "error": str(e)}, status=400)
 
 
 async def handle_field_help(request: web.Request) -> web.Response:
