@@ -9,12 +9,15 @@ for ``ProcessPoolExecutor`` workers.
 
 from __future__ import annotations
 
+import logging
 import shutil
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 
 from PIL import Image
 from PIL.PngImagePlugin import PngInfo
+
+logger = logging.getLogger(__name__)
 
 from library.datasets.buckets import BucketManager
 from library.datasets.qwen_image_geometry import align_qwen_bucket_manager, align_qwen_resolution
@@ -51,7 +54,8 @@ def _collect_metadata(src: Image.Image) -> dict:
         for key, value in text_chunks.items():
             try:
                 pnginfo.add_text(key, str(value))
-            except Exception:
+            except (UnicodeEncodeError, ValueError, TypeError) as exc:
+                logger.debug("Skipping non-encodable PNG text chunk %r: %s", key, type(exc).__name__)
                 continue
         save_kwargs["pnginfo"] = pnginfo
 

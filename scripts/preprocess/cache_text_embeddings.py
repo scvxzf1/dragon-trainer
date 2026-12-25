@@ -59,7 +59,8 @@ def _collect_image_caption_entries(
             try:
                 with Image.open(image_path) as image:
                     w, h = image.size
-            except Exception:
+            except (OSError, ValueError) as exc:
+                print(f"[warn] Skipping unreadable image {image_path} during min_pixels filter: {type(exc).__name__}")
                 continue
             if w * h < min_pixels:
                 skipped_small += 1

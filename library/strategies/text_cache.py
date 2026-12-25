@@ -327,7 +327,8 @@ class FamilySafetensorsTextCacheStrategy(VariantSafetensorsTextCacheStrategy):
                 if rate_slice.get_shape() != [] or rate_slice.get_dtype() != "F32":
                     return False
             return True
-        except Exception:
+        except Exception as exc:  # noqa: BLE001 — corrupt sidecar must trigger rebuild
+            logger.debug("Text cache %s failed validation (%s)", npz_path, type(exc).__name__)
             return False
 
     def select_in_memory_outputs(self, outputs):

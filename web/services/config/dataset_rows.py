@@ -7,11 +7,14 @@ and preset APIs without depending on the config facade.
 
 from __future__ import annotations
 
+import logging
 import re
 from pathlib import Path
 from typing import Any
 
 import tomlkit
+
+logger = logging.getLogger(__name__)
 
 from library.config.normalize import to_plain_config
 from library.datasets.mask_mode import (
@@ -615,7 +618,8 @@ def merge_stage_schedule_from_dataset_config(cfg: dict[str, Any] | None) -> dict
     merged = dict(cfg)
     try:
         from web.services.config.dataset_editor import _dataset_config_path_from_cfg as _path_from_cfg
-    except Exception:
+    except ImportError as exc:
+        logger.debug("dataset_editor unavailable while merging stage schedule: %s", exc)
         return merged
     dataset_path = _path_from_cfg(merged)
     if dataset_path is None or not dataset_path.exists():

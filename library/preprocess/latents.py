@@ -12,10 +12,13 @@ resolutions (one ``latents_{H}x{W}`` key each), so the skip is per-resolution
 
 from __future__ import annotations
 
+import logging
 import os
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+
+logger = logging.getLogger(__name__)
 
 import numpy as np
 import torch
@@ -96,7 +99,8 @@ def _latent_cached(
             if _identity.compare(recorded, cache_identity) == "absent":
                 _identity.warn_legacy("VAE latent", npz_path)
         return key in keys
-    except Exception:
+    except Exception as exc:  # noqa: BLE001 — unreadable cache must trigger rebuild
+        logger.debug("Latent cache %s unreadable (%s); treating as missing", npz_path, type(exc).__name__)
         return False
 
 

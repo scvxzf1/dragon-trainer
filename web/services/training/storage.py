@@ -26,7 +26,7 @@ def _read_json_object(path: Path) -> dict[str, Any] | None:
         return None
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
+    except (OSError, json.JSONDecodeError, ValueError):
         return None
     return data if isinstance(data, dict) else None
 
@@ -87,7 +87,7 @@ def _read_jsonl_limited(path: Path, *, limit: int | None = None) -> tuple[list[d
             value = json.loads(line)
             if isinstance(value, dict):
                 out.append(value)
-        except Exception:
+        except (json.JSONDecodeError, ValueError):
             continue
     return out, total, truncated
 
@@ -97,7 +97,7 @@ def _count_jsonl(path: Path) -> int:
         return 0
     try:
         return sum(1 for line in path.read_text(encoding="utf-8", errors="replace").splitlines() if line.strip())
-    except Exception:
+    except OSError:
         return 0
 
 

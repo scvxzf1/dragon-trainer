@@ -281,7 +281,8 @@ def sample_prompt_resolutions(prompt_file: str | None) -> list[tuple[int, int]]:
         return []
     try:
         prompts = load_prompts(prompt_file)
-    except Exception:
+    except Exception as exc:  # noqa: BLE001 — preview hint helper must not abort training setup
+        logger.warning("Failed to parse sample prompt resolutions from %s (%s)", prompt_file, type(exc).__name__)
         return []
 
     resos: set[tuple[int, int]] = set()

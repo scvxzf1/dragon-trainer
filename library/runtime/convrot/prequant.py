@@ -139,7 +139,8 @@ def _parse_group_size(meta: Mapping[str, str], tensors: Mapping[str, torch.Tenso
                 return int(conf["group_size"])
             if "convrot_group_size" in conf:
                 return int(conf["convrot_group_size"])
-        except Exception:
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError, TypeError) as exc:
+            logger.debug("Skipping unreadable comfy_quant entry %s (%s)", key, type(exc).__name__)
             continue
     return None
 

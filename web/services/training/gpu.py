@@ -117,7 +117,8 @@ async def list_available_gpus(
             stderr=stderr_devnull if stderr_devnull is not None else asyncio.subprocess.DEVNULL,
         )
         stdout, _ = await proc.communicate()
-    except Exception:
+    except Exception as exc:  # noqa: BLE001 — optional nvidia-smi probe degrades to empty list
+        logger.debug("nvidia-smi GPU enumeration failed (%s)", type(exc).__name__)
         return []
 
     gpus: list[dict[str, Any]] = []
