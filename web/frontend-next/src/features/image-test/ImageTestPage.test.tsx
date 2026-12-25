@@ -566,12 +566,43 @@ it("loads Qwen edit from the config and submits both imported references in orde
   expect(readImageTestState().draft.reference_images).toEqual(references);
 });
 
+it("limits a sixth family's quantization choices and blocks imported W4A8 until corrected", async () => {
+  restoreSelectedDraft();
+  const sixth = {
+    ...modelCapability("sixth_image"), aliases: ["sixth_alias"],
+    ui_constraints: { supports_quantized_text_cache: true, text_cache_quantization_variants: ["bf16", "auto", "w4a8"] },
+  };
+  const fetcher = apiFetcher({ model_family: "sixth-alias", moss_te_quantization: "w4a8" }, [sixth]);
+  vi.stubGlobal("fetch", fetcher);
+  renderInApp(<ImageTestPage />);
+
+  const field = await screen.findByLabelText("文本编码器量化");
+  await waitFor(() => expect(field).toHaveValue("w4a8"));
+  expect(screen.getByRole("option", { name: "w4a8" })).toBeDisabled();
+  expect(screen.getByRole("button", { name: "开始生成" })).toBeDisabled();
+  await userEvent.selectOptions(field, "auto");
+  expect(selectValues("文本编码器量化")).toEqual(["bf16", "auto"]);
+  expect(await submitImageTest(fetcher)).toHaveProperty("moss_te_quantization", "auto");
+});
+
+it("hides the MOSS quantization control when the catalog disables it", async () => {
+  restoreSelectedDraft();
+  const fetcher = apiFetcher({ model_family: "moss_image" }, [{
+    ...MOSS_CAPABILITY, ui_constraints: { supports_quantized_text_cache: false },
+  }]);
+  vi.stubGlobal("fetch", fetcher);
+  renderInApp(<ImageTestPage />);
+  expect(await submitImageTest(fetcher)).not.toHaveProperty("moss_te_quantization");
+  expect(screen.queryByLabelText(/文本编码器量化|MOSS 文本编码器精度/)).not.toBeInTheDocument();
+});
+
 it("submits a selected plain MOSS LoRA without Anima layer controls", async () => {
   restoreSelectedDraft();
   const fetcher = apiFetcher({ model_family: "moss_image" }, [MOSS_CAPABILITY]);
   vi.stubGlobal("fetch", fetcher);
   renderInApp(<ImageTestPage />);
-  await screen.findByLabelText("MOSS 文本编码器精度");
+  await screen.findByLabelText("MOSS 文本编码器量化");
+  expect(selectValues("MOSS 文本编码器量化")).toEqual(["nf4", "bf16", "auto"]);
   const weight = screen.getByLabelText(/LoRA 权重路径/) as HTMLInputElement;
   await waitFor(() => expect(weight.list?.options).toHaveLength(1));
   const path = weight.list!.options[0].value;
@@ -593,7 +624,7 @@ it.each(["nf4", "bf16"])("preserves unsupported MOSS selections until corrected,
   vi.stubGlobal("fetch", fetcher);
   renderInApp(<ImageTestPage />);
 
-  const field = await screen.findByLabelText("MOSS 文本编码器精度");
+  const field = await screen.findByLabelText("MOSS 文本编码器量化");
   await waitFor(() => expect(field).toHaveValue(configuredQuantization ?? "nf4"));
   expect(selectValues("注意力后端")).toEqual(["flash", "sdpa", "torch"]);
   expect(screen.getByLabelText("注意力后端")).toHaveValue("flash");

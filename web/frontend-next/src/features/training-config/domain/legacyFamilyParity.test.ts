@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { availableFieldOptions, fieldAvailability, fieldsForConfig } from "../fieldCatalog";
+import { configFieldDisclosure } from "../domain/config-field-disclosure-rules.js";
 import {
   configureModelFamilyCapabilities, FALLBACK_MODEL_FAMILIES, modelFamilyOptionSupported,
 } from "../domain/model-family.js";
@@ -27,6 +28,68 @@ describe("training guard parity", () => {
       expect(availableFieldOptions(sampler, family), family).toEqual(["euler"]);
     }
     expect(availableFieldOptions(sampler, "anima")).toEqual(["euler", "er_sde", "lcm"]);
+  });
+});
+
+describe("catalog-driven training fields", () => {
+  it("enables the sixth family's declared controls without inheriting Anima or Qwen settings", () => {
+    const sixth = {
+      name: "sixth_image", aliases: ["sixth_alias"], training_task_key: "sixth_task",
+      supported_tasks: ["t2i", "edit"],
+      ui_constraints: {
+        supports_edit_task: true, supports_quantized_text_cache: true,
+        text_cache_quantization_variants: ["nf4", "bf16", "auto"],
+        supports_auto_swap_ram_preference: true, supports_dynamic_auto_swap: true,
+        supported_preview_samplers: ["lcm"],
+      },
+    };
+    try {
+      configureModelFamilyCapabilities([...FALLBACK_MODEL_FAMILIES, sixth]);
+      const family = " SIXTH-ALIAS ";
+      const values = { model_family: family, auto_block_swap: true, sixth_task: "edit", qwen_image_2_1_task: "edit" };
+      expect(fieldAvailability("moss_te_quantization", values, "lora")).toMatchObject({ visible: true, enabled: true });
+      expect(fieldAvailability("auto_block_swap_mode", values, "lora").enabled).toBe(true);
+      expect(availableFieldOptions(field("auto_block_swap_preference"), family)).toContain("ram");
+      expect(availableFieldOptions(field("sample_sampler"), family)).toEqual(["lcm"]);
+      for (const key of ["vocab_pack_path", "qwen_nf4_compile_experiment", "qwen_text_encoder_cache_policy",
+        "qwen_sample_swap_mode", "qwen_sample_blocks_to_swap"]) {
+        expect(fieldAvailability(key, values, "lora").visible, key).toBe(false);
+      }
+      expect(configFieldDisclosure("vocab_pack_path", { values }).visible).toBe(false);
+      expect(fieldAvailability("moss_te_quantization", { model_family: "unknown" }, "lora"))
+        .toMatchObject({ visible: false, enabled: false });
+    } finally {
+      configureModelFamilyCapabilities(FALLBACK_MODEL_FAMILIES);
+    }
+  });
+
+  it("requires registered owners and honors explicit Edit limits while keeping imported conflicts correctable", () => {
+    const values = { qwen_image_2_1_task: "edit" };
+    const experiment = "qwen_nf4_compile_experiment";
+    const qwen = { name: "qwen_image_2_1", aliases: ["qwen21"], supported_tasks: ["t2i", "edit"] };
+    expect(configFieldDisclosure("vocab_pack_path", { modelFamily: "anima" }).visible).toBe(true);
+    expect(configFieldDisclosure(experiment, { modelFamily: "qwen21", values }).visible).toBe(true);
+    try {
+      configureModelFamilyCapabilities([{ ...qwen, ui_constraints: { supports_edit_task: false } }]);
+      const context = { modelFamily: "qwen21", values };
+      expect(configFieldDisclosure(experiment, context)).toMatchObject({ visible: false, code: "qwen-nf4-compile-scope" });
+      expect(configFieldDisclosure(experiment, { ...context, values: { ...values, [experiment]: true } }).visible).toBe(true);
+      expect(configFieldDisclosure("qwen_sample_swap_mode", context).visible).toBe(true);
+      expect(configFieldDisclosure("vocab_pack_path", { modelFamily: "anima" }).visible).toBe(false);
+      configureModelFamilyCapabilities([qwen]);
+      expect(configFieldDisclosure(experiment, context).visible).toBe(true);
+      configureModelFamilyCapabilities([{ ...qwen, supported_tasks: ["t2i"] }]);
+      expect(configFieldDisclosure(experiment, context).visible).toBe(false);
+      configureModelFamilyCapabilities([{ name: "anima" }]);
+      const unregistered = { modelFamily: qwen.name, values };
+      expect(configFieldDisclosure(experiment, unregistered).visible).toBe(false);
+      expect(configFieldDisclosure("qwen_text_encoder_cache_policy", unregistered).visible).toBe(false);
+      for (const modelFamily of ["", undefined, "unknown"]) {
+        expect(configFieldDisclosure("vocab_pack_path", { modelFamily }).visible).toBe(false);
+      }
+    } finally {
+      configureModelFamilyCapabilities(FALLBACK_MODEL_FAMILIES);
+    }
   });
 });
 

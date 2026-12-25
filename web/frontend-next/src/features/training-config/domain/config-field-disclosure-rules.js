@@ -101,24 +101,29 @@ export function configFieldDisclosure(key, context = {}) {
     const catalog = configFieldCatalogEntry(key);
     const method = String(context.method || 'lora').trim().toLowerCase();
     const adapter = String(context.adapter || 'lora').trim().toLowerCase();
-    const modelFamily = normalizeModelFamily(context.modelFamily || 'anima');
+    const modelFamily = normalizeModelFamily(context.modelFamily ?? contextValue(context, 'model_family'));
     const familyCapability = modelFamilyCapability(modelFamily);
+    // The NF4 experiment and preview/cache policies belong to the Qwen runtime.
+    const isQwen = familyCapability?.name === 'qwen_image_2_1';
 
     if (key === 'qwen_nf4_compile_experiment') {
         const enabled = toggleEnabled(context, key);
-        if (modelFamily !== 'qwen_image_2_1' || String(contextValue(context, 'qwen_image_2_1_task', 't2i')).toLowerCase() !== 'edit') {
+        const supportsEdit = familyCapability?.ui_constraints?.supports_edit_task
+            ?? familyCapability?.supported_tasks?.includes('edit');
+        const task = String(contextValue(context, 'qwen_image_2_1_task', 't2i')).toLowerCase();
+        if (!isQwen || supportsEdit === false || task !== 'edit') {
             return enabled
                 ? shown(catalog)
                 : hidden(catalog, '该实验仅适用于 Qwen-Image 2.1 Edit；当前已关闭。', 'qwen-nf4-compile-scope');
         }
     }
 
-    if (key === 'vocab_pack_path' && modelFamily !== 'anima') {
+    if (key === 'vocab_pack_path' && familyCapability?.name !== 'anima') {
         return hidden(catalog, 'Anima 专用 vocab pack 缓存身份配置。', 'anima-vocab-pack-family');
     }
 
     if (['qwen_text_encoder_cache_policy', 'qwen_sample_swap_mode', 'qwen_sample_blocks_to_swap'].includes(key)
-        && modelFamily !== 'qwen_image_2_1') {
+        && !isQwen) {
         return hidden(catalog, 'Qwen 专属预览/缓存策略仅适用于 qwen_image_2_1。', 'qwen-cache-family');
     }
 
