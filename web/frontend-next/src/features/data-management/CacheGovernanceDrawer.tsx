@@ -4,11 +4,16 @@ import { useState } from "react";
 import { CommandDialog } from "../../components/CommandDialog";
 import { auditCache, cleanupCache, previewCacheCleanup } from "./cacheAuditApi";
 import {
-  CACHE_FAMILIES, CACHE_STATUSES, type CacheAuditRequest, type CacheAuditResult,
+  CACHE_STATUSES, type CacheAuditRequest, type CacheAuditResult,
   type CacheCleanupPlan, type CacheFamily, type CacheItem, type CleanupCategory,
 } from "./cacheAuditTypes";
 import type { DataRoot } from "./dataManagementTypes";
 import { formatBytes } from "./format";
+import {
+  modelFamilyCacheConstraints,
+  modelFamilyCapabilities,
+  modelFamilyCapability,
+} from "../training-config/domain/model-family.js";
 import "./CacheGovernanceDrawer.css";
 
 const allowedCacheRoots = new Set(["project-output", "training-runs"]);
@@ -25,10 +30,28 @@ type Draft = {
   tokenLimit: string;
 };
 
+function cacheFamilyOptions() {
+  return modelFamilyCapabilities()
+    .map((capability) => ({
+      id: capability.name,
+      label: capability.display_name || capability.name,
+    }))
+    .filter(({ id }) => id);
+}
+
+function cacheFamilyLabel(family: string) {
+  const capability = modelFamilyCapability(family);
+  return capability?.display_name || family;
+}
+
+function cacheControlFamilyLabel(family: string) {
+  return cacheFamilyLabel(family).replace(/-Image$/, "");
+}
+
 function initialDraft(roots: DataRoot[]): Draft {
   const preferred = preferredRoots.find((id) => roots.some((root) => root.id === id));
   return {
-    rootId: preferred ?? roots[0]?.id ?? "", path: "", family: "anima",
+    rootId: preferred ?? roots[0]?.id ?? "", path: "", family: cacheFamilyOptions()[0]?.id ?? "",
     imageRoot: "", imagePath: "", quantization: "nf4", tokenLimit: "",
   };
 }
@@ -41,9 +64,15 @@ function buildRequest(draft: Draft): CacheAuditRequest {
     request.image_root_id = draft.imageRoot;
     request.image_path = draft.imagePath.trim();
   }
-  if (draft.family === "moss_image") {
+  const cacheConstraints = modelFamilyCacheConstraints(draft.family);
+  if (
+    cacheConstraints.supportsTextCacheQuantization
+    && cacheConstraints.textCacheQuantizationVariants.length > 0
+  ) {
     request.moss_te_quantization = draft.quantization;
-    if (draft.tokenLimit) request.moss_max_token_length = Number(draft.tokenLimit);
+  }
+  if (cacheConstraints.supportsTextCacheTokenLimit && draft.tokenLimit) {
+    request.moss_max_token_length = Number(draft.tokenLimit);
   }
   return request;
 }
@@ -54,6 +83,10 @@ function ScopeFields({ roots, draft, update, invalidLimit }: {
   update: (patch: Partial<Draft>) => void;
   invalidLimit: boolean;
 }) {
+  const familyCapability = modelFamilyCapability(draft.family);
+  const cacheConstraints = modelFamilyCacheConstraints(draft.family);
+  const quantizationOptions = cacheConstraints.textCacheQuantizationVariants;
+  const familyLabel = cacheControlFamilyLabel(familyCapability?.name || draft.family || "未知模型族");
   const options = roots.map((root) => <option key={root.id} value={root.id}>
     {root.label} · {root.path}
   </option>);
@@ -71,17 +104,18 @@ function ScopeFields({ roots, draft, update, invalidLimit }: {
     </label>
     <label>当前模型族
       <select value={draft.family} onChange={(event) => update({ family: event.target.value as CacheFamily })}>
-        {Object.entries(CACHE_FAMILIES).map(([id, name]) => <option key={id} value={id}>{name}</option>)}
+        {cacheFamilyOptions().map(({ id, label }) => <option key={id} value={id}>{label}</option>)}
       </select>
     </label>
-    {draft.family === "moss_image" && <>
-      <label>MOSS 文本编码器量化
+    {quantizationOptions.length > 0 && <>
+      <label>{familyLabel} 文本编码器量化
         <select value={draft.quantization} onChange={(event) => update({ quantization: event.target.value as Draft["quantization"] })}>
-          <option value="nf4">NF4</option><option value="bf16">BF16</option><option value="auto">Auto</option>
-          <option value="w4a8">ComfyUI W4A8</option>
+          {quantizationOptions.map((option) => <option key={option} value={option}>{option === "w4a8" ? "ComfyUI W4A8" : option.toUpperCase()}</option>)}
         </select>
       </label>
-      <label>MOSS 最大 Token 长度（可选）
+    </>}
+    {cacheConstraints.supportsTextCacheTokenLimit && <>
+      <label>{familyLabel} 最大 Token 长度（可选）
         <input inputMode="numeric" value={draft.tokenLimit} aria-invalid={invalidLimit} placeholder="留空不校验长度"
           onChange={(event) => update({ tokenLimit: event.target.value })} />
       </label>
@@ -106,7 +140,7 @@ function CacheFiles({ items, label }: { items: CacheItem[]; label: string }) {
     {items.map((item) => <li key={item.path}>
       <strong>{item.path}</strong>
       <span>{formatBytes(item.size_bytes)}</span>
-      <small>{CACHE_FAMILIES[item.family]} · {item.kind} · {CACHE_STATUSES[item.status]}
+      <small>{cacheFamilyLabel(item.family)} · {item.kind} · {CACHE_STATUSES[item.status]}
         {item.reason !== "ok" && ` · ${item.reason}`}</small>
     </li>)}
   </ul>;
@@ -128,7 +162,7 @@ function AuditReport({ result }: { result: CacheAuditResult }) {
       </dl>
       <dl aria-label="按模型族分布">
         {Object.entries(result.by_family).map(([family, bucket]) => bucket ? <div key={family}>
-          <dt>{CACHE_FAMILIES[family as CacheFamily] ?? family}</dt>
+          <dt>{cacheFamilyLabel(family)}</dt>
           <dd>{bucket.count} 个 · {formatBytes(bucket.bytes)}</dd>
         </div> : null)}
       </dl>
@@ -198,9 +232,12 @@ export function CacheGovernanceDrawer({ roots, onClose, onCompleted }: {
     },
   });
   const root = available.find((item) => item.id === draft.rootId);
-  const invalidLimit = draft.family === "moss_image" && draft.tokenLimit !== ""
+  const cacheConstraints = modelFamilyCacheConstraints(draft.family);
+  const knownFamily = Boolean(modelFamilyCapability(draft.family));
+  const invalidLimit = cacheConstraints.supportsTextCacheTokenLimit && draft.tokenLimit !== ""
     && (!/^[1-9]\d*$/.test(draft.tokenLimit) || !Number.isSafeInteger(Number(draft.tokenLimit)));
-  const valid = root && !invalidLimit && (!draft.imageRoot || available.some((item) => item.id === draft.imageRoot));
+  const valid = Boolean(root && knownFamily && !invalidLimit
+    && (!draft.imageRoot || available.some((item) => item.id === draft.imageRoot)));
   const busy = audit.isPending || preview.isPending || cleanup.isPending;
   const error = audit.error ?? preview.error ?? cleanup.error;
 
@@ -210,7 +247,7 @@ export function CacheGovernanceDrawer({ roots, onClose, onCompleted }: {
     setConfirmed(false);
   }
 
-  return <CommandDialog title="五族缓存体检" size="wide" onClose={onClose} busy={cleanup.isPending}>
+  return <CommandDialog title="模型族缓存体检" size="wide" onClose={onClose} busy={cleanup.isPending}>
     <div className="cache-governance">
       <fieldset className="cache-controls" disabled={cleanup.isPending}>
         <ScopeFields roots={available} draft={draft} invalidLimit={invalidLimit} update={(patch) => {

@@ -18,6 +18,8 @@ import {
 } from "./domain/config-field-availability.js";
 import {
   modelFamilyCapability,
+  modelFamilyCapabilities,
+  modelFamilyFromValues,
   modelFamilyOptionSupported,
   normalizeModelFamily,
 } from "./domain/model-family.js";
@@ -163,13 +165,30 @@ export function fieldAvailability(
   values: Record<string, unknown>,
   method: string,
 ): FieldAvailability {
-  const normalizedFamily = normalizeModelFamily(values.model_family || "anima");
+  const normalizedFamily = normalizeModelFamily(modelFamilyFromValues(values));
   const familyCapability: Partial<ModelCapability> | null = modelFamilyCapability(normalizedFamily);
+  const taskOwner = modelFamilyCapabilities().find((capability) => capability.training_task_key === key)
+    || (key === "qwen_image_2_1_task"
+      ? modelFamilyCapabilities().find((capability) => capability.name === "qwen_image_2_1")
+      : undefined);
   // An explicit null means this family has no task selector. Older catalogs omit the key.
   const taskKey = familyCapability?.training_task_key;
+  const ownsLegacyTask = taskOwner?.name === normalizedFamily && taskKey === undefined;
   if (
-    key === "qwen_image_2_1_task"
-    && (taskKey === undefined ? normalizedFamily !== "qwen_image_2_1" : taskKey !== key)
+    ownsLegacyTask
+    && !modelFamilyOptionSupported(key, normalizedFamily, String(values[key] ?? "t2i"), { values })
+  ) {
+    return {
+      visible: true,
+      enabled: true,
+      reason: "当前 Qwen 任务不受支持，请选择已声明的训练任务。",
+      code: "qwen-task-unsupported",
+    };
+  }
+  if (
+    taskOwner
+    && taskKey !== key
+    && !ownsLegacyTask
   ) {
     return {
       visible: false,
@@ -184,7 +203,7 @@ export function fieldAvailability(
     values,
     method: effectiveMethod,
     adapter,
-    modelFamily: values.model_family || "anima",
+    modelFamily: normalizedFamily || "（空）",
     baseCompute: values.base_compute || "bf16",
     maxTrainEpochsConfigured: Number(values.max_train_epochs) > 0,
     dimFromWeights: normalizeBooleanConfigValue("dim_from_weights", values.dim_from_weights),
@@ -259,12 +278,8 @@ export function filterTrainingFields(
     const availability = fieldAvailability(field.key, draft, method);
     const matches = !query || `${field.label} ${field.key}`.toLowerCase().includes(query);
     if (!matches) return false;
-    // MOSS-only controls must not become disabled cards in audit views.
-    if (
-      availability.code === "moss-token-cap-family" ||
-      availability.code === "moss-te-family" ||
-      availability.code === "moss-triton-fusion-family"
-    ) {
+    // Family-owned fields stay out of the audit view when the active family does not own them.
+    if (!availability.visible && /(?:^|-)family$/.test(availability.code || "")) {
       return false;
     }
     if (availability.code === "auto-block-swap-disabled") return false;

@@ -31,6 +31,7 @@ import {
   filterTrainingFields,
   fieldAvailability,
 } from "./fieldCatalog";
+import { modelFamilyCapability, modelFamilyFromValues } from "./domain/model-family.js";
 import {
   draftFromMerged,
   importedTrainingPath,
@@ -130,8 +131,10 @@ export function useTrainingWorkspace() {
   const hydrated = hydratedKey === hydrationKey;
   const mergedConfig = (hydrated && snapshot ? snapshot.mergedConfig : context.mergedConfig) || {};
   const fields = useMemo(() => fieldsForConfig(mergedConfig), [mergedConfig]);
+  const mergedModelFamily = modelFamilyFromValues(mergedConfig);
+  const activeModelFamily = modelFamilyFromValues(draft, mergedModelFamily);
   const pipelineUnavailable = pipelineRequested
-    && !ppWiredForFamily(String(draft.model_family || mergedConfig.model_family || "anima"));
+    && (!modelFamilyCapability(activeModelFamily) || !ppWiredForFamily(activeModelFamily));
   const pipelineField = pipelineRequested
     ? fieldAvailability("pipeline_parallel", draft, selectedFile?.method || "lora") : null;
   const pipelineConflict = pipelineField?.code === "nf4-pipeline-parallel" ? pipelineField.reason : "";

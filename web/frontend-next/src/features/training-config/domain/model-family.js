@@ -59,12 +59,32 @@ export function normalizeModelFamily(value) {
     return canonicalByAlias.get(normalized) || normalized;
 }
 
+export function modelFamilyFromValues(values, fallback = 'anima') {
+    if (values && Object.prototype.hasOwnProperty.call(values, 'model_family')) {
+        return String(values.model_family ?? '');
+    }
+    return fallback;
+}
+
 export function modelFamilyCapabilities() {
     return [...capabilityByFamily.values()];
 }
 
 export function modelFamilyCapability(value) {
     return capabilityByFamily.get(normalizeModelFamily(value)) || null;
+}
+
+export function modelFamilyCacheConstraints(value) {
+    const capability = modelFamilyCapability(value);
+    const ui = capability?.ui_constraints;
+    const variants = Array.isArray(ui?.text_cache_quantization_variants)
+        ? ui.text_cache_quantization_variants.map((variant) => String(variant).trim().toLowerCase()).filter(Boolean)
+        : [];
+    return {
+        supportsTextCacheQuantization: ui?.supports_quantized_text_cache === true,
+        textCacheQuantizationVariants: variants,
+        supportsTextCacheTokenLimit: String(capability?.text_cache_schema || '').endsWith('_v2'),
+    };
 }
 
 export function modelFamilyPipelineCapability(value) {
@@ -93,13 +113,25 @@ function qwenSupportedNetworkSpecs(capability) {
     return ['lora'];
 }
 
-function qwenTaskSupported(capability, task) {
-    return capability?.name === 'qwen_image_2_1' && ['t2i', 'edit'].includes(task)
-        && (!Array.isArray(capability.supported_tasks) || capability.supported_tasks.includes(task));
+function hasTaskRestrictedNetworkContract(capability) {
+    return Boolean(capability?.training_task_key)
+        || (Array.isArray(capability?.supported_tasks)
+            && capability.supported_tasks.includes('edit')
+            && capability.plain_lora_only !== true)
+        // Keep older Qwen capability payloads conservative until they expose task metadata.
+        || capability?.name === 'qwen_image_2_1';
 }
 
-function qwenVariantSupported(capability, context, variant) {
-    if (taskFromContext(context) !== 't2i' || !qwenTaskSupported(capability, 't2i')) {
+function trainingTaskSupported(capability, task) {
+    if (!hasTaskRestrictedNetworkContract(capability)) return false;
+    if (Array.isArray(capability.supported_tasks)) return capability.supported_tasks.includes(task);
+    // Older Qwen payloads omitted supported_tasks together with task metadata.
+    if (capability?.name === 'qwen_image_2_1') return ['t2i', 'edit'].includes(task);
+    return true;
+}
+
+function taskRestrictedNetworkVariantSupported(capability, context, variant) {
+    if (taskFromContext(context) !== 't2i' || !trainingTaskSupported(capability, 't2i')) {
         return variant === 'lora';
     }
     return qwenSupportedNetworkSpecs(capability).includes(variant);
@@ -153,7 +185,7 @@ export function modelFamilyOptionSupported(fieldKey, family, option, context) {
             ? ui.selective_checkpoint_modes.includes(lower) : lower === 'off';
     }
     if (fieldKey === 'qwen_image_2_1_task') {
-        return qwenTaskSupported(capability, lower);
+        return hasTaskRestrictedNetworkContract(capability) && trainingTaskSupported(capability, lower);
     }
     if (!capability) {
         return !['attn_mode', 'network_module', 'lora_adapter_kind'].includes(fieldKey);
@@ -175,15 +207,17 @@ export function modelFamilyOptionSupported(fieldKey, family, option, context) {
         if (fieldKey === 'dora_wd' && capability.plain_lora_only === true) {
             return ['false', 'off', '0'].includes(lower);
         }
-        if (capability.name === 'krea2_raw' && fieldKey === 'v100_flash_stability' && ui.supports_v100_flash_stability === false) {
+        if (fieldKey === 'v100_flash_stability' && ui.supports_v100_flash_stability === false) {
             return lower === 'off';
         }
     }
-    if (capability.name === 'moss_image') {
+    if (capability.plain_lora_only === true
+        && capability.supports_method_adapters === false
+        && !hasTaskRestrictedNetworkContract(capability)) {
         const fixedOptions = {
             lora_adapter_kind: ['lora'], network_module: ['networks.lora_anima'],
             mixed_precision: ['bf16', 'fp16', 'no'], precision_preference: ['bf16', 'fp16', 'fp32'],
-            moss_te_quantization: ['nf4', 'bf16', 'auto'],
+            moss_te_quantization: modelFamilyCacheConstraints(capability.name).textCacheQuantizationVariants,
             moss_triton_fusion: ['off', 'all', 'situ', 'norm'],
             loss_type: ['l2'],
             timestep_sampling: ['uniform'], weighting_scheme: ['none'],
@@ -197,8 +231,8 @@ export function modelFamilyOptionSupported(fieldKey, family, option, context) {
     if (fieldKey === 'attn_mode') {
         return (capability.supported_attention_modes || []).includes(lower);
     }
-    if (capability.name === 'qwen_image_2_1') {
-        if (fieldKey === 'lora_adapter_kind') return qwenVariantSupported(capability, context, lower);
+    if (hasTaskRestrictedNetworkContract(capability)) {
+        if (fieldKey === 'lora_adapter_kind') return taskRestrictedNetworkVariantSupported(capability, context, lower);
         if (fieldKey === 'network_module') return value === 'networks.lora_anima';
         if (fieldKey === 'use_moe_style') return ['false', 'none', 'off', '0'].includes(value.toLowerCase());
         if (fieldKey === 'router_source') return value.toLowerCase() === 'none';
@@ -206,7 +240,8 @@ export function modelFamilyOptionSupported(fieldKey, family, option, context) {
         if (fieldKey === 'dora_wd' || fieldKey === 'use_ortho') return ['false', 'off', '0'].includes(value.toLowerCase());
         if (fieldKey === 'use_loha' || fieldKey === 'use_lokr') {
             return ['false', 'off', '0'].includes(lower)
-                || (['true', 'on', '1'].includes(lower) && qwenVariantSupported(capability, context, fieldKey.slice(4)));
+                || (['true', 'on', '1'].includes(lower)
+                    && taskRestrictedNetworkVariantSupported(capability, context, fieldKey.slice(4)));
         }
     }
     // Variant selection is open; concrete network/forward contracts validate execution.

@@ -81,6 +81,15 @@ declare module "*domain/model-family.js" {
   }[];
   export function configureModelFamilyCapabilities(payload: unknown): unknown[];
   export function modelFamilyCapabilities(): import("../api/modelCapabilities").ModelCapability[];
+  export function modelFamilyFromValues(
+    values: Record<string, unknown> | null | undefined,
+    fallback?: string,
+  ): string;
+  export function modelFamilyCacheConstraints(value: unknown): {
+    supportsTextCacheQuantization: boolean;
+    textCacheQuantizationVariants: string[];
+    supportsTextCacheTokenLimit: boolean;
+  };
   export function normalizeModelFamily(value: unknown): string;
   export function isFp8BaseCompute(value: unknown): boolean;
   export function isJetfireBaseCompute(value: unknown): boolean;

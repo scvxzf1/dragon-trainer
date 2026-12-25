@@ -4,7 +4,8 @@ import { configFieldAvailability } from "../domain/config-field-availability.js"
 import { configFieldDisclosure } from "../domain/config-field-disclosure-rules.js";
 import { FIELD_OPTION_LABELS, FIELD_OPTIONS } from "../domain/labels-options.js";
 import {
-  configureModelFamilyCapabilities, FALLBACK_MODEL_FAMILIES, modelFamilyOptionSupported,
+  configureModelFamilyCapabilities, FALLBACK_MODEL_FAMILIES, modelFamilyCacheConstraints,
+  modelFamilyFromValues, modelFamilyOptionSupported,
 } from "../domain/model-family.js";
 import { draftFromMerged, trainingPatchValues } from "../trainingForm";
 
@@ -15,6 +16,30 @@ const field = (key: string) => {
 };
 
 describe("training guard parity", () => {
+  it("defaults only a missing family and fails closed for explicit empty or unknown values", () => {
+    expect(modelFamilyFromValues({})).toBe("anima");
+    expect(modelFamilyFromValues({ model_family: "" })).toBe("");
+    expect(modelFamilyFromValues({ model_family: "future_family" })).toBe("future_family");
+    for (const model_family of ["", "   ", "future_family"]) {
+      expect(fieldAvailability("attn_mode", { model_family }, "lora"), model_family)
+        .toMatchObject({ enabled: false, code: "model-family-unknown" });
+      expect(availableFieldOptions(field("attn_mode"), model_family), model_family).toEqual([]);
+    }
+  });
+
+  it("derives cache controls from the registered capability and disables unknown families", () => {
+    expect(modelFamilyCacheConstraints("moss_image")).toMatchObject({
+      supportsTextCacheQuantization: true,
+      textCacheQuantizationVariants: ["nf4", "bf16", "auto", "w4a8"],
+      supportsTextCacheTokenLimit: true,
+    });
+    expect(modelFamilyCacheConstraints("future_family")).toEqual({
+      supportsTextCacheQuantization: false,
+      textCacheQuantizationVariants: [],
+      supportsTextCacheTokenLimit: false,
+    });
+  });
+
   it("locks MOSS checkpointing only while swapping and lets users correct imported conflicts", () => {
     const checkpoint = (blocks_to_swap: number | string, gradient_checkpointing: boolean) =>
       fieldAvailability("gradient_checkpointing", { model_family: "moss_image", blocks_to_swap, gradient_checkpointing }, "lora");
