@@ -639,20 +639,26 @@ def _load_anima_dit(trainer, args, weight_dtype, accelerator, text_encoders):
 
     layout = inspect_anima_checkpoint(args.pretrained_model_name_or_path)
     base_sha256 = None
+    certified_base: bool | None = None
     if layout.num_blocks == 40:
         base_sha256 = anima_checkpoint_sha256(args.pretrained_model_name_or_path)
-        if base_sha256.lower() != ANIMA29_PREVIEW_V1_SHA256:
-            raise ValueError(
+        certified_base = base_sha256.lower() == ANIMA29_PREVIEW_V1_SHA256
+        if not certified_base:
+            logger.warning(
                 "40-block Anima checkpoint is structurally valid but not the "
-                "certified Anima-2.9B-preview-v1 base"
+                "certified Anima-2.9B-preview-v1 base (sha256=%s...); proceeding "
+                "with structural admission and uncertified base status",
+                base_sha256[:12],
             )
+    args._anima_base_certified = certified_base
     apply_layout_to_args(args, layout, base_sha256)
     profile = require_training_compatibility(args, layout)
     logger.info(
-        "Detected Anima checkpoint: variant=%s, blocks=%s, profile=%s",
+        "Detected Anima checkpoint: variant=%s, blocks=%s, profile=%s, certified=%s",
         layout.variant,
         layout.num_blocks,
         profile,
+        certified_base,
     )
 
     # Load DiT
