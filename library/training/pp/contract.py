@@ -11,7 +11,7 @@ PP v0 work exists to remove.
 Scope of PP v0 (deliberate, not incidental):
 
 * 2 stages, one process per stage (``world_size == stages``);
-* ``Schedule1F1B`` (and ``ScheduleGPipe`` for the single-microbatch case);
+* ``Schedule1F1B`` and ``ScheduleGPipe`` both require ``microbatches >= stages``;
 * plain ``mixed_precision = "fp16"`` plus a ``GradScaler`` -- no NF4, no fp8, no
   ConvRot, no bf16 (bf16 has no scaler, so the fp16 transaction protocol in
   :mod:`library.training.pp.transactions` would not apply).
@@ -25,6 +25,7 @@ from typing import Any, Iterable, Mapping
 import torch
 
 from library.anima.mini_forward import resolve_use_fp32
+from library.config.normalize import parse_bool
 from library.models.pipeline_parallel import (
     MAX_PIPELINE_PARALLEL_MICROBATCHES,
     validate_pipeline_parallel_config,
@@ -49,9 +50,7 @@ from .errors import (
     PipelineParallelError,
 )
 
-#: Schedules the PP v0 runtime can build.  ``1f1b`` is the requested default;
-#: ``gpipe`` exists because torch 2.10 refuses 1F1B below ``num_stages``
-#: microbatches, so the single-microbatch case has to be named for what it is.
+#: Runtime schedules share the same microbatch minimum. The default is ``1f1b``.
 PP_SUPPORTED_SCHEDULES = ("1f1b", "gpipe")
 #: How the frozen conditioning reaches the later stage.  See ``stages.py``.
 PP_CONDITIONING_MODES = ("local", "wire")
@@ -59,7 +58,9 @@ PP_CONDITIONING_MODES = ("local", "wire")
 PP_SUPPORTED_MIXED_PRECISION = ("fp16",)
 
 #: Config/arg markers that mean "a quantized base is in play".
-_QUANTIZATION_FLAG_KEYS = ("nf4", "use_nf4", "fp8", "use_fp8", "quantize_base")
+_QUANTIZATION_FLAG_KEYS = (
+    "nf4", "use_nf4", "fp8", "use_fp8", "quantize_base", "load_in_4bit", "quantize",
+)
 _QUANTIZATION_PATH_KEYS = ("nf4_prequantized_path", "convrot_prequant_path")
 
 #: ``base_compute`` is the runtime's *own* switch for a quantized base
@@ -75,6 +76,13 @@ def _get(config: Mapping[str, Any] | object, key: str, default: Any = None) -> A
     if isinstance(config, Mapping):
         return config.get(key, default)
     return getattr(config, key, default)
+
+
+def _parse_flag(value: Any, *, name: str) -> bool:
+    try:
+        return parse_bool(value, default=False, strict=True, field=name)
+    except ValueError as exc:
+        raise PipelineParallelError(CODE_CONFIG_INVALID, str(exc)) from exc
 
 
 @dataclass(frozen=True)
@@ -124,20 +132,15 @@ class PipelineRuntimeConfig:
 
     @classmethod
     def from_config(cls, config: Mapping[str, Any] | object) -> "PipelineRuntimeConfig":
-        family_config = validate_pipeline_parallel_config(config)
-        pp_blocks_to_swap = int(
-            _get(config, "pipeline_parallel_blocks_to_swap", 0) or 0
-        )
-        if pp_blocks_to_swap < 0:
-            raise ValueError(
-                "pipeline_parallel_blocks_to_swap must be >= 0, "
-                f"got {pp_blocks_to_swap}"
-            )
+        try:
+            family_config = validate_pipeline_parallel_config(config)
+        except ValueError as exc:
+            raise PipelineParallelError(CODE_CONFIG_INVALID, str(exc)) from exc
         return cls(
-            blocks_to_swap=pp_blocks_to_swap,
-            stages=int(family_config.stages),
-            microbatches=int(family_config.microbatches),
-            schedule=str(family_config.schedule),
+            blocks_to_swap=family_config.blocks_to_swap,
+            stages=family_config.stages,
+            microbatches=family_config.microbatches,
+            schedule=family_config.schedule,
             conditioning="local",
             mixed_precision=str(_get(config, "mixed_precision", "fp16") or "fp16")
             .strip()
@@ -217,11 +220,8 @@ def validate_runtime_config(
         raise PipelineParallelError(
             CODE_MICROBATCHES_BELOW_STAGES,
             f"pipeline_parallel_microbatches must be >= stages ({config.stages}), "
-            f"got {config.microbatches}. In torch 2.10 *both* "
-            "PipelineScheduleSingle schedules (Schedule1F1B and ScheduleGPipe) "
-            "raise this from __init__, so microbatches=1 is not a GPipe escape "
-            "hatch for a 2-stage pipeline. Note that with 2 stages only "
-            "microbatches >= 3 actually departs from the GPipe ordering.",
+            f"got {config.microbatches}. This minimum applies to both "
+            "Schedule1F1B and ScheduleGPipe.",
         )
     if world_size is not None and int(world_size) != int(config.stages):
         raise PipelineParallelError(
@@ -306,7 +306,7 @@ def quantization_markers(config: Mapping[str, Any] | object) -> list[str]:
     markers: list[str] = []
     for key in _QUANTIZATION_FLAG_KEYS:
         value = _get(config, key, False)
-        if value:
+        if _parse_flag(value, name=key):
             markers.append(f"{key}={value!r}")
     for key in _QUANTIZATION_PATH_KEYS:
         value = _get(config, key, None)
