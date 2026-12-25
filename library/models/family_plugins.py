@@ -6,7 +6,7 @@ import importlib
 from dataclasses import dataclass
 from typing import Any, Protocol
 
-from library.models.family_registry import normalize_registered_family
+from library.models.family_registry import dispatch_model_family, normalize_registered_family
 
 
 class InferenceRunner(Protocol):
@@ -235,9 +235,13 @@ def get_family_plugin(family: str, *, capability: str | None = None) -> ModelFam
     """Load exactly one registered family plugin on first use."""
 
     canonical = normalize_registered_family(family, source="family plugin")
+    # A cached plugin must not hide gaps in a dynamically extended registry.
+    module_name = dispatch_model_family(
+        canonical, operation="family plugin", handlers=_PLUGIN_MODULES
+    )
     plugin = _PLUGINS.get(canonical)
     if plugin is None:
-        module = importlib.import_module(_PLUGIN_MODULES[canonical])
+        module = importlib.import_module(module_name)
         plugin = module.PLUGIN
     validate_plugin_contract(plugin, canonical, capability=capability)
     _PLUGINS[canonical] = plugin

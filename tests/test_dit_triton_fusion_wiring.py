@@ -266,6 +266,30 @@ def test_training_configures_before_dispatch_and_resets(monkeypatch, family):
     assert modes == ["norm,pack", "act", "act"]
 
 
+def test_moss_resolved_fusion_args_reach_qtip_before_swap(monkeypatch):
+    from library.quantization import qtip_linear
+
+    args = SimpleNamespace(
+        model_family="moss_image", moss_triton_fusion="situ", dit_triton_fusion="all", auto_block_swap=True
+    )
+    model = SimpleNamespace(_qtip_family="moss_image")
+    events = []
+
+    def load(trainer, resolved, dtype, accelerator, encoders):
+        events.append(("load", ops.dit_triton_fusion_mode(), resolved.dit_triton_fusion))
+        return model, encoders
+
+    def validate(loaded, resolved):
+        events.append(("validate", loaded, resolved.dit_triton_fusion))
+
+    monkeypatch.setattr(model_loading, "_load_moss_dit", load)
+    monkeypatch.setattr(model_loading, "validate_qtip_training", validate)
+    monkeypatch.setattr(qtip_linear, "enable_qtip_block_swap", lambda m: events.append(("swap", m)))
+    model_loading.load_unet_lazily(None, args, torch.float32, None, [])
+    assert events == [("load", "act", "act"), ("validate", model, "act"), ("swap", model)]
+    assert args.dit_triton_fusion == "all"
+
+
 def _moss_model():
     return MOSSImageTransformer(dim=64, ffn_dim=128, num_heads=4, num_layers=1, text_dim=32).eval()
 

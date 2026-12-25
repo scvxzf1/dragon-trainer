@@ -12,7 +12,6 @@ from accelerate import Accelerator
 from library import train_util
 from library.anima import strategy as strategy_anima
 from library.datasets import DatasetGroup, MinimalDataset
-from library.models import qwen_vae as qwen_image_autoencoder_kl
 from library.runtime import noise as noise_utils
 from library.training.contexts import TrainCtx
 
@@ -128,39 +127,10 @@ class TrainerNetworkMixin:
 
     def encode_images_to_latents(self, args, vae, images):
         from library.env import resolve_model_family
-        from library.models.family_registry import dispatch_model_family
+        from library.models.family_registry import get_family_plugin
 
-        def encode_qwen_vae(loaded_vae, pixels):
-            loaded_vae: qwen_image_autoencoder_kl.AutoencoderKLQwenImage
-            return loaded_vae.encode_pixels_to_latents(pixels)
-
-        def encode_z_image_vae(loaded_vae, pixels):
-            from library.models.z_image.latent import encode_z_image_latents
-
-            return encode_z_image_latents(loaded_vae, pixels)
-
-        def encode_qwen_image_2_1_vae(loaded_vae, pixels):
-            from library.models.qwen_image_2_1.latent import encode_qwen_image_2_1_latents
-
-            return encode_qwen_image_2_1_latents(loaded_vae, pixels)
-
-        def encode_moss_vae(loaded_vae, pixels):
-            from library.models.moss_image.latent import encode_moss_latents
-
-            return encode_moss_latents(loaded_vae, pixels)
-
-        encoder = dispatch_model_family(
-            resolve_model_family(args),
-            operation="live VAE encoding",
-            handlers={
-                "anima": encode_qwen_vae,
-                "krea2_raw": encode_qwen_vae,
-                "z_image": encode_z_image_vae,
-                "qwen_image_2_1": encode_qwen_image_2_1_vae,
-                "moss_image": encode_moss_vae,
-            },
-        )
-        return encoder(vae, images)  # Keep 4D for input/output
+        family = resolve_model_family(args)
+        return get_family_plugin(family, capability="cache").encode_vae(vae, images)
 
     def shift_scale_latents(self, args, latents):
         # Latents already normalized by vae.encode with scale
