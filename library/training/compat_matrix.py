@@ -472,11 +472,17 @@ def check_training_compat(  # guard-ok: preserve established validation ordering
         if adapter_conflicts:
             # krea2_raw sets plain_lora_only=False, so the historical
             # "krea2_plain_lora_only" branch was unreachable dead code.
+            spec_labels = (("lora", "plain LoRA"), ("lokr", "LoKr"), ("loha", "LoHa"))
+            allowed_specs = family_spec.supported_network_specs or frozenset({"lora"})
+            ordered = [label for key, label in spec_labels if key in allowed_specs]
+            if len(ordered) > 1:
+                allowed_text = ", ".join(ordered[:-1]) + ", or " + ordered[-1]
+            else:
+                allowed_text = ordered[0] if ordered else "plain LoRA"
             out.error(
                 "family_plain_lora_only",
                 "network_module",
-                f"{family_spec.display_name} training supports only "
-                + ("plain LoRA, LoKr, or LoHa" if qwen_image_2_1_family else "plain LoRA")
+                f"{family_spec.display_name} training supports only {allowed_text}"
                 + "; unsupported: " + ", ".join(adapter_conflicts),
             )
 
