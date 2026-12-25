@@ -659,21 +659,27 @@ def _lora_up_add_any_fallback(base: torch.Tensor, hidden: torch.Tensor, weight: 
 
 def _lora_up_add_any_setup(ctx, inputs, output):
     _, hidden, weight = inputs
+    ctx.hidden_shape = hidden.shape
     ctx.save_for_backward(
         hidden if ctx.needs_input_grad[2] else None,
         weight if ctx.needs_input_grad[1] else None,
     )
 
 
+def _lora_grad_matrix(dy: torch.Tensor) -> torch.Tensor:
+    # Preserve the row count for empty feature axes, where reshape(-1, 0) is ambiguous.
+    return dy.flatten(0, -2) if dy.ndim > 1 else dy.unsqueeze(0)
+
+
 def _lora_up_backward(
-    grad_output: torch.Tensor,
-    out_features: int,
+    grad2d: torch.Tensor,
+    hidden_shape: torch.Size,
     lora_h: torch.Tensor | None,
     lora_w: torch.Tensor | None,
 ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
-    grad2d = grad_output.reshape(-1, out_features)
+    # The epilogue matches row counts, so hidden can already be flat even for a 5D base.
     dh = (
-        torch.matmul(grad2d, lora_w.to(grad2d.dtype)).reshape(*grad_output.shape[:-1], lora_w.shape[1])
+        torch.matmul(grad2d, lora_w.to(grad2d.dtype)).reshape(hidden_shape)
         if lora_w is not None
         else None
     )
@@ -687,7 +693,8 @@ def _lora_up_backward(
 
 def _lora_up_add_any_bwd(ctx, grad_output):
     hidden, weight = ctx.saved_tensors
-    dh, dw = _lora_up_backward(grad_output, grad_output.shape[-1], hidden, weight)
+    dy = _lora_grad_matrix(grad_output)
+    dh, dw = _lora_up_backward(dy, ctx.hidden_shape, hidden, weight)
     return grad_output, dh, dw
 
 
@@ -740,18 +747,21 @@ def _lora_fused_setup_context(ctx, inputs, output, *, prequantized: bool):
         lora_h if need_lw else None,
         lora_w if need_lh else None,
     )
+    ctx.hidden_shape = lora_h.shape
     ctx.lora_meta = (out_features, in_features, w_sf, mode, b_sf, sr, need_x, prequantized)
 
 
 def _lora_fused_autograd(ctx, grad_output):
     w_codes, w_scales, dense_weight, lora_h, lora_w = ctx.saved_tensors
     out_features, in_features, w_sf, mode, b_sf, sr, need_x, prequantized = ctx.lora_meta
+    # Flatten once: merging strided leading dimensions can copy all of dY.
+    dy = _lora_grad_matrix(grad_output)
     dx = None
     if need_x:
         dx = torch.ops.dragon_jetfire.linear_backward.default(
-            grad_output, w_codes, w_scales, dense_weight, out_features, in_features, w_sf, mode, b_sf, sr,
-        )
-    dh, dw = _lora_up_backward(grad_output, out_features, lora_h, lora_w)
+            dy, w_codes, w_scales, dense_weight, out_features, in_features, w_sf, mode, b_sf, sr,
+        ).reshape(*grad_output.shape[:-1], in_features)
+    dh, dw = _lora_up_backward(dy, ctx.hidden_shape, lora_h, lora_w)
     if prequantized:
         return dx, None, None, None, None, None, None, dh, dw, None, None, None, None, None, None, None
     return dx, None, None, None, None, dh, dw, None, None, None, None, None, None, None
@@ -860,6 +870,7 @@ class _JetfireBlockSwapLoraFn(torch.autograd.Function):
         ctx.mode, ctx.backward_scale_format = mode, backward_format
         ctx.stochastic_rounding = stochastic
         ctx.x_shape, ctx.weight_shape = tuple(x.shape), packed.shape
+        ctx.hidden_shape = lora_h.shape
         ctx.need_x = need_x
         ctx.save_for_backward(
             dense if (need_x and mode == _DENSE_BACKWARD) else None,
@@ -881,11 +892,9 @@ class _JetfireBlockSwapLoraFn(torch.autograd.Function):
     def backward(ctx, grad_output):
         dense, lora_h, lora_w = ctx.saved_tensors
         with torch.autocast(device_type=grad_output.device.type, enabled=False):
-            dx = None
-            if ctx.need_x:
-                dy = grad_output.reshape(_matrix_shape(tuple(grad_output.shape)))
-                dx = _provider_input_gradient(ctx, dy, dense)
-            dh, dw = _lora_up_backward(grad_output, ctx.weight_shape[0], lora_h, lora_w)
+            dy = _lora_grad_matrix(grad_output)
+            dx = _provider_input_gradient(ctx, dy, dense) if ctx.need_x else None
+            dh, dw = _lora_up_backward(dy, ctx.hidden_shape, lora_h, lora_w)
         return (dx, None, None, dh, dw) + (None,) * 7
 
 
