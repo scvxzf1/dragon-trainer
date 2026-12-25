@@ -6,11 +6,36 @@ from dataclasses import dataclass
 import re
 from typing import Any, Iterable, Mapping
 
+from library.models.capability_specs import TopologyCapabilitySpec
 from library.models.family_registry import MODEL_FAMILY_REGISTRY, normalize_registered_family
 
 
+@dataclass(frozen=True)
+class _ContainerSignature:
+    family: str
+    auxiliary_branch: str | None = None
+
+
+# Unique containers win in this order, even when the file also has shared containers.
+_CONTAINER_SIGNATURES = {
+    "transformer_blocks": _ContainerSignature("qwen_image_2_1"),
+    "noise_refiner": _ContainerSignature("z_image", "refiner"),
+    "context_refiner": _ContainerSignature("z_image", "refiner"),
+    "llm_adapter_blocks": _ContainerSignature("anima", "llm_adapter"),
+}
+_COMPONENT_SIGNATURES = {
+    "blocks": {
+        "anima": ("mlp_layer", "self_attn_", "cross_attn_"),
+        "krea2_raw": ("mlp_gate", "mlp_up", "mlp_down", "attn_wq", "attn_wk", "attn_wv", "attn_wo"),
+    },
+    "layers": {
+        "moss_image": ("proj_q", "proj_k", "proj_v", "proj_o"),
+        "z_image": ("attention_to_", "feed_forward_w"),
+    },
+}
+_DEPTH_FIELDS = {"anima": "ss_anima_num_blocks"}
 _LAYER = re.compile(
-    r"(llm_adapter_blocks|noise_refiner|context_refiner|transformer_blocks|blocks|layers)_(\d{1,9})_(.+)"
+    r"(" + "|".join(map(re.escape, (*_CONTAINER_SIGNATURES, *_COMPONENT_SIGNATURES))) + r")_(\d{1,9})_(.+)"
 )
 
 
@@ -22,6 +47,7 @@ class Topology:
 
     @property
     def heuristic_supported(self) -> bool:
+        # The scoring windows in layers.py are calibrated only for this layout.
         return self.family == "anima" and self.depth == 28
 
 
@@ -50,24 +76,29 @@ def architecture_family(value: str) -> str:
 
 def _infer_family(matches: list[re.Match[str]]) -> str:
     containers = {match[1] for match in matches}
-    if "transformer_blocks" in containers:
-        return "qwen_image_2_1"
-    if containers & {"noise_refiner", "context_refiner"}:
-        return "z_image"
-    if "llm_adapter_blocks" in containers:
-        return "anima"
-    for container, _, component in (match.groups() for match in matches):
-        if container == "blocks":
-            if component.startswith(("mlp_layer", "self_attn_", "cross_attn_")):
-                return "anima"
-            if component.startswith(("mlp_gate", "mlp_up", "mlp_down", "attn_wq", "attn_wk", "attn_wv", "attn_wo")):
-                return "krea2_raw"
-        if container == "layers":
-            if component.startswith(("proj_q", "proj_k", "proj_v", "proj_o")):
-                return "moss_image"
-            if component.startswith(("attention_to_", "feed_forward_w")):
-                return "z_image"
+    for container, signature in _CONTAINER_SIGNATURES.items():
+        if container in containers:
+            return signature.family
+    for match in matches:
+        container, _, component = match.groups()
+        for family, prefixes in _COMPONENT_SIGNATURES.get(container, {}).items():
+            if component.startswith(prefixes):
+                return family
     return "unknown"
+
+
+def _resolve_depth(
+    topology: TopologyCapabilitySpec, declared: str, architecture: str, last: int
+) -> int | None:
+    known = topology.known_num_blocks
+    if declared:
+        # A malformed or contradicted stamp must not fall back to a guessed depth.
+        return next((size for size in known if str(size) == declared and last < size), None)
+    depth = topology.default_num_blocks
+    for size in sorted(known):
+        if size > depth and (last >= depth or re.search(rf"(?<!\d){size}(?!\d)", architecture)):
+            depth = size
+    return depth if depth in known and last < depth else None
 
 
 def resolve_topology(metadata: Mapping[str, str], keys: Iterable[str]) -> Topology:
@@ -75,13 +106,13 @@ def resolve_topology(metadata: Mapping[str, str], keys: Iterable[str]) -> Topolo
     matches = [match for name in sorted(names) if (match := _LAYER.fullmatch(name))]
     stamp = metadata.get("ss_model_family", "").strip()
     architecture = metadata.get("modelspec.architecture") or metadata.get("ss_anima_arch", "")
-    declared = metadata.get("ss_anima_num_blocks", "").strip()
+    declared = {name: metadata.get(key, "").strip() for name, key in _DEPTH_FIELDS.items()}
     family = registered_family(stamp) if stamp else architecture_family(architecture)
     base_model = metadata.get("ss_base_model_version", "")
     if family == "unknown":
         family = architecture_family(base_model)
     if not stamp and family == "unknown":
-        if declared or metadata.get("ss_anima_arch") or base_model.strip().lower() == "anima":
+        if declared["anima"] or metadata.get("ss_anima_arch") or base_model.strip().lower() == "anima":
             family = "anima"
         elif not architecture:
             family = _infer_family(matches)
@@ -90,14 +121,7 @@ def resolve_topology(metadata: Mapping[str, str], keys: Iterable[str]) -> Topolo
         return Topology(family, architecture or family)
     topology = spec.topology
     last = max((int(match[2]) for match in matches if match[1] == topology.block_container), default=-1)
-    depth = topology.default_num_blocks
-    if family == "anima":
-        if declared:
-            depth = int(declared) if declared in {"28", "40"} else None
-        elif last >= depth or re.search(r"(?:^|\D)40(?:\D|$)", architecture):
-            depth = 40
-    if depth is not None and (depth not in topology.known_num_blocks or last >= depth):
-        depth = None
+    depth = _resolve_depth(topology, declared.get(family, ""), architecture, last)
     return Topology(family, architecture or family, depth)
 
 
@@ -109,10 +133,13 @@ def parse_layer_name(name: str, topology: Topology | None = None) -> dict[str, A
     branch, block, refiner_block = "other", None, None
     if match:
         container, index, part = match.groups()
-        if container == "llm_adapter_blocks":
-            branch, block, component = "llm_adapter", int(index), part
-        elif container.endswith("_refiner"):
-            branch, refiner_block, component = "refiner", int(index), f"{container}_{part}"
+        signature = _CONTAINER_SIGNATURES.get(container)
+        if signature and signature.auxiliary_branch:
+            branch = signature.auxiliary_branch
+            if branch == "refiner":
+                refiner_block, component = int(index), f"{container}_{part}"
+            else:
+                block, component = int(index), part
         elif not spec or container == spec.topology.block_container:
             branch, block, component = "main", int(index), part
     return {

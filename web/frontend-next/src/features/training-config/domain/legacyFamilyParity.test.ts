@@ -11,6 +11,25 @@ const field = (key: string) => {
   return spec;
 };
 
+describe("training guard parity", () => {
+  it("locks MOSS checkpointing only while swapping and lets users correct imported conflicts", () => {
+    const checkpoint = (blocks_to_swap: number | string, gradient_checkpointing: boolean) =>
+      fieldAvailability("gradient_checkpointing", { model_family: "moss_image", blocks_to_swap, gradient_checkpointing }, "lora");
+    expect(checkpoint(0, true).enabled).toBe(true);
+    expect(checkpoint("0", false).enabled).toBe(true);
+    expect(checkpoint("4", true)).toMatchObject({ enabled: false, code: "moss-fixed-contract" });
+    expect(checkpoint(4, false).enabled).toBe(true);
+  });
+
+  it("offers only Euler for restricted training previews and preserves Anima samplers", () => {
+    const sampler = field("sample_sampler");
+    for (const family of ["krea2_raw", "z_image", "qwen_image_2_1", "moss_image"]) {
+      expect(availableFieldOptions(sampler, family), family).toEqual(["euler"]);
+    }
+    expect(availableFieldOptions(sampler, "anima")).toEqual(["euler", "er_sde", "lcm"]);
+  });
+});
+
 describe("incomplete family contracts", () => {
   it("offers only conservative defaults for unknown families and missing UI constraints", () => {
     try {
