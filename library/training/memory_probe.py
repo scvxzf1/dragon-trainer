@@ -16,13 +16,21 @@ logger = logging.getLogger(__name__)
 _DISABLED_VALUES = {"", "off", "none", "false", "0"}
 
 
+_JSONABLE_WARNED = False
+
+
 def _jsonable(value: Any) -> Any:
+    global _JSONABLE_WARNED
     item = getattr(value, "item", None)
     if callable(item):
         try:
             return item()
-        except Exception:
-            pass
+        except (RuntimeError, TypeError, ValueError, AttributeError) as exc:
+            if isinstance(exc, torch.OutOfMemoryError):
+                raise
+            if not _JSONABLE_WARNED:
+                _JSONABLE_WARNED = True
+                logger.debug("memory probe .item() fallback to str (%s)", type(exc).__name__)
     if isinstance(value, torch.dtype):
         return str(value).removeprefix("torch.")
     if isinstance(value, torch.device):

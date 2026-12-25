@@ -265,7 +265,7 @@ def estimate_training_steps(
                 path_pattern=path_pattern,
                 available=resized_count > 0 or src_count > 0,
                 source_settings=settings,
-                model_family=str(cfg.get("model_family") or "anima"),
+                model_family="anima" if cfg.get("model_family") is None else str(cfg.get("model_family")),
                 projection_basis="configured_projection" if resized_count > 0 else "source_projection",
                 min_pixels=(
                     _nonnegative_int(cfg.get("min_pixels"), 500_000)

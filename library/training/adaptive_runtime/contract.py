@@ -96,7 +96,7 @@ def precision_request(args) -> dict:
         "requested_mode": str(getattr(args, "adaptive_precision", "off") or "off"),
         "candidate": getattr(args, "adaptive_candidate", None),
         "mixed_precision": str(getattr(args, "mixed_precision", "bf16") or "bf16"),
-        "model_family": str(getattr(args, "model_family", "anima") or "anima"),
+        "model_family": str("anima" if getattr(args, "model_family", None) is None else getattr(args, "model_family")),
         "adaptive_fp32_modules": [str(pattern) for pattern in patterns],
         "adaptive_loss_scale": float(getattr(args, "adaptive_loss_scale", 1024.0)),
         "base_compute": str(getattr(args, "base_compute", "bf16") or "bf16"),
@@ -130,7 +130,8 @@ def _native_precision_request(args):
     for argument in getattr(args, "network_args", None) or ():
         key, value = argument.split("=", 1)
         kwargs[key] = value
-    kwargs["model_family"] = str(getattr(args, "model_family", "anima") or "anima")
+    raw_family = getattr(args, "model_family", None)
+    kwargs["model_family"] = str("anima" if raw_family is None else raw_family)
     return {"schema": "native_precision_request_v1", "mode": "native_fp16",
             "requested_mode": str(getattr(args, "adaptive_precision", "off")),
             "mixed_precision": getattr(args, "mixed_precision", "fp16"),

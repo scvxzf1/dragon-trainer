@@ -277,7 +277,8 @@ def _census_for_row(
     if image_dir is None:
         return None
     settings = row.get("settings") if isinstance(row.get("settings"), dict) else {}
-    family = str(cfg.get("model_family") or "anima")
+    raw_family = cfg.get("model_family")
+    family = "anima" if raw_family is None else str(raw_family)
     return inspect_estimate_buckets(
         image_dir,
         recursive=_bool_value(row.get("recursive"), True),

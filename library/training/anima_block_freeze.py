@@ -56,7 +56,9 @@ def _block_index(lora: torch.nn.Module) -> int | None:
 
 
 def _validate_experiment(args: Any, network: torch.nn.Module, *, fused: bool) -> None:
-    if str(getattr(args, "model_family", "") or "anima") != "anima":
+    raw_family = getattr(args, "model_family", None)
+    family = "anima" if raw_family is None else str(raw_family).strip()
+    if family != "anima":
         raise ValueError("anima_freeze_blocks is only supported for model_family='anima'")
     if str(getattr(args, "network_module", "") or "") != "networks.lora_anima":
         raise ValueError(

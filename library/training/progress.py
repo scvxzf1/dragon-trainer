@@ -344,8 +344,8 @@ class ProgressSink:
         if self._fh is not None:
             try:
                 self._fh.close()
-            except Exception:
-                pass
+            except (OSError, ValueError) as exc:
+                logger.debug("progress writer close failed (%s)", type(exc).__name__)
         self._fh = None
         self._closed = True
 

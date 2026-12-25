@@ -82,7 +82,8 @@ def _guard_handlers(spec):
 
 
 def _family_spec(family):
-    family = normalize_registered_family(family or "anima", source="native FP16 model_family",
+    raw = "anima" if family is None else family
+    family = normalize_registered_family(raw, source="native FP16 model_family",
                                          allow_aliases=True)
     return MODEL_FAMILY_REGISTRY[family]
 
@@ -119,7 +120,8 @@ def execution_guards(model, family):
 
 
 def report_guards(model, family):
-    family = normalize_registered_family(family or "anima", source="precision report", allow_aliases=True)
+    raw = "anima" if family is None else family
+    family = normalize_registered_family(raw, source="precision report", allow_aliases=True)
     spec = MODEL_FAMILY_REGISTRY[family]
     runtime = spec.adaptive_runtime
     if not runtime.supported or not runtime.supports_native_fp16:

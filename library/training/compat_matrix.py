@@ -1458,7 +1458,8 @@ def check_training_compat(  # guard-ok: preserve established validation ordering
     functional_loss_weight = _float_value(_get(config, "functional_loss_weight"), 0.0)
     dynamo_backend = str(_get(config, "dynamo_backend", "") or "")
     compile_inductor_mode = _get(config, "compile_inductor_mode", None)
-    model_family = str(_get(config, "model_family", "") or "anima").strip().lower()
+    raw_family = _get(config, "model_family", None)
+    model_family = "anima" if raw_family is None else str(raw_family).strip().lower()
     try:
         canonical_family = normalize_registered_family(
             model_family,

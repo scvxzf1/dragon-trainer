@@ -19,7 +19,8 @@ _RESOLVED_MODES = frozenset({"bf16", "native_fp16", "fp16_fp32", "fp32"})
 
 
 def _family_spec(value):
-    family = normalize_registered_family(value or "anima", source="adaptive precision model_family",
+    raw = "anima" if value is None else value
+    family = normalize_registered_family(raw, source="adaptive precision model_family",
                                          allow_aliases=True)
     return MODEL_FAMILY_REGISTRY[family]
 
