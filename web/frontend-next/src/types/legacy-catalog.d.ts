@@ -84,18 +84,8 @@ declare module "*domain/model-family.js" {
   export function isFp8BaseCompute(value: unknown): boolean;
   export function isJetfireBaseCompute(value: unknown): boolean;
   export function isKrea2ModelFamily(value: unknown): boolean;
-  export function modelFamilyCapability(value: unknown): {
-    name: string;
-    display_name?: string;
-    plain_lora_only?: boolean;
-    supports_method_adapters?: boolean;
-    supported_network_specs?: string[] | null;
-    ui_constraints?: {
-      torch_compile?: boolean;
-      compile_dynamic_seq?: boolean;
-      [key: string]: unknown;
-    };
-  } | null;
+  export function modelFamilyCapability(value: unknown): import("../api/modelCapabilities").ModelCapability | null;
+  export function modelFamilyPipelineCapability(value: unknown): import("../api/modelCapabilities").ModelCapabilityPipelineParallel | null;
   export function modelFamilyOptionSupported(
     key: string,
     family: string,

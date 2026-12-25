@@ -6,6 +6,7 @@ import {
   isJetfireBaseCompute,
   modelFamilyCapability,
   modelFamilyOptionSupported,
+  modelFamilyPipelineCapability,
   normalizeModelFamily,
 } from "./domain/model-family.js";
 import { groupResourceFields, resourceSummary } from "./resourceGroups";
@@ -253,8 +254,9 @@ export function memoryPipelineNodes(draft: TrainingDraft, warnings: MemoryWarnin
       : blocks > 0
         ? `手动 ${blocks} 块`
         : "全常驻";
+  const supportsStageSwap = modelFamilyPipelineCapability(family)?.supports_stage_block_swap === true;
   const swapDetail = pipeline
-    ? `双卡流水线${family === "krea2_raw" && Number(draft.pipeline_parallel_blocks_to_swap || 0) > 0 ? ` · 阶段交换 ${draft.pipeline_parallel_blocks_to_swap} 块` : ""}`
+    ? `双卡流水线${supportsStageSwap && Number(draft.pipeline_parallel_blocks_to_swap || 0) > 0 ? ` · 阶段交换 ${draft.pipeline_parallel_blocks_to_swap} 块` : ""}`
     : autoSwap || blocks > 0
       ? `传输 ${formatMemoryFieldValue("block_swap_transfer_dtype", transfer)}`
       : "无 CPU↔GPU 搬运";

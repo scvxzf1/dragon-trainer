@@ -1,5 +1,10 @@
 import { normalizeBooleanConfigValue } from "./domain/config-field-types.js";
-import { isFp8BaseCompute, isJetfireBaseCompute, normalizeModelFamily } from "./domain/model-family.js";
+import {
+  isFp8BaseCompute,
+  isJetfireBaseCompute,
+  modelFamilyCapability,
+  normalizeModelFamily,
+} from "./domain/model-family.js";
 import type { TrainingDraft } from "./trainingForm";
 
 export type MemoryWarningFix = {
@@ -88,7 +93,11 @@ export function memoryWarningDetails(draft: TrainingDraft): MemoryWarningItem[] 
       },
     });
   }
-  if (compute === "nf4" && family !== "krea2_raw") {
+  const runtimeBaseCompute = modelFamilyCapability(family)?.ui_constraints?.runtime_base_compute;
+  const nf4Supported = Array.isArray(runtimeBaseCompute)
+    ? runtimeBaseCompute.includes("nf4")
+    : family === "krea2_raw";
+  if (compute === "nf4" && !nf4Supported) {
     warnings.push({
       key: "base_compute",
       message: "运行期 NF4 仅支持 Krea-2，请改用 BF16。",

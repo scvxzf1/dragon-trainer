@@ -1,5 +1,5 @@
 import { CONFIG_FIELD_CATALOG } from "./domain/config-field-catalog.js";
-import { normalizeModelFamily } from "./domain/model-family.js";
+import { modelFamilyCapability, normalizeModelFamily } from "./domain/model-family.js";
 import type { TrainingDraft, TrainingFieldSpec } from "./trainingForm";
 
 export const RESOURCE_GROUPS = [
@@ -112,11 +112,13 @@ export function resourceSummary(id: string, draft: TrainingDraft) {
       const sel = value("selective_checkpoint", "off");
       return `梯度检查点${enabled("gradient_checkpointing") ? "开启" : "关闭"} · ${sel === "off" ? "全量重算" : sel}`;
     }
-    case "compile":
-      if (!enabled("torch_compile") && (family === "z_image" || family === "moss_image")) {
+    case "compile": {
+      const compileSupported = modelFamilyCapability(family)?.ui_constraints?.torch_compile;
+      if (!enabled("torch_compile") && compileSupported === false) {
         return "当前模型族不支持";
       }
       return enabled("torch_compile") ? `开启 · ${value("compile_block_scope", "resident")}` : "关闭";
+    }
     case "preprocess":
       return `显存 ${value("preprocess_memory_profile", "auto")} · workers ${value("max_data_loader_n_workers", "2")}`;
     case "diagnostics": {
