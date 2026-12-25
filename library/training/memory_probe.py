@@ -297,14 +297,18 @@ def _cuda_memory_snapshot(device=None) -> dict[str, Any]:
 
 
 def _module_summary(module) -> dict[str, Any]:
+    summary: dict[str, Any] = {"type": type(module).__name__}
     try:
         params = list(module.parameters(recurse=True))
-    except Exception:
+    except Exception as exc:
+        logger.warning(
+            "Failed to enumerate parameters for %s (%s: %s)",
+            summary["type"], type(exc).__name__, exc,
+        )
+        summary["parameters_status"] = "unavailable"
         params = []
-    return {
-        "type": type(module).__name__,
-        **_summarize_parameters(params),
-    }
+    summary.update(_summarize_parameters(params))
+    return summary
 
 
 def _network_summary(network) -> dict[str, Any]:
