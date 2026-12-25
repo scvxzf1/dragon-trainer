@@ -21,7 +21,10 @@ from typing import Any
 import toml
 
 from library.config.normalize import parse_bool
-from library.models.family_registry import normalize_registered_family
+from library.models.family_registry import (
+    dispatch_model_family,
+    normalize_registered_family,
+)
 from web.services.config.common import _bool_value
 from web.services.config.dataset_media import _dataset_image_files
 from web.services.config.metadata import DATASET_IMAGE_EXTS
@@ -592,9 +595,16 @@ def preflight_training_config(
             )
 
     family_valid = True
+    raw_family = cfg.get("model_family")
     try:
+        if raw_family is None:
+            family_input = "anima"
+        else:
+            family_input = str(raw_family)
+            if not family_input.strip():
+                raise ValueError("model_family 不能为空")
         family = normalize_registered_family(
-            cfg.get("model_family") or "anima",
+            family_input,
             allow_aliases=True,
         )
     except ValueError as exc:
@@ -624,19 +634,7 @@ def preflight_training_config(
     )
     _check_no_dataset_regularization_config(cfg, add)
     _check_output_dir_history_reuse(cfg, add)
-    if family == "z_image":
-        check_z_image_component(
-            "pretrained_model_name_or_path", "基础 DiT 模型", "transformer"
-        )
-        check_z_image_component("qwen3", "Qwen3 文本编码器", "text_encoder")
-        check_z_image_component("vae", "VAE 模型", "vae")
-    elif family == "moss_image":
-        check_moss_image_component(
-            "pretrained_model_name_or_path", "基础 DiT 模型", "transformer"
-        )
-        check_moss_image_component("qwen3", "Qwen3 文本编码器", "text_encoder")
-        check_moss_image_component("vae", "VAE 模型", "vae")
-    else:
+    def check_generic_components() -> None:
         check_model_component_source(
             "pretrained_model_name_or_path",
             "基础 DiT 模型",
@@ -655,6 +653,34 @@ def preflight_training_config(
             "vae",
             (".safetensors", ".pt", ".pth", ".ckpt"),
         )
+
+    def check_z_image_components() -> None:
+        check_z_image_component(
+            "pretrained_model_name_or_path", "基础 DiT 模型", "transformer"
+        )
+        check_z_image_component("qwen3", "Qwen3 文本编码器", "text_encoder")
+        check_z_image_component("vae", "VAE 模型", "vae")
+
+    def check_moss_image_components() -> None:
+        check_moss_image_component(
+            "pretrained_model_name_or_path", "基础 DiT 模型", "transformer"
+        )
+        check_moss_image_component("qwen3", "Qwen3 文本编码器", "text_encoder")
+        check_moss_image_component("vae", "VAE 模型", "vae")
+
+    if family_valid:
+        component_checker = dispatch_model_family(
+            family,
+            operation="model component preflight",
+            handlers={
+                "anima": check_generic_components,
+                "krea2_raw": check_generic_components,
+                "z_image": check_z_image_components,
+                "qwen_image_2_1": check_generic_components,
+                "moss_image": check_moss_image_components,
+            },
+        )
+        component_checker()
     if cfg.get("pretrained_model_name_or_path"):
         check_mixed_nf4(
             cfg,
