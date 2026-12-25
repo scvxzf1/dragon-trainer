@@ -8,11 +8,13 @@ and accelerator preparation.
 
 from __future__ import annotations
 
+import ast
 import importlib
 import inspect
 import logging
 import math
 import os
+from collections.abc import Mapping
 from dataclasses import dataclass
 from multiprocessing import Value
 from pathlib import Path
@@ -41,6 +43,8 @@ logger = logging.getLogger(__name__)
 
 ROOT = Path(__file__).resolve().parents[2]
 
+_ANIMA_DEFAULT_TARGET_FAMILIES = frozenset({"anima"})
+
 
 def _anima_lora_target_kwargs() -> dict:
     return {}
@@ -68,6 +72,26 @@ def _qwen_image_2_1_lora_target_kwargs() -> dict:
     from library.models.qwen_image_2_1.lora_targets import qwen_image_2_1_target_kwargs
 
     return qwen_image_2_1_target_kwargs()
+
+
+def _validate_lora_target_defaults(model_family: str, defaults: object) -> None:
+    if model_family in _ANIMA_DEFAULT_TARGET_FAMILIES:
+        return
+
+    targets = defaults.get("unet_target_replace_modules") if isinstance(defaults, Mapping) else None
+    if isinstance(targets, str):
+        # LoRANetworkCfg parses list literals, so "[]" also triggers the fallback.
+        targets = targets.strip()
+        try:
+            targets = ast.literal_eval(targets)
+        except (ValueError, SyntaxError):
+            pass  # A bare class name is valid.
+    if not isinstance(targets, (list, tuple, str)) or not targets:
+        raise ValueError(
+            f"LoRA target factory for {model_family!r} must provide non-empty "
+            "unet_target_replace_modules. Refusing to fall back to Anima default targets."
+        )
+
 
 # Network-module-consumed flags (networks.lora_anima / networks.methods.*).
 # Source of truth is the registry in networks/__init__.py.
@@ -250,13 +274,8 @@ class TrainingBootstrap:
                 )
         net_kwargs["model_family"] = model_family
 
-        # Family-aware target containers (Krea-2-Raw migration, stage 6).
-        # Injects SingleStreamBlock + Krea-2 exclude patterns into LoRANetworkCfg
-        # via net_kwargs. Anima path (default) leaves these unset so the cfg
-        # falls back to ANIMA_TARGET_REPLACE_MODULE + _DEFAULT_EXCLUDE (unchanged).
-        # Thin dispatch only — the actual target spec lives in
-        # library.models.krea2_raw.lora_targets. Explicit --network_args /
-        # TOML keys still win (don't override user-provided values).
+        # Validate the factory itself before merging so explicit --network_args
+        # keep precedence without hiding a broken family default.
         target_factory = dispatch_model_family(
             model_family,
             operation="LoRA target specification",
@@ -268,7 +287,9 @@ class TrainingBootstrap:
                 "moss_image": _moss_lora_target_kwargs,
             },
         )
-        for k, v in target_factory().items():
+        target_defaults = target_factory()
+        _validate_lora_target_defaults(model_family, target_defaults)
+        for k, v in target_defaults.items():
             if k not in net_kwargs:
                 if v is None:
                     # None means "use from_kwargs default" (e.g. empty
