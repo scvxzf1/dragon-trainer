@@ -12,15 +12,20 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 from pathlib import Path
 from typing import Any
 
 import toml
 
-from library.config.io import _load_toml_with_base
-from library.config.provenance import trace_method_config
-from library.env import resolve_under_home
-from library.training.compat_matrix import (
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from library.config.io import _load_toml_with_base  # noqa: E402
+from library.config.provenance import trace_method_config  # noqa: E402
+from library.env import resolve_under_home  # noqa: E402
+from library.training.compat_matrix import (  # noqa: E402
     TrainingCompatIssue,
     TrainingCompatMutation,
     check_training_compat,

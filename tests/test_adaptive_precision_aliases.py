@@ -1,4 +1,4 @@
-"""CPU-only precision ownership contracts and explicit known installer gaps."""
+"""CPU-only precision ownership contracts."""
 
 from types import SimpleNamespace
 
@@ -130,11 +130,6 @@ def test_direct_installer_validation_does_not_partially_wrap_first_unit(invalid,
     assert_unchanged(model, before)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=pytest.fail.Exception,
-    reason="Direct island installer lacks shared-Parameter preflight; training entry rejects it",
-)
 @pytest.mark.parametrize("assignments", [
     {"0": "fp16", "1": "fp32"},
     {"1": "fp32", "0": "fp16"},
@@ -146,3 +141,21 @@ def test_direct_installer_must_reject_shared_weight_before_mutation(assignments)
     with pytest.raises(ValueError, match="(?i)(alias|shared)"):
         install_precision_islands(model, assignments)
     assert_unchanged(model, before)
+
+
+def test_direct_installer_rejects_shared_bias_before_mutation():
+    model = base(frozen=True)
+    model.append(base(shared="bias", frozen=True))
+    before = snapshot(model)
+    with pytest.raises(ValueError, match="(?i)(alias|shared)"):
+        install_precision_islands(model, {"0": "fp16", "2.0": "fp16"})
+    assert_unchanged(model, before)
+
+
+def test_direct_installer_allows_unrelated_shared_weight():
+    model = base(frozen=True)
+    model.append(base(shared="weight", frozen=True))
+    before = snapshot(model[2])
+    install_precision_islands(model, {"0": "fp16"})
+    assert model[0].weight.dtype == torch.float16
+    assert_unchanged(model[2], before)
