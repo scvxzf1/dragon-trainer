@@ -28,6 +28,7 @@ import hashlib
 import json
 import logging
 import os
+import tempfile
 from typing import Any, Callable, Iterable, Mapping, Optional
 
 logger = logging.getLogger(__name__)
@@ -344,8 +345,7 @@ _JSON_ERRORS = (TypeError, ValueError, OverflowError, RecursionError)
 def write(digest: Mapping[str, Any], state_dir: str) -> str:
     """Write this rank's digest file next to the other per-rank artifacts."""
     name = FILE.format(rank=int(digest["rank"]))
-    path = os.path.join(state_dir, name)
-    tmp = path + ".tmp"
+    path = os.path.abspath(os.path.join(state_dir, name))
     payload = dict(digest)
     try:
         body = json.dumps(payload, sort_keys=True, indent=1)
@@ -357,10 +357,28 @@ def write(digest: Mapping[str, Any], state_dir: str) -> str:
             except _JSON_ERRORS as exc:
                 payload[field] = _unavailable(exc)
         body = json.dumps(payload, sort_keys=True, indent=1)
-    with open(tmp, "w", encoding="utf-8") as handle:
-        handle.write(body)
-        handle.write("\n")
-    os.replace(tmp, path)
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=os.path.dirname(path),
+            prefix=f".{os.path.basename(path)}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = handle.name
+            handle.write(body)
+            handle.write("\n")
+            handle.flush()
+        os.replace(tmp_path, path)
+    except BaseException as error:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError as cleanup_error:
+                error.add_note(f"Failed to remove temporary rank digest {tmp_path}: {cleanup_error}")
+        raise
     return name
 
 

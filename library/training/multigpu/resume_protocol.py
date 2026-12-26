@@ -33,6 +33,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import tempfile
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Mapping, Optional
 
@@ -227,12 +228,30 @@ def write_bundle(bundle: Mapping[str, Any], state_dir: str, *, is_main: bool = T
     if not is_main:
         return None
     target = bundle_path(state_dir)
-    tmp = target + ".tmp"
     os.makedirs(state_dir, exist_ok=True)
-    with open(tmp, "w", encoding="utf-8") as handle:
-        json.dump(dict(bundle), handle, indent=2, sort_keys=True, default=str)
-        handle.write("\n")
-    os.replace(tmp, target)
+    target_path = os.path.abspath(target)
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=os.path.dirname(target_path),
+            prefix=f".{os.path.basename(target_path)}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = handle.name
+            json.dump(dict(bundle), handle, indent=2, sort_keys=True, default=str)
+            handle.write("\n")
+            handle.flush()
+        os.replace(tmp_path, target_path)
+    except BaseException as error:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError as cleanup_error:
+                error.add_note(f"Failed to remove temporary resume bundle {tmp_path}: {cleanup_error}")
+        raise
     return target
 
 

@@ -30,6 +30,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import tempfile
 from typing import Any, Mapping, Optional
 
 import torch
@@ -55,6 +56,31 @@ class IdentityRecordError(RuntimeError):
 #: ``synchronize_optimizer_gradients`` result exists.
 _EVIDENCE: dict[str, Any] = {}
 _MANIFEST_PATH: Optional[Path] = None
+
+
+def _write_text_atomic(target: Path, encoded: str) -> None:
+    target = target.absolute()
+    tmp_target = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=target.parent,
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_target = Path(handle.name)
+            handle.write(encoded)
+            handle.flush()
+        os.replace(tmp_target, target)
+    except BaseException as error:
+        if tmp_target is not None:
+            try:
+                tmp_target.unlink(missing_ok=True)
+            except OSError as cleanup_error:
+                error.add_note(f"Failed to remove temporary identity file {tmp_target}: {cleanup_error}")
+        raise
 
 
 def _device_facts(accelerator) -> dict[str, Any]:
@@ -226,15 +252,13 @@ def write_runtime_identity(
     world = int(getattr(accelerator, "num_processes", 1) or 1)
     is_main = int(getattr(accelerator, "process_index", 0) or 0) == 0
     target = Path(path) if path is not None else _MANIFEST_PATH
+    target_path = target.absolute() if target is not None else None
     error: Optional[str] = None
     if target is None:
         error = "no manifest path registered"
     elif is_main:
         # Everything that can fail while producing the manifest lives inside this
-        # try: document construction, serialisation and the atomic write. Catching
-        # ``Exception`` (never ``BaseException``, so Ctrl-C/SystemExit still work)
-        # is what keeps a rank-0-only failure from escaping before the agreed
-        # failure below (review t17 low-①).
+        # try. Keep the write failure local until all ranks agree on the outcome.
         try:
             document = dict(payload)
             if per_rank_summaries:
@@ -243,16 +267,10 @@ def write_runtime_identity(
                 )
             document["evidence"] = dict(_EVIDENCE)
             encoded = json.dumps(document, indent=2, sort_keys=True, default=str) + "\n"
-            target.parent.mkdir(parents=True, exist_ok=True)
-            tmp_target = target.with_name(target.name + ".tmp")
-            tmp_target.write_text(encoded, encoding="utf-8")
-            os.replace(tmp_target, target)
-        except Exception as exc:
+            target_path.parent.mkdir(parents=True, exist_ok=True)
+            _write_text_atomic(target_path, encoded)
+        except BaseException as exc:
             error = f"{type(exc).__name__}: {exc}"
-            try:
-                target.with_name(target.name + ".tmp").unlink(missing_ok=True)
-            except OSError as cleanup_exc:
-                logger.debug("failed to unlink temp identity manifest (%s)", type(cleanup_exc).__name__)
 
     # Agree the outcome so every rank takes the same branch: a manifest that only
     # rank 0 knows is missing would leave the others running a run with no
@@ -306,11 +324,12 @@ def record_resume_outcome(
         return None
     path = Path(output_dir_or_path)
     target = path if path.suffix == ".json" else path / RESUME_MANIFEST_NAME
+    target_path = target.absolute()
 
     document: dict[str, Any] = {}
     try:
-        if target.is_file():
-            document = json.loads(target.read_text(encoding="utf-8"))
+        if target_path.is_file():
+            document = json.loads(target_path.read_text(encoding="utf-8"))
             if not isinstance(document, dict):
                 document = {}
     except (OSError, ValueError):
@@ -339,10 +358,8 @@ def record_resume_outcome(
     }
 
     encoded = json.dumps(document, indent=2, sort_keys=True, default=str) + "\n"
-    target.parent.mkdir(parents=True, exist_ok=True)
-    tmp_target = target.with_name(target.name + ".tmp")
-    tmp_target.write_text(encoded, encoding="utf-8")
-    os.replace(tmp_target, target)
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    _write_text_atomic(target_path, encoded)
     return target
 
 
@@ -372,6 +389,7 @@ def note_gradient_sync(
     path = _MANIFEST_PATH
     if path is None or not path.exists():
         return
+    path = path.absolute()
     # Only the manifest owner writes it: every rank calls this hook in the same
     # collective-free order, but concurrent rewrites of one file would corrupt it.
     if accelerator is not None and int(getattr(accelerator, "process_index", 0) or 0) != 0:
@@ -385,9 +403,8 @@ def note_gradient_sync(
     document["reduced_parameter_count"] = _EVIDENCE["reduced_parameter_count"]
     document["evidence"] = dict(_EVIDENCE)
     try:
-        path.write_text(
-            json.dumps(document, indent=2, sort_keys=True, default=str) + "\n",
-            encoding="utf-8",
+        _write_text_atomic(
+            path, json.dumps(document, indent=2, sort_keys=True, default=str) + "\n"
         )
     except OSError:
         return

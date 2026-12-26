@@ -9,6 +9,7 @@ import math
 import os
 from pathlib import Path
 import shutil
+import tempfile
 from typing import Any, Optional
 
 # Keep the original logging category for checkpoint messages.
@@ -228,12 +229,29 @@ RANK_CURSOR_FILE = "multigpu_cursor_rank{rank}.json"
 
 def _write_rank_cursor(state_dir: str, payload: dict) -> str:
     name = RANK_CURSOR_FILE.format(rank=int(payload["rank"]))
-    path = os.path.join(state_dir, name)
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as handle:
-        json.dump(dict(payload), handle, sort_keys=True)
-        handle.write("\n")
-    os.replace(tmp, path)
+    path = Path(state_dir, name).absolute()
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+            json.dump(dict(payload), handle, sort_keys=True)
+            handle.write("\n")
+            handle.flush()
+        os.replace(tmp_path, path)
+    except BaseException as error:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError as cleanup_error:
+                error.add_note(f"Failed to remove temporary rank cursor {tmp_path}: {cleanup_error}")
+        raise
     return name
 
 
