@@ -341,33 +341,45 @@ def _te_cache_path(image_path: Path, cache_dir: Path | None, image_dir: Path) ->
 
 
 def _te_cache_reusable(
-    cache_path: Path, identity: dict | None, require_identity: bool
+    cache_path: Path,
+    identity: dict | None,
+    require_identity: bool,
+    expected_caption_sha256: str = "",
 ) -> bool:
-    """True when an existing TE sidecar was produced by the current encoder.
+    """Check the requested caption and encoder stamps using only the header.
 
-    Reads only the safetensors header, so this is cheap next to encoding. An
-    unstamped (pre-identity) sidecar is reused with a one-off warning unless
-    require_identity asks for a full rebuild; an unreadable sidecar is always
-    re-encoded.
+    Missing stamps are allowed with a one-off warning unless require_identity
+    is set. A known mismatch or an unreadable header always forces a rebuild.
     """
-    if identity is None:
+    expected_sha = str(expected_caption_sha256 or "").strip()
+    if identity is None and not expected_sha:
         return True
     try:
         from safetensors import safe_open
 
         with safe_open(str(cache_path), framework="pt") as handle:
-            metadata = handle.metadata()
+            metadata = handle.metadata() or {}
     except Exception as e:  # corrupt/truncated sidecar -> re-encode
         logger.warning("re-encoding unreadable text cache %s: %s", cache_path, e)
         return False
 
-    recorded = _identity.read_stamp(metadata)
-    if _identity.evaluate(
-        recorded, identity, require_identity=require_identity
-    ) == "stale":
-        return False
-    if _identity.compare(recorded, identity) == "absent":
-        _identity.warn_legacy("text encoder", cache_path)
+    recorded_sha = str(metadata.get("caption_sha256") or "").strip()
+    if expected_sha:
+        if recorded_sha and recorded_sha != expected_sha:
+            return False
+        if not recorded_sha and require_identity:
+            return False
+
+    if identity is not None:
+        recorded = _identity.read_stamp(metadata)
+        if _identity.evaluate(
+            recorded, identity, require_identity=require_identity
+        ) == "stale":
+            return False
+        if _identity.compare(recorded, identity) == "absent":
+            _identity.warn_legacy("text encoder", cache_path)
+    if expected_sha and not recorded_sha:
+        _identity.warn_legacy("text encoder caption", cache_path)
     return True
 
 
@@ -497,19 +509,23 @@ def cache_text_embeddings(
     for batch in iter_batches(entries, lambda: tuner.batch_size if tuner else batch_size):
 
         # Skip already-cached entries.
-        to_encode: list[tuple[Path, CaptionSource, Path]] = []
+        to_encode: list[tuple[Path, CaptionSource, Path, str]] = []
         for img_path, caption in batch:
             cache_path = _te_cache_path(img_path, cache_dir, data_dir)
+            caption_sha256 = caption_source_sha256(caption)
             if (
                 cache_path.exists()
                 and not overwrite
-                and _te_cache_reusable(cache_path, identity, require_cache_identity)
+                and _te_cache_reusable(
+                    cache_path, identity, require_cache_identity,
+                    expected_caption_sha256=caption_sha256,
+                )
             ):
                 stats.skipped += 1
                 if progress is not None:
                     progress(1, detail=f"skip {img_path.name}")
             else:
-                to_encode.append((img_path, caption, cache_path))
+                to_encode.append((img_path, caption, cache_path, caption_sha256))
 
         if not to_encode:
             continue
@@ -520,7 +536,7 @@ def cache_text_embeddings(
                 keep_tokens=keep_tokens_val,
                 keep_tokens_separator=keep_tokens_sep,
             )
-            for _, caption, _ in to_encode
+            for _, caption, _, _ in to_encode
         ]
         use_variant_cache = n_variants > 0 or any(len(variants) > 1 for variants in variants_by_entry)
 
@@ -541,7 +557,7 @@ def cache_text_embeddings(
                 ]
                 *_, prior_crossattn_emb = encode(prior_captions)
 
-            for i, (img_path, _, cache_path) in enumerate(to_encode):
+            for i, (img_path, _, cache_path, caption_sha256) in enumerate(to_encode):
                 save_dict = {
                     "prompt_embeds": prompt_embeds[i],
                     "attn_mask": attn_mask[i],
@@ -554,7 +570,8 @@ def cache_text_embeddings(
                 if prior_crossattn_emb is not None:
                     save_dict["prior_crossattn_emb"] = prior_crossattn_emb[i]
                 _note_sidecar_numeric(cache_path, save_dict)
-                save_file(save_dict, str(cache_path), metadata=cache_metadata)
+                entry_metadata = {**cache_metadata, "caption_sha256": caption_sha256}
+                save_file(save_dict, str(cache_path), metadata=entry_metadata)
                 stats.written += 1
                 if progress is not None:
                     progress(1, detail=f"{img_path.name}")
@@ -579,7 +596,7 @@ def cache_text_embeddings(
                 *_, prior_crossattn_emb = encode(prior_captions)
 
             offset = 0
-            for img_path, caption, cache_path in to_encode:
+            for img_path, caption, cache_path, caption_sha256 in to_encode:
                 variants = variants_by_entry.pop(0)
                 variant_count = len(variants)
                 save_dict = {
@@ -603,7 +620,8 @@ def cache_text_embeddings(
                     if prior_crossattn_emb is not None:
                         save_dict[f"prior_crossattn_emb_v{vi}"] = prior_crossattn_emb[flat_idx]
                 _note_sidecar_numeric(cache_path, save_dict)
-                save_file(save_dict, str(cache_path), metadata=cache_metadata)
+                entry_metadata = {**cache_metadata, "caption_sha256": caption_sha256}
+                save_file(save_dict, str(cache_path), metadata=entry_metadata)
                 offset += variant_count
                 stats.written += 1
                 if progress is not None:
