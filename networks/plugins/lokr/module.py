@@ -385,7 +385,11 @@ class LoKrModule(BaseLoRAModule):
 
         if self.training:
             if self.use_custom_lokr_autograd and self.out_a == self.in_a:
-                gate_scale = self._timestep_mask[:, :1] * self.multiplier * self.scale
+                gate_scale = (
+                    self._timestep_mask[:, :1].to(x_lokr)
+                    * self.multiplier
+                    * self.scale
+                )
                 group_size = max(1, min(int(self.lokr_factor_group_size), self.factor))
                 if gate_scale.numel() == 1 and org_forwarded.is_contiguous():
                     result = lokr_add_grouped_delta_(
@@ -441,7 +445,7 @@ class LoKrModule(BaseLoRAModule):
             else:
                 lx = F.linear(x_lokr.float(), self._compute_weight().float())
             # LoKr has no rank axis; T-LoRA masks reduce to a scalar gate.
-            lx = lx * self._timestep_mask[:, :1]
+            lx = lx * self._timestep_mask[:, :1].to(lx)
             lx = lx.to(org_forwarded.dtype)
         else:
             weight = self._compute_weight()

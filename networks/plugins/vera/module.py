@@ -231,10 +231,10 @@ class VeRAModule(BaseLoRAModule):
         if not self.enabled or self._fused:
             if base_output is None:
                 raise RuntimeError("inactive VeRA delta requires base_output")
-            return torch.zeros_like(base_output)
+            return torch.zeros_like(base_output, dtype=output_dtype)
         if self._skip_module():
             if base_output is not None:
-                return torch.zeros_like(base_output)
+                return torch.zeros_like(base_output, dtype=output_dtype)
             return torch.zeros((*x.shape[:-1], self.out_features), device=x.device, dtype=output_dtype)
         vera_A, vera_B = self._projection_slices()
         x_vera = F.dropout(x, p=self.dropout) if self.training and self.dropout else x

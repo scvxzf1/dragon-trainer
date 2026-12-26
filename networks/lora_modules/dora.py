@@ -373,15 +373,17 @@ class DoRALoRAModule(LoRAModule):
         base_weight: torch.Tensor | None = None,
         base_bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        if not self.enabled or self._fused or self.multiplier == 0:
-            if base_output is None:
+        if base_output is None:
+            if not self.enabled or self._fused or self.multiplier == 0:
                 raise RuntimeError("inactive DoRA delta requires base_output")
-            return torch.zeros_like(base_output)
-        if base_output is None or base_weight is None:
             raise RuntimeError("DoRA packed delta requires base_output and base_weight")
         output_dtype = out_dtype or base_output.dtype
+        if not self.enabled or self._fused or self.multiplier == 0:
+            return torch.zeros_like(base_output, dtype=output_dtype)
+        if base_weight is None:
+            raise RuntimeError("DoRA packed delta requires base_output and base_weight")
         if self.training and self._skip_module():
-            return torch.zeros_like(base_output)
+            return torch.zeros_like(base_output, dtype=output_dtype)
 
         delta_out = self._low_rank_output(x)
 
