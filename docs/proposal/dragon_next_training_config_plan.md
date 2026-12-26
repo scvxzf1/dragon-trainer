@@ -13,7 +13,8 @@
 - T0 增量：从 Anima、Krea-2、Z-Image、Qwen 四个真实方法 TOML 构建逐键 manifest，比较公共字段的类型、页面分组及 catalog owner；修正 `use_moe_style`、检查点间隔、Flow 偏移、CPU 检查点卸载和运行时布尔字段的类型漂移；`dim_from_weights=false` 保持布尔语义，未知键进入审计 owner。
 - T1 增量：覆盖 AUTO／手动 swap 双向切换、compile 子项依赖、旧值保留和仅父项变更时的 patch；禁用原因与 UI 控件状态均有测试。
 - T2 增量：浏览器验证配置库宽度 42% 上限、260px 最小宽度、侧／顶布局持久化；编辑区在 1440×900 达到 420px、1280×720 达到 300px；768×1024 与 390×844 无横溢出；1280×720 明暗主题、200% 缩放与调整器键盘操作通过。
-- 证据：`web-next-check src/features/training-config`、`tests/test_dragon_config_boolean_controls_frontend.py`、`training-field-availability.spec.ts`、`training-preflight-locate.spec.ts`、`training-library-resize.spec.ts`、`scale-keyboard.spec.ts`、`training-draft-flow.spec.ts` 和 `model-task-capabilities.spec.ts` 定向检查通过。mock E2E 未连接真实训练写接口；未修改配置、运行真实预检、启动训练或入队。
+- 证据：`web-next-check src/features/training-config`、当时的布尔控件测试 `test_dragon_config_boolean_controls_frontend.py`、`training-field-availability.spec.ts`、`training-preflight-locate.spec.ts`、`training-library-resize.spec.ts`、`scale-keyboard.spec.ts`、`training-draft-flow.spec.ts` 和 `model-task-capabilities.spec.ts` 定向检查通过。mock E2E 未连接真实训练写接口；未修改配置、运行真实预检、启动训练或入队。
+  布尔控件契约测试随后在 `1128b231` 中迁至 `web/frontend-next/src/features/training-config/booleanFields.test.tsx`。
 
 仍未完成：T0 完整字段 schema（选项、默认／未设置、依赖、序列化位置和来源）及持久化差异产物；T1 自适应精度 × family × OOM retry 完整矩阵；T2 训练字段完整键盘遍历；T3 其余确认缺项；T4 字段级 provenance、恢复继承 API 和隐藏修改摘要；T5 综合签收。
 

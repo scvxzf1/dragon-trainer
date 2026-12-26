@@ -69,14 +69,14 @@ classical inversion.
 
 ## Architecture
 
-Reuse the existing `cond+ortho` postfix path (the v4 config currently shipped
-in `configs/methods/postfix.toml`) and swap its conditioning input from
-pooled-T5 to **pooled-PE**.
+The proposal builds on the historical `cond+ortho` v4 design and swaps
+pooled-T5 for **pooled-PE**. Commit `3f1bc4a5` removed both the training
+module (`postfix.py`) and its configuration (`postfix.toml`).
 
 ```
 image → frozen PE-Core-L14-336 → patch tokens → mean-pool (or attention-pool)
                                                        ↓
-                          existing cond_mlp (LN + ortho-gated maxabs) → K×D postfix
+                          v4 cond_mlp (LN + ortho-gated maxabs) → K×D postfix
                                                        ↓
                           splice into cross-attn seq via end_of_sequence / front_of_padding
 ```
@@ -96,7 +96,7 @@ Concretely:
   tags_src)` is ambiguous (do you recompute postfix with `tags_tgt`?). Keep
   postfix text-independent so DirectEdit can treat it as a frozen offset
   across the src→tar swap. The text channel carries all editable structure.
-- **K starts at 8.** Current postfix is K=48 nominal but effectively K=1
+- **K starts at 8.** The historical postfix had K=48 nominally but effectively K=1
   pre-fix and ~K-rank post-fix; the image-residual carries strictly more
   information than the domain prior so K=8–16 is a reasonable starting
   budget. K too small → can't carry the residual; K too large → tag-redundant
@@ -135,7 +135,7 @@ Keep:
 
 - `lambda_init=0.3` style warm-start so postfix output starts at
   non-trivial magnitude — same rationale as bench `20260511-1622-cond-v2-ln-final`
-  (cf. `configs/methods/postfix.toml` comments).
+  (see the `lambda_init` comments in the historical v4 config).
 - ortho basis (`ortho=true`, `ortho_basis=svd_te` or random). Structural
   orthogonality is the slot-collapse fix; don't drop it for image cond.
 - PE feature caching pipeline (`make preprocess-pe`) — already produces
@@ -146,7 +146,7 @@ Keep:
 
 1. **Slot collapse** (the classical postfix failure, `project_postfix_slot_collapse`):
    K slots converge to identical outputs because zero-init + symmetric splice
-   has the same gradient through every slot. Fix: existing cond+ortho path
+   has the same gradient through every slot. The v4 fix used the cond+ortho path
    (LN + ortho-gated maxabs + structural orthogonality from SVD basis). Risk
    for this proposal: the fix was validated on pooled-T5 input; need to
    re-verify on pooled-PE input. PE features have different statistics
@@ -164,8 +164,8 @@ Keep:
 
 ## Implementation steps
 
-1. **Add `mode="image_cond"` to `networks/methods/postfix.py`.** New branch
-   in `PostfixNetwork.__init__` that builds the cond_mlp with `d_in` matching
+1. **Proposed extension to the retired `PostfixNetwork`.** Add a
+   `mode="image_cond"` branch in `__init__` that builds `cond_mlp` with `d_in` matching
    PE feature dim (1024 for PE-Core-L14-336) instead of the T5 hidden dim.
    Forward path reads pooled PE features from the batch instead of
    pooled-T5.
@@ -173,14 +173,13 @@ Keep:
    `{stem}_anima_pe.safetensors`; reuse the loader. Decide whether to mean-
    pool inside `PostfixNetwork.forward` or expose a pooling strategy kwarg
    (`pool="mean"|"attention"|"cls"`). Mean is the cheapest starting point.
-3. **New config toggle block** in `configs/methods/postfix.toml`
-   (uncomment-to-switch) for `postfix_residual` — mirrors the existing
-   `cond-timestep` / `cond-func` blocks. Or, more cleanly, a fresh
-   per-variant file under `configs/gui-methods/postfix_residual.toml`.
-4. **DirectEdit integration.** `library/inference/directedit.py` already
-   builds ψ from T5; add a path that asks an optional postfix module
+3. **Proposed configuration.** Add a `postfix_residual` toggle to the
+   historical v4 design or introduce a dedicated `postfix_residual.toml`
+   under `configs/gui-methods/`. The variant file is only a proposal.
+4. **DirectEdit integration.** `library/inference/editing/directedit.py`
+   accepts pre-encoded embeddings. The caller would ask an optional postfix module
    (`postfix_image_cond`) for residual tokens given the source image's PE
-   features, then sums into ψ_src and ψ_tar identically (since postfix is
+   features, then add them to ψ_src and ψ_tar identically (since postfix is
    image-only and the source is fixed across the edit). Should not require
    structural changes to the inversion loop.
 5. **Bench harness.** `bench/postfix_residual/` (new) with the standard
@@ -201,7 +200,7 @@ Keep:
 | Does postfix stay in its lane? | Postfix-only reconstruction must fail. If it succeeds, λ_zero too low. |
 | Are edits still coherent? | 10 manually-curated edits (`sad→smile`, `day→night`, etc.). Compare against tag-only DirectEdit. |
 | Does it compose with other adapters? | LoRA on top of postfix_residual: do edits still work? |
-| Does it generalize across artists? | Test on images from artists not in the training set (`bench/dcw/dataset_diverse/` style). |
+| Does it generalize across artists? | Test on images from artists not in the training set. |
 
 ## Decisions to make
 
