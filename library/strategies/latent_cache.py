@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import logging
 import os
+import tempfile
+import zipfile
+from pathlib import Path
 from typing import Any, Callable, List, Optional, Tuple
 
 import numpy as np
@@ -15,6 +18,32 @@ from library.strategies.latent_geometry import validate_latent_batch_geometry, v
 from library.io.cache import resolve_cache_path
 
 logger = logging.getLogger(__name__)
+
+
+def _load_previous_latent_cache(npz_path: Path, cache_identity) -> dict:
+    if not npz_path.exists():
+        return {}
+    try:
+        with np.load(npz_path) as npz:
+            previous = _identity.read_npz_stamp(npz)
+            stale = (
+                cache_identity is not None
+                and _identity.compare(previous, cache_identity) == "mismatch"
+            )
+            if stale:
+                logger.warning(
+                    "VAE identity changed for %s; dropping stale latent keys",
+                    npz_path,
+                )
+                return {}
+            return {key: npz[key] for key in npz.files}
+    except (OSError, ValueError, zipfile.BadZipFile, EOFError) as exc:
+        logger.warning(
+            "Latent cache %s is corrupt; dropping it and rebuilding: %s",
+            npz_path,
+            exc,
+        )
+        return {}
 
 
 class GenericLatentCacheStrategy:
@@ -300,22 +329,9 @@ class GenericLatentCacheStrategy:
         key_reso_suffix="",
         cache_identity=None,
     ) -> None:
-        kwargs = {}
-        if os.path.exists(npz_path):
-            with np.load(npz_path) as npz:
-                previous = _identity.read_npz_stamp(npz)
-                stale = (
-                    cache_identity is not None
-                    and _identity.compare(previous, cache_identity) == "mismatch"
-                )
-                if stale:
-                    logger.warning(
-                        "VAE identity changed for %s; dropping stale latent keys",
-                        npz_path,
-                    )
-                else:
-                    for key in npz.files:
-                        kwargs[key] = npz[key]
+        target = Path(npz_path).absolute()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        kwargs = _load_previous_latent_cache(target, cache_identity)
 
         if cache_identity is not None:
             kwargs[_identity.NPZ_KEY] = _identity.encode_npz(cache_identity)
@@ -328,7 +344,39 @@ class GenericLatentCacheStrategy:
             )
         if alpha_mask is not None:
             kwargs["alpha_mask" + key_reso_suffix] = alpha_mask.float().cpu().numpy()
-        np.savez(npz_path, **kwargs)
+        tmp_path: Optional[Path] = None
+        try:
+            fh = tempfile.NamedTemporaryFile(
+                dir=target.parent,
+                prefix=f".{target.name}.",
+                suffix=".tmp",
+                delete=False,
+            )
+            tmp_path = Path(fh.name)
+            primary_error = None
+            try:
+                np.savez(fh, **kwargs)
+                fh.flush()
+            except BaseException as error:
+                primary_error = error
+                raise
+            finally:
+                try:
+                    fh.close()
+                except BaseException as close_error:
+                    if primary_error is None:
+                        raise
+                    primary_error.add_note(
+                        f"Failed to close temporary cache {tmp_path}: {close_error}"
+                    )
+            os.replace(tmp_path, target)
+        except BaseException as error:
+            if tmp_path is not None:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except BaseException as cleanup_error:
+                    error.add_note(f"Failed to remove temporary cache {tmp_path}: {cleanup_error}")
+            raise
 
 
 class _LatentsCachingStrategyContract:
