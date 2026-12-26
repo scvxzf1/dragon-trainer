@@ -21,7 +21,7 @@ from library.quantization.base_export import (
     validate_base_quant_request,
 )
 from library.quantization.policy import FAMILIES
-from scripts.quantization.convert_mixed_nf4 import convert
+from scripts.quantization.convert_mixed_nf4 import convert, verify
 
 
 def _source(path: Path, family="krea2_raw", *, packed_qwen=False):
@@ -60,7 +60,7 @@ def test_catalog_tracks_runtime_registry():
     catalog = get_base_quant_catalog()
     formats = {item["id"]: item for item in catalog["formats"]}
     assert formats["qtip_1mad"]["supported_families"] == ["krea2_raw", "moss_image", "qwen_image_2_1", "z_image"]
-    assert "moss_image" not in formats["mixed_nf4"]["supported_families"]
+    assert "moss_image" in formats["mixed_nf4"]["supported_families"]
     assert catalog["families"] == [
         {"id": key, "label": MODEL_FAMILY_REGISTRY[key].display_name}
         for key in MODEL_FAMILY_REGISTRY
@@ -107,6 +107,7 @@ def test_filename_estimate_and_argv():
     "policy,family,packed_qwen",
     [
         ("main-mlp", "krea2_raw", False),
+        ("main-mlp", "moss_image", False),
         ("main-mlp", "z_image", False),
         ("all-linear", "qwen_image_2_1", False),
         ("all-linear", "qwen_image_2_1", True),
@@ -127,6 +128,56 @@ def test_static_plan_does_not_load_model_or_write_output(tmp_path, monkeypatch, 
     if packed_qwen:
         assert "transformer_blocks.0.img_mlp.gate_layer" in report["quantized_modules"]
         assert "transformer_blocks.0.img_mlp.proj" in report["quantized_modules"]
+
+
+@pytest.mark.parametrize("policy", ["main-mlp", "aqlora"])
+def test_moss_sharded_diffusers_plan_convert_verify(tmp_path, policy):
+    from library.models.moss_image.dit import MOSSImageTransformer
+
+    source = tmp_path / "moss"
+    component = source / "transformer"
+    model = MOSSImageTransformer(dim=64, ffn_dim=128, num_heads=2, num_layers=1, text_dim=64)
+    model.bfloat16().save_pretrained(component, max_shard_size="160KB")
+    assert len(list(component.glob("*.safetensors"))) == 3
+
+    output = tmp_path / "mixed.safetensors"
+    plan = convert(family="moss_image", source=component, policy=policy, plan_only=True)
+    if policy == "main-mlp":
+        assert plan["quantized_modules"] == ["layers.0.proj.ffn_up_gate", "layers.0.proj.ffn_down"]
+    else:
+        assert plan["scope"] == "main-blocks"
+    convert(family="moss_image", source=source, policy=policy, output=output)
+    result = verify(family="moss_image", source=component, output=output)
+    assert result["quantized_weights"] == plan["quantized_count"] > 0
+
+    for path in (component / "config.json", next(component.glob("*.safetensors"))):
+        original = path.read_bytes()
+        path.write_bytes(original + b"\n")
+        with pytest.raises(ValueError, match="source_sha256 mismatch"):
+            verify(family="moss_image", source=source, output=output)
+        path.write_bytes(original)
+    assert verify(family="moss_image", source=source, output=output)["source_sha256"] == result["source_sha256"]
+
+
+def test_moss_directory_rejects_invalid_shards(tmp_path):
+    (tmp_path / "config.json").write_text("{}")
+    _source(tmp_path / "first.safetensors", "moss_image")
+    save_file({"other.weight": torch.zeros(64, 64, dtype=torch.int8)}, str(tmp_path / "second.safetensors"))
+    with pytest.raises(ValueError, match="ordinary BF16/FP32"):
+        convert(family="moss_image", source=tmp_path, policy="main-mlp", plan_only=True)
+    (tmp_path / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {"x": "../outside.safetensors"}}))
+    with pytest.raises(ValueError, match="Illegal shard path"):
+        convert(family="moss_image", source=tmp_path, policy="main-mlp", plan_only=True)
+
+
+def test_moss_directory_rejects_unindexed_shard_outside_component(tmp_path):
+    component = tmp_path / "transformer"
+    component.mkdir()
+    (component / "config.json").write_text("{}")
+    source = _source(tmp_path / "outside.safetensors", "moss_image")
+    (component / "diffusion_pytorch_model.safetensors").symlink_to(source)
+    with pytest.raises(ValueError, match="invalid shard"):
+        convert(family="moss_image", source=component, policy="main-mlp", plan_only=True)
 
 
 def test_aqlora_plan_uses_synthetic_weights(tmp_path, monkeypatch):

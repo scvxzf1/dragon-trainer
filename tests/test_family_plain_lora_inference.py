@@ -61,8 +61,10 @@ def _forward_sample(family: str, model: torch.nn.Module):
     return model(latent, torch.tensor([0.5]), cap).sample
 
 
-def _save_plain_lora(tmp_path, family: str, model: torch.nn.Module, *, drop_targets: bool = False):
+def _save_plain_lora(tmp_path, family: str, model: torch.nn.Module, *, drop_targets: bool = False, spec="lora"):
     kwargs = z_image_target_kwargs() if family == "z_image" else moss_image_target_kwargs()
+    if spec != "lora":
+        kwargs[f"use_{spec}"] = True
     network = create_network(
         multiplier=1.0,
         network_dim=4,
@@ -81,7 +83,7 @@ def _save_plain_lora(tmp_path, family: str, model: torch.nn.Module, *, drop_targ
                 param.fill_(0.25)
             else:
                 param.fill_(0.125)
-    ckpt = tmp_path / f"{family}_plain.safetensors"
+    ckpt = tmp_path / f"{family}_{spec}.safetensors"
     network.save_weights(str(ckpt), torch.float32, metadata={})
     if drop_targets:
         with safe_open(str(ckpt), framework="pt") as handle:
@@ -123,7 +125,7 @@ def test_plain_lora_multiplier_and_target_fallback(tmp_path, family, drop_target
 
 
 @pytest.mark.parametrize("family", ["z_image", "moss_image"])
-@pytest.mark.parametrize("bad_case", ["missing_family", "wrong_family", "bad_spec", "te_key", "missing_alpha", "multi_lora"])
+@pytest.mark.parametrize("bad_case", ["missing_family", "wrong_family", "bad_spec", "te_key", "missing_alpha"])
 def test_plain_lora_fail_closed_guards(tmp_path, family, bad_case):
     base = _mini_z_image() if family == "z_image" else _mini_moss()
     ckpt = _save_plain_lora(tmp_path, family, deepcopy(base))
@@ -131,21 +133,19 @@ def test_plain_lora_fail_closed_guards(tmp_path, family, bad_case):
         meta = dict(handle.metadata() or {})
     weights = load_file(str(ckpt))
 
-    if bad_case == "multi_lora":
-        args = SimpleNamespace(lora_weight=[str(ckpt), str(ckpt)], lora_multiplier=[1.0])
-    else:
-        if bad_case == "missing_family":
-            meta.pop("ss_model_family", None)
-        elif bad_case == "wrong_family":
-            meta["ss_model_family"] = "anima"
-        elif bad_case == "bad_spec":
-            meta["ss_network_spec"] = "lokr"
-        elif bad_case == "te_key":
-            weights["lora_te_extra.lora_up.weight"] = torch.zeros(4, 4)
-        elif bad_case == "missing_alpha":
-            weights = {k: v for k, v in weights.items() if not k.endswith(".alpha")}
-        save_file(weights, str(ckpt), metadata=meta)
-        args = SimpleNamespace(lora_weight=[str(ckpt)], lora_multiplier=[1.0])
+    if bad_case == "missing_family":
+        meta.pop("ss_model_family", None)
+    elif bad_case == "wrong_family":
+        meta["ss_model_family"] = "anima"
+    elif bad_case == "bad_spec":
+        meta["ss_network_spec"] = "lokr"
+    elif bad_case == "te_key":
+        weights["lora_te_extra.lora_up.weight"] = torch.zeros(4, 4)
+    elif bad_case == "missing_alpha":
+        weights = {k: v for k, v in weights.items() if not k.endswith(".alpha")}
+    broken = tmp_path / "broken.safetensors"
+    save_file(weights, str(broken), metadata=meta)
+    args = SimpleNamespace(lora_weight=[str(ckpt), str(broken)], lora_multiplier=[1.0, 1.0])
 
     target = deepcopy(base)
     with pytest.raises(ValueError) as exc_info:
@@ -153,12 +153,12 @@ def test_plain_lora_fail_closed_guards(tmp_path, family, bad_case):
     expected_token = {
         "missing_family": "ss_model_family",
         "wrong_family": "ss_model_family",
-        "bad_spec": "plain LoRA only",
+        "bad_spec": "disagrees with tensor keys",
         "te_key": "unexpected keys",
         "missing_alpha": "missing keys",
-        "multi_lora": "at most one plain LoRA",
     }[bad_case]
     assert expected_token in str(exc_info.value)
+    torch.testing.assert_close(_forward_sample(family, target), _forward_sample(family, base))
 
 
 def test_z_image_and_moss_runners_accept_single_lora_and_qtip_or_fusion(monkeypatch, tmp_path):
@@ -230,11 +230,54 @@ def test_z_image_and_moss_runners_accept_single_lora_and_qtip_or_fusion(monkeypa
     assert m_net is not None
     assert torch.isfinite(_forward_sample("moss_image", m_dit)).all()
 
-    with pytest.raises(SystemExit, match="at most one plain LoRA"):
-        z_image_runner.ZImageInferenceRunner.validate(
-            SimpleNamespace(sampler="euler", image_size=[64, 64], lora_weight=["a.safetensors", "b.safetensors"])
-        )
-    with pytest.raises(SystemExit, match="at most one plain LoRA"):
-        moss_runner.MossImageInferenceRunner.validate(
-            SimpleNamespace(sampler="euler", image_size=[64, 64], lora_weight=["a.safetensors", "b.safetensors"])
-        )
+
+@pytest.mark.parametrize("family", ["z_image", "moss_image"])
+def test_runners_attach_multiple_variants(monkeypatch, tmp_path, family):
+    if family == "moss_image":
+        base, runner = _mini_moss(), moss_runner.MossImageInferenceRunner()
+        monkeypatch.setattr(moss_runner, "load_moss_transformer", lambda *a, **k: base)
+    else:
+        base, runner = _mini_z_image(), z_image_runner.ZImageInferenceRunner()
+        monkeypatch.setattr(z_image_runner, "load_z_image_transformer", lambda *a, **k: base)
+    paths = [str(_save_plain_lora(tmp_path, family, deepcopy(base), spec=spec)) for spec in ("lokr", "loha")]
+    args = SimpleNamespace(dit="dit", image_size=[64, 64], lora_weight=paths, lora_multiplier=[0.5, 0.25])
+    runner.validate(args, mode="batch")
+    dit, networks = runner.load_batch_dit(args, SimpleNamespace(device=torch.device("cpu"), runtime_dtype=torch.float32))
+    assert len(networks) == 2
+    assert torch.isfinite(_forward_sample(family, dit)).all()
+
+
+def test_moss_flash_validation_and_dispatch(monkeypatch):
+    import inference
+    from networks import attention_dispatch
+
+    args = inference.parse_args([
+        "--model_family", "moss_image", "--dit", "dit", "--text_encoder", "te",
+        "--prompt", "test", "--save_path", "out", "--attn_mode", "flash", "--runtime_dtype", "fp16",
+    ])
+    with pytest.raises(SystemExit, match="BF16"):
+        moss_runner.MossImageInferenceRunner.validate(args)
+    args.runtime_dtype = "bf16"
+    moss_runner.MossImageInferenceRunner.validate(args)
+    dit = _mini_moss()
+    monkeypatch.setattr(moss_runner, "load_moss_transformer", lambda *a, **k: dit)
+    monkeypatch.setattr(attention_dispatch, "flash_attn_varlen_func", pytest.fail)
+    moss_runner._load_moss_dit(args, torch.bfloat16, torch.device("cpu"))
+    assert dit.attn_mode == "flash"
+    assert all(block.attn_mode == "flash" for block in (*dit.layers, *dit.text_embedder.blocks))
+
+
+def test_moss_flash_rejects_fp16_without_runtime_dtype():
+    args = SimpleNamespace(attn_mode="flash", mixed_precision="fp16", image_size=[64, 64])
+    with pytest.raises(SystemExit, match="BF16"):
+        moss_runner.MossImageInferenceRunner.validate(args)
+
+
+def test_moss_flash_rejects_fp16_batch_settings_before_load(monkeypatch):
+    args = SimpleNamespace(dit="dit", attn_mode="flash", runtime_dtype="bf16", image_size=[64, 64])
+    runner = moss_runner.MossImageInferenceRunner()
+    runner.validate(args, mode="batch")
+    monkeypatch.setattr(moss_runner, "load_moss_transformer", lambda *a, **k: pytest.fail("unexpected load"))
+    settings = SimpleNamespace(device=torch.device("cpu"), runtime_dtype=torch.float16)
+    with pytest.raises(SystemExit, match="BF16"):
+        runner.load_batch_dit(args, settings)

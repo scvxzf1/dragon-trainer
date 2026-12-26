@@ -1,8 +1,7 @@
-"""Convert a local, ordinary BF16 transformer file to canonical mixed NF4."""
+"""Convert a local BF16 transformer file or MOSS Diffusers directory to canonical mixed NF4."""
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 from pathlib import Path
 import sys
@@ -11,19 +10,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 
 from library.models.family_registry import MODEL_FAMILY_REGISTRY
+from scripts.quantization.convert_qtip_1mad import _resolve_diffusers_component_files, _source_sha256
 
 SUPPORTED_FAMILIES = tuple(
     family for family, spec in MODEL_FAMILY_REGISTRY.items()
-    if spec.topology.mixed_nf4_mlp_spec is not None
+    if spec.topology.mixed_nf4_mlp_spec is not None and spec.quantization.supports_mixed_nf4_export
 )
-
-
-def _source_sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(8 * 1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def _load_source_model(family, source, dtype):
@@ -36,6 +28,9 @@ def _load_source_model(family, source, dtype):
     if family == "qwen_image_2_1":
         from library.models.qwen_image_2_1.weights import load_qwen_image_2_1_transformer
         return load_qwen_image_2_1_transformer(str(source), dtype=dtype, device="cpu")
+    if family == "moss_image":
+        from library.models.moss_image.weights import load_moss_transformer
+        return load_moss_transformer(source, dtype=dtype, device="cpu")
     raise ValueError(f"Unsupported family: {family}")
 
 
@@ -90,19 +85,37 @@ def _convert_model_aqlora(model, source, output, *, family, aqlora_scope, aqlora
     return save_mixed_nf4(model, output, family=family, source_sha256=_source_sha256(source), policy=AQLORA_POLICY, aqlora_scope=scope, aqlora_metric=aqlora_metric, aqlora_budget_mode=aqlora_budget_mode, keep_bf16_ratio=keep_bf16_ratio, quantize_device=quantize_device, aqlora_plan=plan)
 
 
-def _read_static_linear_shapes(source, family):
+def _read_source_shapes(files):
     from safetensors import safe_open
+    from library.quantization.format import inspect_mixed_nf4
+
+    shapes = {}
+    for path in files:
+        if inspect_mixed_nf4(path) is not None:
+            raise ValueError("Source is already mixed NF4")
+        with safe_open(str(path), framework="pt", device="cpu") as handle:
+            if any(tag in key.lower() for key in (handle.metadata() or {}) for tag in ("nf4", "quant", "qtip")):
+                raise ValueError("Source must contain ordinary BF16/FP32 tensors, without quantization")
+            for key in handle.keys():
+                if key in shapes:
+                    raise ValueError(f"Duplicate tensor across source shards: {key}")
+                tensor = handle.get_slice(key)
+                if tensor.get_dtype() not in ("BF16", "F32"):
+                    raise ValueError("Source must contain ordinary BF16/FP32 tensors, without quantization")
+                shapes[key] = tuple(tensor.get_shape())
+    return shapes
+
+
+def _static_linear_shapes(raw_shapes, family):
     from library.quantization.policy import FAMILIES
 
     root = FAMILIES[family][0]
-    with safe_open(str(source), framework="pt", device="cpu") as handle:
-        raw_shapes = {
-            key: tuple(int(dim) for dim in handle.get_slice(key).get_shape())
-            for key in handle.keys()
-        }
     prefix = ""
     if not any(key.startswith(f"{root}.") for key in raw_shapes):
-        for candidate_prefix in ("model.diffusion_model.", "transformer."):
+        prefixes = ("model.diffusion_model.", "transformer.")
+        if family == "moss_image":
+            prefixes += ("net.",)
+        for candidate_prefix in prefixes:
             if any(key.startswith(f"{candidate_prefix}{root}.") for key in raw_shapes):
                 prefix = candidate_prefix
                 break
@@ -129,7 +142,7 @@ def _read_static_linear_shapes(source, family):
     return linear_shapes
 
 
-def _static_plan(source, family, policy, report_json):
+def _static_plan(source, family, policy, report_json, raw_shapes):
     from library.models.family_registry import MODEL_FAMILY_REGISTRY
     from library.quantization.policy import FAMILIES, POLICY, policy_paths
 
@@ -148,7 +161,7 @@ def _static_plan(source, family, policy, report_json):
         ))
         quantized = tuple(quantized_paths())
     else:
-        linear_shapes = _read_static_linear_shapes(source, family)
+        linear_shapes = _static_linear_shapes(raw_shapes, family)
         candidates = tuple(sorted(linear_shapes))
         if policy == "all-linear":
             spec = MODEL_FAMILY_REGISTRY.get(family)
@@ -221,20 +234,13 @@ def convert(
 ):
     import torch
     from library.quantization.base_export import apply_cpu_thread_config
-    from library.quantization.format import inspect_mixed_nf4
     source = Path(source).expanduser()
     output = Path(output).expanduser() if output is not None else None
-    _validate_conversion_args(family, source, output, policy, threads, plan_only)
-    if inspect_mixed_nf4(source) is not None:
-        raise ValueError("Source is already mixed NF4")
-    from safetensors import safe_open
-    with safe_open(str(source), framework="pt", device="cpu") as handle:
-        if (any("nf4" in key.lower() or "quant" in key.lower() for key in (handle.metadata() or {}))
-                or any(handle.get_slice(key).get_dtype() not in ("BF16", "F32") for key in handle.keys())):
-            raise ValueError("Source must contain ordinary BF16/FP32 tensors, without quantization")
+    files = _validate_conversion_args(family, source, output, policy, threads, plan_only)
+    raw_shapes = _read_source_shapes(files)
     apply_cpu_thread_config(threads, interop_threads)
     if plan_only and policy in ("main-mlp", "all-linear"):
-        return _static_plan(source, family, policy, report_json)
+        return _static_plan(source, family, policy, report_json, raw_shapes)
     if family == "anima" and policy == "main-mlp":
         from library.anima.mixed_nf4 import convert_checkpoint
         return convert_checkpoint(source, output, device="cpu", threads=threads)
@@ -269,10 +275,19 @@ def _validate_conversion_args(family, source, output, policy, threads, plan_only
         raise ValueError("output is required unless plan_only=True")
     if output is not None and output.exists():
         raise FileExistsError(f"Refusing to overwrite: {output}")
-    if not source.is_file() or source.suffix != ".safetensors":
-        raise ValueError("Source must be a local single BF16 .safetensors file; directories are unsupported")
     if threads is not None and threads <= 0:
         raise ValueError("threads must be positive")
+    if family == "moss_image" and source.is_dir():
+        component, shards = _resolve_diffusers_component_files(source)
+        # The shared resolver checks indexed paths, but unindexed files come from glob().
+        root = component.resolve()
+        for shard in shards:
+            if not shard.resolve().is_relative_to(root) or not shard.is_file():
+                raise ValueError(f"Missing or invalid shard file: {shard.name!r}")
+        return shards
+    if not source.is_file() or source.suffix != ".safetensors":
+        raise ValueError("Source must be a local single BF16 .safetensors file or MOSS Diffusers directory")
+    return [source]
 
 
 def verify(*, family, output, source=None):
@@ -293,6 +308,9 @@ def verify(*, family, output, source=None):
     if manifest is None:
         raise ValueError(f"Not a canonical mixed NF4 artifact for {family}: {output}")
     validate_mixed_nf4_payload(output, family=family, manifest=manifest)
+    if family == "moss_image" and source is not None:
+        if manifest["source_sha256"] != _source_sha256(Path(source).expanduser()):
+            raise ValueError("MOSS mixed NF4 source_sha256 mismatch")
     result = {
         "output": str(output),
         "family": family,

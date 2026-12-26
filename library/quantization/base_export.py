@@ -37,7 +37,7 @@ def _catalog_data() -> tuple[list[dict[str, Any]], list[str]]:
             policies.append("all-linear")
         policies.append("aqlora")
         mixed_capabilities[family] = {
-            "source_kinds": ["file"],
+            "source_kinds": ["file", "dir"] if family == "moss_image" else ["file"],
             "policies": policies,
             "default_aqlora_scope": topology.aqlora_default_scope,
         }

@@ -330,11 +330,35 @@ def test_z_image_network_args_cannot_override_top_level_config(config, argument,
     assert code in _codes(result.errors)
 
 
-def test_moss_plain_lora_gate_checks_lokr_network_arg() -> None:
-    config = {"model_family": "moss_image", "use_lokr": False}
-    assert check_training_compat(config).ok
-    result = check_training_compat({**config, "network_args": ["use_lokr=true"]})
-    assert "family_plain_lora_only" in _codes(result.errors)
+@pytest.mark.parametrize("variant", ["use_lokr", "use_loha"])
+def test_moss_allows_selected_plugin_specs(variant) -> None:
+    config = {"model_family": "moss_image", "network_module": "networks.lora_anima"}
+    assert check_training_compat({**config, variant: True}).ok
+    assert check_training_compat({**config, variant: False, "network_args": [f"{variant}=true"]}).ok
+    for key, value in (("use_ip_adapter", True), ("use_glora", True), ("network_module", "networks.other")):
+        result = check_training_compat({**config, key: value})
+        assert {"family_plain_lora_only", f"moss_image_{key}"} <= _codes(result.errors)
+
+
+@pytest.mark.parametrize("family", ["moss_image", "qwen_image_2_1"])
+def test_restricted_families_reject_method_adapters_and_other_specs(family) -> None:
+    from library.models.family_registry import MODEL_FAMILY_REGISTRY
+
+    spec = MODEL_FAMILY_REGISTRY[family]
+    assert spec.plain_lora_only and not spec.supports_method_adapters
+    assert spec.supported_network_specs == {"lora", "lokr", "loha"}
+    for flag in ("use_ip_adapter", "use_easycontrol", "use_byg", "use_glora", "use_vera"):
+        for settings in ({flag: True}, {"network_args": [f"{flag}=true"]}):
+            result = check_training_compat({"model_family": family, **settings}, unverified_policy="allow")
+            assert "family_plain_lora_only" in _codes(result.errors), settings
+
+
+def test_moss_flash_requires_bf16() -> None:
+    config = {"model_family": "moss_image", "attn_mode": "flash"}
+    assert check_training_compat({**config, "mixed_precision": "bf16"}).ok
+    for precision in ("fp16", "no"):
+        result = check_training_compat({**config, "mixed_precision": precision})
+        assert "moss_image_mixed_precision" in _codes(result.errors)
 
 
 @pytest.mark.parametrize(
@@ -380,12 +404,14 @@ def test_qwen_allows_only_selected_plugin_specs(task, variant) -> None:
         "network_module": "networks.lora_anima",
         "network_args": [f"{variant}=true"],
     }
+    if task == "edit":
+        config.update(
+            use_text_cache=True, use_vae_cache=True,
+            datasets=[{"subsets": [{"image_dir": "target", "reference_image_dir": "reference"}]}],
+        )
     result = check_training_compat(config)
-    if task == "t2i":
-        assert "family_plain_lora_only" not in _codes(result.errors)
-        assert result.ok
-    else:
-        assert "family_plain_lora_only" in _codes(result.errors)
+    assert result.ok
+    assert check_training_compat({**config, "network_args": [], variant: True}).ok
 
     for conflict in ("use_glora", "use_vera", "use_ortho", "dora_wd", "train_adaln"):
         rejected = check_training_compat({**config, conflict: True})

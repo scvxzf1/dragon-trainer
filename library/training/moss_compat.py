@@ -79,6 +79,11 @@ def check_moss_training_contract(out, config, *, energy_eq_enabled=False):  # gu
             logger.warning(warning)
             out.warning("moss_image_int8_experimental", key, warning)
 
+    if str(_get(config, "attn_mode", "torch")).strip().lower() == "flash":
+        precision = str(_get(config, "mixed_precision", "bf16")).strip().lower()
+        reject("mixed_precision", precision not in moss_spec.flash_runtime_dtypes,
+               "attn_mode=flash requires mixed_precision=bf16.")
+
     for key in (
         "network_train_unet_only", "use_vae_cache", "use_text_cache",
     ):
@@ -99,7 +104,7 @@ def check_moss_training_contract(out, config, *, energy_eq_enabled=False):  # gu
         "auto_block_swap",
         "network_train_text_encoder_only", "train_llm_adapter", "weighted_captions",
         "cache_llm_adapter_outputs", "xformers", "mem_eff_attn",
-        "use_ip_adapter", "use_easycontrol", "use_byg", "use_lokr", "use_loha", "use_glora",
+        "use_ip_adapter", "use_easycontrol", "use_byg", "use_glora",
         "use_vera", "use_ortho", "use_chimera_hydra", "use_timestep_mask", "add_reft",
         "use_moe_style", "route_per_layer", "dora_wd", "train_adaln", "masked_loss",
         "scale_v_pred_loss_like_noise_pred", "v_pred_like_loss", "debiased_estimation_loss",
@@ -114,7 +119,7 @@ def check_moss_training_contract(out, config, *, energy_eq_enabled=False):  # gu
     # requested PP config is servable. Block swap remains MOSS-legal alone and
     # the PP config validation rejects the combination.
     reject("network_module", _get(config, "network_module", "networks.lora_anima") not in
-           {"", "networks.lora_anima"}, "supports networks.lora_anima plain LoRA only.")
+           {"", "networks.lora_anima"}, "supports only networks.lora_anima (LoRA, LoKr or LoHa).")
     reject("router_source", str(_get(config, "router_source", "none") or "none").lower() != "none",
            "supports router_source=none only.")
     for key in (

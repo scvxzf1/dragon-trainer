@@ -501,6 +501,8 @@ export const FALLBACK_MODEL_FAMILIES = Object.freeze([
     "default_num_blocks": 42,
     "max_blocks_to_swap": 40,
     "supported_network_specs": [
+      "loha",
+      "lokr",
       "lora"
     ],
     "supports_method_adapters": false,
@@ -524,8 +526,11 @@ export const FALLBACK_MODEL_FAMILIES = Object.freeze([
     "inference_lora_policy": "plain_single",
     "image_test_flow_shift_default": 5.0,
     "automatic_flow_shift": false,
-    "flash_runtime_dtypes": null,
+    "flash_runtime_dtypes": [
+      "bf16"
+    ],
     "supported_attention_modes": [
+      "flash",
       "sdpa",
       "torch"
     ],
@@ -560,6 +565,7 @@ export const FALLBACK_MODEL_FAMILIES = Object.freeze([
       "supports_v100_flash_stability": false,
       "supports_adaptive_swap_capacity": false,
       "accepted_attention_modes": [
+        "flash",
         "sdpa",
         "torch"
       ],

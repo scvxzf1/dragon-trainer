@@ -304,11 +304,6 @@ def validate_qwen_image_2_1_inference_args(args, *, mode: str = "single") -> Non
             "Qwen Image 2.1 standalone inference does not support:\n  - "
             + "\n  - ".join(unsupported)
         )
-    lora_weights = getattr(args, "lora_weight", None)
-    if isinstance(lora_weights, str):
-        lora_weights = [lora_weights]
-    if lora_weights and len(lora_weights) > 1:
-        raise SystemExit("Qwen Image 2.1 standalone inference accepts at most one plain LoRA checkpoint.")
     try:
         infer_steps = int(getattr(args, "infer_steps", 0))
     except (TypeError, ValueError) as exc:
