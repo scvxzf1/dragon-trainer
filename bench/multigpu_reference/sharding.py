@@ -487,9 +487,12 @@ def _fsdp2_numeric_task(rank: int, world_size: int) -> dict:
     """
     import torch
     import torch.distributed as dist
+    from torch.distributed.device_mesh import DeviceMesh
     from torch.distributed.fsdp import fully_shard
 
     device = _task_device()
+    # init_device_mesh can create another group for Gloo when CUDA is visible.
+    mesh = DeviceMesh.from_group(dist.group.WORLD, device_type=device)
     torch.manual_seed(7)
     dense = build_toy_model().to(device)
     x = torch.randn(4, 8, device=device)
@@ -502,8 +505,8 @@ def _fsdp2_numeric_task(rank: int, world_size: int) -> dict:
     recorder = wrap_order_recorder()
     recorder("inject_adapters")
     for layer in model.layers:
-        fully_shard(layer)
-    fully_shard(model)
+        fully_shard(layer, mesh=mesh)
+    fully_shard(model, mesh=mesh)
     recorder("wrap_shard")
     optimizer = torch.optim.SGD(model.parameters(), lr=0.0)
     recorder("build_optimizer")

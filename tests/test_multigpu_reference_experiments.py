@@ -491,6 +491,38 @@ def test_two_process_entry_names_an_unknown_task(tmp_path):
     assert excinfo.value.code == sh.CODE_UNSUPPORTED_RUNTIME
 
 
+def test_fsdp2_numeric_gloo_passes_explicit_cpu_mesh_to_every_wrap():
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    import torch.distributed as dist
+    import torch.distributed.fsdp as fsdp
+    from torch.distributed.device_mesh import DeviceMesh
+
+    def from_group(group, device_type):
+        return SimpleNamespace(group=group, device_type=device_type)
+
+    # Catch implicit accelerator selection without starting a process group.
+    with (
+        patch.object(dist, "is_initialized", return_value=True),
+        patch.object(dist, "get_backend", return_value="gloo"),
+        patch.object(dist, "group") as groups,
+        patch.object(DeviceMesh, "from_group", side_effect=from_group) as make_mesh,
+        patch.object(fsdp, "fully_shard") as shard,
+        patch.object(dist, "all_reduce"),
+    ):
+        sh._fsdp2_numeric_task(rank=0, world_size=2)
+
+    make_mesh.assert_called_once()
+    model = shard.call_args.args[0]
+    mesh = shard.call_args.kwargs.get("mesh")
+    assert mesh is not None
+    assert mesh.group is groups.WORLD
+    assert mesh.device_type == "cpu"
+    assert [c.args[0] for c in shard.call_args_list] == [*model.layers, model]
+    assert all(c.kwargs.get("mesh") is mesh for c in shard.call_args_list)
+
+
 @pytest.mark.integration
 def test_fsdp2_numeric_through_the_two_process_entry_on_cpu_gloo():
     """The FSDP2 numbers on the executable entry, CPU/Gloo (t3 F-T3-4).
