@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import tempfile
 from pathlib import Path
 
 
@@ -26,10 +28,30 @@ def _save(entry_dir: Path, run_ids: list[str]) -> None:
     path = _refs_path(entry_dir)
     path.parent.mkdir(parents=True, exist_ok=True)
     uniq = sorted(set(run_ids))
-    path.write_text(
-        json.dumps({"run_ids": uniq}, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=".refs.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp:
+            tmp_path = Path(tmp.name)
+            tmp.write(json.dumps({"run_ids": uniq}, ensure_ascii=False, indent=2))
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        os.replace(tmp_path, path)
+    except BaseException as error:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink()
+            except FileNotFoundError:
+                pass
+            except BaseException as cleanup_error:
+                error.add_note(f"Failed to clean temporary refs {tmp_path}: {cleanup_error}")
+        raise
 
 
 def acquire_ref(entry_dir: Path, run_id: str) -> None:

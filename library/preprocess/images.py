@@ -10,7 +10,9 @@ for ``ProcessPoolExecutor`` workers.
 from __future__ import annotations
 
 import logging
+import os
 import shutil
+import tempfile
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 
@@ -27,6 +29,55 @@ from library.preprocess._progress import ProgressFn
 from library.preprocess.bucket_geometry import select_resize_bucket
 
 CAPTION_EXTENSIONS = {".txt", ".caption"}
+
+
+def _cleanup_temp_path(tmp_path: Path | None, error: BaseException, label: str) -> None:
+    if tmp_path is None:
+        return
+    try:
+        tmp_path.unlink()
+    except FileNotFoundError:
+        pass
+    except BaseException as cleanup_error:
+        error.add_note(f"Failed to clean temporary {label} {tmp_path}: {cleanup_error}")
+
+
+def _save_png_atomically(img: Image.Image, out_path: Path, save_kwargs: dict) -> None:
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w+b",
+            dir=out_path.parent,
+            prefix=f".{out_path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp:
+            tmp_path = Path(tmp.name)
+            img.save(tmp, format="PNG", **save_kwargs)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        os.replace(tmp_path, out_path)
+    except BaseException as error:
+        _cleanup_temp_path(tmp_path, error, "image")
+        raise
+
+
+def _copy_file_atomically(source: Path, destination: Path) -> None:
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w+b",
+            dir=destination.parent,
+            prefix=f".{destination.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp:
+            tmp_path = Path(tmp.name)
+        shutil.copy2(source, tmp_path)
+        os.replace(tmp_path, destination)
+    except BaseException as error:
+        _cleanup_temp_path(tmp_path, error, "caption")
+        raise
 
 
 def _collect_metadata(src: Image.Image) -> dict:
@@ -135,13 +186,14 @@ def process_image(
     target_dir.mkdir(parents=True, exist_ok=True)
 
     out_path = target_dir / f"{image_path.stem}.png"
-    img.save(out_path, format="PNG", **save_kwargs)
+    _save_png_atomically(img, out_path, save_kwargs)
 
     if copy_captions:
         for ext in CAPTION_EXTENSIONS:
             cap = image_path.with_suffix(ext)
             if cap.exists():
-                shutil.copy2(cap, target_dir / f"{image_path.stem}{ext}")
+                dst_cap = target_dir / f"{image_path.stem}{ext}"
+                _copy_file_atomically(cap, dst_cap)
 
     return image_path.name, bucket_reso
 
