@@ -8,6 +8,7 @@ from safetensors import safe_open
 from safetensors.torch import load_file
 
 from library.preprocess import text as preprocess_text
+from library.preprocess.captions import CaptionSource
 from preprocess import cache_text_embeddings
 from preprocess import resize_images
 from scripts.tasks import preprocess
@@ -824,13 +825,16 @@ def test_cache_text_embeddings_writes_missing_caption_caches(tmp_path, monkeypat
 
     assert stats.written == 3
     assert seen_captions == ["tag one", "", ""]
-    for path in (captioned, missing, empty):
+    for path, expected_text in ((captioned, "tag one"), (missing, ""), (empty, "")):
         cache_path = tmp_path / "cache" / f"{path.stem}_anima_te.safetensors"
         assert cache_path.is_file()
         with safe_open(cache_path, framework="pt") as handle:
             assert handle.metadata() == {
                 "model_family": "anima",
                 "cache_schema": "anima_te_v1",
+                "caption_sha256": preprocess_text.caption_source_sha256(
+                    CaptionSource(text=expected_text)
+                ),
             }
 
 
@@ -889,6 +893,9 @@ def test_cache_text_embeddings_writes_captions_json_as_multi_source_variants(tmp
         assert handle.metadata() == {
             "model_family": "anima",
             "cache_schema": "anima_te_v1",
+            "caption_sha256": preprocess_text.caption_source_sha256(
+                CaptionSource(captions=["caption one", "caption two"])
+            ),
         }
 
 
