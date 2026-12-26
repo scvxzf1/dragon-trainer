@@ -79,6 +79,52 @@ def _to_device_tree(value: Any, device: torch.device) -> Any:
     return value
 
 
+def _prepare_batch_references(
+    runner: FamilyBatchOps,
+    unique_pairs: list[tuple[Hashable, Any]],
+    encoded_conditions: dict[Hashable, Any],
+    gen_settings: Any,
+    runtime: FamilyInferenceRunner,
+) -> dict[Hashable, Any]:
+    encode_references = getattr(runner, "encode_batch_references", None)
+    edit_pairs = [
+        (key, sample_args)
+        for key, sample_args in unique_pairs
+        if str(getattr(sample_args, "qwen_image_2_1_task", None) or "t2i").lower()
+        == "edit"
+    ]
+    if not edit_pairs or not callable(encode_references):
+        return {}
+    return runtime.run_stage(
+        "ref_vae",
+        lambda: None,
+        lambda _: encode_references(edit_pairs, encoded_conditions, gen_settings),
+        max_oom_retries=0,
+    )
+
+
+def _sample_batch_latents(
+    runner: FamilyBatchOps,
+    prompt_args_list: list[Any],
+    item_keys: list[Hashable],
+    encoded_conditions: dict[Hashable, Any],
+    encoded_references: dict[Hashable, Any],
+    loaded: Any,
+    gen_settings: Any,
+) -> list[tuple[Any, torch.Tensor]]:
+    latents: list[tuple[Any, torch.Tensor]] = []
+    with torch.no_grad():
+        for prompt_args, key in zip(prompt_args_list, item_keys):
+            condition = _to_device_tree(encoded_conditions[key], gen_settings.device)
+            if key in encoded_references:
+                condition = (*condition, _to_device_tree(
+                    encoded_references[key], gen_settings.device
+                ))
+            latent = runner.sample_batch_latent(loaded, prompt_args, condition, gen_settings)
+            latents.append((prompt_args, latent.detach().cpu()))
+    return latents
+
+
 def run_family_batch_prompts(
     runner: FamilyBatchOps,
     prompts_data: list[dict[str, Any]],
@@ -141,19 +187,22 @@ def run_family_batch_prompts(
         encode_unique,
     )
 
-    def sample_all(loaded: Any) -> list[tuple[Any, torch.Tensor]]:
-        latents: list[tuple[Any, torch.Tensor]] = []
-        with torch.no_grad():
-            for prompt_args, key in zip(prompt_args_list, item_keys):
-                condition = _to_device_tree(encoded_conditions[key], gen_settings.device)
-                latent = runner.sample_batch_latent(loaded, prompt_args, condition, gen_settings)
-                latents.append((prompt_args, latent.detach().cpu()))
-        return latents
+    encoded_references = _prepare_batch_references(
+        runner, unique_pairs, encoded_conditions, gen_settings, runtime
+    )
 
     sampled = runtime.run_stage(
         "dit",
         lambda: runner.load_batch_dit(args, gen_settings),
-        sample_all,
+        lambda loaded: _sample_batch_latents(
+            runner,
+            prompt_args_list,
+            item_keys,
+            encoded_conditions,
+            encoded_references,
+            loaded,
+            gen_settings,
+        ),
     )
 
     pending_decodes: list[tuple[Any, torch.Tensor]] = []

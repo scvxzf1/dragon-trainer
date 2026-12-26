@@ -98,10 +98,16 @@ class QwenImage21InferenceRunner:
         return save_qwen_image_2_1_output(args, latent, device)
 
     def batch_condition_key(self, args):
+        from library.models.qwen_image_2_1.inference_conditions import reference_paths
+
+        task = str(getattr(args, "qwen_image_2_1_task", None) or "t2i").lower()
         return (
+            task,
             args.prompt or "",
             getattr(args, "negative_prompt", "") or "",
             str(resolve_text_encoder_dtype(args)),
+            tuple(reference_paths(args)) if task == "edit" else (),
+            tuple(int(value) for value in args.image_size),
         )
 
     @contextmanager
@@ -130,6 +136,31 @@ class QwenImage21InferenceRunner:
             clean_memory_on_device(gen_settings.device)
 
     def encode_batch_condition(self, encoder, args, gen_settings):
+        task = str(getattr(args, "qwen_image_2_1_task", None) or "t2i").lower()
+        if task == "edit":
+            from library.models.qwen_image_2_1.inference_conditions import _freeze_references
+            from library.models.qwen_image_2_1.strategy import (
+                QwenImage21EditTokenizeStrategy,
+                encode_edit_prompt,
+            )
+
+            images = _freeze_references(args)
+            try:
+                tokenizer = QwenImage21EditTokenizeStrategy(args.text_encoder)
+                conditions = []
+                for text in (args.prompt or "", getattr(args, "negative_prompt", "") or ""):
+                    values = encode_edit_prompt(encoder, tokenizer, text, images)
+                    conditions.append(tuple(
+                        value.unsqueeze(0).to(
+                            device=gen_settings.device,
+                            dtype=gen_settings.runtime_dtype if index == 0 else torch.bool,
+                        )
+                        for index, value in enumerate(values)
+                    ))
+                return tuple(conditions)
+            finally:
+                for image in images:
+                    image.close()
         positive = _encode_prompt(
             encoder,
             args.text_encoder,
@@ -146,6 +177,36 @@ class QwenImage21InferenceRunner:
         )
         return positive, negative
 
+    def encode_batch_references(self, items, encoded_conditions, gen_settings):
+        from library.models.qwen_image_2_1.inference_conditions import (
+            _freeze_references,
+            _prepare_reference_latents,
+            _validate_slots,
+            reference_paths,
+        )
+
+        cached: dict[tuple[tuple[str, ...], tuple[int, int]], tuple[torch.Tensor, ...]] = {}
+        encoded: dict[Any, tuple[torch.Tensor, ...]] = {}
+        for key, args in items:
+            cache_key = (
+                tuple(reference_paths(args)),
+                tuple(int(value) for value in args.image_size),
+            )
+            references = cached.get(cache_key)
+            if references is None:
+                images = _freeze_references(args)
+                try:
+                    references = _prepare_reference_latents(args, images, gen_settings.device)
+                finally:
+                    for image in images:
+                        image.close()
+                references = tuple(value.detach().cpu() for value in references)
+                cached[cache_key] = references
+            positive, negative = encoded_conditions[key]
+            _validate_slots(positive, negative, references)
+            encoded[key] = references
+        return encoded
+
     def load_batch_dit(self, args, gen_settings):
         return load_qwen_image_2_1_dit_for_inference(
             args,
@@ -154,7 +215,8 @@ class QwenImage21InferenceRunner:
         )
 
     def sample_batch_latent(self, loaded, args, condition, gen_settings):
-        positive, negative = condition
+        positive, negative = condition[:2]
+        reference = condition[2] if len(condition) == 3 else None
         return generate_qwen_image_2_1(
             args,
             loaded[0],
@@ -164,7 +226,7 @@ class QwenImage21InferenceRunner:
             gen_settings.device,
             int(args.seed),
             gen_settings.runtime_dtype,
-            reference=None,
+            reference=reference,
         )
 
     def load_batch_vae(self, args, gen_settings):
@@ -221,8 +283,6 @@ def validate_qwen_image_2_1_inference_args(args, *, mode: str = "single") -> Non
     from library.models.qwen_image_2_1.inference_conditions import validate_task
 
     validate_task(args)
-    if mode == "batch" and str(getattr(args, "qwen_image_2_1_task", None) or "t2i").lower() != "t2i":
-        raise SystemExit("Qwen Image 2.1 batch inference currently supports only T2I mode.")
     if str(getattr(args, "runtime_dtype", "bf16") or "bf16") != "bf16":
         raise SystemExit("Qwen Image 2.1 standalone inference requires BF16 runtime precision.")
     sampler = str(getattr(args, "sampler", "euler") or "euler").lower()
