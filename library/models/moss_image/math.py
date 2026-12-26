@@ -492,9 +492,11 @@ class _RoPE(nn.Module):
         super().__init__()
         self.num_bands = head_dim // 8
         self.base = base
-        self.register_buffer('bands', self._default_bands(torch.device('cpu')))
+        self.register_buffer('bands', self._default_bands(torch.get_default_device()))
 
     def _default_bands(self, device):
+        if torch.device(device).type == 'meta':
+            return torch.empty(self.num_bands, device='meta', dtype=torch.float32)
         # Match training's CPU fp32 construction, including under meta init.
         exponent = torch.arange(self.num_bands, device='cpu', dtype=torch.float32) / self.num_bands
         return (1 / (self.base ** exponent)).to(device)

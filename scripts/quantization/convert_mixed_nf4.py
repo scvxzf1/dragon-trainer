@@ -250,7 +250,11 @@ def convert(
     if policy == "aqlora":
         return _convert_model_aqlora(model, source, output, family=family, aqlora_scope=aqlora_scope, aqlora_metric=aqlora_metric, aqlora_budget_mode=aqlora_budget_mode, keep_bf16_ratio=keep_bf16_ratio, score_device=score_device, quantize_device=quantize_device, report_json=report_json, plan_only=plan_only)
     from library.quantization.mixed_nf4 import save_mixed_nf4
-    kwargs = {"family": family, "source_sha256": _source_sha256(source)}
+    kwargs = {
+        "family": family,
+        "source_sha256": _source_sha256(source),
+        "quantize_device": quantize_device,
+    }
     if policy == "all-linear":
         kwargs["policy"] = "all-linear-nf4-v1"
     return save_mixed_nf4(model, output, **kwargs)

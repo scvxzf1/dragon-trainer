@@ -307,7 +307,11 @@ describe("incomplete family contracts", () => {
     expect(fieldAvailability("qwen_image_2_1_task", {
       model_family: family, qwen_image_2_1_task: "future_task",
     }, "lora")).toMatchObject({ enabled: true, code: "qwen-task-unsupported" });
-    for (const qwen_image_2_1_task of ["edit", "future_task", ""]) {
+    const editValues = { model_family: family, qwen_image_2_1_task: "edit" };
+    expect(availableFieldOptions(adapter, family, editValues)).toEqual(["lora", "loha", "lokr"]);
+    expect(availableFieldOptions(field("qwen_image_2_1_task"), family, editValues)).toEqual(["t2i", "edit"]);
+    expect(modelFamilyOptionSupported("use_lokr", family, "true", { values: editValues })).toBe(true);
+    for (const qwen_image_2_1_task of ["future_task", ""]) {
       const values = { model_family: family, qwen_image_2_1_task };
       expect(availableFieldOptions(adapter, family, values)).toEqual(["lora"]);
       expect(availableFieldOptions(field("qwen_image_2_1_task"), family, values)).toEqual(["t2i", "edit"]);

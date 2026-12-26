@@ -244,6 +244,7 @@ def test_ssot_capability_consumers_match_registry() -> None:
         "krea2_raw": ("blocks", "mlp", ("gate", "up", "down")),
         "z_image": ("layers", "feed_forward", ("w1", "w2", "w3")),
         "qwen_image_2_1": ("transformer_blocks", "img_mlp", ("gate_layer", "proj", "out")),
+        "moss_image": ("layers", "proj", ("ffn_up_gate", "ffn_down")),
     }
 
     catalog = {item["name"]: item for item in model_family_capability_catalog()}

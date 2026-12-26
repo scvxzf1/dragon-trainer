@@ -140,7 +140,7 @@ def test_second_file_is_preflighted_before_first_apply(tmp_path, failure):
 
 
 @pytest.mark.parametrize("spec", ["lokr", "loha"])
-def test_moss_default_network_spec_gate_rejects_variants(tmp_path, spec):
+def test_moss_default_network_spec_gate_allows_variants(tmp_path, spec):
     source, _ = _make_checkpoint(tmp_path, spec, spec=spec)
     moss_checkpoint = tmp_path / f"moss_{spec}.safetensors"
     _rewrite_metadata(
@@ -149,14 +149,14 @@ def test_moss_default_network_spec_gate_rejects_variants(tmp_path, spec):
         ss_model_family="moss_image",
         ss_network_spec=spec,
     )
-    with pytest.raises(ValueError, match="ss_network_spec"):
-        attach_plain_lora(
-            _args(moss_checkpoint),
-            LinearDiT(),
-            family="moss_image",
-            device=torch.device("cpu"),
-            dtype=torch.float32,
-        )
+    net = attach_plain_lora(
+        _args(moss_checkpoint),
+        LinearDiT(),
+        family="moss_image",
+        device=torch.device("cpu"),
+        dtype=torch.float32,
+    )
+    assert net is not None
 
 
 def test_spec_family_and_second_file_fail_closed(tmp_path):
@@ -167,11 +167,11 @@ def test_spec_family_and_second_file_fail_closed(tmp_path):
 
     with safe_open(str(lokr), framework="pt") as handle:
         lokr_metadata = dict(handle.metadata() or {})
-    lokr_metadata.update({"ss_model_family": "moss_image", "ss_network_spec": "lokr"})
-    moss_lokr = tmp_path / "moss_lokr.safetensors"
-    save_file(load_file(str(lokr)), str(moss_lokr), metadata=lokr_metadata)
+    lokr_metadata.update({"ss_model_family": "moss_image", "ss_network_spec": "glora"})
+    moss_glora = tmp_path / "moss_glora.safetensors"
+    save_file(load_file(str(lokr)), str(moss_glora), metadata=lokr_metadata)
     with pytest.raises(ValueError, match="ss_network_spec"):
-        attach_plain_lora(_args(moss_lokr), LinearDiT(), family="moss_image", device=torch.device("cpu"), dtype=torch.float32)
+        attach_plain_lora(_args(moss_glora), LinearDiT(), family="moss_image", device=torch.device("cpu"), dtype=torch.float32)
 
     tensors = load_file(str(good))
     with safe_open(str(good), framework="pt") as handle:

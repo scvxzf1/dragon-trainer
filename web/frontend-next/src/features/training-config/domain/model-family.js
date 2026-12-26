@@ -131,7 +131,8 @@ function trainingTaskSupported(capability, task) {
 }
 
 function taskRestrictedNetworkVariantSupported(capability, context, variant) {
-    if (taskFromContext(context) !== 't2i' || !trainingTaskSupported(capability, 't2i')) {
+    const task = taskFromContext(context);
+    if (!trainingTaskSupported(capability, task)) {
         return variant === 'lora';
     }
     return qwenSupportedNetworkSpecs(capability).includes(variant);
@@ -213,7 +214,9 @@ export function modelFamilyOptionSupported(fieldKey, family, option, context) {
     }
     if (capability.name === 'moss_image') {
         const fixedOptions = {
-            lora_adapter_kind: ['lora'], network_module: ['networks.lora_anima'],
+            lora_adapter_kind: Array.isArray(capability.supported_network_specs)
+                ? capability.supported_network_specs : ['lora'],
+            network_module: ['networks.lora_anima'],
             mixed_precision: ['bf16', 'fp16', 'no'], precision_preference: ['bf16', 'fp16', 'fp32'],
             moss_te_quantization: modelFamilyCacheConstraints(capability.name).textCacheQuantizationVariants,
             moss_triton_fusion: ['off', 'all', 'situ', 'norm'],
@@ -222,7 +225,7 @@ export function modelFamilyOptionSupported(fieldKey, family, option, context) {
             router_source: ['none'],
         }[fieldKey];
         if (fixedOptions) return fixedOptions.includes(lower);
-        if (['use_moe_style', 'route_per_layer', 'dora_wd', 'use_ortho', 'use_loha', 'use_lokr'].includes(fieldKey)) {
+        if (['use_moe_style', 'route_per_layer', 'dora_wd', 'use_ortho'].includes(fieldKey)) {
             return ['false', 'off', 'none', '0'].includes(lower);
         }
     }

@@ -157,3 +157,10 @@ def test_cuda_bf16_varlen_forward_backward_and_isolation():
     other_text[~mask] = float('nan')
     changed = model(other_z, 125, other_text, mask).sample
     torch.testing.assert_close(changed[0], actual[0], atol=0, rtol=0)
+
+
+def test_moss_meta_init_keeps_rope_bands_on_meta():
+    with torch.device('meta'):
+        model = _model(512, 4)
+    non_meta = [name for name, tensor in model.state_dict().items() if tensor.device.type != 'meta']
+    assert non_meta == []

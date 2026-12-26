@@ -188,6 +188,22 @@ def test_aqlora_plan_uses_synthetic_weights(tmp_path, monkeypatch):
     assert report["keep_bf16_ratio"] == 0.25
 
 
+def test_convert_forwards_quantize_device_for_static_policies(tmp_path, monkeypatch):
+    from scripts.quantization.convert_mixed_nf4 import convert
+
+    source = _source(tmp_path / "moss_src.safetensors", "moss_image")
+    seen = {}
+
+    def _fake_save(model, path, **kwargs):
+        seen.update(kwargs)
+        return {"output": str(path)}
+
+    monkeypatch.setattr("scripts.quantization.convert_mixed_nf4._load_source_model", lambda *_args: _tiny_model())
+    monkeypatch.setattr("library.quantization.mixed_nf4.save_mixed_nf4", _fake_save)
+    convert(family="moss_image", source=source, output=tmp_path / "out.safetensors", policy="main-mlp", quantize_device="cuda")
+    assert seen["quantize_device"] == "cuda"
+
+
 def test_task_cli_catalog_and_mixed_help():
     root = Path(__file__).resolve().parents[1]
     catalog = subprocess.run([sys.executable, "tasks.py", "convert-base", "--", "--print-catalog"], cwd=root, check=True, capture_output=True, text=True)

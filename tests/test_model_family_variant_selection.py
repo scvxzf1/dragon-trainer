@@ -136,7 +136,7 @@ console.log(JSON.stringify({{
     )
     selected = json.loads(result.stdout)
     assert [item["value"] for item in selected["t2i"]] == ["lora", "loha", "lokr"]
-    assert [item["value"] for item in selected["edit"]] == ["lora"]
+    assert [item["value"] for item in selected["edit"]] == ["lora", "loha", "lokr"]
     assert [item["value"] for item in selected["legacyT2I"]] == ["lora"]
     assert [item["value"] for item in selected["moduleEdit"]] == ["networks.lora_anima"]
     assert [item["value"] for item in selected["attention"]] == ["torch", "sdpa", "flash"]
