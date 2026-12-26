@@ -90,8 +90,9 @@ class BatchedMuon(Muon):
         can_batch = self.enable_batched
         signature = None
         has_matrix = False
+        seen_grads = set()
+        seen_grad_storages = set()
         for group in self.param_groups:
-            seen_grads = set()
             for p in group["params"]:
                 grad = p.grad
                 if grad is None:
@@ -106,6 +107,15 @@ class BatchedMuon(Muon):
                     raise ValueError(
                         "Muon requires at least two dimensions. Set use_muon=False for biases."
                     )
+                # Foreach writes mutate every gradient, so aliases across any groups
+                # must use the parent's sequential implementation.
+                if grad.numel():
+                    grad_id = id(grad)
+                    grad_storage = (grad.device, grad.untyped_storage().data_ptr())
+                    if grad_id in seen_grads or grad_storage in seen_grad_storages:
+                        can_batch = False
+                    seen_grads.add(grad_id)
+                    seen_grad_storages.add(grad_storage)
                 if not can_batch:
                     continue
                 if p.device.type != "cuda" and not (
@@ -121,15 +131,12 @@ class BatchedMuon(Muon):
                 elif signature != (p.device, p.dtype):
                     can_batch = False
                 if group["use_muon"]:
-                    # Foreach writes would reorder updates to a shared gradient.
                     if (
                         p.ndim != 2
                         or not p.numel()
                         or group.get("cautious")
-                        or grad in seen_grads
                     ):
                         can_batch = False
-                    seen_grads.add(grad)
                     has_matrix = True
         return can_batch and has_matrix
 
