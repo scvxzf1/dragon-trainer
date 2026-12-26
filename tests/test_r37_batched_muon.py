@@ -69,7 +69,7 @@ def test_invalid_late_group_fails_before_first_update(case):
         torch.ones_like(bias) if case == "complex" else torch.ones(2).to_sparse()
     )
     opt = BatchedMuon(
-        [matrix, bias], enable_cpu_batched=True, maximize=True, weight_decay=0.1
+        [matrix, bias], enable_cpu_batched=False, maximize=True, weight_decay=0.1
     )
     error = NoComplexParameterError if case == "complex" else NoSparseGradientError
     with pytest.raises(error, match=f"does not support {case}"):
@@ -77,6 +77,41 @@ def test_invalid_late_group_fails_before_first_update(case):
     torch.testing.assert_close(matrix, torch.ones_like(matrix))
     torch.testing.assert_close(matrix.grad, torch.ones_like(matrix))
     assert not opt.state and all("step" not in g for g in opt.param_groups)
+
+
+def test_late_one_dimensional_muon_is_checked_after_batch_disabled():
+    matrix = torch.ones(2, 3)
+    vector = torch.ones(3)
+    matrix.grad = torch.ones_like(matrix)
+    vector.grad = torch.ones_like(vector)
+    opt = BatchedMuon(
+        [
+            {"params": [matrix], "use_muon": True},
+            {"params": [vector], "use_muon": True},
+        ],
+        enable_cpu_batched=False,
+    )
+    with pytest.raises(ValueError, match="at least two dimensions"):
+        opt.step()
+    assert not opt.state and all("step" not in g for g in opt.param_groups)
+
+
+def test_empty_grad_storage_pointer_is_not_an_alias():
+    empty_a = torch.ones(0, 3)
+    empty_b = torch.ones(0, 3)
+    matrix = torch.ones(3, 3)
+    empty_a.grad = torch.empty_like(empty_a)
+    empty_b.grad = torch.empty_like(empty_b)
+    matrix.grad = torch.ones_like(matrix)
+    opt = BatchedMuon(
+        [
+            {"params": [empty_a], "use_muon": False},
+            {"params": [empty_b], "use_muon": False},
+            {"params": [matrix], "use_muon": True},
+        ],
+        enable_cpu_batched=True,
+    )
+    assert opt._can_use_batched_path()
 
 
 def test_shared_gradient_preserves_sequential_updates():
@@ -90,6 +125,204 @@ def test_shared_gradient_preserves_sequential_updates():
         optimizer.step()
     torch.testing.assert_close(actual, ref, rtol=0, atol=0)
     torch.testing.assert_close(opt.state_dict(), baseline.state_dict(), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("alias", ["object", "storage"])
+@pytest.mark.parametrize(
+    "use_muon_groups", [(True, True), (False, True), (True, False)]
+)
+def test_cross_group_gradient_alias_falls_back_to_parent(
+    monkeypatch, alias, use_muon_groups
+):
+    ref = [torch.nn.Parameter(torch.randn(3, 3, generator=torch.Generator().manual_seed(7))) for _ in range(2)]
+    actual = copy.deepcopy(ref)
+    options = dict(
+        lr=0.013,
+        momentum=0.83,
+        maximize=True,
+        weight_decouple=False,
+        weight_decay=0.1,
+    )
+
+    def groups(params):
+        return [
+            {
+                "params": [params[0]],
+                "use_muon": use_muon_groups[0],
+                "lr": 0.013,
+                "weight_decay": 0.1,
+            },
+            {
+                "params": [params[1]],
+                "use_muon": use_muon_groups[1],
+                "lr": 0.017,
+                "weight_decay": 0.1,
+            },
+        ]
+
+    baseline = Muon(groups(ref), **options)
+    opt = BatchedMuon(groups(actual), enable_cpu_batched=True, **options)
+
+    def aliased_grad():
+        if alias == "object":
+            shared = torch.randn(3, 3, generator=torch.Generator().manual_seed(11))
+            return [shared, shared]
+        storage = torch.randn(9, generator=torch.Generator().manual_seed(11))
+        return [storage.view(3, 3), storage.view(3, 3)]
+
+    for params in (ref, actual):
+        params[0].grad, params[1].grad = aliased_grad()
+
+    assert not opt._can_use_batched_path()
+
+    def unexpected_batch(*args):
+        pytest.fail("aliased gradients reached the batched path")
+
+    monkeypatch.setattr(batched_muon, "_batched_newton_schulz", unexpected_batch)
+    baseline.step()
+    opt.step()
+    torch.testing.assert_close(actual, ref, rtol=0, atol=0)
+    torch.testing.assert_close([p.grad for p in actual], [p.grad for p in ref], rtol=0, atol=0)
+    torch.testing.assert_close(opt.state_dict(), baseline.state_dict(), rtol=0, atol=0)
+
+
+def test_different_shape_shared_storage_falls_back_to_parent(monkeypatch):
+    shapes = [(2, 6), (3, 4)]
+    ref = [
+        torch.nn.Parameter(torch.randn(shape, generator=torch.Generator().manual_seed(71 + i)))
+        for i, shape in enumerate(shapes)
+    ]
+    actual = copy.deepcopy(ref)
+    options = dict(maximize=True, weight_decouple=False, weight_decay=0.1)
+    baseline = Muon([{"params": ref, "use_muon": True}], **options)
+    opt = BatchedMuon(
+        [{"params": actual, "use_muon": True}],
+        enable_cpu_batched=True,
+        **options,
+    )
+
+    def aliased_grads():
+        storage = torch.randn(12, generator=torch.Generator().manual_seed(73))
+        return [storage.view(*shape) for shape in shapes]
+
+    for params in (ref, actual):
+        params[0].grad, params[1].grad = aliased_grads()
+    assert not opt._can_use_batched_path()
+
+    monkeypatch.setattr(
+        batched_muon,
+        "_batched_newton_schulz",
+        lambda *args: pytest.fail("aliased gradients reached the batched path"),
+    )
+    baseline.step()
+    opt.step()
+    torch.testing.assert_close(actual, ref, rtol=0, atol=0)
+    torch.testing.assert_close(opt.state_dict(), baseline.state_dict(), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"maximize": True},
+        {"weight_decouple": False, "weight_decay": 0.1},
+        {"maximize": True, "weight_decouple": False, "weight_decay": 0.1},
+    ],
+)
+def test_batched_gradient_mutation_matches_parent(options):
+    ref = torch.nn.Parameter(torch.randn(3, 3, generator=torch.Generator().manual_seed(13)))
+    actual = copy.deepcopy(ref)
+    baseline = Muon([{"params": [ref], "use_muon": True}], **options)
+    opt = BatchedMuon(
+        [{"params": [actual], "use_muon": True}],
+        enable_cpu_batched=True,
+        **options,
+    )
+    ref.grad = torch.randn(3, 3, generator=torch.Generator().manual_seed(17))
+    actual.grad = ref.grad.clone()
+    grad_before = actual.grad.clone()
+    grad_object = actual.grad
+
+    baseline.step()
+    opt.step()
+
+    assert actual.grad is grad_object
+    assert not torch.equal(actual.grad, grad_before)
+    torch.testing.assert_close(actual, ref, rtol=0, atol=0)
+    torch.testing.assert_close(actual.grad, ref.grad, rtol=0, atol=0)
+    torch.testing.assert_close(opt.state_dict(), baseline.state_dict(), rtol=0, atol=0)
+
+
+def test_empty_muon_group_step_matches_parent():
+    ref = [torch.nn.Parameter(torch.ones(3, 3)), torch.nn.Parameter(torch.ones(3, 3))]
+    actual = copy.deepcopy(ref)
+
+    def groups(params):
+        return [
+            {"params": [params[0]], "use_muon": True},
+            {"params": [params[1]], "use_muon": True},
+        ]
+
+    baseline = Muon(groups(ref))
+    opt = BatchedMuon(groups(actual), enable_cpu_batched=True)
+    ref[0].grad = torch.ones(3, 3)
+    actual[0].grad = ref[0].grad.clone()
+    assert opt._can_use_batched_path()
+
+    baseline.step()
+    opt.step()
+
+    assert [group["step"] for group in opt.param_groups] == [1, 1]
+    assert actual[1] not in opt.state
+    torch.testing.assert_close(actual, ref, rtol=0, atol=0)
+    torch.testing.assert_close(opt.state_dict(), baseline.state_dict(), rtol=0, atol=0)
+
+
+def test_state_dict_resume_matches_parent():
+    ref = [
+        torch.nn.Parameter(torch.randn(3, 3, generator=torch.Generator().manual_seed(19))),
+        torch.nn.Parameter(torch.randn(3, 3, generator=torch.Generator().manual_seed(23))),
+    ]
+    actual = copy.deepcopy(ref)
+    options = dict(
+        lr=0.013,
+        momentum=0.83,
+        nesterov=True,
+        maximize=True,
+        weight_decouple=False,
+        weight_decay=0.1,
+    )
+    baseline = Muon([{"params": ref, "use_muon": True}], **options)
+    opt = BatchedMuon([{"params": actual, "use_muon": True}], enable_cpu_batched=True, **options)
+
+    first_grads = [torch.randn(3, 3, generator=torch.Generator().manual_seed(29 + i)) for i in range(2)]
+    for params in (ref, actual):
+        for p, grad in zip(params, first_grads, strict=True):
+            p.grad = grad.clone()
+    baseline.step()
+    opt.step()
+
+    baseline_checkpoint = copy.deepcopy(baseline.state_dict())
+    opt_checkpoint = copy.deepcopy(opt.state_dict())
+    ref_resumed = [torch.nn.Parameter(p.detach().clone()) for p in ref]
+    actual_resumed = [torch.nn.Parameter(p.detach().clone()) for p in actual]
+    baseline_resumed = Muon([{"params": ref_resumed, "use_muon": True}], **options)
+    opt_resumed = BatchedMuon(
+        [{"params": actual_resumed, "use_muon": True}],
+        enable_cpu_batched=True,
+        **options,
+    )
+    baseline_resumed.load_state_dict(baseline_checkpoint)
+    opt_resumed.load_state_dict(opt_checkpoint)
+
+    second_grads = [torch.randn(3, 3, generator=torch.Generator().manual_seed(31 + i)) for i in range(2)]
+    for params in (ref_resumed, actual_resumed):
+        for p, grad in zip(params, second_grads, strict=True):
+            p.grad = grad.clone()
+    baseline_resumed.step()
+    opt_resumed.step()
+
+    torch.testing.assert_close(actual_resumed, ref_resumed, rtol=0, atol=0)
+    torch.testing.assert_close(opt_resumed.state_dict(), baseline_resumed.state_dict(), rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("batched", [False, True])

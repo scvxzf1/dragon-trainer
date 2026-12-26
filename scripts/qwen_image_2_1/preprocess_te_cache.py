@@ -6,7 +6,9 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
+# guard-ok: supported launcher runs this file as a module from the repository root.
 from library.preprocess.adaptive_batch import batch_size_arg
+from library.preprocess.text import caption_source_sha256
 from library.runtime.device import str_to_dtype
 from library.models.qwen_image_2_1.strategy import (
     QwenImage21TextCache,
@@ -27,6 +29,7 @@ def _pending_items(
         return items
     pending = []
     for image_path, source in items:
+        caption_sha256 = caption_source_sha256(source)
         captions = _caption_variants(
             source, variants, 0.0,
             keep_tokens=keep_tokens,
@@ -43,6 +46,7 @@ def _pending_items(
             expected_caption_tag_dropout_rate=0.0,
             expected_keep_tokens=keep_tokens,
             expected_keep_tokens_separator=keep_tokens_separator or "",
+            expected_caption_sha256=caption_sha256,
             expected_multi_source=bool(variant_layout and source.captions is not None),
         ):
             pending.append((image_path, source))

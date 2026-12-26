@@ -8,6 +8,16 @@ port(upstream): cnmlgbdrnm-prog/moss-image-lora-trainer@3c74dfb
 import math
 from dataclasses import asdict, dataclass
 
+MOSS_SIGMA_MU = -1.09
+MOSS_SIGMA_S = 0.95
+MOSS_SIGMA_CUTOFF = 0.95
+MOSS_SIGMA_UNIFORM = 0.01
+MOSS_SIGMA_MIN = 1e-6
+MOSS_CLEAN_END_MIN_SIGMA = 0.02
+MOSS_CLEAN_END_MAX_SIGMA = 0.50
+MOSS_CLEAN_END_ALPHA = 1.8
+MOSS_CLEAN_END_BETA = 1.4
+
 
 def _check_finite(name: str, value: float) -> None:
     if type(value) is int:
@@ -118,6 +128,136 @@ def clean_end_sigma_bias(
     if phase.phase in ("ramp", "detail"):
         base += min(0.08, max(-0.08, adaptive_bias))
     return config.clamp_share(base)
+
+
+def _check_batch_size(batch_size: int) -> None:
+    if type(batch_size) is not int or batch_size <= 0:
+        raise ValueError("batch_size must be a positive integer")
+
+
+def _check_share(name: str, value: float) -> None:
+    if type(value) not in (int, float) or not math.isfinite(value) or not 0 <= value <= 1:
+        raise ValueError(f"{name} must be a finite number in [0, 1]")
+
+
+def native_clean_end_share(*, include_uniform: bool = True, threshold: float = 0.5) -> float:
+    """解析计算 sigma <= ``threshold`` 的原生 clean 概率。
+
+    截断 logit-normal 的概率使用标准正态 CDF 的 ``erf`` 形式精确计算。
+    ``include_uniform`` 为真时，再按最终采样顺序叠加一次 1% 的 U(0, 1)
+    替换分支。采样器的 ``clean_end_share`` 口径是 uniform 替换前的目标，
+    因此目标为 ``target`` 时最终的阈值概率是
+    ``(1 - MOSS_SIGMA_UNIFORM) * target + MOSS_SIGMA_UNIFORM * threshold``。
+    """
+    if type(include_uniform) is not bool:
+        raise ValueError("include_uniform must be a bool")
+    _check_share("threshold", threshold)
+    if threshold == 0:
+        return 0.0
+    if threshold == 1:
+        return 1.0
+
+    logit_cutoff = math.log(MOSS_SIGMA_CUTOFF / (1.0 - MOSS_SIGMA_CUTOFF))
+    z_max = (logit_cutoff + MOSS_SIGMA_MU) / MOSS_SIGMA_S
+    cutoff_cdf = 0.5 * (1.0 + math.erf(z_max / math.sqrt(2.0)))
+    threshold_value = threshold * MOSS_SIGMA_CUTOFF
+    z_threshold = (
+        math.log(threshold_value / (1.0 - threshold_value)) + MOSS_SIGMA_MU
+    ) / MOSS_SIGMA_S
+    native = (0.5 * (1.0 + math.erf(z_threshold / math.sqrt(2.0)))) / cutoff_cdf
+    if include_uniform:
+        return (1.0 - MOSS_SIGMA_UNIFORM) * native + MOSS_SIGMA_UNIFORM * threshold
+    return native
+
+
+def sample_moss_logit_normal(batch_size, *, device="cpu", generator=None):
+    """采样截断 logit-normal sigma，返回 float32 的一维张量。
+
+    ``z`` 按 ``z <= z_max`` 截断，且
+    ``sigma = sigmoid(MOSS_SIGMA_S * z - MOSS_SIGMA_MU) / cutoff``。
+    ``MOSS_SIGMA_MU`` 为负数，故表达式中的 ``- mu`` 保持原始分布的高噪声中位数。
+    """
+    import torch
+
+    _check_batch_size(batch_size)
+    z_max = (
+        math.log(MOSS_SIGMA_CUTOFF / (1.0 - MOSS_SIGMA_CUTOFF)) + MOSS_SIGMA_MU
+    ) / MOSS_SIGMA_S
+    p_max = 0.5 * (1.0 + math.erf(z_max / math.sqrt(2.0)))
+    quantile = torch.rand(batch_size, device=device, generator=generator, dtype=torch.float32)
+    quantile = (quantile * p_max).clamp_min(torch.finfo(torch.float32).tiny)
+    z = torch.special.ndtri(quantile)
+    return torch.sigmoid(MOSS_SIGMA_S * z - MOSS_SIGMA_MU).div(MOSS_SIGMA_CUTOFF).clamp(
+        min=MOSS_SIGMA_MIN, max=1.0
+    )
+
+
+def sample_moss_clean_sigmas(batch_size, *, device="cpu", generator=None):
+    """用 Kumaraswamy(1.8, 1.4) 闭式逆 CDF 采样到 [0.02, 0.50]。"""
+    import torch
+
+    _check_batch_size(batch_size)
+    uniform = torch.rand(batch_size, device=device, generator=generator, dtype=torch.float32)
+    inner = torch.pow(
+        torch.clamp(1.0 - uniform, min=0.0), 1.0 / MOSS_CLEAN_END_BETA
+    )
+    x = torch.pow(torch.clamp(1.0 - inner, min=0.0), 1.0 / MOSS_CLEAN_END_ALPHA)
+    span = MOSS_CLEAN_END_MAX_SIGMA - MOSS_CLEAN_END_MIN_SIGMA
+    return MOSS_CLEAN_END_MIN_SIGMA + span * x
+
+
+def sample_clean_end_sigmas(
+    batch_size,
+    *,
+    device="cpu",
+    generator=None,
+    clean_end_share=None,
+    return_mixture_mask=False,
+):
+    """采样截断 logit-normal、clean 混合与外层 1% uniform。
+
+    ``clean_end_share`` 表示 uniform 替换前，截断 logit-normal 与
+    Kumaraswamy clean-end 分量混合后的 ``P(sigma <= 0.5)`` 目标。其大于
+    纯截断 logit-normal 的解析占比时，clean 分量概率为
+    ``(clean_end_share - pure_native) / (1 - pure_native)``。随后只执行一次
+    1% 的 U(0, 1) 替换，所以最终实测占比按
+    ``(1 - 0.01) * clean_end_share + 0.01 * 0.5`` 对齐。
+
+    当 ``clean_end_share`` 为 None 时，随机数严格按
+    ``[quantile, uniform_mask, uniform]`` 抽取。返回的 ``is_mixture`` 已清除
+    被外层 uniform 覆盖的样本，可直接传给 AdaptiveSigmaController.observe。
+    """
+    import torch
+
+    _check_batch_size(batch_size)
+    if clean_end_share is not None:
+        _check_share("clean_end_share", clean_end_share)
+    if type(return_mixture_mask) is not bool:
+        raise ValueError("return_mixture_mask must be a bool")
+
+    sigmas = sample_moss_logit_normal(batch_size, device=device, generator=generator)
+    mixture_mask = torch.zeros(batch_size, device=device, dtype=torch.bool)
+    pure_native = native_clean_end_share(include_uniform=False)
+    if clean_end_share is not None and clean_end_share > pure_native:
+        q = (clean_end_share - pure_native) / (1.0 - pure_native)
+        q = min(1.0, max(0.0, q))
+        clean = sample_moss_clean_sigmas(batch_size, device=device, generator=generator)
+        mixture_mask = (
+            torch.rand(batch_size, device=device, generator=generator, dtype=torch.float32) < q
+        )
+        sigmas = torch.where(mixture_mask, clean, sigmas)
+
+    uniform_mask = (
+        torch.rand(batch_size, device=device, generator=generator, dtype=torch.float32)
+        < MOSS_SIGMA_UNIFORM
+    )
+    uniform = torch.rand(batch_size, device=device, generator=generator, dtype=torch.float32)
+    result = torch.where(uniform_mask, uniform, sigmas).clamp(
+        min=MOSS_SIGMA_MIN, max=1.0
+    )
+    if return_mixture_mask:
+        return result, mixture_mask & ~uniform_mask
+    return result
 
 
 @dataclass

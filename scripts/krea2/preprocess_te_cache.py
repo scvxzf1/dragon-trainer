@@ -26,10 +26,11 @@ from pathlib import Path
 import torch
 from PIL import Image
 
+# guard-ok: supported launcher runs this file as a module from the repository root.
 from library.log import setup_logging
 from library.preprocess._dataset import walk_images
 from library.preprocess.captions import CaptionSource, read_caption_source
-from library.preprocess.text import generate_caption_variants
+from library.preprocess.text import caption_source_sha256, generate_caption_variants
 from library.preprocess.adaptive_batch import batch_size_arg, iter_batches
 
 setup_logging()
@@ -47,6 +48,7 @@ class _CacheInfo:
     caption_dropout_rate: float
     absolute_path: str
     text_encoder_outputs_npz: str
+    caption_sha256: str = ""
     text_encoder_outputs: object = None
     keep_tokens: int = 0
     keep_tokens_separator: str = ""
@@ -135,6 +137,7 @@ def _cache_items(
                              if batch_size == "auto" else batch_size):
         infos: list[_CacheInfo] = []
         for image_path, source in batch:
+            caption_sha256 = caption_source_sha256(source)
             variants = _caption_variants(
                 source,
                 caption_shuffle_variants,
@@ -155,6 +158,7 @@ def _cache_items(
                 expected_caption_tag_dropout_rate=caption_tag_dropout_rate,
                 expected_keep_tokens=keep_tokens,
                 expected_keep_tokens_separator=keep_tokens_separator,
+                expected_caption_sha256=caption_sha256,
                 expected_multi_source=bool(
                     use_variant_layout and source.captions is not None
                 ),
@@ -176,6 +180,7 @@ def _cache_items(
                     caption_dropout_rate=0.0,
                     absolute_path=str(image_path),
                     text_encoder_outputs_npz=cache_path,
+                    caption_sha256=caption_sha256,
                 )
             )
         if not infos:
