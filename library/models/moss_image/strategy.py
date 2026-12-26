@@ -6,6 +6,7 @@ import torch
 from safetensors import SafetensorError, safe_open
 from safetensors.torch import save_file
 
+from library import cache_identity as _identity
 from library.io.cache import resolve_cache_path
 from library.strategies.latent_cache import FamilyLatentCacheStrategy
 from library.strategies.text import TextEncoderOutputsCachingStrategy
@@ -28,13 +29,15 @@ class MossImageTextCache(VariantSafetensorsTextCacheStrategy, TextEncoderOutputs
 
     def __init__(self, cache_to_disk, batch_size, skip_disk_cache_validity_check,
                  *, quantization="nf4", max_text_tokens=MOSS_MAX_LENGTH,
-                 use_shuffled_caption_variants=False, encoder_path=None):
+                 use_shuffled_caption_variants=False, encoder_path=None,
+                 require_cache_identity=False):
         if batch_size == "auto":
             batch_size = 1  # Qwen GDN always executes one unpadded caption at a time.
         super().__init__(cache_to_disk, batch_size, skip_disk_cache_validity_check)
         self.use_shuffled_caption_variants = use_shuffled_caption_variants
         self.quantization = effective_quantization(encoder_path, quantization)
         self.max_text_tokens = resolve_text_token_cap(max_text_tokens)
+        self.require_cache_identity = bool(require_cache_identity)
 
     @property
     def preprocess_batch_size(self):
@@ -129,16 +132,27 @@ class MossImageTextCache(VariantSafetensorsTextCacheStrategy, TextEncoderOutputs
         )
 
     def is_disk_cached_outputs_expected(
-        self, npz_path, expected_keep_tokens_separator=None, **kwargs
+        self, npz_path, expected_keep_tokens_separator=None,
+        expected_caption_sha256=None, **kwargs
     ):
         if not self.cache_to_disk or not Path(npz_path).is_file():
             return False
+        expected_sha = str(expected_caption_sha256 or "").strip()
         try:
             with safe_open(npz_path, framework="pt") as handle:
                 self._validate(handle, npz_path, require_variants=self.use_shuffled_caption_variants)
                 if not self._variants_match(handle, kwargs):
                     return False
                 metadata = handle.metadata() or {}
+                if expected_sha:
+                    cached_sha = str(metadata.get("caption_sha256") or "").strip()
+                    if cached_sha:
+                        if cached_sha != expected_sha:
+                            return False
+                    elif self.require_cache_identity:
+                        return False
+                    else:
+                        _identity.warn_legacy("text encoder", npz_path)
                 if expected_keep_tokens_separator is not None:
                     expected = str(expected_keep_tokens_separator or "").strip()
                     if expected or "caption_keep_tokens_separator" in metadata:
@@ -207,6 +221,9 @@ class MossImageTextCache(VariantSafetensorsTextCacheStrategy, TextEncoderOutputs
                     metadata["caption_keep_tokens_separator"] = str(
                         getattr(info, "keep_tokens_separator", "") or ""
                     ).strip()
+                caption_sha256 = str(getattr(info, "caption_sha256", "") or "").strip()
+                if caption_sha256:
+                    metadata["caption_sha256"] = caption_sha256
                 save_file(tensors, str(path), metadata=metadata)
             else:
                 if use_variants:

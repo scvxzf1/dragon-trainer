@@ -273,6 +273,69 @@ def test_text_cache_tracks_keep_tokens_separator(tmp_path):
         assert handle.metadata()["caption_keep_tokens_separator"] == "|||"
 
 
+def test_text_cache_tracks_and_enforces_caption_sha256(tmp_path):
+    from library import cache_identity
+
+    cache_identity.reset_warnings()
+    strategy = MossImageTextCache(True, 1, False, quantization="nf4")
+    strict_strategy = MossImageTextCache(
+        True, 1, False, quantization="nf4", require_cache_identity=True
+    )
+    stamped_path = tmp_path / "stamped.safetensors"
+    legacy_path = tmp_path / "legacy.safetensors"
+
+    class Tokenizer:
+        def tokenize(self, captions):
+            return captions
+
+    class Encoder:
+        def encode_tokens(self, _tokenize_strategy, _models, tokens):
+            return ([torch.ones(2, 4096, dtype=torch.bfloat16) for _ in tokens],
+                    [torch.ones(2, dtype=torch.bool) for _ in tokens])
+
+    stamped_info = SimpleNamespace(
+        caption="1girl, solo",
+        text_encoder_outputs_npz=str(stamped_path),
+        caption_dropout_rate=0,
+        cache_caption_variants=False,
+        caption_variants=[],
+        caption_tag_dropout_rate=0,
+        caption_sha256="sha-v1",
+    )
+    legacy_info = SimpleNamespace(
+        caption="1girl, solo",
+        text_encoder_outputs_npz=str(legacy_path),
+        caption_dropout_rate=0,
+        cache_caption_variants=False,
+        caption_variants=[],
+        caption_tag_dropout_rate=0,
+    )
+    strategy.cache_batch_outputs(
+        Tokenizer(), [SimpleNamespace(quantization="nf4")], Encoder(), [stamped_info, legacy_info]
+    )
+    with safe_open(stamped_path, framework="pt") as handle:
+        assert handle.metadata()["caption_sha256"] == "sha-v1"
+    with safe_open(legacy_path, framework="pt") as handle:
+        assert "caption_sha256" not in (handle.metadata() or {})
+
+    assert strategy.is_disk_cached_outputs_expected(
+        stamped_path, expected_caption_sha256="sha-v1"
+    )
+    assert not strategy.is_disk_cached_outputs_expected(
+        stamped_path, expected_caption_sha256="sha-v2"
+    )
+    assert not strict_strategy.is_disk_cached_outputs_expected(
+        stamped_path, expected_caption_sha256="sha-v2"
+    )
+    assert strategy.is_disk_cached_outputs_expected(
+        legacy_path, expected_caption_sha256="sha-v1"
+    )
+    assert not strict_strategy.is_disk_cached_outputs_expected(
+        legacy_path, expected_caption_sha256="sha-v1"
+    )
+    cache_identity.reset_warnings()
+
+
 def test_text_runtime_rejects_fp16_and_cpu_nf4_before_loading(tmp_path):
     from library.models.moss_image.text_encoder_runtime import MossTextEncoderRuntime
     (tmp_path / "config.json").write_text("{}")
