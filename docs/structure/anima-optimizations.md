@@ -80,15 +80,7 @@ Bf16 has 8 mantissa bits. That's fine for *storing* weights and activations, but
 
 ### 2.1 LoRA bottleneck matmuls
 
-`networks/lora_modules/custom_autograd.py` (`lora_down_project`) and `networks/lora_modules/base.py`. Modules store weights in bf16 (or fp32 master when `lora_fp32_compute` is active) and run critical bottleneck reductions in fp32 while saving compact bf16 inputs on the autograd tape:
-
-```python
-lx = lora_down_project(x, self.lora_down.weight, inv_scale)    # fp32 matmul, saves bf16 x
-...
-return org_forwarded + (lx * self.multiplier * scale).to(org_forwarded.dtype)
-```
-
-The down-proj sums across up to $d_\text{in} = 8192$ (e.g. `mlp.layer2`). That's ~13 mantissa bits of noise floor — the LoRA delta is small by construction, so noise of that magnitude would swamp the signal. Fp32 accumulation adds an ignorable amount of compute (LoRA is ~0.1% of params) and rescues the gradient signal.
+`BaseLoRAModule._rank_compute_dtype` (`networks/lora_modules/base.py`) selects the working dtype for plain LoRA. During training it promotes FP16 base outputs to FP32 for the rank computation when `fp32_compute` is enabled. The plain Linear path uses `LoRAModule._down` with weights cast to the working dtype. Variants using `lora_down_project` (`networks/lora_modules/custom_autograd.py`) can keep compact inputs for backward while running the projection in FP32.
 
 ### 2.2 RMSNorm
 
@@ -107,11 +99,7 @@ $\text{mean}(x^2)$ at `D = 2048` is another long reduction — bf16 can over/und
 
 ### 2.3 Loss & sigma weighting
 
-In `library/training/` and `library/anima/training.py`, $\sigma$ weighting is computed in fp32 (`weighting = (sigmas**-2.0).float()` in `library/runtime/noise.py`) and guidance deltas for CFG are upcast before subtraction. Both are low-volume pointwise ops where fp32 is free.
-
-### The rule
-
-Upcast to fp32 **exactly at reductions** — the dot products inside LoRA, the sum-of-squares inside RMSNorm. Leave bf16 everywhere else so HBM bandwidth stays halved.
+`library/training/flow_step.py::compute_flow_loss_weighting` casts sigmas to FP32 and rejects non-finite values. The `sigma_sqrt` branch computes $\min(100,\max(\sigma,0.1)^{-2})$, bounding the loss weight even at zero noise.
 
 ---
 
@@ -129,7 +117,7 @@ A naive implementation lets this shape propagate through the DiT. Every distinct
 
 ### The fix: collapse to a few exact token counts, run them natively
 
-`CONSTANT_TOKEN_BUCKETS` (`library/datasets/buckets.py`) is **two token-count families — 4032 (= 63·64) and 4200 (= 60·70)**. Every bucket resolution *exactly* fills its family's count, so there is **zero intra-bucket padding by construction**. Native shapes are the only mode: every forward runs at its real token count, so dynamo guards only on the token count — and the whole table collapses to **two** distinct counts → two compiled block graphs.
+`CONSTANT_TOKEN_BUCKETS` (`library/datasets/buckets.py`) is **two token-count families — 4032 (= 63·64) and 4200 (= 60·70)**. Every bucket resolution *exactly* fills its family's count, so there is **zero intra-bucket padding by construction**. The two sequence lengths can share a compiled graph under union dynamic-seq.
 
 When `compile_blocks` is active, `library/anima/models.py`'s forward flattens `(B, T, H, W, D)` into a *fake-5D* `(B, 1, seq_len, 1, D)` tensor the block code already knows how to consume:
 
@@ -141,7 +129,7 @@ x = x.flatten(1, 3)              # (B, seq_len, D)
 x = x.unsqueeze(1).unsqueeze(3)  # (B, 1, seq_len, 1, D)
 ```
 
-The fake-5D reshape is what makes the block stack key on token count alone rather than guarding `H` and `W` separately (which would recompile *per resolution*, 24 graphs instead of 2):
+Flattening lets the block stack specialize on sequence length while sharing the same layout across aspect ratios.
 
 > The fake-5D shape `(B, 1, seq_len, 1, D)` is compatible with existing Block code because `rearrange("b t h w d -> b (t h w) d")` with `t=1, w=1` produces the same flat sequential order as the original.
 
@@ -156,7 +144,7 @@ The original design did exactly that — pad every bucket up to a single static 
 
 ### Cross-attention side: full-length KV
 
-Cross-attention KV length (the text sequence) is fixed: the text encoder output is zero-padded to 512 tokens, so the cross-attn path is already shape-stable with no trimming needed. The padding tail acts as attention sinks, which the pretrained model expects.
+Anima keeps the full max-padded text sequence for cross-attention. The padding positions act as attention sinks, so trimming or masking the tail changes the softmax normalization.
 
 There used to be a flash4-only **bucketed KV trim** here — sequences trimmed to one of `(128, 192, 256, 512)` (`_KV_BUCKETS`) with a sigmoid-based **LSE correction** in `networks/attention_dispatch.py` (via `crossattn_full_len`) re-adding the lost zero-key sinks. That path was bundled with FA4 and removed with it (2026-05-20) — `_KV_BUCKETS`, `crossattn_full_len`, the `trim_crossattn_kv` flag, and the trim block are all gone. Cross-attention now always runs full 512-length KV under FA2. See `docs/optimizations/fa4.md` for the postmortem.
 
@@ -166,17 +154,7 @@ There used to be a flash4-only **bucketed KV trim** here — sequences trimmed t
 
 `configs/base.toml` sets both `torch_compile = true` and **`compile_dynamic_seq = true`** by default. `Anima.compile_blocks` (`library/anima/models.py`) compiles each resident block's `_forward` individually:
 
-```python
-def compile_blocks(self, backend="inductor", ..., dynamic_seq=False, ...):
-    for block in target_blocks:
-        compiled = torch.compile(block._forward, backend=backend, mode=mode, dynamic=False)
-        if dynamic_seq:
-            block._forward = _make_dynamic_seq_wrapper(compiled, seq_range=...)
-        else:
-            block._forward = compiled
-```
-
-Notice how **union dynamic-seq** (`compile_dynamic_seq = true`, Anima's production default) works: `torch.compile(..., dynamic=False)` is still passed on the inner `_forward` so non-sequence axes stay static, while an eager outer wrapper calls `torch._dynamo.mark_dynamic` on **only** the native-flattened sequence axis (`dim=2` of `(B, 1, seq_len, 1, D)`) over the union `[min_seq, max_seq]` range. Because that wrapper sits *inside* the checkpointing boundary, the dynamic-sequence marks are re-applied during backward recompute as well as forward, letting one compiled block graph serve the entire bucket union instead of recompiling per token-count family. (Setting `compile_dynamic_seq = false` falls back to static per-token-family graphs; when `blocks_to_swap > 0`, `compile_block_scope = "resident"` compiles only the GPU-resident head blocks by default so swapped tail blocks do not trigger device-guard recompiles.)
+`_make_dynamic_seq_forward` wraps the compiled `_forward` inside the checkpoint boundary, so it reapplies sequence marks on backward recomputation. The union path uses `torch._dynamo.maybe_mark_dynamic` when available and falls back to `mark_dynamic`. Explicit bands use bounded `mark_dynamic`. Only the sequence axis (dimension 2 of `(B, 1, seq_len, 1, D)`) varies. The inner compile keeps `dynamic=False`. With block swapping, the default `resident` scope limits compilation to the resident blocks.
 
 Why `_forward` and not `forward`:
 

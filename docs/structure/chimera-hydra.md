@@ -3,93 +3,51 @@
 状态：实验
 适用版本：当前 main；可运行边界以 `tasks.py --help` 和实时源码为准
 
-A re-parameterization of HydraLoRA's expert pool. Each adapted `Linear` keeps the **shared `lora_down` + stacked `lora_up`** layout from `hydralora.md`, but the $E$ experts are split into two **disjoint pools** routed by two **structurally different routers**:
+Each adapted `Linear` has two expert pools. Each pool has its own down projection, diagonal scale and stack of up projections.
 
 | Pool          | Size      | Router          | Router input            | What it sees       |
 | ------------- | --------- | --------------- | ----------------------- | ------------------ |
-| **Content**   | $K_c$     | per-Linear      | RMS-pooled rank-$r$ `lx` | sample/content axis |
+| **Content**   | $K_c$     | network-level or per-Linear | pooled text conditioning or the pooled content projection | sample/content axis |
 | **Frequency** | $K_f$     | network-level   | FEI of $z_t$ (+σ-features, optional) | noise-level axis |
 
-The two pools' outputs are **added**. No multiplicative gate, no σ-band overlap mask, no curriculum. Specialization is enforced by **router-input separation**: the content router cannot see noise level, the freq router cannot see pooled text features, so each pool's experts can only differentiate along its own axis.
-
-Recap from `hydralora.md`: a HydraLoRA module replaces a single $B$ with $E$ stacked heads + a layer-local router that emits a per-sample softmax over them. ChimeraHydra keeps the exact same einsum kernel but constructs the gate from **two disjoint sources** stitched together: `gate = cat([π_c, π_f], dim=-1)`. The forward pass is mathematically identical to single-pool routing with a partitioned $E = K_c + K_f$ gate vector.
-
-> Currently experimental — see **[../experimental/chimera-hydra.md](../experimental/chimera-hydra.md)** for the
-> user-facing entry points (`python tasks.py exp-chimera`,
-> `python tasks.py lora-gui chimera_hydra`; compatibility aliases `make exp-chimera`, `make lora-gui GUI_PRESETS=chimera_hydra`). The earlier proposal trail is
-> archived or missing; this structural walkthrough is the current technical
-> reference.
+The two routers produce separate distributions. The module adds the pools’ output deltas. See the [ChimeraHydra experiment](../experimental/chimera-hydra.md) for training entry points and presets.
 
 ---
 
 ## 1. Why two pools
 
-A single HydraLoRA router has to do two jobs at once. Anima's denoising flow has two roughly orthogonal sources of variance: **content** (which style / artist / subject the sample is from) and **noise level** ($\sigma_t$, which controls whether the model is doing coarse layout at high $\sigma$ or texture refinement at low $\sigma$). Plain HydraLoRA's router reads only the pooled rank-$r$ activation; it can pick up content-axis signal but has no direct view of $\sigma$. The σ-router variant (`router_source = "sigma"`) and FEI-on-Hydra variant (`router_source = "fei"`) replace the input axis but pay the symmetric price — they lose content-axis signal.
-
-A single router can't do both because **its input is one tensor**. The router weight is rank-$E$; if the input is content-only, the output is content-conditioned; if the input is FEI, the output is σ-conditioned. There is no middle ground where one $E$-way softmax learns both axes — that would require the experts themselves to be 2D-indexed, which is exactly the staged-2D design ChimeraHydra supersedes (multiplicative gate $g_c \odot g_t$ with phased training; see proposal §"Supersedes").
-
-ChimeraHydra's structural answer: **two routers, one pool each, additive composition**. The content router specializes the first $K_c$ experts along the sample axis. The freq router specializes the next $K_f$ experts along the noise axis. The two pools sum their contributions, so a single forward pass produces an effective delta with both kinds of conditioning folded in.
+A shared-A HydraLoRA module mixes expert heads over a single bottleneck. ChimeraHydra gives content and frequency separate rank-$r$ projections and normalizes each pool's gates independently. The pools can then respond to different signals without competing for the same softmax mass.
 
 ---
 
 ## 2. The math
 
-Per adapted Linear, ChimeraHydra stores the same Cayley-parameterized OrthoHydra state (`ortholora.md` §2 + `hydralora.md` §5.2) over $E = K_c + K_f$ experts:
+For pool $p\in\{c,f\}$, the effective down projection and expert heads in `ChimeraHydraLoRAModule.forward` (`networks/lora_modules/chimera.py`) are
 
-| Component                                | Shape                          | Trainable | Role                                    |
-| ---------------------------------------- | ------------------------------ | --------- | --------------------------------------- |
-| `Q_basis` (frozen SVD)                   | $(r,\, d_\text{in})$           | buffer    | Shared down basis                       |
-| `P_bases` (frozen SVD, partitioned)      | $(E,\, d_\text{out},\, r)$      | buffer    | Per-expert disjoint up basis slices     |
-| `S_q`                                    | $(r,\, r)$                     | yes       | Down-side Cayley seed                   |
-| `S_p`                                    | $(E,\, r,\, r)$                | yes       | Per-expert up-side Cayley seeds         |
-| `lambda_layer`                           | $(1,\, r)$                     | yes       | Diagonal scale, zero-init               |
-| `router.weight` (content)                | $(K_c,\, r)$                   | yes       | Layer-local gate logits                 |
-| `router.bias`                            | $(K_c,)$                       | yes       | Zero-init                               |
-| `_freq_routing_weights` (buffer)         | $(B,\, K_f)$                   | no        | Slot for FreqRouter broadcast           |
+$$
+A_p = \operatorname{Cayley}(S_{q,p}) Q_p,\qquad
+B_{p,k} = P_{p,k}\operatorname{Cayley}(S_{p,k}).
+$$
 
-The forward (`networks/lora_modules/chimera.py:155–232`, simplified) splits cleanly into a Cayley solve, a router stage, and a two-pool einsum-fold:
+The standard initialization uses separate slices of the frozen weight's right singular vectors for `Q_basis_c` and `Q_basis_f`. Each expert gets its own left-basis slice. Narrow layers can fall back to a shared initial down basis, with separate trainable rotations.
 
-```python
-# Effective bases (Cayley rotation of frozen SVD slices)
-R_q, R_p = cayley_batched(S_q, S_p)               # (r,r) + (E,r,r)
-Q_eff    = R_q @ Q_basis                          # (r, d_in)
-P_eff    = P_bases @ R_p                          # (E, d_out, r)
+For a single input column $x$, omitting dropout and the common multiplier, the two contributions are
 
-# Down projection
-lx       = F.linear(x, Q_eff)                     # (B, L, r)
+$$
+\Delta y = \bar B_c (\lambda_c \odot A_c x \odot m_t)
+         + \bar B_f (\lambda_f \odot A_f x),\qquad
+\bar B_p = \sum_{k=1}^{K_p} g_{p,k} B_{p,k}.
+$$
 
-# Gate construction: two routers, disjoint outputs
-pi_c     = softmax(content_router(rms_pool(lx)))  # (B, K_c)   — per-Linear
-pi_f     = _freq_routing_weights                  # (B, K_f)   — network broadcast
-gate     = cat([pi_c, pi_f], dim=-1)              # (B, E)
-
-# T-LoRA: mask content branch only, leave freq branch full rank
-P_eff_c, P_eff_f = P_eff[:K_c], P_eff[K_c:]
-P_combined_c = einsum("bc,cor->bor", gate[..., :K_c], P_eff_c) * mask_t   # (B, d_out, r)
-P_combined_f = einsum("bf,for->bor", gate[..., K_c:], P_eff_f)            # (B, d_out, r)
-
-# Single bmm over the additive P_combined
-P_combined = P_combined_c + P_combined_f
-out        = bmm(lx * lambda_layer, P_combined.transpose(1, 2))           # (B, L, d_out)
-
-return org_forward(x) + out * multiplier * scale
-```
-
-Three properties to keep in mind:
-
-- **Disjoint by index.** The first $K_c$ slices of `P_bases` belong to the content pool; the next $K_f$ to the freq pool. OrthoHydra's existing partitioning logic (`ortho.py:137–404`) at `num_experts = E` already produces this layout — chimera just relabels the first $K_c$ as content and the rest as freq.
-- **Two folds, one bmm.** The two pools' P_combined tensors are added before the final `bmm`. T-LoRA's content-only mask is folded into `P_combined_c` on the rank axis (broadcast `(1, 1, r)` over `(B, d_out, r)`) so the freq branch keeps full rank without a separate kernel. One bmm per Linear regardless of mask state — shape-static under `torch.compile`.
-- **Math-identical to single-pool HydraLoRA.** If you handed the same `cat([π_c, π_f])` gate to plain HydraLoRA at $E = K_c + K_f$, you'd get the same output. The chimera-specific bit is *where the gate halves come from*, not how the kernel consumes them.
+Here $m_t$ is the content rank mask. Each $g_p$ is the pool's softmax vector, shifted by $-1/K_p$ in centered-gate mode. The latter can start with nonzero diagonal scales while uniform gates still give zero delta.
 
 ---
 
 ## 3. The two routers
 
-### 3.1 Content router (per-Linear)
+### 3.1 Content router
 
-A small `Linear(r → K_c)` per adapted module, identical in shape and policy to HydraLoRA's layer-local router but **narrowed to $K_c$ outputs**. Input is RMS-pooled rank-$r$ post-`lora_down` activation — the same hot-path policy `hydralora.md` §3 justifies (sample-level content survives the 4096-token sequence; rank-$r$ space has no large outliers; softmax stable in bf16). Weight initialized at `std=0.01` so starting gates are near-uniform; bias zero-init.
-
-The content router **only ever sees pooled $lx$**. σ and FEI never reach it — those features are owned by the FreqRouter exclusively. This is the structural specialization guarantee: the content router has no axis on which to express noise-conditioning even if the optimizer wanted it to.
+In the network-level path, `apply_router_conditioning` calls `set_content` with `crossattn_emb`. A shared router reads pooled text conditioning and broadcasts its gates through `_content_routing_weights`. Both the method and GUI presets use this path. The layer-local alternative calls `_compute_content_gate` on the unmasked content projection $A_c x$.
 
 ### 3.2 FreqRouter (network-level)
 
@@ -100,58 +58,32 @@ $$
 F_\text{in}\ =\ \text{fei\_feature\_dim} + \text{sigma\_feature\_dim}
 $$
 
-Defaults: `fei_feature_dim = 2` (the 2-band DoG simplex `e_low, e_high` from `library/runtime/fei.py`), `sigma_feature_dim = 16` in the GUI variant but **`sigma_feature_dim = 0` in the canonical bench config** (`configs/methods/chimera.toml`). At the current bench setting the FreqRouter input is therefore **FEI-only** (2-dim) — the sinusoidal-σ slice is wired through `set_fei` but disabled. The σ axis is reachable for the FreqRouter through FEI (which is itself a function of $z_t$ that varies strongly with $\sigma$), so dropping the explicit sinusoidal-σ slice doesn't sever the freq router from noise level, it just removes the redundant direct view.
-
-Output Linear init: `N(0, std=0.1)` — **non-zero is load-bearing**. A zero-init FreqRouter would be a fixed point of the additive composition: uniform $\pi_f$ ⇒ symmetric expert gradients ⇒ the router weights never escape zero. The chimera proposal mandates non-zero output init for exactly this reason (`chimera.py::FreqRouter` class docstring). Unlike `GlobalRouter` for FeRA (which zero-inits to guarantee $\Delta W = 0$ at step 0), the chimera freq pool starts near-uniform but *not at* uniform so FEI variation across the batch immediately writes gradient into the router.
-
-Per step the FreqRouter is fired once by `LoRANetwork.set_fei` (`networks/lora_anima/network.py:1248–1362`) and the resulting `(B, K_f)` tensor is **slot-assigned** into every chimera module's `_freq_routing_weights` buffer. The slot assignment preserves grad_fn so `∂L_denoise/∂π_f` flows back through the buffer to the FreqRouter's parameters — same contract as `GlobalRouter` for FeRA (eq. 6–7, 11 in the FeRA paper).
-
-### 3.3 Why the σ slice is currently off
-
-The bench-line ChimeraHydra entry runs with `sigma_feature_dim = 0`. The proposal's "F ≈ 32" target includes the 16-dim sinusoidal slice, but the bench config disables it to start from the smaller FEI-only input and bring the σ channel back if FEI alone is too narrow a signal for $K_f$-way differentiation. As of writing, no run has demonstrated the FreqRouter is starved without the σ slice — when it does, the toggle to add it back is a single config edit. The code path is exercised every step regardless (see `network.py:1352` — `_sigma_sinusoidal_features(sigma, 0)` returns an empty tensor of shape `(B, 0)` and the cat with FEI produces a `(B, 2)` input).
+Both presets include sinusoidal $\sigma$ features. `LoRANetwork.set_fei` delegates to `networks/lora_anima/routing_state.py::set_fei`, which concatenates them with FEI from the noisy latent and runs the shared frequency router. `set_freq_routing_weights` assigns the resulting $(B,K_f)$ tensor by reference, keeping the gradient path to the router.
 
 ---
 
 ## 4. T-LoRA per-branch composition
 
-When `use_timestep_mask = true` (the default), the rank mask $\text{mask}_t(\sigma)$ from `timestep-mask.md` is applied **to the content branch only**. The freq branch retains full rank at every $t$:
-
-$$
-\text{content}\ :\quad P_\text{combined}^{(c)}\ \cdot\ \text{mask}_t\quad\text{(broadcast over rank axis)}\\[2pt]
-\text{freq}\ \ \ \ \ :\quad P_\text{combined}^{(f)}\quad\text{(unmasked)}
-$$
-
-The proposal's argument: T-LoRA mitigates high-$\sigma$ memorization of layout/identity, which is exactly the content branch's risk surface. The freq branch *wants* high rank at high $\sigma$ to learn coarse-stage features. Per-branch masking is the structural composition that falls out for free because the pools are physically separate.
-
-Implementation note: the mask is folded into `P_combined_c` on the rank axis (`P_combined_c = einsum(...) * mask_t.view(1, 1, -1)`) rather than masking `lx` before the einsum. This lets the two pools' `P_combined` tensors be added before a single `bmm`, saving a kernel launch and an `(B, L, r)` saved-for-backward activation. `_timestep_mask` is always-a-tensor (`base.py`), so the path stays shape-static under `torch.compile` even at the T-LoRA flip points.
+During training, the [timestep mask](timestep-mask.md) multiplies `lx_c` after `lambda_c` scaling, before dropout and the up projection. The frequency bottleneck `lx_f` has its own `lambda_f` and keeps all ranks available at every timestep.
 
 ---
 
 ## 5. Per-pool balance loss
 
-Without pressure, training can collapse one pool entirely while the other concentrates — the standard MoE collapse failure, with a chimera-specific risk that **one pool's collapse is a local minimum for the other's balance**: if the freq pool flattens to uniform, the additive composition reduces to a single-router OrthoHydra, and the content pool will trivially satisfy any single-pool balance constraint.
-
-The fix is **per-pool balance loss**:
+The two distributions can collapse independently. Each pool gets a Switch Transformer balance term.
 
 $$
-\mathcal{L}_\text{balance}\ =\ w_c \cdot K_c \cdot \sum_{i=1}^{K_c} f_i^{(c)}\, \bar{g}_i^{(c)}\ +\ w_f \cdot K_f \cdot \sum_{j=1}^{K_f} f_j^{(f)}\, \bar{g}_j^{(f)}
+\mathcal{L}_\text{balance} = w_\text{outer}\, w_c\, \overline{L_c} + w_f\, \overline{L_f},\qquad
+L_p = K_p \sum_{i=1}^{K_p} f_i^{(p)}\,\bar g_i^{(p)}
 $$
 
-Each pool gets its own Switch-Transformer-style coefficient. The accumulator (`networks/lora_anima/router_stats.py`) splits each module's cached `_last_gate` at index $K_c$ and runs the two halves through independent balance terms. Canonical reference defaults: `balance_w_content = 2e-7` (within the OrthoHydra safe ceiling below router saturation), `balance_w_freq = 0` (at $K_f = 2$ the binary freq gate has minimal symmetry to break; raise toward `1e-6` if $K_f \ge 3$ or freq gates stay uniform). The outer `balance_loss_weight` multiplier stays at `1.0` so the per-pool weights are the only effective scalars.
-
-A single combined balance term would not work: the optimizer could trivially satisfy it by flattening one pool to uniform (which makes that pool's contribution to the term vanish) while the other concentrates. Two independent terms force pressure on both axes simultaneously.
+`networks/lora_anima/router_stats.py::get_chimera_balance_loss` splits the cached `_last_gate` at the content pool boundary. Each term uses the dominant-expert fractions and mean probabilities, then averages over contributing modules. The outer balance multiplier applies to the content term only.
 
 ---
 
 ## 6. Cold-start risk and diagnostics
 
-Two random-init routers ⇒ risk one settles into a usable distribution while the other oscillates near uniform and never wakes up. Three structural mitigations:
-
-1. **Per-pool balance loss** (§5).
-2. **Non-zero FreqRouter init** (§3.2): `freq_router_init_std = 0.1`. Output near-uniform but not at uniform ⇒ FEI variation across the batch immediately differentiates.
-3. **Forced FEI-pipeline activation**: `cfg.use_chimera_hydra = True` sets `use_fei_router = True` in `LoRANetwork.__init__` regardless of `cfg.router_source`, so `apply_router_conditioning` fires `set_sigma → set_fei` every step. Without this, an off-by-default FEI pipeline would never propagate to the FreqRouter.
-
-The live diagnostic is per-pool normalized gate entropy in the first 1k steps. The chimera-aware path runs through `get_chimera_router_stats` (separate from the standard `get_router_stats` because per-pool entropy normalizes by `log(K_pool)`, not `log(E)`). Freq-pool entropy persistently $> 0.998$ after warmup ⇒ the FreqRouter has no signal the content router didn't already capture via $lx$-σ correlation — the "freq pool redundant" failure mode the proposal's `C-fei` falsification cell is designed to catch.
+`get_chimera_router_stats` tracks each pool's gate entropy normalized by the logarithm of its own expert count. Comparing the two values can reveal a router that stays near uniform while the other specializes.
 
 ---
 
@@ -163,9 +95,7 @@ Saving distills each pool's Cayley factors into separate projections. At load ti
 
 ## 8. Compile friendliness
 
-Two einsum folds + a single `bmm` per Linear. T-LoRA's mask is folded into `P_combined_c` rather than masking `lx`, so both pools share the same `(B, L, r) @ (B, r, d_out)` `bmm` regardless of mask state. The freq routing buffer is shape-`(B, K_f)`, slot-assigned per step (not in-place copied) — the pointer identity changes but the shape doesn't, so dynamo doesn't recompile. Standard chimera training runs at the same compile budget as OrthoHydra at `num_experts = E`.
-
-`set_fei` fires the FreqRouter **with grad** (not inside `torch.no_grad`) so the autograd path `L_denoise → out_f → π_f → FreqRouter.params` reaches the router parameters through the slot-assigned `_freq_routing_weights` buffer. This matches the FeRA `GlobalRouter` gradient-flow contract.
+The training forward concatenates the two down matrices along the rank axis for a single projection, then splits the result into `lx_c` and `lx_f`. After scaling and masking, it concatenates the two activations to $(B,L,2r)$ and the two expert-weighted up matrices to $(B,d_\text{out},2r)$. A single `torch.bmm` evaluates the sum in section 2.
 
 ---
 
@@ -176,7 +106,7 @@ Two einsum folds + a single `bmm` per Linear. T-LoRA's mask is folded into `P_co
 | **T-LoRA**              | Per-branch — mask on content, full rank on freq. Built-in (§4).                                                |
 | **OrthoLoRA**           | `use_ortho = true` is the chimera default. Both pools share the Cayley parameterization on the OrthoHydra basis. |
 | **ReFT**                | Designed against shared-A / plain-LoRA layouts. Verify on small bench before stacking.                          |
-| **Spectrum**            | Cached steps skip transformer blocks → the FreqRouter doesn't fire on those steps. Same caveat as FeRA.        |
+| **Spectrum**            | Cached steps can skip the transformer blocks and their adapter projections. |
 | **Modulation guidance** | Orthogonal. Touches AdaLN only.                                                                                |
 | **DCW (scalar / v4)**   | Orthogonal. Sampler-level correction.                                                                          |
 | **Static merge to DiT** | ❌ MoE — sample-dependent gates can't be folded into a Linear weight.                                          |
@@ -184,44 +114,11 @@ Two einsum folds + a single `bmm` per Linear. T-LoRA's mask is folded into `P_co
 
 ---
 
-## 10. Configuration
+## 10. Minimal mental model
 
-Reference baseline (`python tasks.py exp-chimera`, compatibility alias `make exp-chimera`; see [../experimental/chimera-hydra.md](../experimental/chimera-hydra.md) and live `configs/methods/chimera.toml` / `configs/gui-methods/chimera_hydra.toml` for active sweep overrides):
-
-```toml
-use_chimera_hydra = true
-num_experts_content = 4
-num_experts_freq = 2
-
-# Per-pool balance — independent of the outer balance multiplier.
-balance_loss_weight = 1.0
-balance_w_content = 2e-7
-balance_w_freq = 0
-
-# FreqRouter input.
-fei_feature_dim = 2
-fei_sigma_low_div = 4.0
-sigma_feature_dim = 0          # set >0 (e.g. 16) to append sinusoidal σ features
-
-freq_router_init_std = 0.1     # non-zero is load-bearing when centered-gate is off (§3.2)
-
-# Cayley on the unrouted leg; T-LoRA on the content branch.
-use_ortho = true
-use_timestep_mask = true
-min_rank = 8
-```
-
-`configs/gui-methods/chimera_hydra.toml` (`python tasks.py lora-gui chimera_hydra`) provides the self-contained GUI variant (`K_c = K_f = 3`, `sigma_feature_dim = 16`, with small non-zero `balance_w_content` / `balance_w_freq` for $K_f = 3$). Pick whichever matches your run.
-
-The three-axis fields (`use_moe_style` / `route_per_layer` / `router_source`) are **auto-pinned** to `("shared_A", true, "input")` by `LoRANetworkCfg.from_kwargs` whenever `use_chimera_hydra = true`. Passing any other value for those fields raises — the chimera flag is the only routing knob you set.
-
----
-
-## 11. Minimal mental model
-
-1. OrthoHydra with the $E$ experts relabeled into two disjoint pools by index: first $K_c$ are content, next $K_f$ are freq.
-2. Two routers feed disjoint halves of the gate vector. Content router is per-Linear (sees pooled rank-$r$ `lx`); freq router is network-level (sees FEI of $z_t$, optionally + sinusoidal-σ; σ slice off in the current bench).
-3. Two `einsum` folds, two `P_combined` tensors, summed; one `bmm` produces the final delta.
+1. Each pool has its own Cayley factors, rank projection and diagonal scale.
+2. Content routing uses text conditioning or local features. Frequency routing uses FEI with optional noise-level features.
+3. Concatenating the two rank axes lets one matrix multiplication sum the two deltas.
 4. T-LoRA mask on content only; freq branch always full rank.
-5. Per-pool balance loss ($w_c$, $w_f$ independent) prevents one-pool collapse.
+5. Each pool has a separately weighted balance term.
 6. Train with Cayley factors and load the distilled pools into `ChimeraHydraInferenceModule` with a network-level FreqRouter.

@@ -113,21 +113,21 @@ uv sync
 模型族由 `library/models/family_registry.py` 统一注册，未知组合会在配置预检或运行时明确拒绝，不会静默回退到 Anima：
 
 - **Anima**：默认生产族，支持完整训练与 `single` / `batch` / `interactive` 推理。
-- **Krea-2 Raw**：独立训练与 `single`/Euler 推理，网络变体和显存策略以兼容矩阵为准。
-- **Z-Image**：训练与训练预览 v1；尚未注册通用 image-test 或独立推理入口。
-- **Qwen Image 2.1**：T2I/Edit 训练与训练预览；Edit 支持 1–4 张参考图，独立推理为 `single`/Euler；T2I 以 plain LoRA 为稳定边界并开放实验 LoKr/LoHa，Edit 与独立推理仅支持 plain LoRA。
-- **MOSS-Image**：普通文生图 plain LoRA 首版，支持 BF16/NF4 文本编码器缓存路径；普通推理/image-test 尚未注册，组件与精度要求见 [MOSS-Image 配置](docs/configuration/moss-image.md)。
+- **Krea-2 Raw**：支持训练与训练预览，网络变体和显存策略以兼容矩阵为准。
+- **Z-Image**：支持训练与训练预览。
+- **Qwen Image 2.1**：支持 T2I/Edit 训练与训练预览，Edit 支持 1–4 张参考图。T2I 以 plain LoRA 为稳定边界并开放实验 LoKr/LoHa，Edit 与独立推理仅支持 plain LoRA。
+- **MOSS-Image**：支持文生图 plain LoRA 训练与训练预览，支持 BF16/NF4 文本编码器缓存路径。组件与精度要求见 [MOSS-Image 配置](docs/configuration/moss-image.md)。
 
 此外，项目提供：
 
-1. LoRA、LoKr，以及定位为兼容能力的 LoHa（训练 / 保存 / 静态 merge / WebUI 变体）；详见 `docs/methods/`。
+1. WebUI 提供 LoRA、LoKr、LoHa、VeRA 和 GLoRA 变体，可用范围受模型族和任务限制。详见[方法索引](docs/methods/README.md)。
 2. WebUI 中的训练方法、硬件预设、数据集配置、模型路径和 sample prompts 管理。
-3. 图片 resize、VAE latent 缓存、文本编码缓存、PE 特征缓存和 caption index 构建。
+3. 图片 resize、VAE latent 缓存、文本编码缓存、Anima PE 特征缓存和 caption index 构建。
 4. 训练队列、任务日志、历史任务分组、失败/中断任务续训和运行状态查看。
 5. 训练结果预览、权重选择、prompt 预览和按模型族隔离的推理入口。
 6. 命令行自动化、实验 bench、ComfyUI custom nodes、结构文档和 pytest 测试。
 
-推理能力按模型族隔离：Anima 使用通用 `inference.py`（`single`/`batch`/`interactive`），Krea-2 Raw 与 Qwen Image 2.1（T2I/Edit）支持 `single`/Euler 独立推理；Z-Image 与 MOSS-Image 当前不提供通用 image-test/独立推理入口。详见 [推理参考](docs/guidelines/inference.md)。
+五个模型族均已接入 WebUI 生图测试和 `inference.py` 的 `single` / `batch` 模式。Qwen Edit 仅支持 `single`。Anima 另支持 `interactive`，其余四族仅支持 Euler 采样。各族的权重限制见[模型族能力总表](docs/multi_model_support.md)，命令示例见[推理参考](docs/guidelines/inference.md)。
 
 ## 致谢与来源
 
@@ -318,7 +318,7 @@ http://127.0.0.1:20102/
 
 1. 在 WebUI 里确认基础模型、文本编码器和 VAE 路径。
 2. 导入或创建数据集配置。
-3. 先执行预处理，生成训练缓存。
+3. 先执行预处理，生成对应模型族的 latent 和文本缓存。缓存命名与复用边界见[模型族能力总表](docs/multi_model_support.md)。
 4. 选择训练方法和硬件预设。
 5. 加入训练队列或直接启动训练。
 6. 在历史任务里查看日志、曲线、预览图和续训入口。
@@ -342,7 +342,8 @@ models/vae/qwen_image_vae.safetensors
 | 启动 WebUI（默认端口 20102） | `.venv/bin/python tasks.py web --host 127.0.0.1 --port 20102` |
 | 构建并发布 Next 前端 | `.venv/bin/python tasks.py web-next-build` |
 | Next 前端类型检查与单测 | `.venv/bin/python tasks.py web-next-check` |
-| 从线上更新（保留数据） | `.venv/bin/python tasks.py update --dry-run` |
+| 预览线上更新计划 | `.venv/bin/python tasks.py update --dry-run` |
+| 检查 ComfyUI 节点内置副本与源码的差异 | `.venv/bin/python tasks.py vendor-sync --check` |
 | 下载默认模型 / Krea-2 | `.venv/bin/python tasks.py download-models`、`download-krea2` |
 | 查看合并后的训练配置 | `.venv/bin/python tasks.py print-config METHOD=<name> PRESET=<name>` |
 | 快速冒烟测试 | `timeout 60 .venv/bin/python tasks.py test-fast` |

@@ -35,7 +35,7 @@ Per adapted Linear, `HydraLoRAModule` stores:
 | `router.bias`     | $(E,)$                                     | yes       | Zero-init                                    |
 | `alpha`           | scalar                                     | buffer    | For $s = \alpha/r$                           |
 
-Forward (`networks/lora_modules/hydra.py:194–259`, simplified):
+Forward (`HydraLoRAModule.forward` in `networks/lora_modules/hydra.py`, simplified)
 
 ```python
 lx       = F.linear(x.float(), lora_down.weight.float())        # (B, L, r)
@@ -79,12 +79,12 @@ $$
 \text{pooled}_j\ =\ \sqrt{\ \frac{1}{L}\sum_{\ell=1}^{L}\, \text{lx}_{\ell,j}^2\ }\qquad j \in [1,\,r]
 $$
 
-(`hydra.py:150–192`). Two things go right at once:
+(`HydraLoRAModule._compute_gate`). Two things go right at once.
 
 - **RMS survives random signs.** $\sqrt{\mathbb{E}[x^2]}$ does not cancel zero-mean signals by $\sqrt{N}$ — the signs square to positive before averaging. Sample-level content survives even over 4096 tokens.
 - **Rank-$r$ space has no large outliers.** Bounded by $\|\text{lora\_down}\| \cdot \|x\|$; `lora_down` is trained jointly and small, so rank-$r$ magnitudes stay in a tame range. Softmax in bf16 is stable.
 
-Router weight initialized at `std=0.01` so starting gates are near-uniform and every expert receives gradient at step 0. The router is computed **before** T-LoRA masking and dropout (`hydra.py:217–219`) so train-time and inference-time gates are identical — dropout and timestep mask should never influence routing.
+The local router initializes the rank-input columns with `std=0.01`. It computes the gate **before** timestep masking and dropout, so the gate sees the unmasked activation.
 
 ---
 
@@ -96,9 +96,9 @@ $$
 \mathcal{L}_\text{balance}\ =\ \alpha_\text{bal} \cdot E \cdot \sum_{i=1}^{E} f_i \cdot \bar{g}_i
 $$
 
-where $f_i$ is the fraction of samples in the batch whose dominant expert at this layer is $i$, and $\bar{g}_i$ is the mean gate value for expert $i$. The network-level loss sums this across every `_last_gate` cached during the forward, so the penalty integrates routing pressure across all routed modules at once (a subset of the 196 adapted Linears selected by `router_targets`).
+where $f_i$ is the fraction of samples in the batch whose dominant expert at this layer is $i$, and $\bar{g}_i$ is the mean gate value for expert $i$. `networks/lora_anima/router_stats.py::get_balance_loss` averages the contributions of the eligible cached gates across routed modules.
 
-$\alpha_\text{bal}$ (`balance_loss_weight`) is kept very small (`1e-7`–`3e-7` in current configs; values `> 5e-5` risk saturating the router and pinning gates to uniform — see [../methods/hydra-lora.md](../methods/hydra-lora.md)).
+See [HydraLoRA](../methods/hydra-lora.md) for the balance coefficient and warmup schedule.
 
 ---
 
@@ -108,13 +108,13 @@ There's a load-bearing symmetry problem HydraLoRA has to solve **before** the ba
 
 ### 5.1 The deadlock
 
-Zero-init `lora_up_weight` has every expert identical. Under a near-uniform router, all experts receive *identical gradient*, so they evolve permutation-symmetrically — they stay identical forever, and the router in turn has no signal to differentiate them. End state: the network trains as a single LoRA averaged over 4 heads, paying 4× the parameter cost for no specialization.
+With identical up projections, the mixture output is initially independent of the gate. Exactly uniform routing also gives each head the same gradient. Small differences in routing can break that symmetry.
 
-The supported fix is the structural one in §5.2 (OrthoHydra disjoint subspaces). An earlier per-step random expert-gradient mask (`expert_warmup_ratio` / `expert_warmup_k` / `expert_best_warmup_ratio`) was removed — it was unstable in practice and OrthoHydra obsoletes it. An even earlier mitigation, a small Gaussian perturbation (`expert_init_std`) on `lora_up_weight`, was removed on 2026-04-24 — bench `0424-484` confirmed the failure mode is router-side collapse (router-ignored experts), not expert symmetry, so the init perturb didn't help and was misleading.
+`HydraLoRAModule` supports Gaussian initialization of the up weights via `expert_init_std`, which defaults to zero. OrthoHydra separates the expert subspaces structurally.
 
 ### 5.2 Orthogonalized experts
 
-`OrthoHydraLoRAModule` (`networks/lora_modules/ortho.py:137–404`) is the structural fix. It combines HydraLoRA with the OrthoLoRA Cayley re-parameterization (`ortholora.md`) and adds one crucial change: **per-expert disjoint output subspaces**.
+`OrthoHydraLoRAModule` (`networks/lora_modules/ortho.py`) is the structural fix. It combines HydraLoRA with the OrthoLoRA Cayley re-parameterization (`ortholora.md`) and adds one crucial change: **per-expert disjoint output subspaces**.
 
 Recall from `ortholora.md` that OrthoLoRA freezes the top-$r$ SVD singular vectors as `P_basis` (output-side) and `Q_basis` (input-side), then rotates them with Cayley-parameterized $r \times r$ matrices. OrthoHydra keeps `Q_basis` shared (because `lora_down` is shared) but partitions the **top-$(E \cdot r)$** left singular vectors of $W_0$ into $E$ disjoint slices of $r$ columns each:
 
@@ -141,15 +141,9 @@ One subtlety matters to keep the router fast:
 
 ---
 
-## 7. File format — two files side by side
+## 7. File format
 
-`save_weights` produces two outputs:
-
-1. **`anima_hydra.safetensors`** — standard LoRA (baked-down). Expert ups are averaged to a single `lora_up.weight`, routers stripped. Drop-in ComfyUI compatible but routing is lost — effectively a uniform-prior approximation of the trained network.
-
-2. **`anima_hydra_moe.safetensors`** — full multi-head format. Per-expert `lora_ups.N.weight`, routers preserved, attention modules split into separate `q_proj`/`k_proj`/`v_proj` so the ComfyUI custom node can map them to ComfyUI's attention key names. Shared tensors (`lora_down`, `alpha`, `router.*`, `inv_scale`) are cloned into each split component.
-
-The bake-down is a pragmatic compromise: it lets HydraLoRA ship as a standard LoRA for anyone who doesn't want the custom node, while the moe file preserves the trained behavior for users who do.
+For HydraLoRA, `networks/lora_save.py` writes a single `*_moe.safetensors` checkpoint and returns. `HydraLoRAModule.build_moe_state_dict` preserves the per-expert `lora_ups.N.weight` tensors and routers. Averaging the heads would discard sample-dependent routing.
 
 ---
 
@@ -178,5 +172,5 @@ For exact three-axis TOML configuration, σ-band expert partitioning, CLI comman
 1. Shared `lora_down`, stacked per-expert `lora_up`, layer-local router.
 2. Router reads **RMS-pooled rank-$r$** activation (or optional σ features), softmax over $E$. Per-sample, per-layer gate.
 3. Symmetry break comes from disjoint SVD-slice output subspaces for each expert (OrthoHydra-disjoint). Structural at init.
-4. Switch Transformer balance loss (`1e-7`–`3e-7`) averaged across routed modules keeps experts alive without saturating gates.
-5. Ships as two files: a merged-down plain LoRA (lossy, ComfyUI native) and a full moe file (lossless, requires router-live hooks).
+4. The balance loss averages over routed modules.
+5. The MoE checkpoint preserves the experts and routers for dynamic inference.
