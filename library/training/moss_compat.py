@@ -79,6 +79,13 @@ def check_moss_training_contract(out, config, *, energy_eq_enabled=False):  # gu
             logger.warning(warning)
             out.warning("moss_image_int8_experimental", key, warning)
 
+    if _enabled(_get(config, "torch_compile")):
+        backend = str(_get(config, "dynamo_backend", "inductor") or "inductor").strip().lower()
+        reject("dynamo_backend", backend == "cudagraphs",
+               "block compile does not support CUDA Graphs.")
+        inductor_mode = _get(config, "compile_inductor_mode")
+        reject("compile_inductor_mode", inductor_mode not in (None, "", "default"),
+               "block compile supports only default Inductor mode.")
     if str(_get(config, "attn_mode", "torch")).strip().lower() == "flash":
         precision = str(_get(config, "mixed_precision", "bf16")).strip().lower()
         reject("mixed_precision", precision not in moss_spec.flash_runtime_dtypes,
@@ -99,7 +106,7 @@ def check_moss_training_contract(out, config, *, energy_eq_enabled=False):  # gu
         reject(legacy, value is not None and not _enabled(value), f"requires disk caches ({canonical}=true).")
 
     for key in (
-        "torch_compile", "compile_dynamic_seq", "compile_seq_bands",
+        "compile_seq_bands",
         "activation_offload", "cpu_offload_checkpointing", "unsloth_offload_checkpointing",
         "auto_block_swap",
         "network_train_text_encoder_only", "train_llm_adapter", "weighted_captions",

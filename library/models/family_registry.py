@@ -530,7 +530,13 @@ MODEL_FAMILY_REGISTRY: dict[str, ModelFamilySpec] = {
             mode_aliases={"sdpa": "torch"},
             forbids_xformers_flag=True,
         ),
-        compile_spec=CompileCapabilitySpec(supported=False),
+        compile_spec=CompileCapabilitySpec(
+            supported=True,
+            inductor_modes=frozenset({"default"}),
+            supports_dynamic_seq=True,
+            supports_seq_bands=False,
+            allows_cudagraphs=False,
+        ),
         quantization=QuantizationCapabilitySpec(
             runtime_base_compute=_SHARED_BASE_COMPUTE,
             mixed_precisions=frozenset({"bf16", "fp16", "no"}),

@@ -210,8 +210,8 @@ def test_moss_compat_releases_the_pipeline_parallel_key():
     assert not [item for item in out.errors if item[0] == "moss_image_pipeline_parallel"]
     # A sibling unsupported knob is still rejected: the shim's other contracts
     # did not loosen.
-    check_moss_training_contract(out, _config(torch_compile=True))
-    assert any(item[0] == "moss_image_torch_compile" for item in out.errors)
+    check_moss_training_contract(out, _config(compile_seq_bands=True))
+    assert any(item[0] == "moss_image_compile_seq_bands" for item in out.errors)
 
 
 # ---------------------------------------------------------------------------

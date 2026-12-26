@@ -538,10 +538,12 @@ export const FALLBACK_MODEL_FAMILIES = Object.freeze([
       "sdpa": "torch"
     },
     "ui_constraints": {
-      "torch_compile": false,
-      "compile_dynamic_seq": false,
+      "torch_compile": true,
+      "compile_dynamic_seq": true,
       "compile_seq_bands": false,
-      "compile_inductor_modes": [],
+      "compile_inductor_modes": [
+        "default"
+      ],
       "allows_cudagraphs": false,
       "runtime_base_compute": [
         "bf16",

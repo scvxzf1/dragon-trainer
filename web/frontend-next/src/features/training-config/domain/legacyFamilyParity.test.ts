@@ -180,18 +180,20 @@ describe("catalog-driven training fields", () => {
     try {
       const moss = { model_family: "moss_image", torch_compile: false, auto_block_swap: false, selective_checkpoint: "off" };
       const krea = { model_family: "krea2_raw", torch_compile: true, compile_inductor_mode: "default", v100_flash_stability: "off" };
-      const fixed = ["torch_compile", "auto_block_swap", "selective_checkpoint"];
+      const fixed = ["auto_block_swap", "selective_checkpoint"];
+      expect(fieldAvailability("torch_compile", moss, "lora")).toMatchObject({ enabled: true });
       for (const key of fixed) {
         expect(fieldAvailability(key, moss, "lora"), key).toMatchObject({ enabled: false, code: "moss-fixed-contract" });
       }
       configureModelFamilyCapabilities([
         { name: moss.model_family, ui_constraints: {
-          torch_compile: true, supports_adaptive_swap_capacity: true, selective_checkpoint_modes: ["off", "every_other"],
+          torch_compile: false, supports_adaptive_swap_capacity: true, selective_checkpoint_modes: ["off", "every_other"],
         } },
         { name: krea.model_family, ui_constraints: {
           compile_inductor_modes: ["default", "reduce-overhead"], supports_v100_flash_stability: true,
         } },
       ]);
+      expect(fieldAvailability("torch_compile", moss, "lora")).toMatchObject({ enabled: false });
       for (const key of fixed) expect(fieldAvailability(key, moss, "lora").enabled, key).toBe(true);
       for (const key of ["compile_inductor_mode", "v100_flash_stability"]) {
         expect(fieldAvailability(key, krea, "lora").enabled, key).toBe(true);
@@ -210,7 +212,6 @@ describe("catalog-driven training fields", () => {
       configureModelFamilyCapabilities([...FALLBACK_MODEL_FAMILIES, sixth]);
       for (const [model_family, code, reason] of [
         ["krea2", "krea2-compile-dynamic-seq", "Krea-2 使用固定 token-family 编译图，不支持动态序列编译。"],
-        ["moss", "moss-fixed-contract", "MOSS-Image 首版要求 compile_dynamic_seq=false。"],
         ["z_image", "family-compile-dynamic-seq-unsupported", "Z-Image 不支持动态序列编译。"],
         ["SIXTH-ALIAS", "family-compile-dynamic-seq-unsupported", "Sixth Image 不支持动态序列编译。"],
         ["unknown", "model-family-unknown", "模型族 unknown 未声明 compile_dynamic_seq 能力，请使用 false。"],
@@ -223,6 +224,10 @@ describe("catalog-driven training fields", () => {
             .toEqual({ visible: true, enabled: true, code: null, reason: "" });
         }
       }
+      expect(fieldAvailability("compile_dynamic_seq", { model_family: "moss", torch_compile: false }, "lora"))
+        .toMatchObject({ enabled: false, code: "torch-compile-disabled" });
+      expect(fieldAvailability("compile_dynamic_seq", { model_family: "moss", torch_compile: true }, "lora").enabled).toBe(true);
+      expect(fieldAvailability("compile_seq_bands", { model_family: "moss", torch_compile: true, compile_dynamic_seq: true }, "lora").enabled).toBe(false);
       const ui_constraints = { compile_dynamic_seq: true, compile_seq_bands: true };
       for (const model_family of ["krea2_raw", "moss_image", "sixth_image"]) {
         configureModelFamilyCapabilities([{ name: model_family, ui_constraints }]);

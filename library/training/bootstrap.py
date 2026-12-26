@@ -729,8 +729,23 @@ class TrainingBootstrap:
             def _reject_z_image() -> None:
                 raise ValueError("Z-Image does not support torch_compile")
 
-            def _reject_moss_image() -> None:
-                raise ValueError("MOSS-Image does not support torch_compile")
+            def _compile_moss_image() -> None:
+                from library.models.moss_image.compile import compile_moss_blocks
+                from library.runtime.harness import _pin_lokr_checkpoint_compile_budget
+
+                _pin_lokr_checkpoint_compile_budget(
+                    network,
+                    n_token_families=None,
+                    grad_ckpt=bool(getattr(args, "gradient_checkpointing", False)),
+                    logger=logger,
+                )
+                compile_moss_blocks(
+                    unet,
+                    backend=args.dynamo_backend,
+                    mode=getattr(args, "compile_inductor_mode", None),
+                    dynamic_seq=bool(getattr(args, "compile_dynamic_seq", True)),
+                    scope=str(getattr(args, "compile_block_scope", "resident") or "resident"),
+                )
 
             with _compile_family_errors(args):
                 compile_blocks = dispatch_model_family(
@@ -741,7 +756,7 @@ class TrainingBootstrap:
                         "krea2_raw": _compile_shared,
                         "z_image": _reject_z_image,
                         "qwen_image_2_1": _compile_qwen,
-                        "moss_image": _reject_moss_image,
+                        "moss_image": _compile_moss_image,
                     },
                 )
             compile_blocks()

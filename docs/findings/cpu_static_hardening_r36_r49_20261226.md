@@ -1,8 +1,8 @@
-# R36–R62 静态、CPU 与单卡验收总账
+# R36–R63 静态、CPU 与单卡验收总账
 
-状态：已按 R62 + GPU 0 端到端实测更新（常规功能/五族接线阶段收口；独占卡基准、长训质量 A/B 与双卡/V100 项仍待对应环境验收）。
+状态：已按 R63 + GPU 0 端到端实测更新（常规功能/五族接线与 MOSS 内层块编译收口；独占卡基准、长训质量 A/B 与双卡/V100 项仍待对应环境验收）。
 
-初始范围从 R36 `33491040` 到 R49 后的 `36309f20`；后续补入 R50–R62 修复、五族接线解锁与本机单卡验收记录。R36 将谱梯度白化默认后端切换为 `eigh_tiered`，历史测量与长训边界见[白化报告](energy_eq_fast_whitening_20261225.md)。
+初始范围从 R36 `33491040` 到 R49 后的 `36309f20`；后续补入 R50–R63 修复、五族接线解锁与本机单卡验收记录。R36 将谱梯度白化默认后端切换为 `eigh_tiered`，历史测量与长训边界见[白化报告](energy_eq_fast_whitening_20261225.md)。
 R38 明确 MOSS 换块须开启 `gradient_checkpointing`，并收紧 flow 权重与 Huber 参数校验。R39 对应普通提交 `0e5900c1`，修复 Conv2d 与 4D Linear 的掩码布局及 DoRA 幅值、偏置和 FP16 边界。
 
 ## 单卡验收环境与边界
@@ -44,7 +44,7 @@ R38 明确 MOSS 换块须开启 `gradient_checkpointing`，并收紧 flow 权重
 
 探测缓存能否复用时，latent 需传入原图路径、TE 需传入预期文本摘要，才会执行对应的源摘要检查。若旧缓存仅缺少 `source_sha256` 或 `caption_sha256`，默认允许复用，开启 `require_cache_identity` 则重建。
 
-## R50–R62 修复与测试补齐
+## R50–R63 修复与测试补齐
 
 | 轮次 | 提交 | 主要变更与验证 |
 | --- | --- | --- |
@@ -59,7 +59,8 @@ R38 明确 MOSS 换块须开启 `gradient_checkpointing`，并收紧 flow 权重
 | R59 | `89c48f59` | 修复 `library/training/adaptive_runtime/islands.py` 漏检共享 `nn.Parameter` 别名（含未选中消费者），转正 `test_adaptive_precision_aliases.py` 的 3 个 strict `xfail`（`6f36d6ad`）；为 `config_compat.py`、`config_explain.py`、`edit.py`、`merge_to_dit.py` 补齐幂等 `ROOT` `sys.path` 引导并新增 `tests/test_cli_direct_syspath.py`（`d74ce04c`）。 |
 | R60 | `b1f5490d` | 为 `library/inference/latent_decode.py` 与 `networks/` 下 11 处裸 `torch.load` 显式补齐 `weights_only=True` 并新增 `tests/test_torch_load_weights_only.py`（`0c9a565c`）；为 `file_group_paths.py:_read_git_head_file`、`library/config/io.py:_git_sha`、`library/training/hashing.py:get_git_revision_hash` 补齐 `timeout=5`（`_read_git_head_file` 同步严格 UTF-8 `stdout` 解码、丢弃非 UTF-8 `stderr` 并收窄异常捕获），为 `resume_{checkpoint,runtime}.py` 5 处 JSON 读取显式补齐 `encoding="utf-8"` 并新增 `tests/test_io_timeout_utf8_hardening.py`（`41d0d327`）。 |
 | R61 | `fa39dff7` | 打通 `qwen_image_2_1` `batch` 模式 Edit（1–4 参考图，TE → ref-VAE → DiT → VAE 分阶段隔离与 `(ref_paths, image_size)` 去重，`353fd9b8`）；扩展共享 `library/inference/plain_lora.py` 支持多权重叠加与注册表门控下的 `lora`/`lokr`/`loha`（挂载前全量预检，`cda06bfd`）；为 `moss_image` 接入 FlashAttention-2 `flash_attn_varlen_func`（`head_dim=128`，零 padding 污染，`c32ab1a3`）。 |
-| R62 | `4aa66e64` + 宿主机收口 | 统一打开 `moss_image` 的 `flash`/`mixed_nf4`/`lokr`/`loha`、Qwen Edit `lokr`/`loha` 与 3 族多权重推理门禁，支持 MOSS Diffusers 分片目录 `mixed_nf4` 导出（修复无索引目录软链接越界与 Flash 推理精度检查），重生成前端能力快照并同步 `model-family.js` 与 `/next` 构建；真机验收期间同时修复 `convert_mixed_nf4.py` 漏传 `quantize_device` 与 `moss_image/math.py` `_RoPE.__init__` 在 `meta` 设备下仍强制创建 CPU `rope.bands` 两个真 bug。 |
+| R62 | `4aa66e64` + `ea00497c` | 统一打开 `moss_image` 的 `flash`/`mixed_nf4`/`lokr`/`loha`、Qwen Edit `lokr`/`loha` 与 3 族多权重推理门禁，支持 MOSS Diffusers 分片目录 `mixed_nf4` 导出（修复无索引目录软链接越界与 Flash 推理精度检查），重生成前端能力快照并同步 `model-family.js` 与 `/next` 构建；真机验收期间同时修复 `convert_mixed_nf4.py` 漏传 `quantize_device` 与 `moss_image/math.py` `_RoPE.__init__` 在 `meta` 设备下仍强制创建 CPU `rope.bands` 两个真 bug。 |
+| R63 | 本轮提交 | 新增 `library/models/moss_image/compile.py::compile_moss_blocks`（仅编 `_forward`/`_forward_packed`，留 `spans` 与 block-swap 在图外，`mixed_nf4` 启用 `emulate_precision_casts=True`），接入 `bootstrap.py`、`family_registry.py`、`moss_compat.py`（禁 `cudagraphs` 与 `compile_seq_bands`），重生成前端快照并重建 `/next`，新增 `tests/test_moss_compile_blocks.py`。 |
 
 ## 已执行的单卡与全仓验证
 
@@ -69,7 +70,7 @@ R38 明确 MOSS 换块须开启 `gradient_checkpointing`，并收紧 flow 权重
 | 前端 `/next` | `web-next-check`（`27ee0121`）：`tsc -b` 0 错误，Vitest `181/181` 文件（`1228/1228` 用例）；`web-next-build` 已发布（R58–R59 未改前端）。 |
 | 文档完整性 | `tests/test_documentation_integrity.py`：将在本总账提交时复跑校验。 |
 | 单卡 CUDA 与 Triton | Batch 11–18：`CONVROT_RUN_CUDA_TESTS=1`（`83 passed`）、`ANIMA_RUN_BLOCK_SWAP_CUDA_TESTS=1`（`34 passed`）、`ANIMA_RUN_SPLIT_ATTENTION_CUDA=1`（`7 passed`）、`MOSS_FP16_AMP_CUDA=1`（`7 passed`）、`test_jetfire_m23_wiring.py`（`50 passed`）、`ANIMA_HOT_COMPILE_BACKEND=inductor`（`12 passed`）、`test_moss_image_pp_checkpoint.py`（`11 passed`）、`test_moss_image_pp_trainer_checkpoint.py`（`13 passed`）、`test_qwen_nf4_compile_training.py`（`8 passed`）；独立 CUDA 冒烟 7/7 通过（其中 `activation_offload_cuda` 在小型 6 层 MLP 上记录 `slot_allocations=0`，真实 MOSS 计算图上的槽位复用仍待接线后核验）。 |
-| 新增单卡补跑（本轮） | `FLOW_STEP_CUDA=1`：`24 passed`；R59 合入：`70 passed`；R60 前置 Batch 19 CUDA 5 份：`85 passed, 2 skipped`；R60 合入：`94 passed`。R61 合入 GPU 0（含真实 `flash_attn 2.8.3` varlen）：`32 passed`。R62 合入与 `/next` 重建：16 份后端回归 `292 passed, 3 skipped`（修复 `test_model_family_variant_selection.py` 旧断言后 `8 passed`），`legacyFamilyParity.test.ts` `46 passed`，`web-next-build` 已发布 `/next`，`vendor-sync --check` 为 fresh。真权重 GPU 0 冒烟（`blender` 常驻 ~`1982–1998 MiB` 仅供功能遥测）：① 42 层 `moss_flash2_real_parity` `PASS`（`peak 10096.9 MB`, `layer0_rel_l2=0.000504`, `out_cos=0.999646`, `xg_cos=0.99188`, `isolation_max_abs=0.0`）；② 真实 MOSS `_Block` `torch`/`flash` × `single`/`packed` 四组编译诊断 `PASS`（全部 `graph_count=1, graph_break_count=0`，单块 Inductor 反向通过）；③ 32 层 `qwen_bf16_full_model_compile` `PASS`（`swap=16`, `16/32` 块编译, `peak 7418.6 MB`, 3 步 `[2.923678, 2.590322, 2.197084]`）；④ 32 层 `qwen_jetfire_full_model_compile` `PASS`（`96` 层替换, `swap=16`, `16/32` 块编译, `peak 7192.9 MB`, 3 步 `[2.878645, 2.665881, 2.09905]`）；⑤ `qwen_edit_lokr_loha_roundtrip` `PASS`（`peak 14568.5 MB`, `lokr`/`loha` 均重载 128 模块）；⑥ `moss_lokr_loha_roundtrip` `PASS`（`peak 10014.2 MB`, `lokr`/`loha` 均 `reload_max_abs=0.0` / 168 模块，`lokr+loha` 双挂载通过）；⑦ `moss_mixed_nf4_e2e` `PASS`（3-shard → `5.084 GiB` / `84` 权重 / `verify_rc=0`, `peak 5492.6 MB`, 3 步 `[1.378805, 1.379301, 1.356463]`）。 |
+| 新增单卡补跑（本轮） | `FLOW_STEP_CUDA=1`：`24 passed`；R59：`70 passed`；R60 前置 Batch 19 CUDA 5 份：`85 passed, 2 skipped`；R60：`94 passed`；R61（含真实 `flash_attn 2.8.3`）：`32 passed`；R62：`292 passed, 3 skipped` + `test_model_family_variant_selection.py` `8 passed` + `legacyFamilyParity.test.ts` `46 passed` + 提交前 `88 passed`。R63：`test_moss_compile_blocks.py` 等 5 份 `62 passed, 3 skipped`（含 CUDA Inductor 反向），`legacyFamilyParity.test.ts` `46 passed`，`web-next-build` 发布 `/next`。真权重 GPU 0 冒烟（`blender` 常驻仅供功能遥测）：R62 七组全 `PASS`；R63 42 层 `MOSS-Image-DiT` 编译矩阵 `6/6 PASS`：`torch` 动态 `bs=2`（`peak 9994.0 MB`, `[37.18, 27.96, 0.38]s`）、`flash` 动态 `bs=2`（`peak 9984.6 MB`, `[35.73, 16.51, 0.38]s`）、`swap=16` 常驻 `26/42`（`peak 6638.9 MB`, `[31.94, 31.82]s`）、`lokr`（`peak 10079.1 MB`, `[28.72, 0.86]s`，注：变长 tuple 触发一次 `[3/8]` recompile 提示）、`loha`（`peak 10161.2 MB`, `[51.48, 1.06]s`）、`moss_triton_fusion="all"`（`peak 9984.4 MB`, `[20.24, 0.39]s`）。 |
 | Batch 19 全量未扫集 | CPU 模式（`CUDA_VISIBLE_DEVICES=""`）扫完此前未记录的 470 个测试文件：Batch 19A `2675 passed`、19B-00 `1765 passed, 1 skipped, 4 failed`、19B-01 `1848 passed, 1 failed`、19C `758 passed, 3 xfailed`（合计 `7046 passed, 1 skipped, 3 xfailed, 5 failed`）。5 处失败已在 R58 修复并验证 `54 passed`；19C 的 3 处 `xfail` 已在 R59 转为正式通过用例。 |
 
 ## 待后续环境验收
