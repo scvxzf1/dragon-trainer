@@ -565,9 +565,9 @@ def test_resolve_image_test_model_paths_prefers_existing_global_model_files(monk
     )
 
     resolved = image_test_service._resolve_image_test_model_paths({
-        "pretrained_model_name_or_path": "models/diffusion_models/anima-base-v1.0.safetensors",
-        "qwen3": "models/text_encoders/missing-qwen3.safetensors",
-        "vae": "models/vae/missing-vae.safetensors",
+        "pretrained_model_name_or_path": str(tmp_path / "missing" / "anima-base.safetensors"),
+        "qwen3": str(tmp_path / "missing" / "qwen3.safetensors"),
+        "vae": str(tmp_path / "missing" / "vae.safetensors"),
     })
 
     assert resolved["pretrained_model_name_or_path"] == str(dit.resolve())
@@ -642,7 +642,7 @@ def test_resolve_image_test_model_paths_rejects_missing_dit_before_spawn(monkeyp
 
     try:
         image_test_service._resolve_image_test_model_paths({
-            "pretrained_model_name_or_path": "models/diffusion_models/anima-base-v1.0.safetensors",
+            "pretrained_model_name_or_path": str(tmp_path / "missing" / "anima-base.safetensors"),
             "qwen3": str(qwen3),
             "vae": str(vae),
         })
@@ -897,6 +897,7 @@ def test_resolve_image_test_weight_path_rejects_missing_bare_filename(monkeypatc
     output_root = tmp_path / "output"
     output_root.mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr(image_test_service.settings_service, "resolve_output_root", lambda value=None: output_root)
+    monkeypatch.setattr(image_test_service.settings_service, "get_global_settings", lambda: {})
 
     try:
         image_test_service._resolve_image_test_weight_path("missing.safetensors")
