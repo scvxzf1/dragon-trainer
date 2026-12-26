@@ -11,11 +11,17 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
+from pathlib import Path
 from typing import Any
 
 import toml
 
-from library.config.provenance import explain_key, trace_method_config
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from library.config.provenance import explain_key, trace_method_config  # noqa: E402
 
 
 def _parse_override(text: str) -> tuple[str, Any]:
