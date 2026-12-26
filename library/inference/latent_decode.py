@@ -19,7 +19,7 @@ logger = logging.getLogger(__name__)
 
 def _read_latent_file(path):
     if os.path.splitext(path)[1] != ".safetensors":
-        return torch.load(path, map_location="cpu"), {}
+        return torch.load(path, map_location="cpu", weights_only=True), {}
     latent = load_file(path)["latent"]
     with safe_open(path, framework="pt") as handle:
         metadata = handle.metadata() or {}

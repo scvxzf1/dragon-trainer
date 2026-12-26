@@ -142,13 +142,18 @@ def _backup_relative_path(rel_path: str) -> Path:
 
 
 def _read_git_head_file(rel_path: str) -> str | None:
-    result = subprocess.run(
-        ["git", "show", f"HEAD:{rel_path}"],
-        cwd=_owner_attr("ROOT", ROOT),
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    try:
+        result = subprocess.run(
+            ["git", "show", f"HEAD:{rel_path}"],
+            cwd=_owner_attr("ROOT", ROOT),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            encoding="utf-8",
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
     if result.returncode != 0:
         return None
     return result.stdout

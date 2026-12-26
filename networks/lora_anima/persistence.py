@@ -261,7 +261,7 @@ def load_lora_network_weights(network, file):
         validate_adapter_metadata(file_metadata, network)
         weights_sd = load_file(file)
     else:
-        weights_sd = torch.load(file, map_location="cpu")
+        weights_sd = torch.load(file, map_location="cpu", weights_only=True)
 
     # save_network_weights relays adaln keys to the ComfyUI layout
     # (adaln_up_{br} -> adaln_modulation_{br}_2), so a resume/soup/init load of

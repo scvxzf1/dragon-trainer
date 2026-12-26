@@ -113,7 +113,7 @@ def save_recovery_state(state, directory, *, precision_contract_id, precision_ma
                     "cursor.pt", "strict_rng.pt", "precision.json"]
         if accelerator.scaler is not None:
             required.append("scaler.pt")
-        progress = json.loads((temporary / "train_state.json").read_text())
+        progress = json.loads((temporary / "train_state.json").read_text(encoding="utf-8"))
         if progress.get("current_step") != step:
             raise ValueError("Training hook step differs from recovery step")
         files = {}
@@ -147,7 +147,7 @@ def validate_recovery_state(path, *, owner_root, precision_contract_id,
         manifest = path / "snapshot.json"
         if manifest.is_symlink() or not manifest.is_file():
             raise ValueError("Missing committed recovery manifest")
-        metadata = json.loads(manifest.read_text())
+        metadata = json.loads(manifest.read_text(encoding="utf-8"))
         if metadata.get("schema") != SCHEMA or metadata.get("committed") is not True:
             raise ValueError("Invalid recovery manifest")
         step = metadata["global_step"]
@@ -173,9 +173,9 @@ def validate_recovery_state(path, *, owner_root, precision_contract_id,
         for name, identity in metadata["files"].items():
             if Path(name).name != name or hash_file(path / name) != identity or identity["size"] <= 0:
                 raise ValueError(f"Recovery file hash differs: {name}")
-        if json.loads((path / "train_state.json").read_text()).get("current_step") != step:
+        if json.loads((path / "train_state.json").read_text(encoding="utf-8")).get("current_step") != step:
             raise ValueError("Recovery train step differs")
-        precision = json.loads((path / "precision.json").read_text())
+        precision = json.loads((path / "precision.json").read_text(encoding="utf-8"))
         binding = {k: precision[k] for k in ("mode", "base", "execution")}
         if precision != _precision(binding, metadata["precision_contract_id"],
                                   metadata["precision_manifest_id"], metadata["counters"]):

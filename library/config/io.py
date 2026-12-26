@@ -542,6 +542,7 @@ def _git_sha() -> Optional[str]:
             ["git", "rev-parse", "HEAD"],
             stderr=subprocess.DEVNULL,
             text=True,
+            timeout=5,
             **no_window_kwargs(),
         ).strip()
         return sha or None

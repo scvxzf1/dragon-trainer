@@ -155,5 +155,5 @@ class AdapterNetworkBase(nn.Module):
 
             weights_sd = load_file(file)
         else:
-            weights_sd = torch.load(file, map_location="cpu")
+            weights_sd = torch.load(file, map_location="cpu", weights_only=True)
         return self.load_state_dict(weights_sd, strict=False)

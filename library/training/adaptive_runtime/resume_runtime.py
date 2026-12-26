@@ -102,7 +102,7 @@ def restore(trainer, args, accelerator, loader, model, network, optimizer):
     if "attempted_steps" in counts and not (
             counts["attempted_steps"] == counts["effective_steps"] + counts["skipped_steps"] == step):
         raise ValueError("Recovery native counters differ")
-    precision = json.loads((Path(request["path"]) / "precision.json").read_text())
+    precision = json.loads((Path(request["path"]) / "precision.json").read_text(encoding="utf-8"))
     expected = {"mode": getattr(runtime.args, "adaptive_resolved_mode", None) or runtime.args.adaptive_precision,
                 "base": getattr(runtime, "_base", None), "execution": getattr(runtime, "_execution", None)}
     from .resume_checkpoint import _precision
