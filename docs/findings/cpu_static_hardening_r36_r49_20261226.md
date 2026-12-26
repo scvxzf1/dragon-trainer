@@ -1,9 +1,15 @@
-# R36–R49 静态与 CPU 治理总账
+# R36–R59 静态、CPU 与单卡验收总账
 
-状态：已按 `36309f20` 核对源码、提交与 CPU 用例（L0）。本轮未运行模块单测或 GPU 回归，表中用例仅标示覆盖范围。
+状态：已按 `89c48f59` 核对源码、提交、全仓 CPU 回归与单卡 CUDA 冒烟（功能/回归阶段收口；独占卡基准、质量 A/B 与双卡/V100 项仍待对应环境验收）。
 
-范围从 R36 `33491040` 到 R49 后的 `36309f20`。R36 将谱梯度白化默认后端切换为 `eigh_tiered`，历史测量与长训边界见[白化报告](energy_eq_fast_whitening_20261225.md)。
+初始范围从 R36 `33491040` 到 R49 后的 `36309f20`；后续补入 R50–R59（`2f1dd415`..`89c48f59`）修复与本机单卡验收记录。R36 将谱梯度白化默认后端切换为 `eigh_tiered`，历史测量与长训边界见[白化报告](energy_eq_fast_whitening_20261225.md)。
 R38 明确 MOSS 换块须开启 `gradient_checkpointing`，并收紧 flow 权重与 Huber 参数校验。R39 对应普通提交 `0e5900c1`，修复 Conv2d 与 4D Linear 的掩码布局及 DoRA 幅值、偏置和 FP16 边界。
+
+## 单卡验收环境与边界
+
+- **宿主机**：单卡可见（`GPU 0`，sm_86，`20480 MiB` 显存，`PyTorch 2.12.0+cu130` / CUDA `13.0`）。
+- **显存争用说明**：验收期间 `blender` 常驻约 `1998 MiB`（`nvidia-smi` 记录 `2069 MiB` 已用 / `17984 MiB` 可用）。因此仅宣称功能与数值回归结果，不做严格吞吐、延迟或峰值显存基准结论。
+- **未解锁环境**：当前无第 2 张 GPU（双卡 NCCL 与 PP v0 联机恢复无法运行），也无 `sm<80`（V100/Turing）设备；可选包 `prodigy-plus-schedule-free` 未安装。
 
 ## 8 个模块的接线状态
 
@@ -38,14 +44,39 @@ R38 明确 MOSS 换块须开启 `gradient_checkpointing`，并收紧 flow 权重
 
 探测缓存能否复用时，latent 需传入原图路径、TE 需传入预期文本摘要，才会执行对应的源摘要检查。若旧缓存仅缺少 `source_sha256` 或 `caption_sha256`，默认允许复用，开启 `require_cache_identity` 则重建。
 
-## 待 GPU 集中验收
+## R50–R59 修复与测试补齐
 
-以下均为本轮未运行项。独立模块先做算子对照，训练 A/B 以完成接线并通过相应门禁为前提。
-
-| 环境 | 待验项目 | 观察项 |
+| 轮次 | 提交 | 主要变更与验证 |
 | --- | --- | --- |
-| CUDA 多流 | MOSS 激活卸载真实 D2H/H2D、预取、槽位复用与关闭 | 事件顺序、梯度一致性、峰值显存及在途拷贝是否完成 |
-| CUDA 混合精度 | LoRA 插件掩码、融合与解融合、DoRA 分块、BatchedMuon 对照父类 | FP16/BF16 前反向、梯度与更新误差、别名回退 |
-| GA102 训练 A/B | `eigh_tiered` 与 `eigh` 多种子 400+ 步对照 | 画质、loss 漂移、稳定性、步时与峰值显存 |
-| GA102 分项 A/B | MOSS 轮廓损失、低噪声调度与自适应采样、残差旋转，Anima 适配器 FP32、INT8 输入中心化 | 各自对照基线，核对采样分布、数值误差或训练质量及开销 |
-| 双卡 NCCL | PP 分 rank 保存、中断续训、`LATEST.json` 发布和多卡恢复 | 各 rank 的步数、状态与恢复后更新一致性，故障时能否拒绝不完整存档 |
+| R50 | `2f1dd415` | 文档腐朽治理、路径与状态同步及初始 R36–R49 总账。 |
+| R51 | `75f9f9b9` | `fera_fecl_weight > 0` 缺少 `z_base` 生产方时 fail-closed（`9e6c50af`），并同步 README 与结构/配置文档（`9bea4ea9`）。 |
+| R52 | `49ba7d94` | LoKr Triton 反向在多组 BF16/FP16 下改用 FP32 计算一次 `grad_x`，修复低精度抵消误差（`200da005`）。 |
+| 预检修正 | `3e4853c4`、`df59c2fc` | 对齐 VAE dtype 探测失败回退 FP32 契约测试；隔离 `image_test_service` 测试免受宿主模型与全局配置影响。 |
+| R55 | `be860975` | FSDP2 数值任务在 CUDA 宿主上使用 Gloo 时显式绑定 `DeviceMesh`（`06e1bb4a`）。 |
+| R56 | `80ad1e8e` | 修复 Batches 13–17 暴露的 3 处回归与 5 处契约漂移：恢复 `history_config_chips._infer_model_family` 的 `None -> "anima"`、`model-family.js` 将 plain-LoRA 固定门限收回 `moss_image`、`scripts/dcw/measure_bias.py` `sys.path` 引导，并同步推理/Qwen/MOSS INT8/Web GPU 仲裁测试。 |
+| R57 | `27ee0121` | 补齐 `scripts/dcw/collect_fei_sidecar.py` 与 `train_fusion_head.py` 的 `sys.path` 引导（`c477db40`）；修复 `TrainingSamplePrompts.test.tsx` `/api/config/model-families` mock（`98005e00`）。 |
+| R58 | `c3398936` | 修复 Batch 19 暴露的 3 处契约测试漂移：`test_dit_prefix_variants.py` 构造完整 `LLMAdapter` state dict、`test_mem_efficient_sdpa.py` stub `flash_attn_available_for_tensor`、`test_webui_jetfire_m23_wiring.py` 改为严格解析 `model-family-snapshot.generated.js`。 |
+| R59 | `89c48f59` | 修复 `library/training/adaptive_runtime/islands.py` 漏检共享 `nn.Parameter` 别名（含未选中消费者），转正 `test_adaptive_precision_aliases.py` 的 3 个 strict `xfail`（`6f36d6ad`）；为 `config_compat.py`、`config_explain.py`、`edit.py`、`merge_to_dit.py` 补齐幂等 `ROOT` `sys.path` 引导并新增 `tests/test_cli_direct_syspath.py`（`d74ce04c`）。 |
+
+## 已执行的单卡与全仓验证
+
+| 类别 | 结果与范围 |
+| --- | --- |
+| 静态门禁 | `tasks.py type-check`（`27ee0121`）：`0 errors, 0 warnings, 0 informations`；R59 改动文件定向 `type-check`（`config_compat.py`、`config_explain.py`、`islands.py`）：`0 errors, 0 warnings, 0 informations`；`tasks.py vendor-sync --check`（`89c48f59`）：`vendor trees fresh.`；`custom_nodes/` 16 个非 `_vendor` `.py` 文件 `py_compile` 通过。 |
+| 前端 `/next` | `web-next-check`（`27ee0121`）：`tsc -b` 0 错误，Vitest `181/181` 文件（`1228/1228` 用例）；`web-next-build` 已发布（R58–R59 未改前端）。 |
+| 文档完整性 | `tests/test_documentation_integrity.py`：将在本总账提交时复跑校验。 |
+| 单卡 CUDA 与 Triton | Batch 11–18：`CONVROT_RUN_CUDA_TESTS=1`（`83 passed`）、`ANIMA_RUN_BLOCK_SWAP_CUDA_TESTS=1`（`34 passed`）、`ANIMA_RUN_SPLIT_ATTENTION_CUDA=1`（`7 passed`）、`MOSS_FP16_AMP_CUDA=1`（`7 passed`）、`test_jetfire_m23_wiring.py`（`50 passed`）、`ANIMA_HOT_COMPILE_BACKEND=inductor`（`12 passed`）、`test_moss_image_pp_checkpoint.py`（`11 passed`）、`test_moss_image_pp_trainer_checkpoint.py`（`13 passed`）、`test_qwen_nf4_compile_training.py`（`8 passed`）；独立 CUDA 冒烟 7/7 通过（其中 `activation_offload_cuda` 在小型 6 层 MLP 上记录 `slot_allocations=0`，真实 MOSS 计算图上的槽位复用仍待接线后核验）。 |
+| 新增单卡补跑（本轮） | `FLOW_STEP_CUDA=1` 运行 `tests/test_flow_step.py` 与 `tests/test_flow_step_assert_async.py`：`24 passed in 43.77s`（覆盖原 Batch 6 的 6 项 skip）。R59 合入后单卡运行 `test_adaptive_precision_aliases.py`、`test_adaptive_runtime.py`、`test_adaptive_precision_math.py`、`test_block_swap_mixed_precision.py`、`test_cli_direct_syspath.py`、`test_merge_to_dit.py`：`70 passed, 14 warnings in 40.15s`（含 4 项 CUDA 用例，0 skip）。 |
+| Batch 19 全量未扫集 | CPU 模式（`CUDA_VISIBLE_DEVICES=""`）扫完此前未记录的 470 个测试文件：Batch 19A `2675 passed`、19B-00 `1765 passed, 1 skipped, 4 failed`、19B-01 `1848 passed, 1 failed`、19C `758 passed, 3 xfailed`（合计 `7046 passed, 1 skipped, 3 xfailed, 5 failed`）。5 处失败已在 R58 修复并验证 `54 passed`；19C 的 3 处 `xfail` 已在 R59 转为正式通过用例。 |
+
+## 待后续环境验收
+
+以下项仍未在目标环境中验证，不计入已通过范围。
+
+| 环境 | 待验项目 | 观察项 / 阻塞原因 |
+| --- | --- | --- |
+| 独占 GPU 0（无 `blender` + 锁频） | R52 LoKr FP32 `grad_x` 开销、Jetfire `dY` 复用与 `split_attention` SAC 基准、`eigh_tiered` 与 `eigh` 多种子 400+ 步 A/B、R38 异步检查与 DoRA 分块 ROI | `blender` 常驻占用约 `1998 MiB`，当前未做严格吞吐或显存基准。 |
+| 真实 MOSS 接线后（CUDA 多流） | MOSS 激活卸载真实 D2H/H2D、预取、槽位复用与关闭；轮廓损失、低噪声调度与自适应采样、残差旋转 A/B | 独立冒烟在小图上 `slot_allocations=0`；默认训练尚未接入这 5 项及 Anima 适配器 FP32、INT8 输入中心化。 |
+| 可选依赖 | `tests/test_training_optimizers.py` 的 3 项 skip | 本机未安装 `prodigy-plus-schedule-free`。 |
+| `sm<80`（V100/Turing） | `test_krea2_nf4_dir1.py`、`test_krea2_attention_backend.py`、`test_webui_krea2_fp16_wiring.py`、`test_flash_attn_v100_compile.py` 中 `sm<80` / `flash-attention-v100` 相关 skip | 本机为 `sm_86`，不满足硬件前提。 |
+| 双卡 NCCL / 双 V100 | `test_anima_pp_trainer_hot.py`、`test_moss_image_pp_trainer_hot.py`、`test_family_inference_runner_hot.py`、`test_fp16_transaction_cuda.py`、`test_multigpu_reference_hot.py`、`test_multigpu_pinned_*.py` 及 PP 分 rank 保存/续训/`LATEST.json` 一致性 | 宿主机仅 1 张可见 GPU。 |
