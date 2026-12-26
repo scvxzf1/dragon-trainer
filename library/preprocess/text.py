@@ -9,6 +9,9 @@ tokenize→encode→(LLM-adapter)→save loop, and the pooled reduction live her
 
 from __future__ import annotations
 
+from dataclasses import asdict, fields, is_dataclass
+import hashlib
+import json
 import logging
 import random
 from pathlib import Path
@@ -27,6 +30,53 @@ from library.training import numerical_observation
 from library.training.prior_preservation import build_diff_output_prior_caption
 
 logger = logging.getLogger(__name__)
+
+
+def _canonicalize_caption_value(value):
+    if is_dataclass(value):
+        return {
+            field.name: _canonicalize_caption_value(getattr(value, field.name))
+            for field in fields(value)
+        }
+    if isinstance(value, dict):
+        return {
+            key: _canonicalize_caption_value(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [_canonicalize_caption_value(item) for item in value]
+    if isinstance(value, (set, frozenset)):
+        items = [_canonicalize_caption_value(item) for item in value]
+        return sorted(
+            items,
+            key=lambda item: json.dumps(
+                item,
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            ),
+        )
+    return value
+
+
+def caption_source_sha256(source: CaptionSource) -> str:
+    """Return a stable digest for the resolved, pre-variant caption source."""
+    if source.captions is not None:
+        payload = {"mode": "captions", "texts": list(source.caption_texts())}
+    elif source.structured is not None:
+        payload = {
+            "mode": "structured",
+            "structured": _canonicalize_caption_value(asdict(source.structured)),
+        }
+    else:
+        payload = {"mode": "text", "text": source.text}
+    canonical = json.dumps(
+        payload,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
 
 
 def normalize_keep_tokens_separator(value: str | None) -> str:

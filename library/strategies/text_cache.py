@@ -254,14 +254,29 @@ class FamilySafetensorsTextCacheStrategy(VariantSafetensorsTextCacheStrategy):
         expected_multi_source: Optional[bool] = None,
         expected_keep_tokens: Optional[int] = None,
         expected_keep_tokens_separator: Optional[str] = None,
+        expected_caption_sha256: Optional[str] = None,
     ) -> bool:
         if not self.cache_to_disk or not os.path.exists(npz_path):
             return False
-        if self.skip_disk_cache_validity_check:
+        expected_caption_sha256 = str(expected_caption_sha256 or "").strip()
+        if self.skip_disk_cache_validity_check and not expected_caption_sha256:
             return True
         try:
             with safe_open(npz_path, framework="pt") as handle:
                 metadata = handle.metadata() or {}
+                if expected_caption_sha256:
+                    cached_caption_sha256 = str(
+                        metadata.get("caption_sha256") or ""
+                    ).strip()
+                    if cached_caption_sha256:
+                        if cached_caption_sha256 != expected_caption_sha256:
+                            return False
+                    elif self.require_cache_identity:
+                        return False
+                    else:
+                        _identity.warn_legacy("text encoder", npz_path)
+                if self.skip_disk_cache_validity_check:
+                    return True
                 self._validate_cache_metadata(metadata, npz_path)
                 if expected_keep_tokens is not None:
                     expected_value = max(0, int(expected_keep_tokens))
@@ -438,6 +453,9 @@ class FamilySafetensorsTextCacheStrategy(VariantSafetensorsTextCacheStrategy):
                 }
             if self.cache_to_disk:
                 metadata = self._cache_metadata()
+                caption_sha256 = getattr(info, "caption_sha256", "")
+                if caption_sha256:
+                    metadata["caption_sha256"] = str(caption_sha256)
                 if hasattr(info, "keep_tokens"):
                     metadata["caption_keep_tokens"] = str(max(0, int(getattr(info, "keep_tokens", 0) or 0)))
                 if hasattr(info, "keep_tokens_separator"):
