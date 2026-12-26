@@ -159,12 +159,17 @@ def save_trainer_resume(
     shared so both ranks fail together instead of one writing a half-resume.
     """
 
+    from .checkpoint_artifacts import _atomic_checkpoint_file
+
     error: dict = {"rank": int(rank), "error": None, "code": None}
     path = trainer_state_path(root, rank)
     try:
-        torch.save(payload, path)
+        with _atomic_checkpoint_file(path, binary=True) as handle:
+            torch.save(payload, handle)
     except Exception as exc:  # noqa: BLE001 - negotiated below
         error["error"] = f"rank {rank}: {type(exc).__name__}: {exc}"
+        if notes := getattr(exc, "__notes__", None):
+            error["error"] += "\n" + "\n".join(notes)
         error["code"] = getattr(exc, "code", None)
     _gather_errors(error, group=group, context="PP trainer resume save")
     return str(path)

@@ -14,6 +14,7 @@ from safetensors import safe_open
 from safetensors.torch import save_file
 
 from library import cache_identity as _identity
+from library.io.cache import atomic_save_safetensors
 from library.models.family_registry import (
     get_model_family_spec,
     validate_text_cache_metadata,
@@ -460,10 +461,11 @@ class FamilySafetensorsTextCacheStrategy(VariantSafetensorsTextCacheStrategy):
                     metadata["caption_keep_tokens"] = str(max(0, int(getattr(info, "keep_tokens", 0) or 0)))
                 if hasattr(info, "keep_tokens_separator"):
                     metadata["caption_keep_tokens_separator"] = str(getattr(info, "keep_tokens_separator", "") or "").strip()
-                save_file(
+                atomic_save_safetensors(
                     save_dict,
                     info.text_encoder_outputs_npz,
                     metadata=metadata,
+                    save_fn=save_file,
                 )
             elif use_variants:
                 end = offset + len(variants)

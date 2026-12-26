@@ -17,7 +17,7 @@ import torch
 from PIL import Image
 from torch.utils.data import DataLoader, Dataset
 
-from library.io.cache import resolve_cache_path
+from library.io.cache import atomic_save_safetensors, resolve_cache_path
 from library.io.cache_names import pe_cache_suffix
 from library.datasets.image_utils import IMAGE_TRANSFORMS
 from library.preprocess._dataset import (
@@ -198,7 +198,7 @@ def cache_pe_features(
             save_dict = {
                 "image_features": feats.detach().to(save_dtype).cpu().contiguous()
             }
-            save_file(save_dict, dst, metadata=metadata)
+            atomic_save_safetensors(save_dict, dst, metadata=metadata, save_fn=save_file)
             stats.written += 1
             if progress is not None:
                 progress(1, detail=f"{Path(src).name} → T={feats.shape[0]}")
@@ -264,15 +264,15 @@ def write_pe_centroid(
     from safetensors.torch import save_file
 
     n, centroid = compute_pe_centroid(cache_dir, encoder=encoder, limit=limit)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    save_file(
+    atomic_save_safetensors(
         {"centroid": centroid.contiguous()},
-        str(out_path),
+        out_path,
         metadata={
             "encoder": encoder,
             "n_images": str(n),
             "d_enc": str(centroid.shape[0]),
             "pool": "mean_over_patch_tokens",
         },
+        save_fn=save_file,
     )
     return n, centroid

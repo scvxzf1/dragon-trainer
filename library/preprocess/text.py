@@ -20,7 +20,7 @@ import torch
 from PIL import Image
 
 from library import cache_identity as _identity
-from library.io.cache import POOLED_CACHE_SUFFIX, TE_CACHE_SUFFIX, resolve_cache_path
+from library.io.cache import POOLED_CACHE_SUFFIX, TE_CACHE_SUFFIX, atomic_save_safetensors, resolve_cache_path
 from library.models.family_registry import get_model_family_spec
 from library.preprocess.captions import CaptionSource, read_caption_source
 from library.preprocess._dataset import PreprocessStats, walk_images
@@ -571,7 +571,7 @@ def cache_text_embeddings(
                     save_dict["prior_crossattn_emb"] = prior_crossattn_emb[i]
                 _note_sidecar_numeric(cache_path, save_dict)
                 entry_metadata = {**cache_metadata, "caption_sha256": caption_sha256}
-                save_file(save_dict, str(cache_path), metadata=entry_metadata)
+                atomic_save_safetensors(save_dict, cache_path, metadata=entry_metadata, save_fn=save_file)
                 stats.written += 1
                 if progress is not None:
                     progress(1, detail=f"{img_path.name}")
@@ -621,7 +621,7 @@ def cache_text_embeddings(
                         save_dict[f"prior_crossattn_emb_v{vi}"] = prior_crossattn_emb[flat_idx]
                 _note_sidecar_numeric(cache_path, save_dict)
                 entry_metadata = {**cache_metadata, "caption_sha256": caption_sha256}
-                save_file(save_dict, str(cache_path), metadata=entry_metadata)
+                atomic_save_safetensors(save_dict, cache_path, metadata=entry_metadata, save_fn=save_file)
                 offset += variant_count
                 stats.written += 1
                 if progress is not None:
@@ -652,7 +652,7 @@ def _emit_pooled(te_path: Path, pooled_path: Path) -> bool:
     else:
         return False
 
-    save_file(out, str(pooled_path))
+    atomic_save_safetensors(out, pooled_path, save_fn=save_file)
     return True
 
 

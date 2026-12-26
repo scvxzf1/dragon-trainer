@@ -10,18 +10,45 @@ import logging
 import os
 import random
 import re
+import tempfile
 from pathlib import Path
 from typing import NamedTuple
 
 import numpy as np
 import torch
-from safetensors.torch import load_file
+from safetensors.torch import load_file, save_file
 
 logger = logging.getLogger(__name__)
 
 LATENT_CACHE_SUFFIX = "_anima.npz"
 TE_CACHE_SUFFIX = "_anima_te.safetensors"
 POOLED_CACHE_SUFFIX = "_anima_pooled.safetensors"
+
+
+def atomic_save_safetensors(tensors, path, metadata=None, save_fn=None):
+    """Publish a complete safetensors file without truncating an existing cache."""
+    target = Path(path).absolute()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=target.parent, prefix=f".{target.name}.", suffix=".tmp", delete=False
+        ) as tmp:
+            tmp_path = Path(tmp.name)
+
+        save = save_fn or save_file
+        if metadata is None:
+            save(tensors, str(tmp_path))
+        else:
+            save(tensors, str(tmp_path), metadata=metadata)
+        os.replace(tmp_path, target)
+    except BaseException as error:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError as cleanup_error:
+                error.add_note(f"Failed to remove temporary cache {tmp_path}: {cleanup_error}")
+        raise
 
 
 def resolve_cache_path(

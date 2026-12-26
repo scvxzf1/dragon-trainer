@@ -30,6 +30,8 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
@@ -113,6 +115,39 @@ def create_run_root(root: str | Path) -> Path:
         ) from exc
     return path
 
+@contextmanager
+def _atomic_checkpoint_file(target: str | Path, *, binary: bool = False, os_module=os):
+    """Publish a closed file in the same directory, discarding incomplete writes."""
+    # Resolve relative names before serialization can change the working directory.
+    path = Path(target).absolute()
+    replace = getattr(os_module, "replace", os.replace)
+    temporary = tempfile.NamedTemporaryFile(
+        mode="wb" if binary else "w",
+        encoding=None if binary else "utf-8",
+        dir=path.parent,
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+        delete=False,
+    )
+    tmp_path = Path(temporary.name)
+    try:
+        yield temporary
+        temporary.flush()
+        temporary.close()
+        replace(tmp_path, str(path) if isinstance(target, str) else path)
+    except BaseException as exc:
+        # Preserve the original failure (including its PP code) during cleanup.
+        try:
+            temporary.close()
+        except OSError as close_error:
+            exc.add_note(f"Failed to close {tmp_path}: {close_error}")
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError as unlink_error:
+            exc.add_note(f"Failed to remove {tmp_path}: {unlink_error}")
+        raise
+
+
 def save_stage_checkpoint(
     root: str | Path,
     snapshot: PpStageSnapshot,
@@ -135,18 +170,15 @@ def save_stage_checkpoint(
             f"{path} already exists; refusing to overwrite an existing stage "
             "artifact",
         )
-    temporary = path.with_suffix(path.suffix + ".tmp")
-    torch.save(snapshot.as_payload(), temporary)
-    os.replace(temporary, path)
+    with _atomic_checkpoint_file(path, binary=True) as handle:
+        torch.save(snapshot.as_payload(), handle)
     return path
 
 def _write_manifest(root: str | Path, manifest: Mapping[str, Any]) -> Path:
     path = manifest_path(root)
-    temporary = path.with_suffix(path.suffix + ".tmp")
-    with open(temporary, "w", encoding="utf-8") as handle:
+    with _atomic_checkpoint_file(path) as handle:
         json.dump(dict(manifest), handle, indent=2, sort_keys=True)
         handle.write("\n")
-    os.replace(temporary, path)
     return path
 
 def _mark_failed(root: str | Path, detail: str) -> None:

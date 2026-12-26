@@ -90,6 +90,7 @@ def save_pp_bundle(args, runtime, *, counters: PpLoopCounters, scheduler, run_id
     """Save the negotiated PP bundle + trainer-level state; never overwrite."""
 
     from library.training.pp.checkpoint import save_distributed_checkpoint
+    from library.training.pp.checkpoint_artifacts import _atomic_checkpoint_file
     from library.training.pp.trainer_resume import (
         capture_trainer_payload,
         save_trainer_resume,
@@ -138,7 +139,11 @@ def save_pp_bundle(args, runtime, *, counters: PpLoopCounters, scheduler, run_id
         dist_module.barrier(group=group)
     if accelerator.is_main_process:
         pointer = os_module.path.join(str(args.output_dir), "pp_runs", "LATEST.json")
-        with open(pointer, "w", encoding="utf-8") as handle:
+        # Older facade overrides only needed path.join to publish the pointer.
+        dirname = getattr(os_module.path, "dirname", _DEFAULT_OS.path.dirname)
+        makedirs = getattr(os_module, "makedirs", _DEFAULT_OS.makedirs)
+        makedirs(dirname(pointer), exist_ok=True)
+        with _atomic_checkpoint_file(pointer, os_module=os_module) as handle:
             json_module.dump({"run_id": run_id, "root": str(result.root), "step": int(result.step)}, handle)
         logger_obj.info("PP bundle saved: %s (step %s)", result.root, result.step)
     return str(result.root)
