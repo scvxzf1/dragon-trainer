@@ -7,7 +7,7 @@ from safetensors import SafetensorError, safe_open
 from safetensors.torch import save_file
 
 from library import cache_identity as _identity
-from library.io.cache import resolve_cache_path
+from library.io.cache import atomic_save_safetensors, resolve_cache_path
 from library.strategies.latent_cache import FamilyLatentCacheStrategy
 from library.strategies.text import TextEncoderOutputsCachingStrategy
 from library.strategies.text_cache import VariantSafetensorsTextCacheStrategy
@@ -207,8 +207,6 @@ class MossImageTextCache(VariantSafetensorsTextCacheStrategy, TextEncoderOutputs
             else:
                 tensors.update({"hiddens": encoded[0][0], "mask": encoded[0][1]})
             if self.cache_to_disk:
-                path = Path(info.text_encoder_outputs_npz)
-                path.parent.mkdir(parents=True, exist_ok=True)
                 metadata = text_cache_metadata(self.quantization, self.max_text_tokens)
                 if use_variants:
                     metadata["caption_shuffle_variants"] = str(
@@ -224,7 +222,9 @@ class MossImageTextCache(VariantSafetensorsTextCacheStrategy, TextEncoderOutputs
                 caption_sha256 = str(getattr(info, "caption_sha256", "") or "").strip()
                 if caption_sha256:
                     metadata["caption_sha256"] = caption_sha256
-                save_file(tensors, str(path), metadata=metadata)
+                atomic_save_safetensors(
+                    tensors, info.text_encoder_outputs_npz, metadata=metadata, save_fn=save_file,
+                )
             else:
                 if use_variants:
                     max_length = max(item[0].shape[0] for item in encoded)

@@ -85,6 +85,7 @@ def main() -> None:
     parser.add_argument("--path_pattern", default="*")
     parser.add_argument("--min_pixels", type=int, default=0)
     parser.add_argument("--overwrite", action="store_true")
+    parser.add_argument("--require_cache_identity", action="store_true")
     parser.add_argument("--prefer_json_caption", action="store_true")
     parser.add_argument("--caption_source_mode", choices=["auto", "txt", "json", "captions_json"])
     parser.add_argument("--caption_extension", default=".txt")
@@ -113,8 +114,11 @@ def main() -> None:
     from library.models.moss_image.cache_policy import resolve_text_token_cap
 
     token_cap = resolve_text_token_cap(args.max_token_length)
-    caching = MossImageTextCache(True, 1, False, quantization=args.moss_te_quantization,
-                                 max_text_tokens=token_cap, encoder_path=args.qwen3)
+    caching = MossImageTextCache(
+        True, 1, False, quantization=args.moss_te_quantization,
+        max_text_tokens=token_cap, encoder_path=args.qwen3,
+        require_cache_identity=args.require_cache_identity,
+    )
     tokenizer = MossImageTokenizeStrategy(args.qwen3, max_length=token_cap)
     encoder = load_moss_text_encoder(
         args.qwen3, dtype=torch.bfloat16, device="cpu", quantization=args.moss_te_quantization,
