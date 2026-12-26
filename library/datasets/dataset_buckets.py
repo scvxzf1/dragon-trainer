@@ -10,6 +10,7 @@ import logging
 import os
 import random
 import math
+from functools import wraps
 from typing import Any, List, Tuple
 
 import numpy as np
@@ -17,7 +18,7 @@ import torch
 from PIL import Image
 from tqdm import tqdm
 
-from library.datasets.buckets import BucketBatchIndex, BucketManager
+from library.datasets.buckets import BucketBatchIndex, BucketManager, pinned_order_enabled
 
 logger = logging.getLogger(__name__)
 
@@ -142,6 +143,7 @@ class DatasetBucketsMixin:
                     BucketBatchIndex(bucket_index, self.batch_size, batch_index)
                 )
 
+        self._bucket_origin = None
         self.shuffle_buckets()
         self._length = len(self.buckets_indices)
 
@@ -289,6 +291,47 @@ class DatasetBucketsMixin:
         self.make_buckets(constant_token_buckets=constant_token)
         return True
 
+    def __init_subclass__(cls, **kwargs):
+        super().__init_subclass__(**kwargs)
+        # Guard the direct mixin owner (BaseDataset), not dataset overrides.
+        # Its epoch log runs before shuffle_buckets; Rich rendering itself can
+        # consume the Python RNG saved by a stateful data cursor.
+        setter = cls.__dict__.get("set_current_epoch")
+        if DatasetBucketsMixin not in cls.__bases__ or setter is None:
+            return
+
+        @wraps(setter)
+        def set_current_epoch(self, epoch):
+            previous = self.current_epoch
+            if epoch == previous:
+                return setter(self, epoch)
+            state = random.getstate()
+            try:
+                result = setter(self, epoch)
+                if epoch < previous:
+                    self._rewind_buckets(epoch)
+                return result
+            finally:
+                random.setstate(state)
+
+        cls.set_current_epoch = set_current_epoch
+
+    def _rewind_buckets(self, epoch):
+        # BaseDataset only assigns the epoch on rollback. Replay the cumulative
+        # permutations without calling the public shuffle hook a second time.
+        origin = getattr(self, "_bucket_origin", None)
+        if origin is None or self.bucket_manager is None:
+            return
+        start, indices, samples = origin
+        if epoch < start:
+            return
+        self.buckets_indices[:] = indices
+        for bucket, saved in zip(self.bucket_manager.buckets, samples):
+            bucket[:] = saved
+        for replay_epoch in range(start + 1, epoch + 1):
+            self._shuffle_buckets_unpinned(replay_epoch)
+            _repin_pinned_order(self)
+
     def shuffle_buckets(self):
         """Reshuffle the batch descriptor order, then honour the pinned-order gate.
 
@@ -298,21 +341,32 @@ class DatasetBucketsMixin:
         new caller cannot silently reintroduce a batch-size-dependent permutation
         (t39 / F-T35-1). No-op when ``ANIMA_MULTIGPU_PINNED_ORDER`` is unset.
         """
-        self._shuffle_buckets_unpinned()
+        self._shuffle_buckets_unpinned(self.current_epoch)
         _repin_pinned_order(self)
 
-    def _shuffle_buckets_unpinned(self):
-        # set random seed for this epoch
-        random.seed(self.seed + self.current_epoch)
+        # Keep one shallow snapshot per bucket build, never one per epoch.
+        if self.bucket_manager is None:
+            self._bucket_origin = None
+        elif self.current_epoch == 0 or getattr(self, "_bucket_origin", None) is None:
+            self._bucket_origin = (
+                self.current_epoch, self.buckets_indices.copy(),
+                [bucket.copy() for bucket in self.bucket_manager.buckets],
+            )
 
-        random.shuffle(self.buckets_indices)
+    def _shuffle_buckets_unpinned(self, epoch):
+        rng = random.Random(self.seed + epoch)
+        rng.shuffle(self.buckets_indices)
         # Stage scheduling intentionally empties inactive DatasetGroup members
         # and clears their stale bucket manager. Epoch propagation still visits
         # every member, so an empty member must be a valid no-op here.
         if self.bucket_manager is None:
             self._largest_bucket_index = None
             return
-        self.bucket_manager.shuffle()
+        # Mirror BucketManager.shuffle's gate and draw order with the same
+        # local generator used for descriptors. Its own shuffle uses global RNG.
+        if not pinned_order_enabled():
+            for bucket in self.bucket_manager.buckets:
+                rng.shuffle(bucket)
         self._largest_bucket_first()
 
     def _largest_bucket_first(self):

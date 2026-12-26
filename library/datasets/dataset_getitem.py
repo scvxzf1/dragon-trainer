@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import os
 import random
+from multiprocessing import current_process
 from typing import List, Optional
+from weakref import WeakKeyDictionary
 
 import torch
 
@@ -22,43 +24,51 @@ from library.datasets.dataset_getitem_sample import (
 from library.datasets.dataset_getitem_stack import assemble_training_example
 
 
-_SHARED_DATALOADER_EPOCH = None
-_SHARED_DATALOADER_STEP = None
-
-
-def register_shared_dataloader_state(epoch, step):
-    """Make collator counters available to forked or spawned workers."""
-    global _SHARED_DATALOADER_EPOCH, _SHARED_DATALOADER_STEP
-    _SHARED_DATALOADER_EPOCH = epoch
-    _SHARED_DATALOADER_STEP = step
+# Keep multiprocessing.Value out of the dataset pickle. Fork inherits these
+# bindings and spawn rebuilds them in collator_class.__setstate__.
+_DATASET_COUNTERS = WeakKeyDictionary()
 
 
 def register_dataset_dataloader_state(dataset, epoch, step):
-    """Attach counters to DatasetGroup leaves after the first collated batch."""
+    """Bind each leaf before its first index lookup."""
     datasets = getattr(dataset, "datasets", None)
     for member in datasets if datasets is not None else (dataset,):
         if hasattr(member, "current_epoch") and hasattr(member, "set_current_epoch"):
-            member._dataloader_epoch_ref = epoch
-            member._dataloader_step_ref = step
+            _DATASET_COUNTERS[member] = (epoch, step, member.current_epoch, member.current_step)
+
+
+def _bind_worker_counters(dataset):
+    worker = torch.utils.data.get_worker_info()
+    if worker is None:
+        return None
+    # Bootstrap passes dataset=None. WorkerInfo omits collate_fn, so use
+    # the worker's actual argument rather than an inherited process default.
+    from library.datasets.collator import collator_class
+
+    for collator in getattr(current_process(), "_args", ()):
+        if isinstance(collator, collator_class):
+            register_dataset_dataloader_state(
+                worker.dataset, collator.current_epoch, collator.current_step
+            )
+            return _DATASET_COUNTERS.get(dataset)
+    return None
 
 
 def _sync_dataloader_state(dataset):
-    epoch_ref = getattr(dataset, "_dataloader_epoch_ref", None)
-    step_ref = getattr(dataset, "_dataloader_step_ref", None)
-    if epoch_ref is None:
-        if torch.utils.data.get_worker_info() is None:
-            return
-        epoch_ref = _SHARED_DATALOADER_EPOCH
-        step_ref = _SHARED_DATALOADER_STEP
-    if epoch_ref is None:
+    state = _DATASET_COUNTERS.get(dataset) or _bind_worker_counters(dataset)
+    if state is None:
         return
 
-    epoch = int(epoch_ref.value)
-    if dataset.current_epoch != epoch:
+    epoch_ref, step_ref, last_epoch, last_step = state
+    epoch, step = int(epoch_ref.value), int(step_ref.value)
+    # An independent StatefulDatasetView can advance the same dataset while
+    # the ordinary loader's counters stay idle. Only apply counter changes.
+    if epoch != last_epoch and dataset.current_epoch != epoch:
         dataset.set_current_epoch(epoch)
-    step = int(step_ref.value)
-    if dataset.current_step != step:
+    if step != last_step and dataset.current_step != step:
         dataset.set_current_step(step)
+    if epoch != last_epoch or step != last_step:
+        _DATASET_COUNTERS[dataset] = (epoch_ref, step_ref, epoch, step)
 
 
 class DatasetGetItemMixin:
