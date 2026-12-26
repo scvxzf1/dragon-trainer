@@ -8,7 +8,7 @@
 
 | 记录 | 状态 | 阅读范围 |
 | --- | --- | --- |
-| **[cpu_static_hardening_r36_r49_20261226.md](cpu_static_hardening_r36_r49_20261226.md)** | 单卡功能收口，基准与双卡待验 | R36–R59 静态、CPU 与单卡验收总账，含 8 个模块接线状态、Batch 19 全仓回归、R50–R59 修复及独占卡/V100/双卡缺口。 |
+| **[cpu_static_hardening_r36_r49_20261226.md](cpu_static_hardening_r36_r49_20261226.md)** | 单卡功能收口，基准与双卡待验 | R36–R60 静态、CPU 与单卡验收总账，含 8 个模块接线状态、Batch 19 全仓回归、R50–R60 修复及独占卡/V100/双卡缺口。 |
 | **[experiment_governance_phase1_audit_20261205.md](experiment_governance_phase1_audit_20261205.md)** | 盘点快照 | 430 篇文档快照、专题归属、失效断言、更正来源和证据缺口。 |
 | [documentation_consolidation_20260706.md](documentation_consolidation_20260706.md) | 阶段快照 | 2026-07-06 文档库合并整理报告 |
 | [plugin_contract_release_audit_20261120.md](plugin_contract_release_audit_20261120.md) | 阶段快照 | 按阻断项查集成、复审与发布证据。 |

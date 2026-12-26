@@ -1,8 +1,8 @@
-# R36–R59 静态、CPU 与单卡验收总账
+# R36–R60 静态、CPU 与单卡验收总账
 
-状态：已按 `89c48f59` 核对源码、提交、全仓 CPU 回归与单卡 CUDA 冒烟（功能/回归阶段收口；独占卡基准、质量 A/B 与双卡/V100 项仍待对应环境验收）。
+状态：已按 `b1f5490d` 核对源码、提交、全仓 CPU 回归与单卡 CUDA 冒烟（功能/回归阶段收口；独占卡基准、质量 A/B 与双卡/V100 项仍待对应环境验收）。
 
-初始范围从 R36 `33491040` 到 R49 后的 `36309f20`；后续补入 R50–R59（`2f1dd415`..`89c48f59`）修复与本机单卡验收记录。R36 将谱梯度白化默认后端切换为 `eigh_tiered`，历史测量与长训边界见[白化报告](energy_eq_fast_whitening_20261225.md)。
+初始范围从 R36 `33491040` 到 R49 后的 `36309f20`；后续补入 R50–R60（`2f1dd415`..`b1f5490d`）修复与本机单卡验收记录。R36 将谱梯度白化默认后端切换为 `eigh_tiered`，历史测量与长训边界见[白化报告](energy_eq_fast_whitening_20261225.md)。
 R38 明确 MOSS 换块须开启 `gradient_checkpointing`，并收紧 flow 权重与 Huber 参数校验。R39 对应普通提交 `0e5900c1`，修复 Conv2d 与 4D Linear 的掩码布局及 DoRA 幅值、偏置和 FP16 边界。
 
 ## 单卡验收环境与边界
@@ -44,7 +44,7 @@ R38 明确 MOSS 换块须开启 `gradient_checkpointing`，并收紧 flow 权重
 
 探测缓存能否复用时，latent 需传入原图路径、TE 需传入预期文本摘要，才会执行对应的源摘要检查。若旧缓存仅缺少 `source_sha256` 或 `caption_sha256`，默认允许复用，开启 `require_cache_identity` 则重建。
 
-## R50–R59 修复与测试补齐
+## R50–R60 修复与测试补齐
 
 | 轮次 | 提交 | 主要变更与验证 |
 | --- | --- | --- |
@@ -57,16 +57,17 @@ R38 明确 MOSS 换块须开启 `gradient_checkpointing`，并收紧 flow 权重
 | R57 | `27ee0121` | 补齐 `scripts/dcw/collect_fei_sidecar.py` 与 `train_fusion_head.py` 的 `sys.path` 引导（`c477db40`）；修复 `TrainingSamplePrompts.test.tsx` `/api/config/model-families` mock（`98005e00`）。 |
 | R58 | `c3398936` | 修复 Batch 19 暴露的 3 处契约测试漂移：`test_dit_prefix_variants.py` 构造完整 `LLMAdapter` state dict、`test_mem_efficient_sdpa.py` stub `flash_attn_available_for_tensor`、`test_webui_jetfire_m23_wiring.py` 改为严格解析 `model-family-snapshot.generated.js`。 |
 | R59 | `89c48f59` | 修复 `library/training/adaptive_runtime/islands.py` 漏检共享 `nn.Parameter` 别名（含未选中消费者），转正 `test_adaptive_precision_aliases.py` 的 3 个 strict `xfail`（`6f36d6ad`）；为 `config_compat.py`、`config_explain.py`、`edit.py`、`merge_to_dit.py` 补齐幂等 `ROOT` `sys.path` 引导并新增 `tests/test_cli_direct_syspath.py`（`d74ce04c`）。 |
+| R60 | `b1f5490d` | 为 `library/inference/latent_decode.py` 与 `networks/` 下 11 处裸 `torch.load` 显式补齐 `weights_only=True` 并新增 `tests/test_torch_load_weights_only.py`（`0c9a565c`）；为 `file_group_paths.py:_read_git_head_file`、`library/config/io.py:_git_sha`、`library/training/hashing.py:get_git_revision_hash` 补齐 `timeout=5`（`_read_git_head_file` 同步严格 UTF-8 `stdout` 解码、丢弃非 UTF-8 `stderr` 并收窄异常捕获），为 `resume_{checkpoint,runtime}.py` 5 处 JSON 读取显式补齐 `encoding="utf-8"` 并新增 `tests/test_io_timeout_utf8_hardening.py`（`41d0d327`）。 |
 
 ## 已执行的单卡与全仓验证
 
 | 类别 | 结果与范围 |
 | --- | --- |
-| 静态门禁 | `tasks.py type-check`（`27ee0121`）：`0 errors, 0 warnings, 0 informations`；R59 改动文件定向 `type-check`（`config_compat.py`、`config_explain.py`、`islands.py`）：`0 errors, 0 warnings, 0 informations`；`tasks.py vendor-sync --check`（`89c48f59`）：`vendor trees fresh.`；`custom_nodes/` 16 个非 `_vendor` `.py` 文件 `py_compile` 通过。 |
+| 静态门禁 | `tasks.py type-check`（`27ee0121`）：`0 errors, 0 warnings, 0 informations`；R59/R60 改动文件定向 `type-check`：`0 errors, 0 warnings, 0 informations`；`tasks.py vendor-sync --check`（`b1f5490d`）：`vendor trees fresh.`；`custom_nodes/` 16 个非 `_vendor` `.py` 文件 `py_compile` 通过。 |
 | 前端 `/next` | `web-next-check`（`27ee0121`）：`tsc -b` 0 错误，Vitest `181/181` 文件（`1228/1228` 用例）；`web-next-build` 已发布（R58–R59 未改前端）。 |
 | 文档完整性 | `tests/test_documentation_integrity.py`：将在本总账提交时复跑校验。 |
 | 单卡 CUDA 与 Triton | Batch 11–18：`CONVROT_RUN_CUDA_TESTS=1`（`83 passed`）、`ANIMA_RUN_BLOCK_SWAP_CUDA_TESTS=1`（`34 passed`）、`ANIMA_RUN_SPLIT_ATTENTION_CUDA=1`（`7 passed`）、`MOSS_FP16_AMP_CUDA=1`（`7 passed`）、`test_jetfire_m23_wiring.py`（`50 passed`）、`ANIMA_HOT_COMPILE_BACKEND=inductor`（`12 passed`）、`test_moss_image_pp_checkpoint.py`（`11 passed`）、`test_moss_image_pp_trainer_checkpoint.py`（`13 passed`）、`test_qwen_nf4_compile_training.py`（`8 passed`）；独立 CUDA 冒烟 7/7 通过（其中 `activation_offload_cuda` 在小型 6 层 MLP 上记录 `slot_allocations=0`，真实 MOSS 计算图上的槽位复用仍待接线后核验）。 |
-| 新增单卡补跑（本轮） | `FLOW_STEP_CUDA=1` 运行 `tests/test_flow_step.py` 与 `tests/test_flow_step_assert_async.py`：`24 passed in 43.77s`（覆盖原 Batch 6 的 6 项 skip）。R59 合入后单卡运行 `test_adaptive_precision_aliases.py`、`test_adaptive_runtime.py`、`test_adaptive_precision_math.py`、`test_block_swap_mixed_precision.py`、`test_cli_direct_syspath.py`、`test_merge_to_dit.py`：`70 passed, 14 warnings in 40.15s`（含 4 项 CUDA 用例，0 skip）。 |
+| 新增单卡补跑（本轮） | `FLOW_STEP_CUDA=1` 运行 `tests/test_flow_step.py` 与 `tests/test_flow_step_assert_async.py`：`24 passed in 43.77s`（覆盖原 Batch 6 的 6 项 skip）。R59 合入后单卡运行 6 组定向用例：`70 passed, 14 warnings in 40.15s`（含 4 项 CUDA 用例，0 skip）。R60 前置补跑 Batch 19 提及 CUDA 的 5 份测试文件（GPU 0）：`85 passed, 2 skipped, 14 warnings in 8.67s`（2 项 skip 为 `ANIMA_RUN_SPLIT_ATTENTION_CUDA!=1`，此前 Batch 11–18 已以 `7 passed` 覆盖）；R60 合入后运行 6 组定向回归（`test_torch_load_weights_only.py`、`test_io_timeout_utf8_hardening.py`、`test_qwen_image_2_1_latent_decode.py`、`test_lora_save_pipeline.py`、`test_web_config_file_groups.py`、`test_adaptive_runtime.py`）：`94 passed, 14 warnings in 35.71s`。 |
 | Batch 19 全量未扫集 | CPU 模式（`CUDA_VISIBLE_DEVICES=""`）扫完此前未记录的 470 个测试文件：Batch 19A `2675 passed`、19B-00 `1765 passed, 1 skipped, 4 failed`、19B-01 `1848 passed, 1 failed`、19C `758 passed, 3 xfailed`（合计 `7046 passed, 1 skipped, 3 xfailed, 5 failed`）。5 处失败已在 R58 修复并验证 `54 passed`；19C 的 3 处 `xfail` 已在 R59 转为正式通过用例。 |
 
 ## 待后续环境验收
