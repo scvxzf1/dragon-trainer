@@ -12,6 +12,7 @@ resolutions (one ``latents_{H}x{W}`` key each), so the skip is per-resolution
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import tempfile
@@ -19,6 +20,7 @@ import zipfile
 import zlib
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from io import BytesIO
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -87,6 +89,19 @@ def get_latents_npz_path(
     )
 
 
+def _open_latent_npz(npz_path: Path):
+    archive = np.load(npz_path, allow_pickle=False)
+    if isinstance(archive, np.ndarray):
+        raise ValueError("Expected a latent NPZ archive, got an NPY array")
+    return archive
+
+
+def _read_source_sha256(npz) -> str | None:
+    if "source_sha256" not in npz.files:
+        return None
+    return str(np.asarray(npz["source_sha256"]).item())
+
+
 def _latent_cached(
     npz_path: Path,
     w: int,
@@ -96,6 +111,7 @@ def _latent_cached(
     cache_identity: dict | None = None,
     require_cache_identity: bool = False,
     latent_channels: int | None = None,
+    image_path: Path | None = None,
 ) -> bool:
     """True iff ``npz_path`` already holds the ``(w, h)`` latent.
 
@@ -107,7 +123,7 @@ def _latent_cached(
         return False
     key = f"latents_{h // vae_spatial_compression}x{w // vae_spatial_compression}"
     try:
-        with np.load(npz_path, allow_pickle=False) as npz:
+        with _open_latent_npz(npz_path) as npz:
             if cache_identity is not None:
                 recorded = _identity.read_npz_stamp(npz)
                 # A sidecar encoded by a different VAE must be rebuilt even
@@ -120,6 +136,15 @@ def _latent_cached(
                     _identity.warn_legacy("VAE latent", npz_path)
             if key not in npz:
                 return False
+            if image_path is not None:
+                recorded_sha = _read_source_sha256(npz)
+                if recorded_sha is None and require_cache_identity:
+                    return False
+                if recorded_sha is not None:
+                    with image_path.open("rb") as source:
+                        current_sha = hashlib.file_digest(source, "sha256").hexdigest()
+                    if current_sha != recorded_sha:
+                        return False
             latent = npz[key]
             expected_hw = (h // vae_spatial_compression, w // vae_spatial_compression)
             if latent.dtype.kind != "f" or latent.ndim not in (3, 4):
@@ -131,6 +156,9 @@ def _latent_cached(
             if latent.ndim == 4 and latent.shape[1] != 1:
                 return False
             return bool(np.isfinite(latent).all())
+    except FileNotFoundError:
+        # A vanished source is reported per image by the decode stage.
+        return False
     except _CORRUPT_NPZ_ERRORS as exc:
         _warn_corrupt_latent_cache(npz_path, exc)
         return False
@@ -154,8 +182,8 @@ def count_pending_latents(
     ``pending`` is the number of images whose ``(W, H)`` latent isn't already
     on disk; ``total`` is every enumerated image. Mirrors the per-resolution
     skip in :func:`cache_latents`, so the entry point can skip the (slow) VAE
-    load entirely when ``pending == 0``. Reads only the requested latent array,
-    without decoding unrelated resolution keys.
+    load entirely when ``pending == 0``. Checks the source digest when recorded
+    and reads only the requested latent array.
     With ``overwrite`` every enumerated image counts as pending."""
     image_files = walk_images(data_dir, recursive=recursive, pattern=path_pattern)
     if overwrite:
@@ -178,6 +206,7 @@ def count_pending_latents(
                 cache_identity=cache_identity,
                 require_cache_identity=require_cache_identity,
                 latent_channels=latent_channels,
+                image_path=p,
             ):
                 pending += 1
     return pending, len(image_files)
@@ -199,20 +228,20 @@ def _decode_batch(
 ) -> tuple[
     list[Path],
     list[tuple[Path, str]],
-    list[tuple[Path, tuple[int, int]]],
+    list[tuple[Path, tuple[int, int], str]],
     "torch.Tensor | None",
 ]:
     """CPU stage: per-resolution skip-probe + decode + transform a batch.
 
     Returns ``(skipped, failed, kept, img_batch)`` — already-cached paths,
     ``(path, reason)`` for images that wouldn't decode (truncated / corrupt),
-    the ``(path, (w, h))`` survivors, and their stacked CPU tensor (``None`` if
+    the ``(path, (w, h), source_sha256)`` survivors, and their stacked CPU tensor (``None`` if
     nothing survived). A bad file is isolated to its own entry rather than
     raising, so one corrupt staged PNG can be reported without aborting the worker. Runs on a
     worker thread (pure PIL/numpy/torch-CPU), overlapping the previous GPU encode."""
     skipped: list[Path] = []
     failed: list[tuple[Path, str]] = []
-    kept: list[tuple[Path, tuple[int, int]]] = []
+    kept: list[tuple[Path, tuple[int, int], str]] = []
     tensors: list[torch.Tensor] = []
     for p in batch_paths:
         npz_path = get_latents_npz_path(
@@ -230,25 +259,38 @@ def _decode_batch(
             latent_channels=latent_channels,
             cache_identity=cache_identity,
             require_cache_identity=require_cache_identity,
+            image_path=p,
         ):
             skipped.append(p)
             continue
         try:
-            img_np = np.array(Image.open(p).convert("RGB"))
+            # Bind the digest to the bytes decoded here, even if the file is
+            # replaced before the asynchronous save.
+            source = p.read_bytes()
+            with Image.open(BytesIO(source)) as image:
+                if image.size != (w, h):
+                    raise ValueError(f"Image size changed from {(w, h)} to {image.size}")
+                img_np = np.array(image.convert("RGB"))
         except Exception as e:
             failed.append((p, f"{type(e).__name__}: {e}"))
             continue
         tensors.append(IMAGE_TRANSFORMS(img_np))
-        kept.append((p, (w, h)))
+        kept.append((p, (w, h), hashlib.sha256(source).hexdigest()))
     img_batch = torch.stack(tensors, dim=0) if tensors else None
     return skipped, failed, kept, img_batch
 
 
-def _load_previous_latents(npz_path: Path, cache_identity: dict | None) -> dict:
+def _load_previous_latents(
+    npz_path: Path, cache_identity: dict | None, source_sha256: str | None = None
+) -> dict:
     if not _latent_cache_exists(npz_path):
         return {}
     try:
-        with np.load(npz_path, allow_pickle=False) as npz:
+        with _open_latent_npz(npz_path) as npz:
+            # Never stamp unverified legacy resolutions as belonging to a new source.
+            if source_sha256 is not None and _read_source_sha256(npz) != source_sha256:
+                print(f"  No matching source digest for {npz_path.name}: rebuilding latent cache.")
+                return {}
             previous = _identity.read_npz_stamp(npz)
             state = (
                 None
@@ -272,18 +314,31 @@ def _load_previous_latents(npz_path: Path, cache_identity: dict | None) -> dict:
     return {}
 
 
+_SaveItem = tuple[Path, np.ndarray, tuple[int, int]] | tuple[Path, np.ndarray, tuple[int, int], str]
+
+
 def _save_batch(
-    items: list[tuple[Path, np.ndarray, tuple[int, int]]],
+    items: list[_SaveItem],
     *,
     cache_identity: dict | None = None,
 ) -> None:
-    """IO stage: write each ``(npz_path, latent, size)``. Preserves any
-    other-resolution keys already in the file (read-modify-write). Each npz_path
+    """IO stage: write ``(npz_path, latent, size[, source_sha256])``. Preserves
+    other resolutions for a matching source and VAE. Each npz_path
     is written exactly once per ``cache_latents`` call, so threaded saves of a
     batch don't race. Runs on a worker thread, overlapping the next GPU encode."""
-    for npz_path, lat_np, size in items:
+    for item in items:
+        if len(item) == 3:
+            npz_path, lat_np, size = item
+            source_sha256 = None
+        else:
+            npz_path, lat_np, size, source_sha256 = item
         key_reso_suffix = f"_{lat_np.shape[-2]}x{lat_np.shape[-1]}"
-        kwargs = _load_previous_latents(npz_path, cache_identity)
+        kwargs = _load_previous_latents(npz_path, cache_identity, source_sha256)
+        if source_sha256 is None:
+            # A legacy write cannot vouch for the source of the new latent.
+            kwargs.pop("source_sha256", None)
+        else:
+            kwargs["source_sha256"] = np.array(source_sha256)
         if cache_identity is not None:
             kwargs[_identity.NPZ_KEY] = _identity.encode_npz(cache_identity)
         kwargs[f"latents{key_reso_suffix}"] = lat_np
@@ -340,7 +395,7 @@ def cache_latents(  # guard-ok: this focused fix preserves the existing cache or
     it). Returns counts; pass ``progress`` for a per-image bar. With
     ``overwrite`` the per-resolution skip is bypassed and every (W,H) latent is
     re-encoded (the matching ``latents_{H}x{W}`` key is replaced in place,
-    other-resolution keys preserved).
+    other-resolution keys preserved for the same source and VAE).
 
     The VAE forward stays serial on the calling thread (single GPU stream); the
     per-batch disk decode + image transform and the npz read-modify-write are
@@ -449,12 +504,12 @@ def cache_latents(  # guard-ok: this focused fix preserves the existing cache or
             if latent_spec is not None:
                 validate_latent_batch_geometry(
                     latents,
-                    [size for _, size in kept],
+                    [size for _, size, _ in kept],
                     latent_spec,
                     label=f"{latent_spec.name} preprocess latent",
                 )
-            items: list[tuple[Path, np.ndarray, tuple[int, int]]] = []
-            for i, (p, size) in enumerate(kept):
+            items: list[_SaveItem] = []
+            for i, (p, size, source_sha256) in enumerate(kept):
                 npz_path = get_latents_npz_path(
                     p,
                     size,
@@ -462,7 +517,7 @@ def cache_latents(  # guard-ok: this focused fix preserves the existing cache or
                     image_dir=data_dir,
                     latent_space_name=latent_space_name,
                 )
-                items.append((npz_path, latents[i].float().numpy(), size))
+                items.append((npz_path, latents[i].float().numpy(), size, source_sha256))
                 stats.written += 1
                 if progress is not None:
                     progress(1, detail=f"{p.name} → {size[0]}x{size[1]}")
@@ -481,6 +536,7 @@ def cache_latents(  # guard-ok: this focused fix preserves the existing cache or
             f"Failed to decode {len(failed_all)} image(s) while caching latents: {details}"
         )
     if failed_all:
+        stats.skipped += len(failed_all)
         print(
             f"\n⚠ {len(failed_all)} image(s) could not be decoded and were skipped "
             f"(no latent cached — re-stage these, e.g. delete + re-run mangafy):"
