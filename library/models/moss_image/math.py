@@ -6,7 +6,7 @@ import torch
 from torch import nn
 from torch.utils.checkpoint import checkpoint
 
-from networks.attention_dispatch import dispatch_attention
+from networks import attention_dispatch
 
 from library.ops import (
     extract_lora_adapters,
@@ -89,8 +89,13 @@ def _rotate(x, rope, tables=None):
     return x * cos.unsqueeze(-2) + torch.cat((-b, a), -1) * sin.unsqueeze(-2)
 
 
-def _attention_heads(q, k, v, rope, heads, tables=None):
+def _attention_heads(q, k, v, rope, heads, tables=None, *, use_flash=False):
     shape = (*q.shape[:2], heads, q.shape[-1] // heads)
+    if use_flash:
+        if not (q.device == k.device == v.device == rope.device):
+            raise ValueError('MOSS flash attention requires Q/K/V and RoPE on the same device.')
+        # RoPE outputs are cast to V's dtype below, before either Flash entry point.
+        _check_flash(shape[-1], v)
     q, k = q.reshape(shape), k.reshape(shape)
     if tables is None:
         tables = _rope_tables(rope)
@@ -102,16 +107,59 @@ def _attention_heads(q, k, v, rope, heads, tables=None):
     return q.to(v.dtype), k.to(v.dtype), v.reshape(shape)
 
 
-def _attention(q, k, v, rope, heads, tables=None):
-    return dispatch_attention(*_attention_heads(q, k, v, rope, heads, tables))
+def _check_flash(head_dim, tensor=None):
+    if attention_dispatch.flash_attn_varlen_func is None:
+        raise RuntimeError('MOSS flash attention requires flash_attn_varlen_func.')
+    if head_dim > 256:
+        raise ValueError(f'MOSS flash attention requires head_dim <= 256, got {head_dim}.')
+    if tensor is not None and (
+        tensor.dtype not in (torch.bfloat16, torch.float16)
+        or not tensor.is_cuda
+        or not attention_dispatch.flash_attn_available_for_tensor(tensor)
+    ):
+        raise RuntimeError(
+            f'MOSS flash attention requires supported CUDA bf16/fp16 tensors, got {tensor.device} {tensor.dtype}.'
+        )
 
 
-def _attention_packed(q, k, v, rope, heads, spans, tables=None):
+def _attention(q, k, v, rope, heads, tables=None, *, use_flash=False):
+    q, k, v = _attention_heads(q, k, v, rope, heads, tables, use_flash=use_flash)
+    if use_flash:
+        return attention_dispatch.dispatch_attention(
+            q.contiguous(), k.contiguous(), v.contiguous(), attention_dispatch.AttentionParams(attn_mode='flash')
+        )
+    return attention_dispatch.dispatch_attention(q, k, v)
+
+
+def _flash_seqlens(spans, total, device):
+    offsets = [0]
+    longest = 0
+    for start, end in spans:
+        if type(start) is not int or type(end) is not int or start != offsets[-1] or end <= start:
+            raise ValueError('MOSS flash spans must be contiguous, non-empty integer ranges starting at zero.')
+        offsets.append(end)
+        longest = max(longest, end - start)
+    if not longest or offsets[-1] != total:
+        raise ValueError('MOSS flash spans must cover the entire packed sequence.')
+    return torch.tensor(offsets, dtype=torch.int32, device=device), longest
+
+
+def _attention_packed(q, k, v, rope, heads, spans, tables=None, *, use_flash=False):
     # Keep BLHD until dispatch and concatenate its flattened outputs directly.
     # Each sample attends only to its own image and true-length text tokens.
-    q, k, v = _attention_heads(q, k, v, rope, heads, tables)
+    q, k, v = _attention_heads(q, k, v, rope, heads, tables, use_flash=use_flash)
+    if use_flash:
+        batch, total, _, head_dim = q.shape
+        if batch != 1:
+            raise ValueError('MOSS packed flash attention requires a single packed sequence.')
+        cu, longest = _flash_seqlens(spans, total, q.device)
+        out = attention_dispatch.flash_attn_varlen_func(
+            q.squeeze(0).contiguous(), k.squeeze(0).contiguous(), v.squeeze(0).contiguous(),
+            cu, cu, longest, longest, 0.0, softmax_scale=None,
+        )
+        return out.reshape(1, total, heads * head_dim)
     return torch.cat([
-        dispatch_attention(q[:, start:end], k[:, start:end], v[:, start:end])
+        attention_dispatch.dispatch_attention(q[:, start:end], k[:, start:end], v[:, start:end])
         for start, end in spans
     ], dim=1)
 
@@ -149,6 +197,7 @@ class _TextBlock(nn.Module):
     def __init__(self, dim, ffn_dim, heads):
         super().__init__()
         self.gradient_checkpointing = False
+        self.attn_mode = 'torch'
         self.heads = heads
         self.norm1, self.norm2 = _RMSNorm(dim), _RMSNorm(dim)
         self.q_norm, self.k_norm = _RMSNorm(dim // heads), _RMSNorm(dim // heads)
@@ -166,7 +215,7 @@ class _TextBlock(nn.Module):
         q, k, v = self.qkv(self.norm1(x)).chunk(3, -1)
         q = self.q_norm(q.unflatten(-1, (self.heads, -1))).flatten(2)
         k = self.k_norm(k.unflatten(-1, (self.heads, -1))).flatten(2)
-        x = x + self.proj(_attention(q, k, v, rope, self.heads))
+        x = x + self.proj(_attention(q, k, v, rope, self.heads, use_flash=self.attn_mode == 'flash'))
         y = self.norm2(x)
         ffn_pair = (self.ffn_up, self.ffn_gate)
         if _has_jetfire_projection(ffn_pair):
@@ -194,6 +243,7 @@ class _Block(nn.Module):
     def __init__(self, dim, ffn_dim, heads):
         super().__init__()
         self.gradient_checkpointing = False
+        self.attn_mode = 'torch'
         self.heads = heads
         self.norm1, self.norm2 = _RMSNorm(dim), _RMSNorm(dim)
         self.q_norm, self.k_norm = _RMSNorm(dim // heads), _RMSNorm(dim // heads)
@@ -305,7 +355,7 @@ class _Block(nn.Module):
         else:
             y = _modulate(self.norm1, x, scale_a, shift_a, dtype, use_norm, None, None)
         q, k, v = self._qkv(y)
-        attn_out = self.proj['o'](_attention(q, k, v, rope, self.heads, tables))
+        attn_out = self.proj['o'](_attention(q, k, v, rope, self.heads, tables, use_flash=self.attn_mode == 'flash'))
         if fused and (getattr(self, "_jetfire_mlp_ok", False) or getattr(self, "_jetfire_down_ok", False)):
             from library.quantization.jetfire_fused_wiring import moss_ffn
             x = _residual(x, attn_out, gate_a, use_norm)
@@ -334,7 +384,7 @@ class _Block(nn.Module):
         else:
             y = _modulate(self.norm1, x, scale_a, shift_a, dtype, use_norm, spans, sample_ids)
         q, k, v = self._qkv(y)
-        attn_out = _attention_packed(q, k, v, rope, self.heads, spans, tables)
+        attn_out = _attention_packed(q, k, v, rope, self.heads, spans, tables, use_flash=self.attn_mode == 'flash')
         proj_o = self.proj['o'](attn_out)
         if fused and (getattr(self, "_jetfire_mlp_ok", False) or getattr(self, "_jetfire_down_ok", False)):
             from library.quantization.jetfire_fused_wiring import moss_ffn

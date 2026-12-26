@@ -12,6 +12,7 @@ from .math import (
     _TextProjection,
     _Block,
     _RoPE,
+    _check_flash,
     _module_dtype,
     _validate_skip_layers,
     run_moss_block_sequence,
@@ -20,7 +21,7 @@ from .math import (
 from .block_swap import MOSSBlockSwapMixin
 
 class MOSSImageTransformer(MOSSBlockSwapMixin, ModelMixin, ConfigMixin):
-    """MOSSImage DiT with training-compatible state-dict names and SDPA attention.
+    """MOSSImage DiT with training-compatible state-dict names and SDPA or FlashAttention.
 
     Each sample is evaluated at its true text length, including text refinement;
     padded tokens cannot influence either text or joint attention.
@@ -35,6 +36,7 @@ class MOSSImageTransformer(MOSSBlockSwapMixin, ModelMixin, ConfigMixin):
         self.offloader = None
         self._paused_blocks_to_swap = None
         self.gradient_checkpointing = False
+        self.attn_mode = 'torch'
         self.video_embedder = nn.Linear(latent_channels, dim)
         self.text_embedder = _TextProjection(text_dim, dim, ffn_dim, num_heads)
         self.rope = _RoPE(dim // num_heads, rope_base)
@@ -56,8 +58,13 @@ class MOSSImageTransformer(MOSSBlockSwapMixin, ModelMixin, ConfigMixin):
             block.gradient_checkpointing = False
 
     def set_attn_mode(self, mode: str) -> None:
-        if mode not in ('torch', 'sdpa'):
-            raise ValueError('MOSS supports only torch/sdpa attention.')
+        if mode not in ('torch', 'sdpa', 'flash'):
+            raise ValueError('MOSS supports only torch/sdpa/flash attention.')
+        if mode == 'flash':
+            _check_flash(self.config.dim // self.config.num_heads)
+        self.attn_mode = 'torch' if mode == 'sdpa' else mode
+        for block in (*self.layers, *self.text_embedder.blocks):
+            block.attn_mode = self.attn_mode
 
     def load_training_state_dict(self, state_dict, *, prefix=''):
         """Load a consolidated raw/EMA model mapping, strictly; no silent key drops."""
