@@ -131,6 +131,7 @@ def test_flash_mode_casts_fp32_qkv_to_half(monkeypatch):
         return torch.zeros_like(q, dtype=q.dtype)
 
     monkeypatch.setattr(attention_dispatch, "flash_attn_func", fake_flash_attn_func)
+    monkeypatch.setattr(attention_dispatch, "flash_attn_available_for_tensor", lambda tensor: True)
     # Ensure import-time None does not skip the branch.
     assert attention_dispatch.flash_attn_func is fake_flash_attn_func
 
@@ -156,6 +157,7 @@ def test_flash_mode_preserves_existing_half_dtype(monkeypatch):
         return torch.zeros_like(q, dtype=q.dtype)
 
     monkeypatch.setattr(attention_dispatch, "flash_attn_func", fake_flash_attn_func)
+    monkeypatch.setattr(attention_dispatch, "flash_attn_available_for_tensor", lambda tensor: True)
 
     q = torch.randn(1, 4, 2, 8, dtype=torch.float16)
     params = AttentionParams.create_attention_params("flash")

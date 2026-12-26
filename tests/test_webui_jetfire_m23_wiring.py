@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 from ast import literal_eval
 from pathlib import Path
@@ -44,14 +45,23 @@ JETFIRE_VALUES = {
 
 
 def test_jetfire_runtime_base_compute_family_parity():
-    fallback_source = (FRONTEND_DOMAIN / "model-family.js").read_text(encoding="utf-8")
+    model_family_source = (FRONTEND_DOMAIN / "model-family.js").read_text(encoding="utf-8")
+    snapshot_source = (FRONTEND_DOMAIN / "model-family-snapshot.generated.js").read_text(
+        encoding="utf-8"
+    )
+    assert "import { FALLBACK_MODEL_FAMILIES } from './model-family-snapshot.generated.js';" in model_family_source
+    assert "export { FALLBACK_MODEL_FAMILIES };" in model_family_source
+    assert "configureModelFamilyCapabilities(FALLBACK_MODEL_FAMILIES);" in model_family_source
+
+    snapshot_prefix = "export const FALLBACK_MODEL_FAMILIES = Object.freeze("
+    assert snapshot_source.count(snapshot_prefix) == 1
+    snapshot_body = snapshot_source.split(snapshot_prefix, 1)[1].strip()
+    assert snapshot_body.endswith(");")
+    snapshot = json.loads(snapshot_body[:-2])
+    assert isinstance(snapshot, list) and snapshot
     fallback = {
-        family: set(literal_eval(choices))
-        for family, choices in re.findall(
-            r"^\s+name: '([^']+)',\n.*?^\s+runtime_base_compute: (\[[^\n]+\]),",
-            fallback_source,
-            re.MULTILINE | re.DOTALL,
-        )
+        item["name"]: set(item["ui_constraints"]["runtime_base_compute"])
+        for item in snapshot
     }
     registered = {
         family: spec.quantization.runtime_base_compute
