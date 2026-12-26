@@ -104,6 +104,7 @@ def test_main_generates_through_family_runner_only_in_single_mode(
     monkeypatch,
     tmp_path,
 ):
+    """Route generation through the family runner only in single mode."""
     import inference
 
     calls = []
@@ -121,7 +122,9 @@ def test_main_generates_through_family_runner_only_in_single_mode(
 
     def prepare(args, family, mode):
         calls.append(("prepare", family, mode))
-        return Runner()
+        return prepared_runner
+
+    prepared_runner = Runner()
 
     prompt_file = tmp_path / "prompts.txt"
     prompt_file.write_text("prompt\n", encoding="utf-8")
@@ -146,11 +149,11 @@ def test_main_generates_through_family_runner_only_in_single_mode(
             "preprocess_prompts_for_batch",
             lambda _lines, _args: ["prompt"],
         )
-        monkeypatch.setattr(
-            inference,
-            "process_batch_prompts",
-            lambda _prompts, _args: calls.append("batch"),
-        )
+        def process_batch_prompts(_prompts, _args, *, runner):
+            assert runner is prepared_runner
+            calls.append("batch")
+
+        monkeypatch.setattr(inference, "process_batch_prompts", process_batch_prompts)
         monkeypatch.setattr(
             inference,
             "process_interactive",

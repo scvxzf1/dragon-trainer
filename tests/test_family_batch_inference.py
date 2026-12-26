@@ -9,6 +9,8 @@ import inference
 from library.inference import batch_runner
 from library.inference.family_batch import run_family_batch_prompts
 from library.inference.family_runtime import build_inference_runner
+from library.models.qwen_image_2_1 import inference_runner as qwen_inference_runner
+from library.models.qwen_image_2_1 import sampling as qwen_sampling
 
 
 def _base_args(**overrides):
@@ -79,7 +81,7 @@ def test_resolve_inference_mode_matrix():
         ("z_image", 6.0, (1, 16, 64, 64)),
         ("moss_image", 5.0, (1, 128, 32, 32)),
         ("krea2_raw", 3.0, (1, 16, 1, 64, 64)),
-        ("qwen_image_2_1", 3.0, (1, 64, 32, 32)),
+        ("qwen_image_2_1", None, (1, 64, 32, 32)),
     ],
 )
 def test_four_families_staged_batch_execution_and_dedup(monkeypatch, tmp_path, family, flow_shift, latent_shape):
@@ -223,6 +225,56 @@ def test_four_families_staged_batch_execution_and_dedup(monkeypatch, tmp_path, f
             get_generation_settings=gen_settings_fn,
             resolve_seed=lambda a: int(a.seed),
         )
+
+
+def test_qwen_batch_uses_automatic_token_count_flow_shift(monkeypatch):
+    args = _base_args(
+        model_family="qwen_image_2_1",
+        flow_shift=None,
+        image_size=[512, 512],
+        infer_steps=1,
+        guidance_scale=1.0,
+        seed=17,
+    )
+    runner = build_inference_runner(args, "qwen_image_2_1")
+    runner.validate(args, mode="batch")
+
+    observed = {}
+    scheduler_type = qwen_sampling.FlowMatchEulerDiscreteScheduler
+
+    class RecordingScheduler(scheduler_type):
+        def set_timesteps(self, *scheduler_args, **scheduler_kwargs):
+            observed["mu"] = scheduler_kwargs["mu"]
+            return super().set_timesteps(*scheduler_args, **scheduler_kwargs)
+
+    monkeypatch.setattr(qwen_sampling, "FlowMatchEulerDiscreteScheduler", RecordingScheduler)
+
+    def fake_forward(_dit, latent, _text, _mask, _sigma, **_kwargs):
+        return torch.zeros_like(latent)
+
+    def generate_preview(dit, prompt, positive, negative, reference, **kwargs):
+        return qwen_sampling.generate_preview(
+            dit,
+            prompt,
+            positive,
+            negative,
+            reference,
+            forward=fake_forward,
+            **kwargs,
+        )
+
+    monkeypatch.setattr(qwen_inference_runner, "generate_preview", generate_preview)
+    positive = (torch.zeros(1, 2, 3), torch.ones(1, 2, dtype=torch.bool))
+    negative = (torch.zeros(1, 2, 3), torch.ones(1, 2, dtype=torch.bool))
+    latent = runner.sample_batch_latent(
+        (object(), None),
+        args,
+        (positive, negative),
+        SimpleNamespace(device=torch.device("cpu"), runtime_dtype=torch.float32),
+    )
+
+    assert latent.shape == (1, 64, 32, 32)
+    assert observed["mu"] == pytest.approx(0.5 + (1024 - 256) * (1.15 - 0.5) / (4096 - 256))
 
 
 def test_qwen_rejects_edit_in_batch_mode():
