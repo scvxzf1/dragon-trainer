@@ -22,6 +22,9 @@ def _make_minimal_chimera_network(
     K_f: int = 3,
     fei_dim: int = 2,
     sigma_feature_dim: int = 0,
+    linear_dim: int = 8,
+    centered_gate: bool = False,
+    lambda_init: float = 0.0,
 ) -> LoRANetwork:
     """Hand-roll a tiny chimera LoRANetwork — same pattern as
     ``test_global_router._make_minimal_stacked_experts_network``, bypassing
@@ -75,7 +78,7 @@ def _make_minimal_chimera_network(
     net.global_router = None
 
     for i in range(2):
-        org = torch.nn.Linear(8, 8, bias=False)
+        org = torch.nn.Linear(linear_dim, linear_dim, bias=False)
         mod = ChimeraHydraLoRAModule(
             lora_name=f"m{i}",
             org_module=org,
@@ -83,6 +86,8 @@ def _make_minimal_chimera_network(
             alpha=cfg.alpha,
             num_experts_content=K_c,
             num_experts_freq=K_f,
+            centered_gate=centered_gate,
+            lambda_init=lambda_init,
         )
         # BaseLoRAModule.apply_to() installs ``org_forward`` — the hand-rolled
         # network bypasses ``LoRANetwork.apply_to`` so call it here.
@@ -116,7 +121,7 @@ def _drive_forward(net: LoRANetwork, batch: int = 4) -> None:
     pi_f = net.freq_router(fei)
     net.set_freq_routing_weights(pi_f)
     # Now run a forward on each chimera module so its ``_last_gate`` is set.
-    x = torch.randn(batch, 8)
+    x = torch.randn(batch, net.unet_loras[0].in_dim)
     for lora in net.unet_loras:
         _ = lora(x)
 
