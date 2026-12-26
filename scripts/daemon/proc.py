@@ -13,8 +13,11 @@ parent and worker processes are handled consistently.
 from __future__ import annotations
 
 import json
+import math
+import os
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Optional
 
@@ -30,7 +33,7 @@ def create_time(pid: int) -> Optional[float]:
     """``psutil.Process(pid).create_time()`` or ``None`` if the PID is gone."""
     try:
         return psutil.Process(pid).create_time()
-    except (psutil.NoSuchProcess, psutil.AccessDenied):
+    except (psutil.NoSuchProcess, psutil.AccessDenied, OverflowError):
         return None
 
 
@@ -136,23 +139,57 @@ def kill_tree(pid: int, *, grace_seconds: float = 5.0) -> None:
 
 
 # --------------------------------------------------------------------------
-# pidfile — single-daemon lock keyed on (pid, create_time)
+# atomic state writes and pidfile ownership keyed on (pid, create_time)
 # --------------------------------------------------------------------------
 
 
-def write_pidfile(path: Path, *, pid: int, port: int) -> None:
+def write_json_atomic(path: Path, data: dict, *, indent: Optional[int] = None) -> None:
+    """Publish a complete daemon state file, with a private temp file per writer."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    ct = create_time(pid)
-    path.write_text(
-        json.dumps({"pid": pid, "create_time": ct, "port": port}),
-        encoding="utf-8",
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp:
+            tmp_path = Path(tmp.name)
+            json.dump(data, tmp, indent=indent)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        os.replace(tmp_path, path)
+    except BaseException as error:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError as cleanup_error:
+                error.add_note(f"Could not remove {tmp_path}: {cleanup_error}")
+        raise
+
+
+def write_pidfile(path: Path, *, pid: int, port: int) -> None:
+    write_json_atomic(
+        path, {"pid": pid, "create_time": create_time(pid), "port": port}
     )
 
 
 def read_pidfile(path: Path) -> Optional[dict]:
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        info = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(info, dict):
+            return None
+        pid, ct, port = info.get("pid"), info.get("create_time"), info.get("port")
+        if type(pid) is not int or pid <= 0:
+            return None
+        if type(ct) not in (int, float) or not math.isfinite(ct) or ct <= 0:
+            return None
+        if type(port) is not int or not 1 <= port <= 65535:
+            return None
+        return info
+    except (OSError, ValueError, OverflowError, RecursionError):
         return None
 
 

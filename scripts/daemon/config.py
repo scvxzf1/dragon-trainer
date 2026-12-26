@@ -17,6 +17,7 @@ already covered by the repo's ``output/`` gitignore.
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 
 # scripts/daemon/config.py -> parents[2] == anima_lora/
@@ -49,8 +50,22 @@ def ensure_state_dirs() -> None:
     JOBS_DIR.mkdir(parents=True, exist_ok=True)
 
 
+def is_valid_job_id(job_id: str) -> bool:
+    """Allow custom IDs, but only as one path component, without URL escapes."""
+    return (
+        isinstance(job_id, str)
+        and job_id not in (".", "..")
+        and re.fullmatch(r"[\w.-]+", job_id) is not None
+    )
+
+
 def job_dir(job_id: str) -> Path:
-    return JOBS_DIR / job_id
+    if not is_valid_job_id(job_id):
+        raise ValueError("invalid job ID")
+    path = JOBS_DIR / job_id
+    if path.is_symlink():
+        raise ValueError("job directory must not be a symlink")
+    return path
 
 
 def global_pidfile() -> Path:

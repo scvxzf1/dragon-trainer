@@ -244,6 +244,10 @@ class BaseLoRAModule(torch.nn.Module):
 
     def _apply_rank_dropout(self, lx: torch.Tensor):
         if self.rank_dropout is not None and self.training:
+            if self.rank_dropout <= 0.0:
+                return lx, self.scale
+            if self.rank_dropout >= 1.0:
+                return torch.zeros_like(lx), self.scale
             mask = (
                 torch.rand((lx.size(0), self.lora_dim), device=lx.device)
                 > self.rank_dropout

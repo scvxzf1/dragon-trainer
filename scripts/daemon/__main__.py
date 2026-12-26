@@ -85,9 +85,19 @@ def main() -> int:
     except KeyboardInterrupt:
         manager.shutdown(kill_jobs=False)
     finally:
+        pid = os.getpid()
+        ct = proc.create_time(pid)
         for pid_path in (config.PIDFILE, config.global_pidfile()):
+            info = proc.read_pidfile(pid_path)
+            if (
+                ct is None
+                or not info
+                or info.get("pid") != pid
+                or info.get("create_time") != ct
+            ):
+                continue
             try:
-                pid_path.unlink()
+                pid_path.unlink(missing_ok=True)
             except OSError:
                 pass
         log.info("daemon stopped")
