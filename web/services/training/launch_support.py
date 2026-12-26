@@ -8,6 +8,7 @@ from typing import Any
 
 import toml
 
+from web.services.atomic_io import atomic_write_text
 from web.services.continue_lora_service import (
     inspect_continue_lora_weight as _inspect_continue_lora_weight,
 )
@@ -134,12 +135,13 @@ def _write_config_snapshot(
             if source is None or not _path_exists(source):
                 raise FileNotFoundError("续训配置快照不存在")
             text = source.read_text(encoding="utf-8", errors="replace")
-            path.write_text(_append_continue_lora_snapshot_note(text, continue_info), encoding="utf-8")
-            return
-        cfg = apply_auto_data_dirs(load_merged_config(variant, preset, methods_subdir))
-        path.write_text(_append_continue_lora_snapshot_note(toml_dumps_sorted(cfg), continue_info), encoding="utf-8")
+        else:
+            cfg = apply_auto_data_dirs(load_merged_config(variant, preset, methods_subdir))
+            text = toml_dumps_sorted(cfg)
+        text = _append_continue_lora_snapshot_note(text, continue_info)
     except Exception as exc:
-        path.write_text(f"# 无法生成配置快照: {exc}\n", encoding="utf-8")
+        text = f"# 无法生成配置快照: {exc}\n"
+    atomic_write_text(path, text, encoding="utf-8")
 
 
 def _append_continue_lora_snapshot_note(text: str, continue_info: dict[str, Any] | None) -> str:
@@ -255,7 +257,7 @@ def _resolve_auto_path_config(
         return False
     if config_path.name == "config.runtime.toml":
         cfg[config_key] = str(path)
-        config_path.write_text(toml_dumps_sorted(cfg), encoding="utf-8")
+        atomic_write_text(config_path, toml_dumps_sorted(cfg), encoding="utf-8")
     return True
 
 

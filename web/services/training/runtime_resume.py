@@ -5,6 +5,7 @@ from __future__ import annotations
 import shutil
 from typing import Any
 
+from web.services.atomic_io import atomic_write_text
 from web.services.config.metadata import DATASET_IMAGE_EXTS
 from web.services.training.runtime_common import (
     _build_dataset_config_doc,
@@ -82,7 +83,8 @@ def _clone_frozen_runtime_config(
         layout["dataset_cache_dir"],
         copy_existing=not reset_data_dirs,
     )
-    dataset_config_path.write_text(
+    atomic_write_text(
+        dataset_config_path,
         _build_dataset_config_doc(
             cloned_rows,
             cfg,
@@ -114,7 +116,7 @@ def _clone_frozen_runtime_config(
     )
 
     runtime_config_path = run_dir / "config.runtime.toml"
-    runtime_config_path.write_text(toml_dumps_sorted(runtime_cfg), encoding="utf-8")
+    atomic_write_text(runtime_config_path, toml_dumps_sorted(runtime_cfg), encoding="utf-8")
 
     run_meta = _read_runtime_run_meta(previous_run_dir)
     history_source_config_file = _display_project_path(
