@@ -13,7 +13,7 @@ How a vanilla low-rank adapter plugs into the Anima DiT. Plain LoRA means *just*
 
 Every DiT block (`Block` in `library/anima/models.py`) contains attention, MLP, and AdaLN `Linear` layers. By default (`train_adaln = false`), `_DEFAULT_EXCLUDE` (`networks/lora_anima/config.py`) excludes the AdaLN projections (`adaln_fused_down`, `adaln_up_*`) as well as the outside-stack embedders and `final_layer` (`x_embedder`, `t_embedder`, `pooled_text_proj`, `final_layer`). Consequently, plain LoRA wraps **7 attention + MLP `Linear`s per block** — fused `qkv_proj` and `output_proj` in self-attention; `q_proj`, `kv_proj`, `output_proj` in cross-attention; `layer1` and `layer2` in the MLP — totaling **196 target modules** across the 28 blocks. (Opting in via `train_adaln = true` adds the 3 per-block `adaln_up_*` projections; see [../methods/adaln.md](../methods/adaln.md).)
 
-LoRA does **not** touch the VAE, text encoder, or LLMAdapter — those are frozen and, since text embeddings and latents are cached to disk before training starts, they are not even resident in VRAM during the training loop.
+In the standard cached DiT-only path, the VAE and text encoder need not stay resident during training. Preview and CMMD can still require them.
 
 ---
 
@@ -39,9 +39,9 @@ $$
 s = \frac{\alpha}{r}, \qquad \alpha = 0 \lor \alpha = \text{None} \Rightarrow \alpha := r \Rightarrow s = 1
 $$
 
-(`networks/lora_modules/base.py:87–88`).
+(`BaseLoRAModule.__init__` in `networks/lora_modules/base.py`).
 
-**Initialization** (`networks/lora_modules/lora.py:57–58`):
+**Default initialization** (`LoRAModule.__init__` in `networks/lora_modules/lora.py`)
 
 $$
 A \sim \mathcal{U}\!\left(\text{Kaiming}_{\,a=\sqrt{5}}\right), \qquad B = 0
@@ -82,20 +82,16 @@ def forward(self, x):
     if self._skip_module():                       # module-dropout
         return org
 
-    # Bottleneck down-projection runs in FP32 (lora_down_project / chunked FP32
-    # down) while keeping saved activations compact in BF16/FP16:
-    lx = lora_down_project(x, self.lora_down.weight, inv_scale)   # (..., r)
-    lx = lx * self._timestep_mask                 # T-LoRA hook (ones when off)
-
-    if self.dropout is not None and self.training:
-        lx = F.dropout(lx, p=self.dropout)
-    lx, scale = self._apply_rank_dropout(lx)      # returns self.scale if off
-
-    lx = self.lora_up(lx.to(work))                # (..., d_out)
-    return org + (lx * self.multiplier * scale).to(org.dtype)
+    work = self._rank_compute_dtype(org)
+    lx, eff_scale = self._prepare_bottleneck(x, work)
+    # Plain bias-free up projection, omitting chunking and fused paths.
+    delta = self._up(lx * eff_scale, work)
+    return org + delta.to(org.dtype)
 ```
 
-One subtlety worth knowing — **three dropout knobs**: `dropout` kills neurons in the `r`-dim bottleneck; `rank_dropout` masks full ranks per-sample with the standard $1/(1-p)$ rescale; `module_dropout` skips the entire adapter for the step — useful as stochastic regularization across the 196 LoRA modules.
+`BaseLoRAModule._prepare_bottleneck` runs the down projection, timestep gate, neuron dropout and rank dropout in order. Rank dropout acts per sample along the last axis for Linear and the channel axis for Conv2d. For $0 < p < 1$ it rescales by $1/(1-p)$. It passes through at $p \le 0$ and returns zeros at $p \ge 1$. Module dropout skips the entire adapter for that call.
+
+DoRA (`networks/lora_modules/dora.py`) also learns a magnitude per output and rescales the weight direction separately from the base bias. The [timestep mask](timestep-mask.md) applies differently to VeRA, GLoRA, LoHa and LoKr.
 
 ### 3.2 Attaching to the model (monkey-patching)
 
@@ -114,7 +110,7 @@ The LoRA module captures a reference to the original `forward`, replaces the bou
 
 ### 3.3 Picking which Linears to wrap
 
-`networks/lora_anima/network.py` iterates the DiT and wraps every `Linear` (and 1×1 `Conv2d`) found under:
+`networks/lora_anima/targeting.py::collect_lora_target_candidates` selects eligible `Linear` and 1×1 `Conv2d` layers under the default containers declared in `network.py`.
 
 ```python
 ANIMA_TARGET_REPLACE_MODULE = [
@@ -131,7 +127,7 @@ name = "lora_unet_blocks_{i}_{submodule}_{linear}"
              lora_unet_blocks_27_mlp_layer2
 ```
 
-Filters: `--network_target` regex, `--layer_start`/`--layer_end` (block-index range), `exclude_patterns` / `include_patterns` (with `_DEFAULT_EXCLUDE` in `networks/lora_anima/config.py` excluding AdaLN, embedders, and `final_layer` unless overridden by `include_patterns` or `train_adaln = true`). These let you constrain plain LoRA to, say, cross-attention only (`*_cross_attn_*`) or just the mid-stack blocks.
+`layer_start` and `layer_end` restrict block indices. `exclude_patterns` and `include_patterns` filter module names, with `_DEFAULT_EXCLUDE` and the AdaLN overrides defined in `networks/lora_anima/config.py`.
 
 After `apply_to()`, LoRA parameters are the **only** trainable tensors. Everything else is frozen.
 
@@ -178,7 +174,7 @@ $$
 W_\text{merged}\ =\ W_0\ +\ m \cdot s \cdot B A
 $$
 
-(`networks/lora_modules/lora.py`). After merging, the forward is `org_forward` only — LoRA becomes a no-op. `python tasks.py merge` (`scripts/merge_to_dit.py`) uses this path to produce a standalone ComfyUI-compatible DiT checkpoint.
+`LoRAModule.merge_to` (`networks/lora_modules/lora.py`) applies the checkpoint delta to the base weight before installing any forward hook. The merged model runs the original forward.
 
 ---
 

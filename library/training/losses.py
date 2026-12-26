@@ -596,10 +596,8 @@ def _fera_fecl_loss(ctx: LossContext) -> torch.Tensor:
 
     Bandwise consistency between adapter correction ``δ = z_fera − z_base``
     and residual ``r = z_fera − z_target``, weighted by the residual's
-    per-band energy share. Active on the ``stacked_experts_global_fei``
-    spec when ``fera_fecl_weight > 0`` — the trainer stashes ``z_base``
-    (no-grad base-pass prediction with routing zeroed) in
-    ``ctx.aux['fera']`` and this handler runs the band decomposition.
+    per-band energy share. Positive weights require the caller to supply
+    the frozen-base prediction in ``ctx.aux['fera']['z_base']``.
 
     The 2-band path collapses Eq. 10 to a content-free scalar (only two
     ratios that sum to 1), so production training should keep
@@ -617,7 +615,10 @@ def _fera_fecl_loss(ctx: LossContext) -> torch.Tensor:
     fera_aux = ctx.aux.get("fera") or {}
     z_base = fera_aux.get("z_base")
     if z_base is None:
-        return ctx.model_pred.new_zeros(())
+        raise RuntimeError(
+            "fera_fecl_weight > 0 requires ctx.aux['fera']['z_base']. "
+            "Supply the frozen-base prediction or set fera_fecl_weight=0.0."
+        )
 
     cfg = getattr(ctx.network, "cfg", None)
     num_bands = int(
@@ -811,6 +812,8 @@ def build_loss_composer(args: argparse.Namespace, network: object) -> LossCompos
       - hydra_balance active iff network._balance_loss_weight > 0.
       - functional active iff args.functional_loss_weight > 0.
       - multiscale active iff args.multiscale_loss_weight > 0.
+      - fera_fecl requires independent_A, positive network.fecl_weight and
+        a caller-supplied z_base at composition time.
       - soft_tokens_contrastive active iff
         network._contrastive_target_weight > 0 (gated on the target,
         not the live warmup-held value).
@@ -842,18 +845,19 @@ def build_loss_composer(args: argparse.Namespace, network: object) -> LossCompos
         active.append("functional")
     if float(getattr(args, "multiscale_loss_weight", 0.0) or 0.0) > 0.0:
         active.append("multiscale")
-    # FeRA FECL: active iff a ``LoRANetwork`` carrying the
-    # stacked_experts_global_fei spec has a positive ``fecl_weight``. The
-    # trainer's base-pass forward gate (in
-    # ``train.py::get_noise_pred_and_target``) is the same condition, so the
-    # composer activation just mirrors it.
-    fecl_weight = float(getattr(network, "fecl_weight", 0.0) or 0.0)
-    if (
-        fecl_weight > 0.0
-        and getattr(getattr(network, "cfg", None), "use_moe_style", False)
-        == "independent_A"
-    ):
-        active.append("fera_fecl")
+    if getattr(getattr(network, "cfg", None), "use_moe_style", False) == "independent_A":
+        if float(getattr(network, "fecl_weight", 0.0) or 0.0) > 0.0:
+            active.append("fera_fecl")
+        elif getattr(args, "dim_from_weights", False):
+            # from_weights bypasses from_kwargs and leaves the FECL weight at zero.
+            from library.training.compat.policy import _get, _with_network_args
+
+            requested = _get(_with_network_args(args), "fera_fecl_weight")
+            if float(requested or 0.0) > 0.0:
+                raise ValueError(
+                    "fera_fecl_weight > 0 requires z_base, which FeRA training "
+                    "with dim_from_weights does not produce. Set fera_fecl_weight=0.0."
+                )
     # soft_tokens contrastive: gate on the *target* weight (warmup may hold the
     # live ``_contrastive_weight`` at 0 for the first ratio*steps). The
     # SoftTokensMethodAdapter supplies the InfoNCE scalar via aux.

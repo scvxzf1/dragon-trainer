@@ -39,9 +39,9 @@ FEI-on-Hydra and not author-faithful FeRA.
 ```
                                  z_t  (B, C, H_lat, W_lat)
                                   │
-                  FrequencyEnergyIndicator (DoG pyramid → simplex)   (library/runtime/fei.py)
+                  compute_fei_2band (library/runtime/fei.py)
                                   │
-                          e_t (B, num_bands)
+                          e_t (B, 2)
                                   │
                         GlobalRouter (Linear→ReLU→Linear→softmax/τ)
                                   │
@@ -95,7 +95,7 @@ The three-axis surface (plan2.md §three-axis-config) covers both points in the 
 | `library/runtime/fei.py` | `compute_fei_2band` uses `gaussian_blur_2d`. The kernel cache is keyed by rounded σ, device and dtype. |
 | `library/inference/generation.py` | Calls `compute_and_set_hydra_fei(anima, latents)` per Euler step (right after `set_hydra_sigma`); that helper (in `library/inference/adapters.py`) runs the DoG pyramid on `z_t` and forwards the resulting `(B, fei_feature_dim)` tensor to `network.set_fei`, which then fires the GlobalRouter and broadcasts the gates to every adapted Linear. |
 | `library/inference/models.py` | `_classify_adapter_capability` checks metadata and weight keys. Stacked-expert FeRA checkpoints require dynamic hooks and cannot be merged statically. |
-| `library/training/losses.py` | `_fera_fecl_loss` reads `ctx.aux['fera']['z_base']` and returns zero if that prediction is missing. |
+| `library/training/losses.py` | With positive weight, `_fera_fecl_loss` requires `ctx.aux['fera']['z_base']` and raises if it is missing. |
 | `library/training/forward/router_conditioning.py` | `apply_router_conditioning` computes FEI features from `noisy_model_input` and calls `network.set_fei(fei)` when `network.use_fei_router` is enabled. |
 | FeRA GUI preset TOML | Historical entry; this file is not shipped right now. |
 | `configs/methods/lora.toml` | Current LoRA-family stack — ships OrthoLoRA + T-LoRA + Hydra shared-A with `router_source="input"`. |
@@ -124,15 +124,15 @@ Far heavier than vanilla LoRA at the same rank because the per-expert `(down, up
 | `router_source` | `"fei"` | Router input = `FEI(z_t)`. |
 | `num_experts` | 4 | Paper used 3; default raised to 4 here. |
 | `use_ortho` | `true` | PSOFT-style Cayley parameterization on each expert. Drops trainable params ~3 OOM. |
-| `fera_num_bands` | 3 | Paper default. Drop to 2 for Anima's bench-validated bimodal split (see §"3 bands vs 2 bands" below). |
-| `fei_feature_dim` | 2 | Router input width. Set to `num_bands` for the raw simplex, or 2 for the `(e_low, e_high)` low-dim projection. |
+| `fera_num_bands` | 3 | Band count for the FECL handler only. Ignored when FECL is disabled. |
+| `fei_feature_dim` | 2 | Match the training router input `(e_low, e_high)`. |
 | `fei_sigma_low_div` | 4.0 | `σ_low = min(H_lat, W_lat) / fei_sigma_low_div`. Default picked from the historical 2026-05-13 dataset sweep (`20260513-1649-dataset-sweep`) — `div=4` yields the highest router std(e_low) at low/mid t on real training latents. NOT the paper's pixel-domain `min(H, W)/128` (that's SD2-512-specific). |
 | `router_tau` | 0.7 | Softmax temperature. Lower → sharper expert specialization. |
 | `router_hidden_dim` | 64 | Router MLP hidden width. |
 | `network_router_lr_scale` | 10 | Router LR = `network_router_lr_scale × unet_lr`. |
 | `balance_loss_weight` | 3e-7 | Switch-transformer-style load-balance loss. |
 | `balance_loss_warmup_ratio` | 0.4 | Linear ramp over first 40% of training. |
-| `fera_fecl_weight` | 0.0 | FECL aux loss weight (paper used 0.1–0.2). Disabled by default. Requires a base prediction from the caller. |
+| `fera_fecl_weight` | 0.0 | Keep disabled. FeRA training rejects positive weights because it does not produce `z_base`. |
 | `router_targets` | regex over qkv/q/kv/output/MLP | Which adapted Linears feed the routing-weight broadcast. Restrict to ablate. |
 | `torch_compile` | `true` | The `linalg.solve` inside the ortho Cayley path may force a graph break per StackedExperts module under `compile_blocks`; bench compile-on vs compile-off before relying on it. |
 
@@ -150,29 +150,37 @@ Aspect invariance held across 1024², 832×1248, 1248×832 at the inference prob
 
 Author paper picks `num_bands = 3` (low / mid / high). On Anima flow-matching latents the mid band is structurally near-empty (`e_mid ≤ 8%` at `σ_mid = 4`, `≤ 1.5%` at `σ_mid = 8`). Anima's velocity target `(image − noise)` is bimodal by construction (concentrated at very-low image structure + very-high noise), so the third band carries no routing-useful signal.
 
-A local FeRA TOML can keep `num_bands = 3` for paper fidelity; if held-out
-gate-entropy + per-expert utilization shows expert collapse, drop to 2. The
-current shipped `configs/methods/lora.toml` default does not enable FEI.
+The training path in `library/training/forward/router_conditioning.py` calls
+`compute_fei_2band` regardless of `fera_num_bands`. The latter controls the
+separate FECL decomposition in `library/training/losses.py`.
 
 ## FECL
 
-The loss composer selects the paper's frequency-energy consistency loss (eq. 10) for `use_moe_style="independent_A"` with a positive `fecl_weight`. The handler requires a caller-supplied `z_base`. Without it the loss is zero, as covered by `tests/test_fera_fecl_handler.py`. The following two-pass design assumes that the caller supplies this prediction.
+**Keep `fera_fecl_weight = 0.0` for FeRA training.** This default skips FECL.
+For `use_moe_style="independent_A"`, `LoRANetworkCfg.from_kwargs` rejects positive
+weights with a `ValueError` for both two and three bands. With `dim_from_weights`,
+the checkpoint loader bypasses this parser and leaves the weight at zero.
+In that case `build_loss_composer` rejects a positive training request when
+the composer is built. Explicit `network_args` override the top-level setting.
 
-1. **Main forward** with FeRA routing active → `z_fera` (with grad).
-2. **Isolate the frozen base** for the reference pass. `network.clear_routing_weights()` alone resets the experts to uniform weights and leaves them active.
-3. **Second no-grad forward** under the same autocast → `z_base`.
-4. **Restore the adapter and call `network.set_fei(fei)`** with the same features so gradient checkpointing can replay the main forward with the original gates.
-5. **Stash `z_base` in `ctx.aux['fera']['z_base']`**; the composer's `_fera_fecl_loss` handler runs the band decomposition + paper-eq.10 itself.
-6. Handler multiplies by `fera_fecl_weight` and adds to the total — same `_STAGE_SCALAR_BROADCAST` stage as ortho / hydra-balance / soft-tokens-contrastive.
+FECL (eq. 10) compares the band energies of the adapter correction
+`δ = z_fera − z_base` and residual `r = z_fera − target`. In `84fa316c`, the
+standalone FeRA trainer ran a second full DiT forward under `no_grad` to get
+`z_base`, restored routing for checkpoint recomputation and passed a precomputed
+loss to the composer. The migration in `1dca212c` removed that pass and the
+precomputed loss. The current trainer supplies no `fera` entry through
+`extras_for_step` in `batch_step.py`. No extra DiT forward runs for FECL.
 
-FECL bandwise distribution: pushes the adapter correction `δ = z_fera − z_base` to concentrate its energy in the same bands the residual `r = z_fera − target` has energy in. Encourages experts to spend their capacity where the FM loss is currently failing rather than perturbing bands that are already correct.
+Direct callers of `build_loss_composer` can still use FECL with
+`use_moe_style="independent_A"` and positive `network.fecl_weight`. They must
+supply the frozen-base prediction for the same inputs in
+`ctx.aux['fera']['z_base']`. If it is missing, `_fera_fecl_loss` raises
+`RuntimeError`.
 
-Two caveats:
-
-- The two-pass design requires two DiT forwards per step, including one under `no_grad`.
-- At `num_bands = 2` the loss degenerates to a single scalar ratio (the two band shares sum to 1, so weighted (Δshare)² is content-free across bands). Setting `fera_fecl_weight > 0` while `fera_num_bands = 2` will train but the FECL contribution can't differentiate experts spectrally — the term becomes purely a magnitude regularizer on the correction. If you want 2-band FeRA, set `fera_fecl_weight = 0`.
-
-Setting `fera_fecl_weight = 0` keeps the FECL term out of the loss composer.
+The handler's Gaussian filters also require each reflection pad to be smaller
+than both spatial dimensions. For three bands on a 64×64 latent, the default
+`fei_sigma_low_div=4` gives a second pad of 96 and fails. The direct-call tests
+in `tests/test_fera_fecl_handler.py` use `fei_sigma_low_div=16` (second pad 24).
 
 ## Save format
 
@@ -204,15 +212,17 @@ lora_unet_<dotted_path>.Q_basis               (r, in)         fp32
 ```
 ss_network_module       = "networks.lora_anima"
 ss_use_moe_style        = "independent_A"
-ss_route_per_layer      = "False"
+ss_route_per_layer      = "false"
 ss_router_source        = "fei"
-ss_num_experts          = "4"
-ss_fera_num_bands       = "3"
+ss_fei_feature_dim      = "2"
 ss_fei_sigma_low_div    = "4.0"
-ss_use_ortho            = "True"        # if ortho mode
 ```
 
-`factory.from_weights_metadata` rebuilds the network from these stamps without the original TOML. Pre-plan2 checkpoints (with `ss_use_hydra` / `ss_use_fei_router` / `ss_network_module = "networks.methods.fera"`) **no longer load** — the legacy fallback was removed in plan2 task #6. The frozen base Linear weights are not saved (they belong to the DiT — see "Frozen base ownership" below).
+`factory.create_network_from_weights` reconstructs the network from tensor keys
+and metadata through `LoRANetworkCfg.from_weights`. MoE checkpoints must include
+all three routing stamps. The loader does not restore a FECL weight or band count
+from these stamps. The frozen base Linear weights belong to the DiT and are
+excluded from the adapter checkpoint.
 
 ## Frozen base ownership
 
@@ -231,7 +241,7 @@ ss_use_ortho            = "True"        # if ortho mode
 | Spectrum inference | ⚠ | Per-step `set_fei` is wired, but on a Spectrum cached step the FEI/gate is updated while the cached features may have been forecast from a different gate distribution. Bench against `--spectrum` before relying on it. |
 | `torch.compile` | ✅ vanilla / ⚠ ortho | Vanilla stacked-experts is a base + single `einsum`; shape-static under constant-token bucketing. Ortho mode adds a `linalg.solve` Cayley step that may force a graph break per StackedExperts module — bench compile-on/off. |
 | `blocks_to_swap` | ✅ | `StackedExpertsLoRAModule` replaces the original Linear in-place; block swap moves it and its experts together. |
-| `gradient_checkpointing` | ✅ | Block recomputation needs the original routing weights. See step 4 of the FECL design above. |
+| `gradient_checkpointing` | ✅ | Block recomputation needs the original routing weights. |
 | Modulation guidance | ✅ orthogonal | AdaLN path is untouched. |
 | T-LoRA / OrthoLoRA / ReFT | ⚠ partial | `use_ortho=true` is part of the same cfg surface and works inside FeRA. T-LoRA timestep masking and ReFT are designed against shared-A / plain-LoRA layouts; verify the toggle on a small bench before stacking. |
 | DCW (scalar / v4) | ✅ orthogonal | Sampler-level correction; composes with anything upstream of the Euler step. |
@@ -253,13 +263,13 @@ The bet is that the global router on latent spectral state captures *per-prompt*
 | Knob | Default | Range to try | Why |
 |---|---|---|---|
 | `num_experts` | 4 | 2, 3, 4, 6 | Paper: 3. Watch for expert utilization saturating ⇒ too many. |
-| `fera_num_bands` | 3 | 2, 3 | 2 = Anima-validated. 3 only useful if router actually splits along mid-band. |
+| `fera_num_bands` | 3 | — | Has no effect on training with FECL disabled. |
 | `network_dim` (rank) | 32 | 8, 16, 32, 64 | Independent per-expert → rank multiplied by `E`. |
 | `router_tau` | 0.7 | 0.3, 0.7, 1.0, 2.0 | Lower τ → sharper specialization but more sensitive to FEI noise. |
 | `router_hidden_dim` | 64 | 32, 64, 128 | Router input is only `fei_feature_dim` floats; the bottleneck is usually expressive enough. |
 | `fei_sigma_low_div` | 4.0 | 2, 4, 8, 16 | Higher → tighter low band (more high-freq picked up there). 2026-05-13 dataset sweep picked 4 over 8 on training latents; both 4 and 8 are in the Pareto region. |
 | `router_targets` | all attn + MLP | MLP-only, attn-only | Ablate which sites benefit from FeRA gating. MLP-only mirrors the FEI-on-Hydra default. |
-| `fera_fecl_weight` | 0.0 | 0, 0.1, 0.2 | Requires `z_base`. Only meaningful at `num_bands ≥ 3` (at 2 bands the term collapses to a magnitude regularizer). |
+| `fera_fecl_weight` | 0.0 | 0 | FeRA training rejects positive weights. See [FECL](#fecl). |
 | `use_ortho` | `true` | `true`, `false` | Cayley-rotated SVD basis vs free `(down, up)`. Ortho drops trainable params ~3 OOM. |
 | `multiplier` (inference) | 1.0 | 0.0, 0.5, 1.0, 1.5 | `0.0` short-circuits to frozen base for clean ablation. |
 

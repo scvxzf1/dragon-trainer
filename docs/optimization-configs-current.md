@@ -46,7 +46,7 @@ configs/base.toml
 
 | 配置名 | 所在位置 | 作用 | 默认值/候选值 | 适用场景 | 风险或副作用 | UI 暴露 |
 | --- | --- | --- | --- | --- | --- | --- |
-| `blocks_to_swap` | `configs/base.toml`、`configs/presets.toml`、方法/GUI 变体、`train.py` | 把 DiT frozen block 在 CPU/GPU 间交换，降低 GPU 驻留显存 | base 未设显式值；`default=0`；`low_vram_blockswap=8`；`balanced_16g=12`；`graft=20`；LoKr 快捷为 `23` | 16GB/低显存训练、block swap 实验 | 训练变慢；不能与 `cpu_offload_checkpointing`、`unsloth_offload_checkpointing`、Soft Tokens、`functional_loss_weight>0` 同用 | 是，含快捷按钮 |
+| `blocks_to_swap` | `configs/base.toml`、`configs/presets.toml`、方法/GUI 变体、`train.py` | 把 DiT frozen block 在 CPU/GPU 间交换，降低 GPU 驻留显存 | base 未设显式值；`default=0`；`low_vram_blockswap=8`；`balanced_16g=12`；`graft=20`；`gui-methods/lokr.toml` 为 `0` | 16GB/低显存训练、block swap 实验 | MOSS 换块须开启 `gradient_checkpointing`；不能与 `cpu_offload_checkpointing`、`unsloth_offload_checkpointing`、Soft Tokens、`functional_loss_weight>0` 同用 | 是 |
 | `block_swap_transfer_dtype` | `configs/base.toml`、`train.py`、`library/training/moss_compat.py`、WebUI catalog | block swap frozen base 权重的 CPU master/传输精度 | 默认 `bf16`；候选 `bf16`、`fp8_e4m3`、`int8` | block swap 传输带宽实验、显存极度紧张时减传输量 | `fp8_e4m3`/`int8` 会量化 frozen base 权重（Jetfire 换块只用 `bf16`）；非 Jetfire 的 MOSS `int8` 可通过门禁，但会打印实验性 WARNING；CMP 50HX 实测逐 step loss 偏移 0.3%~2.0%，**不建议默认开**（见 `docs/findings/moss_image_int8_blockswap_diagnosis_20261018.md`） | 是 |
 | `block_swap_restore_mode` | `configs/base.toml`、`train.py`、WebUI catalog | block swap restore 阶段的 H2D 拷贝布局 | 默认 `slab`；候选 `foreach`、`slab` | 高带宽卡上减少小拷贝调度 | slab 把同 slot 多个 weight 合并成一段连续 H2D；int8 传输或混合 dtype 时自动回退 foreach；RTX 3080 基线每块约快 0.7ms | 是 |
 | `block_swap_disk_slab_dir` | `library/training/cli_args.py`、`library/runtime/block_swap_disk_slab.py`、`library/runtime/block_swap_disk_source.py`、WebUI catalog | [实验] 启动时逐块比对完整权重，匹配后用 `pread`/`preadv` 直读原 `.safetensors` 并通过固定锁页环形缓冲预取 | 留空回退到 `ANIMA_BLOCK_SWAP_DISK_SLAB_DIR`，默认关闭。`source` 不写临时文件，未匹配的块保留在内存。填写目录则允许未匹配的块写入临时文件。`off`/`none`/`false`/`0` 强制关闭 | 主机内存有限且有高速 NVMe 的机器 | 要求 `block_swap_restore_mode=slab` 和 `block_swap_transfer_dtype=bf16`，不支持动态换块。直读需要系统支持 `os.pread`，训练期间禁止修改源文件。完整比对会增加启动读盘量 | 是 |
@@ -71,7 +71,7 @@ configs/base.toml
 | `gradient_checkpointing` | `configs/base.toml`、`presets.toml`、8GB GUI 变体、`train.py` | 反向传播重算中间激活以降显存 | base `false`；`low_vram=true`；`lora-8gb/tlora-8gb/hydralora-8gb=true` | 8GB/低显存、LoKr 兜底 | 训练变慢；不能与 `selective_checkpoint` 同时开 | 是 |
 | `unsloth_offload_checkpointing` | `configs/base.toml`、`low_vram`、8GB GUI 变体、`train.py` | 将 checkpoint 激活卸载到 CPU RAM | base `false`；`low_vram=true`；8GB GUI 变体 `true` | 极低显存保命 | 需要 `gradient_checkpointing=true`；不能与 block swap 或 CPU offload 同用；CPU/PCIe 压力上升 | 是 |
 | `cpu_offload_checkpointing` | `train.py` | 标准 CPU activation offload | 默认 `false` | 实验性低显存路径 | 不能与 block swap、Unsloth offload 同用 | CLI |
-| `selective_checkpoint` | `configs/base.toml`、`balanced_16g`、WebUI catalog、`train.py` | 选择性 DiT activation checkpoint | 默认 `off`；候选 `off`、`adapter_aware`、`peak_blocks_adapter_aware`、`every_other`、`mlp_only`、`mlp_layer1_only`、`peak_blocks_mlp`、`peak_blocks_mlp_layer1` | block swap 仍接近 OOM 时定点重算；`adapter_aware` 保留 LoRA/router 小中间值并重算 DiT 大激活 | 不能与全量 `gradient_checkpointing`、CPU offload、Unsloth offload 同用；会增加重算成本 | 是 |
+| `selective_checkpoint` | `configs/base.toml`、`balanced_16g`、WebUI catalog、`train.py` | 选择性 DiT activation checkpoint | 默认 `off`；候选 `off`、`adapter_aware`、`split_attention`、`peak_blocks_adapter_aware`、`every_other`、`mlp_only`、`mlp_layer1_only`、`peak_blocks_mlp`、`peak_blocks_mlp_layer1` | block swap 仍接近 OOM 时定点重算；`adapter_aware` 保留 LoRA/router 小中间值并重算 DiT 大激活 | 不能与全量 `gradient_checkpointing`、CPU offload、Unsloth offload 同用；`split_attention` 要求 Anima 常驻块、关闭编译，使用 `torch` 或 `mem_efficient` 融合 SDPA | 是 |
 | `selective_checkpoint_blocks` | `configs/base.toml`、WebUI catalog、`train.py` | 指定 peak block 重算编号 | 默认空；示例 `25-27`、`24,25,26,27` | 定位高峰 block 后微调 | 编号错误会启动失败；仅 `peak_blocks_*` 模式生效 | 是 |
 | `memory_probe_jsonl` | `configs/base.toml`、Web runtime、`train.py` | 记录训练阶段 CUDA 显存、adapter、optimizer 摘要 | 默认 `off`；候选 `off`、`auto`、显式路径 | OOM 排查、短跑诊断 | 观测工具，不降显存；每步记录会放大日志 | 是 |
 | `memory_probe_max_steps` | `configs/base.toml`、WebUI catalog、`train.py` | 控制 memory probe 详细 step 数 | 默认 `2`；候选 `1`、`2`、`3`、`5`、`0` | OOM 前几步定位 | `0` 表示每步记录，不适合长训 | 是 |
@@ -111,7 +111,7 @@ configs/base.toml
 | `checkpointing_epochs` | 方法/GUI 配置、`train.py` | 可恢复状态保存间隔 | LoRA GUI 多为 `2`；base 无显式 | 中断恢复 | checkpoint-state 体积大；只保留最近状态时需理解覆盖行为 | 是 |
 | `torch_compile` | `configs/base.toml`、`presets.toml`、WebUI catalog | 启用 PyTorch compile blocks | base `true`；`low_vram_blockswap=false`；`balanced_16g=true` | 长训提速、Anima native bucket 编译路径 | 首次启动慢；与 CUDAGraph block swap 模式存在兼容限制 | 是 |
 | `compile_inductor_mode` | `train.py`、WebUI catalog | Inductor mode | 默认 `None/default`；候选 `default`、`reduce-overhead`、`max-autotune`、`max-autotune-no-cudagraphs` | 编译性能消融 | block swap 会避开 CUDAGraph 模式；收益依环境 | 是 |
-| `attn_mode` | `configs/base.toml`、方法配置、WebUI catalog | 注意力后端 | base `flash`；候选 `torch`、`xformers`、`flash`、`sageattn`、`flex`、`sdpa` | 性能/兼容性切换 | 高性能后端依赖 CUDA/PyTorch/显卡支持 | 是 |
+| `attn_mode` | `configs/base.toml`、方法配置、WebUI catalog | 注意力后端 | base `flash`；候选 `torch`、`mem_efficient`、`xformers`、`flash`、`sageattn`、`flex`、`sdpa` | 性能/兼容性切换 | 高性能后端依赖 CUDA/PyTorch/显卡支持 | 是 |
 | `use_custom_down_autograd` | `configs/base.toml`、WebUI catalog、LoKr playbook | 自定义 LoRA/LoKr 反向路径 | base `false` | 降低 LoRA/LoKr 临时峰值或提升吞吐的显式实验开关 | 底层 autograd 优化，异常时需回退到 `false` 排查 | 是 |
 
 ## 训练质量和稳定性配置
@@ -121,7 +121,7 @@ configs/base.toml
 | `timestep_sampling` | `configs/base.toml`、WebUI catalog | 时间步采样策略 | base `sigmoid`；候选 `sigma`、`uniform`、`sigmoid`、`shift`、`flux_shift` | flow matching 训练分布 | 改变噪声阶段覆盖，结果不可直接与 baseline 对比 | 是 |
 | `sigmoid_bias` | `configs/base.toml`、WebUI catalog、实验配置 | sigmoid/logit-normal 偏置 | base `0.0` | 结构/细节阶段分布消融 | 偏置过大会训练分布过窄 | 是 |
 | `discrete_flow_shift` | `configs/base.toml`、WebUI catalog | flow matching shift | base `1.0` | 调整噪声调度 | 反馈不直观，可能偏离推理预期 | 是 |
-| `weighting_scheme` | `train.py`、WebUI catalog | loss 时间步权重 | 默认 `uniform`；候选 `min_snr`、`p2`、`sigma_sqrt`、`cosmap` 等 | SNR/时间步权重实验 | loss 数值不可直接对比 | 是 |
+| `weighting_scheme` | `library/training/cli_args.py`、WebUI catalog | loss 时间步权重 | 通用默认 `uniform`，另有 `none`、`min_snr`、`p2`、`sigma_sqrt`、`cosmap`、`logit_normal`、`mode` | SNR/时间步权重实验 | MOSS 仅接受 `none`，见 `library/training/moss_compat.py` | 是 |
 | `min_snr_gamma` | WebUI catalog、训练参数 | Min-SNR gamma | Web 默认 `5.0` | `weighting_scheme=min_snr` | 过强会影响细节阶段 | 是 |
 | `p2_gamma` / `p2_k` | WebUI catalog、训练参数 | P2 loss 权重形状 | Web 默认 `1.0` / `1.0` | `weighting_scheme=p2` | 增加实验维度 | 是 |
 | `velocity_direction_loss_weight` | WebUI catalog、训练参数 | FasterDiT 风格速度方向辅助损失 | Web 默认 `0.0` | 收敛信号实验 | 权重过大可能压过 MSE 幅值学习 | 是 |
@@ -144,6 +144,7 @@ configs/base.toml
 | `use_timestep_mask` | `lora.toml`、`tlora*.toml`、VeRA、WebUI catalog | 启用 T-LoRA 时间步 rank mask | T-LoRA/VeRA `true` | 不同去噪阶段分配容量 | 增加 `min_rank` 等超参 | 是 |
 | `min_rank` / `alpha_rank_scale` | T-LoRA/Hydra/Chimera/VeRA 配置 | 控制时间步 mask 最低秩与 power-law 日程指数 | T-LoRA GUI `min_rank=8`；Hydra 8GB `1`；VeRA `64` | 时间步容量控制 | 过低可能欠拟合局部阶段 | 是 |
 | `channel_scaling_alpha` | `lora.toml`、Chimera、Turbo/SPD network | 通道缩放强度 | 常见 `0.5` | LoRA/实验方法通道缩放 | 与方法实现耦合 | 是 |
+| `lora_grad_spectral_beta` | `networks/lora_anima/energy_eq.py` | 谱梯度白化 | 默认 `0`（关闭），启用后 `DRAGON_ENERGY_EQ_WHITEN_BACKEND` 默认 `eigh_tiered` | [能量均衡](methods/channel_scaling.md#opt-in-energy-equalization) | 限非流水线 plain DiT LoRA | 不在默认表单 |
 | `use_moe_style` | `lora.toml`、Hydra GUI | Hydra/FeRA MoE 结构 | 候选 `false`、`shared_A`、`independent_A`；Hydra 多为 `shared_A` | 专家路由类 adapter | 显存、速度、推理兼容性复杂度上升 | 是 |
 | `route_per_layer` | `lora.toml`、Hydra GUI、WebUI catalog | 是否逐层路由 | LoRA method 当前 `true`；Hydra GUI `true` | MoE 路由细粒度 | 路由统计和调参复杂 | 是 |
 | `router_source` | `lora.toml`、Hydra GUI、WebUI catalog | 路由信号来源 | 候选 `none`、`input`、`sigma`、`fei`、`crossattn_emb`；LoRA method `input`；Hydra GUI `sigma` | Hydra/FeRA/文本全局路由消融 | `crossattn_emb` 只适用于 network-level 全局路由；信号来源不同，结果不可直接混比 | 是 |
@@ -170,12 +171,6 @@ configs/base.toml
 | --- | --- | --- | --- | --- | --- | --- |
 | 自包含变体文件 | `configs/gui-methods/*.toml` | 每个变体一个自包含训练配置；目录名为历史兼容名称 | 当前有 `chimera_hydra`、`easycontrol`、`glora`、`hydralora`、`hydralora-8gb`、`ip_adapter`、`loha`、`lokr`、`lora`、`lora-8gb`、`lora-convrot-vram`、`lora-v100-stable`、`lora_signal_probe`、`ortholora`、`reft`、`soft_tokens`、`tlora`、`tlora-8gb`、`tlora_ortho_reft`、`vera` | WebUI 选择训练方法 | 变体文件会覆盖 preset 同名键；`lora_signal_probe` 为维护/诊断变体，不是新手默认入口 | 是 |
 | 表单分类 `optimization` | `web/frontend-next/src/features/training-config/stageGroups.ts`、`domain/config-field-catalog.js` | 将优化字段集中到资源/训练计划分组 | 包含显存与速度、LoKr 专用、数据加载与 VAE、实验性功能 | 用户查找关键开关 | 表单默认值与最终 merge 值需要看当前配置 | 是 |
-| 资源快捷按钮 `全 GPU` | `web/frontend-next/src/features/training-config/resourceGroups.ts`、`trainingForm.ts` | 关闭 block swap/probe/offload，保持 compile | `blocks_to_swap=0`、`torch_compile=true` | 显存充足、最快路径 | 显存不足会 OOM | 是 |
-| 资源快捷按钮 `Balanced 16G` | `web/frontend-next/src/features/training-config/resourceGroups.ts`、`configs/presets.toml[balanced_16g]` | 普通 LoRA 16GB block swap 档 | `blocks_to_swap=12`、`bf16`、`profile=off`、`gradient_checkpointing=false` | 16GB 普通 LoRA 优先档 | 不等同 LoKr 稳定档；需要诊断时手动打开 profile | 是 |
-| 资源快捷按钮 `FP8 测试` | `web/frontend-next/src/features/training-config/resourceGroups.ts` | FP8 block swap 传输消融 | `blocks_to_swap=12`、`block_swap_transfer_dtype=fp8_e4m3`、probe auto | 传输实验 | 不建议默认训练，存在量化误差 | 是 |
-| 资源快捷按钮 `更省显存` | `web/frontend-next/src/features/training-config/resourceGroups.ts` | 增加 block swap 数 | `blocks_to_swap=16`、`profile=off` | 16GB 普通 LoRA 更省显存 | 比 Balanced 更慢 | 是 |
-| 资源快捷按钮 `LoKr 16G` | `web/frontend-next/src/features/training-config/resourceGroups.ts`、LoKr playbook | LoKr 专用救场 | `blocks_to_swap=23`、`lokr_factor_group_size=8`、`memory_probe=auto`、`profile=off` | LoKr 16GB 首次试跑 | 余量很薄；仍可能需 allocator 环境变量；需要 block swap 归因时手动开 profile | 是 |
-| 资源快捷按钮 `OOM 兜底` | `web/frontend-next/src/features/training-config/resourceGroups.ts` | block swap + selective checkpoint | `blocks_to_swap=12`、`selective_checkpoint=mlp_only`、`profile=off` | 普通路径仍 OOM | 会变慢；不适合作为 LoKr 首选 fallback | 是 |
 | Web 全局设置 | `configs/web-ui-settings.toml`、`web/services/settings_service.py` | 输出根目录、配置根和界面比例 | `output_root=output/runs` | WebUI runtime 输出和界面默认值 | 文档不应固化本机绝对路径 | 是 |
 | 全局模型配置库 | `configs/web-ui-settings.toml`、`web/services/model_config_service.py` | 有序五模型族（Anima/Krea-2/Z-Image/Qwen Image 2.1/MOSS-Image）路径组合与只读能力标签 | `model_config_library.items`；默认项镜像 `[global]` 路径与 `model_family` | 新建预设、配置页选择和旧消费者兼容 | 默认项切换会影响空路径配置的回退值 | 是 |
 | **基座量化**工作台 | `/next` 侧边栏工具、`/base-quantize` | 独立执行 Phase 1 基座量化导出，不进入训练配置合并链 | 预设选择、格式/模型族/策略等变体参数、Plan 预览、异步 subprocess、自动 verify、历史日志 | 交互式导出与核验 QTIP 1MAD / mixed NF4 | 启动前检查磁盘空间并阻止 GPU 冲突；转换失败保留日志，不自动重试或覆盖输出 | 是 |
@@ -215,7 +210,7 @@ configs/base.toml
 ## 当前事实性注意点
 
 - `balanced_16g` 当前是普通 LoRA 的 16GB block swap 优先档：`blocks_to_swap=12`、`torch_compile=true`、`selective_checkpoint=off`、`block_swap_profile_jsonl=off`。
-- LoKr 16GB 路径单独维护：当前快捷按钮使用 `blocks_to_swap=23`、`lokr_factor_group_size=8`、`memory_probe_jsonl=auto`，不是 `balanced_16g` 的简单延伸。
+- MOSS 的 `activation_offload` 仍由 `library/training/moss_compat.py` 拒绝。独立模块的接线状态见 [R36–R49 治理总账](findings/cpu_static_hardening_r36_r49_20261226.md)。
 - `block_swap_transfer_dtype=fp8_e4m3` 已在 WebUI 暴露为实验项，但维护报告结论是保留实验开关、默认仍用 `bf16`。
 - `block_swap_profile_jsonl=auto` 用于定位问题，不是速度基线；要比较版本吞吐时应改为 `off`，否则 observer 线程、JSONL 写入和可选 GPU timing event 都会进入测量口径。
 - `selective_checkpoint`、full `gradient_checkpointing`、Unsloth offload、block swap 之间有硬兼容边界，配置矩阵需要显式标注。
