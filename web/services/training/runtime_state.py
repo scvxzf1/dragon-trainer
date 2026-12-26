@@ -21,7 +21,7 @@ from web.services.training.runtime_paths import (
     _resolve_display_path,
     resolve_output_root,
 )
-from web.services.training.storage import _read_json, _write_json
+from web.services.training.storage import _read_json, _write_json_atomic
 
 
 def _apply_runtime_env(env: dict[str, str], runtime: dict[str, Any] | None) -> None:
@@ -111,7 +111,7 @@ def _validate_queue_runtime_dir_match(item: dict[str, Any], run_dir: Path) -> No
 
 def _write_runtime_run_meta(run_dir: Path, payload: dict[str, Any]) -> None:
     meta = {key: value for key, value in payload.items() if str(value or "").strip()}
-    _write_json(run_dir / RUN_META_FILE, meta)
+    _write_json_atomic(run_dir / RUN_META_FILE, meta)
 
 
 def _read_runtime_run_meta(run_dir: Path) -> dict[str, Any]:

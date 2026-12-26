@@ -32,24 +32,28 @@ def _read_json_object(path: Path) -> dict[str, Any] | None:
 
 
 def _write_json(path: Path, payload: dict[str, Any]) -> None:
-    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    _write_json_atomic(path, payload)
 
 
 def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = path.with_name(f".{path.name}.{os.getpid()}.{time.time_ns()}.tmp")
+    candidate = path.with_name(f".{path.name}.{os.getpid()}.{time.time_ns()}.tmp")
+    tmp_path: Path | None = None
     try:
-        with tmp_path.open("w", encoding="utf-8") as f:
+        with candidate.open("x", encoding="utf-8") as f:
+            tmp_path = candidate
             f.write(json.dumps(payload, ensure_ascii=False, indent=2))
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp_path, path)
+        tmp_path = None
         _fsync_parent_dir(path)
     finally:
-        try:
-            tmp_path.unlink()
-        except OSError:
-            pass
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
 
 
 def _fsync_parent_dir(path: Path) -> None:

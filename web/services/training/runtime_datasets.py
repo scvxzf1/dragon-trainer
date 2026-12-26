@@ -14,6 +14,7 @@ from library.preprocess.captions import (
     normalize_caption_source_mode,
 )
 from web.services import config_service
+from web.services.atomic_io import atomic_write_text
 from web.services.config.metadata import DATASET_CAPTION_EXTS, DATASET_IMAGE_EXTS
 from web.services.training.runtime_paths import (
     _display_settings_path,
@@ -171,7 +172,11 @@ def _prepare_runtime_nl_tag_mix_source(row: dict[str, Any], group_dir: Path, sou
         path_pattern=_normalize_path_pattern(row.get("path_pattern")),
         **caption_settings,
     )
-    (target_dir / "results.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+    atomic_write_text(
+        target_dir / "results.json",
+        json.dumps(manifest, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
     return _display_settings_path(target_dir)
 
 
@@ -215,7 +220,8 @@ def _prepare_runtime_trigger_clone_source(row: dict[str, Any], group_dir: Path, 
             "caption_key": rel_key,
         })
 
-    (target_dir / CAPTIONS_JSON_FILE).write_text(
+    atomic_write_text(
+        target_dir / CAPTIONS_JSON_FILE,
         json.dumps(captions_json, ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
@@ -229,7 +235,8 @@ def _prepare_runtime_trigger_clone_source(row: dict[str, Any], group_dir: Path, 
         "total": len(items),
         "items": items,
     }
-    (target_dir / "trigger-clone-results.json").write_text(
+    atomic_write_text(
+        target_dir / "trigger-clone-results.json",
         json.dumps(manifest, ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
@@ -349,7 +356,8 @@ def _build_nl_tag_mix_source(
             item["selected_caption_indices"] = [int(entry.get("index", 0)) for entry in selected_entries]
         items.append(item)
     if captions_json:
-        captions_json_target.write_text(
+        atomic_write_text(
+            captions_json_target,
             json.dumps(captions_json, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )

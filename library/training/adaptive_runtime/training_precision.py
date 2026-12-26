@@ -3,6 +3,8 @@
 from fnmatch import fnmatchcase
 import json
 import hashlib
+import os
+import tempfile
 from pathlib import Path
 
 import torch
@@ -137,12 +139,43 @@ def register_precision_checkpoint(accelerator, manifest):
 
     def save_hook(models, weights, output_dir):
         if accelerator.is_main_process:
-            Path(output_dir, PRECISION_STATE).write_text(json.dumps(expected, sort_keys=True), encoding="utf-8")
+            output_dir = Path(output_dir)
+            output_dir.mkdir(parents=True, exist_ok=True)
+            path = output_dir / PRECISION_STATE
+            tmp_path: Path | None = None
+            try:
+                with tempfile.NamedTemporaryFile(
+                    mode="w",
+                    encoding="utf-8",
+                    dir=output_dir,
+                    prefix=f".{path.name}.",
+                    suffix=".tmp",
+                    delete=False,
+                ) as tmp:
+                    tmp_path = Path(tmp.name)
+                    tmp.write(json.dumps(expected, sort_keys=True))
+                    tmp.flush()
+                    os.fsync(tmp.fileno())
+                os.replace(tmp_path, path)
+            except BaseException as error:
+                if tmp_path is not None:
+                    try:
+                        tmp_path.unlink()
+                    except FileNotFoundError:
+                        pass
+                    except BaseException as cleanup_error:
+                        error.add_note(
+                            f"Failed to clean temporary precision state {tmp_path}: {cleanup_error}"
+                        )
+                raise
 
     def load_hook(models, input_dir):
         path = Path(input_dir, PRECISION_STATE)
-        if not path.is_file() or json.loads(path.read_text(encoding="utf-8")) != expected:
-            raise ValueError("Checkpoint FP16/FP32 precision contract is missing or changed")
+        try:
+            if not path.is_file() or json.loads(path.read_text(encoding="utf-8")) != expected:
+                raise ValueError("Checkpoint FP16/FP32 precision contract is missing or changed")
+        except (OSError, json.JSONDecodeError, ValueError) as exc:
+            raise ValueError("Checkpoint FP16/FP32 precision contract is missing or changed") from exc
 
     accelerator.register_save_state_pre_hook(save_hook)
     accelerator.register_load_state_pre_hook(load_hook)

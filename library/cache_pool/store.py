@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import json
+import errno
 import os
 import shutil
+import tempfile
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -38,9 +41,30 @@ def write_manifest(entry_dir: Path, manifest: dict[str, Any]) -> None:
     entry_dir = Path(entry_dir)
     entry_dir.mkdir(parents=True, exist_ok=True)
     path = entry_dir / "manifest.json"
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.replace(path)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=entry_dir,
+            prefix=".manifest.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp:
+            tmp_path = Path(tmp.name)
+            tmp.write(json.dumps(manifest, ensure_ascii=False, indent=2))
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        os.replace(tmp_path, path)
+    except BaseException as error:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink()
+            except FileNotFoundError:
+                pass
+            except BaseException as cleanup_error:
+                error.add_note(f"Failed to clean temporary manifest {tmp_path}: {cleanup_error}")
+        raise
 
 
 def read_manifest(entry_dir: Path) -> dict[str, Any] | None:
@@ -72,14 +96,30 @@ def publish_pool_entry(
     write_manifest(staging_dir, manifest)
     parent = final.parent
     parent.mkdir(parents=True, exist_ok=True)
-    tmp_name = parent / f".tmp-{final.name}-{os.getpid()}"
-    if tmp_name.exists():
-        shutil.rmtree(tmp_name)
-    shutil.move(str(staging_dir), str(tmp_name))
+    tmp_name = parent / f".tmp-{final.name}-{os.getpid()}-{uuid.uuid4().hex}"
+    moved_to_tmp = False
     try:
+        # Path.rename deliberately refuses cross-device moves.  shutil.move
+        # would copy the directory first, exposing a partially published entry.
+        staging_dir.rename(tmp_name)
+        moved_to_tmp = True
         tmp_name.rename(final)
-    except FileExistsError:
-        shutil.rmtree(tmp_name, ignore_errors=True)
-        if read_manifest(final) is None:
-            raise
+    except BaseException as error:
+        try:
+            if moved_to_tmp and tmp_name.exists():
+                shutil.rmtree(tmp_name)
+        except BaseException as cleanup_error:
+            error.add_note(f"Failed to clean temporary pool entry {tmp_name}: {cleanup_error}")
+        if (
+            isinstance(error, FileExistsError)
+            or isinstance(error, OSError) and error.errno in (errno.EEXIST, errno.ENOTEMPTY)
+        ):
+            try:
+                existing_manifest = read_manifest(final)
+            except BaseException as manifest_error:
+                error.add_note(f"Failed to validate existing pool entry {final}: {manifest_error}")
+            else:
+                if existing_manifest is not None:
+                    return final
+        raise
     return final
