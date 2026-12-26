@@ -20,6 +20,7 @@ from safetensors.torch import load_file, save_file
 
 from library.anima.models import Anima
 from library.env import resolve_under_home
+from library.io.cache import atomic_save_safetensors
 from library.models.latent_space import DCGEN_F32C32_P1, LatentSpaceSpec
 
 logger = logging.getLogger(__name__)
@@ -114,7 +115,7 @@ def save_forged_dit(
     # Keep the checkpoint in its training dtype (bf16) so a forged 2.1B base
     # stays ~4.2GB instead of 8.4GB fp32.
     state = {k: v.detach().cpu() for k, v in new_dit.state_dict().items()}
-    save_file(state, str(path), metadata=_metadata(spec, dc_ae))
+    atomic_save_safetensors(state, path, metadata=_metadata(spec, dc_ae), save_fn=save_file)
     logger.info("saved forged DiT: %s (%d tensors)", path, len(state))
     return path
 

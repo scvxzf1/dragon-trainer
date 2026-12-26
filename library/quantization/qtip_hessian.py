@@ -7,6 +7,8 @@ from safetensors.torch import load_file, save_file
 import torch
 from torch.nn.functional import pad
 
+from library.io.cache import atomic_save_safetensors
+
 from ._hybrid_spec import ceil_div
 from ._qtip_bitshift import pack_kbit_codes, states_from_packed
 from .hybrid_codecs import _float_matrix
@@ -325,7 +327,7 @@ def save_qtip_hessian(
         metadata["n_tokens"] = str(int(n_tokens))
     target = Path(path).expanduser()
     target.parent.mkdir(parents=True, exist_ok=True)
-    save_file(payload, str(target), metadata=metadata)
+    atomic_save_safetensors(payload, target, metadata=metadata, save_fn=save_file)
     return target
 
 

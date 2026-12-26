@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
 import os
 from pathlib import Path
@@ -15,7 +16,7 @@ from safetensors.torch import save_file
 logger = logging.getLogger(__name__)
 
 from library.strategies.text import TextEncodingStrategy, TokenizeStrategy
-from library.io.cache import resolve_cache_path
+from library.io.cache import atomic_save_safetensors, resolve_cache_path
 from library.models.family_registry import get_model_family_spec
 from library.strategies.text_cache import FamilySafetensorsTextCacheStrategy
 from library.strategies.latent_cache import FamilyLatentCacheStrategy
@@ -28,6 +29,30 @@ from library.datasets.qwen_image_edit import (
     prepare_reference_image,
     reference_size_for_bucket,
 )
+
+
+def _save_qwen_safetensors(tensors, path, metadata=None):
+    """Call the module-level save hook with or without metadata support."""
+    save = save_file
+    try:
+        parameters = tuple(inspect.signature(save).parameters.values())
+    except (TypeError, ValueError):
+        return save(tensors, path, metadata=metadata)
+    if metadata is None:
+        return save(tensors, path)
+    if "metadata" in {parameter.name for parameter in parameters} or any(
+        parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters
+    ):
+        return save(tensors, path, metadata=metadata)
+    if any(parameter.kind is inspect.Parameter.VAR_POSITIONAL for parameter in parameters):
+        return save(tensors, path, metadata)
+    positional = sum(
+        parameter.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        for parameter in parameters
+    )
+    if positional >= 3:
+        return save(tensors, path, metadata)
+    return save(tensors, path)
 
 
 SYSTEM_PROMPT = "Comprehend and analyze the provided prompt."
@@ -400,7 +425,7 @@ class QwenImage21EditTextCache(QwenImage21TextCache):
                 "caption_dropout_rate": torch.tensor(0.0, dtype=torch.float32),
             }
             if self.cache_to_disk:
-                save_file(
+                atomic_save_safetensors(
                     tensors,
                     info.text_encoder_outputs_npz,
                     metadata={
@@ -408,6 +433,7 @@ class QwenImage21EditTextCache(QwenImage21TextCache):
                         "edit_cache_schema": self.EDIT_CACHE_SCHEMA,
                         "edit_condition_fingerprint": fingerprint,
                     },
+                    save_fn=_save_qwen_safetensors,
                 )
             else:
                 info.text_encoder_outputs = list(tensors.values())
@@ -469,7 +495,7 @@ class QwenImage21LatentCache(FamilyLatentCacheStrategy):
                     fingerprint = edit_condition_fingerprint(
                         info.reference_image_path, info.caption, info.bucket_reso
                     )
-                    save_file(
+                    atomic_save_safetensors(
                         {"latent": latent.contiguous()},
                         info.edit_reference_latent_path,
                         metadata={
@@ -477,6 +503,7 @@ class QwenImage21LatentCache(FamilyLatentCacheStrategy):
                             "edit_cache_schema": self.EDIT_LATENT_CACHE_SCHEMA,
                             "edit_condition_fingerprint": fingerprint,
                         },
+                        save_fn=_save_qwen_safetensors,
                     )
                 else:
                     info.edit_reference_latent = latent
