@@ -30,6 +30,9 @@ import torch
 from safetensors.torch import save_file
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
 from bench._common import make_run_dir, write_result  # noqa: E402
 from library.datasets.buckets import DCW_ASPECT_NAMES, N_DCW_ASPECTS  # noqa: E402
 from networks.dcw import FusionHead  # noqa: E402

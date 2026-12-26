@@ -44,6 +44,8 @@ import torch
 from tqdm import tqdm
 
 ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
 from library.anima import weights as anima_utils  # noqa: E402
 from library.env import assert_anima_only  # noqa: E402
