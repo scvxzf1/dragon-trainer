@@ -78,7 +78,10 @@ describe.sequential("training sample prompts", () => {
 
   for (const kind of ["new", "existing", "reverted", "dirty"]) {
     it(`handles ${kind} row close without native confirmation`, async () => {
-      apiRequestMock.mockResolvedValue({ ok: true, exists: true, file: "configs/sample_prompts.txt", content: "old prompt --w 512\n", prompts: [] });
+      apiRequestMock.mockImplementation(async (input: RequestInfo | URL) => {
+        if (String(input) === "/api/config/model-families") return { ok: true, items: [] };
+        return { ok: true, exists: true, file: "configs/sample_prompts.txt", content: "old prompt --w 512\n", prompts: [] };
+      });
       const nativeConfirm = vi.fn();
       vi.stubGlobal("confirm", nativeConfirm);
       const onClose = vi.fn();
@@ -86,6 +89,7 @@ describe.sequential("training sample prompts", () => {
         <TrainingSamplePrompts file={{ path: "configs/imported/test.toml" }} promptFile="configs/sample_prompts.txt" onClose={onClose} onSaved={async () => {}} />
       </QueryClientProvider>);
       await screen.findByRole("button", { name: "样张 1: old prompt" }, { timeout: 5000 });
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
       expect(screen.getByRole("button", { name: "保存提示词与配置引用" })).toBeDisabled();
       const user = userEvent.setup();
       await user.click(screen.getByRole("button", { name: kind === "new" ? "新增样张" : "样张 1: old prompt" }));
@@ -111,6 +115,7 @@ describe.sequential("training sample prompts", () => {
   it("loads the existing fork without writes and retains content after a failed reference save", async () => {
     const content = "# original\nold prompt --w 512\n";
     apiRequestMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input) === "/api/config/model-families") return { ok: true, items: [] };
       if (init?.method === "PATCH") throw new Error("readonly");
       if (init?.method === "PUT") return { ok: true, exists: true, file: "configs/sample-prompts/imported/test.txt", content, prompts: ["old prompt --w 512"] };
       return { ok: true, exists: true, file: "configs/sample-prompts/imported/test.txt", content, prompts: ["old prompt --w 512"] };
@@ -133,7 +138,8 @@ describe.sequential("training sample prompts", () => {
   });
 
   it("keeps the draft and blocks a stale prompt revision after 409", async () => {
-    apiRequestMock.mockImplementation(async (_input: RequestInfo | URL, init?: RequestInit) => {
+    apiRequestMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input) === "/api/config/model-families") return { ok: true, items: [] };
       if (init?.method === "PUT") throw new ApiError("文件已在其他位置修改", 409, {});
       return { ok: true, exists: true, file: "configs/sample_prompts.txt", content: "old prompt\n", prompts: ["old prompt"], revision: "old-revision" };
     });
