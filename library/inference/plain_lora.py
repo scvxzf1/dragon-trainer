@@ -38,41 +38,18 @@ def _normalize_lora_weights(raw_paths) -> list[str]:
     return [str(path) for path in raw_paths if str(path or "").strip()]
 
 
-def attach_plain_lora(
+def _validate_lora_checkpoint(
     args,
-    dit: torch.nn.Module,
+    path: str,
     *,
-    family: str,
-    device: torch.device,
-    dtype: torch.dtype,
-    require_family_stamp: bool = True,
-) -> Optional[torch.nn.Module]:
-    """Attach at most one strictly validated plain DiT LoRA checkpoint."""
-    paths = _normalize_lora_weights(getattr(args, "lora_weight", None))
-    if not paths:
-        return None
-    canonical_family = normalize_model_family(
-        family, source="standalone inference family"
-    )
-    display_name = get_model_family_spec(canonical_family).display_name
-    if len(paths) > 1:
-        raise ValueError(
-            f"{display_name} standalone inference supports at most one plain LoRA "
-            f"checkpoint (got {len(paths)})"
-        )
-
-    from library.inference import models as inference_models
-    from networks import lora_anima
-
-    path = paths[0]
+    canonical_family: str,
+    display_name: str,
+    require_family_stamp: bool,
+    allowed_specs: set[str],
+    inference_models,
+):
     metadata = dict(inference_models._read_lora_metadata(path) or {})
-    stamped_spec = str(metadata.get("ss_network_spec", "lora")).strip().lower() or "lora"
-    if stamped_spec != "lora":
-        raise ValueError(
-            f"{display_name} standalone inference currently supports plain LoRA only; "
-            f"checkpoint {path} declares ss_network_spec={stamped_spec!r}"
-        )
-
+    declared_spec = metadata.get("ss_network_spec")
     raw_stamped_family = metadata.get("ss_model_family")
     if require_family_stamp and not str(raw_stamped_family or "").strip():
         raise ValueError(
@@ -90,7 +67,9 @@ def attach_plain_lora(
             )
 
     lora_sd = inference_models._load_lora_state_dict_for_inference(args, path)
-    unsupported_keys = sorted(key for key in lora_sd if not key.startswith("lora_unet_"))
+    unsupported_keys = sorted(
+        key for key in lora_sd if not key.startswith("lora_unet_")
+    )
     if unsupported_keys:
         raise ValueError(
             f"{display_name} LoRA checkpoint {path}: unexpected keys "
@@ -99,19 +78,73 @@ def attach_plain_lora(
     if not lora_sd:
         raise ValueError(f"{display_name} LoRA has no DiT tensors: {path}")
 
-    missing_alpha = sorted(
-        key.removesuffix(".lora_down.weight") + ".alpha"
-        for key in lora_sd
-        if key.endswith(".lora_down.weight")
-        and key.removesuffix(".lora_down.weight") + ".alpha" not in lora_sd
+    detected_specs = set()
+    if any(".lokr_" in key for key in lora_sd):
+        detected_specs.add("lokr")
+    if any(".hada_" in key for key in lora_sd):
+        detected_specs.add("loha")
+    if any(".lora_down." in key or ".lora_up." in key for key in lora_sd):
+        detected_specs.add("lora")
+    stamped_spec = (
+        next(iter(detected_specs), "lora")
+        if declared_spec is None
+        else str(declared_spec).strip().lower() or "lora"
     )
-    if missing_alpha:
+    if stamped_spec not in allowed_specs:
         raise ValueError(
-            f"{display_name} LoRA checkpoint {path}: missing keys "
-            f"({len(missing_alpha)}): {missing_alpha[:5]}"
+            f"{display_name} inference does not allow checkpoint {path} "
+            f"ss_network_spec={stamped_spec!r}; allowed={sorted(allowed_specs)}"
         )
+    if len(detected_specs) > 1 or (
+        declared_spec is not None
+        and detected_specs
+        and detected_specs != {stamped_spec}
+    ):
+        raise ValueError(
+            f"{display_name} LoRA checkpoint {path}: ss_network_spec="
+            f"{stamped_spec!r} disagrees with tensor keys {sorted(detected_specs)}"
+        )
+    if stamped_spec == "lora":
+        missing_alpha = sorted(
+            key.removesuffix(".lora_down.weight") + ".alpha"
+            for key in lora_sd
+            if key.endswith(".lora_down.weight")
+            and key.removesuffix(".lora_down.weight") + ".alpha" not in lora_sd
+        )
+        if missing_alpha:
+            raise ValueError(
+                f"{display_name} LoRA checkpoint {path}: missing keys "
+                f"({len(missing_alpha)}): {missing_alpha[:5]}"
+            )
+    return metadata, stamped_spec, lora_sd
+
+
+def _prepare_lora_network(
+    args,
+    dit: torch.nn.Module,
+    path: str,
+    index: int,
+    *,
+    canonical_family: str,
+    display_name: str,
+    require_family_stamp: bool,
+    allowed_specs: set[str],
+    inference_models,
+    lora_anima,
+):
+    metadata, stamped_spec, lora_sd = _validate_lora_checkpoint(
+        args,
+        path,
+        canonical_family=canonical_family,
+        display_name=display_name,
+        require_family_stamp=require_family_stamp,
+        allowed_specs=allowed_specs,
+        inference_models=inference_models,
+    )
 
     effective_metadata = dict(metadata)
+    effective_metadata.setdefault("ss_model_family", canonical_family)
+    effective_metadata.setdefault("ss_network_spec", stamped_spec)
     if not str(effective_metadata.get("ss_unet_target_replace_modules") or "").strip():
         default_targets = _default_unet_target_replace_modules(canonical_family)
         if default_targets:
@@ -120,7 +153,7 @@ def attach_plain_lora(
             effective_metadata["ss_unet_target_replace_modules"] = json.dumps(default_targets)
 
     multiplier = inference_models._resolve_lora_multiplier_for_index(
-        getattr(args, "lora_multiplier", 1.0), 0
+        getattr(args, "lora_multiplier", 1.0), index
     )
     network, weights_sd = lora_anima.create_network_from_weights(
         multiplier=multiplier,
@@ -131,6 +164,7 @@ def attach_plain_lora(
         weights_sd=lora_sd,
         metadata=effective_metadata,
         for_inference=True,
+        model_family=canonical_family,
     )
     if getattr(getattr(network, "cfg", None), "model_family", None) != canonical_family:
         raise ValueError(
@@ -142,7 +176,6 @@ def attach_plain_lora(
             f"{display_name} LoRA checkpoint {path} matched 0 DiT target modules"
         )
 
-    # Validate state dict shapes/keys before apply_to mutates DiT forward methods.
     expected = dict(network.state_dict())
     for lora in network.unet_loras:
         expected.update(
@@ -167,14 +200,78 @@ def attach_plain_lora(
             f"unexpected keys ({len(unexpected)}): {unexpected[:5]}; "
             f"shape mismatches ({len(mismatched)}): {mismatched[:5]}"
         )
+    return network, weights_sd, path, multiplier
 
-    network.apply_to([], dit, apply_text_encoder=False, apply_unet=True)
-    try:
-        network.load_state_dict(weights_sd, strict=True)
-    except RuntimeError as exc:
+
+def attach_plain_lora(
+    args,
+    dit: torch.nn.Module,
+    *,
+    family: str,
+    device: torch.device,
+    dtype: torch.dtype,
+    require_family_stamp: bool = True,
+    allowed_network_specs=None,
+) -> Optional[torch.nn.Module]:
+    """Attach strictly validated DiT LoRA-family checkpoints."""
+    paths = _normalize_lora_weights(getattr(args, "lora_weight", None))
+    if not paths:
+        return None
+    canonical_family = normalize_model_family(
+        family, source="standalone inference family"
+    )
+    family_spec = get_model_family_spec(canonical_family)
+    display_name = family_spec.display_name
+    allowed_specs = (
+        family_spec.supported_network_specs
+        if allowed_network_specs is None
+        and family_spec.supported_network_specs is not None
+        else allowed_network_specs
+    )
+    if allowed_specs is None:
+        allowed_specs = {"lora", "lokr", "loha"}
+    allowed_specs = {str(spec).strip().lower() for spec in allowed_specs}
+    known_specs = {"lora", "lokr", "loha"}
+    if not allowed_specs or not allowed_specs <= known_specs:
         raise ValueError(
-            f"{display_name} LoRA checkpoint {path} failed strict loading: {exc}"
-        ) from exc
-    network.to(device=device, dtype=dtype).eval().requires_grad_(False)
-    logger.info("%s plain LoRA attached: %s (multiplier=%s)", display_name, path, multiplier)
-    return network
+            f"{display_name} inference allowed_network_specs must be a non-empty "
+            f"subset of {sorted(known_specs)}"
+        )
+
+    from library.inference import models as inference_models
+    from networks import lora_anima
+
+    prepared = []
+    for index, path in enumerate(paths):
+        prepared.append(
+            _prepare_lora_network(
+                args,
+                dit,
+                path,
+                index,
+                canonical_family=canonical_family,
+                display_name=display_name,
+                require_family_stamp=require_family_stamp,
+                allowed_specs=allowed_specs,
+                inference_models=inference_models,
+                lora_anima=lora_anima,
+            )
+        )
+
+    networks = []
+    for network, weights_sd, path, multiplier in prepared:
+        network.apply_to([], dit, apply_text_encoder=False, apply_unet=True)
+        try:
+            network.load_state_dict(weights_sd, strict=True)
+        except RuntimeError as exc:
+            raise ValueError(
+                f"{display_name} LoRA checkpoint {path} failed strict loading: {exc}"
+            ) from exc
+        network.to(device=device, dtype=dtype).eval().requires_grad_(False)
+        networks.append(network)
+        logger.info(
+            "%s LoRA attached: %s (multiplier=%s)", display_name, path, multiplier
+        )
+    if len(networks) == 1:
+        return networks[0]
+    return torch.nn.ModuleList(networks).to(device=device, dtype=dtype).eval().requires_grad_(False)
