@@ -7,6 +7,7 @@ unchanged; integration must install before offloader masters/compile/optimizers.
 
 from __future__ import annotations
 
+from collections import Counter
 from types import MethodType
 
 import torch
@@ -39,6 +40,8 @@ def install_precision_islands(model, assignments: dict[str, str]):
     argument contracts and quantized subclasses until family adapters validate
     them. This function does not certify the supplied assignments as safe.
     """
+    # Count every consumer, including those outside the requested islands.
+    parameter_counts = Counter(id(p) for _, p in model.named_parameters(remove_duplicate=False))
     prepared = []
     seen = set()
     for name, dtype_name in assignments.items():
@@ -52,7 +55,9 @@ def install_precision_islands(model, assignments: dict[str, str]):
             raise ValueError(f"Precision island {name} must be a plain Linear")
         if hasattr(module, "_adaptive_original_forward"):
             raise ValueError(f"Precision island {name} is already installed")
-        for parameter in module.parameters():
+        for parameter_name, parameter in module.named_parameters():
+            if parameter_counts[id(parameter)] > 1:
+                raise ValueError(f"Aliased precision island parameter: {name}.{parameter_name}")
             if type(parameter) is not torch.nn.Parameter or not parameter.is_floating_point():
                 raise ValueError("Quantized/custom parameters cannot be precision islands")
             if parameter.requires_grad:
