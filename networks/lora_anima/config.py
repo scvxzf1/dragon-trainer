@@ -190,12 +190,7 @@ class LoRANetworkCfg:
     router_hidden_dim: int = 64
     router_tau: float = 0.7
 
-    # FECL (Frequency-Energy Consistency Loss) — opt-in auxiliary loss for
-    # the FeRA family. Default ``0.0`` keeps it disabled (the 2-band path
-    # collapses to a content-free scalar; bench at 3 bands if revisiting).
-    # ``library/training/losses.py::_fera_fecl_loss`` reads
-    # ``network.fecl_weight`` (set in ``_post_init_hydra``) and applies it
-    # to the unscaled scalar computed by ``library/training/fecl.compute_fecl``.
+    # FECL requires a frozen-base prediction (z_base) from the caller.
     fera_fecl_weight: float = 0.0
     fera_num_bands: int = 3
 
@@ -485,8 +480,6 @@ class LoRANetworkCfg:
                 "defaulting ortho_lambda_init=1e-2."
             )
 
-        # FECL knobs. Default off; turning it on requires `num_bands >= 3`
-        # to be a meaningful objective (see compute_fecl docstring).
         fera_fecl_weight = float(kwargs.get("fera_fecl_weight", 0.0))
         fera_num_bands = int(kwargs.get("fera_num_bands", kwargs.get("num_bands", 3)))
 
@@ -631,6 +624,11 @@ class LoRANetworkCfg:
             route_per_layer=route_per_layer,
             router_source=router_source,
         )
+        if use_moe_style == "independent_A" and fera_fecl_weight > 0.0:
+            raise ValueError(
+                "fera_fecl_weight > 0 requires a frozen-base prediction (z_base) "
+                "that the FeRA trainer does not produce. Set fera_fecl_weight=0.0."
+            )
 
         reg_dims_str = kwargs.get("network_reg_dims")
         reg_dims = _parse_kv_pairs(reg_dims_str, is_int=True) if reg_dims_str else None
