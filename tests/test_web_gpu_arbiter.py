@@ -582,6 +582,8 @@ def test_training_queue_gpu_busy_keeps_queued_and_resumes_on_release(tmp_path, m
     })
     monkeypatch.setattr(launcher_start, "preflight_training_config", lambda *_a, **_kw: {"ok": True})
     monkeypatch.setattr(launcher_start, "load_training_launch_config", lambda *_a, **_kw: {})
+    monkeypatch.setattr(launcher_start, "_resolve_training_runtime_info", lambda *_a, **_kw: (str(tmp_path), str(tmp_path), {}))
+    monkeypatch.setattr(launcher_start, "_ensure_training_data_dirs", lambda *_a, **_kw: {})
     monkeypatch.setattr(launcher_start, "_runtime_from_config_file", lambda *_a, **_kw: None)
     monkeypatch.setattr(launcher_start, "_apply_runtime_env", lambda *_a, **_kw: None)
     monkeypatch.setattr(launcher_start, "_runtime_meta", lambda *_a, **_kw: {})
@@ -614,5 +616,31 @@ def test_training_queue_gpu_busy_keeps_queued_and_resumes_on_release(tmp_path, m
         assert ts._queue["items"][0]["state"] == "running"
         await ts.stop()
         assert await arbiter.snapshot() == []
+
+    asyncio.run(run())
+
+
+def test_training_queue_start_failure_marks_error_and_pauses(tmp_path, monkeypatch):
+    app = web.Application()
+    app["root"] = tmp_path
+    ts = _make_bare_training_service(app, tmp_path)
+    ts._queue["items"] = [{
+        "id": "q-fail", "kind": "train", "variant": "lora", "preset": "default", "methods_subdir": "gui-methods",
+        "state": "queued", "gpu_whitelist": [0], "source_config_file": "", "runtime_config_file": "",
+        "extra_args": [],
+    }]
+
+    async def _fail_start(_item):
+        raise OSError("spawn failed")
+
+    monkeypatch.setattr(ts, "_start_queue_item", _fail_start)
+
+    async def run():
+        await ts._dispatch_queue()
+        item = ts._queue["items"][0]
+        assert item["state"] == "error"
+        assert "spawn failed" in item["message"]
+        assert ts._queue_paused is True
+        assert ts.status == "idle"
 
     asyncio.run(run())

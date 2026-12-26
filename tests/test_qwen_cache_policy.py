@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from library.preprocess.captions import CaptionSource
 from library.models.qwen_image_2_1.cache_policy import resolve_cache_policy
 from library.models.qwen_image_2_1 import text_encoder_runtime as runtime
 from scripts.tasks import preprocess
@@ -146,7 +147,7 @@ def test_t2i_all_cache_hits_skip_encoder_load(tmp_path, monkeypatch, capsys):
     from scripts.qwen_image_2_1 import preprocess_te_cache as script
     import sys
 
-    source = SimpleNamespace(captions=None, render=lambda: "edit")
+    source = CaptionSource(text="edit")
     monkeypatch.setattr(script, "_iter_caption_sources", lambda *a, **k: [(tmp_path / "one.png", source)])
     monkeypatch.setattr(script.QwenImage21TextCache, "is_disk_cached_outputs_expected", lambda *a, **k: True)
 

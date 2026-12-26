@@ -13,6 +13,7 @@ def test_moss_int8_transfer_is_allowed_but_warns(caplog) -> None:
             "model_family": "moss_image",
             "block_swap_transfer_dtype": "int8",
             "blocks_to_swap": 20,
+            "gradient_checkpointing": True,
             "train_batch_size": 1,
         }
     )

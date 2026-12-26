@@ -149,8 +149,9 @@ def _infer_model_family(flat: dict[str, Any]) -> str:
     """Resolve the same canonical family values used by the model config UI."""
     from library.models.family_registry import normalize_registered_family
 
+    raw_family = flat.get("model_family")
     try:
-        return normalize_registered_family(flat.get("model_family", "anima"))
+        return normalize_registered_family("anima" if raw_family is None else raw_family)
     except ValueError:
         return ""
 
