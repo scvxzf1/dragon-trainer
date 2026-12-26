@@ -186,7 +186,7 @@ def _mark_failed(root: str | Path, detail: str) -> None:
 
     try:
         path = Path(root) / FAILED_MARKER_FILENAME
-        with open(path, "w", encoding="utf-8") as handle:
+        with _atomic_checkpoint_file(path) as handle:
             json.dump({"error": detail}, handle, indent=2, sort_keys=True)
             handle.write("\n")
     except OSError:  # pragma: no cover - disk level, the raise already happened

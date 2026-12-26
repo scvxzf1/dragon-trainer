@@ -98,7 +98,8 @@ def test_facade_open_intercepts_cursor_and_resume_reads(tmp_path, monkeypatch):
     name = checkpoint_resume._write_rank_cursor(state, cursor)
     assert checkpoint_resume._read_rank_cursors(state, 1) == {"0": cursor}
     assert checkpoints._read_checkpoint_train_state(state) == {"current_step": 4}
-    assert opened == [(name + ".tmp", "w"), (name, "r"), ("train_state.json", "r")]
+    assert opened == [(name, "r"), ("train_state.json", "r")]
+    assert not list(tmp_path.glob("*.tmp"))
 
 
 def test_facade_replace_intercepts_cursor_and_latest_marker(tmp_path, monkeypatch):
@@ -116,7 +117,11 @@ def test_facade_replace_intercepts_cursor_and_latest_marker(tmp_path, monkeypatc
 
     monkeypatch.setattr(checkpoints.os, "replace", record_replace)
     published = checkpoint_resume.save_checkpoint_state(args, accelerator, epoch_no=1)
-    assert replaced == [(cursor + ".tmp", cursor), (marker.name + ".tmp", marker.name)]
+    assert len(replaced) == 2
+    cursor_tmp, cursor_target = replaced[0]
+    assert cursor_target == cursor
+    assert cursor_tmp.startswith(f".{cursor}.") and cursor_tmp.endswith(".tmp")
+    assert replaced[1] == (marker.name + ".tmp", marker.name)
     assert json.loads(marker.read_bytes()) == {"state_dir": published, "epoch": 1}
 
 

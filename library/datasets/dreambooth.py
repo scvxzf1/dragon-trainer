@@ -3,6 +3,8 @@ import json
 import logging
 import os
 import random
+import tempfile
+from pathlib import Path
 from typing import List, Optional, Sequence, Tuple
 
 from tqdm import tqdm
@@ -270,6 +272,37 @@ def read_caption(img_path, caption_extension, enable_wildcard):
     return caption
 
 
+def _write_image_info_cache(info_cache_file: str | Path, metas: dict) -> None:
+    target = Path(info_cache_file).absolute()
+    tmp_path = None
+    write_error = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=target.parent,
+            prefix=f".{target.name}.", suffix=".tmp", delete=False,
+        ) as tmp:
+            tmp_path = Path(tmp.name)
+            try:
+                json.dump(metas, tmp, ensure_ascii=False, indent=2)
+                tmp.flush()
+            except BaseException as exc:
+                # Closing the stream may retry a failed flush and mask the first error.
+                write_error = exc
+                raise
+        os.replace(tmp_path, target)
+    except BaseException as error:
+        primary = write_error if write_error is not None else error
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError as cleanup_error:
+                primary.add_note(f"Failed to remove temporary cache {tmp_path}: {cleanup_error}")
+        if primary is not error:
+            primary.add_note(f"Failed to close temporary cache {tmp_path}: {error}")
+            raise primary from None
+        raise
+
+
 class DreamBoothDataset(BaseDataset):
     IMAGE_INFO_CACHE_FILE = "metadata_cache.json"
 
@@ -529,8 +562,7 @@ class DreamBoothDataset(BaseDataset):
                 matas = {}
                 for img_path, caption, size in zip(img_paths, captions, sizes):
                     matas[img_path] = {"caption": caption, "resolution": list(size)}
-                with open(info_cache_file, "w", encoding="utf-8") as f:
-                    json.dump(matas, f, ensure_ascii=False, indent=2)
+                _write_image_info_cache(info_cache_file, matas)
                 logger.info("cache image info done for")
 
             if _base._ARTIST_FILTER is not None:

@@ -7,6 +7,7 @@ import math as math
 import os
 from pathlib import Path
 import shutil
+import tempfile
 import time
 from typing import Any, Callable, Optional
 
@@ -32,6 +33,35 @@ def _open_checkpoint_file(*args, **kwargs):
 
 
 _resume.open = _open_checkpoint_file
+
+
+def _write_train_state_atomic(
+    target: str | Path, *, current_epoch: int, current_step: int
+) -> None:
+    target = Path(target).absolute()
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=target.parent,
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+            json.dump(
+                {"current_epoch": current_epoch, "current_step": current_step}, handle
+            )
+            handle.flush()
+        os.replace(tmp_path, target)
+    except BaseException as error:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError as cleanup_error:
+                error.add_note(f"Failed to remove temporary train state {tmp_path}: {cleanup_error}")
+        raise
 
 # Re-export the original objects, including private helpers used by the save protocol.
 EPOCH_STATE_NAME = _resume.EPOCH_STATE_NAME
@@ -484,7 +514,7 @@ class CheckpointSaver:
                     if len(weights) > i:
                         weights.pop(i)
 
-            train_state_file = os.path.join(output_dir, "train_state.json")
+            train_state_file = Path(output_dir, "train_state.json").absolute()
             if not accelerator.is_main_process:
                 # One writer per state dir: every rank used to truncate-and-write
                 # the same sidecar, so a peer could read a half-written file (N-2).
@@ -493,14 +523,11 @@ class CheckpointSaver:
                 f"save train state to {train_state_file} at epoch "
                 f"{self.current_epoch.value} step {self.current_step.value + 1}"
             )
-            with open(train_state_file, "w", encoding="utf-8") as f:
-                json.dump(
-                    {
-                        "current_epoch": self.current_epoch.value,
-                        "current_step": self.current_step.value + 1,
-                    },
-                    f,
-                )
+            _write_train_state_atomic(
+                train_state_file,
+                current_epoch=self.current_epoch.value,
+                current_step=self.current_step.value + 1,
+            )
 
         def load_model_hook(models, input_dir):
             remove_indices = []
