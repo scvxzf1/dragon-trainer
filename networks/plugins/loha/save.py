@@ -6,6 +6,7 @@ from typing import Dict, Optional
 
 import torch
 
+from library.io.cache import atomic_save_safetensors, atomic_save_torch
 from ...attn_fuse import defuse_qkv_state_dict, match_fused_spec
 
 
@@ -77,7 +78,9 @@ def save_loha_weights(
         )
         metadata["sshs_model_hash"] = model_hash
         metadata["sshs_legacy_hash"] = legacy_hash
-        save_file(state_dict, file, metadata)
+        atomic_save_safetensors(
+            state_dict, file, metadata=metadata, save_fn=save_file
+        )
     else:
-        torch.save(state_dict, file)
+        atomic_save_torch(state_dict, file, save_fn=torch.save)
     return True

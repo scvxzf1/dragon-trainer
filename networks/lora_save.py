@@ -37,6 +37,7 @@ from typing import Dict, Optional
 import torch
 
 from library.log import setup_logging
+from library.io.cache import atomic_save_safetensors, atomic_save_torch
 from .registry import SAVE_HANDLERS
 from networks.lora_modules import (
     ChimeraHydraLoRAModule,
@@ -291,6 +292,8 @@ def save_network_weights(
         metadata["sshs_model_hash"] = model_hash
         metadata["sshs_legacy_hash"] = legacy_hash
 
-        save_file(state_dict, file, metadata)
+        atomic_save_safetensors(
+            state_dict, file, metadata=metadata, save_fn=save_file
+        )
     else:
-        torch.save(state_dict, file)
+        atomic_save_torch(state_dict, file, save_fn=torch.save)

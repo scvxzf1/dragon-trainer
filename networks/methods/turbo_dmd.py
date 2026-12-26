@@ -30,6 +30,7 @@ from typing import Literal
 
 import torch
 
+from library.io.cache import atomic_save_safetensors
 from networks.lora_anima.factory import create_network
 from networks.lora_anima.network import LoRANetwork
 
@@ -323,7 +324,7 @@ class TurboDMDNetwork:
         meta["sshs_model_hash"] = model_hash
         meta["sshs_legacy_hash"] = legacy_hash
 
-        save_file(sd, file, meta)
+        atomic_save_safetensors(sd, file, metadata=meta, save_fn=save_file)
         logger.info(
             f"saved step-expert student LoRA → {file}  ({len(sd)} keys, "
             f"K={self.student_step_expert_K} up-heads/Linear; kept-live only)"

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
-import os
 import logging
+import os
+import tempfile
+from pathlib import Path
 from typing import Any, Optional
 
 import torch
@@ -11,6 +13,27 @@ import torch
 from library import train_util
 
 logger = logging.getLogger(__name__)
+
+
+def atomic_save_preview_latent(payload, path, *, save_fn=None) -> None:
+    """Keep incomplete latents out of the live decoder's .pt scan."""
+    target = Path(path).absolute()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=target.parent, prefix=f".{target.name}.", suffix=".tmp", delete=False
+        ) as tmp:
+            tmp_path = Path(tmp.name)
+        (save_fn or torch.save)(payload, str(tmp_path))
+        os.replace(tmp_path, target)
+    except BaseException as error:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError as cleanup_error:
+                error.add_note(f"Failed to remove temporary preview {tmp_path}: {cleanup_error}")
+        raise
 
 
 def should_sample(args, epoch, steps: int) -> bool:

@@ -18,7 +18,7 @@ from library.training.preview_lifecycle import (
     apply_preview_router_conditioning,
     preview_lifecycle,
 )
-from library.training.sample_preview_common import finish_preview_batch
+from library.training.sample_preview_common import atomic_save_preview_latent, finish_preview_batch
 from library.datasets.buckets import snap_sample_size
 from library.training.checkpoints import (
     get_epoch_ckpt_name,
@@ -1290,9 +1290,10 @@ def _sample_image_inference(
     latents_dir = os.path.join(save_dir, "latents")
     os.makedirs(latents_dir, exist_ok=True)
     latent_path = os.path.join(latents_dir, stem + ".pt")
-    torch.save(
+    atomic_save_preview_latent(
         {"latents": latents.detach().to("cpu"), "prompt": prompt, "enum": i},
         latent_path,
+        save_fn=torch.save,
     )
     return latent_path
 
