@@ -211,9 +211,7 @@ export function modelFamilyOptionSupported(fieldKey, family, option, context) {
             return lower === 'off';
         }
     }
-    if (capability.plain_lora_only === true
-        && capability.supports_method_adapters === false
-        && !hasTaskRestrictedNetworkContract(capability)) {
+    if (capability.name === 'moss_image') {
         const fixedOptions = {
             lora_adapter_kind: ['lora'], network_module: ['networks.lora_anima'],
             mixed_precision: ['bf16', 'fp16', 'no'], precision_preference: ['bf16', 'fp16', 'fp32'],
