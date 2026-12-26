@@ -97,12 +97,12 @@ class CudaOffloadBackend:
             return torch.empty_strided(shape, stride, dtype=dtype, device=device)
 
     def async_d2h(self, destination: torch.Tensor, source: torch.Tensor, stream: Any) -> None:
-        del stream
-        destination.copy_(source, non_blocking=True)
+        with torch.cuda.stream(stream):
+            destination.copy_(source, non_blocking=True)
 
     def async_h2d(self, destination: torch.Tensor, source: torch.Tensor, stream: Any) -> None:
-        del stream
-        destination.copy_(source, non_blocking=True)
+        with torch.cuda.stream(stream):
+            destination.copy_(source, non_blocking=True)
 
     def record_stream(self, tensor: torch.Tensor, stream: torch.cuda.Stream) -> None:
         tensor.record_stream(stream)
@@ -121,6 +121,7 @@ class _Slot:
     tensor: Optional[torch.Tensor] = None
     signature: Optional[tuple[tuple[int, ...], tuple[int, ...], torch.dtype, torch.device]] = None
     reuse_event: Any = None
+    consumer_stream: Any = None
 
 
 @dataclass
@@ -239,6 +240,7 @@ class ActivationOffloadManager:
             self._group_stack.pop()
 
     def _reset_generation(self) -> None:
+        # 保留上一代的 _returned_slot，由下一次 unpack 记录复用事件。
         self._next_index = 0
         self._active_prefetch_slot = None
         self._active_prefetch_entry = None
@@ -422,31 +424,33 @@ class ActivationOffloadManager:
             current = self.backend.current_stream(entry.device)
             if self._returned_slot is not None:
                 reuse = self.backend.create_event(entry.device)
-                self.backend.record_event(reuse, current)
+                # 相邻 unpack 可能切换流，复用必须等上一次消费者读完。
+                self.backend.record_event(reuse, self._returned_slot.consumer_stream)
                 self._returned_slot.reuse_event = reuse
+                self._returned_slot.consumer_stream = None
                 self._returned_slot = None
 
-            if entry.prefetched_slot is not None:
-                gpu = entry.prefetched_slot.tensor
-                if gpu is None or entry.prefetch_event is None:
+            slot = entry.prefetched_slot
+            done = entry.prefetch_event
+            if slot is not None:
+                gpu = slot.tensor
+                if gpu is None or done is None:
                     raise RuntimeError("prefetched slot is incomplete")
-                self.backend.wait_event(current, entry.prefetch_event)
+                self.backend.wait_event(current, done)
                 self.backend.record_stream(gpu, current)
-                if entry.prefetched_slot is self._active_prefetch_slot:
+                if slot is self._active_prefetch_slot:
                     self._active_prefetch_slot = None
                 entry.prefetched_slot = None
-                entry.prefetch_event = None
                 self._stats["prefetch_hits"] += 1
             elif entry.prefetched_tensor is not None:
                 gpu = entry.prefetched_tensor
-                if entry.prefetch_event is None:
+                if done is None:
                     raise RuntimeError("prefetched tensor is incomplete")
-                self.backend.wait_event(current, entry.prefetch_event)
+                self.backend.wait_event(current, done)
                 self.backend.record_stream(gpu, current)
                 if self._active_prefetch_entry is entry:
                     self._active_prefetch_entry = None
                 entry.prefetched_tensor = None
-                entry.prefetch_event = None
                 self._stats["prefetch_hits"] += 1
             else:
                 self.backend.wait_event(current, entry.d2h_done)
@@ -464,10 +468,14 @@ class ActivationOffloadManager:
                 done = self.backend.create_event(entry.device)
                 self.backend.record_event(done, current)
                 self.backend.record_stream(gpu, current)
-                self._inflight.append(_Inflight(entry.cpu, done, entry.index, entry.device))
-                if slot is not None:
-                    self._returned_slot = slot
                 self._stats["sync_loads"] += 1
+
+            self._returned_slot = slot
+            if slot is not None:
+                slot.consumer_stream = current
+            # wait_event 只约束流顺序，移出 pending 后仍须持有 H2D 源直到拷贝完成。
+            self._inflight.append(_Inflight(entry.cpu, done, entry.index, entry.device))
+            entry.prefetch_event = None
         except Exception as error:
             self._fail(entry.index, entry.device, error)
 
@@ -493,6 +501,7 @@ class ActivationOffloadManager:
             slot.tensor = None
             slot.signature = None
             slot.reuse_event = None
+            slot.consumer_stream = None
         self._returned_slot = None
         self._active_prefetch_slot = None
         self._active_prefetch_entry = None
