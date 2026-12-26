@@ -135,10 +135,10 @@ class LoHaModule(BaseLoRAModule):
         if not self.enabled or self._fused:
             if base_output is None:
                 raise RuntimeError("inactive LoHa delta requires base_output")
-            return torch.zeros_like(base_output)
+            return torch.zeros_like(base_output, dtype=output_dtype)
         if self._skip_module():
             if base_output is not None:
-                return torch.zeros_like(base_output)
+                return torch.zeros_like(base_output, dtype=output_dtype)
             return torch.zeros((*x.shape[:-1], self.hada_w1_a.shape[0]), device=x.device, dtype=output_dtype)
 
         x_loha = F.dropout(x, p=self.dropout) if self.training and self.dropout else x

@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import pytest
 import torch
 
 from networks.lora_anima.config import LoRANetworkCfg
 from networks.lora_anima.network import ContentRouter, GlobalRouter, LoRANetwork
-from networks.lora_modules import HydraLoRAModule
+from networks.lora_modules import ChimeraHydraLoRAModule, HydraLoRAModule
 from tests.test_chimera_router_stats import _make_minimal_chimera_network
 
 
@@ -144,6 +145,87 @@ def test_chimera_content_router_receives_gradient_from_forward() -> None:
     grad = net.content_router.net[-1].weight.grad
     assert grad is not None
     assert grad.abs().sum().item() > 0.0
+
+
+@pytest.mark.parametrize(("linear_dim", "expected_disjoint"), [(8, False), (24, True)])
+def test_chimera_routers_get_step_zero_gradients_and_zero_delta(
+    linear_dim: int, expected_disjoint: bool
+) -> None:
+    torch.manual_seed(1)
+    net = _make_minimal_chimera_network(
+        K_c=3,
+        K_f=3,
+        linear_dim=linear_dim,
+        centered_gate=True,
+        lambda_init=1.0,
+    )
+    assert all(lora._disjoint_basis is expected_disjoint for lora in net.unet_loras)
+    assert all(torch.count_nonzero(lora.router.weight) == 0 for lora in net.unet_loras)
+
+    for lora in net.unet_loras:
+        lora.use_global_content_router = True
+    net._wire_shared_content_routing_buffers()
+    net.content_router = ContentRouter(
+        input_dim=8,
+        num_content_experts=3,
+        hidden_dim=8,
+        tau=1.0,
+        init_std=0.1,
+        apply_layer_norm=False,
+    )
+    net.add_module("content_router", net.content_router)
+    net.use_content_router = True
+    with torch.no_grad():
+        net.freq_router.net[-1].weight.zero_()
+        net.freq_router.net[-1].bias.zero_()
+        net.content_router.net[-1].weight.zero_()
+        net.content_router.net[-1].bias.zero_()
+
+    net.set_sigma(torch.tensor([0.2, 0.8]))
+    net.set_fei(torch.randn(2, 2))
+    net.set_content(torch.randn(2, 8))
+    x = torch.randn(2, linear_dim)
+    lora = net.unet_loras[0]
+    base = lora.org_forward(x)
+    out = lora(x)
+    assert torch.equal(out, base)
+
+    out.pow(2).sum().backward()
+    freq_grad = net.freq_router.net[-1].weight.grad
+    content_grad = net.content_router.net[-1].weight.grad
+    assert freq_grad is not None and freq_grad.abs().sum().item() > 0.0
+    assert content_grad is not None and content_grad.abs().sum().item() > 0.0
+
+
+def test_chimera_empty_batch_preserves_output_shape() -> None:
+    net = _make_minimal_chimera_network(K_c=3, K_f=3)
+    x = torch.empty(0, 8)
+    out = net.unet_loras[0](x)
+    assert out.shape == x.shape
+
+
+@pytest.mark.parametrize("rank", [0, 9])
+def test_chimera_rejects_invalid_rank(rank: int) -> None:
+    with pytest.raises(ValueError, match="ChimeraHydra rank"):
+        ChimeraHydraLoRAModule(
+            "invalid-rank",
+            torch.nn.Linear(8, 8, bias=False),
+            lora_dim=rank,
+            num_experts_content=3,
+            num_experts_freq=3,
+        )
+
+
+def test_chimera_narrow_rank_one_breaks_pool_symmetry() -> None:
+    module = ChimeraHydraLoRAModule(
+        "rank-one",
+        torch.nn.Linear(2, 2, bias=False),
+        lora_dim=1,
+        num_experts_content=3,
+        num_experts_freq=3,
+    )
+    assert not torch.equal(module.P_bases_c[0], module.P_bases_c[1])
+    assert not torch.equal(module.P_bases_f[0], module.P_bases_f[1])
 
 
 def test_clear_step_caches_clears_all_router_transients() -> None:

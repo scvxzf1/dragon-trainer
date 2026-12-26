@@ -268,18 +268,24 @@ def text_cache_identity(
     return identity
 
 
-def latent_cache_identity(*, family: str, vae: Any = None) -> dict[str, Any]:
+def latent_cache_identity(
+    *, family: str, vae: Any = None, compute_dtype: Any = None
+) -> dict[str, Any]:
     """Identity inputs for a VAE latent cache.
 
     Family doubles as the latent-space discriminator (the registry maps family to
     latent space 1:1), so an Anima latent is never compared against a Krea-2 one.
+    Supply compute_dtype to both the pre-load probe and the encoder to check it.
     """
-    return {
+    identity = {
         "schema": SCHEMA_VERSION,
         "stage": "vae-latents",
         "family": str(family),
         "vae": path_identity(vae),
     }
+    if compute_dtype is not None:
+        identity["compute_dtype"] = normalize_dtype(compute_dtype)
+    return identity
 
 
 def dit_cache_identity(*, family: str, dit: Any = None) -> dict[str, Any]:

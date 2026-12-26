@@ -65,7 +65,7 @@ class ChimeraHydraLoRAModule(BaseLoRAModule):
     re-instantiating this class.
     """
 
-    def __init__(
+    def __init__(  # guard-ok: 本轮只修 fallback 与路由边界，避免扩大构造重构面
         self,
         lora_name,
         org_module: torch.nn.Module,
@@ -82,6 +82,11 @@ class ChimeraHydraLoRAModule(BaseLoRAModule):
         centered_gate: bool = False,
         lambda_init: float = 0.0,
     ):
+        max_rank = min(org_module.in_features, org_module.out_features)
+        if not 1 <= lora_dim <= max_rank:
+            raise ValueError(
+                f"ChimeraHydra rank must be in [1, {max_rank}], got {lora_dim}"
+            )
         super().__init__(
             lora_name,
             org_module,
@@ -153,24 +158,30 @@ class ChimeraHydraLoRAModule(BaseLoRAModule):
             U_f = U[:, K_c * r : (K_c + K_f) * r].reshape(out_dim, K_f, r)
             P_bases_f_init = U_f.permute(1, 0, 2).clone().contiguous()
         else:
-            # Narrow-layer fallback: replicate top-r slice into each pool.
-            # Pool-orthogonality is lost; both pools rely on the Cayley
-            # rotations diverging during training.
+            # Narrow-layer fallback: use the top-r slice as a shared envelope,
+            # then apply deterministic signed rank-space transforms per expert.
+            # This keeps every slice orthonormal while preventing simplex
+            # routing from cancelling identically across a pool.
             logger.warning(
                 f"{lora_name}: min(out={out_dim}, in={in_dim})={max_cols} < "
                 f"max(K_c+K_f, 2)·r = {target}; falling back to shared "
-                "SVD slice (pools start identical, rely on Cayley divergence)."
+                "SVD slice with signed rank-space expert perturbations."
             )
             Q_shared = V[:, :r].T.clone().contiguous()
             Q_basis_c = Q_shared.clone()
             Q_basis_f = Q_shared.clone()
             P_shared = U[:, :r].clone().contiguous()
-            P_bases_c_init = (
-                P_shared.unsqueeze(0).expand(K_c, -1, -1).contiguous()
-            )
-            P_bases_f_init = (
-                P_shared.unsqueeze(0).expand(K_f, -1, -1).contiguous()
-            )
+
+            def _make_narrow_pool_bases(num_experts: int) -> torch.Tensor:
+                expert_index = torch.arange(num_experts, device=P_shared.device)
+                rank_index = torch.arange(r, device=P_shared.device)
+                signs = 1.0 - 2.0 * (
+                    (expert_index[:, None] >> rank_index[None, :]) & 1
+                ).to(P_shared.dtype)
+                return (P_shared.unsqueeze(0) * signs.unsqueeze(1)).contiguous()
+
+            P_bases_c_init = _make_narrow_pool_bases(K_c)
+            P_bases_f_init = _make_narrow_pool_bases(K_f)
         del U, _S_vals, V, W
         self._disjoint_basis = disjoint
 
@@ -208,11 +219,9 @@ class ChimeraHydraLoRAModule(BaseLoRAModule):
             with torch.no_grad():
                 # Centered-gate: zero-init for an exactly-uniform π_c at step 0
                 # (so the recentered gate is 0 → ΔW_c=0). The symmetry break
-                # then comes from the disjoint P_bases_c·λ0 residual. But in the
-                # narrow-layer fallback the per-expert P slices start IDENTICAL
-                # (_disjoint_basis=False), so (P_k - P̄)=0 and a zero router would
-                # deadlock — keep the std seed as the only symmetry-breaker there.
-                if self._centered_gate and self._disjoint_basis:
+                # comes from the distinct frozen P slices in both the disjoint
+                # and signed narrow-layer initializations.
+                if self._centered_gate:
                     self.router.weight.zero_()
                 else:
                     torch.nn.init.normal_(self.router.weight, std=0.01)
@@ -500,8 +509,11 @@ class ChimeraHydraLoRAModule(BaseLoRAModule):
 
         orig_shape = lx_c.shape
         B = orig_shape[0]
-        lx_c_3d = lx_c.reshape(B, -1, orig_shape[-1])
-        lx_f_3d = lx_f.reshape(B, -1, orig_shape[-1])
+        sequence_size = 1
+        for size in orig_shape[1:-1]:
+            sequence_size *= size
+        lx_c_3d = lx_c.reshape(B, sequence_size, orig_shape[-1])
+        lx_f_3d = lx_f.reshape(B, sequence_size, orig_shape[-1])
         # Cat along the rank axis and run ONE bmm instead of two — only one
         # full hidden-size tensor is live at a time. scale_c == scale_f always
         # (both come from ``_apply_rank_dropout`` which returns the same scalar
@@ -511,7 +523,7 @@ class ChimeraHydraLoRAModule(BaseLoRAModule):
             [P_combined_c, P_combined_f], dim=-1
         )                                                       # (B, out, 2r)
         out = torch.bmm(lx_cat, P_combined_cat.transpose(1, 2))
-        out = (out * scale_c).reshape(*orig_shape[:-1], -1)
+        out = (out * scale_c).reshape(*orig_shape[:-1], P_combined_cat.shape[1])
 
         return org_forwarded + (out * self.multiplier).to(org_forwarded.dtype)
 

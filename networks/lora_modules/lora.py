@@ -146,7 +146,7 @@ class LoRAModule(BaseLoRAModule):
         if not self.enabled or getattr(self, "_fused", False):
             if base_output is None:
                 raise RuntimeError("inactive LoRA delta requires base_output")
-            return torch.zeros_like(base_output)
+            return torch.zeros_like(base_output, dtype=output_dtype)
 
         if not self.training:
             if base_output is None:
@@ -156,7 +156,7 @@ class LoRAModule(BaseLoRAModule):
             if base_output is None:
                 shape = (*x.shape[:-1], self.lora_up.out_features)
                 return torch.zeros(shape, device=x.device, dtype=output_dtype)
-            return torch.zeros_like(base_output)
+            return torch.zeros_like(base_output, dtype=output_dtype)
 
         reference = torch.empty((), device=x.device, dtype=output_dtype)
         work = self._rank_compute_dtype(reference)
