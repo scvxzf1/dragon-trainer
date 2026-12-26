@@ -51,6 +51,28 @@ def atomic_save_safetensors(tensors, path, metadata=None, save_fn=None):
         raise
 
 
+def atomic_save_torch(payload, path, save_fn=None):
+    """Publish a complete torch checkpoint without truncating an existing file."""
+    target = Path(path).absolute()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=target.parent, prefix=f".{target.name}.", suffix=".tmp", delete=False
+        ) as tmp:
+            tmp_path = Path(tmp.name)
+
+        (save_fn or torch.save)(payload, str(tmp_path))
+        os.replace(tmp_path, target)
+    except BaseException as error:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError as cleanup_error:
+                error.add_note(f"Failed to remove temporary cache {tmp_path}: {cleanup_error}")
+        raise
+
+
 def resolve_cache_path(
     image_abs_path: str | os.PathLike,
     suffix: str,

@@ -31,6 +31,7 @@ from typing import ClassVar, Optional
 import torch
 import torch.nn as nn
 
+from library.io.cache import atomic_save_safetensors, atomic_save_torch
 from library.training.hashing import precalculate_safetensors_hashes
 
 
@@ -53,9 +54,11 @@ def save_safetensors_with_hashes(
         model_hash, legacy_hash = precalculate_safetensors_hashes(state_dict, meta)
         meta["sshs_model_hash"] = model_hash
         meta["sshs_legacy_hash"] = legacy_hash
-        save_file(state_dict, file, meta)
+        atomic_save_safetensors(
+            state_dict, file, metadata=meta, save_fn=save_file
+        )
     else:
-        torch.save(state_dict, file)
+        atomic_save_torch(state_dict, file, save_fn=torch.save)
 
 
 class AdapterNetworkBase(nn.Module):
