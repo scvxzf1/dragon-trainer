@@ -14,7 +14,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Optional
 
-from . import config
+from . import config, proc
 
 # queued → running → {done | error | stopped}
 STATE_QUEUED = "queued"
@@ -97,11 +97,7 @@ class Job:
         return config.job_dir(self.id)
 
     def persist(self) -> None:
-        d = self.dir
-        d.mkdir(parents=True, exist_ok=True)
-        tmp = d / "job.json.tmp"
-        tmp.write_text(json.dumps(asdict(self), indent=2), encoding="utf-8")
-        tmp.replace(d / "job.json")  # atomic on POSIX + Windows
+        proc.write_json_atomic(self.dir / "job.json", asdict(self), indent=2)
 
     @classmethod
     def from_dict(cls, data: dict) -> "Job":
@@ -119,14 +115,19 @@ class Job:
 def load_all() -> dict[str, Job]:
     """Rebuild the job table from ``jobs/*/job.json`` (boot reconciliation)."""
     out: dict[str, Job] = {}
-    if not config.JOBS_DIR.exists():
+    if not config.JOBS_DIR.is_dir():
         return out
     for d in sorted(config.JOBS_DIR.iterdir()):
+        if not d.is_dir() or d.is_symlink() or not config.is_valid_job_id(d.name):
+            continue
         f = d / "job.json"
-        if not f.is_file():
+        if not f.is_file() or f.is_symlink():
             continue
         try:
-            out[d.name] = Job.from_dict(json.loads(f.read_text(encoding="utf-8")))
-        except (OSError, ValueError, TypeError):
+            data = json.loads(f.read_text(encoding="utf-8"))
+            if not isinstance(data, dict) or data.get("id") != d.name:
+                continue
+            out[d.name] = Job.from_dict(data)
+        except (OSError, ValueError, TypeError, RecursionError):
             continue
     return out

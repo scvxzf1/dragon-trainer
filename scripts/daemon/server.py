@@ -35,9 +35,10 @@ from .manager import JobManager
 
 logger = logging.getLogger("anima.daemon")
 
-_JOB_RE = re.compile(r"^/jobs/(?P<id>[^/]+)$")
-_JOB_STOP_RE = re.compile(r"^/jobs/(?P<id>[^/]+)/stop$")
-_JOB_LOGS_RE = re.compile(r"^/jobs/(?P<id>[^/]+)/logs$")
+_MAX_JSON_BYTES = 1024 * 1024
+_JOB_RE = re.compile(r"^/jobs/(?P<id>.*)$")
+_JOB_STOP_RE = re.compile(r"^/jobs/(?P<id>.*)/stop$")
+_JOB_LOGS_RE = re.compile(r"^/jobs/(?P<id>.*)/logs$")
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -58,16 +59,36 @@ class _Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def _read_json(self) -> dict:
-        length = int(self.headers.get("Content-Length") or 0)
-        if length <= 0:
-            return {}
-        raw = self.rfile.read(length)
+    def _read_json(self) -> dict | None:
+        lengths = self.headers.get_all("Content-Length", ["0"])
+        value = lengths[0].strip(" \t")
         try:
-            data = json.loads(raw or b"{}")
+            # This handler only reads fixed-length request bodies.
+            if "Transfer-Encoding" in self.headers or len(lengths) != 1:
+                raise ValueError
+            if not value.isascii() or not value.isdecimal():
+                raise ValueError
+            length = int(value)
+            if length > _MAX_JSON_BYTES:
+                raise ValueError
+            if length == 0:
+                return {}
+            raw = self.rfile.read(length)
+            if len(raw) != length:
+                raise ValueError
         except ValueError:
-            return {}
-        return data if isinstance(data, dict) else {}
+            # Unread bytes must not be parsed as another HTTP/1.1 request.
+            self.close_connection = True
+            self._send_json({"error": "invalid Content-Length or Transfer-Encoding"}, 400)
+            return None
+        try:
+            data = json.loads(raw)
+            if not isinstance(data, dict):
+                raise ValueError
+        except (ValueError, RecursionError):
+            self._send_json({"error": "expected a JSON object"}, 400)
+            return None
+        return data
 
     def _open_sse(self) -> None:
         self.send_response(200)
@@ -93,6 +114,12 @@ class _Handler(BaseHTTPRequestHandler):
 
     # ----- routing -----
 
+    def _dispatch_job(self, job_id: str, handler) -> None:
+        if not config.is_valid_job_id(job_id):
+            self._send_json({"error": "invalid job ID"}, 400)
+            return
+        handler(job_id)
+
     def do_GET(self) -> None:  # noqa: N802
         path = self.path.split("?", 1)[0]
         if path == "/health":
@@ -102,20 +129,23 @@ class _Handler(BaseHTTPRequestHandler):
         elif path == "/events":
             self._handle_events()
         elif m := _JOB_LOGS_RE.match(path):
-            self._handle_logs(m.group("id"))
+            self._dispatch_job(m.group("id"), self._handle_logs)
         elif m := _JOB_RE.match(path):
-            self._handle_get(m.group("id"))
+            self._dispatch_job(m.group("id"), self._handle_get)
         else:
             self._send_json({"error": "not found", "path": path}, 404)
 
     def do_POST(self) -> None:  # noqa: N802
         path = self.path.split("?", 1)[0]
+        body = self._read_json()
+        if body is None:
+            return
         if path == "/jobs":
-            self._handle_submit()
+            self._handle_submit(body)
         elif path == "/shutdown":
-            self._handle_shutdown()
+            self._handle_shutdown(body)
         elif m := _JOB_STOP_RE.match(path):
-            self._handle_stop(m.group("id"))
+            self._dispatch_job(m.group("id"), self._handle_stop)
         else:
             self._send_json({"error": "not found", "path": path}, 404)
 
@@ -132,8 +162,7 @@ class _Handler(BaseHTTPRequestHandler):
             }
         )
 
-    def _handle_submit(self) -> None:
-        body = self._read_json()
+    def _handle_submit(self, body: dict) -> None:
         if (body.get("kind") or "train") == "command":
             argv = body.get("argv")
             if not isinstance(argv, list) or not argv:
@@ -180,8 +209,7 @@ class _Handler(BaseHTTPRequestHandler):
             return
         self._send_json({"job_id": job.id, "state": job.state})
 
-    def _handle_shutdown(self) -> None:
-        body = self._read_json()
+    def _handle_shutdown(self, body: dict) -> None:
         kill = bool(body.get("kill_jobs", True))
         self._send_json({"ok": True, "kill_jobs": kill})
         # Trigger shutdown after the response is flushed, off the handler thread
