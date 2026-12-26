@@ -122,6 +122,7 @@ def test_measure_bias_help_imports_adapter_loader() -> None:
     result = subprocess.run(
         [sys.executable, "scripts/dcw/measure_bias.py", "--help"],
         cwd=Path(__file__).resolve().parents[1],
+        env={key: value for key, value in os.environ.items() if key != "PYTHONPATH"},
         capture_output=True,
         text=True,
         timeout=20,
@@ -130,3 +131,25 @@ def test_measure_bias_help_imports_adapter_loader() -> None:
     assert result.returncode == 0, result.stderr
     assert "--lora_weight" in result.stdout
     assert "--dcw_sweep" in result.stdout
+
+
+@pytest.mark.parametrize(
+    ("script", "expected_flags"),
+    [
+        ("collect_fei_sidecar.py", ("--results_root", "--skip_main_npz_fei")),
+        ("train_fusion_head.py", ("--label", "--fei_obs")),
+    ],
+)
+def test_dcw_script_help(script: str, expected_flags: tuple[str, str]) -> None:
+    result = subprocess.run(
+        [sys.executable, f"scripts/dcw/{script}", "--help"],
+        cwd=Path(__file__).resolve().parents[1],
+        env={key: value for key, value in os.environ.items() if key != "PYTHONPATH"},
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+
+    assert result.returncode == 0, result.stderr
+    for flag in expected_flags:
+        assert flag in result.stdout
