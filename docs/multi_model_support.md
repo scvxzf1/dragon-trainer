@@ -62,7 +62,7 @@
 ### 1. 预处理先行与训练加载路由
 - `train.py` 保留 `AnimaTrainer` 兼容门面。`library/training/model_loading.py` 按需通过 `training` 插件能力加载文本编码器和 VAE，DiT 仍由 `load_unet_lazily()` 按族分派。`batch_step.py::_get_noise_pred_and_target` 使用 `flow` 能力。
 - **Anima 变体门禁**：`library/anima/compat.py::require_training_compatibility` 对 28 层保留 `legacy_28` 兼容放行，仅对 40 层等新变体应用严格配置分类器。Anima 的 `attn_mode="flex"` 不使用 cross-attention padding 掩码，保留 max-padded 文本的 softmax sinks。
-- **强制磁盘缓存**：`library/training/train_session.py` 要求训练启动前已由 `preprocess` 生成完整的 latent 与 text cache；常规缓存齐备且不开启采样预览或 CMMD 时，`train.py` 跳过加载文本编码器与 VAE。
+- **强制磁盘缓存**：`library/training/train_session.py` 要求训练启动前已由 `preprocess` 生成完整的 latent 与 text cache；常规缓存齐备且不开启采样预览或 CMMD 时，`train.py` 跳过加载文本编码器与 VAE。缓存失效规则与独立模块接线状态见 [R36–R49 治理总账](findings/cpu_static_hardening_r36_r49_20261226.md)。
 - **采样批次块交换生命周期**：训练预览在一批样张进出时统一切换块交换并恢复 adapter 状态与 RNG（见 [采样生命周期验收](findings/sampling_batch_lifecycle_20261002.md)）；通用预览 VAE 分块解码策略 `sample_vae_decode` 覆盖全部 5 个模型族（见 [训练预览显存策略](configuration/sample-preview-memory.md)）。
 
 ### 2. 精度改写与 NF4 边界

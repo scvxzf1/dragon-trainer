@@ -1,7 +1,7 @@
 # postfix_residual — per-image inversion as a *probe* of the residual manifold
 
 状态：半活跃提案
-适用版本：设计记录；当前仅保留 `exp-invert-directedit` 探针
+适用版本：设计记录。`tasks.py` 中的 `exp-invert-directedit` 调用下文的反演脚本。文中引用的旧反演脚本可在提交 `9b6eaeaa` 中查阅，已于 `03791a0a` 移除。
 
 Sibling proposal to [`postfix_residual_for_directedit.md`](postfix_residual_for_directedit.md).
 Same decomposition `ψ_src = T5(tags) + postfix(image)`, but a different
@@ -87,8 +87,8 @@ that result.
   decomposition question is well-posed.
 - **Not the amortized encoder** (`postfix_residual_for_directedit.md`). That
   is downstream — its shape depends on probe outputs.
-- **Not the existing K=8 reference inversion** (`archive/inversion/invert_reference.py`,
-  `make invert-ref`). That path inverts K=8 *prefix* slots against a single
+- **Distinct from the historical K=8 reference inversion** (`invert_reference.py`,
+  formerly `make invert-ref`). That algorithm inverts K=8 *prefix* slots against a single
   reference image and produces a textual-inversion-style subject token, with
   no orthogonality constraint and no decomposition into "text prefix + image
   residual." The probe reuses much of that script's optimization loop but
@@ -121,8 +121,8 @@ and (2) come from the archived orthogonal-postfix trail.
 
 ## Architecture (the probe instrument)
 
-Reuse the existing postfix carrier (`networks/methods/postfix.py` —
-`splice_position=end_of_sequence` or `front_of_padding`). Drop the `cond_mlp`
+The probe reuses the `end_of_sequence` splice from the former `PostfixNetwork`
+(removed in `3f1bc4a5`). Drop the `cond_mlp`
 (no image features feed it; the trainable parameters *are* the tail). Use
 the simplest ortho parameterization:
 
@@ -281,8 +281,8 @@ training. Each is at-best partially observable in an encoder training run:
 
 ## Implementation steps
 
-1. **Lift the optimization loop** from `archive/inversion/invert_reference.py`
-   into `library/inference/postfix_inversion.py`. The reference script
+1. **Optimization loop.** `library/inference/editing/postfix_inversion.py`
+   adapts the historical `invert_reference.py` loop. The reference script
    already freezes a prefix and optimizes K slots — closer fit than
    `invert_embedding.py`. Changes vs the source:
    - Prefix is loaded from `{stem}_anima_te.safetensors` (the actual cached
@@ -293,10 +293,11 @@ training. Each is at-best partially observable in an encoder training run:
    - Splice happens at `end_of_sequence` (matching default postfix), not
      at the front of the sequence (where `invert_reference.py`'s prefix
      mode places its K slots).
-2. **New CLI** `scripts/invert_postfix_tail.py` — single-image and
-   `--image_dir` modes (the latter just for batched probe runs, **not** to
-   produce sidecars for downstream use):
+2. **Probe CLI** `scripts/inversion/invert_postfix_tail.py` requires `--image_dir`
+   for both modes. Add `--image_stem` to select one image from that directory.
+   The following arguments use the default `ortho_tail` parameterization.
    ```
+   --dit <dit-checkpoint>
    --image_dir post_image_dataset/lora    # cached latents + cached T5
    --num_images 30 --shuffle --seed 0
    --K 48 --basis svd_te --basis_path output/probes/postfix_tail/svd_basis_K48.pt
@@ -305,10 +306,12 @@ training. Each is at-best partially observable in an encoder training run:
    --sigma_min 0.0
    --output_dir output/probes/postfix_tail/<run-id>/
    ```
-   Outputs per image: `{stem}_s.safetensors` (just the K-vector) +
-   `{stem}_loss.csv`. No splice-ready postfix tensor saved — analysis works
-   on `s` directly, and reconstruction-for-metrics rebuilds `Q @ diag(s)`
-   on the fly.
+   Under `--output_dir`, the probe writes `s/{stem}_s.safetensors` (the K-vector)
+   and `loss/{stem}.csv` per image, plus `manifest.json` for the run.
+   Reconstruction for metrics rebuilds `Q @ diag(s)` from the saved vector.
+
+Steps 3–7 are proposals for additional analysis and automation.
+
 3. **Multi-seed mode** `--seeds 0,1,2 --replicate_images 5` runs 3 seeds
    each over a fixed subset of 5 images — input to the multi-seed
    functional-equivalence metric.
@@ -368,8 +371,7 @@ entirely in `scripts/` + `bench/` + `library/inference/`.
   prefix region per image), but `archive/inversion/invert_embedding.py`
   already does that for analysis purposes; img2emb's question is
   amortization quality, not whether the geometry exists.
-- **`archive/inversion/invert_reference.py`** (`make invert-ref`): the
-  prior art. Already inverts K=8 vectors per image. The probe replaces
+- **Historical `invert_reference.py`** inverted K=8 vectors per image. The probe replaces
   free-K with ortho-K and reframes the analysis from "what subject token
   did we get" to "what is the manifold of inverted residuals."
 

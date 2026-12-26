@@ -1,6 +1,8 @@
 # Dragon Next 阶段性审计与功能验证计划（2026-09-24）
 
-状态：进行中；S0 PASS、S1 进行中、S2 PASS、S3 PASS、S4 PASS、S5 BLOCKED；非发布验收
+状态：阶段快照（非发布验收）。S0 PASS、S1 未签收、S2 PASS、S3 PASS、S4 PASS、S5 BLOCKED。
+
+2026-12-26 核查：S1 矩阵 r115 的 `overall_state` 仍为 `NOT_RUN`，读屏器等人工核验待补，S5 仅有候选门禁准备记录。
 
 适用对象：`/next/` React 工作台；不评价 Classic/旧 Dragon 的完整功能
 

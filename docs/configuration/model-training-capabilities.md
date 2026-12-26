@@ -56,7 +56,7 @@ WebUI 预检查、CLI 启动和 `bootstrap` 共用同一份判定。2026-11 起�
 | --- | --- | --- |
 | `strict` | 复现旧版判定，排障与回退用 | 全部 error（与旧版差异见策略文档 §1） |
 | `warn`（默认） | 只放行“实现会生效、仅缺真机验收”的组合 | 审计 C1 的 7 个 code → warning |
-| `allow` | 额外放行族内从未读取、放行即 no-op 的键 | 再加 14 个 C2-ignored → warning |
+| `allow` | 额外放行族内从未读取、放行即 no-op 的键 | 再加 13 个 C2-ignored → warning |
 
 - 入口：CLI `--compat_unverified_policy strict|warn|allow`，或训练配置同名键；WebUI 表单
   尚未暴露该字段，WebUI 启动沿用默认 `warn`。

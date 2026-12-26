@@ -175,7 +175,8 @@ ANIMA_TAGGING_API_KEY
 TAGGING_API_KEY
 ```
 
-页面保存的普通设置位于已忽略的 `configs/captioning/settings.toml`；本地密钥位于已忽略且权限尽量
+页面保存的普通设置默认位于运行时创建的 `configs/captioning/settings.toml`（源码位置为
+`web/services/tagging/settings.py`，该文件不随仓库 `configs/` 提供）；本地密钥位于已忽略且权限尽量
 收紧为 `0600` 的 `.anima-captioning-secrets.toml`。GET/PUT 响应只返回 `api_key_configured`，不会回填
 密钥明文。环境变量密钥不能从页面删除。
 

@@ -2,12 +2,12 @@
 
 状态：稳定
 
-Two independent Anima DiT implementations live side-by-side in this workspace:
+This guide compares the Anima DiT implementation in this workspace with the ComfyUI implementation. ComfyUI source paths below are relative to a ComfyUI checkout:
 
 | label | path | role |
 |---|---|---|
 | **anima_lora** | `library/anima/models.py` (class `Anima`) | training + inference stack for LoRA / distillation / GRAFT / Spectrum |
-| **comfy** | `comfy/comfy/ldm/cosmos/predict2.py` (class `MiniTrainDIT`) + `comfy/comfy/ldm/anima/model.py` (wrapper) | ComfyUI's vanilla Anima runtime |
+| **comfy** | `comfy/ldm/cosmos/predict2.py` (class `MiniTrainDIT`) + `comfy/ldm/anima/model.py` (wrapper) | ComfyUI's vanilla Anima runtime |
 
 They share the same model family lineage (`MiniTrainDIT`) and load the same base checkpoints for the transformer blocks, but the two forward paths have diverged in several behaviorally-visible ways. This doc catalogs those differences so you don't waste debugging cycles chasing phantom bugs when a workflow behaves differently between `inference.py` and ComfyUI.
 
@@ -68,7 +68,7 @@ _DEFAULT_EXCLUDE = (
 )
 ```
 
-**comfy** — `grep -rn pooled_text_proj comfy/` returns no matches under `comfy/comfy/ldm/`. The vanilla ComfyUI forward in `comfy/comfy/ldm/cosmos/predict2.py::MiniTrainDIT.forward` computes `t_embedding_norm` and passes directly to the block stack with no intermediate pooled-text addition:
+**comfy** — `grep -rn pooled_text_proj comfy/` returns no matches under `comfy/ldm/`. The vanilla ComfyUI forward in `comfy/ldm/cosmos/predict2.py::MiniTrainDIT.forward` computes `t_embedding_norm` and passes directly to the block stack with no intermediate pooled-text addition:
 
 ```python
 t_embedding_B_T_D, adaln_lora_B_T_3D = self.t_embedder[1](
@@ -114,7 +114,7 @@ attn_params.crossattn_block_mask = attention_dispatch.create_block_mask(
 
 It previously carried bucketed KV trimming + sigmoid-based LSE correction (flash4-only), but that plumbing was removed with FA4 (2026-05-20); only the `flash4` branch stub remains in `attention_dispatch.py`. See `docs/optimizations/fa4.md` for why it was disabled.
 
-**comfy** — `comfy/comfy/ldm/anima/model.py::Anima.preprocess_text_embeds` pads the llm_adapter output to a fixed 512 tokens:
+**comfy** — `comfy/ldm/anima/model.py::Anima.preprocess_text_embeds` pads the llm_adapter output to a fixed 512 tokens:
 
 ```python
 out = self.llm_adapter(...)
@@ -143,7 +143,7 @@ def forward(self, x_B_T_H_W_D, emb_B_T_D, crossattn_emb,
             rope_cos_sin=None, adaln_lora_B_T_3D=None, use_fp32: bool = False):
 ```
 
-**comfy** (`comfy/comfy/ldm/cosmos/predict2.py::Block.forward`):
+**comfy** (`comfy/ldm/cosmos/predict2.py::Block.forward`):
 
 ```python
 def forward(self, x_B_T_H_W_D, emb_B_T_D, crossattn_emb,
@@ -168,7 +168,7 @@ x_B_T_H_W_O = self.final_layer(
 )
 ```
 
-**comfy** (`comfy/comfy/ldm/cosmos/predict2.py::MiniTrainDIT.forward`):
+**comfy** (`comfy/ldm/cosmos/predict2.py::MiniTrainDIT.forward`):
 
 ```python
 x_B_T_H_W_O = self.final_layer(
@@ -210,13 +210,13 @@ Both paths ultimately expect the same thing: a `(B, 512, 1024)` post-llm-adapter
 
 **anima_lora** — `library/anima/weights.py` loads a Qwen3 tokenizer + encoder, runs the llm_adapter outside the DiT (cached to disk via `python tasks.py preprocess-te` / `library/preprocess/text.py::cache_text_encoder_outputs`), and passes the resulting `crossattn_emb` directly into `forward_mini_train_dit` as `context`. `crossattn_seqlens` is either derived from the attention mask or passed explicitly.
 
-**comfy** — ComfyUI's CLIP/text encoder framework wraps the Qwen3 + llm_adapter path in a CONDITIONING object that bypasses disk caching. The llm_adapter call is inside the Anima wrapper's `preprocess_text_embeds` (`comfy/comfy/ldm/anima/model.py::Anima.preprocess_text_embeds`), which is called during the ComfyUI sample loop rather than ahead-of-time.
+**comfy** — ComfyUI's CLIP/text encoder framework wraps the Qwen3 + llm_adapter path in a CONDITIONING object that bypasses disk caching. The llm_adapter call is inside the Anima wrapper's `preprocess_text_embeds` (`comfy/ldm/anima/model.py::Anima.preprocess_text_embeds`), which is called during the ComfyUI sample loop rather than ahead-of-time.
 
 **pooled-text extraction** (`max(dim=1).values` over `crossattn_emb`) happens in anima_lora inside `library/anima/models.py::Anima.forward_mini_train_dit` as part of the `pooled_text_proj` flow. In ComfyUI it happens **only** inside the custom mod-guidance node (`mod_guidance.py`), because the vanilla forward has no reason to pool.
 
 ## 6. Timestep / noise schedule
 
-Both run through `comfy/comfy/ldm/cosmos/predict2.py`-style `Timesteps` → SiLU → Linear. anima_lora samples timesteps via sigmoid-scaled gaussian for training (`sigmas = torch.sigmoid(args.sigmoid_scale * torch.randn(B, ...))` in `scripts/distill_mod/distill.py`) and uses `(1-σ)x + σ·noise` flow-matching noising. ComfyUI uses its own `comfy/model_sampling.py` schedule for sampling.
+Both run through `comfy/ldm/cosmos/predict2.py`-style `Timesteps` → SiLU → Linear. anima_lora samples timesteps via sigmoid-scaled gaussian for training (`sigmas = torch.sigmoid(args.sigmoid_scale * torch.randn(B, ...))` in `scripts/distill_mod/distill.py`) and uses `(1-σ)x + σ·noise` flow-matching noising. ComfyUI uses its own `comfy/model_sampling.py` schedule for sampling.
 
 This doesn't affect per-step forward behavior — both implementations accept `timesteps` as a `[0, 1]` scalar tensor and produce equivalent noise predictions. The schedule choice lives above `forward`, in the sampler.
 
@@ -266,6 +266,6 @@ There is no reason to merge the two; they solve different problems. The point of
 - `docs/methods/mod-guidance.md` — modulation-guidance mechanism, per-block schedule rationale, and distillation flow
 - [ComfyUI-Spectrum-KSampler](https://github.com/sorryhyun/ComfyUI-Spectrum-KSampler) `mod_guidance.py` — ComfyUI port of mod guidance with the per-block hook mechanism
 - `library/anima/models.py` — anima_lora's `Anima` class, forward path at `forward_mini_train_dit`
-- `comfy/comfy/ldm/cosmos/predict2.py::MiniTrainDIT` — ComfyUI's vanilla forward
-- `comfy/comfy/ldm/anima/model.py` — ComfyUI's Anima wrapper (`preprocess_text_embeds`)
+- `comfy/ldm/cosmos/predict2.py::MiniTrainDIT` — ComfyUI's vanilla forward
+- `comfy/ldm/anima/model.py` — ComfyUI's Anima wrapper (`preprocess_text_embeds`)
 - `networks/lora_anima/config.py` — `_DEFAULT_EXCLUDE` regex used in LoRA module targeting (`pooled_text_proj` exclusion)

@@ -8,6 +8,7 @@
 
 | 记录 | 状态 | 阅读范围 |
 | --- | --- | --- |
+| **[cpu_static_hardening_r36_r49_20261226.md](cpu_static_hardening_r36_r49_20261226.md)** | 静态核对，GPU 回归待验收 | R36–R49 静态与 CPU 治理总账，含 8 个模块的接线状态、缓存失效、原子写入、LoRA 插件与 daemon 修复。 |
 | **[experiment_governance_phase1_audit_20261205.md](experiment_governance_phase1_audit_20261205.md)** | 盘点快照 | 430 篇文档快照、专题归属、失效断言、更正来源和证据缺口。 |
 | [documentation_consolidation_20260706.md](documentation_consolidation_20260706.md) | 阶段快照 | 2026-07-06 文档库合并整理报告 |
 | [plugin_contract_release_audit_20261120.md](plugin_contract_release_audit_20261120.md) | 阶段快照 | 按阻断项查集成、复审与发布证据。 |
@@ -110,10 +111,10 @@
 | --- | --- | --- |
 | **[anima_native_fp16_acceptance_90hx_20261001.md](anima_native_fp16_acceptance_90hx_20261001.md)** | 专题入口 | 12格finite且有效更新，独立FP64证据审核通过；严格0/12通过，梯度漂移明显。质量标准已预登记，质量未运行，结束05/04与scale扩张。 |
 | **[anima_fp16_bf16_ab200_90hx_20261002.md](anima_fp16_bf16_ab200_90hx_20261002.md)** | 专题入口 | 两路各200有效更新、零跳步，100/200步共16张采样图、240次共同BF16固定验证；未观察到FP16明显劣化，单seed弱改善信号和FP16外部监控汇总缺失如实记录。 |
-| **[anima_split_attention_wiring_20261225.md](anima_split_attention_wiring_20261225.md)** | CPU L1 通过（待 GPU 复验） | Anima opt-in `selective_checkpoint="split_attention"` 正式接线（覆盖普通 BF16 / Jetfire 单开 DiT auto / Jetfire 延后 Down），逐位梯度与 RNG 回归通过，附 SM86 交替热测复验命令。 |
+| **[anima_split_attention_wiring_20261225.md](anima_split_attention_wiring_20261225.md)** | CPU L1 通过，SM86 L3 步时未达标 | Anima 可选 `selective_checkpoint="split_attention"`。SM86 三组均通过 Flash SDPA 复用、有限性与显存检查，均未连续两轮达到步时门槛，GPU 逐位复核与长训待验收。 |
 | **[moss_anima_energy_equalization_20261211.md](moss_anima_energy_equalization_20261211.md)** | 真机 30 步 A/B + L3 短训验收 | MOSS 与 Anima LoRA 能量不均匀机制诊断、死神经元 `clamp_min(1e-6)` 放大缺陷修复及三元联合均衡 opt-in 接线（SM86 生产路径复测：层均衡 `+0.91%`，FP32 薄 SVD 白化 `+55.99%`）。 |
 | **[energy_eq_multi_family_20261225.md](energy_eq_multi_family_20261225.md)** | CPU L1 + 五族 SM86 短训全部通过（长训待验） | 五族 plain DiT LoRA 能量均衡扩展准入矩阵、`qkv_proj`/`up_gate` 折叠等价、跨族统计防误用、478 项 CPU 回归，以及 MOSS / Z-Image / Qwen 2.1 / Krea-2 SM86 8 步冒烟（其余四族总步时增量 `+1.39%` 至 `+3.17%`）。 |
-| **[energy_eq_fast_whitening_20261225.md](energy_eq_fast_whitening_20261225.md)** | CPU + SM86 四后端实测通过（保持 `eigh` 默认） | 批量 Gram-`eigh` + 选择性 SVD 回退与 `batched_svd` 对照（SM86 Anima 28L `654.05 -> 217.29 ms`；MOSS 42L `eigh 41.07` vs `batched_svd 220.50 ms`；Anima `eigh 221.04` vs `batched_svd 239.87 ms`），维持 `eigh` 默认。 |
+| **[energy_eq_fast_whitening_20261225.md](energy_eq_fast_whitening_20261225.md)** | R36 白化默认后端 `eigh_tiered`，长训画质待验收 | R35 GA102 分层白化实测。历史 SM86 白化耗时对照包括 Anima 28L `Eq_svd 654.05` → `Eq_eigh 217.29 ms`、MOSS 42L `eigh 41.07` vs `batched_svd 220.50 ms`、Anima `eigh 221.04` vs `batched_svd 239.87 ms`。 |
 | **[anima_1mp_speed_50hx_20261022.md](anima_1mp_speed_50hx_20261022.md)** | 历史基线 | 50HX 1MP swap0 两轮；swap4 中断且有外部状态变化，保留观察值。 |
 | [anima_1mp_speed_v100_20261025.md](anima_1mp_speed_v100_20261025.md) | 历史基线 | V100 1MP、bs1、20 步及功耗对照。引用 50HX swap4 时保留混杂条件。 |
 | [anima_adaptive_precision_90hx_20260930.md](anima_adaptive_precision_90hx_20260930.md) | 阶段快照 | disposable capture/replay 与首轮混合精度候选；FP16/BF16 梯度偏差 fail-closed，仅全 FP32 线性控制组通过。 |
