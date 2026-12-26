@@ -865,6 +865,9 @@ def _lokr_add_grouped_delta_backward(
                         .to(x.dtype)
                     )
     else:
+        # Keep the group-major reduction order for grad_w2. For low-precision
+        # inputs, combine all groups once per row chunk before writing grad_x.
+        combine_grad_x = factor > group_size and x.dtype != torch.float32
         for out_start in range(0, factor, group_size):
             out_count = min(group_size, factor - out_start)
             out_slice = slice(out_start, out_start + out_count)
@@ -892,7 +895,20 @@ def _lokr_add_grouped_delta_backward(
                             out_dim,
                         )
                     )
-                if use_triton_grad_w2_grad_x or use_triton_grad_w1_w2_grad_x:
+                if combine_grad_x:
+                    if out_start == 0:
+                        with (
+                            _lokr_record_function("grad_x_writeback"),
+                            torch.autocast(device_type=x.device.type, enabled=False),
+                        ):
+                            # grad_w2 has consumed mixed. Reuse its FP32 storage
+                            # for the gated gradients without changing grad_out.
+                            grad_all = mixed.view(-1, factor, out_dim)
+                            grad_all.copy_(grad_view[row_start:row_end]).mul_(gate)
+                            grad_x[row_start:row_end].copy_(
+                                w1_float.T.matmul(grad_all).matmul(w2_float)
+                            )
+                elif use_triton_grad_w2_grad_x or use_triton_grad_w1_w2_grad_x:
                     with _lokr_record_function("grad_x_writeback"):
                         grad_x[row_start:row_end].add_(
                             _reduce_lokr_grad_x_from_mixed(
@@ -929,11 +945,7 @@ def _lokr_add_grouped_delta_backward(
                             torch.einsum("ngo,no->g", grad, projected)
                         )
 
-                    if (
-                        grad_x is not None
-                        and not use_triton_grad_w2_grad_x
-                        and not use_triton_grad_w1_w2_grad_x
-                    ):
+                    if use_triton_grad_w2_partial and not combine_grad_x:
                         coeffs = w1_float[out_slice, in_factor]
                         with _lokr_record_function("grad_x_writeback"):
                             grad_projected = torch.einsum("g,ngo->no", coeffs, grad)
