@@ -228,7 +228,7 @@ def create_network_from_weights(
 
             weights_sd = load_file(file)
         else:
-            weights_sd = torch.load(file, map_location="cpu")
+            weights_sd = torch.load(file, map_location="cpu", weights_only=True)
 
     metadata = {}
     if file is not None and os.path.splitext(file)[1] == ".safetensors":
@@ -982,7 +982,7 @@ class IPAdapterNetwork(AdapterNetworkBase):
 
             sd = load_file(file)
         else:
-            sd = torch.load(file, map_location="cpu")
+            sd = torch.load(file, map_location="cpu", weights_only=True)
         missing, unexpected = self.load_state_dict(sd, strict=False)
         # Force a re-check of ip_centroid on the next encode_ip_tokens call.
         self._centroid_active = None

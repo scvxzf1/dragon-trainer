@@ -330,7 +330,7 @@ def create_network_from_weights(
                 with safe_open(file, framework="pt") as f:
                     file_metadata = dict(f.metadata() or {})
         else:
-            weights_sd = torch.load(file, map_location="cpu")
+            weights_sd = torch.load(file, map_location="cpu", weights_only=True)
     elif file and not file_metadata and os.path.splitext(str(file))[1] == ".safetensors":
         # Tensors supplied directly, but stamps can still be recovered from the
         # on-disk file the caller named alongside them.

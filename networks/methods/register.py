@@ -299,7 +299,7 @@ def create_network_from_weights(
                 for key in handle.keys():
                     weights_sd[key] = handle.get_tensor(key)
         else:
-            weights_sd = torch.load(file, map_location="cpu")
+            weights_sd = torch.load(file, map_location="cpu", weights_only=True)
     elif file is not None and os.path.splitext(file)[1] == ".safetensors":
         from safetensors import safe_open
 

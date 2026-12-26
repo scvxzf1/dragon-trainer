@@ -175,7 +175,7 @@ def create_network_from_weights(
 
             weights_sd = load_file(file)
         else:
-            weights_sd = torch.load(file, map_location="cpu")
+            weights_sd = torch.load(file, map_location="cpu", weights_only=True)
 
     tokens = weights_sd.get("tokens")
     t_offsets = weights_sd.get("t_offsets.weight")
@@ -647,7 +647,7 @@ class SoftTokensNetwork(AdapterNetworkBase):
 
             weights_sd = load_file(file)
         else:
-            weights_sd = torch.load(file, map_location="cpu")
+            weights_sd = torch.load(file, map_location="cpu", weights_only=True)
         if "tokens" not in weights_sd or "t_offsets.weight" not in weights_sd:
             raise ValueError(
                 f"Missing required keys in soft_tokens checkpoint "
