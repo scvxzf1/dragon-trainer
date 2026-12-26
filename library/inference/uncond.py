@@ -24,6 +24,7 @@ from safetensors.torch import load_file as _load_safetensors
 from safetensors.torch import save_file
 
 from library.inference.text import MAX_CROSSATTN_TOKENS
+from library.io.cache import atomic_save_safetensors
 
 logger = logging.getLogger(__name__)
 
@@ -140,8 +141,9 @@ def encode_uncond_crossattn(
 
 
 def _write_sidecar(out_path: Path, crossattn_emb: torch.Tensor, pooled: torch.Tensor) -> None:
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    save_file({"crossattn_emb": crossattn_emb, "pooled": pooled}, str(out_path))
+    atomic_save_safetensors(
+        {"crossattn_emb": crossattn_emb, "pooled": pooled}, out_path, save_fn=save_file
+    )
     logger.info(
         f"Wrote {out_path}  (crossattn_emb={tuple(crossattn_emb.shape)}, "
         f"pooled={tuple(pooled.shape)}, dtype={crossattn_emb.dtype})"

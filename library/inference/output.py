@@ -12,6 +12,7 @@ from safetensors.torch import save_file
 from PIL import Image
 from PIL.PngImagePlugin import PngInfo
 
+from library.io.cache import atomic_save_safetensors
 from library.models import qwen_vae as qwen_image_autoencoder_kl
 
 logger = logging.getLogger(__name__)
@@ -99,7 +100,7 @@ def save_latent(
             metadata["negative_prompt"] = f"{args.negative_prompt}"
 
     sd = {"latent": latent.contiguous()}
-    save_file(sd, latent_path, metadata=metadata)
+    atomic_save_safetensors(sd, latent_path, metadata=metadata, save_fn=save_file)
     logger.info(f"Latent saved to: {latent_path}")
 
     return latent_path
