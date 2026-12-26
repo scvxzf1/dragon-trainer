@@ -17,6 +17,7 @@ import pytest
 import torch
 from safetensors.torch import save_file
 
+from library.anima.models import LLMAdapter
 from library.anima.weights import (
     _DIT_PREFIXES,
     _dit_concat_hook,
@@ -81,12 +82,15 @@ def test_adaln_down_fusion_concatenates_in_branch_order(prefix):
 def test_load_llm_adapter_finds_weights_under_either_prefix(tmp_path, prefix):
     """load_llm_adapter sniffs prefixes independently of the DiT hooks."""
     path = tmp_path / f"dit_{prefix.replace('.', '_')}.safetensors"
-    sd = {
-        # A real adapter tensor, plus a non-adapter DiT key that must be ignored.
-        f"{prefix}llm_adapter.blocks.0.cross_attn.k_norm.weight": torch.full((64,), 3.0),
-        f"{prefix}blocks.0.self_attn.q_proj.weight": torch.zeros(2048, 2048),
-    }
+    adapter_state = LLMAdapter(
+        source_dim=1024, target_dim=1024, model_dim=1024, num_layers=6, self_attn=True
+    ).state_dict()
+    adapter_state["blocks.0.cross_attn.k_norm.weight"].fill_(3.0)
+    sd = {f"{prefix}llm_adapter.{key}": value for key, value in adapter_state.items()}
+    # A non-adapter DiT key must be ignored.
+    sd[f"{prefix}blocks.0.self_attn.q_proj.weight"] = torch.zeros(2048, 2048)
     save_file(sd, str(path))
+    del sd, adapter_state
 
     adapter = load_llm_adapter(
         dit_path=str(path), dtype=torch.float32, device=torch.device("cpu")
