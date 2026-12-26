@@ -112,6 +112,7 @@ def test_qwen_edit_fingerprint_and_reference_loader_memoize_io(
         metadata={
             "model_family": "qwen_image_2_1",
             "edit_cache_schema": cache_strategy.EDIT_LATENT_CACHE_SCHEMA,
+            "edit_condition_fingerprint": expected_fp,
         },
     )
     info = SimpleNamespace(

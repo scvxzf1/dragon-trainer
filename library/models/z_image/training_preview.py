@@ -17,6 +17,7 @@ from library.models.z_image.family import forward_for_loss, prepare_prompt_embed
 from library.runtime.accelerator import prepare_dtype
 from library.runtime.device import clean_memory_on_device
 from library.training.sample_preview_common import (
+    atomic_save_preview_latent,
     finish_preview_batch,
     load_prompts,
     should_sample,
@@ -238,7 +239,7 @@ def _stage_latent(args, save_dir, latents, spec, epoch, steps: int) -> str:
     latents_dir = os.path.join(save_dir, "latents")
     os.makedirs(latents_dir, exist_ok=True)
     latent_path = os.path.join(latents_dir, stem + ".pt")
-    torch.save(
+    atomic_save_preview_latent(
         {
             "latents": latents.detach().to("cpu"),
             "prompt": spec.prompt,
@@ -246,6 +247,7 @@ def _stage_latent(args, save_dir, latents, spec, epoch, steps: int) -> str:
             "model_family": "z_image",
         },
         latent_path,
+        save_fn=torch.save,
     )
     return latent_path
 

@@ -14,7 +14,7 @@ from library.runtime.accelerator import prepare_dtype
 from library.training.preview_lifecycle import preview_lifecycle
 from library.training.preview_lifecycle import apply_preview_router_conditioning
 from library.training.sample_preview_common import (
-    finish_preview_batch, load_prompts, should_sample,
+    atomic_save_preview_latent, finish_preview_batch, load_prompts, should_sample,
 )
 
 logger = logging.getLogger(__name__)
@@ -61,7 +61,7 @@ def _stage_latent(args, latents, spec, epoch, steps):
     prefix = (getattr(args, "output_name", None) or "")
     prefix = prefix + "_" if prefix else ""
     path = directory / f"{prefix}{label}_{spec.enum:02d}_{stamp}_{spec.seed}.pt"
-    torch.save({
+    atomic_save_preview_latent({
         "latents": latents.detach().cpu(), "prompt": spec.prompt,
         "enum": spec.enum, "model_family": "moss_image",
         "metadata": {
@@ -69,7 +69,7 @@ def _stage_latent(args, latents, spec, epoch, steps):
             "guidance_scale": spec.scale, "flow_shift": spec.flow_shift,
             "sample_sampler": "euler", "seed": spec.seed, "step": steps,
         },
-    }, path)
+    }, path, save_fn=torch.save)
     return path
 
 

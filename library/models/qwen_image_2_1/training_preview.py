@@ -13,6 +13,7 @@ from library.training.preview_lifecycle import preview_lifecycle
 from library.training.preview_lifecycle import apply_preview_router_conditioning
 from library.training.preview_spec import preview_references
 from library.training.sample_preview_common import (
+    atomic_save_preview_latent,
     failed_on_any_process,
     finish_preview_batch,
     should_sample,
@@ -49,11 +50,13 @@ def _sample_local(accelerator, args, dit, network, prompts, outputs, epoch, step
                 step_label = f"e{epoch:06d}" if epoch is not None else f"{steps:06d}"
                 prefix = (getattr(args, "output_name", "") or "")
                 stem = f"{prefix}_{step_label}_{prompt['enum']:02d}_{time.strftime('%Y%m%d%H%M%S')}_{seed}"
-                torch.save({"latents": latent.cpu(), "model_family": "qwen_image_2_1",
-                            "metadata": {"width": 512, "height": 512, "sample_steps": 28,
-                                         "guidance_scale": prompt.get("scale", 1.0), **prompt,
-                                         "sample_sampler": "euler", "seed": seed, "step": steps}},
-                           latent_dir / f"{stem}.pt")
+                atomic_save_preview_latent(
+                    {"latents": latent.cpu(), "model_family": "qwen_image_2_1",
+                     "metadata": {"width": 512, "height": 512, "sample_steps": 28,
+                                  "guidance_scale": prompt.get("scale", 1.0), **prompt,
+                                  "sample_sampler": "euler", "seed": seed, "step": steps}},
+                    latent_dir / f"{stem}.pt", save_fn=torch.save,
+                )
                 del latent
 
 

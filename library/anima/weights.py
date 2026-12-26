@@ -13,6 +13,7 @@ from networks.lora_utils import load_safetensors_with_lora
 from library.anima import models as anima_models
 from library.anima.checkpoint import AnimaCheckpointLayout, inspect_anima_checkpoint
 from library.env import resolve_under_home
+from library.io.cache import atomic_save_safetensors
 from library.io.safetensors_io import WeightTransformHooks
 from library.log import setup_logging
 from library.models.component_loader_utils import (
@@ -665,7 +666,5 @@ def save_anima_model(
         metadata = {}
     metadata["format"] = "pt"  # For compatibility with the official .safetensors file
 
-    save_file(
-        prefixed_sd, save_path, metadata=metadata
-    )  # safetensors.save_file cosumes a lot of memory, but Anima is small enough
+    atomic_save_safetensors(prefixed_sd, save_path, metadata=metadata, save_fn=save_file)
     logger.info(f"Saved Anima model to {save_path}")
