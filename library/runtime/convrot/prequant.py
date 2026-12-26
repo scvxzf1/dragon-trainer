@@ -27,6 +27,8 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Mapping
@@ -268,7 +270,11 @@ def save_prequant_checkpoint(
     """
     assert_group_divides(group_size, group_size)  # power-of-two check
     path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.suffix == "":
+        path = path.with_suffix(".safetensors")
+    # Iterating caller-provided layers can change cwd. Keep the public path relative.
+    target = path.absolute()
+    target.parent.mkdir(parents=True, exist_ok=True)
 
     state: dict[str, torch.Tensor] = {}
     if isinstance(layers, Mapping):
@@ -301,14 +307,29 @@ def save_prequant_checkpoint(
     if metadata_extra:
         meta.update({str(k): str(v) for k, v in metadata_extra.items()})
 
-    if path.suffix.lower() in {".safetensors", ".sft", ""}:
-        if path.suffix == "":
-            path = path.with_suffix(".safetensors")
+    if path.suffix.lower() in {".safetensors", ".sft"}:
         from safetensors.torch import save_file
 
-        save_file(state, str(path), metadata=meta)
+        from library.io.cache import atomic_save_safetensors
+
+        atomic_save_safetensors(state, target, metadata=meta, save_fn=save_file)
     else:
-        torch.save({"state_dict": state, "metadata": meta}, str(path))
+        tmp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                dir=target.parent, prefix=f".{target.name}.", suffix=".tmp", delete=False
+            ) as tmp:
+                tmp_path = Path(tmp.name)
+
+            torch.save({"state_dict": state, "metadata": meta}, str(tmp_path))
+            os.replace(tmp_path, target)
+        except BaseException as error:
+            if tmp_path is not None:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError as cleanup_error:
+                    error.add_note(f"Failed to remove temporary checkpoint {tmp_path}: {cleanup_error}")
+            raise
     return path
 
 
