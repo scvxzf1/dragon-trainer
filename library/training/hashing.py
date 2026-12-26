@@ -103,6 +103,7 @@ def get_git_revision_hash() -> str:
             subprocess.check_output(
                 ["git", "rev-parse", "HEAD"],
                 cwd=os.path.dirname(__file__),
+                timeout=5,
                 **no_window_kwargs(),
             )
             .decode("ascii")
