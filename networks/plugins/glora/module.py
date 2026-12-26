@@ -96,7 +96,7 @@ class GLoRAModule(BaseLoRAModule):
         if x.dim() == 3:
             keep = keep.unsqueeze(1)
         elif x.dim() == 4:
-            keep = keep.unsqueeze(-1).unsqueeze(-1)
+            keep = keep.unsqueeze(1).unsqueeze(1)
         return x * keep, 1.0 / (1.0 - float(p))
 
     def _paths(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -162,6 +162,8 @@ class GLoRAModule(BaseLoRAModule):
             b2 = sd["b2.weight"].float().to(device)
             delta = ((base @ a1) @ a2) + (b1 @ b2)
             weight.data.add_((delta * self.multiplier * self.scale).to(dtype))
+            if hasattr(self, "org_forward"):
+                self.enabled = False  # The installed forward must not add the merged delta again.
 
     def fuse_weight(self):
         if self._fused:

@@ -162,6 +162,7 @@ class VeRAModule(BaseLoRAModule):
 
         self.org_module_ref = [org_module]
         self._fused = False
+        self._fused_delta: torch.Tensor | None = None
 
     def attach_projection_bank(self, bank: VeraProjectionBank) -> None:
         if bank.rank < self.lora_dim:
@@ -185,6 +186,12 @@ class VeRAModule(BaseLoRAModule):
             scale = scale.unsqueeze(0)
         return scale
 
+    def _rank_gate(self, hidden: torch.Tensor) -> torch.Tensor:
+        gate = self._timestep_mask.to(device=hidden.device, dtype=hidden.dtype)
+        while gate.dim() < hidden.dim():
+            gate = gate.unsqueeze(1)
+        return hidden * gate
+
     def forward(self, x):
         if not self.enabled or self._fused:
             return self.org_forward(x)
@@ -200,9 +207,7 @@ class VeRAModule(BaseLoRAModule):
         # the local LoRA implementation. Eval follows input dtype for speed.
         if self.training:
             hidden = F.linear(x_vera.float(), vera_A.float())
-            hidden = hidden * self.vera_lambda_d.float() * self._timestep_mask.to(
-                device=hidden.device, dtype=hidden.dtype
-            )
+            hidden = self._rank_gate(hidden * self.vera_lambda_d.float())
             hidden, scale = self._apply_rank_dropout(hidden)
             delta = F.linear(hidden, vera_B.float())
             lambda_b = self.vera_lambda_b.float()
@@ -240,9 +245,7 @@ class VeRAModule(BaseLoRAModule):
         x_vera = F.dropout(x, p=self.dropout) if self.training and self.dropout else x
         if self.training:
             hidden = F.linear(x_vera.float(), vera_A.float())
-            hidden = hidden * self.vera_lambda_d.float() * self._timestep_mask.to(
-                device=hidden.device, dtype=hidden.dtype
-            )
+            hidden = self._rank_gate(hidden * self.vera_lambda_d.float())
             hidden, scale = self._apply_rank_dropout(hidden)
             delta = F.linear(hidden, vera_B.float())
             lambda_b = self.vera_lambda_b.float()
@@ -251,7 +254,7 @@ class VeRAModule(BaseLoRAModule):
             hidden = hidden * self.vera_lambda_d.to(device=hidden.device, dtype=x_vera.dtype)
             delta = F.linear(hidden, vera_B.to(device=hidden.device, dtype=x_vera.dtype))
             scale = self.scale
-            lambda_b = self.vera_lambda_b.to(device=delta.device, dtype=delta.dtype)
+            lambda_b = self.vera_lambda_b.to(device=delta.device, dtype=x_vera.dtype)
         delta = delta * self._broadcast_output_scale(lambda_b, delta)
         return (delta * self.multiplier * scale).to(output_dtype)
 
@@ -268,7 +271,7 @@ class VeRAModule(BaseLoRAModule):
 
     def merge_to(self, sd, dtype, device):
         with torch.no_grad():
-            weight = self.org_module.weight
+            weight = self.org_module_ref[0].weight
             org_dtype = weight.dtype
             if dtype is None:
                 dtype = org_dtype
@@ -282,19 +285,23 @@ class VeRAModule(BaseLoRAModule):
             vera_B = vera_B.to(torch.float).to(device)
             delta = (lambda_b.unsqueeze(-1) * vera_B) @ (lambda_d.unsqueeze(-1) * vera_A)
             weight.data.add_((delta * self.multiplier * self.scale).to(dtype))
+            if hasattr(self, "org_forward"):
+                self.enabled = False  # The installed forward must not add the merged delta again.
 
     def fuse_weight(self):
         if self._fused:
             return
         org_module = self.org_module_ref[0]
-        delta = self.get_weight().to(org_module.weight.dtype)
+        delta = self.get_weight().detach().to(org_module.weight)
         org_module.weight.data += delta
+        self._fused_delta = delta
         self._fused = True
 
     def unfuse_weight(self):
         if not self._fused:
             return
         org_module = self.org_module_ref[0]
-        delta = self.get_weight().to(org_module.weight.dtype)
-        org_module.weight.data -= delta
+        if self._fused_delta is not None:
+            org_module.weight.data -= self._fused_delta.to(org_module.weight)
+        self._fused_delta = None
         self._fused = False

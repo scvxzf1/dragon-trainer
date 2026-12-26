@@ -67,6 +67,7 @@ class LoHaModule(BaseLoRAModule):
 
         self.org_module_ref = [org_module]
         self._fused = False
+        self._fused_delta: torch.Tensor | None = None
 
     def _compute_weight(self) -> torch.Tensor:
         return make_hada_weight(
@@ -107,7 +108,6 @@ class LoHaModule(BaseLoRAModule):
             weight = self._compute_weight()
             weight = self._drop_output_rows(weight, self.rank_dropout)
             y = F.linear(x_loha.float(), weight.float()) * effective_scale
-            y = y.to(org_forwarded.dtype)
         else:
             y = loha_linear(
                 x_loha,
@@ -162,7 +162,7 @@ class LoHaModule(BaseLoRAModule):
 
     def merge_to(self, sd, dtype, device):
         with torch.no_grad():
-            weight = self.org_module.weight
+            weight = self.org_module_ref[0].weight
             org_dtype = weight.dtype
             if dtype is None:
                 dtype = org_dtype
@@ -176,19 +176,23 @@ class LoHaModule(BaseLoRAModule):
                 sd["hada_w2_b"].to(device),
             )
             weight.data.add_((delta * self.multiplier * self.scale).to(dtype))
+            if hasattr(self, "org_forward"):
+                self.enabled = False  # The installed forward must not add the merged delta again.
 
     def fuse_weight(self):
         if self._fused:
             return
         org_module = self.org_module_ref[0]
-        delta = self.get_weight().to(org_module.weight.dtype)
+        delta = self.get_weight().detach().to(org_module.weight)
         org_module.weight.data += delta
+        self._fused_delta = delta
         self._fused = True
 
     def unfuse_weight(self):
         if not self._fused:
             return
         org_module = self.org_module_ref[0]
-        delta = self.get_weight().to(org_module.weight.dtype)
-        org_module.weight.data -= delta
+        if self._fused_delta is not None:
+            org_module.weight.data -= self._fused_delta.to(org_module.weight)
+        self._fused_delta = None
         self._fused = False
