@@ -290,16 +290,15 @@ def test_registry_aqlora_scopes_and_defaults():
         "krea2_raw": ({"main-blocks", "all-linear", "main-mlp"}, "main-blocks"),
         "z_image": ({"main-blocks", "all-linear", "main-mlp"}, "main-blocks"),
         "qwen_image_2_1": ({"main-blocks", "all-linear", "main-mlp"}, "main-blocks"),
+        "moss_image": ({"main-blocks", "all-linear", "main-mlp"}, "main-blocks"),
     }
     for family, (scopes, default) in expected.items():
         topology = MODEL_FAMILY_REGISTRY[family].topology
         assert topology.aqlora_allowed_scopes == frozenset(scopes)
         assert topology.aqlora_default_scope == default
         assert set(aqlora_allowed_scopes(family)) == scopes
-    moss = MODEL_FAMILY_REGISTRY["moss_image"].topology
-    assert moss.aqlora_allowed_scopes == frozenset() and moss.aqlora_default_scope is None
     with pytest.raises(ValueError):
-        validate_aqlora_params(family="moss_image", scope="all-linear", metric="rel_l2", budget_mode="layer_ratio", keep_bf16_ratio=0.1)
+        validate_aqlora_params(family="moss_image", scope="unknown", metric="rel_l2", budget_mode="layer_ratio", keep_bf16_ratio=0.1)
 
 
 def test_qwen_compile_experiment_rejects_aqlora(tmp_path):

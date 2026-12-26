@@ -277,10 +277,15 @@ def test_qwen_batch_uses_automatic_token_count_flow_shift(monkeypatch):
     assert observed["mu"] == pytest.approx(0.5 + (1024 - 256) * (1.15 - 0.5) / (4096 - 256))
 
 
-def test_qwen_rejects_edit_in_batch_mode():
-    edit_args = _base_args(qwen_image_2_1_task="edit", reference_image="ref.png")
+def test_qwen_batch_edit_requires_reference():
+    edit_args = _base_args(
+        qwen_image_2_1_task="edit", reference_image="ref.png", flow_shift=None,
+        lora_weight=["a.safetensors", "b.safetensors"],
+    )
     runner = build_inference_runner(edit_args, "qwen_image_2_1")
-    with pytest.raises(SystemExit, match="T2I mode"):
+    runner.validate(edit_args, mode="batch")
+    edit_args.reference_image = None
+    with pytest.raises(SystemExit, match="requires --reference_image"):
         runner.validate(edit_args, mode="batch")
 
 

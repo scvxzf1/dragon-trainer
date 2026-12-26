@@ -424,7 +424,6 @@ def check_training_compat(  # guard-ok: preserve established validation ordering
 
     if family_spec.plain_lora_only:
         adapter_conflicts = []
-        network_spec_name = None
         if network_module not in {"", "networks.lora_anima"}:
             adapter_conflicts.append(f"network_module={network_module!r}")
         if family_spec.supported_network_specs is not None:
@@ -435,22 +434,15 @@ def check_training_compat(  # guard-ok: preserve established validation ordering
             except ValueError as exc:
                 adapter_conflicts.append(f"network_args ({exc})")
             else:
-                network_spec_name = network_spec.name
                 if network_spec.name not in family_spec.supported_network_specs:
                     adapter_conflicts.append(f"network_spec={network_spec.name!r}")
-        allowed_flags = {"use_lokr", "use_loha"} if qwen_image_2_1_family else set()
+        allowed_flags = {"use_lokr", "use_loha"} if family_spec.name in {"qwen_image_2_1", "moss_image"} else set()
         adapter_conflicts.extend(
             flag
             for flag in KREA2_UNSUPPORTED_ADAPTER_FLAGS
             if flag not in allowed_flags
             if _bool_value(_get(config, flag), False)
         )
-        qwen_task = str(_get(config, "qwen_image_2_1_task", "t2i") or "t2i").strip().lower()
-        if qwen_image_2_1_family and qwen_task == "edit":
-            if network_spec_name in {"lokr", "loha"} or any(
-                _bool_value(_get(config, flag), False) for flag in ("use_lokr", "use_loha")
-            ):
-                adapter_conflicts.append("qwen_image_2_1_task=edit requires plain LoRA")
         moe_style = (
             str(_get(config, "use_moe_style", "false") or "false").strip().lower()
         )

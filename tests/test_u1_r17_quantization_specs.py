@@ -36,6 +36,10 @@ def test_extra_mlp_paths_reads_registry_and_fails_closed():
 def test_base_export_catalog_uses_registry_metadata():
     catalog, _ = base_export._catalog_data()
     by_id = {entry["id"]: entry for entry in catalog}
-    assert "moss_image" not in by_id["mixed_nf4"]["family_capabilities"]
+    assert by_id["mixed_nf4"]["family_capabilities"]["moss_image"] == {
+        "source_kinds": ["file", "dir"],
+        "policies": ["main-mlp", "aqlora"],
+        "default_aqlora_scope": "main-blocks",
+    }
     assert by_id["qtip_1mad"]["family_capabilities"]["z_image"]["source_kinds"] == ["file", "dir"]
     assert by_id["qtip_1mad"]["family_capabilities"]["moss_image"]["source_kinds"] == ["dir"]

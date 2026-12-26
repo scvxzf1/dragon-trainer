@@ -19,9 +19,19 @@ from library.ops.fusion_config import pack_fusion_enabled
 from library.runtime.device import clean_memory_on_device
 
 
+def _validate_moss_flash_precision(args, dtype=None):
+    if getattr(args, "attn_mode", "torch") != "flash":
+        return
+    precision = getattr(args, "runtime_dtype", None) or getattr(args, "mixed_precision", "bf16")
+    if str(precision).strip().lower() != "bf16" or (dtype is not None and dtype != torch.bfloat16):
+        raise SystemExit("MOSS-Image attn_mode=flash requires BF16 runtime precision.")
+
+
 def _load_moss_dit(args, dtype, device):
+    _validate_moss_flash_precision(args, dtype)
     configure_moss_triton_fusion(getattr(args, "moss_triton_fusion", "off"))
     dit = load_moss_transformer(args.dit, dtype=dtype, device=device)
+    dit.set_attn_mode(getattr(args, "attn_mode", "torch"))
     from library.quantization.qtip_inference import log_qtip_inference_summary
 
     log_qtip_inference_summary(dit, family="moss_image")
@@ -68,9 +78,7 @@ class MossImageInferenceRunner:
             raise SystemExit("MOSS-Image standalone inference supports only single and batch modes.")
         if str(getattr(args, "sampler", "euler") or "euler").lower() != "euler":
             raise SystemExit("MOSS-Image standalone inference supports only the Euler sampler.")
-        raw_loras = getattr(args, "lora_weight", None)
-        if isinstance(raw_loras, (list, tuple)) and len(raw_loras) > 1:
-            raise SystemExit("MOSS-Image standalone inference supports at most one plain LoRA.")
+        _validate_moss_flash_precision(args)
         height, width = (int(value) for value in args.image_size)
         if height <= 0 or width <= 0 or height % 16 or width % 16:
             raise ValueError("MOSS-Image image_size must be positive and divisible by 16")

@@ -69,9 +69,6 @@ class ZImageInferenceRunner:
         height, width = (int(value) for value in args.image_size)
         if height <= 0 or width <= 0 or height % 16 or width % 16:
             raise ValueError("Z-Image image_size must be positive and divisible by 16")
-        raw_loras = getattr(args, "lora_weight", None)
-        if isinstance(raw_loras, (list, tuple)) and len(raw_loras) > 1:
-            raise SystemExit("Z-Image standalone inference supports at most one plain LoRA.")
 
     @staticmethod
     def prepare(args, *, mode: str = "single") -> None:
