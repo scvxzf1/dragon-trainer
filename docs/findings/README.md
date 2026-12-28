@@ -8,6 +8,10 @@
 
 | 记录 | 状态 | 阅读范围 |
 | --- | --- | --- |
+| **[five_family_hidden_defaults_audit_20261227.md](five_family_hidden_defaults_audit_20261227.md)** | 静态审计报告 | 五模型族隐藏默认、静默覆盖与 CLI/TOML/WebUI 三端漂移盘点（10 项：8 P1 / 2 P2）。 |
+| **[jetfire_mlp_lora_audit_20261227.md](jetfire_mlp_lora_audit_20261227.md)** | CPU 验证通过 | 五族 `attn_mlp` 下 Jetfire/FP8/fused_nonlinear LoRA 保留审计；MOSS R3 252 模块组合无 bug。 |
+| **[lora_merge_comfy_5fam_audit_20261227.md](lora_merge_comfy_5fam_audit_20261227.md)** | 静态审计报告 | 五族 `attn_mlp`/`all` 持久化、ComfyUI AdaLN 往返与旧 168 模块兼容核查（记录 `merge_to_dit.py` 仍 Anima-only）。 |
+| **[compat_pp_preset_audit_20261227.md](compat_pp_preset_audit_20261227.md)** | 静态审计报告 | 兼容矩阵与 PP stage 归属对 `lora_target_preset` 审计（记录 Z-Image `train_adaln` 静默无效与 Krea-2 PP geometry 缺口）。 |
 | **[cpu_static_hardening_r36_r49_20261226.md](cpu_static_hardening_r36_r49_20261226.md)** | 单卡功能收口，基准与双卡待验 | R36–R63 静态、CPU 与单卡验收总账，含 8 个模块接线状态、Batch 19 全仓回归、R50–R63 修复、MOSS 内层块编译与五族解锁真权重冒烟及待验缺口。 |
 | **[experiment_governance_phase1_audit_20261205.md](experiment_governance_phase1_audit_20261205.md)** | 盘点快照 | 430 篇文档快照、专题归属、失效断言、更正来源和证据缺口。 |
 | [documentation_consolidation_20260706.md](documentation_consolidation_20260706.md) | 阶段快照 | 2026-07-06 文档库合并整理报告 |
