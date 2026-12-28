@@ -158,8 +158,10 @@ class Krea2Plugin:
 
         return _load_qwen_vae(args, weight_dtype)
 
-    def default_lora_target_kwargs(self):
-        return None
+    def default_lora_target_kwargs(self, preset="attn_mlp"):
+        from library.models.krea2_raw.lora_targets import krea2_target_kwargs
+
+        return krea2_target_kwargs(preset=preset)
 
 
 PLUGIN = Krea2Plugin()

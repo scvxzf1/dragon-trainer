@@ -112,7 +112,7 @@ def test_rejects_incompatible_shape_and_preserves_child_training_flags() -> None
     assert fused.out.training == source.out.training
 
 
-def test_model_install_preflight_and_attention_only_target_unchanged() -> None:
+def test_model_install_preflight_keeps_target_contract() -> None:
     model = _model()
     with pytest.raises(RuntimeError, match="pass freeze=True"):
         install_qwen_image_2_1_fused_mlps(model)
@@ -126,8 +126,9 @@ def test_model_install_preflight_and_attention_only_target_unchanged() -> None:
         assert all("gate_layer" not in key and ".proj." not in key for key in block.state_dict())
     with pytest.raises(TypeError, match="unmodified"):
         install_qwen_image_2_1_fused_mlps(model, freeze=True)
-    assert qwen_image_2_1_target_kwargs()["exclude_patterns"] == [
-        r".*\.img_mlp\..*", r".*\.img_mod\..*"
+    assert qwen_image_2_1_target_kwargs()["exclude_patterns"] == [r".*\.img_mod(?:\..*)?"]
+    assert qwen_image_2_1_target_kwargs("attn")["exclude_patterns"] == [
+        r".*\.img_mlp\..*", r".*\.img_mod(?:\..*)?"
     ]
 
 

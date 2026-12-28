@@ -227,6 +227,7 @@ export const FIELD_LABEL_ZH = {
     network_module: '网络模块',
     network_router_lr_scale: '路由器学习率倍率',
     network_train_unet_only: '仅训练 DiT',
+    lora_target_preset: 'LoRA 注入范围预设',
     num_experts: '专家数量',
     num_sigma_buckets: 'Sigma 桶数量',
     lokr_factor: 'LoKr Factor',
@@ -381,6 +382,7 @@ export const FIELD_OPTIONS = {
     jetfire_backward_scale: ['fp32', 'e8m0'],
     dit_triton_fusion: ['off', 'auto', 'all', 'norm', 'act', 'rope', 'pack'],
     moss_triton_fusion: ['off', 'all', 'situ', 'norm'],
+    lora_target_preset: ['attn_mlp', 'attn', 'all'],
     convrot_group_size: [64, 256, 1024],
     // Product profiles: mlp (speed default), all (VRAM), attention_out (mid).
     convrot_scope: ['mlp', 'all', 'attention_out', 'attn', 'mlp,attn'],
@@ -558,6 +560,11 @@ export const FIELD_OPTION_LABELS = {
         all: '全开（SiTU-GLU + RMSNorm/AdaLN，推荐）',
         situ: '仅融合 SiTU-GLU',
         norm: '仅融合 RMSNorm / AdaLN',
+    },
+    lora_target_preset: {
+        attn_mlp: '五族默认：注意力 + MLP/FFN 主要权重（MOSS 由旧 168 升级为 252 模块）',
+        attn: '仅注意力投影，显存较轻（MOSS 为 168 个模块）',
+        all: '额外纳入块内调制/门控层（MOSS 与 attn_mlp 等效）',
     },
     weighting_scheme: {
         none: '无额外加权 (none)',

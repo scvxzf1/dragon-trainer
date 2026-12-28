@@ -8,6 +8,7 @@ export const FIELD_HELP_SUMMARY_ZH = Object.freeze({
     "sample_vae_decode": "训练中生成预览图时的 VAE 解码设备与分块策略。",
     "network_dim": "适配器低秩矩阵的维度 rank，决定可训练容量与文件大小。",
     "network_alpha": "更新缩放分子，普通 LoRA 实际缩放倍率为 alpha / dim。",
+    "lora_target_preset": "选择五个模型族共用的 LoRA 注入范围，默认覆盖注意力与 MLP/FFN 主要权重。",
     "network_module": "加载训练网络结构的 Python 模块入口。",
     "network_args": "传给网络模块的附加参数列表（[\"key=value\"] 字符串数组）。",
     "network_train_unet_only": "只把适配器挂载到 DiT 主干网络，保持文本编码器冻结。",

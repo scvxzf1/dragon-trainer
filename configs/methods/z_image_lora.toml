@@ -8,6 +8,7 @@ vae = "models/diffusion_models/Z-Image"
 network_module = "networks.lora_anima"
 network_dim = 16
 network_alpha = 16
+lora_target_preset = "attn_mlp"
 learning_rate = 1e-4
 
 mixed_precision = "bf16"

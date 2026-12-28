@@ -27,6 +27,21 @@ export const FIELD_HELP_ADAPTERS_ZH = {
         ],
         relatedKeys: ['network_dim', 'dim_from_weights'],
     },
+    lora_target_preset: {
+        version: 2,
+        summary: '选择五个模型族共用的 LoRA 注入范围，默认覆盖注意力与 MLP/FFN 主要权重。',
+        recommendation: '通常保持 attn_mlp；显存紧张时选 attn；需要额外学习块内调制或门控层时选 all。',
+        options: [
+            { value: 'attn_mlp', when: '默认档：覆盖注意力与 MLP/FFN 主要权重（推荐）。' },
+            { value: 'attn', when: '轻量档：仅覆盖注意力投影，可降低显存占用。' },
+            { value: 'all', when: '扩展档：在 attn_mlp 基础上纳入块内调制或门控层（以各族实际结构为准）。' },
+        ],
+        notes: [
+            '各族目标：Anima（self/cross attn + mlp，all 加 adaln_*）；Krea-2（attn + mlp，all 加 attn.gate）；Z-Image（attention + feed_forward，all 加 adaLN_modulation）；Qwen 2.1（attn + img_mlp，all 预留 img_mod）；MOSS-Image（q/k/v/o + ffn_up_gate/ffn_down，块内无额外 Linear，all 与 attn_mlp 等效）。',
+            '显式 network_args 中的 exclude_patterns、include_patterns 或 unet_target_replace_modules 仍优先于预设默认。',
+        ],
+        relatedKeys: ['network_dim', 'network_alpha', 'train_adaln', 'network_args', 'model_family'],
+    },
     network_module: {
         version: 2,
         summary: '加载训练网络结构的 Python 模块入口。',

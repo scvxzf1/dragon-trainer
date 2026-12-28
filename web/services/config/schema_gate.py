@@ -28,6 +28,19 @@ _DELETE_ON_EMPTY_PATCH_KEYS = frozenset(
     }
 )
 
+_LORA_TARGET_PRESET_CHOICES = ("attn", "attn_mlp", "all")
+
+
+def _normalize_lora_target_preset(value: Any) -> str:
+    if not isinstance(value, str):
+        raise ValueError("lora_target_preset 必须是字符串")
+    normalized = value.strip().lower()
+    if normalized not in _LORA_TARGET_PRESET_CHOICES:
+        raise ValueError(
+            f"lora_target_preset={value!r} 不在允许取值 {list(_LORA_TARGET_PRESET_CHOICES)} 中"
+        )
+    return normalized
+
 
 def reset_schema_load_state_for_tests() -> None:
     """Reset module-level schema load telemetry (tests only)."""
@@ -125,7 +138,18 @@ def normalize_patch_values(
     ensure_schema_populated()
     schema = config_schema.get_schema()
     if not schema:
-        return dict(values), [], [_schema_unavailable_warning()]
+        normalized = dict(values)
+        errors: list[str] = []
+        for key, value in values.items():
+            if not isinstance(key, str) or not key:
+                continue
+            if config_schema.resolve_alias(key) != "lora_target_preset":
+                continue
+            try:
+                normalized[key] = _normalize_lora_target_preset(value)
+            except ValueError as exc:
+                errors.append(str(exc))
+        return normalized, errors, [_schema_unavailable_warning()]
 
     normalized = dict(values)
     errors: list[str] = []
@@ -139,7 +163,16 @@ def normalize_patch_values(
         if key in _DELETE_ON_EMPTY_PATCH_KEYS and value in ("", None):
             continue
         resolved = config_schema.resolve_alias(key)
+        if resolved == "lora_target_preset":
+            try:
+                value = _normalize_lora_target_preset(value)
+            except ValueError as exc:
+                errors.append(str(exc))
+                continue
+            normalized[key] = value
         if resolved not in schema:
+            if resolved == "lora_target_preset":
+                continue
             warnings.append(f"unknown key: {key}")
             continue
         spec = schema[resolved]

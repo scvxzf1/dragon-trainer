@@ -350,16 +350,18 @@ def test_text_runtime_rejects_fp16_and_cpu_nf4_before_loading(tmp_path):
         runtime.to(dtype=torch.float16)
 
 
-def test_plain_lora_attention_only_and_checkpoint_roundtrip(tiny_model, tmp_path):
+def test_plain_lora_attn_mlp_and_checkpoint_roundtrip(tiny_model, tmp_path):
     from networks.lora_anima import create_network, create_network_from_weights
     base = deepcopy(tiny_model).requires_grad_(False)
     tiny_model.requires_grad_(False)
     network = create_network(1.0, 2, 2, None, [], tiny_model,
                              model_family="moss_image", **moss_image_target_kwargs())
-    assert len(network.unet_loras) == 4 * len(tiny_model.layers)
+    assert len(network.unet_loras) == 6 * len(tiny_model.layers)
     assert not network.text_encoder_loras
     assert {m.lora_name for m in network.unet_loras} == {
-        f"lora_unet_layers_{i}_proj_{p}" for i in range(3) for p in "qkvo"}
+        f"lora_unet_layers_{i}_proj_{p}"
+        for i in range(3)
+        for p in ("q", "k", "v", "o", "ffn_up_gate", "ffn_down")}
     network.apply_to([], tiny_model, False, True)
     with torch.no_grad():
         for p in network.parameters():

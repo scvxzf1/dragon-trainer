@@ -139,7 +139,7 @@ def test_rejects_non_attention_lora_and_non_bf16_weights():
     extra = LoRAModule("mlp", model.transformer_blocks[0].img_mlp.out, lora_dim=2, alpha=2).to(torch.bfloat16)
     extra.apply_to()
     network.unet_loras.append(extra)
-    with pytest.raises((ValueError, RuntimeError), match="attention-only|adapter"):
+    with pytest.raises((ValueError, RuntimeError), match="selected fused projections|adapter"):
         install_training_block_projections(_args(qwen_fused_projections="all"), model, network)
     model, network = _fixture()
     model.transformer_blocks[1].img_mlp.float()

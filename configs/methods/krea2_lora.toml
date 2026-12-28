@@ -25,6 +25,7 @@ qwen3 = "models/text_encoders/qwen3vl_4b_bf16.safetensors"
 
 network_dim = 16
 network_alpha = 8
+lora_target_preset = "attn_mlp"
 
 learning_rate = 2e-4
 max_train_steps = 50            # 首日热测: 50 步验 loss 下降, 不追求收敛

@@ -158,10 +158,10 @@ class ZImagePlugin:
 
         return _load_z_image_vae(args, weight_dtype)
 
-    def default_lora_target_kwargs(self):
+    def default_lora_target_kwargs(self, preset="attn_mlp"):
         from library.models.z_image.lora_targets import z_image_target_kwargs
 
-        return z_image_target_kwargs()
+        return z_image_target_kwargs(preset=preset)
 
 
 PLUGIN = ZImagePlugin()

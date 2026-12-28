@@ -177,8 +177,10 @@ class AnimaPlugin:
 
         return _load_qwen_vae(args, weight_dtype)
 
-    def default_lora_target_kwargs(self):
-        return None
+    def default_lora_target_kwargs(self, preset="attn_mlp"):
+        from library.anima.lora_targets import anima_target_kwargs
+
+        return anima_target_kwargs(preset=preset)
 
 
 PLUGIN = AnimaPlugin()

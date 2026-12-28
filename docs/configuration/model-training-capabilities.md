@@ -32,6 +32,8 @@ WebUI 通用 `image-test` 与训练预览是不同入口。前后端基于 `/api
 
 ## 兼容与边界
 
+- **五族统一 LoRA 注入范围 (`lora_target_preset`)**：CLI、TOML 与 WebUI `/next` 均已接入 `lora_target_preset`（`attn` / `attn_mlp` / `all`，默认 `attn_mlp`），避免 `moss_image`、`z_image`、`qwen_image_2_1` 默默排除 FFN/MLP；五族精确目标见 [多模型支持总表](../multi_model_support.md#五族-lora-注入范围预设lora_target_preset)。
+
 - 保留 `qwen_image_2_1_task = "t2i" / "edit"`，缺省仍为 `t2i`。
   发现参考图不会静默切换任务；应用编辑预设时会显式写入 `edit`。
 - `qwen21` 和 `qwen_image_21` 别名在 Apply 与预检查入口统一规范化。

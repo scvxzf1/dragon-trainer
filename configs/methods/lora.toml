@@ -23,6 +23,7 @@
 
 network_alpha = 32
 network_dim = 32
+lora_target_preset = "attn_mlp"
 
 learning_rate = 5e-5
 max_train_epochs = 3

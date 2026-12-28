@@ -24,6 +24,11 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import List, Optional, Sequence
 
+from library.models.lora_target_presets import (
+    DEFAULT_LORA_TARGET_PRESET,
+    normalize_lora_target_preset,
+)
+
 
 @dataclass(frozen=True)
 class Krea2LoRATargetSpec:
@@ -81,7 +86,7 @@ class Krea2LoRATargetSpec:
 KREA2_LORA_TARGET_SPEC = Krea2LoRATargetSpec()
 
 
-def krea2_target_kwargs() -> dict:
+def krea2_target_kwargs(preset: str = DEFAULT_LORA_TARGET_PRESET) -> dict:
     """返回注入 LoRANetworkCfg 的 kwargs(覆盖 anima 默认 target)。
 
     用法(在 family-aware network 构造处):
@@ -97,7 +102,13 @@ def krea2_target_kwargs() -> dict:
     include_patterns 传 None → from_kwargs 的 _as_str_list(None) → 不豁免
     (Krea-2 不用 anima 的 adaln 豁免那套)。
     """
+    preset = normalize_lora_target_preset(preset)
     spec = KREA2_LORA_TARGET_SPEC
+    exclude_patterns = list(spec.exclude_patterns)
+    if preset == "attn":
+        exclude_patterns.append(r"blocks\.\d+\.mlp\..*")
+    elif preset == "all":
+        exclude_patterns.remove(r"blocks\.\d+\.attn\.gate")
     return {
         "unet_target_replace_modules": list(spec.unet_target_replace_modules),
         "text_encoder_target_replace_modules": list(
@@ -105,13 +116,13 @@ def krea2_target_kwargs() -> dict:
         ),
         "include_patterns": list(spec.include_patterns) or None,
         # from_kwargs 读的是 "exclude_patterns" 键 (会再 append _DEFAULT_EXCLUDE).
-        "exclude_patterns": list(spec.exclude_patterns),
+        "exclude_patterns": exclude_patterns,
         "train_text_encoder": spec.train_text_encoder,
     }
 
 
-# 注入点的人类可读清单(调试/文档用)。
-# 每 block 7 个:attn.{wq,wk,wv,wo} + mlp.{up,down,gate}。28 block = 196 target。
+# 注入点的人类可读清单(调试/文档用)。默认 attn_mlp 每 block 7 个。
+# attn 预设只保留前 4 个,all 预设另外包含语义敏感的 attn.gate。
 KREA2_LORA_INJECTION_POINTS = {
     "blocks.N.attn.wq": "query proj (GQA 48 头, 6144→6144)",
     "blocks.N.attn.wk": "key proj (GQA 12 头, 6144→1536)",

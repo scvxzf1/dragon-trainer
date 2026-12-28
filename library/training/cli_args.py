@@ -18,6 +18,11 @@ from library.config.normalize import normalize_block_int8_alias
 from library.datasets import base as _datasets_base  # noqa: F401 - high VRAM patch point
 from library.env import KNOWN_MODEL_FAMILIES
 from library.log import setup_logging
+from library.models.lora_target_presets import (
+    DEFAULT_LORA_TARGET_PRESET,
+    LORA_TARGET_PRESETS,
+    normalize_lora_target_preset,
+)
 from library.training.cli_args_verification import (  # noqa: F401 - public re-exports
     add_dataset_arguments,
     add_sd_saving_arguments,
@@ -1526,6 +1531,16 @@ def add_dit_training_arguments(parser: argparse.ArgumentParser):
 
 
 def add_network_arguments(parser: argparse.ArgumentParser):
+    parser.add_argument(
+        "--lora_target_preset",
+        type=normalize_lora_target_preset,
+        choices=LORA_TARGET_PRESETS,
+        default=DEFAULT_LORA_TARGET_PRESET,
+        help=(
+            "LoRA injection scope shared by all five model families. "
+            "Choices are attn, attn_mlp (default), and all."
+        ),
+    )
     parser.add_argument(
         "--network_weights",
         type=str,

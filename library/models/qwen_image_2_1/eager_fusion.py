@@ -105,6 +105,11 @@ def _install_mlp(block, pack_linears):
     if not _plain(mlp, QwenImage21SwiGLUFeedForward) or not _plain(mlp.activation_fn, nn.SiLU):
         return
     projections = mlp.gate_layer, mlp.proj, mlp.out
+    # attn_mlp is the default target preset. A patched projection already
+    # carries its LoRA forward and must remain split so eager fusion cannot
+    # replace or bypass the adapter.
+    if any("forward" in vars(layer) for layer in projections):
+        return
     if pack_linears is None:
         pack_linears = ops.pack_fusion_enabled() and not any(
             getattr(layer, "weight", None) is None or layer.weight.requires_grad

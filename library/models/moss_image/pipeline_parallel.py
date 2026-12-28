@@ -19,7 +19,7 @@ every sample to its true length from the per-sample lengths tensor that rides
 the wire beside the hidden.
 
 Adapter ownership is resolved from the real adapter objects (``lora_name`` is
-the kohya-style ``lora_unet_layers_<N>_proj_<qkvo>`` produced by
+the kohya-style ``lora_unet_layers_<N>_proj_<qkvo|ffn_up_gate|ffn_down>`` produced by
 ``networks.lora_anima.targeting``); the Anima ``lora_unet_blocks_(N)_`` regex
 does not match it and is deliberately not reused.
 """
@@ -51,7 +51,9 @@ MOSS_LATENT_CHANNELS = 128
 MOSS_NUM_LAYERS = 42
 
 #: Regex over the real kohya-style adapter name for a main-block projection.
-_MOSS_ADAPTER_RE = re.compile(r"lora_unet_layers_(\d+)_proj_[qkvo]$")
+_MOSS_ADAPTER_RE = re.compile(
+    r"lora_unet_layers_(\d+)_proj_(?:[qkvo]|ffn_up_gate|ffn_down)$"
+)
 
 
 def validate_moss_latent_shape(latent_shape: Sequence[int]) -> tuple[int, ...]:
@@ -170,7 +172,7 @@ def moss_adapter_block_index(adapter_name: str) -> int:
             CODE_STAGE_CONTRACT,
             f"cannot resolve a layers index from adapter name {adapter_name!r}; "
             "MOSS PP placement needs adapters named "
-            "lora_unet_layers_<N>_proj_[qkvo] (see "
+            "lora_unet_layers_<N>_proj_<qkvo|ffn_up_gate|ffn_down> (see "
             "library.models.moss_image.lora_targets)",
         )
     return int(match.group(1))
@@ -206,7 +208,9 @@ def moss_stage_adapter_modules(network, layout: MossStageLayout, model=None) -> 
     return selected
 
 
-_MOSS_TARGET_RE = re.compile(r"^lora_unet_layers_(\d+)_proj_([qkvo])$")
+_MOSS_TARGET_RE = re.compile(
+    r"^lora_unet_layers_(\d+)_proj_([qkvo]|ffn_up_gate|ffn_down)$"
+)
 
 
 def _assert_adapter_target_matches(adapter, model, index: int) -> None:

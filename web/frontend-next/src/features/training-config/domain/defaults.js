@@ -107,6 +107,7 @@ export const FORM_UI_DEFAULTS = {
     diff_output_preservation_class: '',
     inverted_mask_prior_weight: 0.0,
     lora_adapter_kind: 'lora',
+    lora_target_preset: 'attn_mlp',
     dora_wd: false,
     use_glora: false,
     use_loha: false,

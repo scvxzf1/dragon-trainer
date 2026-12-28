@@ -26,6 +26,18 @@
 
 ### 拓扑与文本缓存能力
 
+#### 五族 LoRA 注入范围预设（`lora_target_preset`）
+
+五族统一通过 `--lora_target_preset`（`attn` / `attn_mlp` / `all`，**默认 `attn_mlp`**，源码/CLI/TOML/WebUI 全打通）控制 DiT 块内注入范围；显式 `network_args` 中的 `exclude_patterns` / `include_patterns` 仍优先于 preset：
+
+| 模型族 | `attn` | `attn_mlp`（默认） | `all`（块内线性层） |
+| --- | --- | --- | --- |
+| `anima` | `self_attn` / `cross_attn`（排除 `.mlp.`） | `self_attn` / `cross_attn` + `mlp.{layer1,layer2}` | `attn_mlp` + `blocks.\d+\.adaln_.*` |
+| `krea2_raw` | `attn.{wq,wk,wv,wo}` | `attn.{wq,wk,wv,wo}` + `mlp.{up,down,gate}`（196 模块） | `attn_mlp` + `attn.gate` |
+| `z_image` | `attention.{to_q,to_k,to_v,to_out.0}` | Attention + `feed_forward.{w1,w2,w3}` | `attn_mlp` + `adaLN_modulation` |
+| `qwen_image_2_1` | `attn.*` | `attn.*` + `img_mlp.*` | `attn_mlp` + `img_mod.*` |
+| `moss_image` | `proj.{q,k,v,o}`（旧 168 模块） | `proj.{q,k,v,o,ffn_up_gate,ffn_down}`（**252 模块**，93.6% 参数） | 同 `attn_mlp`（`_Block` 无其他 Linear） |
+
 `ModelFamilySpec.topology` 采用 [TopologyCapabilitySpec](../library/models/capability_specs.py)，`text_cache` 采用 [TextCacheSpec](../library/models/family_registry.py)。下表按注册表列出各字段生效的范围。
 
 | 能力字段 | 启用的模型族 | 使用边界 |

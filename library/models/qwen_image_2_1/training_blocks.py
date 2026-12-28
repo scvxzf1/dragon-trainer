@@ -124,7 +124,10 @@ def install_training_block_projections(args, model: nn.Module, network) -> tuple
             if any(p.weight.dtype != torch.bfloat16 for p in projections):
                 raise ValueError("qwen_fused_projections requires BF16 QKV weights")
     if len(by_projection) != len(loras) or any(id(lora.org_module_ref[0]) not in allowed_ids for lora in loras):
-        raise ValueError("qwen_fused_projections requires attention-only LoRA")
+        raise ValueError(
+            "qwen_fused_projections requires LoRA targets to match the selected "
+            "fused projections"
+        )
 
     mlp_count = install_qwen_image_2_1_fused_mlps(model, freeze=True) if mode in {"mlp", "all"} else 0
     qkv_count = install_qwen_image_2_1_packed_qkv(model, loras, freeze=True) if mode in {"qkv", "all"} else 0

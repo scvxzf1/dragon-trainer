@@ -143,10 +143,10 @@ class MossImagePlugin:
 
         return _load_moss_vae(args, weight_dtype)
 
-    def default_lora_target_kwargs(self):
+    def default_lora_target_kwargs(self, preset="attn_mlp"):
         from library.models.moss_image.lora_targets import moss_image_target_kwargs
 
-        return moss_image_target_kwargs()
+        return moss_image_target_kwargs(preset=preset)
 
 
 PLUGIN = MossImagePlugin()

@@ -32,6 +32,10 @@ from library.datasets import (
 )
 from library.runtime.accelerator import patch_accelerator_for_fp16_training
 from library.models.family_registry import ModelFamilyHandlerError, dispatch_model_family
+from library.models.lora_target_presets import (
+    DEFAULT_LORA_TARGET_PRESET,
+    normalize_lora_target_preset,
+)
 from library.training import bootstrap_runtime as _runtime
 from library.training.bootstrap_helpers import (
     EXTRA_FORWARDED_TOP_LEVEL_ARGS,
@@ -216,7 +220,10 @@ class TrainingBootstrap:
                 "moss_image": _moss_lora_target_kwargs,
             },
         )
-        target_defaults = target_factory()
+        preset = normalize_lora_target_preset(
+            getattr(args, "lora_target_preset", DEFAULT_LORA_TARGET_PRESET)
+        )
+        target_defaults = target_factory(preset=preset)
         _validate_lora_target_defaults(model_family, target_defaults)
         for k, v in target_defaults.items():
             if k not in net_kwargs:

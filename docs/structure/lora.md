@@ -127,7 +127,7 @@ name = "lora_unet_blocks_{i}_{submodule}_{linear}"
              lora_unet_blocks_27_mlp_layer2
 ```
 
-`layer_start` and `layer_end` restrict block indices. `exclude_patterns` and `include_patterns` filter module names, with `_DEFAULT_EXCLUDE` and the AdaLN overrides defined in `networks/lora_anima/config.py`.
+`layer_start` and `layer_end` restrict block indices. `lora_target_preset` (`attn`, `attn_mlp` default, or `all`) defines the shared five-family injection scope before `exclude_patterns` and `include_patterns` are applied; explicit `network_args` keys override the preset defaults. `_DEFAULT_EXCLUDE` and the AdaLN overrides remain defined in `networks/lora_anima/config.py`.
 
 After `apply_to()`, LoRA parameters are the **only** trainable tensors. Everything else is frozen.
 

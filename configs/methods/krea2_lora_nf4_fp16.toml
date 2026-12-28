@@ -43,6 +43,7 @@
 # 背景与完整实测见 docs/findings/krea2_nf4_fp16_inner_path_20261109.md
 
 model_family = "krea2_raw"
+lora_target_preset = "attn_mlp"
 pretrained_model_name_or_path = "models/diffusion_models/krea2_raw_bf16.safetensors"
 # Krea-2 用 Qwen3-VL-4B（base.toml 的 qwen3 是 Anima 的 0.6B，必须覆盖）。
 qwen3 = "models/text_encoders/qwen3vl_4b_bf16.safetensors"

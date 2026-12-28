@@ -256,6 +256,10 @@ export function configFieldAvailability(key, context = {}) {
     // Quantized text caching does not imply MOSS kernels or real-length cache identity.
     const isMoss = familyCapability?.name === 'moss_image';
 
+    if (key === 'lora_target_preset') {
+        return { enabled: true, reason: '', code: null };
+    }
+
     if (baseCompute === 'nf4' && (key === 'pipeline_parallel' || (key === 'base_compute' && pipelineParallel))
         && modelFamilyOptionSupported('base_compute', modelFamily, 'nf4')) {
         return {

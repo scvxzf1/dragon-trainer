@@ -137,7 +137,7 @@ def test_adapter_ownership_covers_every_adapter_exactly_once():
     model = tiny_model()
     network = tiny_lora(model)
     names = [lora.lora_name for lora in network.unet_loras]
-    assert len(names) == 168
+    assert len(names) == 252
     assert all(name.startswith("lora_unet_layers_") for name in names)
     policy = PpComputePolicy.from_dtype(torch.float32)
     _, first = build_moss_stage_module(
@@ -150,13 +150,13 @@ def test_adapter_ownership_covers_every_adapter_exactly_once():
     )
     first_names = {m.lora_name for m in first.adapter_modules}
     last_names = {m.lora_name for m in last.adapter_modules}
-    assert len(first_names) == 84 and len(last_names) == 84
+    assert len(first_names) == 126 and len(last_names) == 126
     assert not (first_names & last_names)
     assert first_names | last_names == set(names)
     # The ownership cross-check ran against the real applied network (the
     # monkey-patched Linear targets) inside build_moss_stage_module; a name
     # whose target is missing from the model would have raised above.
-    assert len({m.lora_name for m in first.adapter_modules}) == 84
+    assert len({m.lora_name for m in first.adapter_modules}) == 126
 
 
 def test_stage_contract_rejects_block_swap():

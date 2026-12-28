@@ -14,6 +14,7 @@ from collections.abc import Mapping
 import torch
 
 from library.config.normalize import FP8_BASE_RECIPES, normalize_base_compute
+from library.models.lora_target_presets import DEFAULT_LORA_TARGET_PRESET
 from networks import all_network_kwargs
 
 # Keep the original bootstrap logger identity so logging configuration and
@@ -26,28 +27,30 @@ EXTRA_FORWARDED_TOP_LEVEL_ARGS: tuple[str, ...] = (
     "gradient_accumulation_steps",
 )
 
-def _anima_lora_target_kwargs() -> dict:
-    return {}
+def _anima_lora_target_kwargs(preset: str = DEFAULT_LORA_TARGET_PRESET) -> dict:
+    from library.anima.lora_targets import anima_target_kwargs
 
-def _krea2_lora_target_kwargs() -> dict:
+    return anima_target_kwargs(preset=preset)
+
+def _krea2_lora_target_kwargs(preset: str = DEFAULT_LORA_TARGET_PRESET) -> dict:
     from library.models.krea2_raw.lora_targets import krea2_target_kwargs
 
-    return krea2_target_kwargs()
+    return krea2_target_kwargs(preset=preset)
 
-def _z_image_lora_target_kwargs() -> dict:
+def _z_image_lora_target_kwargs(preset: str = DEFAULT_LORA_TARGET_PRESET) -> dict:
     from library.models.z_image.lora_targets import z_image_target_kwargs
 
-    return z_image_target_kwargs()
+    return z_image_target_kwargs(preset=preset)
 
-def _moss_lora_target_kwargs(*args, **kwargs):
+def _moss_lora_target_kwargs(preset: str = DEFAULT_LORA_TARGET_PRESET) -> dict:
     from library.models.moss_image.lora_targets import moss_image_target_kwargs
 
-    return moss_image_target_kwargs(*args, **kwargs)
+    return moss_image_target_kwargs(preset=preset)
 
-def _qwen_image_2_1_lora_target_kwargs() -> dict:
+def _qwen_image_2_1_lora_target_kwargs(preset: str = DEFAULT_LORA_TARGET_PRESET) -> dict:
     from library.models.qwen_image_2_1.lora_targets import qwen_image_2_1_target_kwargs
 
-    return qwen_image_2_1_target_kwargs()
+    return qwen_image_2_1_target_kwargs(preset=preset)
 
 def _validate_lora_target_defaults(model_family: str, defaults: object) -> None:
     if model_family in _ANIMA_DEFAULT_TARGET_FAMILIES:

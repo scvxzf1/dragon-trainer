@@ -308,7 +308,7 @@ def test_component_config_validation_rejects_wrong_text_width() -> None:
         validate_z_image_component_config(model, "text_encoder")
 
 
-def test_official_transformer_has_136_attention_only_targets() -> None:
+def test_official_transformer_has_default_attn_mlp_targets() -> None:
     from diffusers import ZImageTransformer2DModel
 
     with torch.device("meta"):
@@ -331,8 +331,12 @@ def test_official_transformer_has_136_attention_only_targets() -> None:
         alpha=16,
     )
     active = [candidate for candidate in candidates if not candidate.skipped]
-    assert len(active) == 136
-    assert all(".attention." in candidate.original_name for candidate in active)
+    assert len(active) == 238
+    assert all(
+        ".attention." in candidate.original_name
+        or ".feed_forward." in candidate.original_name
+        for candidate in active
+    )
 
 
 def test_z_image_compat_rejects_unverified_optimizations() -> None:

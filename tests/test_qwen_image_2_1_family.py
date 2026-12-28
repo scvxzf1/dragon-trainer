@@ -160,7 +160,17 @@ def test_edit_dit_rejects_output_with_unexpected_sequence_length() -> None:
         )
 
 
-def test_plain_lora_targets_only_four_attention_linears() -> None:
+@pytest.mark.parametrize(
+    ("preset", "expected"),
+    [
+        ("attn", {"attn.to_q", "attn.to_k", "attn.to_v", "attn.to_out.0"}),
+        ("attn_mlp", {
+            "attn.to_q", "attn.to_k", "attn.to_v", "attn.to_out.0",
+            "img_mlp.gate_layer", "img_mlp.proj", "img_mlp.out",
+        }),
+    ],
+)
+def test_plain_lora_targets_follow_preset(preset, expected) -> None:
     from diffusers import QwenImage21Transformer2DModel
     from networks.lora_anima.targeting import (
         collect_lora_target_candidates,
@@ -171,7 +181,7 @@ def test_plain_lora_targets_only_four_attention_linears() -> None:
         num_layers=1, num_attention_heads=1, attention_head_dim=128,
         context_in_dim=128, mlp_ratio=1,
     )
-    spec = qwen_image_2_1_target_kwargs()
+    spec = qwen_image_2_1_target_kwargs(preset)
     targets = collect_lora_target_candidates(
         root_module=model, prefix="lora_unet",
         target_replace_modules=spec["unet_target_replace_modules"],
@@ -180,10 +190,7 @@ def test_plain_lora_targets_only_four_attention_linears() -> None:
         modules_dim=None, modules_alpha=None, reg_dims=None,
         default_dim=None, lora_dim=4, alpha=4,
     )
-    assert {item.original_name for item in targets} == {
-        f"transformer_blocks.0.attn.{name}"
-        for name in ("to_q", "to_k", "to_v", "to_out.0")
-    }
+    assert {item.original_name.removeprefix("transformer_blocks.0.") for item in targets} == expected
 
 
 def test_small_official_transformer_cpu_forward_backward() -> None:

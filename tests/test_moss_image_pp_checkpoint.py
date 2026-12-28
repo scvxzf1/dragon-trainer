@@ -472,8 +472,8 @@ def _worker_half_network(rank, init_path, root, tmp_path):
             # owns adapters (the runtime can build) but misses the adapters
             # the checkpoint recorded for those layers.
             kwargs["exclude_patterns"] = [
-                r"(?!layers\.\d+\.proj\.[qkvo]$).*",
-                r"layers\.(?:2[1-9]|30)\.proj\.[qkvo]$",
+                r"(?!layers\.\d+\.proj\.(?:[qkvo]|ffn_up_gate|ffn_down)$).*",
+                r"layers\.(?:2[1-9]|30)\.proj\.(?:[qkvo]|ffn_up_gate|ffn_down)$",
             ]
             network = create_network(
                 1.0, 4, 4.0, None, [], model,

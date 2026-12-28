@@ -12,6 +12,11 @@ FIELD_HELP: dict[str, dict[str, str]] = {
         "en": "LoRA scaling factor. Effective scale = alpha / dim. When alpha == dim, scale is 1.0. Lower alpha = more conservative updates.",
         "ko": "LoRA 스케일링 계수. 실효 스케일 = alpha / dim. alpha == dim이면 1.0. 낮을수록 보수적 업데이트.",
     },
+    "lora_target_preset": {
+        "zh": "LoRA 注入范围预设：attn_mlp（默认，覆盖注意力与 MLP/FFN 主要权重）、attn（仅注意力，显存较轻）、all（额外纳入块内调制/门控层）。",
+        "en": "LoRA target preset: attn_mlp (default, covers major attention and MLP/FFN weights), attn (attention only, lower VRAM), or all (also includes block modulation/gating layers).",
+        "ko": "LoRA 주입 범위 프리셋입니다. attn_mlp(기본값, 주요 어텐션 및 MLP/FFN 가중치), attn(어텐션만, VRAM 절약), all(블록 조절/게이트 계층 추가)을 선택합니다.",
+    },
     "network_module": {
         "en": "Python module path for the LoRA network implementation.",
         "ko": "LoRA 네트워크 구현의 Python 모듈 경로.",
@@ -444,6 +449,7 @@ FORM_GROUPS = {
     "Architecture": {
         "network_dim",
         "network_alpha",
+        "lora_target_preset",
         "network_module",
         "max_token_length",
         "network_args",

@@ -1,8 +1,8 @@
 """Opt-in frozen, packed SwiGLU for Qwen Image 2.1 training blocks.
 
 Install after checkpoint loading and before block-swap CPU masters or block
-compilation. This changes neither the attention-only LoRA target selection nor
-the checkpoint loader's on-disk format.
+compilation. This changes neither the LoRA target selection nor the checkpoint
+loader's on-disk format.
 """
 
 from __future__ import annotations

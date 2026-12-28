@@ -46,7 +46,7 @@ def test_qwen_plugin_train_and_checkpoint_roundtrip(tmp_path, variant, task) -> 
         model_family="qwen_image_2_1", **{f"use_{variant}": "true"}, **kwargs,
     )
     assert network._network_spec.name == variant
-    assert len(network.unet_loras) == 4
+    assert len(network.unet_loras) == 7
     assert {type(module.org_module_ref[0]) for module in network.unet_loras} == {torch.nn.Linear}
     network.apply_to([], model, False, True)
     with torch.no_grad():

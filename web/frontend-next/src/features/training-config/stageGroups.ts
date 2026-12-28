@@ -94,7 +94,7 @@ const CLUSTER_FIELD_ORDER: Record<string, string[]> = {
     "vae_disable_cache",
   ],
   contract: ["network_module", "lora_adapter_kind", "max_token_length"],
-  capacity: ["network_dim", "network_alpha", "network_train_unet_only", "train_adaln"],
+  capacity: ["network_dim", "network_alpha", "lora_target_preset", "network_train_unet_only", "train_adaln"],
   adapter: [
     "dora_wd",
     "lokr_factor",
@@ -290,6 +290,14 @@ export function stageSummary(stage: string, id: string, draft: TrainingDraft): s
         return "从热启动权重读取维度";
       }
       const parts = [`rank ${draft.network_dim ?? 16}`, `alpha ${draft.network_alpha ?? 16}`];
+      const targetPreset = String(draft.lora_target_preset ?? "attn_mlp").trim().toLowerCase();
+      if (targetPreset !== "attn_mlp") {
+        const targetPresetLabel = {
+          attn: "仅注意力",
+          all: "注意力 + MLP/调制",
+        }[targetPreset] || targetPreset;
+        parts.push(`目标 ${targetPresetLabel}`);
+      }
       if (isOn(draft.train_adaln)) parts.push("AdaLN");
       return parts.join(" · ");
     }

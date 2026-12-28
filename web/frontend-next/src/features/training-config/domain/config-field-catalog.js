@@ -122,6 +122,7 @@ const FIELD_GROUPS = Object.freeze([
     group('method', 'capacity', [
         'network_dim',
         'network_alpha',
+        'lora_target_preset',
         'network_train_unet_only',
         'train_adaln',
         'layer_start',

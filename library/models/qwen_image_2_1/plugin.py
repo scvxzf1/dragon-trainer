@@ -186,12 +186,12 @@ class QwenImage21Plugin:
 
         return _load_qwen_image_2_1_vae(args, weight_dtype)
 
-    def default_lora_target_kwargs(self):
+    def default_lora_target_kwargs(self, preset="attn_mlp"):
         from library.models.qwen_image_2_1.lora_targets import (
             qwen_image_2_1_target_kwargs,
         )
 
-        return qwen_image_2_1_target_kwargs()
+        return qwen_image_2_1_target_kwargs(preset=preset)
 
 
 PLUGIN = QwenImage21Plugin()
