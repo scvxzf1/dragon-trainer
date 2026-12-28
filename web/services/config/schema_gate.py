@@ -191,6 +191,13 @@ def normalize_patch_values(
                 value = normalize_moss_triton_fusion(value)
             except ValueError:
                 pass
+        elif resolved == "moss_compute_profile":
+            from library.models.moss_image.defaults import normalize_moss_compute_profile
+
+            try:
+                value = normalize_moss_compute_profile(value)
+            except ValueError:
+                pass
         try:
             coerced = config_schema._coerce_value(spec, value)
         except (TypeError, ValueError) as exc:

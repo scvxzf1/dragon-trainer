@@ -44,6 +44,9 @@ declare module "*domain/network-args.js" {
   export function parseBooleanNetworkArg(value: unknown, fallback?: boolean): boolean;
 }
 declare module "*domain/config-values.js" {
+  export const MOSS_COMPUTE_PROFILES: Readonly<Record<string, Readonly<Record<string, unknown>>>>;
+  export function isMossFamilyName(value: unknown): boolean;
+  export function inferMossComputeProfile(config: Record<string, unknown>): string;
   export function displayConfigValue(
     key: string,
     config: Record<string, unknown>,
@@ -62,7 +65,7 @@ declare module "*domain/config-field-availability.js" {
   export function configFieldAvailability(
     key: string,
     context: Record<string, unknown>,
-  ): { enabled: boolean; reason: string; code: string | null };
+  ): { enabled: boolean; reason: string; code: string | null; visible?: boolean };
   export function resolveConfigAdapterKind(
     values: Record<string, unknown>,
   ): string;

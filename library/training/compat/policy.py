@@ -380,7 +380,7 @@ def _get(config: Mapping[str, Any] | object, key: str, default: Any = None) -> A
     return getattr(config, key, default)
 
 
-_COMPAT_CHECKED_KEYS = frozenset({"dit_triton_fusion", "moss_triton_fusion"})
+_COMPAT_CHECKED_KEYS = frozenset({"dit_triton_fusion", "moss_triton_fusion", "moss_compute_profile"})
 
 _NETWORK_ARGS_PROTECTED_KEYS = frozenset({
     "model_family", "network_module", "network_args",

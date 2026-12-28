@@ -33,6 +33,7 @@ export function resourceGroup(key: string) {
 const RESOURCE_FIELD_ORDER: Record<string, string[]> = {
   compute: [
     "mixed_precision",
+    "moss_compute_profile",
     "base_compute",
     "jetfire_mode",
     "jetfire_scope",

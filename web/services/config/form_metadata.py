@@ -215,6 +215,10 @@ FIELD_HELP: dict[str, dict[str, str]] = {
         "en": "Eager DiT Triton fusion for training and inference: off (default), auto (no packing), all, or a comma-separated subset of norm, act, rope, pack. MOSS-specific settings take priority.",
         "ko": "Eager 학습 및 추론용 DiT Triton 융합입니다. off(기본값), auto(패킹 제외), all 또는 norm, act, rope, pack의 쉼표 구분 조합을 선택합니다. MOSS 전용 설정이 우선합니다.",
     },
+    "moss_compute_profile": {
+        "en": "MOSS-Image compute profile preset: jetfire_fused_sr (default: w8a8_jetfire + Philox SR + fused nonlinear + moss_triton_fusion=all), jetfire_pure (w8a8_jetfire without SR/fusion), bf16 (unquantized reference), or custom (individual controls).",
+        "ko": "MOSS-Image 연산 프로필 프리셋입니다: jetfire_fused_sr(기본값), jetfire_pure(SR/융합 없음), bf16(비양자화 기준) 또는 custom(개별 제어).",
+    },
     "moss_triton_fusion": {
         "en": "MOSS-Image Triton elementwise kernel fusion: off (default; respects MOSS_TRITON_FUSION env var), all (SiTU-GLU + RMSNorm/AdaLN), situ, or norm.",
         "ko": "MOSS-Image Triton 요소별 커널 융합 모드입니다. off(기본값; MOSS_TRITON_FUSION 환경 변수 유지), all(SiTU-GLU + RMSNorm/AdaLN), situ 또는 norm을 선택합니다.",
@@ -524,6 +528,7 @@ FORM_GROUPS = {
         "jetfire_stochastic_rounding",
         "jetfire_fused_nonlinear",
         "dit_triton_fusion",
+        "moss_compute_profile",
         "moss_triton_fusion",
         "convrot_group_size",
         "convrot_scope",

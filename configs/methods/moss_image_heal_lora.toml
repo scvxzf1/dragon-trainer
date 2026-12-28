@@ -1,0 +1,78 @@
+# MOSS-Image-heal (KBlueLeaf/MOSS-Image-heal) ordinary T2I plain LoRA preset.
+# Shares the official MOSS-Image text encoder and VAE with moss_image_lora.toml;
+# only the DiT path and output_name differ.
+model_family = "moss_image"
+pretrained_model_name_or_path = "models/moss_image/MOSS-Image-DiT-heal"
+qwen3 = "models/moss_image/MOSS-Image-TextEncoder-BF16"
+vae = "models/moss_image/MOSS-Image-VAE"
+moss_te_quantization = "nf4"
+
+network_module = "networks.lora_anima"
+network_train_unet_only = true
+network_dim = 32
+network_alpha = 32
+lora_target_preset = "attn_mlp"
+learning_rate = 5e-5
+max_train_epochs = 3
+output_name = "moss_image_heal_lora"
+mixed_precision = "bf16"
+moss_compute_profile = "jetfire_fused_sr"
+base_compute = "w8a8_jetfire"
+jetfire_mode = "bidirectional_int8"
+jetfire_scope = "main_blocks"
+jetfire_backward_scale = "fp32"
+jetfire_stochastic_rounding = true
+jetfire_fused_nonlinear = true
+moss_triton_fusion = "all"
+no_half_vae = true
+attn_mode = "torch"
+gradient_checkpointing = true
+selective_checkpoint = "off"
+cpu_offload_checkpointing = false
+unsloth_offload_checkpointing = false
+torch_compile = false
+compile_dynamic_seq = false
+compile_seq_bands = false
+# Initial tuning point only: 0 disables swapping; valid 0..40, batch size 1.
+blocks_to_swap = 20
+block_swap_transfer_dtype = "bf16"
+block_swap_restore_mode = "foreach"
+train_batch_size = 1
+use_vae_cache = true
+use_text_cache = true
+cache_llm_adapter_outputs = false
+max_token_length = 4096
+caption_dropout_rate = 0.0
+caption_tag_dropout_rate = 0.0
+use_shuffled_caption_variants = false
+weighted_captions = false
+masked_loss = false
+timestep_sampling = "uniform"
+discrete_flow_shift = 1.0
+weighting_scheme = "none"
+p2_gamma = 0.0
+loss_type = "l2"
+checkpointing_epochs = 1
+checkpointing_last_n_epochs = 2
+sample_sampler = "euler"
+use_moe_style = false
+route_per_layer = false
+router_source = "none"
+use_ortho = false
+use_timestep_mask = false
+
+[[datasets]]
+resolution = 1024
+batch_size = 1
+caption_extension = ".txt"
+enable_bucket = true
+min_bucket_reso = 672
+max_bucket_reso = 1536
+bucket_reso_steps = 64
+bucket_no_upscale = true
+caption_dropout_rate = 0.0
+
+[[datasets.subsets]]
+image_dir = "{resized_image_dir}"
+cache_dir = "{lora_cache_dir}"
+num_repeats = 1

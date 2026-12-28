@@ -359,6 +359,17 @@ export function configFieldAvailability(key, context = {}) {
             visible: false,
         };
     }
+    if (key === 'moss_compute_profile') {
+        if (!isMoss) {
+            return {
+                ...unavailable('MOSS 计算档位仅用于 MOSS-Image。', 'moss-compute-profile-family'),
+                visible: false,
+            };
+        }
+        if (pipelineParallel) {
+            return unavailable('流水线并行模式下固定走非量化路径，不使用计算档位预设。', 'moss-compute-profile-pipeline-parallel');
+        }
+    }
     if (key === 'moss_triton_fusion' && !isMoss) {
         return {
             ...unavailable('MOSS Triton 融合算子仅用于 MOSS-Image。', 'moss-triton-fusion-family'),

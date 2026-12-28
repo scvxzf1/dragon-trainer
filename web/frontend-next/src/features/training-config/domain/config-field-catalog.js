@@ -322,6 +322,7 @@ const FIELD_GROUPS = Object.freeze([
     ]),
     group('resources', 'compute', [
         'precision_preference',
+        'moss_compute_profile',
         'base_compute',
         'jetfire_mode',
         'jetfire_scope',

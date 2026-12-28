@@ -91,6 +91,7 @@ export const FIELD_LABEL_ZH = {
     jetfire_stochastic_rounding: 'Jetfire 反向随机舍入 (Philox SR)',
     jetfire_fused_nonlinear: 'Jetfire 融合非线性 (Norm/激活→INT8)',
     dit_triton_fusion: 'DiT Triton 融合算子',
+    moss_compute_profile: 'MOSS 计算档位',
     moss_triton_fusion: 'MOSS Triton 融合算子',
     max_token_length: '文本编码上限（token）',
     blocks_to_swap: 'CPU/GPU 交换块数',
@@ -381,6 +382,7 @@ export const FIELD_OPTIONS = {
     jetfire_scope: ['main_blocks', 'mlp', 'all'],
     jetfire_backward_scale: ['fp32', 'e8m0'],
     dit_triton_fusion: ['off', 'auto', 'all', 'norm', 'act', 'rope', 'pack'],
+    moss_compute_profile: ['jetfire_fused_sr', 'jetfire_pure', 'bf16', 'custom'],
     moss_triton_fusion: ['off', 'all', 'situ', 'norm'],
     lora_target_preset: ['attn_mlp', 'attn', 'all'],
     convrot_group_size: [64, 256, 1024],
@@ -555,6 +557,12 @@ export const FIELD_OPTION_LABELS = {
         rope: '仅旋转位置编码（RoPE）',
         pack: '仅打包冻结投影',
     },
+    moss_compute_profile: {
+        jetfire_fused_sr: 'Jetfire + SR + 融合（默认推荐）',
+        jetfire_pure: 'Jetfire 纯净（无 SR / 无融合）',
+        bf16: 'BF16 基准（未量化）',
+        custom: '自定义（按下方单项参数）',
+    },
     moss_triton_fusion: {
         off: '关闭（默认）',
         all: '全开（SiTU-GLU + RMSNorm/AdaLN，推荐）',
@@ -562,9 +570,9 @@ export const FIELD_OPTION_LABELS = {
         norm: '仅融合 RMSNorm / AdaLN',
     },
     lora_target_preset: {
-        attn_mlp: '五族默认：注意力 + MLP/FFN 主要权重（MOSS 由旧 168 升级为 252 模块）',
-        attn: '仅注意力投影，显存较轻（MOSS 为 168 个模块）',
-        all: '额外纳入块内调制/门控层（MOSS 与 attn_mlp 等效）',
+        attn_mlp: '注意力 + MLP/FFN（默认）',
+        attn: '仅注意力（低显存）',
+        all: '全部块内线性层（含调制/门控）',
     },
     weighting_scheme: {
         none: '无额外加权 (none)',

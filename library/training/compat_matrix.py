@@ -272,6 +272,25 @@ def check_training_compat(  # guard-ok: preserve established validation ordering
             "moss_triton_fusion",
             "moss_triton_fusion is only supported when model_family=moss_image.",
         )
+    raw_moss_profile = _get(config, "moss_compute_profile", "custom")
+    moss_profile_choices = {"jetfire_fused_sr", "jetfire_pure", "bf16", "custom"}
+    if raw_moss_profile is None or (isinstance(raw_moss_profile, str) and not raw_moss_profile.strip()):
+        moss_profile = "custom"
+    elif isinstance(raw_moss_profile, str) and raw_moss_profile.strip().lower() in moss_profile_choices:
+        moss_profile = raw_moss_profile.strip().lower()
+    else:
+        out.error(
+            "invalid_moss_compute_profile",
+            "moss_compute_profile",
+            f"Expected jetfire_fused_sr | jetfire_pure | bf16 | custom, got {raw_moss_profile!r}.",
+        )
+        moss_profile = "custom"
+    if moss_profile != "custom" and family_spec.name != "moss_image":
+        out.error(
+            "moss_compute_profile_family",
+            "moss_compute_profile",
+            "moss_compute_profile is only supported when model_family=moss_image.",
+        )
     pipeline_parallel_error: ValueError | None = None
     try:
         pipeline_parallel = PipelineParallelConfig.from_config(config).enabled

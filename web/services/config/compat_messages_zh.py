@@ -314,6 +314,12 @@ STATIC_COMPAT_MESSAGES_ZH: dict[str, str] = {
     "moss_triton_fusion_family": (
         "moss_triton_fusion 仅支持 model_family=moss_image（MOSS-Image 模型族）。"
     ),
+    "invalid_moss_compute_profile": (
+        "moss_compute_profile 仅支持 jetfire_fused_sr、jetfire_pure、bf16 或 custom。"
+    ),
+    "moss_compute_profile_family": (
+        "moss_compute_profile 仅支持 model_family=moss_image（MOSS-Image 模型族）。"
+    ),
     # Pipeline Parallel & Checkpointing / Block Swap codes
     "pipeline_parallel_runtime_unavailable": (
         "当前模型族的流水线分层规划已接入，但主训练 loop 的 1F1B 调度尚未接入；"

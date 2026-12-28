@@ -93,6 +93,14 @@ def add_sd_models_arguments(parser: argparse.ArgumentParser):
         "all (SiTU-GLU + RMSNorm/AdaLN), situ, or norm.",
     )
     parser.add_argument(
+        "--moss_compute_profile",
+        type=str,
+        choices=("jetfire_fused_sr", "jetfire_pure", "bf16", "custom"),
+        default="custom",
+        help="MOSS-Image compute profile preset: jetfire_fused_sr (default), "
+        "jetfire_pure, bf16, or custom (individual flags).",
+    )
+    parser.add_argument(
         "--qwen_image_2_1_task",
         type=str,
         choices=("t2i", "edit"),

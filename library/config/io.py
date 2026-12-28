@@ -724,6 +724,17 @@ def read_config_from_file(
         config_args = argparse.Namespace(**merged)
         args = parser.parse_args(args=argv, namespace=config_args)
         args.config_file = os.path.join("configs", methods_subdir, f"{method}.toml")
+        from library.models.moss_image.defaults import (
+            apply_moss_default_compute,
+            explicit_cli_dests,
+        )
+
+        apply_moss_default_compute(
+            args,
+            cli_explicit_keys=explicit_cli_dests(parser, argv),
+            toml_explicit_keys=set(merged),
+            provenance=provenance,
+        )
 
         if print_config:
             import sys as _sys
@@ -738,10 +749,22 @@ def read_config_from_file(
         return args
 
     if not args.config_file:
+        from library.models.moss_image.defaults import (
+            apply_moss_default_compute,
+            explicit_cli_dests,
+        )
+
+        provenance: dict[str, str] = {}
+        apply_moss_default_compute(
+            args,
+            cli_explicit_keys=explicit_cli_dests(parser, argv),
+            toml_explicit_keys=(),
+            provenance=provenance,
+        )
         if print_config:
             import sys as _sys
 
-            _sys.stdout.write(_render_merged_toml(args, parser, {}))
+            _sys.stdout.write(_render_merged_toml(args, parser, provenance))
             _sys.stdout.flush()
             exit(0)
         return args
@@ -789,17 +812,27 @@ def read_config_from_file(
     config_args = argparse.Namespace(**merged)
     args = parser.parse_args(args=argv, namespace=config_args)
     args.config_file = os.path.splitext(args.config_file)[0]
+    from library.models.moss_image.defaults import (
+        apply_moss_default_compute,
+        explicit_cli_dests,
+    )
+
+    provenance = {k: config_path for k in merged}
+    apply_moss_default_compute(
+        args,
+        cli_explicit_keys=explicit_cli_dests(parser, argv),
+        toml_explicit_keys=set(merged),
+        provenance=provenance,
+    )
 
     if print_config:
         import sys as _sys
 
-        provenance = {k: config_path for k in merged}
         _sys.stdout.write(_render_merged_toml(args, parser, provenance))
         _sys.stdout.flush()
         exit(0)
 
     if write_snapshot:
-        provenance = {k: config_path for k in merged}
         _write_config_snapshot(args, parser, provenance)
 
     return args

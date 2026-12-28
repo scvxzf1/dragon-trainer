@@ -1,6 +1,9 @@
 import { parse } from "smol-toml";
 import {
   displayConfigValue,
+  inferMossComputeProfile,
+  isMossFamilyName,
+  MOSS_COMPUTE_PROFILES,
   prepareConfigPatch,
 } from "./domain/config-values.js";
 import { configFieldAvailability } from "./domain/config-field-availability.js";
@@ -32,16 +35,51 @@ export function jetfireFusionDefault(draft: TrainingDraft) {
     !mode.split(",").some((token) => token.trim() === "norm");
 }
 
+const MOSS_PROFILE_CHILD_KEYS = [
+  "base_compute",
+  "jetfire_mode",
+  "jetfire_scope",
+  "jetfire_backward_scale",
+  "jetfire_stochastic_rounding",
+  "jetfire_fused_nonlinear",
+  "moss_triton_fusion",
+];
+
 // Only link edits to the parent controls. Hydration and preset undo restore exact values.
 export function linkedTrainingPatch(draft: TrainingDraft, patch: TrainingDraft, baseline?: TrainingDraft): TrainingDraft {
-  if ("jetfire_fused_nonlinear" in patch || !("base_compute" in patch || "model_family" in patch)) return patch;
-  const next = { ...draft, ...patch };
-  const eligible = jetfireFusionAvailable(next);
-  if (eligible === jetfireFusionAvailable(draft)) return patch;
-  const restored = baseline && next.model_family === baseline.model_family && next.base_compute === baseline.base_compute;
-  if (!restored && eligible && !jetfireFusionDefault(next)) return patch;
-  const fusion = restored ? baseline.jetfire_fused_nonlinear ?? false : eligible;
-  return fusion === draft.jetfire_fused_nonlinear ? patch : { ...patch, jetfire_fused_nonlinear: fusion };
+  const family = String((patch.model_family ?? draft.model_family) || "");
+  if ("moss_compute_profile" in patch && isMossFamilyName(family)) {
+    const profile = String(patch.moss_compute_profile ?? "custom").trim().toLowerCase();
+    const preset = (MOSS_COMPUTE_PROFILES as Record<string, TrainingDraft>)[profile];
+    if (preset) return { ...patch, moss_compute_profile: profile, ...preset };
+    return patch;
+  }
+  let result = patch;
+  if (!("jetfire_fused_nonlinear" in patch) && ("base_compute" in patch || "model_family" in patch)) {
+    const next = { ...draft, ...patch };
+    const eligible = jetfireFusionAvailable(next);
+    if (eligible !== jetfireFusionAvailable(draft)) {
+      const restored = baseline && next.model_family === baseline.model_family && next.base_compute === baseline.base_compute;
+      if (restored || !eligible || jetfireFusionDefault(next)) {
+        const fusion = restored ? baseline.jetfire_fused_nonlinear ?? false : eligible;
+        if (fusion !== draft.jetfire_fused_nonlinear) {
+          result = { ...patch, jetfire_fused_nonlinear: fusion };
+        }
+      }
+    }
+  }
+  if (
+    isMossFamilyName(draft.model_family) &&
+    isMossFamilyName(family) &&
+    MOSS_PROFILE_CHILD_KEYS.some((key) => key in result) &&
+    !("moss_compute_profile" in result)
+  ) {
+    const inferred = inferMossComputeProfile({ ...draft, ...result });
+    if (inferred !== String(draft.moss_compute_profile ?? "custom").trim().toLowerCase()) {
+      result = { ...result, moss_compute_profile: inferred };
+    }
+  }
+  return result;
 }
 
 export function sameTrainingValue(
@@ -89,6 +127,18 @@ export function draftFromMerged(
   return draft;
 }
 
+const FAMILY_SCOPED_DEFAULT_KEYS = new Set([
+  "caption_tag_dropout_rate",
+  "moss_compute_profile",
+  "base_compute",
+  "jetfire_mode",
+  "jetfire_scope",
+  "jetfire_backward_scale",
+  "jetfire_stochastic_rounding",
+  "jetfire_fused_nonlinear",
+  "moss_triton_fusion",
+]);
+
 export function restoreKnownFormDefaults(
   draft: TrainingDraft,
   fields: TrainingFieldSpec[],
@@ -99,8 +149,11 @@ export function restoreKnownFormDefaults(
     fields
       .filter((field) => editableKeys.has(field.key) && Object.hasOwn(defaults, field.key))
       .map((field) => {
-        const value = field.key === "caption_tag_dropout_rate"
-          ? displayConfigValue(field.key, { model_family: draft.model_family })
+        const value = FAMILY_SCOPED_DEFAULT_KEYS.has(field.key)
+          ? displayConfigValue(field.key, {
+              model_family: draft.model_family,
+              pipeline_parallel: draft.pipeline_parallel,
+            })
           : defaults[field.key];
         return [
           field.key,

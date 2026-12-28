@@ -6,7 +6,7 @@
 使用 `configs/methods/moss_image_lora.toml`，模型族为 `moss_image`（别名 `moss`），
 WebUI 显示为 MOSS-Image。组件路径相对项目根目录：
 
-- DiT：`models/moss_image/MOSS-Image-DiT`
+- DiT：`models/moss_image/MOSS-Image-DiT`（`MOSS-Image-heal` 变体为 `models/moss_image/MOSS-Image-DiT-heal`，对应预设 `configs/methods/moss_image_heal_lora.toml`）
 - 文本编码器（BF16 原始权重）：`models/moss_image/MOSS-Image-TextEncoder-BF16`
 - 文本编码器（静态 NF4 权重）：`models/moss_image/MOSS-Image-TextEncoder-NF4`
 - VAE：`models/moss_image/MOSS-Image-VAE`
@@ -40,6 +40,35 @@ moss_te_quantization = "auto"
 
 ### DiT 与缓存隔离
 
+MOSS-Image 内置方法配置与 CLI / WebUI 模型族默认（非 `pipeline_parallel` 且未显式覆盖时）默认使用 **`jetfire_fused_sr`**，并提供专用计算档位配置项 **`moss_compute_profile`**：
+
+- `jetfire_fused_sr`（默认推荐）：`w8a8_jetfire` + `bidirectional_int8` + `main_blocks` + `fp32` + `SR=true` + `fused_nonlinear=true` + `moss_triton_fusion="all"`
+- `jetfire_pure`：`w8a8_jetfire` + 关闭 SR 与融合（`moss_triton_fusion="off"`）
+- `bf16`：`base_compute="bf16"` + 关闭 Jetfire 与 `moss_triton_fusion`
+- `custom`：按单项参数自由组合
+
+CLI 一键切换示例：
+
+```bash
+python train.py --method moss_image_lora --moss_compute_profile jetfire_fused_sr
+python train.py --method moss_image_lora --moss_compute_profile jetfire_pure
+python train.py --method moss_image_lora --moss_compute_profile bf16
+```
+
+```toml
+mixed_precision = "bf16"
+moss_compute_profile = "jetfire_fused_sr"
+base_compute = "w8a8_jetfire"
+jetfire_mode = "bidirectional_int8"
+jetfire_scope = "main_blocks"
+jetfire_backward_scale = "fp32"
+jetfire_stochastic_rounding = true
+jetfire_fused_nonlinear = true
+moss_triton_fusion = "all"
+```
+
+如需单改子项，显式传入 `base_compute = "bf16"` / `moss_triton_fusion = "off"` 即可覆盖对应项（`pipeline_parallel = true` 时自动保留非量化路径，不受上述默认值覆盖）。
+
 DiT 支持 `mixed_precision="bf16"`、`"fp16"` 或 `"no"`（FP32）。使用 FP16 + AMP 时设置：
 
 ```toml
@@ -69,6 +98,17 @@ VAE 推荐 FP32（方法配置 `no_half_vae=true`）。仅切换 DiT 精度可�
 训练使用完整 gradient checkpointing、`torch` 或 `sdpa` attention、均匀采样的
 1000-step flow grid，training shift 固定为 1。`blocks_to_swap` 允许整数 0..40，
 0 关闭交换；启用交换时训练及每个 dataset 的 batch size 都必须为 1。
+
+### LoRA 注入范围
+
+MOSS-Image 的 `lora_target_preset` 默认值为 `"attn_mlp"`。在 `_Block` 的 42 个层中，
+它覆盖 `q`、`k`、`v`、`o`、`ffn_up_gate`、`ffn_down` 六类线性层，共 252 个模块，
+覆盖主块参数的 93.6%。`"attn"` 只覆盖前四类的 168 个模块，对应首版 attention-only
+默认值。`"all"` 与 `"attn_mlp"` 相同，因为 `_Block` 内没有其他线性层可加入。
+norm、边界层和其他语义敏感层仍按模型族默认排除规则处理。
+
+旧的 168 模块 attention-only LoRA 检查点仍可用于推理。加载逻辑按检查点键挂载已有
+权重，不要求检查点包含新增的 FFN 目标层。
 
 MOSS 不使用 P2 加权，方法配置固定 `p2_gamma=0`。默认每轮保存一个可恢复训练状态，
 保留最近两个状态；状态包含 optimizer、scheduler 和训练步数，可用于中断后续训。
@@ -100,7 +140,7 @@ runtime 并接线专用训练会话（仅限 `PP=2` / `1F1B` / `FP16` / plain Lo
 | --- | --- |
 | `model_family` | `moss_image`（别名 `moss`） |
 | `mixed_precision` | `bf16` / `fp16` / `no` |
-| `base_compute` | `bf16` 或实验性 `w8a8_jetfire`（见 [Jetfire M2.3](../experimental/jetfire-triton-m23.md)）；`nf4` 不代表文本编码器量化，会被拒绝 |
+| `base_compute` | MOSS 默认 `w8a8_jetfire`（配 `bidirectional_int8` / `main_blocks` / `fp32` / `jetfire_stochastic_rounding=true` / `jetfire_fused_nonlinear=true` / `moss_triton_fusion="all"`）；仍可显式切回 `bf16`（见 [Jetfire M2.3](../experimental/jetfire-triton-m23.md)）；`nf4` 不代表文本编码器量化，会被拒绝 |
 | `moss_te_quantization` | `nf4`（默认，BF16 compute）/ `bf16` / `auto`；ComfyUI W4A8 单文件自动识别 |
 | `attn_mode` | `torch` / `sdpa` |
 | `blocks_to_swap` | 整数 `0..40`（`0 <= n <= len(layers) - 2`，当前 42 层即上界 40）；`> 0` 时训练及所有 dataset 的 `batch_size` 必须为 1 |

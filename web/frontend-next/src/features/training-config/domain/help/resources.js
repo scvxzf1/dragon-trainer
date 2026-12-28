@@ -451,6 +451,22 @@ export const FIELD_HELP_RESOURCES_ZH = {
     ],
     relatedKeys: ['torch_compile', 'blocks_to_swap', 'moss_triton_fusion', 'jetfire_fused_nonlinear'],
   },
+  moss_compute_profile: {
+    version: 1,
+    summary: 'MOSS-Image 计算与融合档位预设（默认 Jetfire + SR + 融合 / 纯净 Jetfire / BF16 / 自定义）。',
+    recommendation: '日常训练默认选 jetfire_fused_sr，兼顾速度、显存与保真度；需要未融合或 BF16 对照时切换至 jetfire_pure 或 bf16。',
+    options: [
+      { value: 'jetfire_fused_sr', when: '默认推荐：w8a8_jetfire + bidirectional_int8 + main_blocks + fp32 + Philox SR + 融合非线性 + moss_triton_fusion=all。' },
+      { value: 'jetfire_pure', when: '纯净 INT8：w8a8_jetfire + 关闭 Philox SR、融合非线性与 moss_triton_fusion。' },
+      { value: 'bf16', when: '未量化基准：base_compute=bf16 + 关闭 Jetfire 与 moss_triton_fusion。' },
+      { value: 'custom', when: '按下方单项参数自由组合；修改任一底层选项时会自动切到此状态。' },
+    ],
+    constraints: [
+      { text: '仅用于 MOSS-Image（model_family=moss_image）；其他模型族报错拦截。', families: ['moss_image'] },
+      '流水线并行（pipeline_parallel=true）固定走非量化路径，不使用该档位预设。',
+    ],
+    relatedKeys: ['base_compute', 'jetfire_stochastic_rounding', 'jetfire_fused_nonlinear', 'moss_triton_fusion'],
+  },
   moss_triton_fusion: {
     version: 2,
     summary: '开启 MOSS-Image 专用 Triton 逐元素融合算子（SiTU-GLU 与 RMSNorm/AdaLN），降低激活读写与峰值显存（默认关闭）。',

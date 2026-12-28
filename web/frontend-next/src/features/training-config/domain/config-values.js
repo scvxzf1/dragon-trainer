@@ -9,10 +9,97 @@ function networkArgMap(config) {
     return new Map(entries.map(parseNetworkArgEntry).filter(Boolean).map((item) => [item.arg, item.value]));
 }
 
+export const MOSS_COMPUTE_PROFILES = Object.freeze({
+    jetfire_fused_sr: Object.freeze({
+        base_compute: 'w8a8_jetfire',
+        jetfire_mode: 'bidirectional_int8',
+        jetfire_scope: 'main_blocks',
+        jetfire_backward_scale: 'fp32',
+        jetfire_stochastic_rounding: true,
+        jetfire_fused_nonlinear: true,
+        moss_triton_fusion: 'all',
+    }),
+    jetfire_pure: Object.freeze({
+        base_compute: 'w8a8_jetfire',
+        jetfire_mode: 'bidirectional_int8',
+        jetfire_scope: 'main_blocks',
+        jetfire_backward_scale: 'fp32',
+        jetfire_stochastic_rounding: false,
+        jetfire_fused_nonlinear: false,
+        moss_triton_fusion: 'off',
+    }),
+    bf16: Object.freeze({
+        base_compute: 'bf16',
+        jetfire_mode: 'bidirectional_int8',
+        jetfire_scope: 'main_blocks',
+        jetfire_backward_scale: 'fp32',
+        jetfire_stochastic_rounding: false,
+        jetfire_fused_nonlinear: false,
+        moss_triton_fusion: 'off',
+    }),
+});
+
+export function isMossFamilyName(value) {
+    return ['moss', 'moss_image', 'moss-image'].includes(String(value ?? '').trim().toLowerCase());
+}
+
+export function inferMossComputeProfile(config) {
+    const rawCompute = config?.base_compute;
+    const hasCompute = rawCompute !== undefined && rawCompute !== null && rawCompute !== '';
+    const compute = hasCompute
+        ? (isJetfireBaseCompute(rawCompute) ? 'w8a8_jetfire' : String(rawCompute).trim().toLowerCase())
+        : 'w8a8_jetfire';
+    const fusion = String(config?.moss_triton_fusion ?? 'off').trim().toLowerCase() || 'off';
+    if (compute === 'bf16') return fusion === 'off' ? 'bf16' : 'custom';
+    if (compute !== 'w8a8_jetfire') return 'custom';
+    const mode = String(config?.jetfire_mode ?? 'bidirectional_int8').trim().toLowerCase() || 'bidirectional_int8';
+    const scope = String(config?.jetfire_scope ?? 'main_blocks').trim().toLowerCase() || 'main_blocks';
+    const bscale = String(config?.jetfire_backward_scale ?? 'fp32').trim().toLowerCase() || 'fp32';
+    if (mode !== 'bidirectional_int8' || scope !== 'main_blocks' || bscale !== 'fp32') return 'custom';
+    const sr = normalizeBooleanConfigValue('jetfire_stochastic_rounding', config?.jetfire_stochastic_rounding, false);
+    const fused = normalizeBooleanConfigValue('jetfire_fused_nonlinear', config?.jetfire_fused_nonlinear, false);
+    if (sr && fused && fusion === 'all') return 'jetfire_fused_sr';
+    if (!sr && !fused && fusion === 'off') return 'jetfire_pure';
+    return 'custom';
+}
+
+function mossRecommendedDefault(key, config) {
+    if (!isMossFamilyName(config?.model_family)) return undefined;
+    if (normalizeBooleanConfigValue('pipeline_parallel', config?.pipeline_parallel, false)) return undefined;
+    const rawCompute = config?.base_compute;
+    const hasCompute = rawCompute !== undefined && rawCompute !== null && rawCompute !== '';
+    const effectiveCompute = hasCompute
+        ? (isJetfireBaseCompute(rawCompute) ? 'w8a8_jetfire' : String(rawCompute).trim().toLowerCase())
+        : 'w8a8_jetfire';
+    if (key === 'moss_compute_profile') {
+        const effective = {
+            ...config,
+            base_compute: effectiveCompute,
+            jetfire_stochastic_rounding: config?.jetfire_stochastic_rounding ?? (effectiveCompute === 'w8a8_jetfire'),
+            jetfire_fused_nonlinear: config?.jetfire_fused_nonlinear ?? (effectiveCompute === 'w8a8_jetfire'),
+            moss_triton_fusion: config?.moss_triton_fusion ?? ((effectiveCompute === 'bf16' || effectiveCompute === 'w8a8_jetfire') ? 'all' : 'off'),
+        };
+        return inferMossComputeProfile(effective);
+    }
+    if (key === 'base_compute') return 'w8a8_jetfire';
+    if (effectiveCompute === 'w8a8_jetfire') {
+        if (key === 'jetfire_stochastic_rounding') return true;
+        if (key === 'jetfire_fused_nonlinear') return true;
+    }
+    if (key === 'moss_triton_fusion' && (effectiveCompute === 'bf16' || effectiveCompute === 'w8a8_jetfire')) {
+        return 'all';
+    }
+    return undefined;
+}
+
 export function displayConfigValue(key, config) {
     if (key === 'caption_tag_dropout_rate' && ['moss', 'moss_image', 'moss-image'].includes(config?.model_family)
         && !normalizeBooleanConfigValue('use_shuffled_caption_variants', config?.use_shuffled_caption_variants)) {
         return config[key] ?? 0;
+    }
+    if (config?.[key] === undefined || config?.[key] === null || config?.[key] === '') {
+        const mossDefault = mossRecommendedDefault(key, config);
+        if (mossDefault !== undefined) return mossDefault;
     }
     if (key === 'sample_vae_decode') return config?.sample_vae_decode ?? config?.qwen_sample_vae_decode ?? FORM_UI_DEFAULTS.sample_vae_decode;
     if (key === 'lora_adapter_kind') return loraAdapterKindFromConfig(config);
