@@ -173,7 +173,7 @@ function dynamicCompileAvailability(key, context, capability, modelFamily) {
             bands ? 'krea2-compile-seq-bands' : 'krea2-compile-dynamic-seq');
     }
     if (capability?.name === 'moss_image') {
-        return unavailable(`MOSS-Image 首版要求 ${key}=false。`, 'moss-fixed-contract');
+        return unavailable(`MOSS-Image 当前不支持${feature}（${key}=false）。`, 'moss-fixed-contract');
     }
     if (supported !== false) {
         return unavailable(`模型族 ${modelFamily} 未声明 ${key} 能力，请使用 false。`,
@@ -394,22 +394,37 @@ export function configFieldAvailability(key, context = {}) {
             return unavailable('MOSS-Image 在 blocks_to_swap > 0 时要求 gradient_checkpointing=true。', 'moss-fixed-contract');
         }
         const fixed = {
-            use_vae_cache: true, use_text_cache: true,
-            network_train_unet_only: true, weighted_captions: false, masked_loss: false,
-            cache_llm_adapter_outputs: false,
+            use_vae_cache: [true, 'MOSS-Image 仅支持磁盘 latent 缓存（训练期不在线加载 VAE）。'],
+            use_text_cache: [true, 'MOSS-Image 仅支持磁盘文本缓存（训练期不在线加载文本编码器）。'],
+            network_train_unet_only: [true, 'MOSS-Image 仅训练 DiT 主干网络，不支持训练文本编码器。'],
+            weighted_captions: [false, 'MOSS-Image 暂不支持加权标注（weighted_captions）。'],
+            masked_loss: [false, 'MOSS-Image 暂未接入遮罩损失（masked_loss）。'],
+            cache_llm_adapter_outputs: [false, 'MOSS-Image 不使用 LLM adapter 缓存。'],
+            caption_dropout_rate: [0, 'MOSS-Image 后端当前要求整条 caption 丢弃率为 0（可改用 tag dropout 变体）。'],
+            discrete_flow_shift: [1, 'MOSS-Image 训练当前固定使用 uniform 1000-step flow 网格（discrete_flow_shift=1）。'],
         };
-        if (ui?.torch_compile !== true) fixed.torch_compile = false;
-        if (ui?.supports_adaptive_swap_capacity !== true) fixed.auto_block_swap = false;
+        if (ui?.torch_compile !== true) {
+            fixed.torch_compile = [false, 'MOSS-Image 当前目录未开启 torch_compile。'];
+        }
+        if (ui?.supports_adaptive_swap_capacity !== true) {
+            fixed.auto_block_swap = [false, 'MOSS-Image 尚未实现 AUTO 块交换。'];
+        }
         if (ui?.selective_checkpoint_modes?.length === 1 && ui.selective_checkpoint_modes[0] === 'off') {
-            fixed.selective_checkpoint = 'off';
+            fixed.selective_checkpoint = ['off', 'MOSS-Image 仅支持选择性重算模式 off。'];
         }
         if (Object.prototype.hasOwnProperty.call(fixed, key)) {
-            const required = fixed[key];
+            const [required, reason] = fixed[key];
             const current = contextValue(context, key, required);
-            const matches = typeof required === 'boolean'
-                ? normalizeBooleanConfigValue(key, current, required) === required
-                : String(current).toLowerCase() === required;
-            if (matches) return unavailable(`MOSS-Image 首版要求 ${key}=${required}。`, 'moss-fixed-contract');
+            let matches = false;
+            if (typeof required === 'boolean') {
+                matches = normalizeBooleanConfigValue(key, current, required) === required;
+            } else if (typeof required === 'number') {
+                const parsed = current === '' || current === null || current === undefined ? required : Number(current);
+                matches = Number.isFinite(parsed) && parsed === required;
+            } else {
+                matches = String(current).toLowerCase() === required;
+            }
+            if (matches) return unavailable(reason, 'moss-fixed-contract');
         }
     }
 

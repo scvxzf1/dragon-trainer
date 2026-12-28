@@ -335,12 +335,12 @@ export const FIELD_HELP_RESOURCES_ZH = {
       '运行期 nf4 仅限 Krea-2，ConvRot 仅限 Anima / Krea-2；预量化 mixed-NF4 与 QTIP 1MAD 权重均须保持 base_compute=bf16（不要改选 nf4）。',
       { text: '离线 QTIP 1MAD 预量化权重（python tasks.py convert-qtip 导出）支持 Krea-2 / Z-Image / Qwen Image 2.1 / MOSS-Image 的训练与 inference.py 独立推理（Anima 仍拦截；四族均已通过 GA102 完整权重真机冒烟，其中 Krea-2 已过 400 步质量对照、blocks_to_swap=12 与独立推理出图验证），训练要求 base_compute=bf16、mixed_precision=bf16、torch_compile=false 与 plain LoRA；启用 blocks_to_swap 时须保持 block_swap_transfer_dtype=bf16（拒绝 int8/fp8），Qwen 2.1 须关闭 qwen_fused_projections 与分段训练。', families: ['krea2_raw', 'z_image', 'qwen_image_2_1', 'moss_image'] },
       'Jetfire 面向全部五个模型族（目标 sm80+），与 DoRA 和 PP v0 互斥。',
-      'FP8 / MXFP8 首版要求冻结底模、mixed_precision=bf16、full_fp16=false。使用 eager 训练，关闭 torch_compile、流水线并行和 DoRA，不叠加其他底模量化。',
+      'FP8 / MXFP8 要求冻结底模、mixed_precision=bf16、full_fp16=false。使用 eager 训练，关闭 torch_compile、流水线并行和 DoRA，不叠加其他底模量化。',
       '两种 FP8 路径都要求 dit_triton_fusion 和 moss_triton_fusion 为 off，同时检查 DRAGON_DIT_TRITON_FUSION 和 MOSS_TRITON_FUSION 环境变量。硬件未达门槛或 scaled_mm 正反向探测失败会直接报错，不自动回退。',
       'Jetfire、FP8 和 MXFP8 在 blocks_to_swap > 0 时须用 block_swap_transfer_dtype=bf16 原样搬运打包权重，不支持 int8 或 fp8_e4m3。',
       { text: '常驻 Jetfire 层的 custom_op 已在 Anima 上实测 torch_compile 零图断，预热后较 eager 提速；交换层不走该路径。', families: ['anima'] },
       { text: 'qwen_fused_projections 仅支持 base_compute=bf16，不能与 Jetfire、FP8 或 MXFP8 同用。', families: ['qwen_image_2_1'] },
-      { text: 'Z-Image 和 MOSS-Image 仍不支持 torch_compile。', families: ['z_image', 'moss_image'] },
+      { text: 'Z-Image 暂不支持 torch_compile；MOSS-Image 已接入块级 compile（默认关闭）。', families: ['z_image', 'moss_image'] },
     ],
     advanced: [
       {

@@ -203,6 +203,32 @@ describe("catalog-driven training fields", () => {
     }
   });
 
+  it("aligns MOSS caption_dropout_rate and discrete_flow_shift locks with accurate reasons", () => {
+    const moss = {
+      model_family: "moss_image",
+      use_vae_cache: true,
+      use_text_cache: true,
+      masked_loss: false,
+      caption_dropout_rate: 0,
+      discrete_flow_shift: 1,
+      torch_compile: true,
+      compile_seq_bands: false,
+    };
+    for (const key of ["use_vae_cache", "use_text_cache", "masked_loss", "caption_dropout_rate", "discrete_flow_shift", "compile_seq_bands"]) {
+      const result = fieldAvailability(key, moss, "lora");
+      expect(result, key).toMatchObject({ enabled: false, code: "moss-fixed-contract" });
+      expect(result.reason, key).not.toContain("首版");
+    }
+    expect(fieldAvailability("caption_dropout_rate", { ...moss, caption_dropout_rate: 0.05 }, "lora"))
+      .toMatchObject({ enabled: true, code: null });
+    expect(fieldAvailability("discrete_flow_shift", { ...moss, discrete_flow_shift: 3 }, "lora"))
+      .toMatchObject({ enabled: true, code: null });
+    expect(fieldAvailability("caption_dropout_rate", { model_family: "anima", caption_dropout_rate: 0 }, "lora"))
+      .toMatchObject({ enabled: true, code: null });
+    expect(fieldAvailability("discrete_flow_shift", { model_family: "anima", discrete_flow_shift: 1 }, "lora"))
+      .toMatchObject({ enabled: true, code: null });
+  });
+
   it("uses declared compile flags before legacy reasons and keeps imported conflicts editable", () => {
     const sixth = {
       name: "sixth_image", display_name: "Sixth Image", aliases: ["sixth_alias"],

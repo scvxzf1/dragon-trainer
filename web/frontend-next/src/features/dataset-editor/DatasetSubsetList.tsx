@@ -299,7 +299,7 @@ export function DatasetSubsetList({
       {advancedMode === 'global' && <DatasetGlobalAdvancedPanel form={form} disabled={disabled} />}
 
       {editEnabled && rows.fields.some((_field, index) => form.watch(`datasets.${index}.is_reg`)) ? (
-        <p className="dataset-command-error" role="alert">编辑 LoRA 首版不支持正则数据，请先移除正则子集。</p>
+        <p className="dataset-command-error" role="alert">编辑 LoRA 不支持正则数据，请先移除正则子集。</p>
       ) : null}
       {typeof form.formState.errors.datasets?.message === 'string' ? (
         <p className="dataset-command-error" role="alert">{form.formState.errors.datasets.message}</p>

@@ -459,6 +459,9 @@ export const FIELD_HELP_PLAN_ZH = {
     cautions: [
       '训练配置里的该值是全局默认值，在预览提示词里单条写的 --fs 会覆盖训练预览时的对应条目。',
     ],
+    constraints: [
+      { text: 'MOSS-Image 训练当前固定使用 uniform 1000-step flow 网格，要求 discrete_flow_shift=1。', families: ['moss_image'] },
+    ],
     relatedKeys: ['timestep_sampling', 'sample_prompts', 'model_family'],
   },
   sample_ratio: {

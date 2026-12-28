@@ -120,7 +120,7 @@ export const datasetFormSchema = z.object({
         context.addIssue({
           code: 'custom',
           path: ['datasets', index, 'settings', 'batch_size'],
-          message: 'Qwen Image 2.1 编辑 LoRA 首版要求 batch_size=1',
+          message: 'Qwen Image 2.1 编辑 LoRA 当前要求 batch_size=1',
         });
       }
       if (pairId) pairs.set(pairId, {
