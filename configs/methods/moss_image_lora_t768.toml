@@ -24,6 +24,12 @@ network_dim = 32
 network_alpha = 32
 lora_target_preset = "attn_mlp"
 learning_rate = 5e-5
+# Community range: 5e-5 ~ 1e-4 (conservative 5e-5 default; 6e-5 ~ 1e-4 for underfit characters/styles).
+optimizer_type = "AdamW"
+optimizer_args = ["betas=0.9,0.95", "weight_decay=0.01"]
+max_grad_norm = 1.0
+lr_scheduler = "cosine"
+lr_warmup_steps = 0.05
 max_train_epochs = 3
 output_name = "moss_image_lora_t768"
 mixed_precision = "bf16"
@@ -36,16 +42,18 @@ jetfire_stochastic_rounding = true
 jetfire_fused_nonlinear = true
 moss_triton_fusion = "all"
 no_half_vae = true
+# SM80+ (e.g. RTX 30/40) can switch to "flash" (verified on GA102); keep "torch" for portable defaults.
 attn_mode = "torch"
 gradient_checkpointing = true
+# 32 GiB+ GPUs can opt into "every_other" (~11% faster, ~18.7 GiB alloc on 20 GiB GA102).
 selective_checkpoint = "off"
 cpu_offload_checkpointing = false
 unsloth_offload_checkpointing = false
 torch_compile = false
 compile_dynamic_seq = false
 compile_seq_bands = false
-# Initial tuning point only: 0 disables swapping; valid 0..40, batch size 1.
-blocks_to_swap = 20
+# 0 disables swapping (jetfire_fused_sr peaks ~7.9 GiB alloc at 1024); valid 0..40 for <10 GiB GPUs.
+blocks_to_swap = 0
 block_swap_transfer_dtype = "bf16"
 block_swap_restore_mode = "foreach"
 train_batch_size = 1
@@ -58,7 +66,9 @@ caption_tag_dropout_rate = 0.0
 use_shuffled_caption_variants = false
 weighted_captions = false
 masked_loss = false
-timestep_sampling = "uniform"
+# Official MOSS pretraining truncated logit-normal (mu=-1.09, s=0.95, cutoff=0.95, uniform=0.01);
+# switch to "uniform" or "clean_end" (clean_end_share=0.40) if needed per dataset.
+timestep_sampling = "logit_normal"
 discrete_flow_shift = 1.0
 weighting_scheme = "none"
 p2_gamma = 0.0
