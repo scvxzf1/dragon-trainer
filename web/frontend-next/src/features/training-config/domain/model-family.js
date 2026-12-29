@@ -188,6 +188,9 @@ export function modelFamilyOptionSupported(fieldKey, family, option, context) {
     if (fieldKey === 'qwen_image_2_1_task') {
         return hasTaskRestrictedNetworkContract(capability) && trainingTaskSupported(capability, lower);
     }
+    // The shared option list includes two sampling modes specific to MOSS.
+    if (fieldKey === 'timestep_sampling' && capability?.name !== 'moss_image'
+        && (lower === 'logit_normal' || lower === 'clean_end')) return false;
     if (!capability) {
         return !['attn_mode', 'network_module', 'lora_adapter_kind'].includes(fieldKey);
     }
@@ -213,6 +216,7 @@ export function modelFamilyOptionSupported(fieldKey, family, option, context) {
         }
     }
     if (capability.name === 'moss_image') {
+        const pp = pipelineParallelEnabled(context);
         const fixedOptions = {
             lora_adapter_kind: Array.isArray(capability.supported_network_specs)
                 ? capability.supported_network_specs : ['lora'],
@@ -221,8 +225,9 @@ export function modelFamilyOptionSupported(fieldKey, family, option, context) {
             moss_te_quantization: modelFamilyCacheConstraints(capability.name).textCacheQuantizationVariants,
             moss_compute_profile: ['jetfire_fused_sr', 'jetfire_pure', 'bf16', 'custom'],
             moss_triton_fusion: ['off', 'all', 'situ', 'norm'],
-            loss_type: ['l2'],
-            timestep_sampling: ['uniform'], weighting_scheme: ['none'],
+            loss_type: pp ? ['l2'] : ['l2', 'huber', 'smooth_l1'],
+            timestep_sampling: pp ? ['uniform'] : ['uniform', 'shift', 'logit_normal', 'clean_end'],
+            weighting_scheme: pp ? ['none'] : ['none', 'sigma_sqrt', 'cosmap', 'min_snr', 'p2'],
             router_source: ['none'],
         }[fieldKey];
         if (fixedOptions) return fixedOptions.includes(lower);

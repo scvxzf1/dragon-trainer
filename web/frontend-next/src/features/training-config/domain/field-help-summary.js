@@ -189,7 +189,7 @@ export const FIELD_HELP_SUMMARY_ZH = Object.freeze({
     "block_swap_disk_ring_size": "[实验] 从硬盘向固定内存预取块权重时使用的环形缓冲槽位数（须 ≥ 2）。",
     "block_swap_disk_evict_page_cache": "[实验] 写入或读取块 slab 后调用 posix_fadvise(POSIX_FADV_DONTNEED) 提示内核释放页缓存，避免系统内存被临时文件占满。",
     "selective_checkpoint": "选择性激活重算模式：只重算部分层或部分计算，在完整重算与不重算之间折中提速。",
-    "selective_checkpoint_blocks": "指定要启用 peak_blocks_* 重算的块编号列表或范围；留空默认选最后 3 块。",
+    "selective_checkpoint_blocks": "仅在 peak_blocks_* 模式下指定重算块编号或范围，留空默认选最后 3 块。",
     "block_swap_profile_jsonl": "输出块交换搬运与等待耗时的 JSONL 诊断日志（off 关闭 / auto 自动路径 / 或手填路径）。",
     "disable_block_swap_for_eval": "验证与训练预览出图期间临时暂停块交换，加速采样。",
     "memory_probe_jsonl": "记录 CUDA 显存分配明细与适配器/优化器状态摘要到 JSONL。",

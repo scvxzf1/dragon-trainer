@@ -171,8 +171,8 @@ FIELD_HELP: dict[str, dict[str, str]] = {
         "ko": "학습률 스케줄. constant: 고정 LR. 기타: cosine, cosine_with_restarts, polynomial, lulu_loss_gated_cosine. lulu 세부 조정은 lr_scheduler_args로 설정합니다.",
     },
     "timestep_sampling": {
-        "en": "How denoising timesteps are sampled during training. sigmoid: biased toward middle timesteps (recommended for flow matching).",
-        "ko": "학습 중 디노이징 타임스텝 샘플링 방법. sigmoid: 중간 타임스텝 편향 (flow matching 권장).",
+        "en": "How denoising timesteps are sampled during training. sigmoid: biased toward middle timesteps (recommended for flow matching). MOSS-Image also supports uniform, shift, logit_normal, and clean_end.",
+        "ko": "학습 중 디노이징 타임스텝 샘플링 방법. sigmoid: 중간 타임스텝 편향 (flow matching 권장). MOSS-Image는 uniform, shift, logit_normal, clean_end도 지원합니다.",
     },
     "discrete_flow_shift": {
         "en": "Flow-matching shift parameter controlling the noise schedule distribution. Default: 1.0.",

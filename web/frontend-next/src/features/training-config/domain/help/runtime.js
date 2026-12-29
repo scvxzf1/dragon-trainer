@@ -8,7 +8,8 @@ export const FIELD_HELP_RUNTIME_ZH = {
       '首次启动和遇到新分辨率桶会经历编译耗时；必须与 adaptive_precision 中的 FP16 模式保持互斥（不能同时开）。',
     ],
     constraints: [
-      { text: 'Z-Image 与 MOSS-Image 目前不支持编译（需保持关闭）。', families: ['z_image', 'moss_image'] },
+      { text: 'Z-Image 不支持编译，请保持关闭。', families: ['z_image'] },
+      { text: 'MOSS-Image 支持块级编译，Inductor 模式请选 default。PP v0 下请关闭编译。', families: ['moss_image'] },
     ],
     relatedKeys: ['compile_dynamic_seq', 'compile_block_scope', 'compile_inductor_mode', 'adaptive_precision'],
   },
@@ -17,7 +18,8 @@ export const FIELD_HELP_RUNTIME_ZH = {
     summary: '把编译图的序列维度标为动态，避免多分桶分辨率每次切桶都重新编译。',
     recommendation: '开启多分桶训练 Anima 或 Qwen 2.1 时建议开启；Krea-2 会自动强制关闭。',
     constraints: [
-      { text: '仅 Anima 与 Qwen-Image 2.1 使用；Krea-2 用固定双图会自动关掉，Z-Image / MOSS 不支持编译。', families: ['krea2_raw', 'z_image', 'moss_image'] },
+      { text: 'Krea-2 用固定双图会自动关掉，Z-Image 不支持编译。', families: ['krea2_raw', 'z_image'] },
+      { text: 'MOSS-Image 开启 torch_compile 后可用动态序列编译，分带编译 compile_seq_bands 需保持关闭。', families: ['moss_image'] },
     ],
     relatedKeys: ['torch_compile', 'compile_seq_bands'],
   },
@@ -113,7 +115,7 @@ export const FIELD_HELP_RUNTIME_ZH = {
     ],
     constraints: [
       { text: 'Qwen-Image 2.1（文生图/编辑）的 masked_loss 属于 C1（未验证）。预检在 warn（默认）或 allow 下仅告警，在 strict 下拦截。按区域加权需要有效蒙版，未提供蒙版时按整图取平均。', families: ['qwen_image_2_1'] },
-      { text: 'MOSS-Image 目前不支持 masked_loss。', families: ['moss_image'] },
+      { text: 'MOSS-Image 支持按蒙版加权。请为训练图片提供有效蒙版，并保持 inverted_mask_prior_weight=0。PP v0 下请关闭 masked_loss。', families: ['moss_image'] },
     ],
   },
   mixed_precision: {

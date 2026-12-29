@@ -176,7 +176,8 @@ export const FIELD_HELP_PLAN_ZH = {
       '丢弃的是整条标注文本，keep_tokens 和分隔符无法保护其中的触发词；比例过高会削弱提示词响应能力。',
     ],
     constraints: [
-      { text: 'Z-Image、Qwen-Image 2.1 与 MOSS-Image 目前要求主配置和所有子集均保持 0。', families: ['z_image', 'qwen_image_2_1', 'moss_image'] },
+      { text: 'Z-Image 与 Qwen-Image 2.1 要求主配置和所有子集均保持 0。', families: ['z_image', 'qwen_image_2_1'] },
+      { text: 'MOSS-Image 的 caption_dropout_rate > 0 时，需先用 preprocess_te_cache --write_uncond_cache 生成空提示词缓存，或用 --moss_uncond_cache_path 指定已有缓存。PP v0 下请设为 0。', families: ['moss_image'] },
     ],
     relatedKeys: ['keep_tokens', 'model_family'],
   },
@@ -251,7 +252,9 @@ export const FIELD_HELP_PLAN_ZH = {
       { value: 'pseudo_huber', when: '平滑近似 L1 的鲁棒损失。' },
     ],
     cautions: ['使用 huber 或 smooth_l1 时，将 huber_schedule 设为 constant 或 exponential。'],
-    constraints: [{ text: '当前只支持 l2。', families: ['moss_image'] }],
+    constraints: [
+      { text: 'MOSS-Image 可选 l2、huber 或 smooth_l1。PP v0 仅支持 l2。', families: ['moss_image'] },
+    ],
     relatedKeys: ['huber_schedule', 'weighting_scheme'],
   },
   huber_schedule: {
@@ -295,11 +298,14 @@ export const FIELD_HELP_PLAN_ZH = {
       { value: 'sigmoid', when: '重点覆盖中间结构到细节的过渡阶段（Anima / Krea-2 默认）。' },
       { value: 'uniform', when: '全时间段均匀采样（Z-Image / Qwen 2.1 / MOSS 默认）。' },
       { value: 'shift', when: '按偏移分布偏向特定噪声段。' },
+      { value: 'logit_normal', when: '使用 MOSS-Image 的 Logit 正态分布采样时间步。' },
+      { value: 'clean_end', when: '调节 MOSS-Image 低噪声端的采样占比，可用 clean_end_share 指定目标比例（0–1）。' },
       { value: 'flux_shift', when: '使用 Flux 风格动态分辨率偏移分布。' },
       { value: 'sigma', when: '使用基于 sigma 的传统采样路径。' },
     ],
     constraints: [
-      { text: 'MOSS-Image 目前要求保持 uniform；Qwen 2.1 与 Z-Image 偏离 uniform 属于未验证/忽略项。', families: ['moss_image', 'qwen_image_2_1', 'z_image'] },
+      { text: 'MOSS-Image 支持 uniform、shift、logit_normal 和 clean_end。仅 clean_end 可设置 clean_end_share。PP v0 仅支持 uniform。', families: ['moss_image'] },
+      { text: 'Qwen 2.1 与 Z-Image 偏离 uniform 属于未验证/忽略项。', families: ['qwen_image_2_1', 'z_image'] },
     ],
     relatedKeys: ['sigmoid_scale', 'sigmoid_bias', 'discrete_flow_shift'],
   },
@@ -342,7 +348,8 @@ export const FIELD_HELP_PLAN_ZH = {
       '修改加权方案后 Loss 的绝对数值量级会变，不能直接对比改前后的 Loss 高低。',
     ],
     constraints: [
-      { text: 'MOSS-Image 仅支持 none；Z-Image / Qwen 2.1 非 none 会有告警。', families: ['moss_image', 'z_image', 'qwen_image_2_1'] },
+      { text: 'MOSS-Image 可选 none、sigma_sqrt、cosmap、min_snr 或 p2。PP v0 仅支持 none。', families: ['moss_image'] },
+      { text: 'Z-Image / Qwen 2.1 非 none 会有告警。', families: ['z_image', 'qwen_image_2_1'] },
     ],
     relatedKeys: ['min_snr_gamma', 'p2_gamma', 'p2_k'],
   },
@@ -451,16 +458,16 @@ export const FIELD_HELP_PLAN_ZH = {
   discrete_flow_shift: {
     version: 2,
     summary: 'Flow 模型噪声调度的偏移系数（shift），影响时间步映射与采样分布。',
-    recommendation: '按模型族标准填：Anima / MOSS 填 1.0；Z-Image 填 6.0；Qwen 2.1 会根据序列长度自动计算无需硬改。',
+    recommendation: 'Anima / MOSS 默认 1.0，Z-Image 默认 6.0。Qwen 2.1 会根据序列长度自动计算。',
     examples: [
-      { value: '1.0', label: 'Anima / MOSS 默认与标准配置值' },
+      { value: '1.0', label: 'Anima / MOSS 默认值，无偏移' },
       { value: '6.0', label: 'Z-Image 官方配方默认 shift' },
     ],
     cautions: [
       '训练配置里的该值是全局默认值，在预览提示词里单条写的 --fs 会覆盖训练预览时的对应条目。',
     ],
     constraints: [
-      { text: 'MOSS-Image 训练当前固定使用 uniform 1000-step flow 网格，要求 discrete_flow_shift=1。', families: ['moss_image'] },
+      { text: 'MOSS-Image 仅在 timestep_sampling=shift 时可改为其他有限正数。切换到其他采样模式或开启 PP v0 前，请先恢复为 1。', families: ['moss_image'] },
     ],
     relatedKeys: ['timestep_sampling', 'sample_prompts', 'model_family'],
   },

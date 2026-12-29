@@ -49,7 +49,7 @@ export const FIELD_HELP_RESOURCES_ZH = {
       '与 selective_checkpoint（非 off）互斥，不能同时开启。',
     ],
     constraints: [
-      { text: 'MOSS-Image 目前要求始终开启；Qwen 2.1 在 blocks_to_swap > 0 时要求开启。', families: ['moss_image', 'qwen_image_2_1'] },
+      { text: 'MOSS-Image 与 Qwen 2.1 在 blocks_to_swap > 0 时要求开启完整梯度重算。', families: ['moss_image', 'qwen_image_2_1'] },
     ],
     relatedKeys: ['selective_checkpoint', 'cpu_offload_checkpointing', 'unsloth_offload_checkpointing'],
   },
@@ -85,7 +85,8 @@ export const FIELD_HELP_RESOURCES_ZH = {
       '要求单进程普通 LoRA、完整磁盘缓存、BF16 或 NF4 底模与 BF16 传输。校准进程使用 workers=0，选出的块数仅覆盖本次运行的手动值。',
     ],
     constraints: [
-      { text: 'Qwen-Image 2.1 与 MOSS-Image 暂不支持 AUTO 块交换。', families: ['qwen_image_2_1', 'moss_image'] },
+      { text: 'MOSS-Image 支持单进程启动校准（startup）。请选择 BF16 底模和 BF16 传输，并开启完整梯度重算。PP v0 下请关闭 AUTO。', families: ['moss_image'] },
+      { text: 'Qwen-Image 2.1 暂不支持 AUTO 块交换。', families: ['qwen_image_2_1'] },
     ],
     relatedKeys: ['auto_block_swap_mode', 'auto_block_swap_preference', 'blocks_to_swap'],
   },
@@ -196,7 +197,7 @@ export const FIELD_HELP_RESOURCES_ZH = {
     ],
     constraints: [
       { text: '各族上限：Anima 26（40块版 38）、Krea-2 26、Z-Image 28、Qwen 2.1 30、MOSS 40。', families: ['anima', 'krea2_raw', 'z_image', 'qwen_image_2_1', 'moss_image'] },
-      { text: 'Qwen 2.1 开启 blocks_to_swap > 0 时须同时开启 gradient_checkpointing。', families: ['qwen_image_2_1'] },
+      { text: 'Qwen 2.1 与 MOSS-Image 在 blocks_to_swap > 0 时须同时开启 gradient_checkpointing。', families: ['qwen_image_2_1', 'moss_image'] },
     ],
     relatedKeys: ['auto_block_swap', 'block_swap_transfer_dtype', 'block_swap_disk_slab_dir', 'block_swap_profile_jsonl'],
   },
@@ -209,6 +210,7 @@ export const FIELD_HELP_RESOURCES_ZH = {
     ],
     constraints: [
       { text: '已接入：anima、krea2_raw、moss_image；z_image 与 qwen_image_2_1 暂不支持。', families: ['z_image', 'qwen_image_2_1'] },
+      { text: 'MOSS-Image PP v0 要求 timestep_sampling=uniform、discrete_flow_shift=1、loss_type=l2、weighting_scheme=none。请关闭遮罩损失、整条 caption 丢弃、AUTO 块交换与选择性重算。', families: ['moss_image'] },
     ],
     relatedKeys: ['pipeline_parallel_stages', 'pipeline_parallel_microbatches', 'pipeline_parallel_blocks_to_swap', 'pipeline_parallel_schedule', 'pipeline_parallel_split'],
   },
@@ -452,7 +454,7 @@ export const FIELD_HELP_RESOURCES_ZH = {
     relatedKeys: ['torch_compile', 'blocks_to_swap', 'moss_triton_fusion', 'jetfire_fused_nonlinear'],
   },
   moss_compute_profile: {
-    version: 1,
+    version: 2,
     summary: 'MOSS-Image 计算与融合档位预设（默认 Jetfire + SR + 融合 / 纯净 Jetfire / BF16 / 自定义）。',
     recommendation: '日常训练默认选 jetfire_fused_sr，兼顾速度、显存与保真度；需要未融合或 BF16 对照时切换至 jetfire_pure 或 bf16。',
     options: [
@@ -463,6 +465,7 @@ export const FIELD_HELP_RESOURCES_ZH = {
     ],
     constraints: [
       { text: '仅用于 MOSS-Image（model_family=moss_image）；其他模型族报错拦截。', families: ['moss_image'] },
+      { text: '使用 AUTO 块交换时请选择 bf16 档位，并将块交换传输精度设为 bf16。', families: ['moss_image'] },
       '流水线并行（pipeline_parallel=true）固定走非量化路径，不使用该档位预设。',
     ],
     relatedKeys: ['base_compute', 'jetfire_stochastic_rounding', 'jetfire_fused_nonlinear', 'moss_triton_fusion'],
@@ -687,7 +690,7 @@ export const FIELD_HELP_RESOURCES_ZH = {
     recommendation: '显存够关闭全重算，显存紧先开 full gradient_checkpointing；Anima 显存差一点不想全开重算时可试 adapter_aware 或 mlp_only。',
     options: [
       { value: 'off', when: '关闭选择性重算（默认；使用 gradient_checkpointing 开关控制）。' },
-      { value: 'every_other', when: '每隔 1 个块做一次完整重算（Krea-2 唯一支持的选择性模式）。' },
+      { value: 'every_other', when: '每隔一个块做一次完整重算，减少反向传播时的计算量。' },
       { value: 'adapter_aware', when: '缓存较小的 adapter 中间态、重算底模大激活（Anima 推荐）。' },
       { value: 'split_attention', when: 'Anima 全层重算时缓存自注意力结果。需关闭编译和换块，使用 torch 或 mem_efficient 的融合 SDPA，未命中会报错。' },
       { value: 'mlp_only', when: '仅重算 MLP 层激活。' },
@@ -700,18 +703,22 @@ export const FIELD_HELP_RESOURCES_ZH = {
       '与完整 gradient_checkpointing 互斥；选择非 off 前需关闭 gradient_checkpointing。',
     ],
     constraints: [
-      { text: 'Krea-2 仅支持 off 与 every_other；Z-Image、Qwen 2.1 与 MOSS 均仅支持 off。', families: ['krea2_raw', 'z_image', 'qwen_image_2_1', 'moss_image'] },
+      { text: 'MOSS-Image 可选 off 或 every_other。后者较完整重算实测提速约 11%，但显存占用大幅增加，20 GiB 卡上约占 18.7 GiB，推荐 32 GiB 及以上显卡。开启块交换或 PP v0 时请选择 off。', families: ['moss_image'] },
+      { text: 'Krea-2 仅支持 off 与 every_other。Z-Image 与 Qwen 2.1 仅支持 off。', families: ['krea2_raw', 'z_image', 'qwen_image_2_1'] },
     ],
     relatedKeys: ['selective_checkpoint_blocks', 'gradient_checkpointing', 'peak_probe_jsonl'],
   },
   selective_checkpoint_blocks: {
     version: 2,
-    summary: '指定要启用 peak_blocks_* 重算的块编号列表或范围；留空默认选最后 3 块。',
-    recommendation: '一般留空或 auto；用峰值探针找出具体显存峰值块后，再填范围如 24-27。',
+    summary: '仅在 peak_blocks_* 模式下指定重算块编号或范围，留空默认选最后 3 块。',
+    recommendation: '使用峰值重算时可留空或填 auto，也可用峰值探针定位后填写范围，如 24-27。',
     examples: [
       { value: '留空 / auto', label: '自动选最后三个块（默认）' },
       { value: '24,25,26', label: '指定离散编号块启用峰值重算' },
       { value: '22-27', label: '使用区间写法指定连续块' },
+    ],
+    constraints: [
+      { text: 'MOSS-Image 不支持显式块编号，请留空。every_other 自动重算索引为 0、2、4 等的联合块。', families: ['moss_image'] },
     ],
     relatedKeys: ['selective_checkpoint', 'peak_probe_jsonl'],
   },

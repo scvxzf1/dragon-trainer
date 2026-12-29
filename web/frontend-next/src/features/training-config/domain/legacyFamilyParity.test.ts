@@ -3,6 +3,7 @@ import { availableFieldOptions, fieldAvailability, fieldsForConfig } from "../fi
 import { memoryPresets } from "../memoryOptimization";
 import { configFieldAvailability } from "../domain/config-field-availability.js";
 import { configFieldDisclosure } from "../domain/config-field-disclosure-rules.js";
+import { FIELD_HELP_ZH } from "./field-help.js";
 import { FIELD_OPTION_LABELS, FIELD_OPTIONS } from "../domain/labels-options.js";
 import {
   configureModelFamilyCapabilities, FALLBACK_MODEL_FAMILIES, modelFamilyCacheConstraints,
@@ -176,25 +177,27 @@ describe("catalog-driven training fields", () => {
     }
   });
 
-  it("releases legacy locks only when the catalog declares more choices", () => {
+  it("respects both expanded and restricted MOSS and Krea-2 catalogs", () => {
     try {
       const moss = { model_family: "moss_image", torch_compile: false, auto_block_swap: false, selective_checkpoint: "off" };
       const krea = { model_family: "krea2_raw", torch_compile: true, compile_inductor_mode: "default", v100_flash_stability: "off" };
-      const fixed = ["auto_block_swap", "selective_checkpoint"];
-      expect(fieldAvailability("torch_compile", moss, "lora")).toMatchObject({ enabled: true });
-      for (const key of fixed) {
-        expect(fieldAvailability(key, moss, "lora"), key).toMatchObject({ enabled: false, code: "moss-fixed-contract" });
-      }
+      const keys = ["torch_compile", "auto_block_swap", "selective_checkpoint"];
+      for (const key of keys) expect(fieldAvailability(key, moss, "lora").enabled, key).toBe(true);
+      expect(availableFieldOptions(field("selective_checkpoint"), moss.model_family)).toEqual(["off", "every_other"]);
       configureModelFamilyCapabilities([
         { name: moss.model_family, ui_constraints: {
-          torch_compile: false, supports_adaptive_swap_capacity: true, selective_checkpoint_modes: ["off", "every_other"],
+          torch_compile: false, supports_adaptive_swap_capacity: false, selective_checkpoint_modes: ["off"],
         } },
         { name: krea.model_family, ui_constraints: {
           compile_inductor_modes: ["default", "reduce-overhead"], supports_v100_flash_stability: true,
         } },
       ]);
-      expect(fieldAvailability("torch_compile", moss, "lora")).toMatchObject({ enabled: false });
-      for (const key of fixed) expect(fieldAvailability(key, moss, "lora").enabled, key).toBe(true);
+      const conflicts = { ...moss, torch_compile: true, auto_block_swap: true, selective_checkpoint: "every_other" };
+      for (const key of keys) {
+        expect(fieldAvailability(key, moss, "lora"), key).toMatchObject({ enabled: false, code: "moss-fixed-contract" });
+        expect(fieldAvailability(key, conflicts, "lora").enabled, key).toBe(true);
+      }
+      expect(availableFieldOptions(field("selective_checkpoint"), moss.model_family)).toEqual(["off"]);
       for (const key of ["compile_inductor_mode", "v100_flash_stability"]) {
         expect(fieldAvailability(key, krea, "lora").enabled, key).toBe(true);
       }
@@ -203,30 +206,153 @@ describe("catalog-driven training fields", () => {
     }
   });
 
-  it("aligns MOSS caption_dropout_rate and discrete_flow_shift locks with accurate reasons", () => {
+  it("unlocks MOSS training controls without relaxing its cache, encoder or compile requirements", () => {
     const moss = {
       model_family: "moss_image",
       use_vae_cache: true,
       use_text_cache: true,
-      masked_loss: false,
-      caption_dropout_rate: 0,
-      discrete_flow_shift: 1,
+      network_train_unet_only: true,
+      weighted_captions: false,
+      cache_llm_adapter_outputs: false,
       torch_compile: true,
       compile_seq_bands: false,
     };
-    for (const key of ["use_vae_cache", "use_text_cache", "masked_loss", "caption_dropout_rate", "discrete_flow_shift", "compile_seq_bands"]) {
-      const result = fieldAvailability(key, moss, "lora");
+    for (const key of ["use_vae_cache", "use_text_cache", "network_train_unet_only", "weighted_captions",
+      "cache_llm_adapter_outputs", "compile_seq_bands"] as const) {
+      // weighted_captions is audit-only in the form. Check the underlying family lock as well.
+      expect(fieldAvailability(key, moss, "lora").enabled, key).toBe(false);
+      const result = configFieldAvailability(key, { values: moss });
       expect(result, key).toMatchObject({ enabled: false, code: "moss-fixed-contract" });
       expect(result.reason, key).not.toContain("首版");
+      expect(configFieldAvailability(key, { values: { ...moss, [key]: !moss[key] } }).enabled, key).toBe(true);
     }
-    expect(fieldAvailability("caption_dropout_rate", { ...moss, caption_dropout_rate: 0.05 }, "lora"))
-      .toMatchObject({ enabled: true, code: null });
-    expect(fieldAvailability("discrete_flow_shift", { ...moss, discrete_flow_shift: 3 }, "lora"))
-      .toMatchObject({ enabled: true, code: null });
-    expect(fieldAvailability("caption_dropout_rate", { model_family: "anima", caption_dropout_rate: 0 }, "lora"))
-      .toMatchObject({ enabled: true, code: null });
-    expect(fieldAvailability("discrete_flow_shift", { model_family: "anima", discrete_flow_shift: 1 }, "lora"))
-      .toMatchObject({ enabled: true, code: null });
+    for (const values of [
+      { masked_loss: false, caption_dropout_rate: 0, discrete_flow_shift: 1, auto_block_swap: false, selective_checkpoint: "off" },
+      { masked_loss: true, caption_dropout_rate: 0.1, discrete_flow_shift: 3, timestep_sampling: "shift", auto_block_swap: true },
+      { selective_checkpoint: "every_other", gradient_checkpointing: false, blocks_to_swap: 0 },
+    ]) {
+      for (const key of Object.keys(values)) {
+        expect(fieldAvailability(key, { ...moss, ...values }, "lora"), key)
+          .toEqual({ visible: true, enabled: true, code: null, reason: "" });
+      }
+    }
+    expect(fieldAvailability("auto_block_swap_mode", { ...moss, auto_block_swap: true }, "lora"))
+      .toMatchObject({ enabled: false, code: "dynamic-swap-family" });
+  });
+
+  it.each(["off", "every_other"])("keeps explicit MOSS blocks empty in %s and permits clearing imports", (selective_checkpoint) => {
+    const key = "selective_checkpoint_blocks";
+    const values = { model_family: "moss", selective_checkpoint };
+    expect(fieldAvailability(key, values, "lora")).toMatchObject({
+      enabled: false, code: "moss-fixed-contract", reason: expect.stringContaining("留空"),
+    });
+    expect(fieldAvailability(key, { ...values, [key]: "0,2" }, "lora"))
+      .toMatchObject({ enabled: true, reason: expect.stringContaining("留空") });
+  });
+
+  it.each([
+    ["loss_type", ["l2", "huber", "smooth_l1"], ["l1", "pseudo_huber"], "l2"],
+    ["timestep_sampling", ["uniform", "shift", "logit_normal", "clean_end"], ["sigma", "sigmoid", "flux_shift"], "uniform"],
+    ["weighting_scheme", ["none", "sigma_sqrt", "cosmap", "min_snr", "p2"], ["uniform", "logit_normal", "mode"], "none"],
+  ] as const)("filters MOSS %s choices in ordinary training and PP v0", (key, allowed, rejected, ppValue) => {
+    const family = "moss_image";
+    const pp = { pipeline_parallel: "true" };
+    for (const option of allowed) {
+      expect(modelFamilyOptionSupported(key, family, option), option).toBe(true);
+      expect(modelFamilyOptionSupported(key, "moss", option, { pipelineParallel: true }), option)
+        .toBe(option === ppValue);
+    }
+    for (const option of rejected) {
+      expect(modelFamilyOptionSupported(key, family, option), option).toBe(false);
+    }
+    expect(availableFieldOptions(field(key), family, { pipeline_parallel: false })?.sort()).toEqual([...allowed].sort());
+    expect(availableFieldOptions(field(key), family, pp)).toEqual([ppValue]);
+  });
+
+  it("locks compatible MOSS PP v0 values and explains how to repair imported conflicts", () => {
+    const values = { model_family: "moss_image", pipeline_parallel: "true" };
+    for (const [key, required, conflict] of [
+      ["masked_loss", false, true], ["caption_dropout_rate", "0", 0.05], ["discrete_flow_shift", "1", 3],
+      ["discrete_flow_shift", 1, true], ["caption_dropout_rate", 0, false],
+      ["timestep_sampling", "uniform", "clean_end"], ["loss_type", "l2", "huber"], ["weighting_scheme", "none", "p2"],
+      ["auto_block_swap", false, true], ["selective_checkpoint", "off", "every_other"],
+      ["blocks_to_swap", 0, 4], ["torch_compile", false, true],
+    ] as const) {
+      const locked = fieldAvailability(key, { ...values, [key]: required }, "lora");
+      expect(locked, key).toMatchObject({ enabled: false, code: "moss-pipeline-parallel" });
+      expect(locked.reason, key).toContain("PP v0");
+      expect(locked.reason, key).toContain(`${key}=${required}`);
+      const imported = Object.freeze({ ...values, [key]: conflict });
+      expect(fieldAvailability(key, imported, "lora"), key).toMatchObject({
+        enabled: true, code: locked.code, reason: expect.stringContaining(locked.reason),
+      });
+    }
+    expect(configFieldAvailability("masked_loss", { modelFamily: "moss", pipelineParallel: true }).enabled).toBe(false);
+  });
+
+  it("keeps a stale MOSS shift correctable when the sampling mode changes", () => {
+    const values = { model_family: "moss_image", timestep_sampling: "logit_normal", discrete_flow_shift: 3 };
+    expect(fieldAvailability("discrete_flow_shift", { ...values, discrete_flow_shift: true }, "lora"))
+      .toMatchObject({ enabled: true, code: "moss-flow-shift" });
+    for (const key of ["discrete_flow_shift", "timestep_sampling"]) {
+      expect(fieldAvailability(key, values, "lora")).toMatchObject({
+        enabled: true, code: "moss-flow-shift", reason: expect.stringContaining("timestep_sampling=shift"),
+      });
+      expect(fieldAvailability(key, { ...values, discrete_flow_shift: 1 }, "lora").code).toBeNull();
+    }
+  });
+
+  it("persists MOSS loss and sampling edits without changing unrelated draft fields", () => {
+    const source = {
+      model_family: "moss_image", masked_loss: false, caption_dropout_rate: 0, timestep_sampling: "uniform",
+      discrete_flow_shift: 1, weighting_scheme: "none", loss_type: "l2",
+    };
+    const fields = fieldsForConfig(source);
+    const baseline = draftFromMerged(source, fields);
+    const edits = {
+      masked_loss: true, caption_dropout_rate: 0.1, timestep_sampling: "shift",
+      discrete_flow_shift: 2, weighting_scheme: "min_snr", loss_type: "huber",
+    };
+    expect(trainingPatchValues({ ...baseline, ...edits }, baseline, fields, source)).toEqual(edits);
+  });
+
+  it.each([
+    ["anima", true, true], ["krea2_raw", true, true], ["z_image", true, false], ["qwen_image_2_1", false, false],
+  ] as const)("preserves %s controls outside the MOSS contract", (model_family, autoSwap, selective) => {
+    const values = { model_family, auto_block_swap: false, selective_checkpoint: "off" };
+    expect(fieldAvailability("auto_block_swap", values, "lora").enabled).toBe(autoSwap);
+    expect(fieldAvailability("selective_checkpoint", values, "lora").enabled).toBe(selective);
+    expect(availableFieldOptions(field("timestep_sampling"), model_family))
+      .toEqual(["sigma", "uniform", "sigmoid", "shift", "flux_shift"]);
+    for (const key of ["masked_loss", "caption_dropout_rate", "discrete_flow_shift", "timestep_sampling"]) {
+      expect(fieldAvailability(key, { ...values, pipeline_parallel: true }, "lora"), key)
+        .toMatchObject({ enabled: true, code: null });
+    }
+    if (selective) {
+      const mode = model_family === "anima" ? "peak_blocks_mlp" : "every_other";
+      expect(fieldAvailability("selective_checkpoint_blocks", { model_family, selective_checkpoint: mode }, "lora").enabled)
+        .toBe(true);
+    }
+  });
+
+  it("documents MOSS cache, sampling, checkpoint and PP requirements without obsolete locks", () => {
+    const constraints = (key: string) => (FIELD_HELP_ZH[key].constraints ?? []).flatMap((entry) =>
+      typeof entry === "string" || !entry.families?.includes("moss_image") ? [] : [entry.text]).join(" ");
+    expect(constraints("caption_dropout_rate")).toMatch(/--write_uncond_cache.*--moss_uncond_cache_path/);
+    expect(constraints("timestep_sampling")).toMatch(/uniform.*shift.*logit_normal.*clean_end/);
+    expect(field("timestep_sampling").optionLabels).toMatchObject({
+      logit_normal: expect.stringContaining("正态"), clean_end: expect.stringContaining("低噪声"),
+    });
+    expect(constraints("discrete_flow_shift")).toContain("timestep_sampling=shift");
+    expect(constraints("selective_checkpoint")).toMatch(/every_other.*11%.*18\.7 GiB.*32 GiB/);
+    expect(constraints("auto_block_swap")).toContain("startup");
+    expect(constraints("pipeline_parallel")).toMatch(/PP v0.*uniform.*shift=1.*l2.*none/);
+    for (const key of ["masked_loss", "caption_dropout_rate", "discrete_flow_shift", "timestep_sampling",
+      "loss_type", "weighting_scheme", "selective_checkpoint", "auto_block_swap"]) {
+      expect(constraints(key), key).toContain("PP v0");
+      expect(constraints(key), key).not.toMatch(/首版|目前不支持 masked_loss|固定使用 uniform|要求保持 uniform|当前只支持 l2/);
+      expect(constraints(key), key).not.toMatch(/MOSS.*仅支持 none；|均仅支持 off|暂不支持 AUTO|所有子集均保持 0/);
+    }
   });
 
   it("uses declared compile flags before legacy reasons and keeps imported conflicts editable", () => {

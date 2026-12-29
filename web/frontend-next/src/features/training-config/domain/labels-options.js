@@ -480,7 +480,7 @@ export const FIELD_OPTIONS = {
     sample_sampler: ['euler', 'er_sde', 'lcm'],
     save_model_as: ['ckpt', 'pt', 'safetensors'],
     save_precision: ['bf16', 'fp16', 'float'],
-    timestep_sampling: ['sigma', 'uniform', 'sigmoid', 'shift', 'flux_shift'],
+    timestep_sampling: ['sigma', 'uniform', 'sigmoid', 'shift', 'flux_shift', 'logit_normal', 'clean_end'],
     weighting_scheme: ['uniform', 'none', 'min_snr', 'p2', 'sigma_sqrt', 'cosmap', 'logit_normal', 'mode'],
     use_moe_style: ['false', 'shared_A', 'independent_A'],
     vae_chunk_size: [16, 32, 64, 128],
@@ -573,6 +573,10 @@ export const FIELD_OPTION_LABELS = {
         attn_mlp: '注意力 + MLP/FFN（默认）',
         attn: '仅注意力（低显存）',
         all: '全部块内线性层（含调制/门控）',
+    },
+    timestep_sampling: {
+        logit_normal: 'Logit 正态采样',
+        clean_end: '低噪声端采样',
     },
     weighting_scheme: {
         none: '无额外加权 (none)',
