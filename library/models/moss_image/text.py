@@ -6,6 +6,7 @@ import torch
 
 from library.strategies.text import TextEncodingStrategy, TokenizeStrategy
 from .cache_policy import MOSS_HIDDEN_SIZE, MOSS_MAX_LENGTH, is_comfy_w4a8, resolve_tokenizer_path
+from .caption_dropout import apply_moss_caption_dropout_inplace
 
 logger = logging.getLogger(__name__)
 
@@ -98,6 +99,12 @@ class MossImageTextEncodingStrategy(TextEncodingStrategy):
     def encode_tokens_with_weights(self, *args, **kwargs):
         raise ValueError("MOSS weighted captions are unsupported")
 
-    def apply_caption_dropout_inplace(self, caption_dropout_rates, **kwargs):
-        if torch.as_tensor(caption_dropout_rates).ne(0).any():
-            raise ValueError("MOSS caption dropout is unsupported; set caption_dropout_rate=0")
+    def apply_caption_dropout_inplace(
+        self, caption_dropout_rates, *, uncond_embeds=None, text_encoder_outputs=None,
+        generator=None, **kwargs,
+    ):
+        """Use the returned (hiddens, mask) pair, which may have a longer sequence."""
+        return apply_moss_caption_dropout_inplace(
+            caption_dropout_rates, uncond_embeds=uncond_embeds,
+            text_encoder_outputs=text_encoder_outputs, generator=generator,
+        )

@@ -54,9 +54,9 @@ def check_moss_training_contract(out, config, *, energy_eq_enabled=False):  # gu
         ("attn_mode", "torch", set(moss_spec.attention.accepted_modes)),
         ("selective_checkpoint", "off", set(moss_spec.quantization.selective_checkpoint_modes)),
         ("adaptive_precision", "off", {"off"}),
-        ("timestep_sampling", "uniform", {"uniform"}),
-        ("weighting_scheme", "none", {"none"}),
-        ("loss_type", "l2", {"l2"}),
+        ("timestep_sampling", "uniform", {"uniform", "shift", "logit_normal", "clean_end"}),
+        ("weighting_scheme", "none", {"none", "sigma_sqrt", "cosmap", "min_snr", "p2"}),
+        ("loss_type", "l2", {"l2", "huber", "smooth_l1"}),
         ("sampler", "default", {"default"}),
         ("sample_sampler", "euler", {"euler"}),
         ("block_swap_transfer_dtype", "bf16", set(moss_spec.quantization.block_swap_transfer_dtypes)),
@@ -108,12 +108,11 @@ def check_moss_training_contract(out, config, *, energy_eq_enabled=False):  # gu
     for key in (
         "compile_seq_bands",
         "activation_offload", "cpu_offload_checkpointing", "unsloth_offload_checkpointing",
-        "auto_block_swap",
         "network_train_text_encoder_only", "train_llm_adapter", "weighted_captions",
         "cache_llm_adapter_outputs", "xformers", "mem_eff_attn",
         "use_ip_adapter", "use_easycontrol", "use_byg", "use_glora",
         "use_vera", "use_ortho", "use_chimera_hydra", "use_timestep_mask", "add_reft",
-        "use_moe_style", "route_per_layer", "dora_wd", "train_adaln", "masked_loss",
+        "use_moe_style", "route_per_layer", "dora_wd", "train_adaln",
         "scale_v_pred_loss_like_noise_pred", "v_pred_like_loss", "debiased_estimation_loss",
         "blank_prompt_preservation", "adaptive_personalization_observe",
         "adaptive_personalization_loss_weighting", "adaptive_personalization_affine",
@@ -140,11 +139,13 @@ def check_moss_training_contract(out, config, *, energy_eq_enabled=False):  # gu
         reject(key, _number(_get(config, key)) != 0, f"does not support {key}; set it to 0.")
     weighting_scheme = str(_get(config, "weighting_scheme", "none") or "none").strip().lower()
     if weighting_scheme == "min_snr":
-        reject("min_snr_gamma", _number(_get(config, "min_snr_gamma")) != 0,
-               "does not support min_snr_gamma; set it to 0.")
+        min_snr_gamma = _number(_get(config, "min_snr_gamma"), 5.0)
+        reject("min_snr_gamma", not (math.isfinite(min_snr_gamma) and min_snr_gamma > 0),
+               "requires a finite positive min_snr_gamma when weighting_scheme=min_snr.")
     if weighting_scheme == "p2":
-        reject("p2_gamma", _number(_get(config, "p2_gamma")) != 0,
-               "does not support p2_gamma; set it to 0.")
+        p2_gamma = _number(_get(config, "p2_gamma"), 1.0)
+        reject("p2_gamma", not (math.isfinite(p2_gamma) and p2_gamma >= 0),
+               "requires a finite nonnegative p2_gamma when weighting_scheme=p2.")
     raw_step_expert_k = _get(config, "step_expert_K")
     if raw_step_expert_k in (None, ""):
         invalid_step_expert_k = False
@@ -170,8 +171,18 @@ def check_moss_training_contract(out, config, *, energy_eq_enabled=False):  # gu
     t_max = 1.0 if raw_t_max in (None, "") else _number(raw_t_max)
     reject("t_min/t_max", not (0 <= t_min <= t_max <= 1),
            "requires 0 <= t_min <= t_max <= 1.")
-    reject("discrete_flow_shift", _number(_get(config, "discrete_flow_shift"), 1) != 1,
-           "uses a uniform 1000-step flow grid with discrete_flow_shift=1.")
+    ts_mode = str(_get(config, "timestep_sampling", "uniform") or "uniform").strip().lower()
+    raw_shift = _get(config, "discrete_flow_shift", 1.0)
+    flow_shift = 1.0 if raw_shift in (None, "") else _number(raw_shift, float("nan"))
+    reject("discrete_flow_shift", not (math.isfinite(flow_shift) and flow_shift > 0),
+           "requires a finite positive discrete_flow_shift.")
+    reject("discrete_flow_shift", ts_mode != "shift" and flow_shift != 1.0,
+           'requires timestep_sampling="shift" when discrete_flow_shift != 1.')
+    raw_clean_end = _get(config, "clean_end_share")
+    if raw_clean_end not in (None, ""):
+        clean_end = _number(raw_clean_end, float("nan"))
+        reject("clean_end_share", ts_mode != "clean_end" or not (0.0 <= clean_end <= 1.0),
+               'requires timestep_sampling="clean_end" and 0 <= clean_end_share <= 1.')
     length = _number(_get(config, "max_token_length"), 4096)
     reject("max_token_length", not (1 <= length <= 4096 and length.is_integer()),
            "requires an integer max_token_length between 1 and 4096.")
@@ -182,9 +193,13 @@ def check_moss_training_contract(out, config, *, energy_eq_enabled=False):  # gu
     reject("gradient_checkpointing", swap > 0 and not _enabled(_get(config, "gradient_checkpointing", False)),
            "requires gradient_checkpointing=true when blocks_to_swap is enabled.")
     rows = list(_dataset_rows(config))
-    for key in ("caption_dropout_rate", "caption_dropout_every_n_epochs"):
-        reject(key, _number(_get(config, key)) != 0 or
-               any(_number(row.get(key)) != 0 for row in rows), f"requires {key}=0 at every dataset level.")
+    caption_dropouts = [_number(_get(config, "caption_dropout_rate"))]
+    caption_dropouts.extend(_number(row.get("caption_dropout_rate")) for row in rows)
+    reject("caption_dropout_rate", any(not (0 <= rate <= 1) for rate in caption_dropouts),
+           "requires caption_dropout_rate between 0 and 1 at every dataset level.")
+    reject("caption_dropout_every_n_epochs", _number(_get(config, "caption_dropout_every_n_epochs")) != 0 or
+           any(_number(row.get("caption_dropout_every_n_epochs")) != 0 for row in rows),
+           "requires caption_dropout_every_n_epochs=0 at every dataset level.")
     tag_dropouts = [_number(_get(config, "caption_tag_dropout_rate"))]
     tag_dropouts.extend(_number(row.get("caption_tag_dropout_rate")) for row in rows)
     reject("caption_tag_dropout_rate", any(not 0 <= rate <= 1 for rate in tag_dropouts),

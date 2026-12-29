@@ -394,8 +394,20 @@ def add_anima_training_arguments(parser: argparse.ArgumentParser):
         "--timestep_sampling",
         type=str,
         default="sigmoid",
-        choices=["sigma", "uniform", "sigmoid", "shift", "flux_shift"],
+        choices=["sigma", "uniform", "sigmoid", "shift", "flux_shift", "logit_normal", "clean_end"],
         help="Timestep sampling method (default: sigmoid (logit normal))",
+    )
+    parser.add_argument(
+        "--clean_end_share",
+        type=float,
+        default=None,
+        help="Optional pre-uniform P(sigma<=0.5) target for MOSS clean_end timestep sampling",
+    )
+    parser.add_argument(
+        "--moss_uncond_cache_path",
+        type=str,
+        default=None,
+        help="Optional path to MOSS empty-prompt text cache sidecar for caption_dropout_rate > 0",
     )
     parser.add_argument(
         "--sigmoid_scale",

@@ -587,4 +587,11 @@ def test_family_plugin_executes_through_shared_flow_engine(monkeypatch, family):
     torch.testing.assert_close(target, torch.full_like(latents, 2.0))
     torch.testing.assert_close(timesteps, sigmas)
     torch.testing.assert_close(prediction, torch.zeros_like(latents))
-    torch.testing.assert_close(weighting, torch.ones(2, 1, 1, 1, device=device))
+    from library.training.flow_step import loss_weighting
+
+    expected_weighting = (
+        loss_weighting(sigmas, latents, context.args)
+        if family == "moss_image"
+        else torch.ones(2, 1, 1, 1, device=device)
+    )
+    torch.testing.assert_close(weighting, expected_weighting)

@@ -31,7 +31,17 @@ def mask_image_for_loss(
         return None
     mask = alpha_masks.to(
         device=loss.device, dtype=loss.dtype, non_blocking=True
-    ).unsqueeze(1)
+    )
+    if mask.ndim == 3:
+        mask = mask.unsqueeze(1)
+    elif mask.ndim != 4 or mask.shape[1] != 1:
+        raise ValueError(
+            f"alpha_masks must have shape [B,H,W] or [B,1,H,W], got {tuple(mask.shape)}"
+        )
+    if mask.shape[0] != loss.shape[0]:
+        raise ValueError(
+            f"alpha_masks batch size {mask.shape[0]} must match loss batch size {loss.shape[0]}"
+        )
     if tuple(int(d) for d in mask.shape[-2:]) != target_hw:
         mask = F.interpolate(mask, size=target_hw, mode="area")
     return mask.unsqueeze(2) if loss.ndim == 5 else mask

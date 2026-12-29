@@ -36,6 +36,7 @@ class MOSSImageTransformer(MOSSBlockSwapMixin, ModelMixin, ConfigMixin):
         self.offloader = None
         self._paused_blocks_to_swap = None
         self.gradient_checkpointing = False
+        self.selective_checkpoint = "off"
         self.attn_mode = 'torch'
         self.video_embedder = nn.Linear(latent_channels, dim)
         self.text_embedder = _TextProjection(text_dim, dim, ffn_dim, num_heads)
@@ -48,14 +49,38 @@ class MOSSImageTransformer(MOSSBlockSwapMixin, ModelMixin, ConfigMixin):
         self.video_head_modulation = nn.Linear(dim, 2 * dim)
 
     def enable_gradient_checkpointing(self) -> None:
+        self.selective_checkpoint = "off"
         self.gradient_checkpointing = True
         for block in (*self.layers, *self.text_embedder.blocks):
             block.gradient_checkpointing = True
 
     def disable_gradient_checkpointing(self) -> None:
+        self.selective_checkpoint = "off"
         self.gradient_checkpointing = False
         for block in (*self.layers, *self.text_embedder.blocks):
             block.gradient_checkpointing = False
+
+    def enable_selective_checkpointing(
+        self,
+        mode: str = "off",
+        blocks: str | None = None,
+    ) -> None:
+        """Replace the current policy, with explicit ``off`` clearing all checkpoints.
+
+        Only full gradient checkpointing includes the text refinement blocks.
+        ``every_other`` checkpoints even-indexed joint layers independently.
+        """
+        mode = str(mode).strip().lower()
+        if mode not in {"off", "every_other"}:
+            raise ValueError(f"MOSS selective_checkpoint supports only 'off' and 'every_other', got {mode!r}.")
+        if blocks is not None and (not isinstance(blocks, str) or blocks.strip()):
+            raise ValueError("MOSS does not support explicit selective_checkpoint_blocks.")
+
+        self.disable_gradient_checkpointing()
+        self.selective_checkpoint = mode
+        if mode == "every_other":
+            for index in range(0, len(self.layers), 2):
+                self.layers[index].gradient_checkpointing = True
 
     def set_attn_mode(self, mode: str) -> None:
         if mode not in ('torch', 'sdpa', 'flash'):

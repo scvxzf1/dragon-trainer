@@ -39,26 +39,32 @@ class MossImagePlugin:
         )
 
     def sample_sigmas(self, batch_size, height, width, args, device, *, context):
-        from library.models.moss_image.family import uniform_grid_sigmas
+        from library.models.moss_image.family import resolve_moss_sigma_policy, sample_moss_sigmas
 
-        return uniform_grid_sigmas(
-            batch_size,
-            device=device,
-            t_min=getattr(args, "t_min", None),
-            t_max=getattr(args, "t_max", None),
-        )
+        return sample_moss_sigmas(batch_size, device=device, **resolve_moss_sigma_policy(args))
 
     def prepare_conditions(self, batch, conditions, *, context, is_train):
-        from library.models.moss_image.family import _prepare_text_conditions
+        from library.models.moss_image.family import (
+            _maybe_apply_train_caption_dropout,
+            _prepare_text_conditions,
+        )
 
-        return _prepare_text_conditions(
+        prepared = _prepare_text_conditions(
             context.trainer, context.train_context, batch, conditions
         )
+        if is_train:
+            return _maybe_apply_train_caption_dropout(context.train_context, batch, prepared)
+        return prepared
 
     def forward_velocity_4d(self, dit, noisy_4d, conditions, sigmas, *, context):
         from library.models.moss_image.family import forward_for_loss
 
         return forward_for_loss(dit, noisy_4d, conditions, sigmas)
+
+    def compute_loss_weighting(self, sigmas, latents, args):
+        from library.training.flow_step import loss_weighting
+
+        return loss_weighting(sigmas, latents, args)
 
     def build_inference_runner(self, args):
         from library.models.moss_image.inference_runner import MossImageInferenceRunner

@@ -74,8 +74,8 @@ class MossImageTextCache(VariantSafetensorsTextCacheStrategy, TextEncoderOutputs
                     or mask.get_shape() != [shape[0]] or mask.get_dtype() != "BOOL"):
                 raise ValueError(f"Invalid MOSS text cache layout: {path}")
         rate = handle.get_tensor("caption_dropout_rate")
-        if rate.ndim != 0 or rate.dtype != torch.float32 or rate.item() != 0:
-            raise ValueError(f"MOSS whole-caption dropout must be zero: {path}")
+        if rate.ndim != 0 or rate.dtype != torch.float32 or not 0 <= rate.item() <= 1:
+            raise ValueError(f"Invalid MOSS whole-caption dropout rate: {path}")
         if has_variants:
             rate = handle.get_tensor("caption_tag_dropout_rate")
             if rate.ndim != 0 or rate.dtype != torch.float32 or not 0 <= rate.item() <= 1:
@@ -169,8 +169,9 @@ class MossImageTextCache(VariantSafetensorsTextCacheStrategy, TextEncoderOutputs
         if getattr(models[0], "quantization", None) != self.quantization:
             raise ValueError("MOSS text encoder quantization must match the cache quantization")
         for info in batch:
-            if float(getattr(info, "caption_dropout_rate", 0)) != 0:
-                raise ValueError("MOSS caption_dropout_rate must be zero")
+            info_rate = float(getattr(info, "caption_dropout_rate", 0))
+            if not 0 <= info_rate <= 1:
+                raise ValueError(f"MOSS caption_dropout_rate must be in [0, 1], got {info_rate!r}")
         variants_by_info = [list(getattr(info, "caption_variants", None) or [info.caption]) for info in batch]
         captions = [caption for variants in variants_by_info for caption in variants]
         hiddens, masks = text_encoding_strategy.encode_tokens(
@@ -179,8 +180,9 @@ class MossImageTextCache(VariantSafetensorsTextCacheStrategy, TextEncoderOutputs
         offset = 0
         for info, variants in zip(batch, variants_by_info):
             use_variants = bool(getattr(info, "cache_caption_variants", False)) or len(variants) > 1
+            info_rate = float(getattr(info, "caption_dropout_rate", 0.0))
             tensors = {
-                "caption_dropout_rate": torch.tensor(0.0, dtype=torch.float32),
+                "caption_dropout_rate": torch.tensor(info_rate, dtype=torch.float32),
             }
             encoded = []
             for index, _caption in enumerate(variants):
@@ -240,7 +242,7 @@ class MossImageTextCache(VariantSafetensorsTextCacheStrategy, TextEncoderOutputs
                         "hiddens": padded_hiddens,
                         "mask": padded_masks,
                         "caption_multi_source": bool(getattr(info, "caption_multi_source", False)),
-                        "caption_dropout_rate": torch.tensor(0.0),
+                        "caption_dropout_rate": torch.tensor(info_rate, dtype=torch.float32),
                     }
                 else:
                     info.text_encoder_outputs = [tensors["hiddens"], tensors["mask"], tensors["caption_dropout_rate"]]

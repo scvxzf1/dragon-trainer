@@ -71,9 +71,11 @@ def run_task(row, extra, shuffle_variants=None, tag_dropout_rate=None):
 def main() -> None:
     setup_logging()
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--dir", required=True)
-    parser.add_argument("--cache_dir", required=True)
+    parser.add_argument("--dir", required=False, default=None)
+    parser.add_argument("--cache_dir", required=False, default=None)
     parser.add_argument("--qwen3", required=True)
+    parser.add_argument("--write_uncond_cache", action="store_true")
+    parser.add_argument("--uncond_output", default=None)
     parser.add_argument("--batch_size", type=batch_size_arg, default=1)
     parser.add_argument("--dtype", choices=["bfloat16"], default="bfloat16")
     parser.add_argument("--moss_te_quantization", choices=["nf4", "bf16", "auto"], default="nf4")
@@ -91,6 +93,8 @@ def main() -> None:
     parser.add_argument("--caption_extension", default=".txt")
     parser.add_argument("--recursive", action="store_true")
     args = parser.parse_args()
+    if not args.write_uncond_cache and (not args.dir or not args.cache_dir):
+        parser.error("--dir and --cache_dir are required unless --write_uncond_cache is set")
     if args.batch_size not in (1, "auto"):
         parser.error("MOSS text caching requires --batch_size 1 (auto resolves to 1)")
     if args.keep_tokens < 0:
@@ -104,35 +108,58 @@ def main() -> None:
         MossImageTextCache, MossImageTextEncodingStrategy, MossImageTokenizeStrategy,
     )
     from library.models.moss_image.text_encoder_runtime import load_moss_text_encoder
-
-    data_dir, cache_dir = Path(args.dir), Path(args.cache_dir)
-    items = list(_iter_caption_sources(
-        data_dir, recursive=args.recursive, path_pattern=args.path_pattern,
-        min_pixels=max(0, args.min_pixels), prefer_json_caption=args.prefer_json_caption,
-        caption_source_mode=args.caption_source_mode, caption_extension=args.caption_extension,
-    ))
-    from library.models.moss_image.cache_policy import resolve_text_token_cap
+    from library.models.moss_image.cache_policy import effective_quantization, resolve_text_token_cap
+    from library.models.moss_image.caption_dropout import resolve_moss_uncond_path, save_moss_uncond_cache
 
     token_cap = resolve_text_token_cap(args.max_token_length)
-    caching = MossImageTextCache(
-        True, 1, False, quantization=args.moss_te_quantization,
-        max_text_tokens=token_cap, encoder_path=args.qwen3,
-        require_cache_identity=args.require_cache_identity,
-    )
     tokenizer = MossImageTokenizeStrategy(args.qwen3, max_length=token_cap)
     encoder = load_moss_text_encoder(
         args.qwen3, dtype=torch.bfloat16, device="cpu", quantization=args.moss_te_quantization,
     )
     device = "cuda" if torch.cuda.is_available() else "cpu"
     encoder.to(device)
+    encoding_strategy = MossImageTextEncodingStrategy()
     try:
+        if args.write_uncond_cache:
+            eff_quant = effective_quantization(args.qwen3, args.moss_te_quantization)
+            out_path = (
+                Path(args.uncond_output)
+                if args.uncond_output
+                else resolve_moss_uncond_path(args.cache_dir or "post_image_dataset", eff_quant, token_cap)
+            )
+            hiddens, masks = encoding_strategy.encode_tokens(
+                tokenizer, [encoder], tokenizer.tokenize([""])
+            )
+            length = int(masks[0].sum().item())
+            save_moss_uncond_cache(
+                out_path,
+                hiddens[0, :length].to(dtype=torch.bfloat16),
+                masks[0, :length].to(dtype=torch.bool),
+                quantization=eff_quant,
+                max_text_tokens=token_cap,
+                encoder_path=args.qwen3,
+            )
+            logger.info("MOSS uncond TE cache written: %s (tokens=%d, quant=%s)", out_path, length, eff_quant)
+            if not args.dir or not args.cache_dir:
+                return
+        data_dir, cache_dir = Path(args.dir), Path(args.cache_dir)
+        items = list(_iter_caption_sources(
+            data_dir, recursive=args.recursive, path_pattern=args.path_pattern,
+            min_pixels=max(0, args.min_pixels), prefer_json_caption=args.prefer_json_caption,
+            caption_source_mode=args.caption_source_mode, caption_extension=args.caption_extension,
+        ))
+        caching = MossImageTextCache(
+            True, 1, False, quantization=args.moss_te_quantization,
+            max_text_tokens=token_cap, encoder_path=args.qwen3,
+            require_cache_identity=args.require_cache_identity,
+        )
         written, skipped = _cache_items(
             items, data_dir=data_dir, cache_dir=cache_dir, batch_size=1,
             caption_shuffle_variants=args.caption_shuffle_variants,
             caption_tag_dropout_rate=args.caption_tag_dropout_rate,
             overwrite=args.overwrite, keep_tokens=args.keep_tokens,
             keep_tokens_separator=args.keep_tokens_separator, caching_strategy=caching,
-            tokenize_strategy=tokenizer, encoding_strategy=MossImageTextEncodingStrategy(),
+            tokenize_strategy=tokenizer, encoding_strategy=encoding_strategy,
             text_encoder=encoder,
         )
         logger.info("MOSS TE caching complete: %d written, %d reused", written, skipped)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from itertools import chain
 from pathlib import Path
 
@@ -67,12 +68,72 @@ def _z_image_capacity(path, family: str, spec) -> int:
         raise ValueError(f"Invalid local Z-Image transformer config: {config}") from exc
 
 
+def _moss_safetensors_block_count(path: Path) -> int:
+    from safetensors import SafetensorError, safe_open
+
+    from library.models.moss_image.weights import _DIT_PREFIXES
+
+    try:
+        with safe_open(str(path), framework="np") as handle:
+            keys = handle.keys()
+    except (OSError, SafetensorError) as exc:
+        raise ValueError(f"Invalid local MOSS-Image safetensors header: {path}") from exc
+
+    indices = set()
+    layer_keys = set()
+    for key in keys:
+        # Match weights._strip_dit_prefixes: strip at most one wrapper per key.
+        for prefix in _DIT_PREFIXES:
+            if key.startswith(prefix):
+                key = key[len(prefix):]
+                break
+        if not key.startswith("layers."):
+            continue
+        match = re.fullmatch(r"layers\.(0|[1-9][0-9]*)\.[^.]+(?:\.[^.]+)*", key)
+        if not match or key in layer_keys:
+            raise ValueError(f"Invalid or duplicate MOSS-Image layer key: {key!r}")
+        layer_keys.add(key)
+        indices.add(int(match[1]))
+    # Unique nonnegative indices cover 0..max exactly iff their count is max + 1.
+    if not indices or max(indices) + 1 != len(indices):
+        raise ValueError("MOSS-Image requires contiguous layers starting at index 0")
+    return len(indices)
+
+
+def _moss_image_capacity(path, family: str, spec) -> int:
+    from library.models.component_loader_utils import read_hf_config
+
+    if not path or (isinstance(path, str) and not path.strip()):
+        raise ValueError("MOSS-Image transformer path is required for adaptive retry")
+    try:
+        root = Path(path).expanduser()
+        if root.is_dir():
+            config = read_hf_config(root, component="transformer", strict=True)
+            if config is None or "num_layers" not in config:
+                raise ValueError(f"Missing MOSS-Image transformer config or num_layers: {root}")
+            count = config["num_layers"]
+        elif root.is_file() and root.suffix.lower() == ".safetensors":
+            count = _moss_safetensors_block_count(root)
+        else:
+            raise ValueError("Expected a local MOSS-Image directory or .safetensors file")
+    except (OSError, TypeError, RuntimeError) as exc:
+        raise ValueError("Cannot inspect local MOSS-Image transformer") from exc
+
+    model_swap_limit(count)
+    # As in vram_planner.resolve_family_block_count, a nonempty set is an
+    # allowlist (currently 42). New depths must be registered before use.
+    known = spec.topology.known_num_blocks
+    if known and count not in known:
+        raise ValueError(f"Unsupported {family} num_layers={count}, expected one of {sorted(known)}")
+    return count
+
+
 _PRELOAD_CAPACITY_HANDLERS = {
     "anima": _anima_capacity,
     "krea2_raw": _krea2_capacity,
     "z_image": _z_image_capacity,
     "qwen_image_2_1": _unsupported_capacity,
-    "moss_image": _unsupported_capacity,
+    "moss_image": _moss_image_capacity,
 }
 
 

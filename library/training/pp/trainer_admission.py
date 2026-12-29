@@ -204,6 +204,34 @@ def require_moss_trainer_admission(
 
     runtime = _require_wired_trainer_family(config, world_size=world_size, where=where)
     _reject_common_trainer_knobs(config)
+    mode = str(_get(config, "timestep_sampling", "uniform") or "uniform").strip().lower()
+    _reject(
+        config,
+        "timestep_sampling=uniform",
+        mode != "uniform",
+        "MOSS PP v0 samples the uniform 1000-step flow grid only",
+    )
+    raw_shift = _get(config, "discrete_flow_shift", 1.0)
+    shift = 1.0 if raw_shift in (None, "") else float(raw_shift)
+    _reject(
+        config,
+        "discrete_flow_shift=1",
+        shift != 1.0,
+        "MOSS PP v0 uses discrete_flow_shift=1.0 only",
+    )
+    _reject(
+        config,
+        "masked_loss off",
+        bool(_get(config, "masked_loss", False)),
+        "masked spatial loss is not wired into the MOSS PP last-stage loss",
+    )
+    _reject(
+        config,
+        "caption_dropout_rate=0",
+        float(_get(config, "caption_dropout_rate", 0.0) or 0.0) > 0.0,
+        "conditional/unconditional mixing needs the uncond text cache and a "
+        "per-stage dropout contract not wired under MOSS PP",
+    )
     require_explicit_pipeline_seed(config)
     return runtime
 

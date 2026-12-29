@@ -57,6 +57,12 @@ def load_dit(trainer, args, weight_dtype, accelerator, text_encoders):
             block._allow_qkv_pack = False
     if getattr(args, "gradient_checkpointing", False):
         model.enable_gradient_checkpointing()
+    selective = getattr(args, "selective_checkpoint", "off") or "off"
+    if str(selective).strip().lower() != "off":
+        model.enable_selective_checkpointing(
+            selective,
+            blocks=getattr(args, "selective_checkpoint_blocks", ""),
+        )
     if swap:
         enable_moss_block_swap(
             model,
