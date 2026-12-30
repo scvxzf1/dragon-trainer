@@ -1,0 +1,72 @@
+# Opt-in Krea-2 Raw LoRA with QTIP-4b weights and Block INT8 compute.
+# Set pretrained_model_name_or_path to a pre-converted 4-bit krea2_raw
+# qtip_1mad_v1 .safetensors checkpoint from convert-qtip. The path below is an example.
+# Krea-2 13B fit in 12 GB-class VRAM in the pre-fusion T5 smoke test
+# (11.06 GiB peak allocated / 11.40 GiB reserved). Full train.py run pending.
+model_family = "krea2_raw"
+pretrained_model_name_or_path = "models/diffusion_models/krea2_raw-qtip-4b.safetensors"
+qwen3 = "models/text_encoders/qwen3vl_4b_bf16.safetensors"
+
+network_dim = 16
+network_alpha = 8
+lora_target_preset = "attn_mlp"
+
+learning_rate = 2e-4
+max_train_steps = 50
+save_every_n_steps = 50
+save_last_n_steps = 1
+
+use_shuffled_caption_variants = false
+cache_llm_adapter_outputs = false
+caption_dropout_rate = 0.0
+cache_text_encoder_outputs = true
+
+use_ortho = false
+use_timestep_mask = false
+use_moe_style = false
+route_per_layer = false
+router_source = "none"
+
+output_name = "krea2_lora_qtip4b_jetfire"
+logging_dir = "output/logs"
+log_with = "tensorboard"
+
+mixed_precision = "bf16"
+base_compute = "bf16"
+qtip_jetfire = true
+qtip_jetfire_scale = "e8m0"
+qtip_jetfire_backward_scale = "fp32"
+qtip_jetfire_stochastic_rounding = true
+qtip_jetfire_shared_qkv = true
+qtip_jetfire_cache_mib = 0
+attn_mode = "flash"
+torch_compile = false
+compile_dynamic_seq = false
+compile_block_scope = "resident"
+compile_inductor_mode = "default"
+gradient_checkpointing = true
+unsloth_offload_checkpointing = false
+selective_checkpoint = "off"
+
+pipeline_parallel = false
+pipeline_parallel_stages = 2
+pipeline_parallel_microbatches = 4
+pipeline_parallel_blocks_to_swap = 0
+pipeline_parallel_schedule = "1f1b"
+pipeline_parallel_split = "balanced"
+blocks_to_swap = 0
+
+[[datasets]]
+resolution = 1024
+batch_size = 1
+caption_extension = ".txt"
+enable_bucket = true
+min_bucket_reso = 672
+max_bucket_reso = 1536
+bucket_reso_steps = 64
+bucket_no_upscale = true
+
+[[datasets.subsets]]
+image_dir = "post_image_dataset/resized"
+cache_dir = "post_image_dataset/lora"
+num_repeats = 1
