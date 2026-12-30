@@ -10,6 +10,8 @@ from enum import Enum
 
 import torch
 
+from library.runtime.device_backend import is_rocm_backend
+
 Z_IMAGE_ATTENTION_MODES = frozenset({"torch", "flash"})
 
 
@@ -62,8 +64,9 @@ def prepare_z_image_attention(
         )
 
     backend_names, backend_context, processor_type = _load_diffusers_attention_api()
-    flash_backend = backend_names.FLASH_VARLEN
+    hip_native = normalized == "torch" and is_rocm_backend()
     if normalized == "flash":
+        flash_backend = backend_names.FLASH_VARLEN
         try:
             # The public context performs Diffusers' dependency/kernel checks
             # and restores the previous global backend on exit.
@@ -89,6 +92,11 @@ def prepare_z_image_attention(
                 setter(flash_backend.value)
             else:
                 processor._attention_backend = flash_backend
+        elif hip_native:
+            # Native SDPA needs a per-call guard even when fusion is disabled.
+            from .eager_fusion import install_z_image_hip_sdpa
+
+            install_z_image_hip_sdpa(module)
         else:
             processor._attention_backend = None
         configured += 1
