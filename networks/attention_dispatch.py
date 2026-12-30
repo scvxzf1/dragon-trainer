@@ -97,7 +97,20 @@ except ImportError:
 def sdpa_backend_context(attn_mode: Optional[str]):
     """Scope an explicitly requested PyTorch SDPA backend to one call."""
     if attn_mode == "mem_efficient":
+        from library.runtime.device_backend import is_rocm_backend
+
+        if is_rocm_backend():
+            return sdpa_kernel([SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH])
         return sdpa_kernel(SDPBackend.EFFICIENT_ATTENTION)
+    if attn_mode == "torch":
+        from library.runtime.device_backend import is_rocm_backend
+
+        if is_rocm_backend():
+            # DTK/ROCm PyTorch can report flash_sdp_enabled() == True and
+            # cudnn_sdp_enabled() == True while lacking both compiled kernels,
+            # causing unconstrained SDPA to crash trying to load
+            # flash_attn_2_cuda*.so. Exclude them per-call.
+            return sdpa_kernel([SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH])
     return nullcontext()
 
 
@@ -113,6 +126,9 @@ def flash_attn_device_supported(
     """
     if not torch.cuda.is_available():
         return False
+    from library.runtime.device_backend import is_rocm_backend
+
+    is_hip = is_rocm_backend()
     try:
         if device is not None:
             dev = torch.device(device) if not isinstance(device, torch.device) else device
@@ -124,7 +140,9 @@ def flash_attn_device_supported(
     except (RuntimeError, AssertionError, ValueError):
         return False
     if flash_attn_v100_provider:
-        return (major, minor) == (7, 0)
+        return (not is_hip) and (major, minor) == (7, 0)
+    if is_hip:
+        return True
     return major >= 8
 
 
@@ -753,14 +771,15 @@ def dispatch_attention(
     scale = attn_params.softmax_scale  # None = default 1/sqrt(head_dim)
 
     if attn_params.attn_mode == "torch":
-        x = torch.nn.functional.scaled_dot_product_attention(
-            q,
-            k,
-            v,
-            attn_mask=attn_params.attention_mask,
-            dropout_p=drop_rate,
-            scale=scale,
-        )
+        with sdpa_backend_context(attn_params.attn_mode):
+            x = torch.nn.functional.scaled_dot_product_attention(
+                q,
+                k,
+                v,
+                attn_mask=attn_params.attention_mask,
+                dropout_p=drop_rate,
+                scale=scale,
+            )
         del q, k, v
 
     elif attn_params.attn_mode == "mem_efficient":

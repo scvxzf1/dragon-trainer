@@ -84,6 +84,12 @@ def set_krea2_attn_fp16(
     """启用 Krea-2 attention 的 fp16 内层 + GQA 展开（sm<80 专用）。"""
     global _ATTN_FP16_ENABLED
     if enabled and torch.cuda.is_available():
+        from library.runtime.device_backend import is_rocm_backend
+
+        if is_rocm_backend():
+            raise ValueError(
+                "Krea-2 attention fp16 路径仅针对 NVIDIA sm<80 设计，不适用于 ROCm/HIP/DTK"
+            )
         if device is not None:
             dev = torch.device(device) if not isinstance(device, torch.device) else device
             major = torch.cuda.get_device_capability(dev)[0] if dev.type == "cuda" else 0
@@ -268,6 +274,20 @@ def _cudnn_attention(
 ) -> Tensor:
     if _ATTN_FP16_ENABLED and q.dtype == torch.bfloat16:
         return _fp16_attention(q, k, v, mask=mask, scale=scale, gqa=gqa)
+    from library.runtime.device_backend import is_rocm_backend
+
+    if is_rocm_backend():
+        # ROCm/DTK builds do not ship cuDNN attention even when cudnn_sdp_enabled()
+        # reports True; go straight to the portable SDPA backend.
+        _warn_sdpa_fallback_once(
+            "HIP/DTK skip CUDNN_ATTENTION -> EFFICIENT/MATH",
+            RuntimeError("cuDNN attention is unavailable on ROCm/HIP"),
+        )
+        with sdpa_kernel([SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH]):
+            output = F.scaled_dot_product_attention(
+                q, k, v, attn_mask=mask, scale=scale, enable_gqa=gqa
+            )
+        return rearrange(output, "B H L D -> B L (H D)")
     try:
         with sdpa_kernel(SDPBackend.CUDNN_ATTENTION):
             output = F.scaled_dot_product_attention(

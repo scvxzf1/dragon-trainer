@@ -59,6 +59,37 @@ def resolve_mixed_precision(
         )
         return
 
+    from library.runtime.device_backend import (
+        device_supports_native_bf16,
+        format_device_tag,
+        is_rocm_backend,
+    )
+
+    if get_capability is None and is_rocm_backend():
+        if device_supports_native_bf16():
+            return
+        args.mixed_precision = "fp16"
+        tag = format_device_tag(capability=(major, _minor))
+        try:
+            setattr(
+                args,
+                "_mixed_precision_source",
+                f"precision_policy:{tag} has no native bf16 (rewritten from bf16)",
+            )
+        except (AttributeError, TypeError) as exc:
+            logger.warning(
+                "could not write _mixed_precision_source on %s (%s: %s)",
+                type(args).__name__,
+                type(exc).__name__,
+                exc,
+            )
+        logger.warning(
+            "ROCm/HIP GPU %s has no native bf16 — auto-switching "
+            "--mixed_precision from bf16 to fp16.",
+            tag,
+        )
+        return
+
     if major < 8:
         args.mixed_precision = "fp16"
         # Remember *why* the value changed: the runtime identity record must not
@@ -111,6 +142,20 @@ def resolve_vae_dtype(
             "could not read GPU compute capability while selecting the VAE dtype "
             "(%s); falling back to float32 for safe fp16 decoding.",
             exc,
+        )
+        return torch.float32
+
+    from library.runtime.device_backend import (
+        device_supports_native_bf16,
+        is_rocm_backend,
+    )
+
+    if get_capability is None and is_rocm_backend():
+        if device_supports_native_bf16():
+            return weight_dtype
+        logger.info(
+            "ROCm/HIP GPU without native bf16 under fp16: forcing VAE to fp32 "
+            "to avoid decode artifacts. Pass --half_vae to override."
         )
         return torch.float32
 

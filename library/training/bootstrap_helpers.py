@@ -429,6 +429,10 @@ def should_auto_enable_lora_fp32_compute(args, accelerator, net_kwargs: dict) ->
         return False
     if not torch.cuda.is_available():
         return False
+    from library.runtime.device_backend import is_rocm_backend
+
+    if is_rocm_backend():
+        return False
     device = getattr(accelerator, "device", None)
     try:
         if device is not None and getattr(device, "type", None) == "cuda":
