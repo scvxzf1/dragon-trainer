@@ -24,19 +24,9 @@ def native_layer_norm_forward(
 
 @native_layer_norm_forward.register_fake
 def _forward_fake(input, normalized_shape, eps):
-    stats_shape = (*input.shape[:-len(normalized_shape)], *([1] * len(normalized_shape)))
-    # CUDA native LayerNorm accumulates low-precision statistics in FP32;
-    # CPU statistics keep the input dtype when there is no affine weight.
-    stats_dtype = (
-        torch.float32
-        if input.device.type == "cuda" and input.dtype in (torch.float16, torch.bfloat16)
-        else input.dtype
-    )
-    return (
-        input.new_empty(input.shape),
-        input.new_empty(stats_shape, dtype=stats_dtype),
-        input.new_empty(stats_shape, dtype=stats_dtype),
-    )
+    # Let ATen describe the backend's statistics dtype and layout. HIP tensors
+    # also report device.type == "cuda" under FakeTensorMode.
+    return torch.ops.aten.native_layer_norm.default(input, normalized_shape, None, None, eps)
 
 
 @torch.library.custom_op(BACKWARD_OP, mutates_args=())
@@ -44,7 +34,7 @@ def native_layer_norm_backward(
     gradient: torch.Tensor, input: torch.Tensor, normalized_shape: list[int],
     mean: torch.Tensor, rstd: torch.Tensor,
 ) -> torch.Tensor:
-    return torch.ops.aten.native_layer_norm_backward(
+    return torch.ops.aten.native_layer_norm_backward.default(
         gradient, input, normalized_shape, mean, rstd, None, None, [True, False, False],
     )[0]
 
@@ -71,9 +61,9 @@ native_layer_norm_forward.register_autograd(_backward, setup_context=_setup_cont
 
 
 def _native_forward(module, input):
-    # LayerNorm's CUDA autocast policy is FP32; CPU and non-autocast inputs keep
-    # their existing dtype. The cast remains visible to AOTAutograd/Inductor.
-    if input.is_cuda and torch.is_autocast_enabled("cuda"):
+    # CUDA and HIP use the same autocast dispatch key. Expose the promotion
+    # to AOTAutograd without narrowing doubles or converting integer inputs.
+    if input.is_cuda and input.dtype in (torch.float16, torch.bfloat16) and torch.is_autocast_enabled("cuda"):
         input = input.float()
     return native_layer_norm_forward(input, list(module.normalized_shape), module.eps)[0]
 
@@ -111,6 +101,8 @@ def _norm_targets(model, norm_names):
             module = getattr(block, name)
             _validate_norm(module, path)
             targets.append((path, module))
+    if not targets:
+        raise ValueError("Native LayerNorm diagnostic requires image LayerNorm targets")
     return targets
 
 
