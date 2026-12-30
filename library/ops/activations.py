@@ -2,11 +2,45 @@
 
 from __future__ import annotations
 
+from importlib import import_module
+
 import torch
 import torch.nn.functional as F
 import triton
 import triton.language as tl
-from triton.language.extra.cuda import libdevice
+
+from library.runtime.device_backend import is_rocm_backend
+
+from .fusion_config import _hip_wave64_enabled
+
+
+def _situ_libdevice():
+    """Resolve a concrete tanh without initializing the GPU or mixing device ABIs."""
+    backend = "hip" if is_rocm_backend() else "cuda"
+    for name in (f"triton.language.extra.{backend}.libdevice", "triton.language.extra.libdevice"):
+        try:
+            module = import_module(name)
+        except ModuleNotFoundError as exc:
+            if exc.name != name and not name.startswith(f"{exc.name}."):
+                raise
+            continue
+        # In upstream 3.3 the generic tanh is a Python stub until backend remapping.
+        # A callable alone cannot guarantee that a vendor build supplies that mapping.
+        tanh = getattr(module, "tanh", None)
+        if callable(tanh) and getattr(tanh, "__triton_builtin__", False):
+            return module
+    return None
+
+
+libdevice = _situ_libdevice()
+
+
+def _activation_launch(device: torch.device, width: int) -> tuple[int, dict[str, int]]:
+    if not _hip_wave64_enabled(device):
+        return 1024, {}
+    # Match the 128 threads of a four-warp CUDA block, using one wave for small rows.
+    block = max(64, triton.next_power_of_2(min(width, 1024)))
+    return block, {"num_warps": 2 if block == 1024 else 1}
 
 
 def _check_pair(left: torch.Tensor, right: torch.Tensor) -> None:
@@ -55,7 +89,8 @@ class _FusedSwiGLU(torch.autograd.Function):
         if not gate.is_cuda or gate.numel() == 0:
             return (F.silu(gate_c.float()) * up_c.float()).to(gate.dtype)
         out = torch.empty_like(gate_c)
-        _swiglu_fwd[(triton.cdiv(gate.numel(), 1024),)](gate_c, up_c, out, gate.numel(), 1024)
+        block, launch = _activation_launch(gate.device, gate.numel())
+        _swiglu_fwd[(triton.cdiv(gate.numel(), block),)](gate_c, up_c, out, gate.numel(), block, **launch)
         return out
 
     @staticmethod
@@ -71,12 +106,15 @@ class _FusedSwiGLU(torch.autograd.Function):
             return grad_gate, grad_up
         grad_gate = torch.empty_like(gate) if need_gate else None
         grad_up = torch.empty_like(gate) if need_up else None
-        _swiglu_bwd[(triton.cdiv(gate.numel(), 1024),)](grad_out, gate, up, grad_gate, grad_up, gate.numel(), 1024)
+        block, launch = _activation_launch(gate.device, gate.numel())
+        _swiglu_bwd[(triton.cdiv(gate.numel(), block),)](
+            grad_out, gate, up, grad_gate, grad_up, gate.numel(), block, **launch
+        )
         return grad_gate, grad_up
 
 
 def fused_swiglu(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
-    """Compute ``silu(gate) * up`` with a fused CUDA kernel when available."""
+    """Compute ``silu(gate) * up`` with a fused Triton kernel when available."""
     return _FusedSwiGLU.apply(gate, up)
 
 
@@ -126,8 +164,8 @@ class _FusedPackedSwiGLU(torch.autograd.Function):
         else:
             out = torch.empty((*x.shape[:-1], half), device=x.device, dtype=x.dtype)
             rows = x.numel() // (2 * half)
-            block = 1024
-            _packed_swiglu_fwd[(rows, triton.cdiv(half, block))](x, out, half, gate_first, block)
+            block, launch = _activation_launch(x.device, half)
+            _packed_swiglu_fwd[(rows, triton.cdiv(half, block))](x, out, half, gate_first, block, **launch)
         ctx.save_for_backward(x)
         ctx.gate_first = gate_first
         return out
@@ -146,9 +184,11 @@ class _FusedPackedSwiGLU(torch.autograd.Function):
             grad_x = torch.cat((dg, du) if ctx.gate_first else (du, dg), dim=-1).to(x.dtype)
         else:
             grad_x = torch.empty_like(x)
-            block = 1024
+            block, launch = _activation_launch(x.device, half)
             rows = x.numel() // (2 * half)
-            _packed_swiglu_bwd[(rows, triton.cdiv(half, block))](grad_out, x, grad_x, half, ctx.gate_first, block)
+            _packed_swiglu_bwd[(rows, triton.cdiv(half, block))](
+                grad_out, x, grad_x, half, ctx.gate_first, block, **launch
+            )
         return grad_x, None
 
 
@@ -157,6 +197,8 @@ def fused_swiglu_packed(gate_up: torch.Tensor, gate_first: bool = True) -> torch
     return _FusedPackedSwiGLU.apply(gate_up, gate_first)
 
 
+# gfx936 / DTK 26.04 suite_v2 B4_gelu_tanh measured tanh slightly faster than erf
+# (606.9 -> 599.2 ms, Triton -0.5 pp). This GELU result does not change SiTU's formula.
 @triton.jit
 def _situ_fwd(x_ptr, y_ptr, D: tl.constexpr, BLOCK: tl.constexpr):
     row, col_block = tl.program_id(0), tl.program_id(1)
@@ -195,13 +237,14 @@ class _FusedSituGLU(torch.autograd.Function):
         _check_dtype(up_gate)
         x = up_gate.contiguous()
         half = x.shape[-1] // 2
-        if not x.is_cuda or x.numel() == 0:
+        if not x.is_cuda or x.numel() == 0 or libdevice is None:
             h, g = x[..., :half].float(), x[..., half:].float()
             out = (4 * torch.tanh(g / 4) * g.sigmoid() * (25 * torch.tanh(h / 25))).to(x.dtype)
         else:
             out = torch.empty((*x.shape[:-1], half), device=x.device, dtype=x.dtype)
-            block, rows = 1024, x.numel() // (2 * half)
-            _situ_fwd[(rows, triton.cdiv(half, block))](x, out, half, block)
+            block, launch = _activation_launch(x.device, half)
+            rows = x.numel() // (2 * half)
+            _situ_fwd[(rows, triton.cdiv(half, block))](x, out, half, block, **launch)
         ctx.save_for_backward(x)
         return out
 
@@ -210,7 +253,7 @@ class _FusedSituGLU(torch.autograd.Function):
         (x,) = ctx.saved_tensors
         half = x.shape[-1] // 2
         grad_out = grad_out.contiguous()
-        if not x.is_cuda or x.numel() == 0:
+        if not x.is_cuda or x.numel() == 0 or libdevice is None:
             h, g, dy = x[..., :half].float(), x[..., half:].float(), grad_out.float()
             tg, sg, th = torch.tanh(g / 4), g.sigmoid(), torch.tanh(h / 25)
             dh = dy * (4 * tg * sg) * (1 - th.square())
@@ -218,8 +261,9 @@ class _FusedSituGLU(torch.autograd.Function):
             grad_x = torch.cat((dh, dg), dim=-1).to(x.dtype)
         else:
             grad_x = torch.empty_like(x)
-            block, rows = 1024, x.numel() // (2 * half)
-            _situ_bwd[(rows, triton.cdiv(half, block))](grad_out, x, grad_x, half, block)
+            block, launch = _activation_launch(x.device, half)
+            rows = x.numel() // (2 * half)
+            _situ_bwd[(rows, triton.cdiv(half, block))](grad_out, x, grad_x, half, block, **launch)
         return grad_x
 
 
@@ -260,7 +304,8 @@ class _FusedSigmoidGateMul(torch.autograd.Function):
             out = (x_c.float() * gate_c.float().sigmoid()).to(x.dtype)
         else:
             out = torch.empty_like(x_c)
-            _sigmoid_gate_fwd[(triton.cdiv(x.numel(), 1024),)](x_c, gate_c, out, x.numel(), 1024)
+            block, launch = _activation_launch(x.device, x.numel())
+            _sigmoid_gate_fwd[(triton.cdiv(x.numel(), block),)](x_c, gate_c, out, x.numel(), block, **launch)
         ctx.save_for_backward(x_c if ctx.needs_input_grad[1] else None, gate_c)
         return out
 
@@ -270,13 +315,17 @@ class _FusedSigmoidGateMul(torch.autograd.Function):
         need_input, need_gate = ctx.needs_input_grad
         dy = grad_out.contiguous()
         if not gate.is_cuda or gate.numel() == 0:
+            dy32 = dy.float()
             sigmoid = gate.float().sigmoid()
-            dx = (dy.float() * sigmoid).to(gate.dtype) if need_input else None
-            dg = (dy.float() * x.float() * sigmoid * (1 - sigmoid)).to(gate.dtype) if need_gate else None
+            dx = (dy32 * sigmoid).to(gate.dtype) if need_input else None
+            dg = (dy32 * x.float() * sigmoid * (1 - sigmoid)).to(gate.dtype) if need_gate else None
             return dx, dg
         dx = torch.empty_like(gate) if need_input else None
         dg = torch.empty_like(gate) if need_gate else None
-        _sigmoid_gate_bwd[(triton.cdiv(gate.numel(), 1024),)](dy, x, gate, dx, dg, gate.numel(), 1024)
+        block, launch = _activation_launch(gate.device, gate.numel())
+        _sigmoid_gate_bwd[(triton.cdiv(gate.numel(), block),)](
+            dy, x, gate, dx, dg, gate.numel(), block, **launch
+        )
         return dx, dg
 
 

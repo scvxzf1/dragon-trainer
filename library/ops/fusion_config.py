@@ -4,6 +4,11 @@ from __future__ import annotations
 
 import logging
 import os
+from functools import cache
+
+import torch
+
+from library.runtime.device_backend import is_rocm_backend
 
 DIT_TRITON_FUSION_CHOICES = ("off", "auto", "all", "norm", "act", "rope", "pack")
 _SINGLE_TOKENS = {
@@ -14,6 +19,25 @@ _SINGLE_TOKENS = {
 _SUBSET_ORDER = ("norm", "act", "rope", "pack")
 _RUNTIME_FUSION_MODE: str | None = None
 logger = logging.getLogger(__name__)
+
+
+@cache
+def _is_wave64_device(device: torch.device) -> bool:
+    # Launchers pass the indexed tensor device, which may differ from the current one.
+    props = torch.cuda.get_device_properties(device)
+    warp_size = getattr(props, "warp_size", None)
+    if warp_size is None:
+        arch = getattr(props, "gcnArchName", None)
+        return isinstance(arch, str) and arch.partition(":")[0] == "gfx936"
+    return warp_size == 64
+
+
+def _hip_wave64_enabled(device: torch.device) -> bool:
+    """Set DRAGON_DIT_TRITON_HIP_WAVE64=0 to restore default activation/RoPE launches."""
+    if not is_rocm_backend() or device.type != "cuda":
+        return False
+    switch = os.environ.get("DRAGON_DIT_TRITON_HIP_WAVE64", "1").strip().lower()
+    return switch not in {"0", "false", "off", "no"} and _is_wave64_device(device)
 
 
 def normalize_dit_triton_fusion(value: str | None) -> str:
