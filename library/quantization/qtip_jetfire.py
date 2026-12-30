@@ -143,14 +143,23 @@ def _enabled_unpack_cache():
 
 
 def _unpack_weight(
-    source: QtipTrellisTensor, *, scale_format: str, allow_cache: bool = True,
+    source: QtipTrellisTensor,
+    *,
+    scale_format: str,
+    allow_cache: bool = True,
+    cache=None,
 ) -> PackedBlockInt8Matrix:
-    cache = _enabled_unpack_cache() if allow_cache else None
-    if cache is None:
+    selected = None
+    if allow_cache:
+        if cache is not None:
+            selected = cache if cache.max_bytes > 0 else None
+        else:
+            selected = _enabled_unpack_cache()
+    if selected is None:
         return dequantize_qtip_to_block_int8(source, scale_format=scale_format)
     from .qtip_jetfire_cache import cached_dequantize_qtip_to_block_int8
 
-    return cached_dequantize_qtip_to_block_int8(source, scale_format=scale_format, cache=cache)
+    return cached_dequantize_qtip_to_block_int8(source, scale_format=scale_format, cache=selected)
 
 
 def rotate_and_quantize_activation(
@@ -245,6 +254,9 @@ class QtipJetfireLinearFunction(torch.autograd.Function):
         ctx.stochastic_rounding = bool(stochastic_rounding)
         ctx.qweight_provider = provider if ctx.needs_input_grad[0] else None
 
+        active_cache = _enabled_unpack_cache() if provider is None else None
+        ctx.unpack_cache = active_cache if ctx.needs_input_grad[0] else None
+
         if ctx.needs_input_grad[0] and provider is None:
             ctx.save_for_backward(qweight.packed_codes, qweight.scales)
 
@@ -256,7 +268,12 @@ class QtipJetfireLinearFunction(torch.autograd.Function):
             scale_format=scale_format,
             stochastic_rounding=stochastic_rounding,
         )
-        packed_weight = _unpack_weight(qweight, scale_format=scale_format, allow_cache=provider is None)
+        packed_weight = _unpack_weight(
+            qweight,
+            scale_format=scale_format,
+            allow_cache=provider is None,
+            cache=active_cache,
+        )
         output = _linear_product(
             packed_x,
             packed_weight,
@@ -294,7 +311,10 @@ class QtipJetfireLinearFunction(torch.autograd.Function):
                     **({"stochastic_rounding": True} if ctx.stochastic_rounding else {}),
                 )
                 packed_weight = _unpack_weight(
-                    qweight, scale_format=ctx.scale_format, allow_cache=ctx.qweight_provider is None,
+                    qweight,
+                    scale_format=ctx.scale_format,
+                    allow_cache=ctx.qweight_provider is None,
+                    cache=ctx.unpack_cache,
                 )
                 dx_rot = _linear_product(packed_dy, packed_weight, dtype=ctx.x_dtype)
                 dx = _apply_hadamard64(

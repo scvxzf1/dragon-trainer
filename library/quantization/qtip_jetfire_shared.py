@@ -16,6 +16,7 @@ from .jetfire_triton import _linear_product, _linear_quantize
 from .qtip_jetfire import (
     QtipJetfireLinear,
     _check_stochastic_rounding,
+    _enabled_unpack_cache,
     _unpack_weight,
     _validate_linear_inputs,
     rotate_and_quantize_activation,
@@ -107,6 +108,8 @@ class QtipJetfireSharedLinearFunction(torch.autograd.Function):
         ctx.scale_format = scale_format
         ctx.backward_scale_format = backward_scale_format
         ctx.stochastic_rounding = stochastic_rounding
+        active_cache = _enabled_unpack_cache()
+        ctx.unpack_cache = active_cache if ctx.needs_input_grad[0] else None
         shapes = [(*x.shape[:-1], weight.shape[0]) for weight in weights]
         if x.numel():
             x_2d = x.reshape(-1, x.shape[-1])
@@ -122,7 +125,12 @@ class QtipJetfireSharedLinearFunction(torch.autograd.Function):
             outputs = tuple(
                 _linear_product(
                     packed_x,
-                    _unpack_weight(weight, scale_format=scale_format, allow_cache=not callable(source)),
+                    _unpack_weight(
+                        weight,
+                        scale_format=scale_format,
+                        allow_cache=not callable(source),
+                        cache=active_cache,
+                    ),
                     transpose_right=True,
                     bias=bias,
                     dtype=x.dtype,
@@ -165,7 +173,12 @@ class QtipJetfireSharedLinearFunction(torch.autograd.Function):
             # before the single inverse H64 crop back to the logical width.
             contribution = _linear_product(
                 packed_dy,
-                _unpack_weight(weight, scale_format=ctx.scale_format, allow_cache=not callable(ref.source)),
+                _unpack_weight(
+                    weight,
+                    scale_format=ctx.scale_format,
+                    allow_cache=not callable(ref.source),
+                    cache=ctx.unpack_cache,
+                ),
                 dtype=ctx.x_dtype,
             )
             dx_rot = contribution if dx_rot is None else dx_rot.add_(contribution)
