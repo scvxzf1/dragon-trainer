@@ -1,4 +1,4 @@
-"""MOSS 激活卸载队列，支持 CUDA 后端和纯 CPU mock 后端。"""
+"""MOSS 激活卸载队列，支持 CUDA/HIP 后端和纯 CPU mock 后端。"""
 
 from __future__ import annotations
 
@@ -8,8 +8,30 @@ from typing import Any, ContextManager, Optional, Protocol
 
 import torch
 
+from library.runtime import device_backend
+
 
 DEFAULT_OFFLOAD_THRESHOLD_BYTES = 4 * 1024 * 1024
+
+
+def _check_hip_offload_support(device, *, pin_memory: bool = True) -> None:
+    """Check the PyTorch HIP transfer primitives before allocating large host buffers."""
+    if not device_backend.is_rocm_backend() or torch.device(device).type != "cuda":
+        return
+    if not torch.cuda.is_available():
+        raise RuntimeError(f"MOSS HIP offload requested on {device}, but no HIP device is available")
+    try:
+        with torch.cuda.device(device):
+            stream = torch.cuda.Stream(device=device)
+            event = torch.cuda.Event()
+            event.record(stream)
+            torch.cuda.current_stream(device).wait_event(event)
+            if pin_memory and not torch.empty(1, device="cpu", pin_memory=True).is_pinned():
+                raise RuntimeError("pin_memory=True returned pageable memory")
+    except (AttributeError, RuntimeError, TypeError) as exc:
+        raise RuntimeError(
+            f"MOSS HIP offload on {device} failed the Stream/Event check (pin_memory={pin_memory}): {exc}"
+        ) from exc
 
 
 class OffloadBackend(Protocol):
@@ -52,7 +74,7 @@ class OffloadBackend(Protocol):
 
 
 class CudaOffloadBackend:
-    """默认 CUDA 后端，所有复制都由调用方提供的 stream 驱动。"""
+    """CUDA 和 HIP 均使用 PyTorch 的 torch.cuda 流与事件接口。"""
 
     def __init__(self, pin_memory: bool = True) -> None:
         self.pin_memory = pin_memory
@@ -67,7 +89,8 @@ class CudaOffloadBackend:
         return torch.cuda.current_stream(device)
 
     def create_stream(self, device: torch.device, kind: str) -> torch.cuda.Stream:
-        del kind
+        if kind == "d2h":
+            _check_hip_offload_support(device, pin_memory=self.pin_memory)
         return torch.cuda.Stream(device=device)
 
     def create_event(self, device: torch.device) -> torch.cuda.Event:
@@ -98,11 +121,11 @@ class CudaOffloadBackend:
 
     def async_d2h(self, destination: torch.Tensor, source: torch.Tensor, stream: Any) -> None:
         with torch.cuda.stream(stream):
-            destination.copy_(source, non_blocking=True)
+            destination.copy_(source, non_blocking=self.pin_memory)
 
     def async_h2d(self, destination: torch.Tensor, source: torch.Tensor, stream: Any) -> None:
         with torch.cuda.stream(stream):
-            destination.copy_(source, non_blocking=True)
+            destination.copy_(source, non_blocking=self.pin_memory)
 
     def record_stream(self, tensor: torch.Tensor, stream: torch.cuda.Stream) -> None:
         tensor.record_stream(stream)
@@ -505,6 +528,8 @@ class ActivationOffloadManager:
         self._returned_slot = None
         self._active_prefetch_slot = None
         self._active_prefetch_entry = None
+        self.copy_stream = None
+        self.prefetch_stream = None
         self._closed = True
 
 
