@@ -4,18 +4,22 @@
 __device__ __forceinline__ uint32_t cvta_smem(const void* ptr) {
     return static_cast<uint32_t>(__cvta_generic_to_shared(ptr));
 }
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
 __device__ __forceinline__ void cp_async_16(uint32_t smem_addr, const void* gmem_ptr, bool pred) {
     asm volatile("{\n .reg .pred p;\n setp.ne.b32 p,%0,0;\n @p cp.async.cg.shared.global [%1],[%2],16;\n @!p st.shared.v4.u32 [%1],{0,0,0,0};\n}\n" :: "r"((int)pred), "r"(smem_addr), "l"(gmem_ptr));
 }
 __device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commit_group;\n" ::); }
 template <int N> __device__ __forceinline__ void cp_async_wait() { asm volatile("cp.async.wait_group %0;\n" :: "n"(N)); }
+#endif
 
 __device__ __forceinline__ float decode_e8m0(uint8_t u) {
     return __uint_as_float(((uint32_t)u << 23) | (u == 255 ? 0x400000u : 0u));
 }
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
 __device__ __forceinline__ uint16_t float_to_bf16(float f) {
     uint16_t res; asm volatile("cvt.rn.bf16.f32 %0, %1;" : "=h"(res) : "f"(f)); return res;
 }
+#endif
 __device__ __forceinline__ float bf16_to_float(uint16_t h) {
     return __uint_as_float(((uint32_t)h) << 16);
 }
@@ -43,6 +47,13 @@ __device__ __forceinline__ void ldmatrix_b_16x32(const int8_t* sb_st, int n_base
         : "=r"(b_frag[0][0]), "=r"(b_frag[1][0]), "=r"(b_frag[0][1]), "=r"(b_frag[1][1]) : "r"(addr));
 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+#define JF_SM75_ONLY_WAVE2 1
+#include "jetfire_sm75_gemm.cuh"
+#undef JF_SM75_ONLY_WAVE2
+#endif
+
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
 // Reusable BF16 Tensor Core LoRA epilogue inside existing shared memory (0 extra SMEM!)
 // acc[2][WN_BLOCKS][4][4] sits in FP32 registers; smem has >= 36864 bytes allocated.
 // overlap_rows skips MMA work on warps whose rows overlap with the preceding CTA while
@@ -522,6 +533,7 @@ INST_64(jf_64_e8_e8_bf16_lora, true,  true,  0, true)
 INST_64(jf_64_fp_e8_bf16_lora, false, true,  0, true)
 INST_64(jf_64_e8_fp_bf16_lora, true,  false, 0, true)
 INST_64(jf_64_fp_fp_bf16_lora, false, false, 0, true)
+#endif  // SM80+ GEMMs
 
 // ============================================================================
 // 3. Coalesced 64x64 INT8 + Scale Transpose
@@ -620,13 +632,15 @@ __device__ void jf_quant_warp_impl(
 ) {
     int wid = threadIdx.x >> 5, lane = threadIdx.x & 31;
     int mt = blockIdx.z * gridDim.y + blockIdx.y, nt = blockIdx.x * 4 + wid;
-    if (mt >= M_tiles || nt >= N_tiles) return;
+    // K128 tail warps must participate in the shared reduction before exiting.
+    if (mt >= M_tiles || (!K128 && nt >= N_tiles)) return;
 
     int row_base = mt * 32, col_base = nt * 32;
     int r_in_tile = lane >> 2, c_off8 = (lane & 3) * 8, g_col = col_base + c_off8;
 
     float vals[4][8];
     float local_max = 0.0f;
+    bool lane_bad = false;
 
     bool full_c = (g_col + 8 <= N);
     bool row_contig = (stride_k == 1);
@@ -643,12 +657,11 @@ __device__ void jf_quant_warp_impl(
                 uint4 ld = *(const uint4*)(X16 + (int64_t)r * stride_m + g_col);
                 const uint16_t* h = (const uint16_t*)&ld;
                 #pragma unroll
-                for (int e=0;e<8;++e) { float v=bf16_to_float(h[e]); vals[p][e]=v; local_max=fmaxf(local_max, fabsf(v)); }
+                for (int e=0;e<8;++e) vals[p][e] = bf16_to_float(h[e]);
             } else {
                 #pragma unroll
                 for (int e=0;e<8;++e) {
-                    float v = (r < M && (g_col+e) < N) ? bf16_to_float(X16[(int64_t)r*stride_m + (int64_t)(g_col+e)*stride_k]) : 0.0f;
-                    vals[p][e]=v; local_max=fmaxf(local_max, fabsf(v));
+                    vals[p][e] = (r < M && (g_col+e) < N) ? bf16_to_float(X16[(int64_t)r*stride_m + (int64_t)(g_col+e)*stride_k]) : 0.0f;
                 }
             }
         } else if constexpr (IN_TYPE == 1) {
@@ -656,12 +669,11 @@ __device__ void jf_quant_warp_impl(
                 uint4 ld = *(const uint4*)(X16 + (int64_t)r * stride_m + g_col);
                 const uint16_t* h = (const uint16_t*)&ld;
                 #pragma unroll
-                for (int e=0;e<8;++e) { float v=fp16_to_float(h[e]); vals[p][e]=v; local_max=fmaxf(local_max, fabsf(v)); }
+                for (int e=0;e<8;++e) vals[p][e] = fp16_to_float(h[e]);
             } else {
                 #pragma unroll
                 for (int e=0;e<8;++e) {
-                    float v = (r < M && (g_col+e) < N) ? fp16_to_float(X16[(int64_t)r*stride_m + (int64_t)(g_col+e)*stride_k]) : 0.0f;
-                    vals[p][e]=v; local_max=fmaxf(local_max, fabsf(v));
+                    vals[p][e] = (r < M && (g_col+e) < N) ? fp16_to_float(X16[(int64_t)r*stride_m + (int64_t)(g_col+e)*stride_k]) : 0.0f;
                 }
             }
         } else {
@@ -670,22 +682,49 @@ __device__ void jf_quant_warp_impl(
                 float4 ld1 = *(const float4*)(X32 + (int64_t)r * stride_m + g_col + 4);
                 vals[p][0]=ld0.x; vals[p][1]=ld0.y; vals[p][2]=ld0.z; vals[p][3]=ld0.w;
                 vals[p][4]=ld1.x; vals[p][5]=ld1.y; vals[p][6]=ld1.z; vals[p][7]=ld1.w;
-                #pragma unroll
-                for (int e=0;e<8;++e) local_max=fmaxf(local_max, fabsf(vals[p][e]));
             } else {
                 #pragma unroll
                 for (int e=0;e<8;++e) {
-                    float v = (r < M && (g_col+e) < N) ? X32[(int64_t)r*stride_m + (int64_t)(g_col+e)*stride_k] : 0.0f;
-                    vals[p][e]=v; local_max=fmaxf(local_max, fabsf(v));
+                    vals[p][e] = (r < M && (g_col+e) < N) ? X32[(int64_t)r*stride_m + (int64_t)(g_col+e)*stride_k] : 0.0f;
                 }
             }
         }
+        // Check every load before fmaxf can discard a NaN. Padding is finite zero.
+        #pragma unroll
+        for (int e=0;e<8;++e) {
+            float v = vals[p][e];
+            lane_bad |= !isfinite(v);
+            local_max = fmaxf(local_max, fabsf(v));
+        }
     }
 
+    bool tile_bad = (__any_sync(0xffffffffu, lane_bad) != 0);
     #pragma unroll
     for (int off = 16; off >= 1; off >>= 1) local_max = fmaxf(local_max, __shfl_xor_sync(0xFFFFFFFFu, local_max, off));
 
-    if constexpr (K128) local_max = quant_group_max(local_max);
+    if constexpr (K128) {
+        __shared__ bool bad[4];
+        if (lane == 0) bad[wid] = tile_bad;
+        // The barrier inside quant_group_max publishes both maxima and flags.
+        local_max = quant_group_max(local_max);
+        tile_bad = bad[0] | bad[1] | bad[2] | bad[3];
+        if (nt >= N_tiles) return;
+    }
+    int N_pad = N_tiles * 32;
+    if (tile_bad) {
+        // A zero dot times a NaN scale still propagates overflow through GEMM.
+        if (lane == 0) {
+            int64_t idx = (int64_t)mt * N_tiles + nt;
+            if constexpr (IS_E8M0) ((uint8_t*)S)[idx] = 255u;
+            else ((float*)S)[idx] = __uint_as_float(0x7fc00000u);
+        }
+        #pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            int r = row_base + p * 8 + r_in_tile;
+            *(uint2*)(Q + (int64_t)r * N_pad + g_col) = make_uint2(0u, 0u);
+        }
+        return;
+    }
     float inv_scale = 0.0f;
     float fp32_denom = 1.0f;
     if constexpr (IS_E8M0) {
@@ -706,7 +745,6 @@ __device__ void jf_quant_warp_impl(
         fp32_denom = (local_max == 0.0f) ? 1.0f : decoded;
     }
 
-    int N_pad = N_tiles * 32;
     uint32_t k0 = (uint32_t)seed, k1 = (uint32_t)(seed >> 32);
     #pragma unroll
     for (int p = 0; p < 4; ++p) {
@@ -760,6 +798,7 @@ extern "C" __global__ void jf_q_fp32_e8_sr(const void* X, int8_t* Q, void* S, in
 extern "C" __global__ void jf_q_fp32_fp(const void* X, int8_t* Q, void* S, int M, int N, int64_t sm, int64_t sk, int Mt, int Nt, uint64_t sd) { jf_quant_warp_impl<2,false,false>(X,Q,S,M,N,sm,sk,Mt,Nt,sd); }
 extern "C" __global__ void jf_q_fp32_sr(const void* X, int8_t* Q, void* S, int M, int N, int64_t sm, int64_t sk, int Mt, int Nt, uint64_t sd) { jf_quant_warp_impl<2,false,true>(X,Q,S,M,N,sm,sk,Mt,Nt,sd); }
 
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
 // ============================================================================
 // 5. BF16 Tensor-Core Fused LoRA Up + Add (standalone fallback when not fused into GEMM)
 // ============================================================================
@@ -1867,3 +1906,4 @@ extern "C" __global__ void jf_norm_bwd_params_bf16(
     if (DW != nullptr) atomicAdd(DW + col, dw_acc);
     if (DB != nullptr) atomicAdd(DB + col, db_acc);
 }
+#endif  // SM80+ BF16 kernels

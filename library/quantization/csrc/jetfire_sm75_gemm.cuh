@@ -355,12 +355,14 @@ extern "C" __global__ __launch_bounds__(THREADS, 2) void NAME( \
         A, B, SA, SB, bias, out, M, N, Mp, Kp, hidden, up, rank); \
 }
 
+#ifndef JF_SM75_ONLY_WAVE2
 JF_SM75_ENTRY(jf_sm75_e8_bf16,      true,  true, false, false, 0, 128, 128, 64, 2, 8, false, 256)
 JF_SM75_ENTRY(jf_sm75_fp_bf16,      false, true, false, false, 0, 128, 128, 64, 2, 8, false, 256)
 JF_SM75_ENTRY(jf_sm75_e8_fp16,      true,  true, false, false, 1, 128, 128, 64, 2, 8, false, 256)
 JF_SM75_ENTRY(jf_sm75_e8_fp16_lora, true,  true, false, true,  1, 128, 128, 64, 2, 8, false, 256)
 JF_SM75_ENTRY(jf_sm75_e8_bf16_tail, true,  true, false, false, 0, 128, 64,  64, 2, 8, false, 256)
 JF_SM75_ENTRY(jf_sm75_e8_fp16_tail, true,  true, false, false, 1, 128, 64,  64, 2, 8, false, 256)
+#endif
 
 // FnId 8..15 in dispatch order. Bit 0 selects FP32 SA, bit 1 FP32 SB,
 // and bit 2 FP32 output. All eight entries accept optional bias.
@@ -376,6 +378,7 @@ JF_SM75_WAVE2(jf_sm75_e8_fp_fp32, true,  false, 2)
 JF_SM75_WAVE2(jf_sm75_fp_fp_fp32, false, false, 2)
 #undef JF_SM75_WAVE2
 
+#ifndef JF_SM75_ONLY_WAVE2
 // EXPERIMENTAL / UNVERIFIED ON SILICON
 // A/D compare one-barrier prefetch vs two-barrier staging at equal GROUP_M.
 // B halves tail threads for wave balance. C needs <= 80 regs/thread for
@@ -384,5 +387,6 @@ JF_SM75_ENTRY(jf_sm75_candidate_a, true, true, false, false, 0, 128, 128, 64, 2,
 JF_SM75_ENTRY(jf_sm75_candidate_b, true, true, false, false, 0, 128, 64,  64, 2, 8, false, 128)
 JF_SM75_ENTRY(jf_sm75_candidate_c, true, true, false, false, 0, 128, 128, 32, 2, 8, false, 256)
 JF_SM75_ENTRY(jf_sm75_candidate_d, true, true, false, false, 0, 128, 128, 64, 2, 4, false, 256)
+#endif
 #undef JF_SM75_ENTRY
 #endif

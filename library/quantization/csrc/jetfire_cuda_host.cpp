@@ -9,9 +9,12 @@
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <iterator>
 #include <limits>
+#include <map>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -167,7 +170,29 @@ static const char* kFnNames[FN_COUNT] = {
     "jf_aligned_k128_lora_bias",
 };
 
+// Same scale/output bit order and 18 arguments as FnId 8..15.
+static constexpr const char* kSm75GemmNames[] = {
+    "jf_sm75_e8_e8_fp16",
+    "jf_sm75_fp_e8_fp16",
+    "jf_sm75_e8_fp_fp16",
+    "jf_sm75_fp_fp_fp16",
+    "jf_sm75_e8_e8_fp32",
+    "jf_sm75_fp_e8_fp32",
+    "jf_sm75_e8_fp_fp32",
+    "jf_sm75_fp_fp_fp32",
+};
+static_assert(std::size(kSm75GemmNames) == FN_128_FP_FP_FP32 - FN_128_E8_E8_FP16 + 1);
+
+static const char* sm75_fn_name(int id) {
+    if (id >= FN_128_E8_E8_FP16 && id <= FN_128_FP_FP_FP32) {
+        return kSm75GemmNames[id - FN_128_E8_E8_FP16];
+    }
+    if (id >= FN_TR_U8 && id <= FN_Q_FP32_K128) return kFnNames[id];
+    return nullptr;
+}
+
 constexpr int kMaxDevs = 32;
+constexpr int kSmemSm75 = 32768;  // Two (128 + 128) x 64 INT8 stages.
 constexpr int kSmemK128 = 2 * 2 * 128 * 128;  // Two complete A/B groups.
 constexpr int kSmem128 = 3 * (128 * 64 + 128 * 64); // 49152
 constexpr int kSmem64  = 3 * (64 * 64 + 128 * 64);  // 36864
@@ -176,13 +201,25 @@ struct DeviceState {
     CUcontext ctx = nullptr;
     CUmodule mod = nullptr;
     int sm_count = 0;
+    bool is_sm75 = false;
+    bool is_sm86 = false;
     std::array<CUfunction, FN_COUNT> fns{};
     std::once_flag loaded;
+
+    bool has_bf16_kernel(FnId id) const {
+        return !is_sm75 && fns[id] != nullptr;
+    }
 };
+
+static inline CUfunction checked_fn(const DeviceState& ds, int fn_id) {
+    TORCH_CHECK(ds.fns[fn_id] != nullptr, "Jetfire CUDA kernel unavailable for FnId ", fn_id);
+    return ds.fns[fn_id];
+}
 
 static std::mutex g_mu;
 static std::array<DeviceState, kMaxDevs> g_devs;
-static std::string g_cubin_path;
+// A second device of the same capability can lazily load the validated binary.
+static std::map<std::pair<int, int>, std::string> g_cubin_paths;
 static std::atomic<uint64_t> g_sr_seed{0x123456789ABCDEF1ULL};
 
 static inline uint64_t next_sr_seed() {
@@ -196,28 +233,44 @@ static inline void bind_device_ctx(const DeviceState& ds) {
     }
 }
 
-static void load_device(DeviceState& ds, int dev) {
+static void load_device(DeviceState& ds, int dev, const std::string* cubin_path) {
     std::lock_guard<std::mutex> lock(g_mu);
-    TORCH_CHECK(!g_cubin_path.empty(), "Jetfire CUDA cubin path not initialized");
     (void)at::cuda::getCurrentCUDAStream(dev);
     CUdevice cu_dev = 0;
     CUresult res = cuDeviceGet(&cu_dev, dev);
     TORCH_CHECK(res == CUDA_SUCCESS, "cuDeviceGet failed: ", (int)res);
+    int major = 0, minor = 0;
+    res = cuDeviceGetAttribute(&major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, cu_dev);
+    TORCH_CHECK(res == CUDA_SUCCESS, "cuDeviceGetAttribute(major) failed: ", (int)res);
+    res = cuDeviceGetAttribute(&minor, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, cu_dev);
+    TORCH_CHECK(res == CUDA_SUCCESS, "cuDeviceGetAttribute(minor) failed: ", (int)res);
+    ds.is_sm75 = major == 7 && minor == 5;
+    ds.is_sm86 = major == 8 && minor == 6;
+    TORCH_CHECK(ds.is_sm75 || major >= 8, "Unsupported Jetfire CUDA capability ", major, ".", minor);
+    const auto cap = std::make_pair(major, minor);
+    auto cached = g_cubin_paths.find(cap);
+    TORCH_CHECK(cubin_path || cached != g_cubin_paths.end(),
+                "Jetfire CUDA cubin not initialized for SM", major, minor,
+                ". Call ensure_jetfire_cuda_loaded() with this device current.");
+    const auto& path = cubin_path ? *cubin_path : cached->second;
     res = cuDevicePrimaryCtxRetain(&ds.ctx, cu_dev);
     TORCH_CHECK(res == CUDA_SUCCESS, "cuDevicePrimaryCtxRetain failed: ", (int)res);
     try {
         res = cuCtxSetCurrent(ds.ctx);
         TORCH_CHECK(res == CUDA_SUCCESS, "cuCtxSetCurrent failed: ", (int)res);
-        auto* properties = at::cuda::getDeviceProperties(dev);
-        if (properties->major == 8 && properties->minor == 6) {
-            ds.sm_count = properties->multiProcessorCount;
-        }
-        res = cuModuleLoad(&ds.mod, g_cubin_path.c_str());
+        ds.sm_count = at::cuda::getDeviceProperties(dev)->multiProcessorCount;
+        res = cuModuleLoad(&ds.mod, path.c_str());
         TORCH_CHECK(res == CUDA_SUCCESS, "cuModuleLoad failed: ", (int)res);
+        ds.fns.fill(nullptr);
         for (int i = 0; i < FN_COUNT; ++i) {
-            res = cuModuleGetFunction(&ds.fns[i], ds.mod, kFnNames[i]);
-            TORCH_CHECK(res == CUDA_SUCCESS, "cuModuleGetFunction(", kFnNames[i], ") failed: ", (int)res);
-            if (i >= FN_ALIGNED_K128) {
+            const char* name = ds.is_sm75 ? sm75_fn_name(i) : kFnNames[i];
+            if (!name) continue;
+            res = cuModuleGetFunction(&ds.fns[i], ds.mod, name);
+            TORCH_CHECK(res == CUDA_SUCCESS, "cuModuleGetFunction(", name, ") failed: ", (int)res);
+            if (ds.is_sm75) {
+                if (i < FN_128_E8_E8_FP16 || i > FN_128_FP_FP_FP32) continue;
+                res = cuFuncSetAttribute(ds.fns[i], CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, kSmemSm75);
+            } else if (i >= FN_ALIGNED_K128) {
                 res = cuFuncSetAttribute(ds.fns[i], CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, kSmemK128);
             } else if (i == FN_ALIGNED_E8_TAIL || i == FN_ALIGNED_E8_S12_TAIL || i == FN_ALIGNED_FP_S12_TAIL) {
                 res = cuFuncSetAttribute(ds.fns[i], CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, kSmem64);
@@ -226,20 +279,22 @@ static void load_device(DeviceState& ds, int dev) {
             } else if (i <= FN_64_FP_FP_BF16_LORA) {
                 res = cuFuncSetAttribute(ds.fns[i], CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, kSmem64);
             }
-            TORCH_CHECK(res == CUDA_SUCCESS, "cuFuncSetAttribute(", kFnNames[i], ") failed: ", (int)res);
+            TORCH_CHECK(res == CUDA_SUCCESS, "cuFuncSetAttribute(", name, ") failed: ", (int)res);
         }
+        if (cubin_path) g_cubin_paths[cap] = path;
     } catch (...) {
         if (ds.mod) cuModuleUnload(ds.mod);
         ds.mod = nullptr;
+        ds.fns.fill(nullptr);
         cuDevicePrimaryCtxRelease(cu_dev);
         throw;
     }
 }
 
-static DeviceState& ensure_device_loaded(int dev) {
+static DeviceState& ensure_device_loaded(int dev, const std::string* cubin_path = nullptr) {
     TORCH_CHECK(dev >= 0 && dev < kMaxDevs, "Invalid CUDA device index ", dev);
     DeviceState& ds = g_devs[dev];
-    std::call_once(ds.loaded, [&] { load_device(ds, dev); });
+    std::call_once(ds.loaded, [&] { load_device(ds, dev, cubin_path); });
     bind_device_ctx(ds);
     return ds;
 }
@@ -327,12 +382,21 @@ static dim3 quant_grid(int64_t row_tiles, int64_t col_tiles) {
     return dim3((col_tiles + 3) / 4, std::min<int64_t>(row_tiles, 65535), (row_tiles + 65534) / 65535);
 }
 
+static inline void check_sm75_gemm_shape(int64_t M_pad, int64_t N, int64_t K) {
+    // The last M tile slides back inside Mp. N and K have no masked loads.
+    TORCH_CHECK(M_pad >= 128 && M_pad % 32 == 0,
+                "Jetfire SM75 GEMM requires M_pad >= 128 and divisible by 32, got M_pad=", M_pad);
+    TORCH_CHECK(N % 128 == 0, "Jetfire SM75 GEMM requires N divisible by 128, got N=", N);
+    TORCH_CHECK(K % 64 == 0, "Jetfire SM75 GEMM requires K divisible by 64, got K=", K);
+}
+
 static std::tuple<torch::Tensor, torch::Tensor> jf_quantize_internal(
     const torch::Tensor& x,
     bool is_e8m0,
     bool stochastic,
     uint64_t seed,
-    bool k128 = false
+    bool k128 = false,
+    int64_t gemm_n = 0
 ) {
     TORCH_CHECK(x.is_cuda(), "jf_quantize requires CUDA tensor");
     c10::cuda::CUDAGuard guard(x.device());
@@ -350,12 +414,14 @@ static std::tuple<torch::Tensor, torch::Tensor> jf_quantize_internal(
         return {codes, scales};
     }
 
+    int64_t Mt = (M + 31) / 32;
+    int64_t Kt = (K + 31) / 32;
+    // Linear knows the next GEMM width. Leave standalone quantization unrestricted.
+    if (ds.is_sm75 && gemm_n > 0) check_sm75_gemm_shape(Mt * 32, gemm_n, K);
     auto mat = (x.dim() == 2) ? x : x.reshape({M, K});
     if (mat.stride(1) != 1 && mat.stride(0) != 1) {
         mat = mat.contiguous();
     }
-    int64_t Mt = (M + 31) / 32;
-    int64_t Kt = (K + 31) / 32;
     auto codes = torch::empty({Mt * 32, Kt * 32}, x.options().dtype(torch::kInt8));
     auto scales = torch::empty({Mt, Kt}, x.options().dtype(is_e8m0 ? torch::kUInt8 : torch::kFloat32));
 
@@ -366,8 +432,7 @@ static std::tuple<torch::Tensor, torch::Tensor> jf_quantize_internal(
     else TORCH_CHECK_VALUE(false, "Unsupported Jetfire quantize dtype");
 
     int mode_off = (is_e8m0 ? 0 : 2) + (stochastic ? 1 : 0);
-    CUfunction fn = k128 ? ds.fns[FN_Q_BF16_K128 + dtype_off / 4]
-                         : ds.fns[FN_Q_BF16_E8 + dtype_off + mode_off];
+    int fn_id = k128 ? FN_Q_BF16_K128 + dtype_off / 4 : FN_Q_BF16_E8 + dtype_off + mode_off;
 
     const void* x_ptr = mat.data_ptr();
     void* q_ptr = codes.data_ptr();
@@ -379,7 +444,7 @@ static std::tuple<torch::Tensor, torch::Tensor> jf_quantize_internal(
     void* params[] = { &x_ptr, &q_ptr, &s_ptr, &m, &n, &sm, &sk, &mt, &kt, &sd };
     auto grid = quant_grid(Mt, Kt);
     CUstream stream = (CUstream)at::cuda::getCurrentCUDAStream().stream();
-    CUresult res = cuLaunchKernel(fn, grid.x, grid.y, grid.z, 128, 1, 1, 0, stream, params, nullptr);
+    CUresult res = cuLaunchKernel(checked_fn(ds, fn_id), grid.x, grid.y, grid.z, 128, 1, 1, 0, stream, params, nullptr);
     TORCH_CHECK(res == CUDA_SUCCESS, "jf_quantize launch failed: ", (int)res);
     return {codes, scales};
 }
@@ -394,13 +459,21 @@ static torch::Tensor jf_lora_up_add_internal(
     int64_t R = hidden.size(-1);
     int64_t M = matrix_rows(base);
     check_lora(hidden, weight, M, N, base.device());
-    if (M == 0 || N == 0 || R == 0 || R > 64 || base.scalar_type() != torch::kBFloat16) {
-        auto h = hidden.reshape({M, R}).to(base.scalar_type());
-        auto delta = at::matmul(h, weight.to(base.scalar_type()).t()).reshape(base.sizes());
-        return base + delta.to(base.scalar_type());
-    }
     c10::cuda::CUDAGuard guard(base.device());
     DeviceState& ds = ensure_device_loaded(base.get_device());
+    if (M == 0 || N == 0 || R == 0 || R > 64 || base.scalar_type() != torch::kBFloat16 ||
+        !ds.has_bf16_kernel(FN_LORA_UP_ADD_BF16)) {
+        // Turing cannot rely on a dense BF16 matmul in the ATen fallback either.
+        auto dtype = base.scalar_type();
+        c10::optional<c10::impl::ExcludeDispatchKeyGuard> no_autocast;
+        if (ds.is_sm75) {
+            no_autocast.emplace(c10::DispatchKey::AutocastCUDA);
+            if (dtype == torch::kBFloat16) dtype = torch::kFloat32;
+        }
+        auto h = hidden.reshape({M, R}).to(dtype);
+        auto delta = at::matmul(h, weight.to(dtype).t()).reshape(base.sizes());
+        return base + delta.to(base.scalar_type());
+    }
     auto base_c = base.contiguous();
     if (uintptr_t(base_c.data_ptr()) & 3u) base_c = base_c.clone();
     auto hid_bf = (hidden.scalar_type() == torch::kBFloat16) ? hidden : hidden.to(torch::kBFloat16);
@@ -417,7 +490,7 @@ static torch::Tensor jf_lora_up_add_internal(
     void* params[] = { &bp, &hp, &wp, &op, &m, &n, &r };
     CUstream stream = (CUstream)at::cuda::getCurrentCUDAStream().stream();
     CUresult res = cuLaunchKernel(
-        ds.fns[FN_LORA_UP_ADD_BF16],
+        checked_fn(ds, FN_LORA_UP_ADD_BF16),
         (unsigned int)((N + 63) / 64), (unsigned int)((M + 63) / 64), 1,
         128, 1, 1, 0, stream, params, nullptr
     );
@@ -466,6 +539,7 @@ static torch::Tensor jf_gemm_internal(
             out = torch::zeros({M, N}, left_codes.options().dtype(out_dtype));
         }
         if (has_lora && M > 0 && N > 0) {
+            if (ds.is_sm75) return jf_lora_up_add_internal(out, *lora_h_opt, *lora_w_opt);
             int64_t R = lora_w_opt->size(1);
             out = out + at::matmul(lora_h_opt->reshape({M, R}).to(out_dtype), lora_w_opt->to(out_dtype).t());
         }
@@ -475,6 +549,16 @@ static torch::Tensor jf_gemm_internal(
     int64_t M_pad = left_codes.size(0);
     int64_t K_pad = left_codes.size(1);
     int64_t N_pad = transpose_right ? right_codes.size(0) : right_codes.size(1);
+    if (ds.is_sm75) {
+        check_sm75_gemm_shape(M_pad, N, K);
+        TORCH_CHECK(N == N_pad && K == K_pad, "Jetfire SM75 GEMM requires N == N_pad and K == K_pad");
+        // K128 repeats each E8M0 scale in four K32 slots. SM75 consumes all four
+        // independently. Only SM86 can combine the integer dots before scaling.
+        TORCH_CHECK(!k128 || (transpose_right && left_e8m0 && right_e8m0 && K % 128 == 0),
+                    "Jetfire SM75 K128 requires transpose_right, two E8M0 operands and K divisible by 128");
+        TORCH_CHECK(((uintptr_t(left_codes.data_ptr()) | uintptr_t(right_codes.data_ptr())) & 15u) == 0,
+                    "Jetfire SM75 GEMM requires 16-byte aligned INT8 codes");
+    }
 
     const int8_t* rc_ptr = nullptr;
     const void* rs_ptr = nullptr;
@@ -502,9 +586,9 @@ static torch::Tensor jf_gemm_internal(
         const void* ss = right_scales.data_ptr();
         int rp = (int)R_pad, cp = (int)C_pad, rt = (int)R_tiles, ct = (int)C_tiles;
         void* p_tr[] = { &sq, &ss, &rc_ptr, &rs_ptr, &rp, &cp, &rt, &ct };
-        CUfunction fn_tr = ds.fns[right_e8m0 ? FN_TR_U8 : FN_TR_F32];
         CUresult res_tr = cuLaunchKernel(
-            fn_tr, (unsigned int)((C_pad + 63) / 64), (unsigned int)((R_pad + 63) / 64), 1,
+            checked_fn(ds, right_e8m0 ? FN_TR_U8 : FN_TR_F32),
+            (unsigned int)((C_pad + 63) / 64), (unsigned int)((R_pad + 63) / 64), 1,
             256, 1, 1, 0, stream, p_tr, nullptr
         );
         TORCH_CHECK(res_tr == CUDA_SUCCESS, "jf_tr_64x64 launch failed: ", (int)res_tr);
@@ -515,7 +599,8 @@ static torch::Tensor jf_gemm_internal(
     // The kernel reads bias in its output format. Accumulate mixed-dtype
     // biases before narrowing to avoid rounding away cancellation terms.
     const auto requested_dtype = out_dtype;
-    if (bias_opt && bias_opt->defined() && bias_opt->scalar_type() != out_dtype) {
+    if ((ds.is_sm75 && out_dtype == torch::kBFloat16) ||
+        (bias_opt && bias_opt->defined() && bias_opt->scalar_type() != out_dtype)) {
         out_dtype = torch::kFloat32;
     }
     auto Y = torch::empty({M, N}, left_codes.options().dtype(out_dtype));
@@ -528,9 +613,17 @@ static torch::Tensor jf_gemm_internal(
             : bias_opt->to(out_dtype).contiguous();
         bias_ptr = bias_c.data_ptr();
     }
+    if (ds.is_sm75) {
+        TORCH_CHECK((out_dtype == torch::kHalf || out_dtype == torch::kFloat32) &&
+                    (!bias_ptr || bias_c.scalar_type() == out_dtype),
+                    "Jetfire SM75 GEMM requires FP16 or FP32 output and matching bias");
+        const uintptr_t alignment = out_dtype == torch::kFloat32 ? 8u : 4u;
+        TORCH_CHECK(((uintptr_t(Y.data_ptr()) | uintptr_t(bias_ptr)) & (alignment - 1)) == 0,
+                    "Jetfire SM75 GEMM requires ", alignment, "-byte aligned output and bias");
+    }
 
     int64_t R = has_lora ? lora_w_opt->size(1) : 0;
-    bool fuse_lora_in_kernel = has_lora && (R >= 1 && R <= 64) && (out_dtype == torch::kBFloat16);
+    bool fuse_lora_in_kernel = !ds.is_sm75 && has_lora && (R >= 1 && R <= 64) && (out_dtype == torch::kBFloat16);
 
     const uint16_t* lh_ptr = nullptr;
     const uint16_t* lw_ptr = nullptr;
@@ -554,7 +647,7 @@ static torch::Tensor jf_gemm_internal(
     // Check structural eligibility for the SM86 aligned 128x128 kernel:
     // slides the final 128-row tile inside packed rows, requires full 128-col N & 64-col K tiles.
     const bool aligned_eligible =
-        ds.sm_count > 0 && out_dtype == torch::kBFloat16 && right_e8m0 &&
+        ds.is_sm86 && ds.sm_count > 0 && out_dtype == torch::kBFloat16 && right_e8m0 &&
         M_pad >= 128 && N == N_pad && N % 128 == 0 &&
         K == K_pad && K >= 128 && K % 64 == 0 && K <= std::numeric_limits<int>::max() / 64 &&
         right_codes.size(transpose_right ? 1 : 0) == K &&
@@ -566,7 +659,7 @@ static torch::Tensor jf_gemm_internal(
         (left_e8m0 || (!bias_ptr && !fuse_lora_in_kernel));
 
     // Aligned SM86 projections can use a full tile even for short sequence chunks.
-    bool use_small_m = !aligned_eligible && (M <= 768 && out_dtype == torch::kBFloat16);
+    bool use_small_m = !ds.is_sm75 && !aligned_eligible && (M <= 768 && out_dtype == torch::kBFloat16);
     FnId fn_id;
     int BM, threads, smem;
     int scale_idx = (!left_e8m0 ? 1 : 0) + (!right_e8m0 ? 2 : 0);
@@ -574,7 +667,7 @@ static torch::Tensor jf_gemm_internal(
         BM = 64; threads = 128; smem = kSmem64;
         fn_id = (FnId)((fuse_lora_in_kernel ? FN_64_E8_E8_BF16_LORA : FN_64_E8_E8_BF16) + scale_idx);
     } else {
-        BM = 128; threads = 256; smem = kSmem128;
+        BM = 128; threads = 256; smem = ds.is_sm75 ? kSmemSm75 : kSmem128;
         if (out_dtype == torch::kBFloat16) {
             fn_id = (FnId)((fuse_lora_in_kernel ? FN_128_E8_E8_BF16_LORA : FN_128_E8_E8_BF16) + scale_idx);
         } else if (out_dtype == torch::kHalf) {
@@ -585,7 +678,7 @@ static torch::Tensor jf_gemm_internal(
         }
     }
 
-    const bool use_k128 = aligned_eligible && k128 && transpose_right && left_e8m0 && K % 128 == 0;
+    const bool use_k128 = ds.is_sm86 && aligned_eligible && k128 && transpose_right && left_e8m0 && K % 128 == 0;
     if (use_k128) {
         smem = kSmemK128;
         if (fuse_lora_in_kernel) {
@@ -614,13 +707,14 @@ static torch::Tensor jf_gemm_internal(
         &m, &n, &k, &mp, &np, &kp, &mt, &nt, &kt,
         &lh_ptr, &lw_ptr, &r_arg
     };
-    unsigned int grids = (unsigned int)(((M + BM - 1) / BM) * ((N + 127) / 128));
+    const int64_t grid_rows = ds.is_sm75 ? M_pad : M;
+    unsigned int grids = (unsigned int)(((grid_rows + BM - 1) / BM) * ((N + 127) / 128));
     // On deep-K projections, split the last tiles along N when they fill at
     // most one quarter of a two-CTA-per-SM wave. Each 128x128 tile becomes
     // two 128x64 CTAs. The preceding full waves keep their original layout.
     unsigned int tail_tiles = 0;
     FnId tail_fn = FN_ALIGNED_E8_S12_TAIL;
-    if ((fn_id == FN_ALIGNED_E8_S12 || fn_id == FN_ALIGNED_FP_S12) &&
+    if (ds.is_sm86 && (fn_id == FN_ALIGNED_E8_S12 || fn_id == FN_ALIGNED_FP_S12) &&
         ds.sm_count > 0 && K >= 4096) {
         unsigned int wave = (unsigned int)(2 * ds.sm_count);
         unsigned int rem = grids % wave;
@@ -630,13 +724,13 @@ static torch::Tensor jf_gemm_internal(
         }
     }
     CUresult res = cuLaunchKernel(
-        ds.fns[fn_id], grids - tail_tiles, 1, 1, (unsigned int)threads, 1, 1,
+        checked_fn(ds, fn_id), grids - tail_tiles, 1, 1, (unsigned int)threads, 1, 1,
         (unsigned int)smem, stream, params, nullptr
     );
     TORCH_CHECK(res == CUDA_SUCCESS, "jf_gemm launch failed: ", (int)res);
-    if (tail_tiles) {
+    if (ds.is_sm86 && tail_tiles) {
         res = cuLaunchKernel(
-            ds.fns[tail_fn], 2 * tail_tiles, 1, 1, 256, 1, 1,
+            checked_fn(ds, tail_fn), 2 * tail_tiles, 1, 1, 256, 1, 1,
             kSmem64, stream, params, nullptr
         );
         TORCH_CHECK(res == CUDA_SUCCESS, "jf_gemm tail launch failed: ", (int)res);
@@ -672,7 +766,7 @@ torch::Tensor cuda_linear_forward(
     int64_t M = matrix_rows(x);
     bool left_e8 = (scale_format != "fp32");
     bool right_e8 = (weight_scale_format != "fp32");
-    auto [xc, xs] = jf_quantize_internal(x, left_e8, false, 0ULL, k128);
+    auto [xc, xs] = jf_quantize_internal(x, left_e8, false, 0ULL, k128, out_features);
     auto y = jf_gemm_internal(
         xc, xs, w_codes, w_scales, bias,
         M, out_features, in_features,
@@ -735,6 +829,10 @@ torch::Tensor cuda_linear_backward(
     int64_t M = matrix_rows(grad_output);
 
     if (mode == "forward_int8_backward_bf16") {
+        c10::cuda::CUDAGuard guard(grad_output.device());
+        DeviceState& ds = ensure_device_loaded(grad_output.get_device());
+        TORCH_CHECK(!ds.is_sm75, "Jetfire SM75 backward requires bidirectional_int8, "
+                    "forward_int8_backward_bf16 uses dense BF16 matmul");
         torch::Tensor w_dense;
         if (weight_bf16_for_backward.has_value() && weight_bf16_for_backward->defined()) {
             w_dense = *weight_bf16_for_backward;
@@ -765,7 +863,7 @@ torch::Tensor cuda_linear_backward(
     bool dy_e8 = (backward_scale_format == "e8m0");
     bool w_e8 = (weight_scale_format == "e8m0");
     uint64_t seed = stochastic_rounding ? next_sr_seed() : 0ULL;
-    auto [dy_c, dy_s] = jf_quantize_internal(grad_output, dy_e8, stochastic_rounding, seed);
+    auto [dy_c, dy_s] = jf_quantize_internal(grad_output, dy_e8, stochastic_rounding, seed, false, in_features);
     auto dx = jf_gemm_internal(
         dy_c, dy_s, *w_codes, *w_scales, c10::nullopt,
         M, in_features, out_features,
@@ -799,7 +897,7 @@ torch::Tensor cuda_linear_lora_forward(
     int64_t M = matrix_rows(x);
     bool left_e8 = (scale_format != "fp32");
     bool right_e8 = (weight_scale_format != "fp32");
-    auto [xc, xs] = jf_quantize_internal(x, left_e8, false, 0ULL, k128);
+    auto [xc, xs] = jf_quantize_internal(x, left_e8, false, 0ULL, k128, out_features);
     auto y = jf_gemm_internal(
         xc, xs, w_codes, w_scales, bias,
         M, out_features, in_features,
@@ -885,9 +983,10 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> cuda_fused_gelu_quant_fw
         return {Y, Q, S};
     }
 
-    if (x.scalar_type() == torch::kBFloat16 && out_dtype == torch::kBFloat16) {
-        c10::cuda::CUDAGuard guard(x.device());
-        DeviceState& ds = ensure_device_loaded(x.get_device());
+    c10::cuda::CUDAGuard guard(x.device());
+    DeviceState& ds = ensure_device_loaded(x.get_device());
+    if (x.scalar_type() == torch::kBFloat16 && out_dtype == torch::kBFloat16 &&
+        ds.has_bf16_kernel(FN_FUSED_GELU_Q_BF16)) {
         auto x_c = x.is_contiguous() ? x : x.contiguous();
         auto Q = torch::empty({Mt * 32, Kt * 32}, x.options().dtype(torch::kInt8));
         auto S = torch::empty({Mt, Kt}, x.options().dtype(is_e8 ? torch::kUInt8 : torch::kFloat32));
@@ -901,7 +1000,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> cuda_fused_gelu_quant_fw
         CUstream stream = (CUstream)at::cuda::getCurrentCUDAStream().stream();
         auto grid = quant_grid(Mt, Kt);
         CUresult res = cuLaunchKernel(
-            ds.fns[FN_FUSED_GELU_Q_BF16], grid.x, grid.y, grid.z, 128, 1, 1, 0, stream, params, nullptr
+            checked_fn(ds, FN_FUSED_GELU_Q_BF16), grid.x, grid.y, grid.z, 128, 1, 1, 0, stream, params, nullptr
         );
         TORCH_CHECK(res == CUDA_SUCCESS, "jf_fused_gelu_quant_bf16 launch failed: ", (int)res);
         return {Y, Q, S};
@@ -925,9 +1024,10 @@ torch::Tensor cuda_fused_gelu_quant_bwd(
     int64_t numel = x.numel();
     auto dx = torch::empty(x.sizes(), x.options());
     if (numel == 0) return dx;
-    if (x.scalar_type() == torch::kBFloat16 && dy.scalar_type() == torch::kBFloat16) {
-        c10::cuda::CUDAGuard guard(x.device());
-        DeviceState& ds = ensure_device_loaded(x.get_device());
+    c10::cuda::CUDAGuard guard(x.device());
+    DeviceState& ds = ensure_device_loaded(x.get_device());
+    if (x.scalar_type() == torch::kBFloat16 && dy.scalar_type() == torch::kBFloat16 &&
+        ds.has_bf16_kernel(FN_FUSED_GELU_BWD_BF16)) {
         auto xc = x.is_contiguous() ? x : x.contiguous();
         auto dyc = dy.is_contiguous() ? dy : dy.contiguous();
         const void* xp = xc.data_ptr();
@@ -938,7 +1038,7 @@ torch::Tensor cuda_fused_gelu_quant_bwd(
         int64_t vecs = (numel + 7) / 8;
         unsigned int gx = (unsigned int)((vecs + 255) / 256);
         CUstream stream = (CUstream)at::cuda::getCurrentCUDAStream().stream();
-        CUresult res = cuLaunchKernel(ds.fns[FN_FUSED_GELU_BWD_BF16], gx, 1, 1, 256, 1, 1, 0, stream, params, nullptr);
+        CUresult res = cuLaunchKernel(checked_fn(ds, FN_FUSED_GELU_BWD_BF16), gx, 1, 1, 256, 1, 1, 0, stream, params, nullptr);
         TORCH_CHECK(res == CUDA_SUCCESS, "jf_fused_gelu_bwd_bf16 launch failed: ", (int)res);
         return dx;
     }
@@ -970,9 +1070,10 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> cuda_fused_swiglu_quant_
         return {Y, Q, S};
     }
 
-    if (gate.scalar_type() == torch::kBFloat16 && out_dtype == torch::kBFloat16) {
-        c10::cuda::CUDAGuard guard(gate.device());
-        DeviceState& ds = ensure_device_loaded(gate.get_device());
+    c10::cuda::CUDAGuard guard(gate.device());
+    DeviceState& ds = ensure_device_loaded(gate.get_device());
+    if (gate.scalar_type() == torch::kBFloat16 && out_dtype == torch::kBFloat16 &&
+        ds.has_bf16_kernel(FN_FUSED_SWIGLU_Q_BF16)) {
         auto gc = gate.is_contiguous() ? gate : gate.contiguous();
         auto uc = up.is_contiguous() ? up : up.contiguous();
         auto Q = torch::empty({Mt * 32, Kt * 32}, gate.options().dtype(torch::kInt8));
@@ -988,7 +1089,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> cuda_fused_swiglu_quant_
         CUstream stream = (CUstream)at::cuda::getCurrentCUDAStream().stream();
         auto grid = quant_grid(Mt, Kt);
         CUresult res = cuLaunchKernel(
-            ds.fns[FN_FUSED_SWIGLU_Q_BF16], grid.x, grid.y, grid.z, 128, 1, 1, 0, stream, params, nullptr
+            checked_fn(ds, FN_FUSED_SWIGLU_Q_BF16), grid.x, grid.y, grid.z, 128, 1, 1, 0, stream, params, nullptr
         );
         TORCH_CHECK(res == CUDA_SUCCESS, "jf_fused_swiglu_quant_bf16 launch failed: ", (int)res);
         return {Y, Q, S};
@@ -1016,9 +1117,10 @@ std::tuple<torch::Tensor, torch::Tensor> cuda_fused_swiglu_quant_bwd(
     auto dg = torch::empty(gate.sizes(), gate.options());
     auto du = torch::empty(up.sizes(), up.options());
     if (numel == 0) return {dg, du};
-    if (gate.scalar_type() == torch::kBFloat16 && dy.scalar_type() == torch::kBFloat16) {
-        c10::cuda::CUDAGuard guard(gate.device());
-        DeviceState& ds = ensure_device_loaded(gate.get_device());
+    c10::cuda::CUDAGuard guard(gate.device());
+    DeviceState& ds = ensure_device_loaded(gate.get_device());
+    if (gate.scalar_type() == torch::kBFloat16 && dy.scalar_type() == torch::kBFloat16 &&
+        ds.has_bf16_kernel(FN_FUSED_SWIGLU_BWD_BF16)) {
         auto gc = gate.is_contiguous() ? gate : gate.contiguous();
         auto uc = up.is_contiguous() ? up : up.contiguous();
         auto dyc = dy.is_contiguous() ? dy : dy.contiguous();
@@ -1031,7 +1133,7 @@ std::tuple<torch::Tensor, torch::Tensor> cuda_fused_swiglu_quant_bwd(
         int64_t vecs = (numel + 7) / 8;
         unsigned int gx = (unsigned int)((vecs + 255) / 256);
         CUstream stream = (CUstream)at::cuda::getCurrentCUDAStream().stream();
-        CUresult res = cuLaunchKernel(ds.fns[FN_FUSED_SWIGLU_BWD_BF16], gx, 1, 1, 256, 1, 1, 0, stream, params, nullptr);
+        CUresult res = cuLaunchKernel(checked_fn(ds, FN_FUSED_SWIGLU_BWD_BF16), gx, 1, 1, 256, 1, 1, 0, stream, params, nullptr);
         TORCH_CHECK(res == CUDA_SUCCESS, "jf_fused_swiglu_bwd_bf16 launch failed: ", (int)res);
         return {dg, du};
     }
@@ -1070,9 +1172,10 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> cuda_fused_situ_glu_quan
         return {Y, Q, S};
     }
 
-    if (x.scalar_type() == torch::kBFloat16 && out_dtype == torch::kBFloat16) {
-        c10::cuda::CUDAGuard guard(x.device());
-        DeviceState& ds = ensure_device_loaded(x.get_device());
+    c10::cuda::CUDAGuard guard(x.device());
+    DeviceState& ds = ensure_device_loaded(x.get_device());
+    if (x.scalar_type() == torch::kBFloat16 && out_dtype == torch::kBFloat16 &&
+        ds.has_bf16_kernel(FN_FUSED_SITU_GLU_Q_BF16)) {
         auto xc = x.is_contiguous() ? x : x.contiguous();
         auto Q = torch::empty({Mt * 32, Kt * 32}, x.options().dtype(torch::kInt8));
         auto S = torch::empty({Mt, Kt}, x.options().dtype(is_e8 ? torch::kUInt8 : torch::kFloat32));
@@ -1086,7 +1189,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> cuda_fused_situ_glu_quan
         CUstream stream = (CUstream)at::cuda::getCurrentCUDAStream().stream();
         auto grid = quant_grid(Mt, Kt);
         CUresult res = cuLaunchKernel(
-            ds.fns[FN_FUSED_SITU_GLU_Q_BF16], grid.x, grid.y, grid.z, 128, 1, 1, 0, stream, params, nullptr
+            checked_fn(ds, FN_FUSED_SITU_GLU_Q_BF16), grid.x, grid.y, grid.z, 128, 1, 1, 0, stream, params, nullptr
         );
         TORCH_CHECK(res == CUDA_SUCCESS, "jf_fused_situ_glu_quant_bf16 launch failed: ", (int)res);
         return {Y, Q, S};
@@ -1115,9 +1218,10 @@ torch::Tensor cuda_fused_situ_glu_quant_bwd(
                       "dy must match the producer output shape and device");
     auto dx = torch::empty(x.sizes(), x.options());
     if (M == 0 || K == 0) return dx;
-    if (x.scalar_type() == torch::kBFloat16 && dy.scalar_type() == torch::kBFloat16) {
-        c10::cuda::CUDAGuard guard(x.device());
-        DeviceState& ds = ensure_device_loaded(x.get_device());
+    c10::cuda::CUDAGuard guard(x.device());
+    DeviceState& ds = ensure_device_loaded(x.get_device());
+    if (x.scalar_type() == torch::kBFloat16 && dy.scalar_type() == torch::kBFloat16 &&
+        ds.has_bf16_kernel(FN_FUSED_SITU_GLU_BWD_BF16)) {
         auto xc = x.is_contiguous() ? x : x.contiguous();
         auto dyc = dy.is_contiguous() ? dy : dy.contiguous();
         const void* xp = xc.data_ptr();
@@ -1129,7 +1233,7 @@ torch::Tensor cuda_fused_situ_glu_quant_bwd(
         unsigned int gy = (unsigned int)std::min<int64_t>(M, 65535);
         unsigned int gz = (unsigned int)((M + 65534) / 65535);
         CUstream stream = (CUstream)at::cuda::getCurrentCUDAStream().stream();
-        CUresult res = cuLaunchKernel(ds.fns[FN_FUSED_SITU_GLU_BWD_BF16], gx, gy, gz, 256, 1, 1, 0, stream, params, nullptr);
+        CUresult res = cuLaunchKernel(checked_fn(ds, FN_FUSED_SITU_GLU_BWD_BF16), gx, gy, gz, 256, 1, 1, 0, stream, params, nullptr);
         TORCH_CHECK(res == CUDA_SUCCESS, "jf_fused_situ_glu_bwd_bf16 launch failed: ", (int)res);
         return dx;
     }
@@ -1237,9 +1341,11 @@ static std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, to
     bool m_ok = !has_mod || scale_opt->scalar_type() == torch::kBFloat16 || scale_opt->scalar_type() == torch::kFloat32;
     bool i_ok = !has_ids || sample_ids_opt->scalar_type() == torch::kInt32 || sample_ids_opt->scalar_type() == torch::kInt64;
 
-    if (x.scalar_type() == torch::kBFloat16 && out_dtype == torch::kBFloat16 && w_ok && b_ok && m_ok && i_ok) {
-        c10::cuda::CUDAGuard guard(x.device());
-        DeviceState& ds = ensure_device_loaded(x.get_device());
+    c10::cuda::CUDAGuard guard(x.device());
+    DeviceState& ds = ensure_device_loaded(x.get_device());
+    if (x.scalar_type() == torch::kBFloat16 && out_dtype == torch::kBFloat16 && w_ok && b_ok && m_ok && i_ok &&
+        ds.has_bf16_kernel(FN_NORM_STATS_BF16) &&
+        ds.has_bf16_kernel(FN_NORM_MOD_Q_STAGE2_BF16)) {
         auto xc = x.is_contiguous() ? x : x.contiguous();
         torch::Tensor wc, bc, scc, shc, idc;
         const void *wp = nullptr, *bp = nullptr, *scp = nullptr, *shp = nullptr, *idp = nullptr;
@@ -1270,7 +1376,7 @@ static std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, to
         void* p_stats[] = { &xp, &rp, &mp, &m_arg, &d_arg, &eps_f, &flags };
         CUstream stream = (CUstream)at::cuda::getCurrentCUDAStream().stream();
         CUresult res1 = cuLaunchKernel(
-            ds.fns[FN_NORM_STATS_BF16], (unsigned int)((M + 7) / 8), 1, 1, 256, 1, 1, 0, stream, p_stats, nullptr
+            checked_fn(ds, FN_NORM_STATS_BF16), (unsigned int)((M + 7) / 8), 1, 1, 256, 1, 1, 0, stream, p_stats, nullptr
         );
         TORCH_CHECK(res1 == CUDA_SUCCESS, "jf_norm_stats_bf16 launch failed: ", (int)res1);
 
@@ -1281,7 +1387,7 @@ static std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, to
         };
         auto grid = quant_grid(Mt, Dt);
         CUresult res2 = cuLaunchKernel(
-            ds.fns[FN_NORM_MOD_Q_STAGE2_BF16], grid.x, grid.y, grid.z, 128, 1, 1, 0, stream, p_s2, nullptr
+            checked_fn(ds, FN_NORM_MOD_Q_STAGE2_BF16), grid.x, grid.y, grid.z, 128, 1, 1, 0, stream, p_s2, nullptr
         );
         TORCH_CHECK(res2 == CUDA_SUCCESS, "jf_norm_mod_q_stage2_bf16 launch failed: ", (int)res2);
         return {Y, Q, S, rstd, mean};
@@ -1415,9 +1521,12 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     bool m_ok = !has_mod || scale_opt->scalar_type() == torch::kBFloat16 || scale_opt->scalar_type() == torch::kFloat32;
     bool i_ok = !has_ids || sample_ids_opt->scalar_type() == torch::kInt32 || sample_ids_opt->scalar_type() == torch::kInt64;
 
-    if (x.scalar_type() == torch::kBFloat16 && dy.scalar_type() == torch::kBFloat16 && w_ok && b_ok && m_ok && i_ok) {
-        c10::cuda::CUDAGuard guard(x.device());
-        DeviceState& ds = ensure_device_loaded(x.get_device());
+    c10::cuda::CUDAGuard guard(x.device());
+    DeviceState& ds = ensure_device_loaded(x.get_device());
+    if (x.scalar_type() == torch::kBFloat16 && dy.scalar_type() == torch::kBFloat16 && w_ok && b_ok && m_ok && i_ok &&
+        ds.has_bf16_kernel(FN_NORM_BWD_DX_1PASS_BF16) &&
+        ds.has_bf16_kernel(FN_NORM_BWD_DX_BF16) &&
+        ds.has_bf16_kernel(FN_NORM_BWD_PARAMS_BF16)) {
         CUstream stream = (CUstream)at::cuda::getCurrentCUDAStream().stream();
 
         auto xc = x.is_contiguous() ? x : x.contiguous();
@@ -1448,8 +1557,8 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
             bool use_1pass = ((D & 7) == 0) && D <= 6144 &&
                 ((((uintptr_t)xp | (uintptr_t)dyp | (uintptr_t)dxp) & 15u) == 0);
             CUresult r1 = use_1pass
-                ? cuLaunchKernel(ds.fns[FN_NORM_BWD_DX_1PASS_BF16], (unsigned int)M, 1, 1, 256, 1, 1, 0, stream, p_dx, nullptr)
-                : cuLaunchKernel(ds.fns[FN_NORM_BWD_DX_BF16], (unsigned int)((M + 7) / 8), 1, 1, 256, 1, 1, 0, stream, p_dx, nullptr);
+                ? cuLaunchKernel(checked_fn(ds, FN_NORM_BWD_DX_1PASS_BF16), (unsigned int)M, 1, 1, 256, 1, 1, 0, stream, p_dx, nullptr)
+                : cuLaunchKernel(checked_fn(ds, FN_NORM_BWD_DX_BF16), (unsigned int)((M + 7) / 8), 1, 1, 256, 1, 1, 0, stream, p_dx, nullptr);
             TORCH_CHECK(r1 == CUDA_SUCCESS, "jf_norm_bwd_dx failed: ", (int)r1);
         }
         if (mask & 30) {
@@ -1464,7 +1573,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
             if (gy == 0) gy = 1;
             void* p_pm[] = { &xp, &dyp, &wp, &bp, &scp, &idp, &rp, &mp, &dwp, &dbp, &dscp, &dshp, &m_arg, &d_arg, &seq_arg, &flags };
             CUresult r2 = cuLaunchKernel(
-                ds.fns[FN_NORM_BWD_PARAMS_BF16], gx, gy, 1, 128, 1, 1, 0, stream, p_pm, nullptr
+                checked_fn(ds, FN_NORM_BWD_PARAMS_BF16), gx, gy, 1, 128, 1, 1, 0, stream, p_pm, nullptr
             );
             TORCH_CHECK(r2 == CUDA_SUCCESS, "jf_norm_bwd_params_bf16 failed: ", (int)r2);
             if (mask & 2)  dw = dw_f.to(weight_opt->scalar_type());
@@ -1538,13 +1647,9 @@ static torch::Library register_cuda_kernels() {
 }
 
 void init_cubin(const std::string& cubin_path) {
-    {
-        std::lock_guard<std::mutex> lock(g_mu);
-        g_cubin_path = cubin_path;
-    }
-    // Do not replace the Triton dispatch until the driver has loaded every
-    // kernel. Loading the host .so alone does not validate the device binary.
-    ensure_device_loaded(c10::cuda::current_device());
+    TORCH_CHECK(!cubin_path.empty(), "Jetfire CUDA cubin path not initialized");
+    // Register once, only after all required symbols and attributes succeeded.
+    ensure_device_loaded(c10::cuda::current_device(), &cubin_path);
     static auto registrations = register_cuda_kernels();
 }
 

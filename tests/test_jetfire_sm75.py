@@ -1,0 +1,455 @@
+"""Offline SM75 regression tests, plus an opt-in TU102 GradScaler matrix.
+
+The standalone header, precision policy and CPU oracle run on Wave 1. Only
+checks of the new production wiring wait for the corresponding Wave 2 source.
+"""
+
+from __future__ import annotations
+
+import math
+import re
+import subprocess
+import tempfile
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+import torch
+
+from library.quantization import _jetfire_cuda_ops as ops
+from library.training import precision_policy
+from library.training.compat.policy import _CompatBuilder
+from library.training.compat.quant_checks import _check_jetfire_compat
+
+_CSRC = Path(__file__).resolve().parents[1] / "library/quantization/csrc"
+_CUDA_BIN = Path("/opt/conda-envs/cuda128/bin")
+_KERNELS = _CSRC / "jetfire_cuda_kernels.cu"
+_GEMM = _CSRC / "jetfire_sm75_gemm.cuh"
+_HOST = _CSRC / "jetfire_cuda_host.cpp"
+_FORMATS = ("fp32", "e8m0")
+_GEMMS = tuple(
+    f"jf_sm75_{left}_{right}_{out}"
+    for out in ("fp16", "fp32")
+    for right in ("e8", "fp")
+    for left in ("e8", "fp")
+)
+_AUX = (
+    "jf_tr_64x64_u8", "jf_tr_64x64_f32",
+    *(f"jf_q_{dtype}_{suffix}" for dtype in ("bf16", "fp16", "fp32") for suffix in ("e8", "e8_sr", "fp", "sr")),
+    *(f"jf_q_{dtype}_k128" for dtype in ("bf16", "fp16", "fp32")),
+)
+
+
+def test_sm75_compat_fp16(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (7, 5))
+    args = SimpleNamespace(
+        base_compute="w8a8_jetfire", mixed_precision="bf16",
+        jetfire_mode="bidirectional_int8", jetfire_backward_scale="fp32",
+    )
+    precision_policy.resolve_mixed_precision(args)
+    assert args.mixed_precision == "fp16"
+    assert "sm_75" in args._mixed_precision_source
+
+    def check(transfer="bf16", **overrides):
+        result = _CompatBuilder()
+        _check_jetfire_compat(
+            result, vars(args) | overrides, active=True, block_swap_enabled=True,
+            transfer_dtype=transfer, torch_compile=False,
+        )
+        assert not result.warnings
+        return [issue.code for issue in result.errors]
+
+    assert check() == []
+    assert check(jetfire_backward_scale="e8m0") == []
+    assert check(jetfire_mode="unknown") == ["invalid_jetfire_mode"]
+    assert check(jetfire_backward_scale="fp16") == ["invalid_jetfire_backward_scale"]
+    assert check(transfer="int8") == ["jetfire_block_swap_int8_mutex"]
+
+
+def test_sm75_target_cache_isolation(monkeypatch):
+    if not hasattr(ops, "_ptx_target_for_capability") and not hasattr(ops, "_SM75_GEMM"):
+        pytest.skip("Wave 2 host-ops pending: no _ptx_target_for_capability")
+    targets = {
+        (7, 5): "75", (8, 0): "80", (8, 6): "80", (8, 9): "80",
+        (9, 0): "80", (7, 0): None, (6, 1): None,
+    }
+    for capability, target in targets.items():
+        assert ops._ptx_target_for_capability(*capability) == target
+
+    digest = ops._source_digest()
+    read_bytes = Path.read_bytes
+    for header in (_GEMM, _CSRC / "jetfire_arch_traits.cuh"):
+        with monkeypatch.context() as patch:
+            def modified(path, name=header.name):
+                return read_bytes(path) + (b"\n" if path.name == name else b"")
+
+            patch.setattr(Path, "read_bytes", modified)
+            assert ops._source_digest() != digest, header.name
+        assert ops._source_digest() == digest
+
+    # Record actual compiler arguments and cache hits, without loading a driver.
+    outputs = {}
+
+    def capture(cmd, destination):
+        assert destination.name not in outputs
+        outputs[destination.name] = list(map(str, cmd))
+        destination.touch()
+
+    monkeypatch.setattr(ops, "_find_nvcc", lambda: str(_CUDA_BIN / "nvcc"))
+    monkeypatch.setattr(ops, "_find_ptxas", lambda: str(_CUDA_BIN / "ptxas"))
+    monkeypatch.setattr(ops, "_compile_to", capture)
+    with tempfile.TemporaryDirectory() as tmp:
+        for major, minor in ((7, 5), (8, 0), (8, 6), (7, 5)):
+            cap = f"{major}{minor}"
+            target = targets[major, minor]
+            cubin = ops._compile_cubin(Path(tmp), digest, major, minor)
+            assert cubin.name.endswith(f"_sm{cap}.cubin")
+            assembler = outputs[cubin.name]
+            assert f"-arch=sm_{cap}" in assembler
+            ptx, = (Path(arg) for arg in assembler if arg.endswith(".ptx"))
+            assert ptx.name.endswith(f"_compute{target}.ptx")
+            assert f"-arch=compute_{target}" in outputs[ptx.name]
+            assert f"-code=compute_{target}" in outputs[ptx.name]
+    assert len(outputs) == 5  # two PTX targets, three device binaries
+
+
+def _decode_e8m0(code):
+    return np.uint32((int(code) << 23) | (0x400000 if code == 255 else 0)).view(np.float32)
+
+
+def _reference_tile(tile, scale_format, stochastic_rounding, *, propagate):
+    """Model CUDA fmaxf/fminf NaN selection and the K32 scale bit patterns."""
+    tile_bad = not np.isfinite(tile).all()
+    peak = np.fmax.reduce(np.abs(tile), axis=None, initial=np.float32(0))
+    raw = peak / np.float32(127)
+    if scale_format == "e8m0":
+        bits = int(raw.view(np.uint32))
+        exponent = (bits >> 23) + bool(bits & 0x7FFFFF)
+        stored = min(254, max(1, exponent)) if peak else 0
+        if propagate and tile_bad:
+            stored = 255
+        scale = _decode_e8m0(stored)
+    else:
+        stored = np.float32(np.nan) if propagate and tile_bad else raw
+        scale = stored
+
+    if propagate and tile_bad:
+        return stored, scale, np.zeros_like(tile, dtype=np.int8)
+
+    # Reuse one deterministic jitter sequence in both arms. Only the scale
+    # carries the exception through the integer dot, independent of rounding.
+    with np.errstate(invalid="ignore"):
+        scaled = tile / scale if scale else np.zeros_like(tile)
+        if stochastic_rounding:
+            scaled += np.random.default_rng(75).random(tile.shape, dtype=np.float32) - 0.5
+        codes = np.rint(np.fmin(np.fmax(scaled, -127), 127)).astype(np.int8)
+    return stored, scale, codes
+
+
+@pytest.mark.parametrize("scale_format", _FORMATS)
+@pytest.mark.parametrize("stochastic_rounding", [False, True], ids=["rn", "sr"])
+@pytest.mark.parametrize("pattern", ["nan127", "posinf", "neginf", "cancel", "zero", "finite"])
+def test_sm75_nonfinite_reference_oracle(scale_format, stochastic_rounding, pattern):
+    values = {
+        "nan127": [np.nan, 127], "posinf": [np.inf], "neginf": [-np.inf],
+        "cancel": [np.inf, -np.inf], "zero": [], "finite": [96, -3.375, 0.625],
+    }[pattern]
+    tile = np.zeros((32, 32), dtype=np.float32)
+    tile[0, :len(values)] = values
+    old, old_scale, old_codes = _reference_tile(tile, scale_format, stochastic_rounding, propagate=False)
+    stored, scale, codes = _reference_tile(tile, scale_format, stochastic_rounding, propagate=True)
+    if pattern in ("zero", "finite"):
+        assert stored == old
+        np.testing.assert_array_equal(codes, old_codes)
+        if pattern == "zero":
+            assert scale == 0 and not codes.any()
+        elif scale_format == "e8m0":
+            assert stored == 127 and scale == 1
+            assert codes[0, :3].tolist() == ([96, -4, 0] if stochastic_rounding else [96, -3, 1])
+        else:
+            assert scale == np.float32(96 / 127)
+            assert codes[0, :3].tolist() == ([127, -5, 1] if stochastic_rounding else [127, -4, 1])
+        return
+
+    if pattern == "nan127":
+        assert old_scale == 1
+        assert old_codes[0, :2].tolist() == [-127, 127]
+    elif scale_format == "e8m0":
+        assert old == 254 and np.isfinite(old_scale)
+        if pattern == "cancel":
+            assert old_codes[0, :2].tolist() == [127, -127]
+    else:
+        # Legacy FP32 kept Inf as a scale. Only E8M0 capped its exponent.
+        assert np.isposinf(old_scale)
+
+    if pattern == "nan127" or (pattern == "cancel" and scale_format == "e8m0"):
+        # Dot against all ones cancels *before* multiplying by the large scale.
+        dot = int(old_codes[0].sum())
+        assert dot == 0 and math.fma(dot, float(old_scale), 0.0) == 0.0
+
+    if scale_format == "e8m0":
+        assert stored == 255
+    else:
+        assert np.isnan(stored)
+    assert np.isnan(scale) and scale.view(np.uint32) & 0x400000
+    # A zero dot times a quiet NaN must still poison the FP32 accumulator.
+    assert not codes.any()
+    dot = float(codes[0].sum())
+    assert math.isnan(math.fma(dot, float(scale), 0.0))
+    zero = torch.zeros((), dtype=torch.float32, device="cpu")
+    assert torch.isnan(torch.addcmul(zero, zero, zero.new_tensor(scale)))
+
+
+def _source(path):
+    return re.sub(r"//[^\n]*|/\*.*?\*/", "", path.read_text(encoding="utf-8"), flags=re.S)
+
+
+def _sm75_enabled():
+    return re.search(r"__CUDA_ARCH__\s*==\s*750\b", _source(_KERNELS)) is not None
+
+
+def _body(source, name):
+    """Top-level C++ definitions in these sources close at column zero."""
+    match = re.search(rf"\b{name}\s*\([^;{{]*\)\s*\{{(.*?)^\}}", source, re.M | re.S)
+    assert match, f"missing definition of {name}"
+    return re.sub(r"\s+", "", match[1])
+
+
+def test_sm75_quant_nonfinite_source_guard():
+    source = _source(_KERNELS)
+    quant = _body(source, "jf_quant_warp_impl")
+    if "lane_bad" not in quant and not _sm75_enabled():
+        pytest.skip("Wave 2 kernels pending: jf_quant_warp_impl has no lane_bad")
+
+    check = quant.index("lane_bad|=!isfinite(v)")
+    assert quant.index("v=vals[p][e]") < check < quant.index("fmaxf(")
+    vote = re.search(r"tile_bad=\(?__any_sync\(0xffffffffu?,lane_bad\)", quant, re.I)
+    assert vote and check < vote.start() < quant.index("__shfl_xor_sync")
+    # K128 must publish all four warp flags before any of them reads a peer.
+    group = quant[quant.index("ifconstexpr(K128)"):quant.index("if(tile_bad)")]
+    assert "__shared__boolbad[4]" in group
+    assert group.index("bad[wid]=tile_bad") < group.index("quant_group_max(local_max)") < group.index(
+        "tile_bad=bad[0]|bad[1]|bad[2]|bad[3]"
+    )
+    assert "__syncthreads()" in _body(source, "quant_group_max")
+    assert "!K128&&nt>=N_tiles" in quant[:check]
+
+    poison = quant[quant.index("if(tile_bad)"):quant.index("floatinv_scale")]
+    assert "ifconstexpr(IS_E8M0)((uint8_t*)S)[idx]=255u;" in poison
+    assert "else((float*)S)[idx]=__uint_as_float(0x7fc00000u);" in poison
+    assert "make_uint2(0u,0u)" in poison and "return;" in poison
+
+
+def _assert_sm75_manifest(source):
+    ids = re.search(r"enum\s+FnId\s*\{([^}]+)\}", source)[1].split(",")
+    ids = [item.strip() for item in ids]
+    assert ids[0].replace(" ", "").endswith("=0") and not any("=" in item for item in ids[1:])
+    assert ids[8:16] == [name.replace("jf_sm75", "FN_128").upper() for name in _GEMMS]
+    assert ids[24:26] == ["FN_TR_U8", "FN_TR_F32"]
+    assert ids[40] == "FN_Q_FP32_K128"
+
+    def names(table):
+        array = re.search(rf"\b{table}\s*\[\w*\]\s*=\s*\{{([^}}]+)\}}", source)
+        assert array, table
+        return tuple(re.findall(r'"(\w+)"', array[1]))
+
+    header = tuple(re.findall(r"^JF_SM75_WAVE2\((\w+),", _source(_GEMM), re.M))
+    assert names("kSm75GemmNames") == header == _GEMMS
+    assert names("kFnNames")[24:41] == _AUX
+    assert _body(source, "sm75_fn_name") == (
+        "if(id>=FN_128_E8_E8_FP16&&id<=FN_128_FP_FP_FP32){"
+        "returnkSm75GemmNames[id-FN_128_E8_E8_FP16];}"
+        "if(id>=FN_TR_U8&&id<=FN_Q_FP32_K128)returnkFnNames[id];"
+        "returnnullptr;"
+    )
+
+
+def test_sm75_host_wiring_guard():
+    source = _source(_HOST)
+    if "is_sm75" not in source and "jf_sm75_" not in source:
+        pytest.skip("Wave 2 host-ops pending: no SM75 DeviceState or symbol manifest")
+    _assert_sm75_manifest(source)
+    load = _body(source, "load_device")
+    assert "ds.is_sm75=major==7&&minor==5;" in load
+    assert "ds.is_sm86=major==8&&minor==6;" in load
+    assert "ds.is_sm75?sm75_fn_name(i):kFnNames[i]" in load
+    assert load.index("if(!name)continue;") < load.index("cuModuleGetFunction(&ds.fns[i],ds.mod,name)")
+    assert re.search(r"\bkSmemSm75\s*=\s*32768\s*;", source)
+    assert (
+        "if(ds.is_sm75){if(i<FN_128_E8_E8_FP16||i>FN_128_FP_FP_FP32)continue;"
+        "res=cuFuncSetAttribute(ds.fns[i],CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,kSmemSm75);"
+    ) in load
+
+    checked = _body(source, "checked_fn")
+    assert checked.index("TORCH_CHECK(ds.fns[fn_id]!=nullptr,") < checked.index("returnds.fns[fn_id]")
+    gemm = _body(source, "jf_gemm_internal")
+    launch = gemm.index("cuLaunchKernel(checked_fn(ds,fn_id),grids-tail_tiles,")
+    # schedule() counts padded rows, even when the last tile slides back.
+    assert "grid_rows=ds.is_sm75?M_pad:M;" in gemm[:launch]
+    assert "grids=(unsignedint)(((grid_rows+BM-1)/BM)*((N+127)/128));" in gemm[:launch]
+    assert "grids_m=(M_pad+BM-1)/BM;" in _body(_source(_GEMM), "schedule")
+
+    # SM75 has no BF16 GEMM. Allocate FP32 before dispatch, then narrow the result.
+    allocation = gemm.index("autoY=torch::empty({M,N},left_codes.options().dtype(out_dtype));")
+    promotion = gemm[gemm.index("requested_dtype=out_dtype;"):allocation]
+    assert "if((ds.is_sm75&&out_dtype==torch::kBFloat16)||" in promotion
+    assert promotion.endswith("{out_dtype=torch::kFloat32;}")
+    allowed = "if(ds.is_sm75){TORCH_CHECK((out_dtype==torch::kHalf||out_dtype==torch::kFloat32)"
+    assert allowed in gemm[allocation:launch]
+    assert "if(out_dtype!=requested_dtype)Y=Y.to(requested_dtype);" in gemm[launch:]
+
+    assert "cuLaunchKernel(ds.fns[" not in gemm
+    assert "cuLaunchKernel(checked_fn(ds,fn_id)," in _body(source, "jf_quantize_internal")
+    assert "cuLaunchKernel(checked_fn(ds,right_e8m0?FN_TR_U8:FN_TR_F32)," in gemm
+    assert "smem=ds.is_sm75?kSmemSm75:kSmem128;" in gemm
+    assert "FN_128_E8_E8_FP16+scale_idx" in gemm and "FN_128_E8_E8_FP32+scale_idx" in gemm
+    params = re.search(r"void\*params\[\]=\{([^}]+)\}", gemm)[1]
+    assert params.split(",") == [
+        "&a_ptr", "&rc_ptr", "&sa_ptr", "&rs_ptr", "&bias_ptr", "&y_ptr",
+        "&m", "&n", "&k", "&mp", "&np", "&kp", "&mt", "&nt", "&kt", "&lh_ptr", "&lw_ptr", "&r_arg",
+    ]
+    assert "use_small_m=!ds.is_sm75&&" in gemm
+    assert "aligned_eligible=ds.is_sm86&&" in gemm
+    # SM75 can consume repeated K128 scales as four K32 tiles only for this layout.
+    sm75 = re.search(r"if\(ds\.is_sm75\)\{([^{}]*)\}", gemm[:gemm.index("cuLaunchKernel(")])
+    assert sm75, "missing SM75 validation before the first launch"
+    guard = "TORCH_CHECK(!k128||(transpose_right&&left_e8m0&&right_e8m0&&K%128==0),"
+    assert guard in sm75[1] or "TORCH_CHECK(!k128," in sm75[1]
+
+    # Only SM86 can select the aligned K128 GEMMs.
+    assert "use_k128=ds.is_sm86&&aligned_eligible&&k128&&transpose_right&&left_e8m0&&K%128==0;" in gemm
+    k128 = re.search(r"if\(use_k128\)\{(.*?)\}elseif\(aligned_eligible\)\{", gemm)
+    assert k128 and "smem=kSmemK128;" in k128[1]
+    assert k128[1].count("FN_ALIGNED_K128") == gemm.count("FN_ALIGNED_K128") == 4
+    assert "if(ds.is_sm86&&(fn_id==FN_ALIGNED_" in gemm
+    assert "if(ds.is_sm86&&tail_tiles)" in gemm
+
+    mode = _body(source, "check_linear_mode")
+    assert 'mode=="forward_int8_backward_bf16"||mode=="bidirectional_int8"' in mode
+    backward = _body(source, "cuda_linear_backward")
+    assert backward.index("check_linear_mode(") < backward.index('if(mode=="forward_int8_backward_bf16")')
+    dense = backward.split('if(mode=="forward_int8_backward_bf16")', 1)[1]
+    assert dense.index("TORCH_CHECK(!ds.is_sm75,") < dense.index("at::matmul(")
+    assert "jf_quantize_internal(grad_output," in backward and "jf_gemm_internal(" in backward
+
+
+def _compile(directory, source, arch, *, audit_spills):
+    """Build PTX for the whole unit, then assemble the eight GEMMs once."""
+    ccbin = _CUDA_BIN / "x86_64-conda-linux-gnu-g++"
+    ptx = directory / "kernels.ptx"
+
+    def run(tool, *args):
+        proc = subprocess.run(
+            [_CUDA_BIN / tool, *args], cwd=directory, capture_output=True, text=True, timeout=30,
+        )
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        return proc.stdout + proc.stderr
+
+    # Keep production optimization for the SM75 spill check, including
+    # the standalone build on Wave 1. Symbol-only builds can compile fast.
+    host = ("-ccbin", ccbin) if ccbin.exists() else ()
+    fast = () if audit_spills else ("-Ofc=max",)
+    run(
+        "nvcc", *host, "-std=c++17", "-O3", *fast, f"-arch=compute_{arch}", f"-code=compute_{arch}",
+        "-ptx", "-I", _CSRC, source, "-o", ptx,
+    )
+    log = None
+    if audit_spills:
+        log = run(
+            "ptxas", "-arch=sm_75", "-O3", "-v", "-e", ",".join(_GEMMS),
+            ptx, "-o", directory / "kernels.cubin",
+        )
+    return ptx.read_text(encoding="utf-8"), log
+
+
+def _assert_sm75_ptx(ptx, log, entries):
+    forbidden = ("cp.async", "L2::256B", "m16n8k32", "cvt.rn.bf16", "m16n8k16")
+    assert not [op for op in forbidden if op in ptx]
+    assert "mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32" in ptx
+    for name in _GEMMS:
+        # Six pointers, nine extents, two LoRA pointers and rank.
+        widths = re.findall(r"\.param\s+\.[ubs](\d+)", entries[name])
+        assert widths == ["64"] * 6 + ["32"] * 9 + ["64", "64", "32"], name
+    if log is not None:
+        blocks = re.split(r"Compiling entry function '([^']+)'", log)
+        stats = dict(zip(blocks[1::2], blocks[2::2], strict=True))
+        for name in _GEMMS:
+            spills = re.findall(r"(\d+) bytes spill stores, (\d+) bytes spill loads", stats[name])
+            assert spills == [("0", "0")], (name, spills)
+
+
+@pytest.mark.parametrize("unit", ["header", "compute_75", "compute_80"])
+def test_sm75_ptx_allowlist_and_symbols(unit):
+    integrated = _sm75_enabled()
+    if unit != "header" and not integrated and _GEMM.name not in _source(_KERNELS):
+        pytest.skip("Wave 2 kernels pending: no __CUDA_ARCH__ == 750 branch in jetfire_cuda_kernels.cu")
+    audit_spills = unit == "compute_75" or (unit == "header" and not integrated)
+    for tool in (("nvcc", "ptxas") if audit_spills else ("nvcc",)):
+        if not (_CUDA_BIN / tool).is_file():
+            pytest.skip(f"offline CUDA 12.8 tool missing: {_CUDA_BIN / tool}")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        directory = Path(tmp)
+        source = _KERNELS
+        if unit == "header":
+            source = directory / "standalone.cu"
+            checks = [f"static_assert({name}_smem_bytes == 32768 && {name}_threads == 256);" for name in _GEMMS]
+            source.write_text('#include "jetfire_sm75_gemm.cuh"\n' + "\n".join(checks) + "\n", encoding="utf-8")
+        arch = "80" if unit == "compute_80" else "75"
+        ptx, log = _compile(directory, source, arch, audit_spills=audit_spills)
+
+    symbols = re.findall(r"\.entry\s+(\w+)\s*\(([^)]*)\)", ptx)
+    entries = dict(symbols)
+    assert len(entries) == len(symbols)
+    if unit == "compute_80":
+        assert len(entries) == 72
+        assert not any(name.startswith("jf_sm75_") for name in entries)
+        assert "jf_aligned_k128" in entries
+    else:
+        _assert_sm75_ptx(ptx, log, entries)
+        if unit == "compute_75":
+            expected = set(_GEMMS + _AUX)
+            assert len(entries) == 25 and entries.keys() == expected, (
+                entries.keys() - expected, expected - entries.keys(),
+            )
+
+
+@pytest.mark.hardware
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires physical TU102/SM75 GPU")
+@pytest.mark.parametrize("scale_format", _FORMATS)
+@pytest.mark.parametrize("stochastic_rounding", [False, True], ids=["rn", "sr"])
+@pytest.mark.parametrize("bad", [math.nan, math.inf, -math.inf], ids=["nan", "posinf", "neginf"])
+@pytest.mark.parametrize("clip", [False, True], ids=["unclipped", "clipped"])
+def test_sm75_hardware_gradscaler_overflow(scale_format, stochastic_rounding, bad, clip):
+    """Only the native INT8 backward connects the poisoned dy to the optimizer."""
+    if torch.cuda.get_device_capability() != (7, 5):
+        pytest.skip("requires physical TU102/SM75 GPU")
+    ext = ops.ensure_jetfire_cuda_loaded()
+    assert ext is not None, ops._FAILED_REASON
+    weight = torch.eye(128, device="cuda", dtype=torch.float16)
+    codes, scales = ext.jf_quantize(weight, True, False, 0)
+    param = torch.nn.Parameter(torch.ones_like(weight, dtype=torch.float32))
+    optimizer = torch.optim.SGD([param], lr=0.1)
+    scaler = torch.amp.GradScaler("cuda", init_scale=128.0)
+    before = param.detach().clone()
+    output = torch.ops.dragon_jetfire.linear_forward.default(
+        param.half(), codes, scales, None, None, 128, 128, "e8m0", "e8m0",
+        "bidirectional_int8", scale_format, stochastic_rounding,
+    )
+    assert torch.isfinite(output).all()
+    dy = torch.ones_like(output)
+    dy[0, 0] = bad
+    scaler.scale(output).backward(dy)
+    scaler.unscale_(optimizer)
+    assert torch.isnan(param.grad[0, 0])
+    assert torch.isfinite(param.grad[32:]).all()
+    if clip:
+        norm = torch.nn.utils.clip_grad_norm_([param], 1.0)
+        assert not torch.isfinite(norm)
+    scale = scaler.get_scale()
+    scaler.step(optimizer)
+    scaler.update()
+    assert scaler.get_scale() == scale * scaler.get_backoff_factor()
+    assert torch.equal(param, before)
