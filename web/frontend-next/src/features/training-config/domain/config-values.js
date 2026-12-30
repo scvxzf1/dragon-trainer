@@ -12,6 +12,7 @@ function networkArgMap(config) {
 export const MOSS_COMPUTE_PROFILES = Object.freeze({
     jetfire_fused_sr: Object.freeze({
         base_compute: 'w8a8_jetfire',
+        qtip_jetfire: false,
         jetfire_mode: 'bidirectional_int8',
         jetfire_scope: 'main_blocks',
         jetfire_backward_scale: 'fp32',
@@ -19,8 +20,20 @@ export const MOSS_COMPUTE_PROFILES = Object.freeze({
         jetfire_fused_nonlinear: true,
         moss_triton_fusion: 'all',
     }),
+    qtip_4b_jetfire: Object.freeze({
+        base_compute: 'bf16',
+        qtip_jetfire: true,
+        qtip_jetfire_scale: 'e8m0',
+        qtip_jetfire_backward_scale: 'fp32',
+        qtip_jetfire_stochastic_rounding: true,
+        qtip_jetfire_shared_qkv: true,
+        moss_triton_fusion: 'all',
+        gradient_checkpointing: false,
+        selective_checkpoint: 'retain_attention',
+    }),
     jetfire_pure: Object.freeze({
         base_compute: 'w8a8_jetfire',
+        qtip_jetfire: false,
         jetfire_mode: 'bidirectional_int8',
         jetfire_scope: 'main_blocks',
         jetfire_backward_scale: 'fp32',
@@ -30,6 +43,7 @@ export const MOSS_COMPUTE_PROFILES = Object.freeze({
     }),
     bf16: Object.freeze({
         base_compute: 'bf16',
+        qtip_jetfire: false,
         jetfire_mode: 'bidirectional_int8',
         jetfire_scope: 'main_blocks',
         jetfire_backward_scale: 'fp32',
@@ -44,6 +58,14 @@ export function isMossFamilyName(value) {
 }
 
 export function inferMossComputeProfile(config) {
+    if (normalizeBooleanConfigValue('qtip_jetfire', config?.qtip_jetfire, false)) {
+        // Missing or invalid booleans must fail the match, even for gradient_checkpointing=false.
+        const matches = Object.entries(MOSS_COMPUTE_PROFILES.qtip_4b_jetfire).every(([key, expected]) =>
+            typeof expected === 'boolean'
+                ? normalizeBooleanConfigValue(key, config[key], !expected) === expected
+                : String(config[key] ?? '').trim().toLowerCase() === expected);
+        return matches ? 'qtip_4b_jetfire' : 'custom';
+    }
     const rawCompute = config?.base_compute;
     const hasCompute = rawCompute !== undefined && rawCompute !== null && rawCompute !== '';
     const compute = hasCompute

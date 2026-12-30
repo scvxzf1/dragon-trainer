@@ -455,20 +455,22 @@ export const FIELD_HELP_RESOURCES_ZH = {
   },
   moss_compute_profile: {
     version: 2,
-    summary: 'MOSS-Image 计算与融合档位预设（默认 Jetfire + SR + 融合 / 纯净 Jetfire / BF16 / 自定义）。',
-    recommendation: '日常训练默认选 jetfire_fused_sr，兼顾速度、显存与保真度；需要未融合或 BF16 对照时切换至 jetfire_pure 或 bf16。',
+    summary: 'MOSS-Image 默认使用 8-bit Jetfire + SR + 融合。显存紧张时可选 QTIP-4b + Block INT8。',
+    recommendation: '日常训练默认选 jetfire_fused_sr。已有 4-bit 权重且显存紧张时，推荐选 qtip_4b_jetfire。',
     options: [
-      { value: 'jetfire_fused_sr', when: '默认推荐：w8a8_jetfire + bidirectional_int8 + main_blocks + fp32 + Philox SR + 融合非线性 + moss_triton_fusion=all。' },
+      { value: 'jetfire_fused_sr', when: '默认推荐的 8-bit 档位使用 w8a8_jetfire + bidirectional_int8 + main_blocks + fp32 + Philox SR + 融合非线性 + moss_triton_fusion=all。' },
+      { value: 'qtip_4b_jetfire', when: 'QTIP-4b + Block INT8 需预先通过 convert-qtip 生成 4-bit 权重，并将 pretrained_model_name_or_path 指向生成的 .safetensors 文件。GA102 上训练 MOSS-Image-heal 1000 步，峰值 7.78 / 预留 9.37 GiB，比同用 retain_attention 的 8-bit Jetfire 省 1.18 / 2.07 GiB。' },
       { value: 'jetfire_pure', when: '纯净 INT8：w8a8_jetfire + 关闭 Philox SR、融合非线性与 moss_triton_fusion。' },
       { value: 'bf16', when: '未量化基准：base_compute=bf16 + 关闭 Jetfire 与 moss_triton_fusion。' },
-      { value: 'custom', when: '按下方单项参数自由组合；修改任一底层选项时会自动切到此状态。' },
+      { value: 'custom', when: '保留当前参数，按需单独调整各项设置。' },
     ],
     constraints: [
       { text: '仅用于 MOSS-Image（model_family=moss_image）；其他模型族报错拦截。', families: ['moss_image'] },
+      '切换档位不会更改权重路径。从 QTIP-4b 切回 8-bit Jetfire 或 BF16 时，请重新选择未量化的 MOSS-Image 权重。',
       { text: '使用 AUTO 块交换时请选择 bf16 档位，并将块交换传输精度设为 bf16。', families: ['moss_image'] },
       '流水线并行（pipeline_parallel=true）固定走非量化路径，不使用该档位预设。',
     ],
-    relatedKeys: ['base_compute', 'jetfire_stochastic_rounding', 'jetfire_fused_nonlinear', 'moss_triton_fusion'],
+    relatedKeys: ['pretrained_model_name_or_path', 'base_compute', 'jetfire_stochastic_rounding', 'jetfire_fused_nonlinear', 'moss_triton_fusion', 'gradient_checkpointing', 'selective_checkpoint'],
   },
   moss_triton_fusion: {
     version: 2,

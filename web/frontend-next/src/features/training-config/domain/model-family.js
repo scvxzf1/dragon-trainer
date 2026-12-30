@@ -223,7 +223,7 @@ export function modelFamilyOptionSupported(fieldKey, family, option, context) {
             network_module: ['networks.lora_anima'],
             mixed_precision: ['bf16', 'fp16', 'no'], precision_preference: ['bf16', 'fp16', 'fp32'],
             moss_te_quantization: modelFamilyCacheConstraints(capability.name).textCacheQuantizationVariants,
-            moss_compute_profile: ['jetfire_fused_sr', 'jetfire_pure', 'bf16', 'custom'],
+            moss_compute_profile: ['jetfire_fused_sr', 'qtip_4b_jetfire', 'jetfire_pure', 'bf16', 'custom'],
             moss_triton_fusion: ['off', 'all', 'situ', 'norm'],
             loss_type: pp ? ['l2'] : ['l2', 'huber', 'smooth_l1'],
             timestep_sampling: pp ? ['uniform'] : ['uniform', 'shift', 'logit_normal', 'clean_end'],

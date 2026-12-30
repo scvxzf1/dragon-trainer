@@ -382,7 +382,7 @@ export const FIELD_OPTIONS = {
     jetfire_scope: ['main_blocks', 'mlp', 'all'],
     jetfire_backward_scale: ['fp32', 'e8m0'],
     dit_triton_fusion: ['off', 'auto', 'all', 'norm', 'act', 'rope', 'pack'],
-    moss_compute_profile: ['jetfire_fused_sr', 'jetfire_pure', 'bf16', 'custom'],
+    moss_compute_profile: ['jetfire_fused_sr', 'qtip_4b_jetfire', 'jetfire_pure', 'bf16', 'custom'],
     moss_triton_fusion: ['off', 'all', 'situ', 'norm'],
     lora_target_preset: ['attn_mlp', 'attn', 'all'],
     convrot_group_size: [64, 256, 1024],
@@ -559,6 +559,7 @@ export const FIELD_OPTION_LABELS = {
     },
     moss_compute_profile: {
         jetfire_fused_sr: 'Jetfire + SR + 融合（默认推荐）',
+        qtip_4b_jetfire: 'QTIP-4b + Block INT8（低显存推荐 · 需 4-bit 权重）',
         jetfire_pure: 'Jetfire 纯净（无 SR / 无融合）',
         bf16: 'BF16 基准（未量化）',
         custom: '自定义（按下方单项参数）',

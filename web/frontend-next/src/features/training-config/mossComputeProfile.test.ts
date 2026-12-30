@@ -1,10 +1,51 @@
 import { expect, it } from "vitest";
 import { configFieldAvailability } from "./domain/config-field-availability.js";
-import { displayConfigValue, MOSS_COMPUTE_PROFILES } from "./domain/config-values.js";
+import { displayConfigValue, inferMossComputeProfile, MOSS_COMPUTE_PROFILES } from "./domain/config-values.js";
 import { fieldsForConfig } from "./fieldCatalog";
 import { linkedTrainingPatch, restoreKnownFormDefaults } from "./trainingForm";
 
-it("expands moss_compute_profile across all three arms and tracks manual edits", () => {
+it("offers QTIP-4b in the field catalog and keeps 8-bit Jetfire as the MOSS default", () => {
+  const moss = { model_family: "moss_image" };
+  const field = fieldsForConfig(moss).find(({ key }) => key === "moss_compute_profile");
+  expect(field?.options).toContain("qtip_4b_jetfire");
+  expect(field?.optionLabels?.qtip_4b_jetfire).toBe("QTIP-4b + Block INT8（低显存推荐 · 需 4-bit 权重）");
+  expect(displayConfigValue("moss_compute_profile", moss)).toBe("jetfire_fused_sr");
+  expect(displayConfigValue("base_compute", moss)).toBe("w8a8_jetfire");
+});
+
+it("expands the exact QTIP-4b patch and recognizes only the complete preset", () => {
+  const base = { model_family: "moss_image", ...MOSS_COMPUTE_PROFILES.jetfire_fused_sr };
+  const patch = linkedTrainingPatch(base, { moss_compute_profile: "qtip_4b_jetfire" });
+  expect(patch).toStrictEqual({
+    moss_compute_profile: "qtip_4b_jetfire",
+    base_compute: "bf16",
+    qtip_jetfire: true,
+    qtip_jetfire_scale: "e8m0",
+    qtip_jetfire_backward_scale: "fp32",
+    qtip_jetfire_stochastic_rounding: true,
+    qtip_jetfire_shared_qkv: true,
+    moss_triton_fusion: "all",
+    gradient_checkpointing: false,
+    selective_checkpoint: "retain_attention",
+  });
+  const draft = { ...base, ...patch };
+  expect(inferMossComputeProfile(draft)).toBe("qtip_4b_jetfire");
+  expect(inferMossComputeProfile({ ...draft, qtip_jetfire: false })).toBe("custom");
+  expect(inferMossComputeProfile({ ...draft, gradient_checkpointing: undefined })).toBe("custom");
+  expect(inferMossComputeProfile({ ...draft, qtip_jetfire_shared_qkv: false })).toBe("custom");
+  expect(inferMossComputeProfile({ ...draft, selective_checkpoint: "off" })).toBe("custom");
+  expect(linkedTrainingPatch(draft, { moss_triton_fusion: "off" }).moss_compute_profile).toBe("custom");
+  expect(linkedTrainingPatch(draft, { moss_compute_profile: "custom" })).toEqual({ moss_compute_profile: "custom" });
+});
+
+it.each(["jetfire_fused_sr", "jetfire_pure", "bf16"])("disables QTIP when switching back to %s", (profile) => {
+  const draft = { model_family: "moss_image", ...MOSS_COMPUTE_PROFILES.qtip_4b_jetfire };
+  const patch = linkedTrainingPatch(draft, { moss_compute_profile: profile });
+  expect(patch.qtip_jetfire).toBe(false);
+  expect(inferMossComputeProfile({ ...draft, ...patch })).toBe(profile);
+});
+
+it("expands the original three MOSS profiles and tracks manual edits", () => {
   const base = {
     model_family: "moss_image",
     pipeline_parallel: false,

@@ -37,12 +37,19 @@ export function jetfireFusionDefault(draft: TrainingDraft) {
 
 const MOSS_PROFILE_CHILD_KEYS = [
   "base_compute",
+  "qtip_jetfire",
+  "qtip_jetfire_scale",
+  "qtip_jetfire_backward_scale",
+  "qtip_jetfire_stochastic_rounding",
+  "qtip_jetfire_shared_qkv",
   "jetfire_mode",
   "jetfire_scope",
   "jetfire_backward_scale",
   "jetfire_stochastic_rounding",
   "jetfire_fused_nonlinear",
   "moss_triton_fusion",
+  "gradient_checkpointing",
+  "selective_checkpoint",
 ];
 
 // Only link edits to the parent controls. Hydration and preset undo restore exact values.

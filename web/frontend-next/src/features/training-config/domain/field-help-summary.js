@@ -169,7 +169,7 @@ export const FIELD_HELP_SUMMARY_ZH = Object.freeze({
     "jetfire_stochastic_rounding": "仅在 Jetfire 双向 INT8 反向量化 dY 时启用无状态 Philox 随机舍入（默认关闭）。",
     "jetfire_fused_nonlinear": "五族均可将归一化、调制和 MLP 激活融合为 32×32 Block-INT8。",
     "dit_triton_fusion": "在五个模型族的 Eager 训练和推理中融合支持的 DiT 算子，主要用于未开启 torch_compile 的路径（默认关闭）。",
-    "moss_compute_profile": "MOSS-Image 计算与融合档位预设（默认 Jetfire + SR + 融合 / 纯净 Jetfire / BF16 / 自定义）。",
+    "moss_compute_profile": "MOSS-Image 默认使用 8-bit Jetfire + SR + 融合。显存紧张时可选 QTIP-4b + Block INT8。",
     "moss_triton_fusion": "开启 MOSS-Image 专用 Triton 逐元素融合算子（SiTU-GLU 与 RMSNorm/AdaLN），降低激活读写与峰值显存（默认关闭）。",
     "convrot_group_size": "ConvRot 旋转量化的每组元素数量，需能整除输入维度（默认 256）。",
     "convrot_scope": "指定哪些线性层模块应用 ConvRot 量化计算。",
