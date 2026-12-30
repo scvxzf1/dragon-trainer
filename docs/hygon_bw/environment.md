@@ -77,3 +77,18 @@ hipprof --hip-trace --rccl-trace --group-stream --stats \
   -o /tmp/anima_prof --output-type 2 \
   /root/private_data/dragon-dtk/venv/bin/python train.py ...
 ```
+
+## 5. HIP 分配器启动配置
+
+在 BW / DTK 26.04 上遇到 [HIP 分配器告警](pitfalls.md#8-硬件与驱动级已知限制--无害告警) 时，可在启动训练前设 `ANIMA_EXPANDABLE_SEGMENTS=0`，关闭训练入口的默认注入。排查时要区分两个时点。
+
+1. **导入 Torch 前**，[train.py](../../train.py) 调用 [allocator.py](../../library/runtime/allocator.py) 的 `default_expandable_segments()`。在 Linux 上，若未关闭默认注入且 `PYTORCH_CUDA_ALLOC_CONF` 为空或未设置，函数会写入 `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`。此时尚未区分 HIP 与 CUDA，单独设置 `PYTORCH_ALLOC_CONF` 也不会阻止该写入。
+2. **导入 Torch 后**，`f9740a88` 中的 [bootstrap_helpers.py](../../library/training/bootstrap_helpers.py) 调用 `_filter_hip_allocator_config()`。仅在 HIP 后端，它从上述两个变量中移除 `expandable_segments:True`（包括显式设置），保留其余选项，删除过滤后为空的变量。
+
+过滤面向延迟初始化的分配器和后续子进程。启动日志可能先打印默认值，需在 BW 上复测实际告警和生效时点。
+
+## 6. MOSS-Image 文本缓存
+
+在 BW 上用原始 BF16 权重生成文本缓存时，预处理和训练配置都应显式设置 `moss_te_quantization="bf16"`。[LoRA 方法配置](../../configs/methods/moss_image_lora.toml)默认使用 `"nf4"`，依赖当前 DTK 栈缺少的 `bitsandbytes`，加载失败不会自动切换精度。仅设 `mixed_precision="bf16"` 无法改变文本编码器的量化方式。
+
+切换量化方式或 `max_token_length` 后，重新生成对应文本缓存或选择匹配的独立缓存目录。保留真实文本长度，不混用 NF4 与 BF16 缓存。详见 [MOSS-Image 配置](../configuration/moss-image.md)。[M0 首跑](README.md#moss-image-base-42l-首跑)中的 `txt_len=256` 仅描述本次输入长度，未给出缓存上限。

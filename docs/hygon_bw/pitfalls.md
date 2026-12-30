@@ -1,6 +1,6 @@
 # 海光 BW 适配踩坑与避雷清单
 
-> 状态：活跃维护（所有条目均经真机复现与验证）
+> 状态：活跃维护。已复现问题、源码线索与 Wave 1 待复测项分列。
 
 ## 1. 架构能力码假阳性（`cap=(9, 3)`）
 
@@ -19,7 +19,7 @@
   - `networks/attention_dispatch.py::flash_attn_device_supported()` 在 HIP 且非 V100 provider 时放行 `flash_attn`；
   - `sdpa_backend_context()` 在 HIP 的 `torch` / `mem_efficient` 模式下显式包一层 `sdpa_kernel([SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH])`，排除会崩溃的 `FLASH_ATTENTION` 与 `CUDNN_ATTENTION`（commit `0cad4aa8`）；
   - `library/models/krea2_raw/attention_backend.py` 在 HIP 下跳过无效的 `CUDNN_ATTENTION` 尝试。
-- **待加固**：`library/anima/models.py:3102` 的 `LLMAdapterAttention` 中仍有无约束 `F.scaled_dot_product_attention`；`attn_mode=flash`（BF16）走 `flash_attn_varlen_func` 不受影响，但 HIP + `attn_mode=torch` 需注意。
+- **Wave 1 已合入**　`f9740a88` 中 `library/anima/models.py` 的 `LLMAdapterAttention` 已用 `sdpa_backend_context("torch")` 包裹 SDPA 调用。HIP + `attn_mode=torch` 仍需单独上卡复测。`attn_mode=flash`（BF16）走 `flash_attn_varlen_func`，不覆盖该回退路径。
 
 ## 3. `triton 3.5.1` 触发 LLVM 17 `SIGSEGV`（exit 139）
 
@@ -55,7 +55,18 @@
 - **非阻塞告警**：
   - `[ROCT-Thunk-Interface/src/rocmgr.c:435, WARNING]: Version mismatch`（DTK 26.04 Runtime `6.3.26113` vs PyTorch `6.3.26093`）；
   - `expandable_segments not supported on this platform`（`HIPAllocatorConfig.h:37`）；
-  - `PYTORCH_CUDA_ALLOC_CONF is deprecated, use PYTORCH_ALLOC_CONF instead`（Torch 2.9 提示）；
+  - `PYTORCH_CUDA_ALLOC_CONF is deprecated, use PYTORCH_ALLOC_CONF instead`（Torch 2.9 提示）。更换变量名仍无法让 HIP 支持可扩展段。默认值来源和关闭方式见 [allocator.py 启动配置](environment.md#5-hip-分配器启动配置)。
   - `hy-smi` 空载下 `AvgPwr` 显示 `888.0W / 1000.0W`（52℃，0% 占用），属平台读数口径异常。
 - **`train.py` 与 `--use_vae_cache`**：远端实测搭配 `--use_vae_cache` 启动时建议显式同时传入 `--vae <path>`。
-- **`torch.compile` 下 FA2 graph break**：Dynamo 提示 `flash_attn_2_cuda.fwd` 为未注册 builtin 会引发 graph break，当前仍已取得 1.52× 加速，后续可通过 custom op / `allow_in_graph` 继续压榨。
+
+## 9. suite_v2 性能对照注意事项
+
+- **FA2 断图**　[Stage 0](anima_validation.md#stage-0-dynamo-审计) 已用 `custom_op` 消除 `flash_attn_2_cuda.fwd` 引起的静态断图。解读[整模对照](anima_validation.md#stage-23-端到端对照)时需同时看步时与 Active。A3 的 Active 高于 A2，步时却更长，需复查逐步波动。
+- **布局和长度**　[Stage 1](anima_validation.md#stage-1-fa2-微基准) 的 BHSD 单算子计时未含往返 transpose，A6 也出现额外启动开销。4224 仅为微基准探针，训练仍用原生 4032 / 4200 桶，保留 Anima 文本 padding。
+- **归约与精度**　[Stage 4](anima_validation.md#stage-4-wavefront-64-微基准) 比较了特定形状的 `num_warps`。Inductor 的 `persistent_reductions` 另看 B1/B2 对照。FA2 的输出与梯度对照未覆盖 GELU 近似和归约精度变化。
+
+## 10. Jetfire 独立内核
+
+在 `f9740a88` 中，`library/ops/` 的 wave64 与 `libdevice.tanh` 适配只覆盖共享算子。Jetfire 的[量化内核](../../library/quantization/_jetfire_triton_kernels.py)和[融合非线性内核](../../library/quantization/_jetfire_fused_nonlinear_kernels.py)仍直接从 `triton.language.extra.cuda` 导入 `libdevice`，并有独立的启动参数。
+
+**待改造与验收**　按后端检查 `rint`、`tanh`、`erf` 的可用性，单独适配 wave64 的 `num_warps`，再用 BW 实测量化舍入、前反向误差和步时。[M0 首跑](README.md#moss-image-base-42l-首跑)仅覆盖 BF16、`fusion=off` 基线。
