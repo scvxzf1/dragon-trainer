@@ -16,15 +16,33 @@ def _default_get_capability() -> tuple[int, int]:
     return torch.cuda.get_device_capability()
 
 
+def _rewrite_to_fp16(args, device_reason: str) -> None:
+    args.mixed_precision = "fp16"
+    # Record the resolved precision even when the launcher requested bf16.
+    try:
+        setattr(
+            args,
+            "_mixed_precision_source",
+            f"precision_policy:{device_reason} has no native bf16 (rewritten from bf16)",
+        )
+    except (AttributeError, TypeError) as exc:
+        logger.warning(
+            "could not write _mixed_precision_source on %s (%s: %s)",
+            type(args).__name__,
+            type(exc).__name__,
+            exc,
+        )
+
+
 def resolve_mixed_precision(
     args,
     *,
     get_capability: Optional[CapabilityFn] = None,
 ) -> None:
-    """Back-write ``args.mixed_precision`` for pre-Ampere GPUs in place.
+    """Back-write ``args.mixed_precision`` for GPUs without native BF16.
 
-    Only acts when current value is ``bf16`` and GPU major < 8.
-    Capability probe failure is fail-closed: keep bf16 and warn.
+    HIP uses the native BF16 probe even with an injected capability.
+    On NVIDIA, keep bf16 and warn if the SM probe fails.
 
     Krea-2 with ``base_compute=nf4`` is exempt: its loader requires a bf16
     ``compute_dtype``, so rewriting to fp16 would make the NF4 base fail to
@@ -36,8 +54,17 @@ def resolve_mixed_precision(
         return
     if not torch.cuda.is_available():
         return
+    from library.runtime.device_backend import (
+        device_supports_native_bf16,
+        format_device_tag,
+        is_rocm_backend,
+    )
+
+    is_hip = is_rocm_backend()
+    if is_hip and device_supports_native_bf16():
+        return
     base_compute = str(getattr(args, "base_compute", "bf16") or "bf16").strip().lower()
-    if base_compute == "nf4":
+    if not is_hip and base_compute == "nf4":
         from library.env import resolve_model_family
         from library.models.family_registry import get_model_family_spec
 
@@ -51,6 +78,21 @@ def resolve_mixed_precision(
             return
 
     probe = get_capability or _default_get_capability
+    if is_hip:
+        # Capability is diagnostic only on HIP. A failed tag lookup must
+        # not override the result of the native BF16 probe.
+        try:
+            tag = format_device_tag(capability=probe())
+        except Exception:
+            tag = "hip/unknown"
+        _rewrite_to_fp16(args, tag)
+        logger.warning(
+            "ROCm/HIP GPU %s has no native bf16 — auto-switching "
+            "--mixed_precision from bf16 to fp16.",
+            tag,
+        )
+        return
+
     try:
         major, _minor = probe()
     except Exception:
@@ -59,55 +101,8 @@ def resolve_mixed_precision(
         )
         return
 
-    from library.runtime.device_backend import (
-        device_supports_native_bf16,
-        format_device_tag,
-        is_rocm_backend,
-    )
-
-    if get_capability is None and is_rocm_backend():
-        if device_supports_native_bf16():
-            return
-        args.mixed_precision = "fp16"
-        tag = format_device_tag(capability=(major, _minor))
-        try:
-            setattr(
-                args,
-                "_mixed_precision_source",
-                f"precision_policy:{tag} has no native bf16 (rewritten from bf16)",
-            )
-        except (AttributeError, TypeError) as exc:
-            logger.warning(
-                "could not write _mixed_precision_source on %s (%s: %s)",
-                type(args).__name__,
-                type(exc).__name__,
-                exc,
-            )
-        logger.warning(
-            "ROCm/HIP GPU %s has no native bf16 — auto-switching "
-            "--mixed_precision from bf16 to fp16.",
-            tag,
-        )
-        return
-
     if major < 8:
-        args.mixed_precision = "fp16"
-        # Remember *why* the value changed: the runtime identity record must not
-        # present the launcher hint as the precision that was actually used.
-        try:
-            setattr(
-                args,
-                "_mixed_precision_source",
-                f"precision_policy:sm_{major}{_minor}<8 has no native bf16 "
-                "(rewritten from bf16)",
-            )
-        except (AttributeError, TypeError) as exc:
-            logger.warning(
-                "could not write _mixed_precision_source on %s (%s: %s)",
-                type(args).__name__,
-                type(exc).__name__,
-                exc,
-            )
+        _rewrite_to_fp16(args, f"sm_{major}{_minor}<8")
         logger.warning(
             "GPU sm_%d%d has no native bf16 (bf16 autocast runs the slower "
             "fp32 emulation) — auto-switching --mixed_precision from bf16 to "
@@ -134,6 +129,20 @@ def resolve_vae_dtype(
     if not torch.cuda.is_available():
         return weight_dtype
 
+    from library.runtime.device_backend import (
+        device_supports_native_bf16,
+        is_rocm_backend,
+    )
+
+    if is_rocm_backend():
+        if device_supports_native_bf16():
+            return weight_dtype
+        logger.info(
+            "ROCm/HIP GPU without native bf16 under fp16: forcing VAE to fp32 "
+            "to avoid decode artifacts. Pass --half_vae to override."
+        )
+        return torch.float32
+
     probe = get_capability or _default_get_capability
     try:
         major, minor = probe()
@@ -142,20 +151,6 @@ def resolve_vae_dtype(
             "could not read GPU compute capability while selecting the VAE dtype "
             "(%s); falling back to float32 for safe fp16 decoding.",
             exc,
-        )
-        return torch.float32
-
-    from library.runtime.device_backend import (
-        device_supports_native_bf16,
-        is_rocm_backend,
-    )
-
-    if get_capability is None and is_rocm_backend():
-        if device_supports_native_bf16():
-            return weight_dtype
-        logger.info(
-            "ROCm/HIP GPU without native bf16 under fp16: forcing VAE to fp32 "
-            "to avoid decode artifacts. Pass --half_vae to override."
         )
         return torch.float32
 

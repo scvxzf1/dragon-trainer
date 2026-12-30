@@ -23,6 +23,7 @@ _LEGACY_FAMILY_NF4_FORMATS = frozenset({"anima", "krea2_raw"})
 # family contracts before this FP8 helper.  No capability field describes that
 # delegation, and removing this set would duplicate compatibility issues.
 _FP8_FAMILY_CONTRACTS = frozenset({"z_image", "qwen_image_2_1"})
+_FP8_TRANSFER_DTYPES = frozenset({"fp8_e4m3", "float8_e4m3", "float8_e4m3fn", "e4m3"})
 
 
 def _loads_mixed_nf4_weights(config: Mapping[str, Any] | object, family: str) -> bool:
@@ -60,6 +61,40 @@ def _loads_family_nf4_weights(config: Mapping[str, Any] | object, family: str) -
         return "anima.mixed_nf4.manifest" in metadata or metadata.get("krea2_nf4_format") == "krea2_raw_nf4"
     except (OSError, ValueError, SafetensorError):
         return False
+
+
+def _check_hip_quantization(
+    out: _CompatBuilder,
+    config: Mapping[str, Any] | object,
+    family: str,
+    base_compute: str | None,
+    *,
+    block_swap_enabled: bool,
+    transfer_dtype: str,
+) -> None:
+    """Reject unsupported HIP training paths before loading weights or optimizers."""
+    if base_compute in FP8_BASE_RECIPES:
+        out.error("hip_fp8", "base_compute", f"ROCm/HIP does not support base_compute={base_compute}. Use bf16.")
+    if block_swap_enabled and transfer_dtype in _FP8_TRANSFER_DTYPES:
+        out.error("hip_fp8_transfer", "block_swap_transfer_dtype",
+                  "ROCm/HIP does not support FP8 block swap. Use block_swap_transfer_dtype=bf16.")
+    if base_compute == "nf4":
+        out.error("hip_nf4", "base_compute", "NF4 requires bitsandbytes on CUDA. Use base_compute=bf16 on ROCm/HIP.")
+    elif _loads_mixed_nf4_weights(config, family) or _loads_family_nf4_weights(config, family):
+        out.error("hip_nf4_weights", "pretrained_model_name_or_path",
+                  "Pre-quantized NF4 weights require bitsandbytes. Use unquantized weights on ROCm/HIP.")
+    if _bool_value(_get(config, "qwen_nf4_compile_experiment")):
+        out.error("hip_qwen_nf4_compile", "qwen_nf4_compile_experiment",
+                  "The Qwen NF4 compile experiment requires bitsandbytes and is unsupported on ROCm/HIP.")
+
+    # Match the bitsandbytes branches in training/optimizers.py, including
+    # paged 32-bit optimizers and fully qualified optimizer class names.
+    optimizer = str(_get(config, "optimizer_type") or "").strip().lower()
+    legacy_adam = _bool_value(_get(config, "use_8bit_adam"))
+    if (legacy_adam or optimizer.endswith("8bit") or optimizer in {"pagedadamw", "pagedadamw32bit"}
+            or optimizer.startswith("bitsandbytes.")):
+        out.error("hip_bnb_optimizer", "use_8bit_adam" if legacy_adam else "optimizer_type",
+                  "bitsandbytes optimizers are unsupported on ROCm/HIP. Use AdamW without use_8bit_adam.")
 
 
 def _inspect_qtip_weights_manifest(config: Mapping[str, Any] | object) -> tuple[dict | None, str | None]:
@@ -313,7 +348,7 @@ def _check_jetfire_compat(
             "base_compute=w8a8_jetfire is incompatible with block_swap_transfer_dtype=int8. "
             "Use block_swap_transfer_dtype=bf16 with Jetfire.",
         )
-    if block_swap_enabled and transfer_dtype in {"fp8_e4m3", "float8_e4m3", "float8_e4m3fn", "e4m3"}:
+    if block_swap_enabled and transfer_dtype in _FP8_TRANSFER_DTYPES:
         out.error(
             "jetfire_block_swap_fp8_mutex", "block_swap_transfer_dtype",
             "FP8 block-swap transfer would alter Jetfire's packed codes and scale bits. "

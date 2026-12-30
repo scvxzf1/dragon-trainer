@@ -58,6 +58,11 @@ def _fp16_inner_path_hardware_verdict(
     actually see (physical ``CUDA_VISIBLE_DEVICES`` indices). All of them must
     be sm<80; one sm80+ device is enough to make the switch raise at runtime.
     """
+    from library.runtime.device_backend import is_rocm_backend
+
+    # HIP reports GCN ISA numbers, including in a multi-device selection.
+    if is_rocm_backend():
+        return "hip", None
     if selected_capabilities:
         offending = [
             item
@@ -100,6 +105,12 @@ def _fp16_inner_path_issue(
     """
     if verdict == "ok" or verdict == "unknown_context":
         return None
+    if verdict == "hip":
+        return True, TrainingCompatIssue(
+            f"hip_{flag}",
+            flag,
+            f"--{flag} is NVIDIA CUDA-only. Disable it on ROCm/HIP.",
+        )
     gates = _FP16_INNER_PATH_GATES[flag]
     if verdict == "newer_arch":
         major, minor = offending or (0, 0)
