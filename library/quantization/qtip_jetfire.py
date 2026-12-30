@@ -20,6 +20,8 @@ from .qtip_triton import (
     _apply_hadamard64,
     _check_bias,
     _check_qweight,
+    _packed_for_input,
+    _qweight_to_device,
 )
 from .qtip_trellis import (
     QtipConfig,
@@ -132,6 +134,25 @@ def dequantize_qtip_to_block_int8(
     return _linear_quantize(rotated, scale_format=scale_format)
 
 
+def _enabled_unpack_cache():
+    # The cache imports the decoder above.
+    from .qtip_jetfire_cache import get_active_unpack_cache
+
+    cache = get_active_unpack_cache()
+    return cache if cache is not None and cache.max_bytes > 0 else None
+
+
+def _unpack_weight(
+    source: QtipTrellisTensor, *, scale_format: str, allow_cache: bool = True,
+) -> PackedBlockInt8Matrix:
+    cache = _enabled_unpack_cache() if allow_cache else None
+    if cache is None:
+        return dequantize_qtip_to_block_int8(source, scale_format=scale_format)
+    from .qtip_jetfire_cache import cached_dequantize_qtip_to_block_int8
+
+    return cached_dequantize_qtip_to_block_int8(source, scale_format=scale_format, cache=cache)
+
+
 def rotate_and_quantize_activation(
     x_2d: torch.Tensor,
     config: QtipConfig,
@@ -235,7 +256,7 @@ class QtipJetfireLinearFunction(torch.autograd.Function):
             scale_format=scale_format,
             stochastic_rounding=stochastic_rounding,
         )
-        packed_weight = dequantize_qtip_to_block_int8(qweight, scale_format=scale_format)
+        packed_weight = _unpack_weight(qweight, scale_format=scale_format, allow_cache=provider is None)
         output = _linear_product(
             packed_x,
             packed_weight,
@@ -272,8 +293,8 @@ class QtipJetfireLinearFunction(torch.autograd.Function):
                     scale_format=ctx.backward_scale_format,
                     **({"stochastic_rounding": True} if ctx.stochastic_rounding else {}),
                 )
-                packed_weight = dequantize_qtip_to_block_int8(
-                    qweight, scale_format=ctx.scale_format,
+                packed_weight = _unpack_weight(
+                    qweight, scale_format=ctx.scale_format, allow_cache=ctx.qweight_provider is None,
                 )
                 dx_rot = _linear_product(packed_dy, packed_weight, dtype=ctx.x_dtype)
                 dx = _apply_hadamard64(
@@ -398,19 +419,26 @@ class QtipJetfireLinear(QtipReferenceLinear):
         self.compute_dtype = fn(self.scales.new_empty(0, dtype=self.compute_dtype)).dtype
         return super()._apply(fn, recurse=recurse)
 
-    def forward(self, inputs: torch.Tensor) -> torch.Tensor:
+    def _weight_for_input(
+        self, device: torch.device, *, shared: bool = False,
+    ) -> QtipTrellisTensor | Callable[[], QtipTrellisTensor]:
+        # Keep managed slots identifiable as providers even before placement starts.
+        if self.is_block_swap_enabled and _enabled_unpack_cache() is not None:
+            return lambda: _qweight_to_device(self._pack(), device)
+        if shared:
+            return _packed_for_input(self, self._pack, device)
         qweight = self.qweight
+        if self.is_block_swap_enabled and (qweight.packed_codes.device != device or qweight.scales.device != device):
+            return QtipTrellisTensor(
+                qweight.shape, qweight.packed_codes.to(device), qweight.scales.to(device), qweight.config,
+            )
+        return qweight
+
+    def forward(self, inputs: torch.Tensor) -> torch.Tensor:
+        qweight = self._weight_for_input(inputs.device)
         bias = self.bias
-        if self.is_block_swap_enabled:
-            if qweight.packed_codes.device != inputs.device or qweight.scales.device != inputs.device:
-                qweight = QtipTrellisTensor(
-                    qweight.shape,
-                    qweight.packed_codes.to(inputs.device),
-                    qweight.scales.to(inputs.device),
-                    qweight.config,
-                )
-            if bias is not None and bias.device != inputs.device:
-                bias = bias.to(inputs.device)
+        if self.is_block_swap_enabled and bias is not None and bias.device != inputs.device:
+            bias = bias.to(inputs.device)
         return qtip_jetfire_linear(
             inputs,
             qweight,

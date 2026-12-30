@@ -16,12 +16,12 @@ from .jetfire_triton import _linear_product, _linear_quantize
 from .qtip_jetfire import (
     QtipJetfireLinear,
     _check_stochastic_rounding,
+    _unpack_weight,
     _validate_linear_inputs,
-    dequantize_qtip_to_block_int8,
     rotate_and_quantize_activation,
 )
 from .qtip_trellis import QtipConfig, QtipTrellisTensor
-from .qtip_triton import _apply_hadamard64, _packed_for_input, _sign_mask
+from .qtip_triton import _apply_hadamard64, _sign_mask
 
 if TYPE_CHECKING:
     from networks.lora_modules.lora import LoRAModule
@@ -122,12 +122,12 @@ class QtipJetfireSharedLinearFunction(torch.autograd.Function):
             outputs = tuple(
                 _linear_product(
                     packed_x,
-                    dequantize_qtip_to_block_int8(weight, scale_format=scale_format),
+                    _unpack_weight(weight, scale_format=scale_format, allow_cache=not callable(source)),
                     transpose_right=True,
                     bias=bias,
                     dtype=x.dtype,
                 ).reshape(shape)
-                for weight, bias, shape in zip(weights, biases, shapes, strict=True)
+                for source, weight, bias, shape in zip(sources, weights, biases, shapes, strict=True)
             )
         else:
             outputs = tuple(x.new_empty(shape) for shape in shapes)
@@ -154,7 +154,8 @@ class QtipJetfireSharedLinearFunction(torch.autograd.Function):
             if not dy.numel():
                 dx = dy.new_empty(ctx.x_shape, dtype=ctx.x_dtype)
                 continue
-            weight = ctx.refs[i].load(saved, dy.device)
+            ref = ctx.refs[i]
+            weight = ref.load(saved, dy.device)
             packed_dy = _linear_quantize(
                 dy,
                 scale_format=ctx.backward_scale_format,
@@ -164,7 +165,7 @@ class QtipJetfireSharedLinearFunction(torch.autograd.Function):
             # before the single inverse H64 crop back to the logical width.
             contribution = _linear_product(
                 packed_dy,
-                dequantize_qtip_to_block_int8(weight, scale_format=ctx.scale_format),
+                _unpack_weight(weight, scale_format=ctx.scale_format, allow_cache=not callable(ref.source)),
                 dtype=ctx.x_dtype,
             )
             dx_rot = contribution if dx_rot is None else dx_rot.add_(contribution)
@@ -260,7 +261,7 @@ def _adapters(module: QtipJetfireLinear, x: torch.Tensor) -> tuple[LoRAModule, .
 
 def _project_group(modules: list[QtipJetfireLinear], x: torch.Tensor) -> tuple[torch.Tensor, ...]:
     first = modules[0]
-    weights = [_packed_for_input(module, module._pack, x.device) for module in modules]
+    weights = [module._weight_for_input(x.device, shared=True) for module in modules]
     biases = [
         module.bias.to(x.device) if module.is_block_swap_enabled and module.bias is not None else module.bias
         for module in modules

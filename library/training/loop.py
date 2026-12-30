@@ -15,6 +15,7 @@ State that used to be on ``self`` for cross-call signaling —
 
 from __future__ import annotations
 
+import contextlib
 import gc
 import logging
 import math
@@ -30,6 +31,7 @@ import torch
 from accelerate import Accelerator
 from tqdm import tqdm
 
+from library.quantization.training import qtip_jetfire_enabled, resolve_qtip_jetfire_options
 from library.training import multigpu, window_accounting, window_coordination
 from library.training.adaptive_runtime import pinned_order
 from library.training.finite_checks import (
@@ -103,6 +105,7 @@ from library.training.loop_controls import (
 )
 
 logger = logging.getLogger(__name__)
+_NO_UNPACK_CACHE = contextlib.nullcontext()
 
 
 @dataclass
@@ -940,6 +943,14 @@ def _run_step(trainer, state: LoopState, batch) -> torch.Tensor:
     return loss
 
 
+def _qtip_unpack_cache_context(args):
+    if not (mib := getattr(args, "qtip_jetfire_cache_mib", 0)) or not qtip_jetfire_enabled(args) or int(mib) <= 0:
+        return _NO_UNPACK_CACHE
+    from library.quantization.qtip_jetfire_cache import QtipJetfireUnpackCache
+    cache_mib = int(resolve_qtip_jetfire_options(args)["cache_mib"])
+    return QtipJetfireUnpackCache(max_bytes=cache_mib * 1024 * 1024)
+
+
 def _run_microbatch(
     trainer,
     state: LoopState,
@@ -995,7 +1006,9 @@ def _run_microbatch(
     if peak_probe is not None:
         peak_probe.begin_step(state.global_step, device=accelerator.device)
 
-    with _accumulate_scope(accelerator, state, manage=manage_accumulate):
+    cache = _qtip_unpack_cache_context(args)
+    scope = cache if cache is _NO_UNPACK_CACHE else contextlib.ExitStack()
+    with _accumulate_scope(accelerator, state, manage=manage_accumulate), scope as cache_stack:
         state.on_step_start_for_network(state.text_encoder, state.unet)
 
         # preprocess batch for each model
@@ -1026,6 +1039,9 @@ def _run_microbatch(
         if state.profile_started:
             torch.cuda.nvtx.range_push("forward")
         _probe_step(memory_probe, state, "before_forward")
+        if cache_stack is not None:
+            cache_stack.enter_context(cache)
+            cache_stack.enter_context(torch.autograd.set_multithreading_enabled(False))  # Preserve cache ContextVar.
         try:
             trainer._state.personalization_observer["global_step"] = state.global_step
             loss = trainer.process_batch(state.train_ctx, batch, is_train=True)
@@ -1057,6 +1073,8 @@ def _run_microbatch(
         except Exception as exc:
             _probe_step(memory_probe, state, "backward_exception", **_probe_exception_fields(exc))
             raise
+        if cache_stack is not None:
+            cache_stack.close()
         _probe_step(memory_probe, state, "after_backward")
         if state.profile_started:
             torch.cuda.nvtx.range_pop()
