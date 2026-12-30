@@ -1,72 +1,65 @@
 # 海光 BW 适配踩坑与避雷清单
 
-> 状态：活跃维护。已复现问题、源码线索与 Wave 1 待复测项分列。
+> 状态：活跃维护（已记录 Wave 1 / Wave 3 / Phase 2 / Phase 3 / Phase 4 全部实测问题与修复）。
 
 ## 1. 架构能力码假阳性（`cap=(9, 3)`）
 
-- **现象**：ROCm/DTK 下 `torch.cuda.get_device_capability()` 返回 GCN 架构号 `(9, 3)`（`gfx936`），`major >= 8` 会将其误判为 NVIDIA Ampere+，误放行 cuDNN attention、TF32、LoKr Triton backward 等仅适配 NVIDIA 的路径；相反，早期无原生 BF16 的 GCN 卡（如 `gfx906` `(9, 0)`）也会被误判为支持 BF16。
-- **修复**：统一收口至 `library/runtime/device_backend.py`（commit `0cad4aa8`）：
+- **现象**：ROCm/DTK 下 `torch.cuda.get_device_capability()` 返回 GCN 架构号 `(9, 3)`（`gfx936`），`major >= 8` 会误判为 NVIDIA Ampere+，误放行 cuDNN attention、TF32、LoKr Triton backward 等仅适配 NVIDIA 的路径。
+- **修复**：统一收口至 `library/runtime/device_backend.py`（`0cad4aa8`、`9ac67a95`）及五族兼容门禁（`c434b5fe`）：
   - 以 `torch.version.hip` 判断 `hip` vs `cuda`；
-  - HIP 下以 `torch.cuda.is_bf16_supported(including_emulation=False)` 判定原生 BF16；
-  - HIP 下 `device_is_pre_ampere_cuda()`、`device_supports_cudnn_attention()`、`device_supports_tf32()` 恒为 `False`。
+  - HIP 下以 `device_supports_native_bf16()`（调用 `torch.cuda.is_bf16_supported(including_emulation=False)`）判定原生 BF16；
+  - HIP 下 `device_is_pre_ampere_cuda()`、`device_supports_cudnn_attention()`、`device_supports_tf32()` 恒为 `False`；新增 `device_warp_size()` / `is_wavefront64()`。
 
-## 2. SDPA 后端标志虚高导致崩溃
+## 2. SDPA 后端标志虚高导致崩溃（含 `Qwen3_5Model`）
 
-- **现象**：DTK `torch 2.9.0` 中 `flash_sdp_enabled()`、`mem_efficient_sdp_enabled()`、`cudnn_sdp_enabled()` **全部虚高返回 `True`**，但实际 `EFFICIENT_ATTENTION` 与 `CUDNN_ATTENTION` 均未编译进 PyTorch，无约束调用 `F.scaled_dot_product_attention()` 会尝试加载 `flash_attn_2_cuda*.so` 并直接抛出：
-  `RuntimeError: No matching libraries found for flash_attn_2_cuda*.so`
-- **即使装了 `flash-attn 2.8.3` wheel 也一样**：`F.scaled_dot_product_attention` 不会自动分派给 `flash_attn` Python 包，必须显式调用 `flash_attn_func` / `flash_attn_varlen_func`（`attn_mode="flash"`）。
-- **修复**：
-  - `networks/attention_dispatch.py::flash_attn_device_supported()` 在 HIP 且非 V100 provider 时放行 `flash_attn`；
-  - `sdpa_backend_context()` 在 HIP 的 `torch` / `mem_efficient` 模式下显式包一层 `sdpa_kernel([SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH])`，排除会崩溃的 `FLASH_ATTENTION` 与 `CUDNN_ATTENTION`（commit `0cad4aa8`）；
-  - `library/models/krea2_raw/attention_backend.py` 在 HIP 下跳过无效的 `CUDNN_ATTENTION` 尝试。
-- **Wave 1 已合入**　`f9740a88` 中 `library/anima/models.py` 的 `LLMAdapterAttention` 已用 `sdpa_backend_context("torch")` 包裹 SDPA 调用。HIP + `attn_mode=torch` 仍需单独上卡复测。`attn_mode=flash`（BF16）走 `flash_attn_varlen_func`，不覆盖该回退路径。
+- **现象**：DTK `torch 2.9.0` 中 `flash_sdp_enabled()`、`mem_efficient_sdp_enabled()`、`cudnn_sdp_enabled()` **全部虚高返回 `True`**，实际 `EFFICIENT_ATTENTION` 与 `CUDNN_ATTENTION` 均未编译进 PyTorch；无约束调用 `F.scaled_dot_product_attention()` 会抛出 `RuntimeError: No matching libraries found for flash_attn_2_cuda*.so`。
+- **修复（全路径收口）**：
+  - `sdpa_backend_context()` 在 HIP 下显式排除 `FLASH_ATTENTION` 与 `CUDNN_ATTENTION`（`0cad4aa8`）；
+  - Anima `LLMAdapterAttention` 包裹 `sdpa_backend_context("torch")`（`9ac67a95`）；
+  - MOSS **`Qwen3_5Model`** 文本编码器前向在 `transformers/models/qwen3_5/modeling_qwen3_5.py:882` 命中同样崩溃 → 已在 `library/models/moss_image/text_encoder_runtime.py` 用 `sdpa_backend_context("torch")` 包裹（`51e43037`，修复后 91/91 BF16 9B TE 缓存仅 54s 完成）；
+  - `krea2_raw` / `z_image` / `qwen_image_2_1` 均已接入 HIP SDPA 护卫（Wave 3 `f7d019f1`、`fcefb88c`、`a53185fb`、`45fa7d83`），真卡合成冒烟 `9/9` 通过。
 
 ## 3. `triton 3.5.1` 触发 LLVM 17 `SIGSEGV`（exit 139）
 
-- **现象**：`DAS1.8/` 中最新的 `triton-3.5.1+das.opt1.dtk2604.torch290` 在编译最简单的 BF16 `add_kernel` 时报：
-  `addSource: error: expected type: %17 = getelementptr inbounds nuw i8, ptr addrspace(1) %12, i64 2`
-  并直接段错误（`nuw` 标志来自 LLVM 18/19，而 `/opt/dtk-26.04/llvm` 为 Clang/LLVM 17）。
-- **修复**：改用同目录 **`triton-3.3.0+das.opt1.dtk2604.torch290`**；实测 `add_kernel`（`max_err=0.0`）、`torch.compile` 冒烟、满血 28L Anima `compile_blocks`（提速 **1.52×**）全部稳定通过。
+- **现象**：`DAS1.8/` 中最新的 `triton-3.5.1` 编译 BF16 kernel 时报 `getelementptr inbounds nuw`（LLVM 18/19 IR，而 DTK 26.04 `/opt/dtk-26.04/llvm` 为 LLVM 17）并段错误。
+- **修复**：锁定 `triton-3.3.0+das.opt1.dtk2604.torch290`。
 
-## 4. `torch._inductor.config.triton.mix_order_reduction` 不存在
+## 4. `triton.language.extra.cuda.libdevice` 在 HIP 上崩溃
 
-- **现象**：`Anima.compile_blocks(..., dynamic_seq=True)` 在 DTK Torch 2.9 下直接报 `AttributeError: torch._inductor.config.triton.mix_order_reduction does not exist`。
-- **修复**：`library/anima/models.py:2360` 改为 `getattr(_inductor_config.triton, "mix_order_reduction", False)`（commit `36cefb2e`）。
+- **现象**：MOSS `M1/M4/M6` 开启 Triton 融合时崩溃：
+  `RuntimeError: Implicit conversion of CUDA __nv_tanhf device function has been dropped; please, update your source program to use triton.language.extra.<op> to replace triton.language.extra.cuda.<op>`
+- **根因与修复**：DTK `triton 3.3.0` 提供原生 **`triton.language.extra.hip.libdevice`**（含 `atanh`、`erf`、`erfc`、`erfcx`、`erfinv`、`fast_tanhf`、`llrint`、`rint`、`tanh`）。已在共享算子 `library/ops/activations.py`（`18bc8277`）、MOSS（`af12b35e`）与 Jetfire 独立内核 `_jetfire_triton_kernels.py` / `_jetfire_fused_nonlinear_kernels.py`（`3c3092f6`）切换为按后端导入 `hip.libdevice`，且 `_jetfire_cuda_ops.py` 在 HIP 上跳过 SM80+ CUDA 扩展编译（`cffe5c0c`）。实测 MOSS `fusion=all` **提速 +30.4%（`bs=1`）/ +44.8%（`bs=2`）**。
 
-## 5. 海光版 `flash_attn` 隐式依赖 `pytest`
+## 5. `torch._inductor.config.triton.mix_order_reduction` 不存在
 
-- **现象**：`flash_attn/__init__.py` 导入了 `flash_attn_triton.py`，其中无条件执行 `import pytest`，未装 `pytest` 时连 `import flash_attn` 都会报 `ModuleNotFoundError`。
-- **修复**：在 venv 中补装 `einops` 与 `pytest`。
+- **修复**：`library/anima/models.py` 与 Qwen 2.1 编译路径改为 `getattr(..., "mix_order_reduction", False)`（`36cefb2e`、`3843f684`）。
 
-## 6. `numpy 2.x` 与 DTK `torch` ABI 不兼容
+## 6. MOSS-Image 依赖版本与本地目录契约
 
-- **现象**：`pip` 安装 `opencv-python-headless` / `scipy` 时若未约束 `numpy<2`，会将其升至 `2.4.6`，导致 `torch` 导入时打印 `Failed to initialize NumPy` 警告，存在崩风险。
-- **修复**：在 `constraints-dtk.txt` 中钉死 `numpy<2`，安装 `numpy==1.26.4`（配合 `scipy<1.15`、`opencv-python-headless<4.12`）。
+- **`diffusers` 过旧**：`0.35.2` 缺失 `AutoencoderKLFlux2` → 升级至 **`diffusers==0.38.0`**（`-c constraints-dtk.txt`）。
+- **`transformers` 过旧**：`4.57.6` 缺失 `Qwen3_5Model` → 升级至 **`transformers==5.27.1`**（`-c constraints-dtk.txt`）。注意随装 `huggingface-hub 2.9.0` 与 `diffusers 0.38.0` 声明的 `<2.0` 存在 pip peer 告警，目前无运行期异常。
+- **同级 `tokenizer/` 软链**：`models/moss_image/MOSS-Image-TextEncoder-BF16` 同级必须存在 `models/moss_image/tokenizer`（指向 `MOSS-Image-Base/tokenizer`），否则预处理报 `No local MOSS tokenizer`。
+- **海光版 `flash_attn` 隐式依赖 `pytest`**：venv 必须装 `einops` 与 `pytest`。
+- **`numpy 2.x` ABI 冲突**：`constraints-dtk.txt` 必须钉死 `numpy<2`（实装 `1.26.4`）。
 
-## 7. `diffusers` 版本过高触发 `safetensors` / `hf-hub` 冲突
+## 7. `train.py` 与 `inference.py` CLI 契约踩坑
 
-- **现象**：默认拉取 `diffusers 0.44.0` 会要求 `safetensors>=0.8.0` 并尝试从 `huggingface_hub` 导入 `resolve_revision`（预装为 `0.7.0` / `0.36.0`）。
-- **修复**：对齐为 `diffusers==0.35.2`（配合预装 `transformers 4.57.6`）。
+- **Anima**：启用 `--use_text_cache` 必须同时传 `--network_train_unet_only`；启用 `--use_vae_cache` 建议显式传 `--vae <path>`；`inference.py` 不接受 `--bf16`。
+- **MOSS**：不传 `--config_file configs/methods/moss_image_lora.toml` 直接调 `train.py` 时，会继承 Anima 默认值（`timestep_sampling=sigmoid`、`weighting_scheme=uniform`）而被 `moss_compat.py` 拒绝，须显式传 `--timestep_sampling logit_normal --discrete_flow_shift 1.0 --weighting_scheme none --p2_gamma 0.0 --loss_type l2 --sample_sampler euler --no_half_vae --selective_checkpoint off --adaptive_precision off --blocks_to_swap 0 --block_swap_transfer_dtype bf16`。
+- **MOSS `inference.py`**：文本编码器参数为 `--text_encoder`（非 `--qwen3`），分辨率参数为 `--image_size 1024 1024`（非 `--video_size`）；`--save_path xxx.png` 实际按目录创建并在其下输出 `moss_image_<seed>.png`。
+- **可选探针告警**：`diffusers 0.38.0` 推理时会打印 `cannot import name '_wrapped_flash_attn_backward' from 'flash_attn.flash_attn_interface'. Falling back to native PyTorch attention.`（不阻断出图，MOSS `1024×1024` 20 步单张仍仅需 ~27s）。
 
-## 8. 硬件与驱动级已知限制 / 无害告警
+## 8. 硬件、驱动与遥测已知限制
 
-- **FP8 不可用**：`float8_e4m3fn` / `e5m2` / `e4m3fnuz` / `e5m2fnuz` 的 `torch._scaled_mm` 全报 `only supported on CUDA devices with compute capability >= 9.0 or 8.9, or ROCm MI300+`。
-- **LoKr Triton 回退**：`networks/plugins/lokr/autograd.py` 中依赖 NVIDIA TF32 位掩码语义的 Triton backward kernel 已在 HIP 上禁用，安全回退 PyTorch。
-- **非阻塞告警**：
-  - `[ROCT-Thunk-Interface/src/rocmgr.c:435, WARNING]: Version mismatch`（DTK 26.04 Runtime `6.3.26113` vs PyTorch `6.3.26093`）；
-  - `expandable_segments not supported on this platform`（`HIPAllocatorConfig.h:37`）；
-  - `PYTORCH_CUDA_ALLOC_CONF is deprecated, use PYTORCH_ALLOC_CONF instead`（Torch 2.9 提示）。更换变量名仍无法让 HIP 支持可扩展段。默认值来源和关闭方式见 [allocator.py 启动配置](environment.md#5-hip-分配器启动配置)。
-  - `hy-smi` 空载下 `AvgPwr` 显示 `888.0W / 1000.0W`（52℃，0% 占用），属平台读数口径异常。
-- **`train.py` 与 `--use_vae_cache`**：远端实测搭配 `--use_vae_cache` 启动时建议显式同时传入 `--vae <path>`。
+- **FP8 不可用**：`torch._scaled_mm` 仅支持 SM89/90 或 ROCm MI300+。
+- **LoKr Triton 回退**：依赖 NVIDIA TF32 位掩码语义的 Triton backward 已在 HIP 禁用。
+- **非阻塞告警**：`[ROCT-Thunk-Interface/src/rocmgr.c:435, WARNING]: Version mismatch`（DTK 26.04 `6.3.26113` vs PyTorch `6.3.26093`）；`hy-smi` 空载 `AvgPwr` 口径异常。
+- **`hy-smi` 遥测解析**：显存字段为小写 `vram Total Memory (MiB)` 与 `vram Total Used Memory (MiB)`，大小写敏感 `grep` 会漏采。
+- **PP v0 fail-closed**：单卡/未验双卡 RCCL 时，`library/training/pp/gate.py`（`ed1d8ae6`）显式拒绝 `pipeline_parallel=true` 并提示双卡 RCCL 要求。
+- **`expandable_segments` 已彻底根除**：`38ebc3fc` 在导入 Torch 前跳过默认注入，Phase 3 Anima 与 MOSS 千步日志零告警。
 
-## 9. suite_v2 性能对照注意事项
+## 9. 性能对照注意事项
 
-- **FA2 断图**　[Stage 0](anima_validation.md#stage-0-dynamo-审计) 已用 `custom_op` 消除 `flash_attn_2_cuda.fwd` 引起的静态断图。解读[整模对照](anima_validation.md#stage-23-端到端对照)时需同时看步时与 Active。A3 的 Active 高于 A2，步时却更长，需复查逐步波动。
-- **布局和长度**　[Stage 1](anima_validation.md#stage-1-fa2-微基准) 的 BHSD 单算子计时未含往返 transpose，A6 也出现额外启动开销。4224 仅为微基准探针，训练仍用原生 4032 / 4200 桶，保留 Anima 文本 padding。
-- **归约与精度**　[Stage 4](anima_validation.md#stage-4-wavefront-64-微基准) 比较了特定形状的 `num_warps`。Inductor 的 `persistent_reductions` 另看 B1/B2 对照。FA2 的输出与梯度对照未覆盖 GELU 近似和归约精度变化。
-
-## 10. Jetfire 独立内核
-
-在 `f9740a88` 中，`library/ops/` 的 wave64 与 `libdevice.tanh` 适配只覆盖共享算子。Jetfire 的[量化内核](../../library/quantization/_jetfire_triton_kernels.py)和[融合非线性内核](../../library/quantization/_jetfire_fused_nonlinear_kernels.py)仍直接从 `triton.language.extra.cuda` 导入 `libdevice`，并有独立的启动参数。
-
-**待改造与验收**　按后端检查 `rint`、`tanh`、`erf` 的可用性，单独适配 wave64 的 `num_warps`，再用 BW 实测量化舍入、前反向误差和步时。[M0 首跑](README.md#moss-image-base-42l-首跑)仅覆盖 BF16、`fusion=off` 基线。
+- **`fa2_custom_op.py` aliasing**：`head_dim % 8 == 0` 时 `out` 与 `out_padded` 共享存储，注册 Dynamo `custom_op` 只能返回 `(out_padded, softmax_lse, rng_state)`，否则触发 `may not alias` 报错。
+- **布局与长度**：BHSD 计入往返 transpose 后慢于 BLHD；`4224` 仅作微基准探针，训练保留原生 `4032 / 4200` 桶与 Anima 文本 padding。
+- **单步抖动与统计口径**：汇报端到端 A/B 时应同时给出中位数、均值与原始步时列表（如 Phase 2 Anima `customop_on` 存在单步尖峰 `975.81 ms`）。

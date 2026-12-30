@@ -1,6 +1,6 @@
 # Anima 模型族在海光 BW 上的全链路验收报告
 
-> 状态：首轮 S1 / S2 / S3、GPU 剖析与 `suite_v2` 已完成。[Wave 1 前四项](README.md#wave-1-合并与复测)已合入 `f9740a88`，合并版待 BW 复测。
+> 状态：首轮 S1 / S2 / S3、GPU 剖析、`suite_v2`、Phase 2 集成 A/B、远端 `223 passed` 回归、千步真实训练与双种子出图验收均已完成。
 
 测试硬件：海光 **BW**（`gfx936:sramecc+:xnack-` / 64 GiB / 80 CU / `warp_size=64` / DTK 26.04 / `torch 2.9.0+das.opt1.dtk2604` / `flash-attn 2.8.3` / `triton 3.3.0`）。
 
@@ -151,4 +151,31 @@
 | RMSNorm | `67200×128` | 已测配置中 `num_warps=1` 最快，`0.2274 ms` |
 | Cast | `(1,4200,16,128)` | BF16 → FP32 `0.0778 ms`（`663.5 GB/s`），FP32 → BF16 `0.0417 ms`（`1237.3 GB/s`） |
 
-该形状下，单 wavefront 归约快于多 wavefront 的 Triton 对照，仍慢于表中两种 PyTorch 实现。Wave 1 需按形状复测融合算子，并单独核验累加精度和 GELU 近似对数值的影响。
+该形状下，单 wavefront 归约快于多 wavefront 的 Triton 对照，仍慢于表中两种 PyTorch 实现。
+
+## 6. Phase 2 集成 A/B（Wave 1 合入后真卡复测）
+
+数据源于本地备份盘 `benchmarks/phase2_ab/case_P2_*.json`（28L 真实权重、`4200 tok`、Kineto 统计）：
+
+| 实验臂 | `bs` | 中位数 (ms) | 均值 (ms) | 吞吐 (中位数 img/s) | 首次 (s) | 显存 (GiB, alloc/res) | Active | Launches/step | 原始步时列表 (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `P2_anima_customop_off` | 1 | 627.27 | 627.62 | 1.594 | 74.2 | 8.79 / 8.98 | 85.5% | 6557 | `[627.28, 626.02, 627.26, 627.31, 627.26, 630.57]` |
+| **`P2_anima_customop_on`** | **1** | **596.00** | 659.33 | **1.678** | **53.6** | 8.81 / 8.95 | **99.6%** | **6305** | `[595.62, 975.81*, 595.87, 595.77, 596.12, 596.80]` |
+| `P2_anima_bs2_customop_on` | 2 | 1042.88 | 1042.77 | 1.918 | 57.0 | 9.75 / 9.95 | 99.87% | 6251 | `[1042.05, 1042.08, 1042.71, 1043.04, 1043.20, 1043.53]` |
+| **`P2_anima_mlpckpt_bs2_customop_on`** | **2** | **867.74** | 890.37 | **2.305** | 56.5 | **24.30 / 24.80** | **99.87%** | **5103** | `[867.18, 1004.53*, 867.62, 866.96, 867.85, 868.06]` |
+
+注：带 `*` 为单步尖峰；`customop_on` 相对 `customop_off` 中位数缩短 **5.0%**、Active 提升 **+14.1 pp**、首次编译从 `74.2s` 降至 `53.6s`、启动次数减 `252`。`mlpckpt+bs=2` 相对 `customop_off` 吞吐提升 **+44.6%**，启动次数减 `1454`。
+
+## 7. 远端真卡回归测试（Wave 1 + Wave 3）
+
+在海光 BW 128 核环境执行 `ANIMA_TEST_GPU=1 DRAGON_HIP_FA2_CUSTOMOP=1 pytest`（6 套测试：`test_device_backend_hip`、`test_flash_attn_hip_compat`、`test_ops_wavefront_hip`、`test_moss_hip_compat`、`test_allocator_hip`、`test_rocm_five_family_contracts`）：
+
+- **结果**：**`223 passed, 0 failed, 0 skipped in 57.10s`**（零新增失败）。
+
+## 8. Phase 3：1000 步真实训练 + `--resume` + 双种子出图验收
+
+- **数据集与缓存**：`shiratama_92_1000`（91 对完整二次元图+tag），`resize` `18s`、Anima VAE `54s`、Anima TE `2m24s`。
+- **`0 → 500`（`--save_state`）**：`03:27:17 → 03:33:21`（6m04s，含首编 `44.3s`），`avr_loss=0.0936`，`recent_s_per_step=0.53s`，峰值显存 **`5.21 GiB alloc / 5.31 GiB reserved`**。
+- **`--resume 500 → 1000`**：`03:33:21 → 03:38:59`（5m38s），`1.70 it/s`，`recent_s_per_step=0.53s`，`avr_loss=0.0916`，峰值显存 **`5.21 GiB alloc / 5.38 GiB reserved`**，跨续训 11 epoch 零漂移、零 `expandable_segments` 告警。
+- **双种子出图验收**：`anima_1000_seed42.png`（`800×1200`, `772 KB`）与 `anima_1000_seed123.png`（`800×1200`, `758 KB`）均清晰锐利、无伪影，呈鲜明 `shiratama` 画风。
+- **本地备份**：`/mnt/ssd/hygon_bw_backups/20261231_10h/runs/anima_1000/`（`178 MiB`）。
