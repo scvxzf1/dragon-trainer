@@ -49,13 +49,33 @@ def _read_transition(P, indices, valid, PACKED_BYTES: tl.constexpr, BITS: tl.con
 @triton.jit
 def _trellis_states(P, indices, valid, PACKED_BYTES: tl.constexpr, BITS: tl.constexpr,
                     L: tl.constexpr, SEQ_LEN: tl.constexpr):
-    states = _read_transition(P, indices, valid, PACKED_BYTES, BITS)
+    # The oldest transition is first on disk. Keep its slot even at the
+    # start of the stream: signed byte addresses below zero read as zeros.
+    HISTORY: tl.constexpr = (L - 1) // BITS
+    WIDTH: tl.constexpr = (HISTORY + 1) * BITS
+    MAX_SHIFT: tl.constexpr = 7 if BITS == 3 else 8 - BITS
+    offset = (indices - HISTORY) * BITS
+    byte = offset >> 3
+    shift = (offset & 7).to(tl.uint32)
+    word = tl.full(indices.shape, 0, tl.uint32)
+    # Three 3-bit transitions need exactly two bytes (7 + 9 <= 16).
+    # With four transitions only shifts 5..7 reach the third byte.
+    for part in tl.static_range((MAX_SHIFT + WIDTH + 7) // 8):
+        addr = byte + part
+        mask = valid & (addr >= 0) & (addr < PACKED_BYTES)
+        if WIDTH <= part * 8:
+            mask &= shift > part * 8 - WIDTH
+        value = tl.load(P + addr, mask, other=0).to(tl.uint32)
+        word |= value << (part * 8)
+    word >>= shift
+
+    # Reverse the transition order, not the bits within each transition.
+    # Bytes shared with the previous sequence must not supply history.
     position = indices & (SEQ_LEN - 1) if (SEQ_LEN & (SEQ_LEN - 1)) == 0 else indices % SEQ_LEN
-    for lag in tl.static_range(1, (L - 1) // BITS + 1):
-        previous = _read_transition(
-            P, indices - lag, valid & (position >= lag) & (indices >= lag), PACKED_BYTES, BITS,
-        )
-        states |= previous << (lag * BITS)
+    states = (word >> (HISTORY * BITS)) & ((1 << BITS) - 1)
+    for lag in tl.static_range(1, HISTORY + 1):
+        previous = (word >> ((HISTORY - lag) * BITS)) & ((1 << BITS) - 1)
+        states |= tl.where((position >= lag) & (indices >= lag), previous << (lag * BITS), 0)
     return states & ((1 << L) - 1)
 
 
@@ -76,9 +96,10 @@ def _qtip_1mad_dequant_rotated_kernel(
     BITS: tl.constexpr, L: tl.constexpr, SEQ_LEN: tl.constexpr, BLOCK_ELEMS: tl.constexpr = 512,
 ):
     """Coalesced single-pass decode into rotated domain [rows, padded_cols] without Hadamard."""
-    offsets = tl.program_id(0) * BLOCK_ELEMS + tl.arange(0, BLOCK_ELEMS)
+    pid = tl.program_id(0)
     if TOTAL_ELEMS * BITS >= 2**31:
-        offsets = offsets.to(tl.int64)
+        pid = pid.to(tl.int64)
+    offsets = pid * BLOCK_ELEMS + tl.arange(0, BLOCK_ELEMS)
     valid = offsets < TOTAL_ELEMS
     states = _trellis_states(P, offsets, valid, PACKED_BYTES, BITS, L, SEQ_LEN)
     scales = tl.load(S + (offsets >> 6), valid, other=0.0)
