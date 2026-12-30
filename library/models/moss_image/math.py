@@ -17,6 +17,7 @@ from library.ops import (
     pack_fusion_enabled,
     rope_fusion_enabled,
 )
+from library.runtime.device_backend import is_rocm_backend
 
 from .triton_ops import (
     build_span_sample_ids,
@@ -313,6 +314,12 @@ class _Block(nn.Module):
                 and x.is_cuda
                 and x.dtype in (torch.bfloat16, torch.float16)
             ):
+                # Retaining LSE in torch mode forces ATen Flash outside sdpa_backend_context.
+                if self.attn_mode != "flash" and is_rocm_backend():
+                    raise RuntimeError(
+                        "MOSS retain_attention on HIP requires attn_mode='flash'. "
+                        "For torch SDPA use gradient_checkpointing=True with selective_checkpoint='off'."
+                    )
                 from .retain_attention import run_retained_attention_block
 
                 return run_retained_attention_block(self, x, rope, modulation, tables)
