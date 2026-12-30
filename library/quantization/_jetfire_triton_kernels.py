@@ -1,7 +1,36 @@
-"""Triton 3.6 kernels for the compact Jetfire payload."""
+"""Triton kernels for the compact Jetfire payload on CUDA and HIP."""
 import triton
 import triton.language as tl
-from triton.language.extra.cuda import libdevice
+
+from library.runtime.device_backend import is_rocm_backend
+
+_IS_HIP = is_rocm_backend()
+try:
+    if _IS_HIP:
+        from triton.language.extra.hip import libdevice
+    else:
+        from triton.language.extra.cuda import libdevice
+except (ImportError, AttributeError):
+    libdevice = None
+
+
+@triton.jit
+def _round_to_even(x):
+    lower = tl.floor(x)
+    fraction = x - lower
+    odd = (lower.to(tl.int32) & 1) != 0
+    return tl.where((fraction > 0.5) | ((fraction == 0.5) & odd), lower + 1.0, lower)
+
+
+@triton.jit
+def _portable_div(x, y):
+    return tl.fdiv(x, y, ieee_rounding=True)
+
+
+# DTK 26.04 provides HIP rint. Some upstream 3.3 builds only expose nearbyint.
+_rint = getattr(libdevice, "rint", None) or getattr(libdevice, "nearbyint", None) or _round_to_even
+# Keep CUDA's tl.div_rn lowering off HCU. HIP libdevice may lack precise division.
+_div_rn = getattr(libdevice if _IS_HIP else tl, "div_rn", None) or _portable_div
 
 
 @triton.jit
@@ -19,7 +48,7 @@ def _scale_tiles(tile, IS_E8M0: tl.constexpr, CHECK_FINITE: tl.constexpr, K128: 
         max_bits = tl.broadcast_to(tl.max(max_bits, 1)[:, None], max_bits.shape)
     if CHECK_FINITE:
         tl.device_assert(max_bits < 0x7F800000, "Jetfire input must be finite")
-    raw = tl.div_rn(max_bits.to(tl.float32, bitcast=True), 127.0)
+    raw = _div_rn(max_bits.to(tl.float32, bitcast=True), 127.0)
     bits = raw.to(tl.uint32, bitcast=True)
     if IS_E8M0:
         biased_exp = (bits >> 23) + ((bits & 0x7FFFFF) != 0).to(tl.uint32)
@@ -29,7 +58,7 @@ def _scale_tiles(tile, IS_E8M0: tl.constexpr, CHECK_FINITE: tl.constexpr, K128: 
     else:
         decoded = tl.maximum(bits, 1).to(tl.float32, bitcast=True)
         stored = tl.where(max_bits == 0, 0.0, decoded)
-        scaled = tl.div_rn(tile, tl.where(max_bits == 0, 1.0, decoded)[:, None, :, None])
+        scaled = _div_rn(tile, tl.where(max_bits == 0, 1.0, decoded)[:, None, :, None])
     return scaled, stored
 
 
@@ -70,7 +99,7 @@ def _quantize_block_int8_2d_kernel(
         noise = tl.rand(SEED, offsets).reshape((ROW_TILES, 32, COL_TILES, 32))
         rounded = tl.floor(scaled + noise)
     else:
-        rounded = libdevice.rint(scaled)
+        rounded = _rint(scaled)
     _store_tiles(Q, S, rounded, stored, M, K_TILES, start_m, start_k, ROW_TILES, COL_TILES)
 
 
@@ -83,6 +112,7 @@ _CONFIGS = [
         (64, 64, 4, 2), (64, 64, 4, 3), (64, 128, 4, 3), (64, 128, 4, 4),
         (128, 64, 4, 3), (128, 64, 8, 4), (128, 128, 4, 3), (128, 128, 8, 3),
     )
+    if not _IS_HIP or warps <= 4
 ]
 
 

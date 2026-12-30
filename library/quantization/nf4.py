@@ -18,7 +18,10 @@ _DIR1_ENABLED = False
 
 
 def _cuda_major_capability(device: torch.device | int | str | None = None) -> int | None:
-    if not torch.cuda.is_available():
+    from library.runtime.device_backend import is_rocm_backend
+
+    # Both dir1_supported and set_dir1_enabled must exclude HIP's GCN capability.
+    if is_rocm_backend() or not torch.cuda.is_available():
         return None
     if device is not None:
         dev = torch.device(device) if not isinstance(device, torch.device) else device
@@ -30,10 +33,6 @@ def _cuda_major_capability(device: torch.device | int | str | None = None) -> in
 
 def dir1_supported(device: torch.device | int | str | None = None) -> bool:
     """目标/当前设备是否属于 dir1 有收益的架构（无原生 bf16 tensor core）。"""
-    from library.runtime.device_backend import is_rocm_backend
-
-    if is_rocm_backend():
-        return False
     major = _cuda_major_capability(device)
     return major is not None and major < 8
 
