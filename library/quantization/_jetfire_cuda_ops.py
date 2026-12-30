@@ -15,6 +15,8 @@ from typing import Any
 
 import torch
 
+from library.runtime.device_backend import is_rocm_backend
+
 logger = logging.getLogger(__name__)
 
 _CSRC_DIR = Path(__file__).resolve().parent / "csrc"
@@ -160,7 +162,7 @@ def ensure_jetfire_cuda_loaded() -> Any | None:
         return _EXT_MODULE
     if _FAILED_REASON is not None or torch.compiler.is_compiling() or _cuda_ext_disabled():
         return None
-    if not torch.cuda.is_available() or sys.platform != "linux":
+    if is_rocm_backend() or not torch.cuda.is_available() or sys.platform != "linux":
         return None
     with _LOCK:
         if _EXT_MODULE is not None:
