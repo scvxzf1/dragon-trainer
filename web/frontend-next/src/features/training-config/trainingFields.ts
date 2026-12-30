@@ -329,7 +329,7 @@ export const TRAINING_FIELDS: TrainingFieldSpec[] = [
     label: "选择性检查点",
     group: "resources",
     kind: "select",
-    options: ["off", "every_other"],
+    options: ["off", "every_other", "retain_attention"],
   },
   {
     key: "blocks_to_swap",

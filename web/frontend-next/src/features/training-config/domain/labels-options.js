@@ -409,7 +409,7 @@ export const FIELD_OPTIONS = {
     preprocess_text_cache_batch_size: ['auto', 1, 2, 4, 8, 16],
     preprocess_precision_preference: ['bf16', 'fp16', 'fp32'],
     precision_preference: ['bf16', 'fp16', 'fp32'],
-    selective_checkpoint: ['off', 'adapter_aware', 'split_attention', 'peak_blocks_adapter_aware', 'mlp_layer1_only', 'peak_blocks_mlp_layer1', 'peak_blocks_mlp', 'mlp_only', 'every_other'],
+    selective_checkpoint: ['off', 'adapter_aware', 'split_attention', 'peak_blocks_adapter_aware', 'mlp_layer1_only', 'peak_blocks_mlp_layer1', 'peak_blocks_mlp', 'mlp_only', 'every_other', 'retain_attention'],
     apply_ffn_lora: [true, false],
     contrastive_negative_mode: ['shuffled', 'jaccard', 'hard', 'hard_backoff'],
     contrastive_objective: ['infonce', 'softrank'],
@@ -591,6 +591,7 @@ export const FIELD_OPTION_LABELS = {
     selective_checkpoint: {
         off: '关闭（全量重算检查点）',
         every_other: '隔块选择性重算 (every_other)',
+        retain_attention: '保留注意力输出 (retain_attention)',
         adapter_aware: '适配器感知重算 (adapter_aware)',
         split_attention: '缓存自注意力 (split_attention)',
         peak_blocks_adapter_aware: '峰值块适配器感知',

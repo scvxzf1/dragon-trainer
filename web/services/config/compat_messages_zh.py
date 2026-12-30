@@ -11,8 +11,8 @@ STATIC_COMPAT_MESSAGES_ZH: dict[str, str] = {
         "关闭 EasyControl、BYG、torch_compile、auto_block_swap 并设置 blocks_to_swap=0。"
     ),
     "invalid_selective_checkpoint": (
-        "selective_checkpoint 取值不受支持；请改为 off、adapter_aware、"
-        "mlp_only、peak_blocks_mlp 等已知模式。"
+        "selective_checkpoint 取值不受支持；请改为 off、every_other、retain_attention、"
+        "adapter_aware、mlp_only、peak_blocks_mlp 等已知模式。"
     ),
     "invalid_compat_unverified_policy": (
         "compat_unverified_policy 取值不受支持；请改为 strict、warn 或 allow。"

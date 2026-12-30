@@ -426,7 +426,7 @@ export function configFieldAvailability(key, context = {}) {
             const blocks = contextValue(context, key);
             return {
                 enabled: blocks != null && (typeof blocks !== 'string' || blocks.trim() !== ''),
-                reason: 'MOSS-Image 的 every_other 自动重算偶数索引块，不支持指定块编号。请留空。',
+                reason: 'MOSS-Image 的 every_other / retain_attention 自动管理重算块，不支持指定块编号。请留空。',
                 code: 'moss-fixed-contract',
             };
         }

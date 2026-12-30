@@ -183,7 +183,7 @@ describe("catalog-driven training fields", () => {
       const krea = { model_family: "krea2_raw", torch_compile: true, compile_inductor_mode: "default", v100_flash_stability: "off" };
       const keys = ["torch_compile", "auto_block_swap", "selective_checkpoint"];
       for (const key of keys) expect(fieldAvailability(key, moss, "lora").enabled, key).toBe(true);
-      expect(availableFieldOptions(field("selective_checkpoint"), moss.model_family)).toEqual(["off", "every_other"]);
+      expect(availableFieldOptions(field("selective_checkpoint"), moss.model_family)).toEqual(["off", "every_other", "retain_attention"]);
       configureModelFamilyCapabilities([
         { name: moss.model_family, ui_constraints: {
           torch_compile: false, supports_adaptive_swap_capacity: false, selective_checkpoint_modes: ["off"],
@@ -230,6 +230,7 @@ describe("catalog-driven training fields", () => {
       { masked_loss: false, caption_dropout_rate: 0, discrete_flow_shift: 1, auto_block_swap: false, selective_checkpoint: "off" },
       { masked_loss: true, caption_dropout_rate: 0.1, discrete_flow_shift: 3, timestep_sampling: "shift", auto_block_swap: true },
       { selective_checkpoint: "every_other", gradient_checkpointing: false, blocks_to_swap: 0 },
+      { selective_checkpoint: "retain_attention", gradient_checkpointing: false, blocks_to_swap: 0 },
     ]) {
       for (const key of Object.keys(values)) {
         expect(fieldAvailability(key, { ...moss, ...values }, "lora"), key)
@@ -240,7 +241,7 @@ describe("catalog-driven training fields", () => {
       .toMatchObject({ enabled: false, code: "dynamic-swap-family" });
   });
 
-  it.each(["off", "every_other"])("keeps explicit MOSS blocks empty in %s and permits clearing imports", (selective_checkpoint) => {
+  it.each(["off", "every_other", "retain_attention"])("keeps explicit MOSS blocks empty in %s and permits clearing imports", (selective_checkpoint) => {
     const key = "selective_checkpoint_blocks";
     const values = { model_family: "moss", selective_checkpoint };
     expect(fieldAvailability(key, values, "lora")).toMatchObject({

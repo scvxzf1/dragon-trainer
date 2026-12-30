@@ -691,6 +691,7 @@ export const FIELD_HELP_RESOURCES_ZH = {
     options: [
       { value: 'off', when: '关闭选择性重算（默认；使用 gradient_checkpointing 开关控制）。' },
       { value: 'every_other', when: '每隔一个块做一次完整重算，减少反向传播时的计算量。' },
+      { value: 'retain_attention', when: 'MOSS-Image 专用：仅保留每层注意力输出与 FP32 logsumexp（约 +1 GiB），反向免重算前向注意力，并可与 QTIP / LoRA 叠加。' },
       { value: 'adapter_aware', when: '缓存较小的 adapter 中间态、重算底模大激活（Anima 推荐）。' },
       { value: 'split_attention', when: 'Anima 全层重算时缓存自注意力结果。需关闭编译和换块，使用 torch 或 mem_efficient 的融合 SDPA，未命中会报错。' },
       { value: 'mlp_only', when: '仅重算 MLP 层激活。' },
@@ -703,7 +704,7 @@ export const FIELD_HELP_RESOURCES_ZH = {
       '与完整 gradient_checkpointing 互斥；选择非 off 前需关闭 gradient_checkpointing。',
     ],
     constraints: [
-      { text: 'MOSS-Image 可选 off 或 every_other。后者较完整重算实测提速约 11%，但显存占用大幅增加，20 GiB 卡上约占 18.7 GiB，推荐 32 GiB 及以上显卡。开启块交换或 PP v0 时请选择 off。', families: ['moss_image'] },
+      { text: 'MOSS-Image 可选 off、every_other 或 retain_attention。every_other 较完整重算实测提速约 11%，但显存占用大幅增加，20 GiB 卡上约占 18.7 GiB，推荐 32 GiB 及以上显卡；retain_attention 仅额外保留注意力输出与 LSE（约 +1 GiB），即可免去注意力重算。开启块交换或 PP v0 时请选择 off。', families: ['moss_image'] },
       { text: 'Krea-2 仅支持 off 与 every_other。Z-Image 与 Qwen 2.1 仅支持 off。', families: ['krea2_raw', 'z_image', 'qwen_image_2_1'] },
     ],
     relatedKeys: ['selective_checkpoint_blocks', 'gradient_checkpointing', 'peak_probe_jsonl'],
@@ -718,7 +719,7 @@ export const FIELD_HELP_RESOURCES_ZH = {
       { value: '22-27', label: '使用区间写法指定连续块' },
     ],
     constraints: [
-      { text: 'MOSS-Image 不支持显式块编号，请留空。every_other 自动重算索引为 0、2、4 等的联合块。', families: ['moss_image'] },
+      { text: 'MOSS-Image 不支持显式块编号，请留空。every_other 自动重算索引为 0、2、4 等的联合块；retain_attention 自动作用于全部联合块。', families: ['moss_image'] },
     ],
     relatedKeys: ['selective_checkpoint', 'peak_probe_jsonl'],
   },

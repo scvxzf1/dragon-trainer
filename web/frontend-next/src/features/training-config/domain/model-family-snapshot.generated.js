@@ -562,7 +562,8 @@ export const FALLBACK_MODEL_FAMILIES = Object.freeze([
       ],
       "selective_checkpoint_modes": [
         "every_other",
-        "off"
+        "off",
+        "retain_attention"
       ],
       "supports_checkpoint_offload": false,
       "supports_v100_flash_stability": false,
