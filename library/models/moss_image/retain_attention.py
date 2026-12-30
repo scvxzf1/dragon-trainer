@@ -1,0 +1,342 @@
+"""Memory-budgeted MOSS joint-block execution retaining only attention output and LSE.
+
+During forward, pre-attention and post-attention activations are discarded like full
+gradient checkpointing; only the block inputs plus the attention output ``O`` and FP32
+``logsumexp`` are retained (~1.00 GiB across 42 layers at 4096 tokens, dim=3072, H=24).
+During backward, ``post_attn`` and ``pre_attn`` QKV are recomputed once and
+FlashAttention backward runs directly from the retained ``(O, LSE)`` — avoiding the
+O(S^2) forward attention recomputation without retaining Q, K, V or FFN activations.
+"""
+from __future__ import annotations
+
+import weakref
+from collections import deque
+from collections.abc import Iterator
+from types import CellType
+
+import torch
+from torch import nn
+from torch.autograd.function import once_differentiable
+
+from library.models.moss_image.math import (
+    _attention_heads,
+    _Block,
+    _modulate,
+    _module_dtype,
+    _residual,
+    _situ,
+    fused_situ_glu,
+    norm_fusion_enabled,
+    situ_fusion_enabled,
+)
+
+
+def _flash_backend():
+    """Return ``(fwd, bwd)`` from ``flash_attn`` if available."""
+    from flash_attn import flash_attn_interface as fai
+
+    return fai._wrapped_flash_attn_forward, fai._wrapped_flash_attn_backward
+
+
+def _qtip_base(module: nn.Module) -> nn.Module | None:
+    """Resolve QTIP metadata without bypassing LoRA when calling the projection."""
+    if getattr(module, "_is_qtip_jetfire_linear", False):
+        return module
+    try:
+        owner = getattr(vars(module).get("forward"), "__self__", module)
+        refs = getattr(owner, "org_module_ref", ())
+        return refs[0] if refs and getattr(refs[0], "_is_qtip_jetfire_linear", False) else None
+    except ReferenceError:
+        return None
+
+
+def _projection_dtype(block: _Block) -> torch.dtype:
+    q = block.proj["q"]
+    return _module_dtype(_qtip_base(q) or q)
+
+
+def _project_qkv(
+    block: _Block, y: torch.Tensor | tuple[torch.Tensor, ...],
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    projections = tuple(block.proj[name] for name in ("q", "k", "v"))
+    if (
+        isinstance(y, tuple)
+        or getattr(block, "_jetfire_fused_enabled", False)
+        or getattr(block, "_qtip_shared_disabled", False)
+        or sum(_qtip_base(m) is not None for m in projections) < 2
+    ):
+        return block._qkv(y)
+    try:
+        from library.quantization.qtip_jetfire_shared import project_qtip_shared_input
+    except ImportError as exc:
+        if exc.name != "library.quantization.qtip_jetfire_shared":
+            raise
+        return block._qkv(y)
+
+    # Keep BF16 consumers and LoRA in the original order. Normalize raw Q/K before RoPE.
+    q, k, v = project_qtip_shared_input(projections, y)
+    q = block.q_norm(q.unflatten(-1, (block.heads, -1))).flatten(2)
+    k = block.k_norm(k.unflatten(-1, (block.heads, -1))).flatten(2)
+    return q, k, v
+
+
+def _pre_attn(block, x, rope, modulation, tables, *, use_flash: bool):
+    shift_a, scale_a, _, _, _, _ = modulation.unbind(1)
+    dtype = _projection_dtype(block)
+    fused = getattr(block, "_jetfire_fused_enabled", False)
+    use_norm = norm_fusion_enabled()
+    if fused and getattr(block, "_jetfire_qkv_ok", False):
+        from library.quantization.jetfire_fused_wiring import moss_norm
+
+        y = moss_norm(block, x, block.norm1, scale_a, shift_a, dtype, None, "qkv")
+    else:
+        y = _modulate(block.norm1, x, scale_a, shift_a, dtype, use_norm, None, None)
+    q, k, v = _project_qkv(block, y)
+    return _attention_heads(q, k, v, rope, block.heads, tables, use_flash=use_flash)
+
+
+def _post_attn(block, x, attn_flat, modulation):
+    _, _, gate_a, shift_f, scale_f, gate_f = modulation.unbind(1)
+    dtype = _projection_dtype(block)
+    fused = getattr(block, "_jetfire_fused_enabled", False)
+    use_norm = norm_fusion_enabled()
+    attn_out = block.proj["o"](attn_flat)
+    if fused and (getattr(block, "_jetfire_mlp_ok", False) or getattr(block, "_jetfire_down_ok", False)):
+        from library.quantization.jetfire_fused_wiring import moss_ffn
+
+        x2 = _residual(x, attn_out, gate_a, use_norm)
+        ffn_out = moss_ffn(block, x2, scale_f, shift_f, dtype, None)
+    else:
+        x2, y = block._ffn_input(x, attn_out, gate_a, scale_f, shift_f, dtype, use_norm)
+        if situ_fusion_enabled():
+            ffn_in = fused_situ_glu(block.proj["ffn_up_gate"](y))
+        else:
+            hidden, gate = block.proj["ffn_up_gate"](y).chunk(2, -1)
+            ffn_in = _situ(hidden, gate)
+        ffn_out = block.proj["ffn_down"](ffn_in)
+    return _residual(x2, ffn_out, gate_f, use_norm)
+
+
+def _attn_fwd_with_lse(q, k, v, *, use_flash: bool):
+    """Run Flash or ATen SDPA-Flash forward returning ``(out_blhd, lse, extra, mode)``."""
+    softmax_scale = q.shape[-1] ** -0.5
+    if use_flash:
+        fa_fwd, _ = _flash_backend()
+        qc, kc, vc = q.contiguous(), k.contiguous(), v.contiguous()
+        out, lse, _, rng_state = fa_fwd(
+            qc, kc, vc, 0.0, softmax_scale,
+            causal=False, window_size_left=-1, window_size_right=-1,
+            softcap=0.0, alibi_slopes=None, return_softmax=False,
+        )
+        return out, lse, rng_state, "flash"
+    # ATen SDPA Flash expects [B, H, S, D] and returns [B, H, S, D] + LSE [B, H, S].
+    qh = q.transpose(1, 2).contiguous()
+    kh = k.transpose(1, 2).contiguous()
+    vh = v.transpose(1, 2).contiguous()
+    out_h, lse, cum_q, cum_k, max_q, max_k, rng_state, unused, _ = (
+        torch.ops.aten._scaled_dot_product_flash_attention(qh, kh, vh, 0.0, False)
+    )
+    return out_h.transpose(1, 2).contiguous(), lse, (cum_q, cum_k, max_q, max_k, rng_state, unused), "sdpa"
+
+
+def _attn_bwd_with_lse(dout_blhd, q, k, v, out_blhd, lse, extra, mode: str):
+    """Compute ``(dq, dk, dv)`` in [B, S, H, D] layout using retained ``(out, lse)``."""
+    softmax_scale = q.shape[-1] ** -0.5
+    if mode == "flash":
+        _, fa_bwd = _flash_backend()
+        qc, kc, vc = q.contiguous(), k.contiguous(), v.contiguous()
+        dout = dout_blhd.contiguous()
+        dq, dk, dv = torch.empty_like(qc), torch.empty_like(kc), torch.empty_like(vc)
+        fa_bwd(
+            dout, qc, kc, vc, out_blhd, lse, dq, dk, dv,
+            0.0, softmax_scale, False, -1, -1, 0.0, None, False, rng_state=extra,
+        )
+        return dq, dk, dv
+    cum_q, cum_k, max_q, max_k, rng_state, unused = extra
+    qh = q.transpose(1, 2).contiguous()
+    kh = k.transpose(1, 2).contiguous()
+    vh = v.transpose(1, 2).contiguous()
+    oh = out_blhd.transpose(1, 2).contiguous()
+    dh = dout_blhd.transpose(1, 2).contiguous()
+    dq_h, dk_h, dv_h = torch.ops.aten._scaled_dot_product_flash_attention_backward(
+        dh, qh, kh, vh, oh, lse, cum_q, cum_k, max_q, max_k, 0.0, False, rng_state, unused,
+    )
+    return dq_h.transpose(1, 2), dk_h.transpose(1, 2), dv_h.transpose(1, 2)
+
+
+_ADAPTER_LINKS = (
+    "forward",
+    "org_forward",
+    "_qtip_base_forward",
+    "_jetfire_base_forward",
+    "_jetfire_fused_lora_forward",
+    "_jetfire_adapters",
+)
+
+
+def _iter_attached_trainable_params(mod: nn.Module) -> Iterator[nn.Parameter]:
+    """Walk registered children and adapter chains, including patched child forwards."""
+    pending: deque[object] = deque([mod])
+    seen: set[int] = set()
+    while pending:
+        obj = pending.popleft()
+        if obj is None or id(obj) in seen:
+            continue
+        seen.add(id(obj))
+        try:
+            if isinstance(obj, weakref.ReferenceType):
+                pending.append(obj())
+            elif isinstance(obj, CellType):
+                try:
+                    pending.append(obj.cell_contents)
+                except ValueError:  # Empty closure cell.
+                    continue
+            elif isinstance(obj, nn.Parameter):
+                if obj.requires_grad:
+                    yield obj
+            elif isinstance(obj, nn.Module):
+                pending.extend(obj.parameters(recurse=False))
+                pending.extend(obj.children())
+                pending.extend(vars(obj).get(name) for name in _ADAPTER_LINKS)
+            elif isinstance(obj, (tuple, list)):
+                pending.extend(obj)
+            elif callable(obj):
+                pending.append(getattr(obj, "__self__", None))
+                pending.extend(getattr(obj, "__defaults__", None) or ())
+                pending.extend((getattr(obj, "__kwdefaults__", None) or {}).values())
+                pending.extend(getattr(obj, "__closure__", None) or ())
+        except ReferenceError:  # A weak proxy expired.
+            continue
+
+
+def _split_params(block: _Block) -> tuple[list[nn.Parameter], list[nn.Parameter]]:
+    """Assign each parameter one input slot, ordered by first use."""
+    pre_modules = (block.norm1, block.proj["q"], block.proj["k"], block.proj["v"], block.q_norm, block.k_norm)
+    post_modules = (block.norm2, block.proj["o"], block.proj["ffn_up_gate"], block.proj["ffn_down"])
+    seen: set[int] = set()
+
+    def collect(modules: tuple[nn.Module, ...]) -> list[nn.Parameter]:
+        params = []
+        for module in modules:
+            for p in _iter_attached_trainable_params(module):
+                if id(p) not in seen:
+                    seen.add(id(p))
+                    params.append(p)
+        return params
+
+    return collect(pre_modules), collect(post_modules)
+
+
+def _grads(
+    outputs: tuple[torch.Tensor, ...],
+    inputs: tuple[torch.Tensor, ...],
+    grad_outputs: tuple[torch.Tensor | None, ...],
+) -> tuple[torch.Tensor | None, ...]:
+    """Differentiate only connected outputs and restore frozen input slots as None."""
+    active = tuple(t for t in inputs if t.requires_grad)
+    pairs = [
+        (t, g.to(t.dtype))
+        for t, g in zip(outputs, grad_outputs, strict=True)
+        if t.requires_grad and g is not None
+    ]
+    if not active or not pairs:
+        return (None,) * len(inputs)
+    targets, grads = zip(*pairs)
+    result = iter(torch.autograd.grad(targets, active, grad_outputs=grads, allow_unused=True))
+    return tuple(next(result) if t.requires_grad else None for t in inputs)
+
+
+class _RetainAttentionBlockFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, block, tables, use_flash, num_pre, x, rope, modulation, *params):
+        q, k, v = _pre_attn(block, x, rope, modulation, tables, use_flash=use_flash)
+        out_blhd, lse, extra, mode = _attn_fwd_with_lse(q, k, v, use_flash=use_flash)
+        if out_blhd.dtype != q.dtype or lse.dtype != torch.float32:
+            raise RuntimeError(
+                f"MOSS retain_attention expected output {q.dtype} and LSE torch.float32, "
+                f"got {out_blhd.dtype} and {lse.dtype}"
+            )
+        del q, k, v
+        y = _post_attn(block, x, out_blhd.flatten(2), modulation)
+        ctx.block = block
+        # Rebuild differentiable tables from the detached RoPE leaf during recomputation.
+        ctx.tables = None if rope.requires_grad else tables
+        ctx.use_flash = use_flash
+        ctx.num_pre = num_pre
+        ctx.num_params = len(params)
+        ctx.param_ids = tuple(map(id, params))
+        ctx.attn_mode = mode
+        ctx.extra = extra
+        ctx.save_for_backward(x, rope, modulation, out_blhd, lse)
+        return y
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_output):
+        try:
+            x, rope, modulation, out_blhd, lse = ctx.saved_tensors
+            block = ctx.block
+            pre, post = _split_params(block)
+            params = (*pre, *post)
+            if (
+                len(params) != ctx.num_params
+                or len(pre) != ctx.num_pre
+                or tuple(map(id, params)) != ctx.param_ids
+            ):
+                raise RuntimeError(
+                    "MOSS retain_attention trainable parameter mismatch between forward and backward "
+                    f"(count {ctx.num_params} -> {len(params)}, pre {ctx.num_pre} -> {len(pre)}). "
+                    "Keep parameter identities, order and requires_grad unchanged."
+                )
+            need_x, need_rope, need_mod = ctx.needs_input_grad[4:7]
+            x = x.detach().requires_grad_(need_x)
+            rope = rope.detach().requires_grad_(need_rope)
+            modulation = modulation.detach().requires_grad_(need_mod)
+            need_pre = need_x or need_rope or need_mod or bool(pre)
+
+            # Include pre slots here too: a tied parameter can contribute on both sides.
+            attn_flat = out_blhd.detach().flatten(2).requires_grad_(need_pre)
+            with torch.enable_grad():
+                y = _post_attn(block, x, attn_flat, modulation)
+            d_attn_flat, dx, dmod, *pgrads = _grads((y,), (attn_flat, x, modulation, *params), (grad_output,))
+            del y, attn_flat
+
+            drope = None
+            if d_attn_flat is not None:
+                with torch.enable_grad():
+                    qkv = _pre_attn(block, x, rope, modulation, ctx.tables, use_flash=ctx.use_flash)
+                d_qkv = _attn_bwd_with_lse(
+                    d_attn_flat.reshape_as(out_blhd).contiguous(),
+                    *qkv,
+                    out_blhd,
+                    lse,
+                    ctx.extra,
+                    ctx.attn_mode,
+                )
+                # Seed the residual contribution first, as in eager autograd. Adding it
+                # after RMSNorm's two x branches would change BF16 rounding.
+                dx, drope, dmod, *pre_grads = _grads(
+                    (x, modulation, *pre, *qkv),
+                    (x, rope, modulation, *pre),
+                    (dx, dmod, *pgrads[: ctx.num_pre], *d_qkv),
+                )
+                pgrads[: ctx.num_pre] = pre_grads
+            return (None, None, None, None, dx, drope, dmod, *pgrads)
+        finally:
+            ctx.block = None
+            ctx.tables = None
+            ctx.extra = None
+            ctx.param_ids = None
+
+
+def run_retained_attention_block(block, x, rope, modulation, tables=None):
+    """Run ``block`` retaining only ``(x, rope, modulation, attn_out, lse)`` for backward."""
+    if not torch.is_grad_enabled():
+        return block._forward(x, rope, modulation, tables)
+    pre_params, post_params = _split_params(block)
+    if not (pre_params or post_params or x.requires_grad or rope.requires_grad or modulation.requires_grad):
+        return block._forward(x, rope, modulation, tables)
+    return _RetainAttentionBlockFn.apply(
+        block, tables, block.attn_mode == "flash", len(pre_params),
+        x, rope, modulation, *pre_params, *post_params,
+    )

@@ -308,6 +308,14 @@ class _Block(nn.Module):
                 )
             return self._forward_packed(x, rope, modulation, spans, tables, sample_ids)
         if self.gradient_checkpointing and torch.is_grad_enabled():
+            if (
+                getattr(self, "retain_attention", False)
+                and x.is_cuda
+                and x.dtype in (torch.bfloat16, torch.float16)
+            ):
+                from .retain_attention import run_retained_attention_block
+
+                return run_retained_attention_block(self, x, rope, modulation, tables)
             return checkpoint(self._forward, x, rope, modulation, tables, use_reentrant=False)
         return self._forward(x, rope, modulation, tables)
 
