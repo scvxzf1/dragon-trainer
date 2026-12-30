@@ -12,7 +12,8 @@ from library.models.family_registry import get_model_family_spec
 from library.strategies.text_cache import FamilySafetensorsTextCacheStrategy
 from library.strategies.latent_cache import FamilyLatentCacheStrategy
 from library.models.z_image.latent import encode_z_image_latents
-from library.models.z_image.weights import resolve_z_image_tokenizer_path
+from library.models.z_image.weights import _check_hip_precision, resolve_z_image_tokenizer_path
+from library.runtime import device_backend
 
 
 Z_IMAGE_MAX_LENGTH = 512
@@ -60,15 +61,18 @@ class ZImageTextEncodingStrategy(TextEncodingStrategy):
     ) -> List[torch.Tensor]:
         model = models[0]
         input_ids, attention_mask = tokens
-        device = next(model.parameters()).device
+        parameter = next(model.parameters())
+        device = parameter.device
+        _check_hip_precision(device, parameter.dtype)
         with torch.no_grad():
+            attention_mask = attention_mask.to(device)
             outputs = model(
                 input_ids=input_ids.to(device),
-                attention_mask=attention_mask.to(device),
+                attention_mask=attention_mask,
                 output_hidden_states=True,
                 use_cache=False,
             )
-        return [outputs.hidden_states[-2], attention_mask.to(device).bool()]
+        return [outputs.hidden_states[-2], attention_mask.bool()]
 
     def apply_caption_dropout_inplace(self, caption_dropout_rates, **_kwargs) -> None:
         if torch.as_tensor(caption_dropout_rates).gt(0).any():
@@ -115,6 +119,12 @@ class ZImageLatentsCachingStrategy(FamilyLatentCacheStrategy):
             skip_disk_cache_validity_check,
             model_family="z_image",
             encode_by_vae=encode_by_vae,
+            clean_after_cache=device_backend.is_rocm_backend(),
             cache_identity=cache_identity,
             require_cache_identity=require_cache_identity,
         )
+
+    def encode_vae(self, vae, images):
+        # The VAE may have been loaded on CPU before being moved for caching.
+        _check_hip_precision(images.device, images.dtype)
+        return super().encode_vae(vae, images)
