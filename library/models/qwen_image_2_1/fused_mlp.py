@@ -10,6 +10,8 @@ from __future__ import annotations
 import torch
 from torch import nn
 
+from library.runtime.device_backend import is_rocm_backend
+
 
 class FrozenQwenImage21SwiGLU(nn.Module):
     """One gate/up projection, with gate rows preceding up rows."""
@@ -20,7 +22,10 @@ class FrozenQwenImage21SwiGLU(nn.Module):
         self.out = out
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        if not torch.compiler.is_compiling() and not getattr(self, "_disable_eager_fusion", False):
+        if (
+            not torch.compiler.is_compiling() and not is_rocm_backend()
+            and not getattr(self, "_disable_eager_fusion", False)
+        ):
             from library.ops import act_fusion_enabled, fused_swiglu_packed
 
             if act_fusion_enabled():

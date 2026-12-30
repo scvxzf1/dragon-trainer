@@ -7,11 +7,22 @@ from types import MethodType
 import torch
 from torch import nn
 
-from library import ops
+import library
+from library.runtime.device_backend import is_rocm_backend
 
 from .attention_backend import QwenImage21FlashAttnProcessor
-from .fused_mlp import fuse_qwen_image_2_1_mlp
+from .fused_mlp import FrozenQwenImage21SwiGLU, fuse_qwen_image_2_1_mlp
 from .packed_qkv import PackedQwenImage21AttnProcessor, _check_install_timing, prepare_projected_qkv
+
+
+def _triton_ops():
+    # Shared kernels assume CUDA warp sizes and import CUDA libdevice. Keep
+    # explicit torch-only projection packing available on wave64 DTK builds.
+    if is_rocm_backend():
+        return None
+    from library import ops
+
+    return ops
 
 
 def _plain(module, expected):
@@ -22,6 +33,9 @@ def _plain(module, expected):
 
 
 def try_fused_qk_rope(attn, query, key, value, rotary_emb):
+    ops = _triton_ops()
+    if ops is None:
+        return None
     from diffusers.models.normalization import RMSNorm
 
     if not (
@@ -47,14 +61,21 @@ def _is_jetfire_module(module) -> bool:
     )
 
 
-def _prepare_split_qkv(attn, hidden_states, rotary_emb, layer_cache, kv_cache_mode, cache_write_slice):
-    projections = (attn.to_q, attn.to_k, attn.to_v)
-    if isinstance(hidden_states, tuple) or any(_is_jetfire_module(layer) for layer in projections):
+def _project_inputs(projections, hidden_states):
+    # Tuples are already quantized and require Jetfire's payload handling.
+    # For dense HIP inputs leave dispatch to each projection: the shared
+    # quantizer imports CUDA libdevice even when running on a wave64 device.
+    if isinstance(hidden_states, tuple) or (
+        not is_rocm_backend() and any(_is_jetfire_module(layer) for layer in projections)
+    ):
         from library.quantization.jetfire_fused_wiring import project_shared_input
 
-        projected = project_shared_input(projections, hidden_states)
-    else:
-        projected = tuple(layer(hidden_states) for layer in projections)
+        return project_shared_input(projections, hidden_states)
+    return tuple(layer(hidden_states) for layer in projections)
+
+
+def _prepare_split_qkv(attn, hidden_states, rotary_emb, layer_cache, kv_cache_mode, cache_write_slice):
+    projected = _project_inputs((attn.to_q, attn.to_k, attn.to_v), hidden_states)
     return prepare_projected_qkv(attn, projected, rotary_emb, layer_cache, kv_cache_mode, cache_write_slice)
 
 
@@ -73,13 +94,10 @@ def _install_rope(attn):
 
 
 def _swiglu_forward(self, hidden_states):
-    projections = (self.gate_layer, self.proj)
-    if isinstance(hidden_states, tuple) or any(_is_jetfire_module(layer) for layer in projections):
-        from library.quantization.jetfire_fused_wiring import project_shared_input
-
-        gate, up = project_shared_input(projections, hidden_states)
-    else:
-        gate, up = self.gate_layer(hidden_states), self.proj(hidden_states)
+    gate, up = _project_inputs((self.gate_layer, self.proj), hidden_states)
+    ops = _triton_ops()
+    if ops is None:
+        return self.out(self.activation_fn(gate) * up)
     if getattr(self, "_jetfire_out_ok", False) and _plain(self.activation_fn, nn.SiLU):
         from library.quantization.jetfire_fused_nonlinear import fused_swiglu_quantize_block_int8_2d
         from library.quantization.jetfire_fused_wiring import project
@@ -110,8 +128,9 @@ def _install_mlp(block, pack_linears):
     # replace or bypass the adapter.
     if any("forward" in vars(layer) for layer in projections):
         return
+    ops = _triton_ops()
     if pack_linears is None:
-        pack_linears = ops.pack_fusion_enabled() and not any(
+        pack_linears = ops is not None and ops.pack_fusion_enabled() and not any(
             getattr(layer, "weight", None) is None or layer.weight.requires_grad
             for layer in projections
         )
@@ -120,7 +139,7 @@ def _install_mlp(block, pack_linears):
         for layer in projections
     ):
         block.img_mlp = fuse_qwen_image_2_1_mlp(mlp, freeze=True)
-    elif ops.act_fusion_enabled():
+    elif ops is not None and ops.act_fusion_enabled():
         mlp.forward = MethodType(_swiglu_forward, mlp)
 
 
@@ -134,7 +153,8 @@ def _modulate(norm, states, scale, mask):
     from diffusers.models.transformers.transformer_qwenimage21 import _select_modulation_rows
 
     scale = _select_modulation_rows(scale, mask)
-    if not _plain(norm, nn.LayerNorm):
+    ops = _triton_ops()
+    if ops is None or not _plain(norm, nn.LayerNorm):
         return norm(states) * (1 + scale)
     inputs = states if mask is None else states.flatten(0, 1)
     if mask is not None:
@@ -151,9 +171,10 @@ def _block_forward(
     self, hidden_states, modulation, rotary_emb=None, attention_mask=None, target_token_mask=None,
     layer_cache=None, kv_cache_mode=None, cache_write_slice=None, segments=None, key_valid=None,
 ):
+    ops = _triton_ops()
     batch, length, width = hidden_states.shape
     if (
-        torch.compiler.is_compiling() or not ops.norm_fusion_enabled()
+        torch.compiler.is_compiling() or ops is None or not ops.norm_fusion_enabled()
         or hidden_states.dtype != modulation.dtype or "_modulate" in vars(self)
         or modulation.shape != (batch + int(target_token_mask is not None), 4 * width)
         or (target_token_mask is not None and target_token_mask.shape != (length,))
@@ -236,16 +257,24 @@ def _pack_qkv_if_eligible(model, blocks, network):
 
 def install_qwen_image_2_1_eager_fusion(model, *, pack_linears=None, network=None) -> int:
     """Install before swap captures weights. Explicit pack_linears=True opts into base freezing."""
-    if (ops.dit_triton_fusion_mode() == "off" or getattr(model, "_qwen_image_2_1_blocks_compiled", False)
-    ):
+    ops = _triton_ops()
+    if getattr(model, "_qwen_image_2_1_blocks_compiled", False):
+        return 0
+    # Inference initializes the shared fusion config and passes no pack flag.
+    # Reuse it on HIP without importing library.ops (and CUDA libdevice) here.
+    config = ops if ops is not None else getattr(library, "ops", None)
+    if config is not None and config.dit_triton_fusion_mode() == "off":
+        return 0
+    if pack_linears is None:
+        pack_linears = config is not None and config.pack_fusion_enabled()
+    if ops is None and not pack_linears:
         return 0
     from diffusers.models.transformers.transformer_qwenimage21 import QwenImage21TransformerBlock
 
     blocks = _check_install_timing(model)
     if any(hasattr(block, "_qwen_segmented_forward") for block in blocks):
         return 0
-    pack = ops.pack_fusion_enabled() if pack_linears is None else pack_linears
-    pack = bool(pack) and not (
+    pack = bool(pack_linears) and not (
         getattr(model, "_mixed_nf4_family", None) or getattr(model, "_qtip_family", None)
     )
     if pack and any(
@@ -256,6 +285,8 @@ def install_qwen_image_2_1_eager_fusion(model, *, pack_linears=None, network=Non
         pack = False
     if pack and _swap_masters_captured(model):
         pack = False
+    if ops is None and not pack:
+        return 0
     if pack:
         _pack_qkv_if_eligible(model, blocks, network)
     adapter = getattr(model, "_qwen_image_2_1_block_swap_adapter", None)
@@ -263,9 +294,12 @@ def install_qwen_image_2_1_eager_fusion(model, *, pack_linears=None, network=Non
     for index, block in enumerate(blocks):
         if type(block) is not QwenImage21TransformerBlock:
             continue
-        if ops.rope_fusion_enabled():
+        if ops is not None and ops.rope_fusion_enabled():
             _install_rope(block.attn)
         _install_mlp(block, pack)
+        if ops is None:
+            installed += int(isinstance(block.img_mlp, FrozenQwenImage21SwiGLU) or hasattr(block.attn, "packed_qkv"))
+            continue
         forward = block.forward if adapter is None else adapter.inner_forwards[index]
         if ops.norm_fusion_enabled() and getattr(forward, "__func__", None) is QwenImage21TransformerBlock.forward:
             if adapter is None:
