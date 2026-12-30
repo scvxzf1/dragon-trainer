@@ -30,6 +30,12 @@ nvidia-smi --query-compute-apps=gpu_uuid,pid,process_name,used_gpu_memory --form
 
 性能测试预先约定排除的冷启动/编译步、稳态区间、计时边界、重复次数及预算。单步 profiler 显式写 `--profile_steps 3-3`，单写 `3` 会扩展到 `3-5`。该钩子的区间不含取 batch 和步末全部收尾；完整步耗时另用正常训练的墙钟。nsys 先核对 CUPTI kernel 表确有事件。保留采样失败的退出状态。[探针口径审计](../../../../docs/findings/krea2_nf4_profile_audit_20261112.md) · [CUPTI 实例](../../../../docs/findings/nsys_ncu_pytorch_cupti_20261109.md)
 
+### 独立脚本与长训前硬门禁
+
+- **禁止手写训练前向/FlowMatch 数学**：独立消融或基准脚本优先复用 `train.py`；必须脱离 CLI 时，直接调用族级单一事实源（如 `forward_for_loss`、`mix_latents`、`velocity_target`、`sample_*_flow`），严禁裸调 `model(..., sigma)` 绕过时间步量纲缩放（例如 MOSS 为 `sigma * 1000`）。
+- **第 0 步绝对锚点门禁（fail-closed）**：进入多百/千步长训前，用固定样本与正式 `train.py` 首步 loss 或 `forward_for_loss` 对账（MOSS 常规 `eval@0` 约 `0.3–0.9`，偏差 `> 0.05` 或量级异常直接 `sys.exit(1)`）。严禁仅凭“曲线单调下降 + `nonfinite=0`”放行长跑。
+- **过夜/多臂长跑分段质检**：首臂跑到早期节点（如 `step 50–200`）先核对 loss 量级、相对历史已验收同数据集 checkpoint 的 `||ΔW||` 比值与方向余弦（`> 2×` 或 `cos < 0.2` 立即告警停跑），必要时附单张带 `base` 对照的预览图后再放行后续长臂。
+
 ## 收集证据
 
 各臂分别记起止时间、退出码、实际步数、有效更新、预热/统计区间、指标原始量及单位。多卡关联各 rank 的输出。OOM、NaN、Xid、超时或中断，写清首次出现的步、阶段、当时卡态和仍能使用的观测。日志、JSON/CSV、有效配置及生成物保留在运行目录。
