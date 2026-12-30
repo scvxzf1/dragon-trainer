@@ -25,17 +25,18 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from itertools import chain
 import logging
 import os
 from pathlib import Path
 import time
 
 import torch
-import bitsandbytes
-from bitsandbytes.nn import Linear4bit, Params4bit
-from library.quantization.nf4 import BF16AutocastLinear4bit
 from safetensors import safe_open
 from safetensors.torch import load_file, save_file
+
+from library.models.krea2_raw.native_precision import _reject_hip_fp8
+from library.runtime.device_backend import is_rocm_backend
 
 logger = logging.getLogger(__name__)
 
@@ -55,6 +56,34 @@ NF4_METADATA_KEYS = frozenset(
         "__nf4_meta__.struct_rows",
     }
 )
+
+
+# BF16 loading also inspects NF4 headers. Load the optional runtime only when
+# an NF4 operation actually needs it, before allocating or replacing weights.
+bitsandbytes = None
+
+
+def _require_bitsandbytes() -> None:
+    global bitsandbytes, Linear4bit, Params4bit, BF16AutocastLinear4bit
+    try:
+        import bitsandbytes as bnb
+        if bitsandbytes is bnb:
+            return
+        from bitsandbytes.nn import Linear4bit, Params4bit
+        from library.quantization.nf4 import BF16AutocastLinear4bit
+    except (ImportError, OSError, RuntimeError) as exc:
+        backend = " on ROCm/HIP/DTK" if is_rocm_backend() else ""
+        raise RuntimeError(
+            f"Krea-2 NF4 requires a working bitsandbytes installation{backend}. "
+            "Use a nonquantized BF16 checkpoint without nf4 or nf4_path."
+        ) from exc
+    bitsandbytes = bnb
+
+
+def _check_nf4_tensors(named_tensors) -> None:
+    if is_rocm_backend():
+        for name, tensor in named_tensors:
+            _reject_hip_fp8(tensor.dtype, source=f"NF4 tensor {name!r}")
 
 
 @dataclass(frozen=True)
@@ -193,6 +222,9 @@ def quantize_dit_to_nf4(
     Returns:
         keep_orig_weights=True 时返回 {path: orig_bf16_weight}; False 时返回空 dict.
     """
+    _require_bitsandbytes()
+    # Validate the entire input before replacing even the first Linear.
+    _check_nf4_tensors(chain(model.named_parameters(), model.named_buffers()))
     t_start = time.time()
     paths = _collect_linear_paths(model)
     logger.info(f"NF4 量化: 发现 {len(paths)} 个 nn.Linear 待量化")
@@ -312,6 +344,7 @@ def save_nf4_dit(model: torch.nn.Module, out_path: str) -> dict[str, int]:
     Returns:
         {"linear4bit_count": N, "bytes": 文件字节数}
     """
+    _require_bitsandbytes()
     from bitsandbytes.functional import QuantState
 
     out_path = str(out_path)
@@ -525,6 +558,7 @@ def load_nf4_dit_into(
 
     Returns: 加载的 Linear4bit 个数.
     """
+    _require_bitsandbytes()
     info = inspect_nf4_checkpoint(nf4_path)
     if not info.is_nf4:
         raise ValueError(f"文件不是 Krea-2 NF4 checkpoint: {nf4_path}")
@@ -534,6 +568,7 @@ def load_nf4_dit_into(
             "需要 BF16 底模 overlay 或先升级为 v2"
         )
     state_dict = load_file(nf4_path, device="cpu")
+    _check_nf4_tensors(state_dict.items())
     entries = _decode_nf4_meta(state_dict)
     _validate_nf4_entries(model, entries)
     model_tensor_count = 0
@@ -614,6 +649,7 @@ def upgrade_nf4_checkpoint_to_self_contained(
 ) -> dict[str, int]:
     """Merge a legacy NF4 overlay with its missing base tensors without requantizing."""
 
+    _require_bitsandbytes()
     bf16_path = str(bf16_path)
     nf4_path = str(nf4_path)
     out_path = str(out_path)
