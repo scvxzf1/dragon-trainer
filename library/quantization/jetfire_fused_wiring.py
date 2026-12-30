@@ -1,9 +1,9 @@
 """Opt-in Jetfire producer/consumer binding after adapters and before compilation."""
 from __future__ import annotations
 
+import logging
 from collections.abc import Sequence
 from dataclasses import dataclass
-import logging
 
 import torch
 from torch import nn
@@ -118,9 +118,10 @@ def _bound_chain(module):
     if hasattr(module, "_jetfire_adapters"):
         if module._jetfire_adapters is None:
             return None
-        if hasattr(module, "_jetfire_bound_forward"):
-            if module.__dict__.get("forward") is not module._jetfire_bound_forward or _has_hooks(module):
-                raise RuntimeError("Projection changed after Jetfire binding. Reapply apply_jetfire_fused_nonlinear.")
+        if hasattr(module, "_jetfire_bound_forward") and (
+            module.__dict__.get("forward") is not module._jetfire_bound_forward or _has_hooks(module)
+        ):
+            raise RuntimeError("Projection changed after Jetfire binding. Reapply apply_jetfire_fused_nonlinear.")
         return module._jetfire_adapters
     return _resolve_adapters(module)
 
@@ -153,7 +154,7 @@ def _project_prequantized(module, x_fp, x_codes, x_scales, x_scale_format, *, de
         return module(x_fp)
     if _use_chunked_fp32_adapter(chain, x_fp):
         return module(x_fp)
-    cuda_ext_active = x_fp.is_cuda and is_jetfire_cuda_loaded()
+    cuda_ext_active = x_fp.is_cuda and is_jetfire_cuda_loaded(device=x_fp.device)
     rest_chain = chain
     fused_first = None
     if cuda_ext_active and chain:
@@ -308,7 +309,9 @@ def install_jetfire_projection_hooks(unet):
 
         install_z_image_jetfire_hooks(unet)
     if "diffusers.models.transformers.transformer_qwenimage21" in module_paths:
-        from library.models.qwen_image_2_1.jetfire_hooks import install_qwen_image_2_1_jetfire_hooks
+        from library.models.qwen_image_2_1.jetfire_hooks import (
+            install_qwen_image_2_1_jetfire_hooks,
+        )
 
         install_qwen_image_2_1_jetfire_hooks(unet)
 
@@ -370,7 +373,7 @@ def can_defer_anima_down(block, x, attn_params, use_fp32):
     from library.anima.models import GPT2FeedForward
 
     mlp = block.mlp
-    if not x.is_cuda or x.dtype != torch.bfloat16 or not is_jetfire_cuda_loaded():
+    if not x.is_cuda or x.dtype != torch.bfloat16 or not is_jetfire_cuda_loaded(device=x.device):
         return False
     if (use_fp32 or block.fp32_residual or getattr(block._peak_probe, "record_block_ops", False)
             or attn_params.debug_finite_checks or "_forward" in vars(block) or "_gated_residual_add" in vars(block)):
@@ -432,7 +435,11 @@ def moss_norm(block, x, norm, scale, shift, dtype, sample_ids, group):
 
 
 def moss_ffn(block, x, scale, shift, dtype, sample_ids):
-    from library.models.moss_image.math import _situ, fused_situ_glu, situ_fusion_enabled
+    from library.models.moss_image.math import (
+        _situ,
+        fused_situ_glu,
+        situ_fusion_enabled,
+    )
 
     value = moss_norm(block, x, block.norm2, scale, shift, dtype, sample_ids, "mlp")
     combined = project(block.proj["ffn_up_gate"], value)

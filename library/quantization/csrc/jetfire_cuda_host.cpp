@@ -382,21 +382,12 @@ static dim3 quant_grid(int64_t row_tiles, int64_t col_tiles) {
     return dim3((col_tiles + 3) / 4, std::min<int64_t>(row_tiles, 65535), (row_tiles + 65534) / 65535);
 }
 
-static inline void check_sm75_gemm_shape(int64_t M_pad, int64_t N, int64_t K) {
-    // The last M tile slides back inside Mp. N and K have no masked loads.
-    TORCH_CHECK(M_pad >= 128 && M_pad % 32 == 0,
-                "Jetfire SM75 GEMM requires M_pad >= 128 and divisible by 32, got M_pad=", M_pad);
-    TORCH_CHECK(N % 128 == 0, "Jetfire SM75 GEMM requires N divisible by 128, got N=", N);
-    TORCH_CHECK(K % 64 == 0, "Jetfire SM75 GEMM requires K divisible by 64, got K=", K);
-}
-
 static std::tuple<torch::Tensor, torch::Tensor> jf_quantize_internal(
     const torch::Tensor& x,
     bool is_e8m0,
     bool stochastic,
     uint64_t seed,
-    bool k128 = false,
-    int64_t gemm_n = 0
+    bool k128 = false
 ) {
     TORCH_CHECK(x.is_cuda(), "jf_quantize requires CUDA tensor");
     c10::cuda::CUDAGuard guard(x.device());
@@ -416,8 +407,6 @@ static std::tuple<torch::Tensor, torch::Tensor> jf_quantize_internal(
 
     int64_t Mt = (M + 31) / 32;
     int64_t Kt = (K + 31) / 32;
-    // Linear knows the next GEMM width. Leave standalone quantization unrestricted.
-    if (ds.is_sm75 && gemm_n > 0) check_sm75_gemm_shape(Mt * 32, gemm_n, K);
     auto mat = (x.dim() == 2) ? x : x.reshape({M, K});
     if (mat.stride(1) != 1 && mat.stride(0) != 1) {
         mat = mat.contiguous();
@@ -498,6 +487,13 @@ static torch::Tensor jf_lora_up_add_internal(
     return out;
 }
 
+static torch::Tensor sm75_pad_matrix(const torch::Tensor& src, int64_t rows, int64_t cols) {
+    if (src.size(0) == rows && src.size(1) == cols) return src.contiguous();
+    auto padded = torch::zeros({rows, cols}, src.options());
+    padded.narrow(0, 0, src.size(0)).narrow(1, 0, src.size(1)).copy_(src);
+    return padded;
+}
+
 static torch::Tensor jf_gemm_internal(
     const torch::Tensor& left_codes,
     const torch::Tensor& left_scales,
@@ -550,8 +546,6 @@ static torch::Tensor jf_gemm_internal(
     int64_t K_pad = left_codes.size(1);
     int64_t N_pad = transpose_right ? right_codes.size(0) : right_codes.size(1);
     if (ds.is_sm75) {
-        check_sm75_gemm_shape(M_pad, N, K);
-        TORCH_CHECK(N == N_pad && K == K_pad, "Jetfire SM75 GEMM requires N == N_pad and K == K_pad");
         // K128 repeats each E8M0 scale in four K32 slots. SM75 consumes all four
         // independently. Only SM86 can combine the integer dots before scaling.
         TORCH_CHECK(!k128 || (transpose_right && left_e8m0 && right_e8m0 && K % 128 == 0),
@@ -560,6 +554,9 @@ static torch::Tensor jf_gemm_internal(
                     "Jetfire SM75 GEMM requires 16-byte aligned INT8 codes");
     }
 
+    const int64_t logical_N = N;
+    const bool pad_sm75 = ds.is_sm75 && (M_pad < 128 || N != N_pad || N % 128 != 0 ||
+                                        K != K_pad || K % 64 != 0);
     const int8_t* rc_ptr = nullptr;
     const void* rs_ptr = nullptr;
     torch::Tensor r_c_tmp, r_s_tmp;
@@ -567,7 +564,29 @@ static torch::Tensor jf_gemm_internal(
     // Contiguous views can still have an unaligned storage offset. Both the
     // transpose and cp.async kernels load packed codes in 16-byte vectors.
     auto aligned_right = (uintptr_t(right_codes.data_ptr()) & 15u) ? right_codes.clone() : right_codes;
-    if (transpose_right) {
+    torch::Tensor padded_a, padded_sa;
+    if (pad_sm75) {
+        // The last M tile slides inside Mp. N and K loads are unmasked.
+        const int64_t eff_Mp = std::max<int64_t>(128, M_pad);
+        const int64_t eff_Np = (N + 127) / 128 * 128;
+        const int64_t eff_Kp = (K + 63) / 64 * 64;
+        TORCH_CHECK_VALUE(std::max({eff_Mp * eff_Kp, eff_Np * eff_Kp, M * eff_Np}) <= std::numeric_limits<int>::max(),
+                          "Jetfire SM75 padded operands and output must fit signed 32-bit element offsets");
+
+        // Copy only logical codes, including for partial K32 tiles. Transpose
+        // with views so the copy into padded B/SB also makes them contiguous.
+        auto b = transpose_right ? aligned_right : aligned_right.t();
+        auto sb = transpose_right ? right_scales : right_scales.t();
+        padded_a = sm75_pad_matrix(left_codes.narrow(0, 0, M).narrow(1, 0, K), eff_Mp, eff_Kp);
+        r_c_tmp = sm75_pad_matrix(b.narrow(0, 0, N).narrow(1, 0, K), eff_Np, eff_Kp);
+        padded_sa = sm75_pad_matrix(left_scales, eff_Mp / 32, eff_Kp / 32);
+        r_s_tmp = sm75_pad_matrix(sb, eff_Np / 32, eff_Kp / 32);
+        rc_ptr = r_c_tmp.data_ptr<int8_t>();
+        rs_ptr = r_s_tmp.data_ptr();
+        M_pad = eff_Mp;
+        N = N_pad = eff_Np;
+        K = K_pad = eff_Kp;
+    } else if (transpose_right) {
         r_c_tmp = aligned_right;
         r_s_tmp = right_scales;
         rc_ptr = r_c_tmp.data_ptr<int8_t>();
@@ -594,8 +613,9 @@ static torch::Tensor jf_gemm_internal(
         TORCH_CHECK(res_tr == CUDA_SUCCESS, "jf_tr_64x64 launch failed: ", (int)res_tr);
     }
 
-    auto lc_c = (uintptr_t(left_codes.data_ptr()) & 15u) ? left_codes.clone() : left_codes;
-    const auto& ls_c = left_scales;
+    auto lc_c = pad_sm75 ? std::move(padded_a) :
+                ((uintptr_t(left_codes.data_ptr()) & 15u) ? left_codes.clone() : left_codes);
+    const auto& ls_c = pad_sm75 ? padded_sa : left_scales;
     // The kernel reads bias in its output format. Accumulate mixed-dtype
     // biases before narrowing to avoid rounding away cancellation terms.
     const auto requested_dtype = out_dtype;
@@ -611,6 +631,7 @@ static torch::Tensor jf_gemm_internal(
         bias_c = (bias_opt->scalar_type() == out_dtype && bias_opt->is_contiguous())
             ? *bias_opt
             : bias_opt->to(out_dtype).contiguous();
+        if (N != logical_N) bias_c = at::constant_pad_nd(bias_c, {0, N - logical_N}, 0);
         bias_ptr = bias_c.data_ptr();
     }
     if (ds.is_sm75) {
@@ -736,6 +757,7 @@ static torch::Tensor jf_gemm_internal(
         TORCH_CHECK(res == CUDA_SUCCESS, "jf_gemm tail launch failed: ", (int)res);
     }
 
+    if (N != logical_N) Y = Y.narrow(1, 0, logical_N).contiguous();
     if (out_dtype != requested_dtype) Y = Y.to(requested_dtype);
     if (has_lora && !fuse_lora_in_kernel) {
         return jf_lora_up_add_internal(Y, *lora_h_opt, *lora_w_opt);
@@ -766,7 +788,7 @@ torch::Tensor cuda_linear_forward(
     int64_t M = matrix_rows(x);
     bool left_e8 = (scale_format != "fp32");
     bool right_e8 = (weight_scale_format != "fp32");
-    auto [xc, xs] = jf_quantize_internal(x, left_e8, false, 0ULL, k128, out_features);
+    auto [xc, xs] = jf_quantize_internal(x, left_e8, false, 0ULL, k128);
     auto y = jf_gemm_internal(
         xc, xs, w_codes, w_scales, bias,
         M, out_features, in_features,
@@ -863,7 +885,7 @@ torch::Tensor cuda_linear_backward(
     bool dy_e8 = (backward_scale_format == "e8m0");
     bool w_e8 = (weight_scale_format == "e8m0");
     uint64_t seed = stochastic_rounding ? next_sr_seed() : 0ULL;
-    auto [dy_c, dy_s] = jf_quantize_internal(grad_output, dy_e8, stochastic_rounding, seed, false, in_features);
+    auto [dy_c, dy_s] = jf_quantize_internal(grad_output, dy_e8, stochastic_rounding, seed);
     auto dx = jf_gemm_internal(
         dy_c, dy_s, *w_codes, *w_scales, c10::nullopt,
         M, in_features, out_features,
@@ -897,7 +919,7 @@ torch::Tensor cuda_linear_lora_forward(
     int64_t M = matrix_rows(x);
     bool left_e8 = (scale_format != "fp32");
     bool right_e8 = (weight_scale_format != "fp32");
-    auto [xc, xs] = jf_quantize_internal(x, left_e8, false, 0ULL, k128, out_features);
+    auto [xc, xs] = jf_quantize_internal(x, left_e8, false, 0ULL, k128);
     auto y = jf_gemm_internal(
         xc, xs, w_codes, w_scales, bias,
         M, out_features, in_features,
@@ -1197,7 +1219,10 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> cuda_fused_situ_glu_quan
 
     auto parts = x.to(torch::kFloat32).chunk(2, -1);
     auto hidden = parts[0], gate = parts[1];
+    // tanh saturates infinities, so preserve raw exceptions for the quantizer.
+    const auto nonfinite = ~torch::isfinite(hidden) | ~torch::isfinite(gate);
     auto val = ((4.0f * at::tanh(gate / 4.0f) * at::sigmoid(gate)) * (25.0f * at::tanh(hidden / 25.0f))).to(out_dtype);
+    val.masked_fill_(nonfinite, std::numeric_limits<float>::quiet_NaN());
     if (write_fp) Y.copy_(val);
     auto [Q, S] = jf_quantize_internal(val, is_e8, false, 0ULL, k128);
     return {Y, Q, S};

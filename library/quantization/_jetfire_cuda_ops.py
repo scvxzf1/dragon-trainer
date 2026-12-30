@@ -10,6 +10,7 @@ import sys
 import sysconfig
 import tempfile
 import threading
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -28,8 +29,8 @@ _DISABLE_ENV = "DRAGON_JETFIRE_DISABLE_CUDA_EXT"
 _LOCK = threading.RLock()
 _LOADING = False
 _EXT_MODULE: Any = None
-_LOADED_CAP: tuple[int, int] | None = None
-_FAILED_CAP: tuple[int, int] | None = None
+_LOADED_CAPS: set[tuple[int, int]] = set()
+_FAILED_CAPS: dict[tuple[int, int], str] = {}
 _FAILED_REASON: str | None = None
 
 
@@ -37,8 +38,23 @@ def _cuda_ext_disabled() -> bool:
     return os.environ.get(_DISABLE_ENV, "").strip().lower() in {"1", "true", "yes", "on"}
 
 
-def is_jetfire_cuda_loaded() -> bool:
-    return _EXT_MODULE is not None
+def _cuda_device_index(device: torch.device | int | None) -> int | None:
+    if isinstance(device, torch.device):
+        if device.type != "cuda":
+            return None
+        device = device.index
+    return torch.cuda.current_device() if device is None else device
+
+
+def is_jetfire_cuda_loaded(device: torch.device | int | None = None) -> bool:
+    """Without a device, retain the legacy process-wide host extension check."""
+    if device is None or _EXT_MODULE is None:
+        return _EXT_MODULE is not None
+    idx = _cuda_device_index(device)
+    if idx is None:
+        return False
+    with torch.cuda.device(idx):
+        return torch.cuda.get_device_capability(idx) in _LOADED_CAPS
 
 
 def _source_files() -> tuple[Path, ...]:
@@ -175,9 +191,43 @@ def _compile_cubin(cache_dir: Path, digest: str, major: int, minor: int) -> Path
     return cubin_path
 
 
-def ensure_jetfire_cuda_loaded() -> Any | None:
-    """Share one host extension and initialize the cubin for the current SM."""
-    global _LOADING, _EXT_MODULE, _LOADED_CAP, _FAILED_CAP, _FAILED_REASON
+def _init_cubin(major: int, minor: int) -> Any:
+    if _ptx_target_for_capability(major, minor) is None:
+        raise RuntimeError(f"Unsupported Jetfire CUDA compute capability {major}.{minor}")
+    if not all(path.is_file() for path in _source_files()):
+        raise RuntimeError("Missing csrc sources")
+    if not _has_cuda_driver_lib():
+        raise RuntimeError("libcuda.so unavailable")
+
+    from torch.utils.cpp_extension import _get_build_directory
+    from torch.utils.cpp_extension import load as cpp_load
+
+    # Define the custom_op schemas before init_cubin attaches CUDA kernels.
+    from . import jetfire_fused_nonlinear as _nl  # noqa: F401
+    from . import jetfire_triton as _jt  # noqa: F401
+
+    digest = _source_digest()
+    build_dir = Path(_get_build_directory(f"dragon_jetfire_cuda_{digest}", verbose=False))
+    build_dir.mkdir(parents=True, exist_ok=True)
+    cubin_path = _compile_cubin(build_dir, digest, major, minor)
+    ext = _EXT_MODULE
+    if ext is None:
+        ext = cpp_load(
+            name=f"dragon_jetfire_cuda_{digest}",
+            sources=[str(_HOST_CPP)],
+            extra_cflags=["-O3"],
+            extra_ldflags=["-lcuda"],
+            extra_include_paths=_find_cuda_header_dirs(),
+            build_directory=str(build_dir),
+            verbose=False,
+        )
+    ext.init_cubin(str(cubin_path))
+    return ext
+
+
+def ensure_jetfire_cuda_loaded(device: torch.device | int | None = None) -> Any | None:
+    """Share one host extension and initialize each SM in its target device context."""
+    global _LOADING, _EXT_MODULE, _FAILED_REASON
     if torch.compiler.is_compiling():
         return None
     if _EXT_MODULE is None and (_cuda_ext_disabled() or sys.platform != "linux" or not torch.cuda.is_available()):
@@ -188,52 +238,28 @@ def ensure_jetfire_cuda_loaded() -> Any | None:
         cap = None
         _LOADING = True
         try:
-            cap = torch.cuda.get_device_capability(torch.cuda.current_device())
-            if _EXT_MODULE is not None and _LOADED_CAP == cap:
+            idx = _cuda_device_index(device)
+            if idx is None:
+                return None
+            with torch.cuda.device(idx) if device is not None else nullcontext():
+                cap = torch.cuda.get_device_capability(idx)
+                if cap in _LOADED_CAPS:
+                    _FAILED_REASON = None
+                    return _EXT_MODULE
+                if cap in _FAILED_CAPS:
+                    _FAILED_REASON = _FAILED_CAPS[cap]
+                    return None
+                _EXT_MODULE = _init_cubin(*cap)
+                _LOADED_CAPS.add(cap)
+                _FAILED_REASON = None
                 return _EXT_MODULE
-            if _FAILED_CAP == cap:
-                return None
-            major, minor = cap
-            if _ptx_target_for_capability(major, minor) is None:
-                _FAILED_CAP = cap
-                _FAILED_REASON = f"Unsupported Jetfire CUDA compute capability {major}.{minor}"
-                return None
-            if not all(path.is_file() for path in _source_files()):
-                raise RuntimeError("Missing csrc sources")
-            if not _has_cuda_driver_lib():
-                raise RuntimeError("libcuda.so unavailable")
-
-            from torch.utils.cpp_extension import _get_build_directory, load as cpp_load
-
-            # Define the custom_op schemas before init_cubin attaches CUDA kernels.
-            from . import jetfire_fused_nonlinear as _nl  # noqa: F401
-            from . import jetfire_triton as _jt  # noqa: F401
-
-            digest = _source_digest()
-            build_dir = Path(_get_build_directory(f"dragon_jetfire_cuda_{digest}", verbose=False))
-            build_dir.mkdir(parents=True, exist_ok=True)
-            cubin_path = _compile_cubin(build_dir, digest, major, minor)
-            ext = _EXT_MODULE
-            if ext is None:
-                ext = cpp_load(
-                    name=f"dragon_jetfire_cuda_{digest}",
-                    sources=[str(_HOST_CPP)],
-                    extra_cflags=["-O3"],
-                    extra_ldflags=["-lcuda"],
-                    extra_include_paths=_find_cuda_header_dirs(),
-                    build_directory=str(build_dir),
-                    verbose=False,
-                )
-            ext.init_cubin(str(cubin_path))
-            _EXT_MODULE = ext
-            _LOADED_CAP = cap
-            _FAILED_CAP = _FAILED_REASON = None
-            return ext
         except Exception as exc:
-            _FAILED_CAP = cap
+            logger.debug("Jetfire CUDA initialization failed for device %s", device, exc_info=True)
             _FAILED_REASON = str(exc)
             if isinstance(exc, subprocess.CalledProcessError) and exc.stderr:
                 _FAILED_REASON += "\n" + exc.stderr.strip()
+            if cap is not None:
+                _FAILED_CAPS[cap] = _FAILED_REASON
             if _EXT_MODULE is None:
                 logger.warning("Jetfire native CUDA extension unavailable, keeping Triton fallback: %s", _FAILED_REASON)
             else:

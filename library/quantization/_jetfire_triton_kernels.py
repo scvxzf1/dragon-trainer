@@ -6,7 +6,9 @@ from triton.language.extra.cuda import libdevice
 
 @triton.jit
 def _inverse_e8m0(encoded):
-    inv_bits = tl.where(encoded == 254, 0x00400000, (254 - encoded) << 23).to(tl.uint32)
+    inv_exp = 254 - tl.minimum(encoded.to(tl.uint32), 254)
+    inv_bits = tl.where(encoded == 254, 0x00400000, inv_exp << 23)
+    inv_bits = tl.where(encoded == 255, 0x7FC00000, inv_bits).to(tl.uint32)
     return inv_bits.to(tl.float32, bitcast=True)
 
 
@@ -19,16 +21,18 @@ def _scale_tiles(tile, IS_E8M0: tl.constexpr, CHECK_FINITE: tl.constexpr, K128: 
         max_bits = tl.broadcast_to(tl.max(max_bits, 1)[:, None], max_bits.shape)
     if CHECK_FINITE:
         tl.device_assert(max_bits < 0x7F800000, "Jetfire input must be finite")
+    # Classify the shared K128 maximum before the finite E8M0 clamp.
+    bad = max_bits >= 0x7F800000
     raw = tl.div_rn(max_bits.to(tl.float32, bitcast=True), 127.0)
     bits = raw.to(tl.uint32, bitcast=True)
     if IS_E8M0:
         biased_exp = (bits >> 23) + ((bits & 0x7FFFFF) != 0).to(tl.uint32)
         encoded = tl.where(bits == 0, 127, tl.minimum(tl.maximum(biased_exp, 1), 254))
-        stored = tl.where(max_bits == 0, 0, encoded).to(tl.uint8)
+        stored = tl.where(bad, 255, tl.where(max_bits == 0, 0, encoded)).to(tl.uint8)
         scaled = tile * _inverse_e8m0(encoded)[:, None, :, None]
     else:
         decoded = tl.maximum(bits, 1).to(tl.float32, bitcast=True)
-        stored = tl.where(max_bits == 0, 0.0, decoded)
+        stored = tl.where(bad, float("nan"), tl.where(max_bits == 0, 0.0, decoded))
         scaled = tl.div_rn(tile, tl.where(max_bits == 0, 1.0, decoded)[:, None, :, None])
     return scaled, stored
 
@@ -37,7 +41,10 @@ def _scale_tiles(tile, IS_E8M0: tl.constexpr, CHECK_FINITE: tl.constexpr, K128: 
 def _store_tiles(Q, S, rounded, stored, M, K_TILES, start_m, start_k, ROW_TILES: tl.constexpr, COL_TILES: tl.constexpr):
     rows = start_m * 32 + tl.arange(0, ROW_TILES * 32)
     cols = start_k * 32 + tl.arange(0, COL_TILES * 32)
-    codes = tl.minimum(tl.maximum(rounded, -127.0), 127.0).to(tl.int8)
+    if rounded is None:
+        codes = tl.full((ROW_TILES, 32, COL_TILES, 32), 0, tl.int8)
+    else:
+        codes = tl.minimum(tl.maximum(rounded, -127.0), 127.0).to(tl.int8)
     m_tiles = tl.cdiv(M, 32)
     tl.store(
         Q + rows[:, None].to(tl.int64) * (K_TILES * 32) + cols[None, :],
@@ -50,13 +57,12 @@ def _store_tiles(Q, S, rounded, stored, M, K_TILES, start_m, start_k, ROW_TILES:
              (tile_m[:, None] < m_tiles) & (tile_k[None, :] < K_TILES))
 
 
-@triton.jit(do_not_specialize=["SEED"])
-def _quantize_block_int8_2d_kernel(
-    X, Q, S, M, K, STRIDE_M, STRIDE_K, K_TILES,
-    ROW_TILES: tl.constexpr, COL_TILES: tl.constexpr, IS_E8M0: tl.constexpr, CHECK_FINITE: tl.constexpr = False,
-    SEED: tl.uint64 = 0, STOCHASTIC: tl.constexpr = False, K128: tl.constexpr = False,
+@triton.jit
+def _quantize_tiles(
+    X, Q, S, M, K, STRIDE_M, STRIDE_K, K_TILES, start_m, start_k, SEED, counter_stride,
+    ROW_TILES: tl.constexpr, COL_TILES: tl.constexpr, IS_E8M0: tl.constexpr, CHECK_FINITE: tl.constexpr,
+    STOCHASTIC: tl.constexpr, K128: tl.constexpr,
 ):
-    start_m, start_k = tl.program_id(0) * ROW_TILES, tl.program_id(1) * COL_TILES
     rows = start_m * 32 + tl.arange(0, ROW_TILES * 32)
     cols = start_k * 32 + tl.arange(0, COL_TILES * 32)
     tile = tl.load(
@@ -64,14 +70,49 @@ def _quantize_block_int8_2d_kernel(
         (rows[:, None] < M) & (cols[None, :] < K), other=0,
     ).to(tl.float32).reshape((ROW_TILES, 32, COL_TILES, 32))
     scaled, stored = _scale_tiles(tile, IS_E8M0, CHECK_FINITE, K128)
-    if STOCHASTIC:
-        counter_stride = tl.num_programs(1).to(tl.uint64) * (COL_TILES * 32)
-        offsets = rows[:, None].to(tl.uint64) * counter_stride + cols[None, :].to(tl.uint64)
-        noise = tl.rand(SEED, offsets).reshape((ROW_TILES, 32, COL_TILES, 32))
-        rounded = tl.floor(scaled + noise)
+    # Stored scales are nonnegative or the format-specific NaN sentinel.
+    if IS_E8M0:
+        any_bad = tl.max(stored.to(tl.int32), axis=None) == 255
     else:
-        rounded = libdevice.rint(scaled)
-    _store_tiles(Q, S, rounded, stored, M, K_TILES, start_m, start_k, ROW_TILES, COL_TILES)
+        any_bad = tl.max(stored.to(tl.uint32, bitcast=True), axis=None) >= 0x7F800000
+    if any_bad:
+        if ROW_TILES == 1 and (K128 or COL_TILES == 1):
+            _store_tiles(Q, S, None, stored, M, K_TILES, start_m, start_k, ROW_TILES, COL_TILES)
+    else:
+        if STOCHASTIC:
+            offsets = rows[:, None].to(tl.uint64) * counter_stride + cols[None, :].to(tl.uint64)
+            noise = tl.rand(SEED, offsets).reshape((ROW_TILES, 32, COL_TILES, 32))
+            rounded = tl.floor(scaled + noise)
+        else:
+            rounded = libdevice.rint(scaled)
+        _store_tiles(Q, S, rounded, stored, M, K_TILES, start_m, start_k, ROW_TILES, COL_TILES)
+    return any_bad
+
+
+@triton.jit(do_not_specialize=["SEED"])
+def _quantize_block_int8_2d_kernel(
+    X, Q, S, M, K, STRIDE_M, STRIDE_K, K_TILES,
+    ROW_TILES: tl.constexpr, COL_TILES: tl.constexpr, IS_E8M0: tl.constexpr, CHECK_FINITE: tl.constexpr = False,
+    SEED: tl.uint64 = 0, STOCHASTIC: tl.constexpr = False, K128: tl.constexpr = False,
+):
+    start_m, start_k = tl.program_id(0) * ROW_TILES, tl.program_id(1) * COL_TILES
+    counter_stride = tl.num_programs(1).to(tl.uint64) * (COL_TILES * 32)
+    any_bad = _quantize_tiles(
+        X, Q, S, M, K, STRIDE_M, STRIDE_K, K_TILES, start_m, start_k, SEED, counter_stride,
+        ROW_TILES, COL_TILES, IS_E8M0, CHECK_FINITE, STOCHASTIC, K128,
+    )
+    # A mixed CTA has not stored anything. Split only this case so bad groups
+    # bypass rounding and clamping, while valid neighbours keep their RNG offsets.
+    group_cols: tl.constexpr = 4 if K128 else 1
+    if ROW_TILES * COL_TILES > group_cols:
+        if any_bad:
+            for group in range(ROW_TILES * COL_TILES // group_cols):
+                tile_m = start_m + group * group_cols // COL_TILES
+                tile_k = start_k + group * group_cols % COL_TILES
+                _quantize_tiles(
+                    X, Q, S, M, K, STRIDE_M, STRIDE_K, K_TILES, tile_m, tile_k, SEED, counter_stride,
+                    1, group_cols, IS_E8M0, CHECK_FINITE, STOCHASTIC, K128,
+                )
 
 
 _CONFIGS = [

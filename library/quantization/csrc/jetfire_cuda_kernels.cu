@@ -887,15 +887,54 @@ __device__ __forceinline__ float round_bf16_f(float v) {
     return bf16_to_float(float_to_bf16(v));
 }
 
+struct FusedQuantStats {
+    float local_max = 0.0f;
+    bool lane_bad = false;
+
+    __device__ __forceinline__ uint16_t record(float value, bool raw_bad, float& rounded) {
+        uint16_t qh = float_to_bf16(value);
+        rounded = bf16_to_float(qh);
+        lane_bad |= raw_bad || !isfinite(rounded);
+        local_max = fmaxf(local_max, fabsf(rounded));
+        // Only the current element's inputs may override its BF16 output.
+        return raw_bad ? 0x7fc0u : qh;
+    }
+};
+
 __device__ __forceinline__ void emit_quant_tile32_warp(
-    const float vals[4][8], float local_max,
+    const float vals[4][8], FusedQuantStats stats,
     int8_t* Q, void* S, int row_base, int g_col, int M, int N, int mt, int nt, int N_tiles,
     bool is_e8m0, int lane, int r_in_tile, bool k128 = false
 ) {
+    bool tile_bad = (__any_sync(0xffffffffu, stats.lane_bad) != 0);
+    float local_max = stats.local_max;
     #pragma unroll
     for (int off = 16; off >= 1; off >>= 1) local_max = fmaxf(local_max, __shfl_xor_sync(0xFFFFFFFFu, local_max, off));
 
-    if (k128) local_max = quant_group_max(local_max);
+    if (k128) {
+        __shared__ bool bad[4];
+        if (lane == 0) bad[threadIdx.x >> 5] = tile_bad;
+        // All four warps publish flags and maxima at the same barrier, even on tails.
+        local_max = quant_group_max(local_max);
+        tile_bad = bad[0] | bad[1] | bad[2] | bad[3];
+        if (nt >= N_tiles) return;
+    }
+
+    int N_pad = N_tiles * 32;
+    if (tile_bad) {
+        if (lane == 0) {
+            int64_t idx = (int64_t)mt * N_tiles + nt;
+            if (is_e8m0) ((uint8_t*)S)[idx] = 255u;
+            else ((float*)S)[idx] = __uint_as_float(0x7fc00000u);
+        }
+        #pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            int r = row_base + p * 8 + r_in_tile;
+            *(uint2*)(Q + (int64_t)r * N_pad + g_col) = make_uint2(0u, 0u);
+        }
+        return;
+    }
+
     float inv_scale = 0.0f;
     float fp32_denom = 1.0f;
     if (is_e8m0) {
@@ -916,7 +955,6 @@ __device__ __forceinline__ void emit_quant_tile32_warp(
         fp32_denom = (local_max == 0.0f) ? 1.0f : decoded;
     }
 
-    int N_pad = N_tiles * 32;
     #pragma unroll
     for (int p = 0; p < 4; ++p) {
         int r = row_base + p * 8 + r_in_tile;
@@ -939,9 +977,10 @@ extern "C" __global__ void jf_fused_gelu_quant_bf16(
     bool is_e8m0     = (flags & 2) != 0;
     bool write_fp    = (flags & 4) != 0;
 
+    bool k128 = (flags & 8) != 0;
     int wid = threadIdx.x >> 5, lane = threadIdx.x & 31;
     int mt = blockIdx.z * gridDim.y + blockIdx.y, nt = blockIdx.x * 4 + wid;
-    if (mt >= M_tiles || nt >= K_tiles) return;
+    if (mt >= M_tiles || (!k128 && nt >= K_tiles)) return;
 
     int row_base = mt * 32, col_base = nt * 32;
     int r_in_tile = lane >> 2, c_off8 = (lane & 3) * 8, g_col = col_base + c_off8;
@@ -950,7 +989,7 @@ extern "C" __global__ void jf_fused_gelu_quant_bf16(
     bool aligned_y = write_fp && (K & 7) == 0 && (((uintptr_t)Y & 15u) == 0);
 
     float vals[4][8];
-    float local_max = 0.0f;
+    FusedQuantStats stats;
 
     #pragma unroll
     for (int p = 0; p < 4; ++p) {
@@ -962,12 +1001,9 @@ extern "C" __global__ void jf_fused_gelu_quant_bf16(
             #pragma unroll
             for (int e = 0; e < 8; ++e) {
                 float v = bf16_to_float(h[e]);
+                bool raw_bad = !isfinite(v);
                 float cdf = approx_tanh ? tanhf(0.7978845608028654f * (v + 0.044715f * v * v * v)) : erff(v * 0.7071067811865475f);
-                uint16_t qh = float_to_bf16(0.5f * v * (1.0f + cdf));
-                out_h[e] = qh;
-                float rv = bf16_to_float(qh);
-                vals[p][e] = rv;
-                local_max = fmaxf(local_max, fabsf(rv));
+                out_h[e] = stats.record(0.5f * v * (1.0f + cdf), raw_bad, vals[p][e]);
             }
             if (write_fp) {
                 if (aligned_y) *(uint4*)(Y + (int64_t)r * K + g_col) = *(const uint4*)out_h;
@@ -982,18 +1018,17 @@ extern "C" __global__ void jf_fused_gelu_quant_bf16(
                 float rv = 0.0f;
                 if (r < M && (g_col + e) < K) {
                     float v = bf16_to_float(X[(int64_t)r * K + g_col + e]);
+                    bool raw_bad = !isfinite(v);
                     float cdf = approx_tanh ? tanhf(0.7978845608028654f * (v + 0.044715f * v * v * v)) : erff(v * 0.7071067811865475f);
-                    uint16_t qh = float_to_bf16(0.5f * v * (1.0f + cdf));
+                    uint16_t qh = stats.record(0.5f * v * (1.0f + cdf), raw_bad, rv);
                     if (write_fp) Y[(int64_t)r * K + g_col + e] = qh;
-                    rv = bf16_to_float(qh);
                 }
                 vals[p][e] = rv;
-                local_max = fmaxf(local_max, fabsf(rv));
             }
         }
     }
 
-    emit_quant_tile32_warp(vals, local_max, Q, S, row_base, g_col, M, K, mt, nt, K_tiles, is_e8m0, lane, r_in_tile, flags & 8);
+    emit_quant_tile32_warp(vals, stats, Q, S, row_base, g_col, M, K, mt, nt, K_tiles, is_e8m0, lane, r_in_tile, k128);
 }
 
 extern "C" __global__ void jf_fused_gelu_bwd_bf16(
@@ -1056,9 +1091,10 @@ extern "C" __global__ void jf_fused_swiglu_quant_bf16(
     bool is_e8m0  = (flags & 2) != 0;
     bool write_fp = (flags & 4) != 0;
 
+    bool k128 = (flags & 8) != 0;
     int wid = threadIdx.x >> 5, lane = threadIdx.x & 31;
     int mt = blockIdx.z * gridDim.y + blockIdx.y, nt = blockIdx.x * 4 + wid;
-    if (mt >= M_tiles || nt >= K_tiles) return;
+    if (mt >= M_tiles || (!k128 && nt >= K_tiles)) return;
 
     int row_base = mt * 32, col_base = nt * 32;
     int r_in_tile = lane >> 2, c_off8 = (lane & 3) * 8, g_col = col_base + c_off8;
@@ -1067,7 +1103,7 @@ extern "C" __global__ void jf_fused_swiglu_quant_bf16(
     bool aligned_y = write_fp && (K & 7) == 0 && (((uintptr_t)Y & 15u) == 0);
 
     float vals[4][8];
-    float local_max = 0.0f;
+    FusedQuantStats stats;
 
     #pragma unroll
     for (int p = 0; p < 4; ++p) {
@@ -1082,12 +1118,9 @@ extern "C" __global__ void jf_fused_swiglu_quant_bf16(
             for (int e = 0; e < 8; ++e) {
                 float gv = bf16_to_float(hg[e]);
                 float uv = bf16_to_float(hu[e]);
+                bool raw_bad = !isfinite(gv) || !isfinite(uv);
                 float sig = __fdiv_rn(1.0f, 1.0f + __expf(-gv));
-                uint16_t qh = float_to_bf16((gv * sig) * uv);
-                out_h[e] = qh;
-                float rv = bf16_to_float(qh);
-                vals[p][e] = rv;
-                local_max = fmaxf(local_max, fabsf(rv));
+                out_h[e] = stats.record((gv * sig) * uv, raw_bad, vals[p][e]);
             }
             if (write_fp) {
                 if (aligned_y) *(uint4*)(Y + (int64_t)r * K + g_col) = *(const uint4*)out_h;
@@ -1103,18 +1136,17 @@ extern "C" __global__ void jf_fused_swiglu_quant_bf16(
                 if (r < M && (g_col + e) < K) {
                     float gv = bf16_to_float(G[(int64_t)r * K + g_col + e]);
                     float uv = bf16_to_float(U[(int64_t)r * K + g_col + e]);
+                    bool raw_bad = !isfinite(gv) || !isfinite(uv);
                     float sig = __fdiv_rn(1.0f, 1.0f + __expf(-gv));
-                    uint16_t qh = float_to_bf16((gv * sig) * uv);
+                    uint16_t qh = stats.record((gv * sig) * uv, raw_bad, rv);
                     if (write_fp) Y[(int64_t)r * K + g_col + e] = qh;
-                    rv = bf16_to_float(qh);
                 }
                 vals[p][e] = rv;
-                local_max = fmaxf(local_max, fabsf(rv));
             }
         }
     }
 
-    emit_quant_tile32_warp(vals, local_max, Q, S, row_base, g_col, M, K, mt, nt, K_tiles, is_e8m0, lane, r_in_tile, flags & 8);
+    emit_quant_tile32_warp(vals, stats, Q, S, row_base, g_col, M, K, mt, nt, K_tiles, is_e8m0, lane, r_in_tile, k128);
 }
 
 extern "C" __global__ void jf_fused_swiglu_bwd_bf16(
@@ -1167,9 +1199,10 @@ extern "C" __global__ void jf_fused_situ_glu_quant_bf16(
     bool is_e8m0  = (flags & 2) != 0;
     bool write_fp = (flags & 4) != 0;
 
+    bool k128 = (flags & 8) != 0;
     int wid = threadIdx.x >> 5, lane = threadIdx.x & 31;
     int mt = blockIdx.z * gridDim.y + blockIdx.y, nt = blockIdx.x * 4 + wid;
-    if (mt >= M_tiles || nt >= K_tiles) return;
+    if (mt >= M_tiles || (!k128 && nt >= K_tiles)) return;
 
     int row_base = mt * 32, col_base = nt * 32;
     int r_in_tile = lane >> 2, c_off8 = (lane & 3) * 8, g_col = col_base + c_off8;
@@ -1178,7 +1211,7 @@ extern "C" __global__ void jf_fused_situ_glu_quant_bf16(
     bool aligned_y = write_fp && (K & 7) == 0 && (((uintptr_t)Y & 15u) == 0);
 
     float vals[4][8];
-    float local_max = 0.0f;
+    FusedQuantStats stats;
 
     #pragma unroll
     for (int p = 0; p < 4; ++p) {
@@ -1194,14 +1227,11 @@ extern "C" __global__ void jf_fused_situ_glu_quant_bf16(
             for (int e = 0; e < 8; ++e) {
                 float hv = bf16_to_float(hh[e]);
                 float gv = bf16_to_float(hg[e]);
+                bool raw_bad = !isfinite(hv) || !isfinite(gv);
                 float sig = __fdiv_rn(1.0f, 1.0f + __expf(-gv));
                 float active = 4.0f * tanhf(gv * 0.25f) * sig;
                 float bounded = 25.0f * tanhf(hv * 0.04f);
-                uint16_t qh = float_to_bf16(active * bounded);
-                out_h[e] = qh;
-                float rv = bf16_to_float(qh);
-                vals[p][e] = rv;
-                local_max = fmaxf(local_max, fabsf(rv));
+                out_h[e] = stats.record(active * bounded, raw_bad, vals[p][e]);
             }
             if (write_fp) {
                 if (aligned_y) *(uint4*)(Y + (int64_t)r * K + g_col) = *(const uint4*)out_h;
@@ -1218,20 +1248,19 @@ extern "C" __global__ void jf_fused_situ_glu_quant_bf16(
                     int64_t x_off = (int64_t)r * (2 * K) + g_col + e;
                     float hv = bf16_to_float(X[x_off]);
                     float gv = bf16_to_float(X[x_off + K]);
+                    bool raw_bad = !isfinite(hv) || !isfinite(gv);
                     float sig = __fdiv_rn(1.0f, 1.0f + __expf(-gv));
                     float active = 4.0f * tanhf(gv * 0.25f) * sig;
                     float bounded = 25.0f * tanhf(hv * 0.04f);
-                    uint16_t qh = float_to_bf16(active * bounded);
+                    uint16_t qh = stats.record(active * bounded, raw_bad, rv);
                     if (write_fp) Y[(int64_t)r * K + g_col + e] = qh;
-                    rv = bf16_to_float(qh);
                 }
                 vals[p][e] = rv;
-                local_max = fmaxf(local_max, fabsf(rv));
             }
         }
     }
 
-    emit_quant_tile32_warp(vals, local_max, Q, S, row_base, g_col, M, K, mt, nt, K_tiles, is_e8m0, lane, r_in_tile, flags & 8);
+    emit_quant_tile32_warp(vals, stats, Q, S, row_base, g_col, M, K, mt, nt, K_tiles, is_e8m0, lane, r_in_tile, k128);
 }
 
 extern "C" __global__ void jf_fused_situ_glu_bwd_bf16(
@@ -1358,7 +1387,8 @@ extern "C" __global__ void jf_norm_stats_bf16(
     }
 }
 
-extern "C" __global__ void jf_norm_mod_q_stage2_bf16(
+// Four warps per CTA. Keep five CTAs/SM on SM80/86 (at most 96 registers/thread).
+extern "C" __global__ __launch_bounds__(128, 5) void jf_norm_mod_q_stage2_bf16(
     const uint16_t* __restrict__ X,
     const void* __restrict__ WEIGHT,
     const void* __restrict__ BIAS,
@@ -1404,10 +1434,10 @@ extern "C" __global__ void jf_norm_mod_q_stage2_bf16(
     bool fast_path = full_c && aligned_x && single_mod && aligned_w && aligned_b && aligned_mod;
 
     float vals[4][8];
-    float local_max = 0.0f;
+    FusedQuantStats stats;
 
     if (fast_path) {
-        float w_v[8], b_v[8], fac_v[8], sh_v[8];
+        float w_v[8], b_v[8], scale_v[8], sh_v[8];
         if (has_w) {
             if (w_f32) {
                 float4 w0 = *(const float4*)((const float*)WEIGHT + g_col);
@@ -1438,8 +1468,8 @@ extern "C" __global__ void jf_norm_mod_q_stage2_bf16(
             if (mod_f32) {
                 float4 s0 = *(const float4*)((const float*)SCALE + g_col);
                 float4 s1 = *(const float4*)((const float*)SCALE + g_col + 4);
-                fac_v[0]=1.0f+s0.x; fac_v[1]=1.0f+s0.y; fac_v[2]=1.0f+s0.z; fac_v[3]=1.0f+s0.w;
-                fac_v[4]=1.0f+s1.x; fac_v[5]=1.0f+s1.y; fac_v[6]=1.0f+s1.z; fac_v[7]=1.0f+s1.w;
+                scale_v[0]=s0.x; scale_v[1]=s0.y; scale_v[2]=s0.z; scale_v[3]=s0.w;
+                scale_v[4]=s1.x; scale_v[5]=s1.y; scale_v[6]=s1.z; scale_v[7]=s1.w;
                 if (has_sh) {
                     float4 h0 = *(const float4*)((const float*)SHIFT + g_col);
                     float4 h1 = *(const float4*)((const float*)SHIFT + g_col + 4);
@@ -1450,17 +1480,26 @@ extern "C" __global__ void jf_norm_mod_q_stage2_bf16(
                 uint4 l_sc = *(const uint4*)((const uint16_t*)SCALE + g_col);
                 const uint16_t* hsc = (const uint16_t*)&l_sc;
                 #pragma unroll
-                for (int e = 0; e < 8; ++e) {
-                    float f = 1.0f + bf16_to_float(hsc[e]);
-                    if (r_inp || r_aff) f = round_bf16_f(f);
-                    fac_v[e] = f;
-                }
+                for (int e = 0; e < 8; ++e) scale_v[e] = bf16_to_float(hsc[e]);
                 if (has_sh) {
                     uint4 l_sh = *(const uint4*)((const uint16_t*)SHIFT + g_col);
                     const uint16_t* hsh = (const uint16_t*)&l_sh;
                     #pragma unroll
                     for (int e = 0; e < 8; ++e) sh_v[e] = bf16_to_float(hsh[e]);
                 }
+            }
+        }
+        // The fast path reuses each column's parameters across all four rows.
+        bool param_bad[8];
+        float fac_v[8];
+        #pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            param_bad[e] = (has_w && !isfinite(w_v[e])) || (has_b && !isfinite(b_v[e]));
+            if (has_mod) {
+                param_bad[e] |= !isfinite(scale_v[e]) || (has_sh && !isfinite(sh_v[e]));
+                float factor = 1.0f + scale_v[e];
+                if ((r_inp || r_aff) && !mod_f32) factor = round_bf16_f(factor);
+                fac_v[e] = factor;
             }
         }
         bool round_prod = !(r_inp && has_w && w_f32) && (r_inp || r_aff) && !mod_f32;
@@ -1470,12 +1509,15 @@ extern "C" __global__ void jf_norm_mod_q_stage2_bf16(
             if (r < M) {
                 float rm = is_ln ? MEAN[r] : 0.0f;
                 float rs = RSTD[r];
+                bool row_bad = !isfinite(rm) || !isfinite(rs);
                 uint4 lx = *(const uint4*)(X + (int64_t)r * D + g_col);
                 const uint16_t* hx = (const uint16_t*)&lx;
                 uint16_t out_h[8];
                 #pragma unroll
                 for (int e = 0; e < 8; ++e) {
-                    float res = (bf16_to_float(hx[e]) - rm) * rs;
+                    float x = bf16_to_float(hx[e]);
+                    bool raw_bad = row_bad || param_bad[e] || !isfinite(x);
+                    float res = (x - rm) * rs;
                     if (r_inp) res = round_bf16_f(res);
                     if (has_w) {
                         res *= w_v[e];
@@ -1488,11 +1530,7 @@ extern "C" __global__ void jf_norm_mod_q_stage2_bf16(
                         if (round_prod) res = round_bf16_f(res);
                         if (has_sh) res += sh_v[e];
                     }
-                    uint16_t qh = float_to_bf16(res);
-                    out_h[e] = qh;
-                    float rv = bf16_to_float(qh);
-                    vals[p][e] = rv;
-                    local_max = fmaxf(local_max, fabsf(rv));
+                    out_h[e] = stats.record(res, raw_bad, vals[p][e]);
                 }
                 if (write_fp) {
                     if (aligned_y) *(uint4*)(Y + (int64_t)r * D + g_col) = *(const uint4*)out_h;
@@ -1512,39 +1550,52 @@ extern "C" __global__ void jf_norm_mod_q_stage2_bf16(
             int r = row_base + p * 8 + r_in_tile;
             float row_m = (r < M && is_ln) ? MEAN[r] : 0.0f;
             float row_rs = (r < M) ? RSTD[r] : 0.0f;
+            bool row_bad = !isfinite(row_m) || !isfinite(row_rs);
             int64_t mr = (r < M && has_mod) ? (has_ids ? (ids_i64 ? ((const int64_t*)SAMPLE_IDS)[r] : (int64_t)((const int32_t*)SAMPLE_IDS)[r]) : (int64_t)(r / seq_len)) : 0;
             #pragma unroll
             for (int e = 0; e < 8; ++e) {
                 int col = g_col + e;
                 float rv = 0.0f;
                 if (r < M && col < D) {
-                    float res = (bf16_to_float(X[(int64_t)r * D + col]) - row_m) * row_rs;
+                    float x = bf16_to_float(X[(int64_t)r * D + col]);
+                    bool raw_bad = row_bad || !isfinite(x);
+                    float res = (x - row_m) * row_rs;
                     if (r_inp) res = round_bf16_f(res);
                     if (has_w) {
-                        res *= read_param(WEIGHT, col, w_f32);
+                        float gamma = read_param(WEIGHT, col, w_f32);
+                        raw_bad |= !isfinite(gamma);
+                        res *= gamma;
                         if (r_inp && !w_f32) res = round_bf16_f(res);
                     }
-                    if (has_b) res += read_param(BIAS, col, b_f32);
+                    if (has_b) {
+                        float beta = read_param(BIAS, col, b_f32);
+                        raw_bad |= !isfinite(beta);
+                        res += beta;
+                    }
                     if (r_aff) res = round_bf16_f(res);
                     if (has_mod) {
                         int64_t midx = mr * D + col;
-                        float factor = 1.0f + read_param(SCALE, midx, mod_f32);
+                        float scale = read_param(SCALE, midx, mod_f32);
+                        raw_bad |= !isfinite(scale);
+                        float factor = 1.0f + scale;
                         if ((r_inp || r_aff) && !mod_f32) factor = round_bf16_f(factor);
-                        float prod = res * factor;
-                        if (!(r_inp && has_w && w_f32) && (r_inp || r_aff) && !mod_f32) prod = round_bf16_f(prod);
-                        res = has_sh ? (prod + read_param(SHIFT, midx, mod_f32)) : prod;
+                        res *= factor;
+                        if (!(r_inp && has_w && w_f32) && (r_inp || r_aff) && !mod_f32) res = round_bf16_f(res);
+                        if (has_sh) {
+                            float shift = read_param(SHIFT, midx, mod_f32);
+                            raw_bad |= !isfinite(shift);
+                            res += shift;
+                        }
                     }
-                    uint16_t qh = float_to_bf16(res);
+                    uint16_t qh = stats.record(res, raw_bad, rv);
                     if (write_fp) Y[(int64_t)r * D + col] = qh;
-                    rv = bf16_to_float(qh);
                 }
                 vals[p][e] = rv;
-                local_max = fmaxf(local_max, fabsf(rv));
             }
         }
     }
 
-    emit_quant_tile32_warp(vals, local_max, Q, S, row_base, g_col, M, D, mt, nt, D_tiles, is_e8m0, lane, r_in_tile);
+    emit_quant_tile32_warp(vals, stats, Q, S, row_base, g_col, M, D, mt, nt, D_tiles, is_e8m0, lane, r_in_tile);
 }
 
 // Fast 1-pass Norm Backward dx (1 CTA = 256 threads per row, D <= 6144 aligned -> 0 second pass!)
