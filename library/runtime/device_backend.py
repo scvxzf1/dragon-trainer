@@ -36,6 +36,25 @@ def get_device_backend(
     return "hip" if is_rocm_backend() else "cuda"
 
 
+def device_warp_size(device: torch.device | int | str | None = None) -> int:
+    """Use the HIP device's wave size, defaulting to 32 on CUDA or without a probe."""
+    if not is_rocm_backend():
+        return 32
+    if isinstance(device, (str, torch.device)) and torch.device(device).type != "cuda":
+        return 32
+    try:
+        if not torch.cuda.is_available():
+            return 32
+        return int(torch.cuda.get_device_properties(device).warp_size)
+    except (AttributeError, AssertionError, OSError, RuntimeError, TypeError, ValueError):
+        return 32
+
+
+def is_wavefront64(device: torch.device | int | str | None = None) -> bool:
+    """Return True only for devices reporting a 64-lane wavefront."""
+    return device_warp_size(device) == 64
+
+
 def get_gcn_arch_name(
     device: torch.device | int | str | None = None,
 ) -> Optional[str]:

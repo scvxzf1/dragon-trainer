@@ -9,17 +9,43 @@ from __future__ import annotations
 import ast
 import logging
 import os
-from collections.abc import Mapping
+import re
+from collections.abc import Mapping, MutableMapping
 
 import torch
 
 from library.config.normalize import FP8_BASE_RECIPES, normalize_base_compute
 from library.models.lora_target_presets import DEFAULT_LORA_TARGET_PRESET
+from library.runtime.device_backend import is_rocm_backend
 from networks import all_network_kwargs
 
 # Keep the original bootstrap logger identity so logging configuration and
 # logger-level monkeypatches remain shared across the delegation boundary.
 logger = logging.getLogger("library.training.bootstrap")
+
+
+def _filter_hip_allocator_config(environ: MutableMapping[str, str]) -> None:
+    """Drop unsupported expandable segments for lazy allocator init and child processes."""
+    if not is_rocm_backend():
+        return
+    for name in ("PYTORCH_CUDA_ALLOC_CONF", "PYTORCH_ALLOC_CONF"):
+        config = environ.get(name)
+        if not config:
+            continue
+        filtered = ",".join(
+            option for option in config.split(",")
+            if not re.fullmatch(r"\s*expandable_segments\s*:\s*true\s*", option, re.IGNORECASE)
+        )
+        if filtered != config:
+            if filtered.strip():
+                environ[name] = filtered.strip()
+            else:
+                del environ[name]
+
+
+# train.py sets its allocator default before importing torch. Filter as soon
+# as training bootstrap knows the build backend, without probing a device.
+_filter_hip_allocator_config(os.environ)
 
 _ANIMA_DEFAULT_TARGET_FAMILIES = frozenset({"anima"})
 NETWORK_KWARG_ALLOWLIST: tuple[str, ...] = all_network_kwargs()
@@ -429,7 +455,6 @@ def should_auto_enable_lora_fp32_compute(args, accelerator, net_kwargs: dict) ->
         return False
     if not torch.cuda.is_available():
         return False
-    from library.runtime.device_backend import is_rocm_backend
 
     if is_rocm_backend():
         return False
