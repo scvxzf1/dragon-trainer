@@ -250,4 +250,3 @@ def test_llm_adapter_fallback_scopes_torch_sdpa(monkeypatch, hip):
     assert observed == [(False, False) if hip else before]
     assert backend_flags() == before
     assert output.shape == x.shape
-
