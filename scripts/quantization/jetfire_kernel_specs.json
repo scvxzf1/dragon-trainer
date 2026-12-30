@@ -1,0 +1,96 @@
+{
+  "defaults": {
+    "arch": "sm_75",
+    "bm": 128,
+    "bn": 128,
+    "bk": 64,
+    "stages": 2,
+    "group_m": 8,
+    "threads": 256,
+    "prefetch_reg": false,
+    "hoist_ldg": false,
+    "coalesce_stg128": false,
+    "magic_bias_mode": 0,
+    "out_mode": "fp16",
+    "left_e8": true,
+    "right_e8": true,
+    "bias": false,
+    "lora": false,
+    "smem_cap_bytes": 32768,
+    "max_regs": 128,
+    "require_zero_spill": true,
+    "min_ctas_per_sm": 2
+  },
+  "kernels": [
+    {"name": "sm75_prod_fp16"},
+    {
+      "name": "sm75_champion_t",
+      "bk": 32,
+      "prefetch_reg": true,
+      "hoist_ldg": true,
+      "coalesce_stg128": true,
+      "magic_bias_mode": 1
+    },
+    {
+      "name": "sm75_lora_q",
+      "bk": 32,
+      "prefetch_reg": true,
+      "coalesce_stg128": true,
+      "magic_bias_mode": 1,
+      "lora": true
+    },
+    {"name": "sm75_tail_128x64", "bn": 64}
+  ],
+  "sweeps": {
+    "magic_bias_sweep": {
+      "status": "buildable",
+      "base": {"bk": 32, "prefetch_reg": true, "coalesce_stg128": true},
+      "grid": {
+        "magic_bias_mode": [0, 3, 1, 4, 5, 2],
+        "group_m": [4, 8, 12]
+      }
+    },
+    "sm86_magic_bias": {
+      "status": "planned",
+      "base": {
+        "arch": "sm_86",
+        "bm": 128,
+        "bn": 128,
+        "bk": 64,
+        "stages": 3,
+        "group_m": 12,
+        "threads": 256,
+        "out_mode": "bf16",
+        "coalesce_stg128": true,
+        "smem_cap_bytes": 49152
+      },
+      "grid": {"magic_pct": [0, 25, 50, 75, 100]}
+    },
+    "sm75_small_m": {
+      "status": "planned",
+      "base": {
+        "arch": "sm_75",
+        "bm": 64,
+        "bn": 128,
+        "bk": 32,
+        "threads": 128,
+        "prefetch_reg": true,
+        "magic_bias_mode": 1
+      },
+      "grid": {"model_family": ["anima", "krea2_raw", "z_image", "qwen_image_2_1", "moss_image"]}
+    },
+    "sm75_tail_wave": {
+      "status": "planned",
+      "base": {
+        "arch": "sm_75",
+        "bm": 64,
+        "bn": 64,
+        "bk": 32,
+        "threads": 128,
+        "prefetch_reg": true,
+        "magic_bias_mode": 1
+      },
+      "grid": {"model_family": ["anima", "krea2_raw", "z_image", "qwen_image_2_1", "moss_image"]}
+    }
+  }
+}

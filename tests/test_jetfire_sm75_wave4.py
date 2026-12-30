@@ -45,7 +45,7 @@ def test_wave4_plan_with_optional_kernels(monkeypatch, capsys, tmp_path):
     assert "candidate-set=w4" in plan and "arms=F,P,P_nobias,C,E,F_s3,G,H,I,J,K,M,N,O" in plan
     assert "7 shapes x 14 arms x 20 windows = 1960 samples" in plan
     assert "F=native cuBLAS FP16" in plan
-    assert "P=jf_sm75_e8_e8_fp16 BN=128 BK=64 threads=256 smem=32768 FP16 BIAS=true" in plan
+    assert "P=jf_sm75_e8_e8_fp16 BN=128 BK=32 threads=256 smem=16384 FP16 BIAS=true" in plan
     assert "P_nobias=jf_sm75_e8_fp16 BN=128 BK=64 threads=256 smem=32768 FP16 BIAS=false" in plan
     assert "F_s3=jf_sm75_candidate_f (pending" in plan
     for arm in "EGHIJKMNO":
@@ -95,7 +95,7 @@ def test_wave4_filtered_dry_run(arms, capsys):
     assert [line.split("=")[0] for line in lines] == [arm for arm in arms.split(",") if arm != "F"]
     for line in lines:
         arm = line.split("=")[0]
-        smem = {"P": 32768, "P_nobias": 32768, "B0": 32768, "L": 32768, "O": 24576}.get(arm, 16384)
+        smem = {"P": 16384, "P_nobias": 32768, "B0": 32768, "L": 32768, "O": 24576}.get(arm, 16384)
         assert f"smem={smem} " in line
         assert (" LoRA" in line) == (arm in ("I", "N", "L"))
         assert (" BF16" in line) == (arm in ("B0", "C"))

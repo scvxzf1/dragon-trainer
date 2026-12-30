@@ -192,7 +192,7 @@ static const char* sm75_fn_name(int id) {
 }
 
 constexpr int kMaxDevs = 32;
-constexpr int kSmemSm75 = 32768;  // Two (128 + 128) x 64 INT8 stages.
+constexpr int kSmemSm75 = 16384;  // Two (128 + 128) x 32 INT8 stages (64 KiB L1 carveout).
 constexpr int kSmemK128 = 2 * 2 * 128 * 128;  // Two complete A/B groups.
 constexpr int kSmem128 = 3 * (128 * 64 + 128 * 64); // 49152
 constexpr int kSmem64  = 3 * (64 * 64 + 128 * 64);  // 36864

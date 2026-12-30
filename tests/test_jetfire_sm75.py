@@ -276,7 +276,7 @@ def test_sm75_host_wiring_guard():
     assert "ds.is_sm86=major==8&&minor==6;" in load
     assert "ds.is_sm75?sm75_fn_name(i):kFnNames[i]" in load
     assert load.index("if(!name)continue;") < load.index("cuModuleGetFunction(&ds.fns[i],ds.mod,name)")
-    assert re.search(r"\bkSmemSm75\s*=\s*32768\s*;", source)
+    assert re.search(r"\bkSmemSm75\s*=\s*16384\s*;", source)
     assert (
         "if(ds.is_sm75){if(i<FN_128_E8_E8_FP16||i>FN_128_FP_FP_FP32)continue;"
         "res=cuFuncSetAttribute(ds.fns[i],CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,kSmemSm75);"
@@ -395,7 +395,7 @@ def test_sm75_ptx_allowlist_and_symbols(unit):
         source = _KERNELS
         if unit == "header":
             source = directory / "standalone.cu"
-            checks = [f"static_assert({name}_smem_bytes == 32768 && {name}_threads == 256);" for name in _GEMMS]
+            checks = [f"static_assert({name}_smem_bytes == 16384 && {name}_threads == 256);" for name in _GEMMS]
             source.write_text('#include "jetfire_sm75_gemm.cuh"\n' + "\n".join(checks) + "\n", encoding="utf-8")
         arch = "80" if unit == "compute_80" else "75"
         ptx, log = _compile(directory, source, arch, audit_spills=audit_spills)

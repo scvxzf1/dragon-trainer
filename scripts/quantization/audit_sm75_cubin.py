@@ -1,10 +1,13 @@
-"""Compile and audit the Jetfire SM75 prototype without loading a CUDA driver.
+"""Compile and audit the Jetfire SM75 GEMMs without loading a CUDA driver.
 
+The full SM75 translation unit must match all eight standalone production
+entries, including ptxas resources and every encoded instruction word.
 Wave counts assume a complete grid of each tile shape. A split tail launch
 covers only the suffix assigned to it by the host. SASS counts are static.
 """
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -49,6 +52,7 @@ K32_OPS = (
     "BAR.SYNC",
     "LDG.E.128",
     "LDG.E.128.CONSTANT",
+    "LDG.E.128.CONSTANT.SYS",
     "MEMBAR",
 )
 INSTRUCTION = re.compile(r"/\*([0-9a-fA-F]+)\*/\s+(?:@!?\w+\s+)?([\w.]+)")
@@ -63,12 +67,37 @@ class Launch:
     bias_eighths: int = 0
     coalesced: bool = False
     lora: bool = False
+    k32_steps: int = 1
 
     @property
     def dynamic_smem(self) -> int:
-        return self.stages * (128 + self.bn) * self.bk
+        # U4 uses half of the last vector round for B. All eight warps
+        # need their entire 2 KiB slab when writing the result.
+        stage = (128 + self.bn) * self.bk
+        chunk = 16 * self.threads
+        return self.stages * ((stage + chunk - 1) // chunk) * chunk
 
 
+# FnId 8..15, in host dispatch order.
+PRODUCTION = {
+    f"jf_sm75_{scales}_{output}": Launch(
+        bk=32, bias_eighths=4, coalesced=output == "fp16"
+    )
+    for output in ("fp16", "fp32")
+    for scales in ("e8_e8", "fp_e8", "e8_fp", "fp_fp")
+}
+PRODUCTION_ENTRIES = frozenset(
+    {
+        *PRODUCTION,
+        "jf_tr_64x64_u8",
+        "jf_tr_64x64_f32",
+        *(
+            f"jf_q_{dtype}_{suffix}"
+            for dtype in ("bf16", "fp16", "fp32")
+            for suffix in ("e8", "e8_sr", "fp", "sr", "k128")
+        ),
+    }
+)
 BASELINES = {
     "jf_sm75_e8_bf16": Launch(),
     "jf_sm75_fp_bf16": Launch(),
@@ -76,12 +105,7 @@ BASELINES = {
     "jf_sm75_e8_fp16_lora": Launch(lora=True),
     "jf_sm75_e8_bf16_tail": Launch(bn=64),
     "jf_sm75_e8_fp16_tail": Launch(bn=64),
-    # Wave 2 FnId 8..15, in dispatch order.
-    **{
-        f"jf_sm75_{scales}_{output}": Launch()
-        for output in ("fp16", "fp32")
-        for scales in ("e8_e8", "fp_e8", "e8_fp", "fp_fp")
-    },
+    **PRODUCTION,
 }
 WAVE4 = {
     "jf_sm75_candidate_e": Launch(bk=32),
@@ -104,7 +128,14 @@ WAVE5 = {
     "jf_sm75_candidate_s": WAVE4["jf_sm75_candidate_m"],
     "jf_sm75_candidate_t": WAVE4["jf_sm75_candidate_m"],
 }
-K32_LAUNCHES = {**WAVE4, **WAVE5}
+WAVE6 = {
+    "jf_sm75_candidate_u1": Launch(bk=32, bias_eighths=4, coalesced=True, k32_steps=2),
+    "jf_sm75_candidate_u2": WAVE5["jf_sm75_candidate_p750"],
+    "jf_sm75_candidate_u3": WAVE5["jf_sm75_candidate_q"],
+    "jf_sm75_candidate_u4": Launch(bn=64, bk=32, bias_eighths=4, coalesced=True),
+}
+K32_LAUNCHES = {**PRODUCTION, **WAVE4, **WAVE5, **WAVE6}
+HOISTED = {*PRODUCTION, "jf_sm75_candidate_t", *WAVE6}
 LAUNCHES = {
     **BASELINES,
     "jf_sm75_candidate_a": Launch(),
@@ -113,7 +144,9 @@ LAUNCHES = {
     "jf_sm75_candidate_b": Launch(bn=64, threads=128),
     "jf_sm75_candidate_c": Launch(bk=32),
     "jf_sm75_candidate_d": Launch(),
-    **K32_LAUNCHES,
+    **WAVE4,
+    **WAVE5,
+    **WAVE6,
 }
 
 
@@ -138,6 +171,11 @@ def compile_cubin(directory: Path) -> tuple[str, str]:
         lines.append(f"static_assert({name}_smem_bytes == {launch.dynamic_smem});")
         lines.append(f"static_assert({name}_threads == {launch.threads});")
     (directory / "audit.cu").write_text("\n".join(lines) + "\n")
+    return compile_unit(directory, "audit.cu", "audit")
+
+
+def compile_unit(directory: Path, source: str | Path, stem: str) -> tuple[str, str]:
+    ptx, cubin = f"{stem}.ptx", f"{stem}.cubin"
     host = BIN / "x86_64-conda-linux-gnu-g++"
     ccbin = ("-ccbin", host) if host.exists() else ()
     run_tool(
@@ -151,20 +189,18 @@ def compile_cubin(directory: Path) -> tuple[str, str]:
         "-ptx",
         "-I",
         CSRC,
-        "audit.cu",
+        source,
         "-o",
-        "audit.ptx",
+        ptx,
     )
-    log = run_tool(
-        directory, "ptxas", "-arch=sm_75", "-O3", "-v", "audit.ptx", "-o", "audit.cubin"
-    )
-    (directory / "ptxas.log").write_text(log)
-    sass = run_tool(directory, "nvdisasm", "-c", "audit.cubin")
-    (directory / "audit.sass").write_text(sass)
+    log = run_tool(directory, "ptxas", "-arch=sm_75", "-O3", "-v", ptx, "-o", cubin)
+    (directory / ("ptxas.log" if stem == "audit" else f"{stem}.log")).write_text(log)
+    sass = run_tool(directory, "nvdisasm", "-c", "-hex", cubin)
+    (directory / f"{stem}.sass").write_text(sass)
     return log, sass
 
 
-def parse_ptxas(log: str) -> dict:
+def parse_ptxas(log: str, expected=frozenset(LAUNCHES)) -> dict:
     entries = re.split(r"Compiling entry function '([^']+)'", log)
     result = {}
     for name, block in zip(entries[1::2], entries[2::2]):
@@ -187,11 +223,11 @@ def parse_ptxas(log: str) -> dict:
             "spill_loads": loads,
             "cmem": sum(map(int, re.findall(r"(\d+) bytes cmem\[\d+\]", memory))),
         }
-    if result.keys() != LAUNCHES.keys():
+    if result.keys() != expected:
         raise ValueError(
-            f"Unexpected or missing entries: {sorted(result.keys() ^ LAUNCHES.keys())}"
+            f"Unexpected or missing entries: {sorted(result.keys() ^ expected)}"
         )
-    return {name: result[name] for name in LAUNCHES}
+    return result
 
 
 def count_ops(opcodes: list[str], ops: tuple[str, ...]) -> dict[str, int]:
@@ -219,6 +255,16 @@ def k32_loop(name: str, section: str) -> dict[str, int]:
         raise ValueError(f"Cannot locate K32 loop in {name}")
     instructions = [(int(pc, 16), op) for pc, op in INSTRUCTION.findall(body)]
     opcodes = [op for _, op in instructions]
+    # The back edge is outside body. A skipped FFMA on a zero dot would
+    # suppress NaN propagation, even if the static FFMA count stayed at 64.
+    if name in PRODUCTION and (
+        re.search(r"@!?\w+\s+FFMA\b", body)
+        or any(
+            op.partition(".")[0] in {"BRA", "BRX", "JMP", "EXIT", "RET"}
+            for op in opcodes
+        )
+    ):
+        raise ValueError(f"{name} expected unconditional K32 accumulation")
     counts = count_ops(opcodes, K32_OPS)
     # Only A/B prefetches, excluding prologue LDGs and the U8 scale loads.
     loads = [pc for pc, op in instructions if op.startswith("LDG.E.128")]
@@ -244,7 +290,39 @@ def k32_loop(name: str, section: str) -> dict[str, int]:
     return counts
 
 
-def parse_sass(sass: str) -> dict:
+def production_sass(name: str, section: str, size: int) -> dict:
+    # nvdisasm assigns different local label numbers in the two cubins.
+    # Hash both 64-bit words per SM75 instruction, including scheduling bits.
+    words = re.findall(r"/\*\s+0x([0-9a-fA-F]{16})\s+\*/", section)
+    if len(words) != 2 * size:
+        raise ValueError(f"{name} incomplete nvdisasm -hex output")
+
+    # The fifth pointer is the nullable bias (SM75 parameter base 0x160).
+    # Require a forward null branch over all its loads and additions.
+    post = section[section.rindex("IMMA.8816") :]
+    guard = re.search(
+        r"ISETP\.NE\.U32\.AND (P\d+), PT, RZ, c\[0x0\]\[0x180\], PT.*?"
+        r"ISETP\.NE\.AND\.EX \1, PT, RZ, c\[0x0\]\[0x184\], PT, \1.*?"
+        r"@!\1 BRA `?\(([\w.$]+)\)",
+        post,
+        re.DOTALL,
+    )
+    end = post.find("\n" + guard[2] + ":") if guard else -1
+    if not guard or end <= guard.end():
+        raise ValueError(f"{name} missing bias == nullptr fast path")
+    body = Counter(op for _, op in INSTRUCTION.findall(post[guard.end() : end]))
+    load = "LDG.E.U16.SYS" if PRODUCTION[name].coalesced else "LDG.E.SYS"
+    if body[load] != 16 or body["FADD"] != 64 or post.count("LDG.") != 16:
+        raise ValueError(f"{name} expected 16 {load} and 64 FADD behind bias guard")
+    return {
+        "instructions": size,
+        "encoding_sha256": hashlib.sha256(bytes.fromhex("".join(words))).hexdigest(),
+        "bias_ldg": body[load],
+        "bias_fadd": body["FADD"],
+    }
+
+
+def parse_sass(sass: str, expected=frozenset(LAUNCHES)) -> dict:
     sections = re.split(r"(?m)^\s*\.section\s+\.text\.([^,\s]+)", sass)
     counts = {}
     for name, section in zip(sections[1::2], sections[2::2]):
@@ -252,12 +330,18 @@ def parse_sass(sass: str) -> dict:
         if not opcodes or name in counts:
             raise ValueError(f"Empty or duplicate SASS section for {name}")
         counts[name] = count_ops(opcodes, OPS)
+        if name in HOISTED:
+            counts[name]["STRONG.CTA"] = sum(".STRONG.CTA" in op for op in opcodes)
         if name in K32_LAUNCHES:
             loop = k32_loop(name, section)
             counts[name]["k32"] = loop
             counts[name]["imma_before_conversion"] = loop["imma_before_conversion"]
-    if missing := LAUNCHES.keys() - counts.keys():
-        raise ValueError(f"Missing SASS sections: {sorted(missing)}")
+        if name in PRODUCTION:
+            counts[name].update(production_sass(name, section, len(opcodes)))
+    if counts.keys() != expected:
+        raise ValueError(
+            f"Unexpected or missing SASS sections: {sorted(expected ^ counts.keys())}"
+        )
     return counts
 
 
@@ -286,11 +370,51 @@ def occupancy(regs: int, smem: int, launch: Launch, sm_count: int) -> dict:
     }
 
 
-def audit(log: str, sass: str, sm_count: int) -> dict:
-    resources = parse_ptxas(log)
-    counts = parse_sass(sass)
+def check_loop(name: str, launch: Launch, sass: dict) -> list[str]:
     failures = []
-    for name, launch in LAUNCHES.items():
+    loop = sass["k32"]
+    # Count the complete static loop body. U1 unrolls two K32s,
+    # U4 gives each warp half as many output columns.
+    steps = launch.k32_steps
+    outputs = launch.bn // 2 * steps
+    biased = outputs * launch.bias_eighths // 8
+    expected = {
+        "IMMA.8816": outputs,
+        "LDG.E.128": 2 * steps,
+        "I2F": outputs - biased,
+        "I2FP": 0,
+        "FADD": biased,
+        "FFMA": outputs,
+        "BAR.SYNC": steps,
+    }
+    if name in HOISTED:
+        expected["LDG.E.128.CONSTANT.SYS"] = 2 * steps
+        expected["MEMBAR"] = 0
+        if sass["STRONG.CTA"]:
+            failures.append(f"{name} unexpected STRONG.CTA")
+        if loop["last_ldg_pc"] >= loop["first_imma_pc"]:
+            failures.append(f"{name} must issue all prefetches before the first IMMA")
+    for op, count in expected.items():
+        if loop[op] != count:
+            failures.append(
+                f"{name} K{32 * steps} {op} count {loop[op]}, expected {count}"
+            )
+    if loop["magic_loads"] > 2 * steps:
+        failures.append(f"{name} reloads the IMMA seed more than twice per K32")
+    return failures
+
+
+def audit(log: str, sass: str, sm_count: int, *, production: bool = False) -> dict:
+    launches = PRODUCTION if production else LAUNCHES
+    expected = PRODUCTION_ENTRIES if production else frozenset(launches)
+    resources = parse_ptxas(log, expected)
+    counts = parse_sass(sass, expected)
+    failures = [
+        f"{name} spills registers"
+        for name, stats in resources.items()
+        if stats["spill_stores"] or stats["spill_loads"]
+    ]
+    for name, launch in launches.items():
         stats = resources[name]
         smem = stats["static_smem"] + launch.dynamic_smem
         stats.update(
@@ -301,56 +425,81 @@ def audit(log: str, sass: str, sm_count: int) -> dict:
             sass=counts[name],
             **occupancy(stats["regs"], smem, launch, sm_count),
         )
-        if stats["spill_stores"] or stats["spill_loads"]:
-            failures.append(f"{name} spills registers")
         if (name in BASELINES or name in K32_LAUNCHES) and (
             smem > 32768 or stats["regs"] > 128
         ):
             failures.append(f"{name} exceeds 32 KiB SMEM or 128 registers/thread")
         if name in K32_LAUNCHES:
-            loop = counts[name]["k32"]
-            biased = 8 * launch.bias_eighths
-            expected = {
-                "IMMA.8816": 64,
-                "LDG.E.128": 2,
-                "I2F": 64 - biased,
-                "I2FP": 0,
-                "FADD": biased,
-                "FFMA": 64,
-                "BAR.SYNC": 1,
-            }
-            if name == "jf_sm75_candidate_t":
-                expected["LDG.E.128.CONSTANT"] = 2
-                expected["MEMBAR"] = 0
-                if loop["last_ldg_pc"] >= loop["first_imma_pc"]:
-                    failures.append(
-                        f"{name} must issue both prefetches before the first IMMA"
-                    )
-            for op, count in expected.items():
-                if loop[op] != count:
-                    failures.append(
-                        f"{name} K32 {op} count {loop[op]}, expected {count}"
-                    )
-            if loop["magic_loads"] > 2:
-                failures.append(f"{name} reloads the IMMA seed more than twice per K32")
+            failures.extend(check_loop(name, launch, counts[name]))
             if stats["cta_per_sm"] < 2:
                 failures.append(f"{name} cannot fit two CTAs/SM")
             if stats["stack_frame"] or counts[name]["LDL"] or counts[name]["STL"]:
                 failures.append(f"{name} uses local memory")
             if launch.coalesced and not counts[name]["STG.E.128"]:
                 failures.append(f"{name} missing vectorized output stores")
-            if name in WAVE5:
+            if name in WAVE5 or name in HOISTED:
                 if smem != 16384 or stats["cta_per_sm"] != 2:
                     failures.append(f"{name} expected 16 KiB SMEM and two CTAs/SM")
-                if counts[name]["STG.E.128"] != 8:
-                    failures.append(f"{name} expected eight vectorized output stores")
+                if launch.coalesced and counts[name]["STG.E.128"] != launch.bn // 16:
+                    failures.append(f"{name} unexpected FP16 vector store count")
+                if not launch.coalesced and (
+                    counts[name]["STG.E.64"] != 32 or counts[name]["STG.E.128"]
+                ):
+                    failures.append(f"{name} expected 32 float2 stores")
                 if counts[name]["HMMA.1688"] != (32 if launch.lora else 0):
                     failures.append(f"{name} unexpected FP16 LoRA instruction count")
         if not counts[name]["IMMA.8816"] or (
             launch.lora and not counts[name]["HMMA.1688"]
         ):
             failures.append(f"{name} missing required tensor core instructions")
-    return {"sm_count": sm_count, "kernels": resources, "failures": failures}
+    kernels = {name: resources[name] for name in launches}
+    return {"sm_count": sm_count, "kernels": kernels, "failures": failures}
+
+
+def compare_production(directory: Path, report: dict) -> None:
+    log, sass = compile_unit(directory, CSRC / "jetfire_cuda_kernels.cu", "production")
+    ptx = (directory / "production.ptx").read_text()
+    entries = re.findall(r"\.entry\s+(\w+)\s*\(([^)]*)\)", ptx)
+    symbols = run_tool(directory, "cuobjdump", "--dump-elf-symbols", "production.cubin")
+    elf = re.findall(r"STO_ENTRY\s+(\S+)", symbols)
+    expected = sorted(PRODUCTION_ENTRIES)
+    if sorted(name for name, _ in entries) != expected or sorted(elf) != expected:
+        raise ValueError(
+            "SM75 production PTX/ELF entry list differs from the 25-symbol ABI"
+        )
+    widths = ["64"] * 6 + ["32"] * 9 + ["64", "64", "32"]
+    for name, params in entries:
+        if (
+            name in PRODUCTION
+            and re.findall(r"\.param\s+\.[ubs](\d+)", params) != widths
+        ):
+            raise ValueError(f"{name} does not match the 18-argument ABI")
+    for op in ("cp.async", "L2::256B", "m16n8k32", "cvt.rn.bf16", "m16n8k16"):
+        if op in ptx:
+            raise ValueError(f"SM75 production PTX contains forbidden {op}")
+
+    full = audit(log, sass, report["sm_count"], production=True)
+    report["failures"].extend(full["failures"])
+    matched = []
+    for name, actual in full["kernels"].items():
+        standalone = report["kernels"][name]
+        if actual == standalone:
+            matched.append(name)
+            continue
+        for path in metric_differences(standalone, actual, name):
+            report["failures"].append(f"standalone vs production: {path}")
+    report["production"] = {"symbols": len(elf), "matched": matched}
+
+
+def metric_differences(left: dict, right: dict, prefix: str):
+    for key in sorted(left.keys() | right.keys()):
+        path = f"{prefix}.{key}"
+        if key not in left or key not in right:
+            yield f"{path} missing in {'standalone' if key not in left else 'production'}"
+        elif isinstance(left[key], dict) and isinstance(right[key], dict):
+            yield from metric_differences(left[key], right[key], path)
+        elif left[key] != right[key]:
+            yield f"{path}: {left[key]!r} != {right[key]!r}"
 
 
 def print_summary(report: dict) -> None:
@@ -372,13 +521,14 @@ def print_summary(report: dict) -> None:
             f"| {row['warps_per_sm']} | {waves} | {mix} |"
         )
     print(
-        "\nWave 4/5 K32 loop only. Seed loads include MOV and IMAD.MOV. "
+        "\nGEMM loop only (U1 = 2 x K32, U4 = half width). "
+        "Seed loads include MOV and IMAD.MOV. "
         "Lead counts IMMA before conversion. LDG PCs refer to LDG.E.128 only."
     )
     print(
         "| Arm | "
         + " | ".join(K32_OPS)
-        + " | Seed loads | Lead | First LDG PC | First IMMA PC | IMMA before LDG |"
+        + " | Seed loads | Lead | Last LDG PC | First IMMA PC | IMMA before LDG |"
     )
     print("|---|" + "---:|" * (len(K32_OPS) + 5))
     for name in K32_LAUNCHES:
@@ -387,7 +537,7 @@ def print_summary(report: dict) -> None:
         mix = " | ".join(str(loop[op]) for op in K32_OPS)
         print(
             f"| {arm} | {mix} | {loop['magic_loads']} | {loop['imma_before_conversion']} "
-            f"| {loop['first_ldg_pc']:#06x} | {loop['first_imma_pc']:#06x} | {loop['imma_before_ldg']} |"
+            f"| {loop['last_ldg_pc']:#06x} | {loop['first_imma_pc']:#06x} | {loop['imma_before_ldg']} |"
         )
 
 
@@ -416,7 +566,17 @@ def main() -> int:
                 print(f"Retained audit directory: {tmp}", file=sys.stderr)
             log, sass = compile_cubin(Path(tmp))
             report = audit(log, sass, args.sm_count)
+            compare_production(Path(tmp), report)
         print_summary(report)
+        prod = report["production"]
+        instructions = sum(
+            report["kernels"][name]["sass"]["instructions"] for name in prod["matched"]
+        )
+        print(
+            f"Production PTX/ELF: {prod['symbols']} entries. "
+            f"FnId 8..15 resource, SASS and encoding matches: "
+            f"{len(prod['matched'])}/{len(PRODUCTION)} ({instructions} instructions)."
+        )
         if args.out_json:
             args.out_json.write_text(json.dumps(report, indent=2) + "\n")
         for failure in report["failures"]:
