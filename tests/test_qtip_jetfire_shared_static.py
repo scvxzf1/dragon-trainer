@@ -135,7 +135,7 @@ def test_one_rotation_and_inverse_for_compatible_mixed_bits(calls, ways, sr):
     x = _rand(7, 64).bfloat16().requires_grad_()
     outputs = project_qtip_shared_input(modules, x)
     assert len(outputs) == ways
-    assert calls == ([(64 if sr else 128, scale_format, sr)], [])
+    assert calls == ([(64 if sr else 128, scale_format, False)], [])
     sum(y.float().square().sum() for y in outputs).backward()
     assert x.grad is not None and x.grad.isfinite().all()
     assert len(calls[0]) == 1 and calls[1] == [x.dtype]
@@ -215,7 +215,7 @@ def test_shared_sr_reuses_one_activation_and_quantizes_each_active_dy(monkeypatc
         assert len(activations) == 3 and all(a is activations[0] for a in activations)
         torch.testing.assert_close(q, v, rtol=0, atol=0)
         (dx,) = torch.autograd.grad((q, v), x, upstream)
-    assert calls == ([(64, "e8m0", True)], [torch.bfloat16])
+    assert calls == ([(64, "e8m0", False)], [torch.bfloat16])
     assert len(quantized) == len(used) == 2 and used[0] is not used[1]
     assert all(a is b for a, b in zip(quantized, used, strict=True))
     torch.testing.assert_close(upstream, originals, rtol=0, atol=0)

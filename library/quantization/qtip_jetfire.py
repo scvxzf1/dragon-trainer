@@ -13,6 +13,8 @@ from .jetfire_triton import (
     PackedBlockInt8Matrix,
     _linear_product,
     _linear_quantize,
+    _lora_up_backward,
+    is_jetfire_cuda_loaded,
 )
 from .qtip_linear import QtipReferenceLinear, _SWAP_BIAS
 from .qtip_triton import (
@@ -266,7 +268,8 @@ class QtipJetfireLinearFunction(torch.autograd.Function):
         packed_x = rotate_and_quantize_activation(
             x.reshape(-1, x.shape[-1]), qweight.config, padded_cols,
             scale_format=scale_format,
-            stochastic_rounding=stochastic_rounding,
+            # Match native Jetfire (jf_quantize_internal): RTN forward activations, Philox SR on backward dY only.
+            stochastic_rounding=False,
         )
         packed_weight = _unpack_weight(
             qweight,
@@ -330,6 +333,207 @@ class QtipJetfireLinearFunction(torch.autograd.Function):
         if ctx.needs_input_grad[2]:
             db = dy.sum(dim=0, dtype=torch.float32).to(ctx.bias_dtype)
         return dx, None, db, None, None, None
+
+
+def _prequantized_lora_product(
+    x_2d: torch.Tensor,
+    packed_x: PackedBlockInt8Matrix,
+    packed_weight: PackedBlockInt8Matrix,
+    bias: torch.Tensor | None,
+    lora_h: torch.Tensor,
+    lora_w: torch.Tensor,
+    *,
+    out_features: int,
+    padded_cols: int,
+    scale_format: str,
+    backward_scale_format: str,
+    stochastic_rounding: bool,
+    out_dtype: torch.dtype,
+) -> torch.Tensor:
+    """Compute base INT8 GEMM with fused LoRA up epilogue when SM86 CUDA is active."""
+    m = x_2d.shape[0]
+    lh_2d = lora_h.reshape(m, lora_h.shape[-1])
+    if (
+        x_2d.is_cuda
+        and out_dtype == torch.bfloat16
+        and lh_2d.dtype == torch.bfloat16
+        and lora_w.dtype == torch.bfloat16
+        and is_jetfire_cuda_loaded()
+    ):
+        carrier = x_2d if x_2d.shape[-1] == padded_cols else x_2d.new_empty((m, padded_cols))
+        return torch.ops.dragon_jetfire.prequantized_lora_forward.default(
+            carrier,
+            packed_x.codes,
+            packed_x.scales,
+            packed_weight.codes,
+            packed_weight.scales,
+            bias,
+            None,
+            lh_2d,
+            lora_w,
+            out_features,
+            padded_cols,
+            scale_format,
+            packed_weight.scale_format,
+            "bidirectional_int8",
+            backward_scale_format,
+            bool(stochastic_rounding),
+        )
+    base = _linear_product(
+        packed_x, packed_weight, transpose_right=True, bias=bias, dtype=out_dtype,
+    )
+    return base + torch.matmul(lh_2d.to(out_dtype), lora_w.to(out_dtype).t())
+
+
+class QtipJetfireLinearLoraFunction(torch.autograd.Function):
+    """QtipJetfire linear with fused forward LoRA up epilogue and INT8 dY backward."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        qweight_or_provider: QtipTrellisTensor | Callable[[], QtipTrellisTensor],
+        bias: torch.Tensor | None,
+        lora_h: torch.Tensor,
+        lora_w: torch.Tensor,
+        scale_format: str,
+        backward_scale_format: str,
+        stochastic_rounding: bool,
+    ) -> torch.Tensor:
+        provider = qweight_or_provider if callable(qweight_or_provider) else None
+        qweight = provider() if provider is not None else qweight_or_provider
+        padded_cols = _validate_linear_inputs(
+            x, qweight, bias, scale_format, backward_scale_format,
+        )
+        _check_stochastic_rounding(stochastic_rounding)
+        need_x = bool(ctx.needs_input_grad[0])
+        need_lh = bool(ctx.needs_input_grad[3])
+        need_lw = bool(ctx.needs_input_grad[4])
+        ctx.x_shape = x.shape
+        ctx.x_dtype = x.dtype
+        ctx.qweight_shape = qweight.shape
+        ctx.config = qweight.config
+        ctx.padded_cols = padded_cols
+        ctx.bias_dtype = bias.dtype if bias is not None else None
+        ctx.scale_format = scale_format
+        ctx.backward_scale_format = backward_scale_format
+        ctx.stochastic_rounding = bool(stochastic_rounding)
+        ctx.qweight_provider = provider if need_x else None
+        ctx.lora_h_shape = lora_h.shape
+
+        active_cache = _enabled_unpack_cache() if provider is None else None
+        ctx.unpack_cache = active_cache if need_x else None
+        ctx.save_for_backward(
+            qweight.packed_codes if (need_x and provider is None) else None,
+            qweight.scales if (need_x and provider is None) else None,
+            lora_h if need_lw else None,
+            lora_w if need_lh else None,
+        )
+
+        out_shape = (*x.shape[:-1], qweight.shape[0])
+        if not x.numel():
+            return x.new_empty(out_shape)
+        x_2d = x.reshape(-1, x.shape[-1])
+        packed_x = rotate_and_quantize_activation(
+            x_2d, qweight.config, padded_cols,
+            scale_format=scale_format,
+            # Match native Jetfire (jf_quantize_internal): RTN forward activations, Philox SR on backward dY only.
+            stochastic_rounding=False,
+        )
+        packed_weight = _unpack_weight(
+            qweight,
+            scale_format=scale_format,
+            allow_cache=provider is None,
+            cache=active_cache,
+        )
+        output = _prequantized_lora_product(
+            x_2d,
+            packed_x,
+            packed_weight,
+            bias,
+            lora_h,
+            lora_w,
+            out_features=qweight.shape[0],
+            padded_cols=padded_cols,
+            scale_format=scale_format,
+            backward_scale_format=backward_scale_format,
+            stochastic_rounding=stochastic_rounding,
+            out_dtype=x.dtype,
+        )
+        return output.reshape(out_shape)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_output: torch.Tensor):
+        codes, scales, lora_h, lora_w = ctx.saved_tensors
+        outputs = ctx.qweight_shape[0]
+        dy = grad_output.reshape(-1, outputs)
+        dx = None
+        if ctx.needs_input_grad[0]:
+            if ctx.qweight_provider is not None:
+                qweight = ctx.qweight_provider()
+            else:
+                qweight = QtipTrellisTensor(ctx.qweight_shape, codes, scales, ctx.config)
+            if not isinstance(qweight, QtipTrellisTensor):
+                raise ValueError("QTIP provider must return a QtipTrellisTensor during backward")
+            _validate_linear_inputs(
+                dy.new_empty((*ctx.x_shape[:-1], ctx.x_shape[-1])),
+                qweight,
+                None,
+                ctx.backward_scale_format,
+                ctx.backward_scale_format,
+            )
+            if dy.numel():
+                packed_dy = _linear_quantize(
+                    dy,
+                    scale_format=ctx.backward_scale_format,
+                    **({"stochastic_rounding": True} if ctx.stochastic_rounding else {}),
+                )
+                packed_weight = _unpack_weight(
+                    qweight,
+                    scale_format=ctx.scale_format,
+                    allow_cache=ctx.qweight_provider is None,
+                    cache=ctx.unpack_cache,
+                )
+                dx_rot = _linear_product(packed_dy, packed_weight, dtype=ctx.x_dtype)
+                dx = _apply_hadamard64(
+                    dx_rot,
+                    qweight.config,
+                    ctx.x_shape[-1],
+                    ctx.x_dtype,
+                    inverse=True,
+                ).reshape(ctx.x_shape)
+            else:
+                dx = dy.new_empty(ctx.x_shape, dtype=ctx.x_dtype)
+        db = None
+        if ctx.needs_input_grad[2]:
+            db = dy.sum(dim=0, dtype=torch.float32).to(ctx.bias_dtype)
+        dh, dw = _lora_up_backward(dy, ctx.lora_h_shape, lora_h, lora_w)
+        return dx, None, db, dh, dw, None, None, None
+
+
+def qtip_jetfire_linear_lora(
+    x: torch.Tensor,
+    qweight_or_provider: QtipTrellisTensor | Callable[[], QtipTrellisTensor],
+    lora_h: torch.Tensor,
+    lora_w: torch.Tensor,
+    bias: torch.Tensor | None = None,
+    *,
+    scale_format: str = "e8m0",
+    backward_scale_format: str = "fp32",
+    stochastic_rounding: bool = False,
+) -> torch.Tensor:
+    """Run a QTIP rotation-domain Block INT8 linear with fused LoRA up epilogue."""
+    return QtipJetfireLinearLoraFunction.apply(
+        x,
+        qweight_or_provider,
+        bias,
+        lora_h,
+        lora_w,
+        scale_format,
+        backward_scale_format,
+        stochastic_rounding,
+    )
 
 
 def qtip_jetfire_linear(
@@ -453,6 +657,24 @@ class QtipJetfireLinear(QtipReferenceLinear):
                 qweight.shape, qweight.packed_codes.to(device), qweight.scales.to(device), qweight.config,
             )
         return qweight
+
+    def _jetfire_fused_lora_forward(
+        self, inputs: torch.Tensor, lora_h: torch.Tensor, lora_w: torch.Tensor,
+    ) -> torch.Tensor:
+        qweight = self._weight_for_input(inputs.device)
+        bias = self.bias
+        if self.is_block_swap_enabled and bias is not None and bias.device != inputs.device:
+            bias = bias.to(inputs.device)
+        return qtip_jetfire_linear_lora(
+            inputs,
+            qweight,
+            lora_h,
+            lora_w,
+            bias,
+            scale_format=self.scale_format,
+            backward_scale_format=self.backward_scale_format,
+            stochastic_rounding=self.stochastic_rounding,
+        )
 
     def forward(self, inputs: torch.Tensor) -> torch.Tensor:
         qweight = self._weight_for_input(inputs.device)
