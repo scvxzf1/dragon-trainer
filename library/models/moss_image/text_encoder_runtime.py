@@ -271,7 +271,13 @@ class MossTextEncoderRuntime(torch.nn.Module):
 
     @torch.no_grad()
     def forward(self, *args, **kwargs):
-        return self._load()(*args, **kwargs)
+        from networks.attention_dispatch import sdpa_backend_context
+
+        # DTK/ROCm reports flash/cudnn SDPA enabled while lacking both kernels;
+        # scope the call so transformers' Qwen3.5 SDPA does not crash loading
+        # flash_attn_2_cuda*.so (no-op nullcontext on NVIDIA CUDA).
+        with sdpa_backend_context("torch"):
+            return self._load()(*args, **kwargs)
 
 
 def load_moss_text_encoder(path, *, dtype, device="cpu", quantization="nf4"):
