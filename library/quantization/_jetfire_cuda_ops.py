@@ -12,9 +12,12 @@ import tempfile
 import threading
 from contextlib import nullcontext
 from pathlib import Path
+from time import monotonic
 from typing import Any
 
 import torch
+
+from .jetfire_adaptive_policy import AdaptiveCircuitBreaker, Capability, DeviceProfile
 
 logger = logging.getLogger(__name__)
 
@@ -23,14 +26,20 @@ _KERNEL_CU = _CSRC_DIR / "jetfire_cuda_kernels.cu"
 _ARCH_TRAITS = _CSRC_DIR / "jetfire_arch_traits.cuh"
 _SM75_GEMM = _CSRC_DIR / "jetfire_sm75_gemm.cuh"
 _SM86_GEMM = _CSRC_DIR / "jetfire_sm86_gemm.cuh"
+_DX_TRANSPOSE_CACHE = _CSRC_DIR / "jetfire_transpose_cache.cuh"
 _HOST_CPP = _CSRC_DIR / "jetfire_cuda_host.cpp"
 _DISABLE_ENV = "DRAGON_JETFIRE_DISABLE_CUDA_EXT"
 
 _LOCK = threading.RLock()
 _LOADING = False
 _EXT_MODULE: Any = None
-_LOADED_CAPS: set[tuple[int, int]] = set()
-_FAILED_CAPS: dict[tuple[int, int], str] = {}
+_BREAKER = AdaptiveCircuitBreaker()
+_LOADED_PROFILES: dict[int, DeviceProfile] = {}
+_FAILED_DEVICES: dict[tuple[int, Capability], tuple[str, float]] = {}
+_UNAVAILABLE = DeviceProfile((0, 0))
+# Legacy capability summaries are diagnostic only. CUDA contexts can fail independently.
+_LOADED_CAPS: set[Capability] = set()
+_FAILED_CAPS: dict[Capability, str] = {}
 _FAILED_REASON: str | None = None
 
 
@@ -51,14 +60,33 @@ def is_jetfire_cuda_loaded(device: torch.device | int | None = None) -> bool:
     if device is None or _EXT_MODULE is None:
         return _EXT_MODULE is not None
     idx = _cuda_device_index(device)
-    if idx is None:
+    if idx is None or _cuda_ext_disabled():
         return False
-    with torch.cuda.device(idx):
-        return torch.cuda.get_device_capability(idx) in _LOADED_CAPS
+    profile = _LOADED_PROFILES.get(idx)
+    return profile is not None and profile.cap == torch.cuda.get_device_capability(idx)
+
+
+def _dispatch_profile(device: torch.device, native_loaded: bool) -> tuple[DeviceProfile, bool]:
+    """Snapshot the tensor's device without consulting another device's last error."""
+    if not native_loaded and (torch.compiler.is_compiling() or _cuda_ext_disabled() or not _FAILED_DEVICES):
+        return _UNAVAILABLE, False
+    idx = _cuda_device_index(device)
+    if native_loaded and (profile := _LOADED_PROFILES.get(idx)) is not None:
+        return profile, False
+    try:
+        cap = torch.cuda.get_device_capability(idx)
+    except (RuntimeError, AssertionError):
+        # A failed capability probe must not turn a loader skip into a GEMM failure.
+        return _UNAVAILABLE, False
+    if native_loaded:
+        return DeviceProfile(cap, native_loaded=True), False
+    # Keep compiler output out of dispatch cache keys.
+    failed = (idx, cap) in _FAILED_DEVICES
+    return DeviceProfile(cap, failed_reason="load_failed" if failed else None), _BREAKER.is_open(idx, cap)
 
 
 def _source_files() -> tuple[Path, ...]:
-    return _KERNEL_CU, _ARCH_TRAITS, _SM75_GEMM, _SM86_GEMM, _HOST_CPP
+    return _KERNEL_CU, _ARCH_TRAITS, _SM75_GEMM, _SM86_GEMM, _DX_TRANSPOSE_CACHE, _HOST_CPP
 
 
 def _source_digest() -> str:
@@ -225,45 +253,85 @@ def _init_cubin(major: int, minor: int) -> Any:
     return ext
 
 
+def _mark_device_loaded(idx: int, cap: Capability) -> None:
+    """Update the per-device and legacy views together under the loader lock."""
+    _BREAKER.reset(idx, cap)
+    _LOADED_PROFILES[idx] = DeviceProfile(cap, native_loaded=True)
+    _LOADED_CAPS.add(cap)
+    if _FAILED_DEVICES.pop((idx, cap), None) is None:
+        return
+    _FAILED_CAPS.pop(cap, None)
+    for (_, other_cap), (reason, _) in _FAILED_DEVICES.items():
+        if other_cap == cap:
+            _FAILED_CAPS[cap] = reason
+
+
 def ensure_jetfire_cuda_loaded(device: torch.device | int | None = None) -> Any | None:
-    """Share one host extension and initialize each SM in its target device context."""
+    """Share the host extension and cached cubins, initializing each device independently."""
     global _LOADING, _EXT_MODULE, _FAILED_REASON
-    if torch.compiler.is_compiling():
+    if torch.compiler.is_compiling() or _cuda_ext_disabled():
         return None
-    if _EXT_MODULE is None and (_cuda_ext_disabled() or sys.platform != "linux" or not torch.cuda.is_available()):
+    if _EXT_MODULE is None and (sys.platform != "linux" or not torch.cuda.is_available()):
         return None
+    try:
+        idx = _cuda_device_index(device)
+        if idx is None:
+            return None
+        cap = torch.cuda.get_device_capability(idx)
+    except Exception as exc:
+        _FAILED_REASON = str(exc)
+        logger.debug("Jetfire CUDA device probe failed for %s", device, exc_info=True)
+        return None
+    # Warm calls must not wait for another device's compiler or switch CUDA contexts.
+    profile = _LOADED_PROFILES.get(idx)
+    if _EXT_MODULE is not None and profile is not None and profile.cap == cap:
+        _FAILED_REASON = None
+        return _EXT_MODULE
+    if _ptx_target_for_capability(*cap) is None:
+        return None
+    key = idx, cap
     with _LOCK:
         if _LOADING:
             return None
-        cap = None
+        # A concurrent first load may have finished while we waited.
+        profile = _LOADED_PROFILES.get(idx)
+        if _EXT_MODULE is not None and profile is not None and profile.cap == cap:
+            _FAILED_REASON = None
+            return _EXT_MODULE
+        failure = _FAILED_DEVICES.get(key)
+        # Coalesce immediate no-argument probes after an explicit device miss.
+        # Tensor dispatch always retries until the device breaker opens.
+        if _BREAKER.is_open(idx, cap) or (device is None and failure and monotonic() < failure[1]):
+            _FAILED_REASON = failure[0] if failure else None
+            return None
+        initializing = False
         _LOADING = True
         try:
-            idx = _cuda_device_index(device)
-            if idx is None:
-                return None
             with torch.cuda.device(idx) if device is not None else nullcontext():
-                cap = torch.cuda.get_device_capability(idx)
-                if cap in _LOADED_CAPS:
-                    _FAILED_REASON = None
-                    return _EXT_MODULE
-                if cap in _FAILED_CAPS:
-                    _FAILED_REASON = _FAILED_CAPS[cap]
+                initializing = True
+                ext = _init_cubin(*cap)
+                initializing = False
+                if ext is None:
                     return None
-                _EXT_MODULE = _init_cubin(*cap)
-                _LOADED_CAPS.add(cap)
+                _EXT_MODULE = ext
+                _mark_device_loaded(idx, cap)
                 _FAILED_REASON = None
                 return _EXT_MODULE
         except Exception as exc:
             logger.debug("Jetfire CUDA initialization failed for device %s", device, exc_info=True)
-            _FAILED_REASON = str(exc)
+            # Warm hits on another device can clear the process-wide diagnostic.
+            reason = str(exc)
             if isinstance(exc, subprocess.CalledProcessError) and exc.stderr:
-                _FAILED_REASON += "\n" + exc.stderr.strip()
-            if cap is not None:
-                _FAILED_CAPS[cap] = _FAILED_REASON
+                reason += "\n" + exc.stderr.strip()
+            if initializing:
+                _BREAKER.record_failure(idx, cap)
+                _FAILED_DEVICES[key] = (reason, monotonic() + 1.0 if device is not None else 0.0)
+                _FAILED_CAPS[cap] = reason
+            _FAILED_REASON = reason
             if _EXT_MODULE is None:
-                logger.warning("Jetfire native CUDA extension unavailable, keeping Triton fallback: %s", _FAILED_REASON)
+                logger.warning("Jetfire native CUDA extension unavailable, keeping Triton fallback: %s", reason)
             else:
-                logger.warning("Jetfire CUDA cubin unavailable for capability %s: %s", cap, _FAILED_REASON)
+                logger.warning("Jetfire CUDA cubin unavailable for capability %s: %s", cap, reason)
             return None
         finally:
             _LOADING = False

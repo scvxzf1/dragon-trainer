@@ -12,8 +12,13 @@ from torch.utils.checkpoint import checkpoint
 
 from library.runtime.convrot.checks import is_dora_module
 
-from ._jetfire_cuda_ops import ensure_jetfire_cuda_loaded, is_jetfire_cuda_loaded
-from .jetfire_block_int8 import _K128
+from ._jetfire_cuda_ops import (
+    _dispatch_profile,
+    ensure_jetfire_cuda_loaded,
+    is_jetfire_cuda_loaded,
+)
+from .jetfire_adaptive_policy import GemmRequest, decide_dispatch
+from .jetfire_block_int8 import _K128, _matrix_shape
 from .jetfire_fused_nonlinear import (
     fused_gelu_quantize_block_int8_2d,
     fused_norm_mod_quantize_block_int8_2d,
@@ -22,8 +27,12 @@ from .jetfire_fused_nonlinear import (
 )
 from .jetfire_runtime import _check_jetfire_uncompiled, _has_hooks
 from .jetfire_triton import (
+    _INT8_BACKWARD,
+    _SWAP_BIAS,
+    _SWAP_CODES,
     JetfireTritonLinear,
     _autocast_linear_input,
+    _codes_aligned16,
     _linear_quantize,
     _scale_dtype,
 )
@@ -148,6 +157,39 @@ def invoke_jetfire_prequantized(module, x_fp, x_codes, x_scales, x_scale_format)
     return _project_prequantized(module, x_fp, x_codes, x_scales, x_scale_format, defer_down=False)
 
 
+def _allows_fused_lora(module, x_fp, x_codes, x_scale_format, first) -> bool:
+    # Inspect the resident payload only. Calling the pack provider here could copy
+    # swapped weights or capture a view across the checkpoint boundary.
+    if isinstance(module, JetfireTritonLinear):
+        codes, bias, weight_format = module.codes, module.bias, module.scale_format
+    else:
+        codes_payload = getattr(module, _SWAP_CODES, None)
+        bias_payload = getattr(module, _SWAP_BIAS, None)
+        codes = codes_payload.weight if codes_payload is not None else getattr(module, "_jetfire_codes", None)
+        bias = bias_payload.weight if bias_payload is not None else module.bias
+        weight_format = getattr(module, "_jetfire_scale_format", "e8m0")
+    if codes is None or codes.device != x_codes.device:
+        return False
+    profile, _ = _dispatch_profile(x_fp.device, native_loaded=True)
+    if torch.compiler.is_compiling():
+        # Neither data_ptr nor storage_offset is traceable in a full graph.
+        # On SM80+ jf_gemm_internal checks both addresses and realigns offset
+        # views before the epilogue. SM75 requires alignment at the call site.
+        aligned = (profile.cap >= (8, 0) and x_codes.dtype == codes.dtype == torch.int8
+                   and x_codes.is_contiguous() and codes.is_contiguous())
+    else:
+        aligned = _codes_aligned16(x_codes, codes)
+    rows, inner = _matrix_shape(x_fp.shape)
+    request = GemmRequest.from_matmul(
+        rows, module.out_features, inner, dtype=x_fp.dtype, bias_dtype=bias.dtype if bias is not None else None,
+        left_scale=x_scale_format, right_scale=weight_format, k128_format=_K128,
+        mode=getattr(module, "mode", _INT8_BACKWARD), transpose_right=True,
+        ptr_aligned16=aligned, lora_rank=first.lora_dim,
+    )
+    decision = decide_dispatch(profile, request)
+    return decision.allow_fused_lora
+
+
 def _project_prequantized(module, x_fp, x_codes, x_scales, x_scale_format, *, defer_down):
     chain = _bound_chain(module)
     if chain is None:
@@ -162,7 +204,9 @@ def _project_prequantized(module, x_fp, x_codes, x_scales, x_scale_format, *, de
         can_prequant_lora = isinstance(module, JetfireTritonLinear) or hasattr(
             module, "_jetfire_prequant_fused_lora_forward"
         )
-        if can_prequant_lora and not getattr(module, "_jetfire_rowwise", False) and first._can_fuse_epilogue_up(x_fp):
+        if (can_prequant_lora and not getattr(module, "_jetfire_rowwise", False)
+                and first._can_fuse_epilogue_up(x_fp)
+                and _allows_fused_lora(module, x_fp, x_codes, x_scale_format, first)):
             fused_first = first._prepare_fused_epilogue_inputs(x_fp)
 
     if fused_first is not None:

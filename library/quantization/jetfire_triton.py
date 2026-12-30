@@ -1,12 +1,14 @@
 """Experimental Jetfire INT8 linear layers with two first-order backward modes."""
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
-from functools import cache
-from itertools import count
+from functools import cache, lru_cache
+from itertools import count, cycle
 from math import prod
 from os import urandom
+from threading import local
 
 import torch
 from torch.autograd.function import once_differentiable
@@ -15,7 +17,13 @@ from library.runtime.block_swap_payload import BlockSwapManagedTensor
 
 from . import jetfire_block_int8 as reference
 from ._hybrid_spec import ceil_div
-from ._jetfire_cuda_ops import ensure_jetfire_cuda_loaded
+from ._jetfire_cuda_ops import _dispatch_profile, ensure_jetfire_cuda_loaded
+from .jetfire_adaptive_policy import (
+    DispatchDecision,
+    DispatchTelemetry,
+    GemmRequest,
+    decide_dispatch,
+)
 from .jetfire_block_int8 import _K128, BlockInt8Tensor, _matrix_shape, _tile_grid
 
 _BLOCK = 32
@@ -31,6 +39,66 @@ _SWAP_CODES = "_jetfire_codes_payload"
 _SWAP_SCALE_BITS = "_jetfire_scale_bits_payload"
 _SWAP_BIAS = "_jetfire_bias_payload"
 _SWAP_BUFFERS = {"codes": _SWAP_CODES, "scale_bits": _SWAP_SCALE_BITS, "bias": _SWAP_BIAS}
+
+
+class _DispatchCounters:
+    """Spread writers over bounded counters. Merge only when a snapshot is requested."""
+
+    def __init__(self):
+        self._shards = tuple(DispatchTelemetry() for _ in range(16))
+        self._next = cycle(self._shards)
+        self._thread = local()
+
+    def record(self, decision: DispatchDecision) -> None:
+        record = getattr(self._thread, "record", None)
+        if record is None:
+            self._thread.record = record = next(self._next).record
+        record(decision)
+
+    def summary(self) -> dict[str, object]:
+        hits, reasons = Counter(), Counter()
+        peak, rejects = 0.0, 0
+        for shard in self._shards:
+            snapshot = shard.summary()
+            hits.update(snapshot["tier_hits"])
+            reasons.update(snapshot["fallback_reasons"])
+            peak = max(peak, snapshot["max_pad_waste_ratio"])
+            rejects += snapshot["rejects"]
+        return {"tier_hits": dict(hits), "fallback_reasons": dict(reasons),
+                "max_pad_waste_ratio": peak, "rejects": rejects}
+
+
+_DISPATCH_TELEMETRY = _DispatchCounters()
+
+
+def get_jetfire_dispatch_telemetry() -> dict[str, object]:
+    """Return a detached, JSON-serializable snapshot of process-local dispatch counters."""
+    return _DISPATCH_TELEMETRY.summary()
+
+
+def _codes_aligned16(left_codes, right_codes) -> bool:
+    if torch.compiler.is_compiling():
+        return False
+    try:
+        left, right = left_codes.data_ptr(), right_codes.data_ptr()
+    except (AttributeError, RuntimeError):
+        return False
+    return bool(left and right and (left | right) % 16 == 0)
+
+
+@lru_cache(maxsize=256)
+def _gemm_dispatch(
+    profile, cooldown, rows, columns, inner, dtype, bias_dtype, left_scale, right_scale,
+    transpose_left, transpose_right, aligned, mode=_INT8_BACKWARD, lora_rank=0,
+):
+    """Cache only immutable metadata. Recheck alignment and loader state on every call."""
+    request = GemmRequest.from_matmul(
+        rows, columns, inner, dtype=dtype, bias_dtype=bias_dtype,
+        left_scale=left_scale, right_scale=right_scale, k128_format=_K128,
+        mode=mode, transpose_left=transpose_left, transpose_right=transpose_right,
+        ptr_aligned16=aligned, lora_rank=lora_rank,
+    )
+    return request, decide_dispatch(profile, request, native_in_cooldown=cooldown)
 
 
 class _RequiresCUDA(ValueError):
@@ -180,7 +248,10 @@ def triton_quantize_block_int8_2d(
     if rows and columns:
         if stochastic_rounding:
             launch_seed = (next(_STOCHASTIC_SEEDS) if seed is None else seed) & _UINT64_MASK
-        if not check_finite:
+        if check_finite:
+            # Unary quantization has no GEMM dimensions or padding budget.
+            _DISPATCH_TELEMETRY.record(DispatchDecision("triton_int8", "check_finite"))
+        else:
             ext = ensure_jetfire_cuda_loaded(device=tensor.device)
             if ext is not None:
                 if k128:
@@ -249,18 +320,27 @@ def triton_block_int8_matmul(
             return bias.to(dtype).expand(out_shape).clone()
         return torch.zeros(out_shape, dtype=dtype, device=device)
 
-    if not transpose_left:
-        ext = ensure_jetfire_cuda_loaded(device=left.codes.device)
-        if ext is not None:
-            out_code = 0 if dtype == torch.bfloat16 else (1 if dtype == torch.float16 else 2)
-            out = ext.jf_gemm(
-                left.codes, left.scales, right.codes, right.scales, bias,
-                rows, columns, inner,
-                left.scales.dtype == torch.uint8, right.scales.dtype == torch.uint8,
-                transpose_right, out_code,
-                k128=transpose_right and left.scale_format == right.scale_format == _K128,
-            )
-            return out if out.shape == out_shape else out.reshape(out_shape)
+    ext = None if transpose_left else ensure_jetfire_cuda_loaded(device=device)
+    profile, cooldown = _dispatch_profile(device, ext is not None)
+    request, decision = _gemm_dispatch(
+        profile, cooldown, rows, columns, inner, dtype, bias.dtype if bias is not None else None,
+        left.scale_format, right.scale_format, transpose_left, transpose_right,
+        ext is not None and _codes_aligned16(left.codes, right.codes),
+    )
+    _DISPATCH_TELEMETRY.record(decision)
+    if decision.tier == "reject":
+        raise ValueError(f"Jetfire GEMM rejected: {decision.reason}")
+    if decision.tier.startswith("native_"):
+        out = ext.jf_gemm(
+            left.codes, left.scales, right.codes, right.scales, bias,
+            rows, columns, inner,
+            left.scales.dtype == torch.uint8, right.scales.dtype == torch.uint8,
+            transpose_right, decision.native_out_code(request), k128=request.k128,
+        )
+        # The native host handles mixed bias and padding. Narrow the SM75 FP32 result once.
+        if "promote_output_bf16_to_fp32" in decision.warnings:
+            out = out.to(dtype)
+        return out if out.shape == out_shape else out.reshape(out_shape)
 
     _, gemm = _triton_kernels()
     left_codes = left.codes.T if transpose_left else left.codes

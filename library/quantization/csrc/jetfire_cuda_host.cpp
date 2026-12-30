@@ -14,8 +14,11 @@
 #include <map>
 #include <mutex>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
+
+#include "jetfire_transpose_cache.cuh"
 
 namespace {
 
@@ -494,6 +497,16 @@ static torch::Tensor sm75_pad_matrix(const torch::Tensor& src, int64_t rows, int
     return padded;
 }
 
+static jetfire::dx::Cache<kMaxDevs> g_dx_cache;
+
+static std::optional<unsigned long long> dx_stream_id(CUstream stream) {
+    CUstreamCaptureStatus capture;
+    unsigned long long id;
+    if (cuStreamIsCapturing(stream, &capture) != CUDA_SUCCESS || capture != CU_STREAM_CAPTURE_STATUS_NONE ||
+        cuStreamGetId(stream, &id) != CUDA_SUCCESS) return std::nullopt;
+    return id;
+}
+
 static torch::Tensor jf_gemm_internal(
     const torch::Tensor& left_codes,
     const torch::Tensor& left_scales,
@@ -563,7 +576,11 @@ static torch::Tensor jf_gemm_internal(
 
     // Contiguous views can still have an unaligned storage offset. Both the
     // transpose and cp.async kernels load packed codes in 16-byte vectors.
-    auto aligned_right = (uintptr_t(right_codes.data_ptr()) & 15u) ? right_codes.clone() : right_codes;
+    auto aligned_codes = [&] {
+        return (uintptr_t(right_codes.data_ptr()) & 15u) ? right_codes.clone() : right_codes;
+    };
+    // Defer a potentially large dX alignment copy until a cache miss.
+    auto aligned_right = (pad_sm75 || transpose_right) ? aligned_codes() : torch::Tensor{};
     torch::Tensor padded_a, padded_sa;
     if (pad_sm75) {
         // The last M tile slides inside Mp. N and K loads are unmasked.
@@ -592,25 +609,31 @@ static torch::Tensor jf_gemm_internal(
         rc_ptr = r_c_tmp.data_ptr<int8_t>();
         rs_ptr = r_s_tmp.data_ptr();
     } else {
-        int64_t R_pad = K_pad, C_pad = N_pad;
-        int64_t R_tiles = R_pad / 32, C_tiles = C_pad / 32;
-        // Keep the transpose alive until GEMM is queued. PyTorch then reuses the
-        // storage on this stream without aliasing other streams or captured graphs.
-        r_c_tmp = torch::empty({C_pad, R_pad}, right_codes.options());
-        r_s_tmp = torch::empty({C_tiles, R_tiles}, right_scales.options());
+        auto snapshot = [&] {
+            return jetfire::dx::make_key(dev, stream, dx_stream_id(stream), right_codes, right_scales,
+                                         N, K, right_e8m0, k128 ? 128 : 32);
+        };
+        // Keep both tensors alive until GEMM is queued, even on eviction.
+        std::tie(r_c_tmp, r_s_tmp) = g_dx_cache.get_or_create(dev, snapshot, [&] {
+            auto source = aligned_codes();
+            auto codes = torch::empty({N_pad, K_pad}, right_codes.options());
+            auto scales = torch::empty({N_pad / 32, K_pad / 32}, right_scales.options());
+            const int8_t* sq = source.data_ptr<int8_t>();
+            const void* ss = right_scales.data_ptr();
+            auto dq = codes.data_ptr<int8_t>();
+            auto ds_out = scales.data_ptr();
+            int rp = (int)K_pad, cp = (int)N_pad, rt = rp / 32, ct = cp / 32;
+            void* p_tr[] = { &sq, &ss, &dq, &ds_out, &rp, &cp, &rt, &ct };
+            CUresult res_tr = cuLaunchKernel(
+                checked_fn(ds, right_e8m0 ? FN_TR_U8 : FN_TR_F32),
+                (unsigned int)((N_pad + 63) / 64), (unsigned int)((K_pad + 63) / 64), 1,
+                256, 1, 1, 0, stream, p_tr, nullptr
+            );
+            TORCH_CHECK(res_tr == CUDA_SUCCESS, "jf_tr_64x64 launch failed: ", (int)res_tr);
+            return jetfire::dx::Transpose{std::move(codes), std::move(scales)};
+        });
         rc_ptr = r_c_tmp.data_ptr<int8_t>();
         rs_ptr = r_s_tmp.data_ptr();
-
-        const int8_t* sq = aligned_right.data_ptr<int8_t>();
-        const void* ss = right_scales.data_ptr();
-        int rp = (int)R_pad, cp = (int)C_pad, rt = (int)R_tiles, ct = (int)C_tiles;
-        void* p_tr[] = { &sq, &ss, &rc_ptr, &rs_ptr, &rp, &cp, &rt, &ct };
-        CUresult res_tr = cuLaunchKernel(
-            checked_fn(ds, right_e8m0 ? FN_TR_U8 : FN_TR_F32),
-            (unsigned int)((C_pad + 63) / 64), (unsigned int)((R_pad + 63) / 64), 1,
-            256, 1, 1, 0, stream, p_tr, nullptr
-        );
-        TORCH_CHECK(res_tr == CUDA_SUCCESS, "jf_tr_64x64 launch failed: ", (int)res_tr);
     }
 
     auto lc_c = pad_sm75 ? std::move(padded_a) :
@@ -1782,6 +1805,11 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("init_cubin", &init_cubin, "Initialize Jetfire CUDA cubin path");
+    m.def("jf_dx_transpose_cache_stats", [](int device) { return g_dx_cache.stats(device).as_dict(); },
+          py::arg("device") = -1, "dX transpose counters for a device or all devices (-1)");
+    m.def("jf_dx_transpose_cache_clear", [](int device) { g_dx_cache.clear(device); },
+          py::arg("device") = -1, "Release dX transposes and reset counters for a device or all devices (-1)");
+    m.attr("clear_dx_transpose_cache") = m.attr("jf_dx_transpose_cache_clear");
     m.def("jf_quantize", &jf_quantize, "Fast 128-bit warp-32 block INT8 quantizer");
     m.def("jf_quantize_k128", [](torch::Tensor x) {
         return jf_quantize_internal(x, true, false, 0ULL, true);
