@@ -199,7 +199,7 @@ def test_moss_nf4_without_bitsandbytes_cannot_fall_back_to_bf16(monkeypatch, tmp
     monkeypatch.setattr(type(encoder), "device", property(lambda self: DEVICE))
     model_cls = Mock()
     monkeypatch.setattr(encoder, "_resolve_model_cls", lambda cfg: model_cls)
-    with pytest.raises(RuntimeError, match="NF4 requires bitsandbytes"):
+    with pytest.raises(RuntimeError, match=r"NF4.*bitsandbytes"):
         encoder()
     model_cls.from_pretrained.assert_not_called()
 
