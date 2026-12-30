@@ -1,0 +1,79 @@
+# 海光 BW 环境搭建、软件栈锁定与分析工具
+
+> 状态：活跃维护（适用：海光 BW / `gfx936` / DTK 26.04 / Python 3.11.9）
+
+## 1. 远端持久化目录布局
+
+远端容器根文件系统 `/` 为 `overlay`（重启可能还原），`/root/private_data` 挂载在 `scnet.hx` 网络存储（持久化，重启不丢）。所有环境、源码、wheel、数据集与权重统一放在 `/root/private_data/dragon-dtk/`：
+
+| 路径 | 用途 |
+| --- | --- |
+| `/root/private_data/dragon-dtk/venv` | `--system-site-packages` 隔离虚拟环境（**不覆盖系统 `torch`**） |
+| `/root/private_data/dragon-dtk/wheels/` | 已归档的光合生态 `DAS1.8` 预编译 wheel |
+| `/root/private_data/dragon-dtk/constraints-dtk.txt` | pip 约束文件，防止依赖安装时被 PyPI 覆盖 |
+| `/root/private_data/dragon-dtk/repo/` | `codex/hygon-dcu-dtk` 同步工作区（本地 Git 主控 + 增量同步） |
+| `/root/private_data/dragon-dtk/datasets/` | `lforya_shiratama/`（91 对二次元 tag 图）与 `anima_s3_24/` 实验集 |
+| `/root/private_data/dragon-dtk/profiles/` | Kineto / Perfetto trace 输出目录 |
+| `/root/private_data/dragon-dtk/downloads/` | 下载脚本与日志（`download_anima_ms.log`、`download_moss_ms.log`） |
+
+## 2. 已锁定的黄金软件栈
+
+光合生态源 `https://download.sourcefind.cn:65024/directlink/4/*/DAS1.8/` 是本机 `dtk2604 + torch290 + cp311` **唯一精确匹配**的版本线（`DAS1.8.1+` 主要是 `cp310`，`DAS2.0` 是 `dtk2610 + cp312`）。
+
+| 包 | 锁定版本 | 来源与说明 |
+| --- | --- | --- |
+| `torch` | `2.9.0+das.opt1.dtk2604` | 系统预装（`USE_ROCM=ON`, `USE_CUDA=0`, `USE_CUDNN=OFF`, `USE_NCCL=1`, `hip=6.3.26093`） |
+| `torchvision` | `0.24.0+das.opt1.dtk2604.torch290` | 光合 `DAS1.8/vision` |
+| `flash-attn` | `2.8.3+das.opt1.dtk2604.torch290` | 光合 `DAS1.8/flash_attn`（模块 `__version__` 内部仍写 `2.6.1`；需 `einops` + `pytest`） |
+| `triton` | **`3.3.0+das.opt1.dtk2604.torch290`** | 光合 `DAS1.8/triton`（**严禁装 `3.5.1`**，见 [pitfalls.md](pitfalls.md)） |
+| `numpy` | **`1.26.4`**（约束 `numpy<2`） | DTK `torch 2.9.0` 按 NumPy 1.x ABI 编译 |
+| `diffusers` | `0.35.2` | 匹配预装 `transformers 4.57.6` + `huggingface-hub 0.36.0` + `safetensors 0.7.0` |
+| `accelerate` | `1.16.0` | 清华 PyPI |
+
+`constraints-dtk.txt` 内容：
+
+```text
+torch==2.9.0+das.opt1.dtk2604
+torchvision==0.24.0+das.opt1.dtk2604.torch290
+triton==3.3.0+das.opt1.dtk2604.torch290
+flash-attn==2.8.3+das.opt1.dtk2604.torch290
+numpy<2
+```
+
+### 缺失/不匹配包边界
+
+- `bitsandbytes`：光合源最新仅到 `DAS1.3/`（`0.42.0+das.opt1.dtk24043`），DTK 26.04 无官方包。
+- `xformers`：`DAS1.8/` 仅 `torch251`，无 `torch290` 版。
+- `aiter`：`DAS1.8.1/1.8.2` 为 `torch290` 但仅 `cp310`。
+- `sageattention`：光合源无对应目录。
+
+## 3. 下载源实测速度对比
+
+| 链路 | 实测速度 | 建议 |
+| --- | --- | --- |
+| 远端 → **ModelScope**（`modelscope.cn`） | **`54–79 MiB/s`** | **大模型权重首选**（Anima 5.1 GiB 约 70s，MOSS 25.36 GiB 约 6.8 min） |
+| 远端代理 → 清华 PyPI | `~1.9 MiB/s` | 纯 Python 依赖常规源 |
+| 远端代理 → `hf-mirror.com` | `~1.6 MiB/s`（易遇共享出口 429） | 仅用于 ModelScope 无镜像的小数据集 |
+| 远端代理 → `sourcefind.cn` | `~0.4–0.5 MiB/s`（本地直连 `~6.1 MiB/s`） | 大 wheel 若遇限速可考虑本地中转 |
+
+已落地权重路径：
+- Anima：`models/diffusion_models/anima-base-v1.0.safetensors`（3.89 GiB）、`models/text_encoders/qwen_3_06b_base.safetensors`（1.11 GiB）、`models/vae/qwen_image_vae.safetensors`（0.24 GiB）
+- MOSS-Image-Base：`models/moss_image/MOSS-Image-Base/`（25.36 GiB），并建软链 `MOSS-Image-DiT` / `MOSS-Image-TextEncoder-BF16` / `MOSS-Image-VAE` 对齐 `configs/methods/moss_image_lora.toml`
+
+## 4. 性能剖析工具对照（对标 NVIDIA `nsys` / `ncu`）
+
+| NVIDIA | DTK 26.04 实装工具 | 位置 | 用途 |
+| --- | --- | --- | --- |
+| `nsys` | **`hipprof`** | `/opt/dtk/bin/hipprof` | 全栈 API/HIP/HSA/RCCL/MPI/Stream 时间线，支持 `--hiptx-trace`、`--stats`、`--group-stream`；默认导出 `.pftrace`（Perfetto UI 可开），也支持 `0=json` / `1=html` |
+| `ncu` | **`rocprof` / `rocprofv2`**（+ `rocsys`） | `/opt/dtk/rocprofiler/bin/` | 硬件性能计数器（PMC）与 kernel 级采集（命令行导出 CSV/JSON，无 `ncu` 同级完整 GUI Roofline） |
+| PyTorch Kineto | **`torch.profiler`** | venv 内置 | 实测 `kineto_available=True`，`supported_activities=['CPU', 'CUDA']`，导出 Chrome/Perfetto JSON 最方便 |
+| `nvidia-smi` | **`hy-smi` / `rocm-smi`** | `/opt/hyhal/bin/hy-smi` | 实时显存、HCU 利用率、温度与功耗监控 |
+| 调试 / 带宽 | `hipgdb` / `rocm-bandwidth-test` | `/opt/dtk/bin/` | GPU 调试与 H2D/D2H/P2P 带宽测速 |
+
+常用 `hipprof` 命令示例：
+
+```bash
+hipprof --hip-trace --rccl-trace --group-stream --stats \
+  -o /tmp/anima_prof --output-type 2 \
+  /root/private_data/dragon-dtk/venv/bin/python train.py ...
+```
