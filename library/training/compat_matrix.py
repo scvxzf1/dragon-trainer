@@ -79,6 +79,7 @@ from library.training.compat.quant_checks import (
     _check_energy_eq,
     _check_family_base_compute,
     _check_fp8_compat,
+    _check_hip_quantization,
     _check_jetfire_compat,
     _check_qtip_checkpoint_compat,
     _inspect_qtip_weights_manifest,
@@ -108,8 +109,8 @@ def check_training_compat(  # guard-ok: preserve established validation ordering
 
     ``cuda_available`` / ``device_capability`` carry the caller's hardware
     context for the sm<80-only switches (``nf4_dir1`` / ``krea2_attn_fp16``).
-    Leaving them ``None`` means "no hardware context": the architecture rule is
-    skipped and the runtime ``set_*`` gate still fails closed.
+    Leaving them ``None`` skips the NVIDIA architecture check. HIP restrictions
+    follow the PyTorch backend even when no device context is supplied.
 
     ``selected_device_capabilities`` is the capability of every GPU the
     training subprocess will actually see (physical ``CUDA_VISIBLE_DEVICES``
@@ -645,6 +646,23 @@ def check_training_compat(  # guard-ok: preserve established validation ordering
     adaptive_precision = str(_get(config, "adaptive_precision", "off") or "off").strip().lower()
     convrot_active = base_compute in {"w8a16_convrot", "w8a8_convrot"}
     nf4_active = base_compute == "nf4"
+    attn_mode = str(_get(config, "attn_mode", "") or "").strip().lower()
+    from library.runtime.device_backend import is_rocm_backend
+
+    is_hip = is_rocm_backend()
+    if is_hip:
+        _check_hip_quantization(
+            out, config, canonical_family, base_compute,
+            block_swap_enabled=block_swap_enabled, transfer_dtype=block_swap_transfer_dtype,
+        )
+        if attn_mode in {"xformers", "sageattn", "sageattention", "flash4"}:
+            out.error("hip_attn_mode", "attn_mode",
+                      f"ROCm/HIP does not support attn_mode={attn_mode!r}. Use attn_mode=torch.")
+        if _bool_value(_get(config, "xformers")):
+            out.error("hip_xformers", "xformers", "Disable xformers on ROCm/HIP. Use attn_mode=torch.")
+        if family_spec.quantization.supports_v100_flash_stability and v100_flash_stability != "off":
+            out.error("hip_v100_flash_stability", "v100_flash_stability",
+                      "The V100 FlashAttention workaround is NVIDIA-only. Set v100_flash_stability=off on ROCm/HIP.")
     if base_compute in FP8_BASE_RECIPES:
         _check_fp8_compat(
             out, config, family_spec, base_compute,
@@ -692,7 +710,7 @@ def check_training_compat(  # guard-ok: preserve established validation ordering
     # 0.0084->0.0017 单调下降, LoRA grad 非零, DiT frozen 不变. 保留 warning:
     # NF4 block swap 主战场是 host RAM (master 5.66GB) 而非 GPU, 提醒用户关注
     # pinned master 内存预算.
-    if nf4_active and block_swap_enabled:
+    if nf4_active and block_swap_enabled and not is_hip:
         out.warning(
             "nf4_block_swap_host_ram",
             "base_compute",
@@ -739,7 +757,6 @@ def check_training_compat(  # guard-ok: preserve established validation ordering
     # dispatcher now hard-casts at the flash entry, so this is informational
     # rather than a hard block — still surface so operators know the combo is
     # on the known-risk path.
-    attn_mode = str(_get(config, "attn_mode", "") or "").strip().lower()
     convrot_scope = str(_get(config, "convrot_scope", "mlp") or "mlp").strip().lower()
     convrot_touches_attn = False
     if convrot_active:

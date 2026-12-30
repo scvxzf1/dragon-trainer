@@ -14,6 +14,8 @@ from torch import Tensor
 from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.utils.checkpoint import checkpoint as torch_checkpoint
 
+from library.runtime import device_backend
+
 _PP_SIMPLIFY = os.environ.get("KREA2_PP_SIMPLIFY", "0") == "1"
 
 logger = logging.getLogger(__name__)
@@ -83,21 +85,17 @@ def set_krea2_attn_fp16(
 ) -> None:
     """启用 Krea-2 attention 的 fp16 内层 + GQA 展开（sm<80 专用）。"""
     global _ATTN_FP16_ENABLED
-    if enabled and torch.cuda.is_available():
-        from library.runtime.device_backend import is_rocm_backend
-
-        if is_rocm_backend():
+    if enabled:
+        if device_backend.is_rocm_backend():
             raise ValueError(
                 "Krea-2 attention fp16 路径仅针对 NVIDIA sm<80 设计，不适用于 ROCm/HIP/DTK"
             )
-        if device is not None:
-            dev = torch.device(device) if not isinstance(device, torch.device) else device
-            major = torch.cuda.get_device_capability(dev)[0] if dev.type == "cuda" else 0
-        else:
-            major = torch.cuda.get_device_capability()[0]
-        if major >= 8:
+        if (
+            device_backend.get_device_backend(device) == "cuda"
+            and not device_backend.device_is_pre_ampere_cuda(device)
+        ):
             raise ValueError(
-                f"Krea-2 attention fp16 路径只对 sm<80 有收益；当前 sm_{major}0 "
+                f"Krea-2 attention fp16 路径只对 sm<80 有收益；当前 {device_backend.format_device_tag(device)} "
                 "有原生 bf16 内核，走默认路径即可"
             )
     _ATTN_FP16_ENABLED = bool(enabled)
@@ -165,7 +163,7 @@ def normalize_krea2_attention_mode(value: object) -> str:
         return "torch"
     if mode not in KREA2_ATTENTION_MODES:
         raise ValueError(
-            "Krea-2 attn_mode supports only 'torch' (cuDNN SDPA) and "
+            "Krea-2 attn_mode supports only 'torch' (PyTorch SDPA) and "
             f"'flash' (packed FlashAttention varlen); got {value!r}"
         )
     return mode
@@ -263,6 +261,15 @@ def run_krea2_attention(
     return _cudnn_attention(q, k, v, mask=mask, scale=scale, gqa=gqa)
 
 
+def _torch_sdpa(q, k, v, *, mask, scale, gqa):
+    from networks.attention_dispatch import sdpa_backend_context
+
+    with sdpa_backend_context("torch"):
+        return F.scaled_dot_product_attention(
+            q, k, v, attn_mask=mask, scale=scale, enable_gqa=gqa
+        )
+
+
 def _cudnn_attention(
     q: Tensor,
     k: Tensor,
@@ -272,22 +279,12 @@ def _cudnn_attention(
     scale: float | None,
     gqa: bool,
 ) -> Tensor:
+    # DTK exposes cuda tensors but supports neither cuDNN nor the sm<80 bridge.
+    if device_backend.is_rocm_backend():
+        output = _torch_sdpa(q, k, v, mask=mask, scale=scale, gqa=gqa)
+        return rearrange(output, "B H L D -> B L (H D)")
     if _ATTN_FP16_ENABLED and q.dtype == torch.bfloat16:
         return _fp16_attention(q, k, v, mask=mask, scale=scale, gqa=gqa)
-    from library.runtime.device_backend import is_rocm_backend
-
-    if is_rocm_backend():
-        # ROCm/DTK builds do not ship cuDNN attention even when cudnn_sdp_enabled()
-        # reports True; go straight to the portable SDPA backend.
-        _warn_sdpa_fallback_once(
-            "HIP/DTK skip CUDNN_ATTENTION -> EFFICIENT/MATH",
-            RuntimeError("cuDNN attention is unavailable on ROCm/HIP"),
-        )
-        with sdpa_kernel([SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH]):
-            output = F.scaled_dot_product_attention(
-                q, k, v, attn_mask=mask, scale=scale, enable_gqa=gqa
-            )
-        return rearrange(output, "B H L D -> B L (H D)")
     try:
         with sdpa_kernel(SDPBackend.CUDNN_ATTENTION):
             output = F.scaled_dot_product_attention(
@@ -428,9 +425,7 @@ def _cudnn_attention(
             if _is_oom(fallback_exc):
                 raise
             _warn_sdpa_fallback_once("EFFICIENT/MATH -> default SDPA", fallback_exc)
-            output = F.scaled_dot_product_attention(
-                q, k, v, attn_mask=mask, scale=scale, enable_gqa=gqa
-            )
+            output = _torch_sdpa(q, k, v, mask=mask, scale=scale, gqa=gqa)
     return rearrange(output, "B H L D -> B L (H D)")
 
 

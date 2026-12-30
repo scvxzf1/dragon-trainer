@@ -9,6 +9,7 @@ from library.models.pipeline_parallel import (
     PipelinePlan,
     build_pipeline_block_stage,
 )
+from library.runtime import device_backend
 
 
 class ZImageBlockStage(BorrowedBlockStage):
@@ -38,6 +39,9 @@ class ZImageBlockStage(BorrowedBlockStage):
         adaln_noisy: Tensor | None = None,
         adaln_clean: Tensor | None = None,
     ) -> Tensor:
+        # Keep CPU topology probes available. Training remains gated by training.pp.gate.
+        if hidden.device.type in {"cuda", "hip"} and device_backend.is_rocm_backend():
+            raise RuntimeError("Z-Image pipeline parallel execution is unsupported on HIP/DTK")
         for block in self.blocks:
             hidden = block(
                 hidden,

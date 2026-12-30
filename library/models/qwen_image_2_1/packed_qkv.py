@@ -10,7 +10,9 @@ from torch.nn import functional as F
 
 from library.models.qwen_image_2_1.attention_backend import (
     QwenImage21FlashAttnProcessor,
+    _dispatch_native_attention,
 )
+from library.runtime.device_backend import is_rocm_backend
 from networks.lora_modules.base import BaseLoRAModule
 
 
@@ -66,7 +68,10 @@ def prepare_projected_qkv(
     key = key.unflatten(-1, (attn.heads, -1))
     value = value.unflatten(-1, (attn.heads, -1))
     fused = None
-    if rotary_emb is not None and not torch.compiler.is_compiling() and not getattr(attn, "_disable_eager_fusion", False):
+    if (
+        rotary_emb is not None and not torch.compiler.is_compiling()
+        and not is_rocm_backend() and not getattr(attn, "_disable_eager_fusion", False)
+    ):
         from .eager_fusion import try_fused_qk_rope
 
         fused = try_fused_qk_rope(attn, query, key, value, rotary_emb)
@@ -89,7 +94,7 @@ def prepare_projected_qkv(
 
 
 class PackedQwenImage21AttnProcessor:
-    """Native Diffusers attention dispatch with a packed projection source."""
+    """Native Diffusers dispatch for packed or split projections."""
 
     _parallel_config = None
     _attention_backend = None
@@ -113,7 +118,8 @@ class PackedQwenImage21AttnProcessor:
         from diffusers.models.attention_dispatch import dispatch_attention_fn
 
         if segments is None:
-            hidden_states = dispatch_attention_fn(
+            hidden_states = _dispatch_native_attention(
+                dispatch_attention_fn,
                 query, key, value, attn_mask=attention_mask, dropout_p=0.0,
                 backend=self._attention_backend, parallel_config=self._parallel_config,
             )
@@ -131,11 +137,13 @@ class PackedQwenImage21AttnProcessor:
                 if key_valid is not None:
                     valid = key_valid[:, None, None, :end]
                     seg_mask = valid if seg_mask is None else seg_mask & valid
-                outputs.append(dispatch_attention_fn(
+                outputs.append(_dispatch_native_attention(
+                    dispatch_attention_fn,
                     query[:, start:end], key[:, :end], value[:, :end], attn_mask=seg_mask,
                     dropout_p=0.0, backend=None, parallel_config=self._parallel_config,
                 ))
-            outputs.append(dispatch_attention_fn(
+            outputs.append(_dispatch_native_attention(
+                dispatch_attention_fn,
                 query[:, prefix_len:], key, value,
                 attn_mask=None if key_valid is None else key_valid[:, None, None, :],
                 dropout_p=0.0, backend=None, parallel_config=self._parallel_config,
@@ -147,13 +155,17 @@ class PackedQwenImage21AttnProcessor:
 
 def _validate_attention(attn: nn.Module, loras: Sequence[BaseLoRAModule], *, freeze: bool):
     from diffusers.models.transformers.transformer_qwenimage21 import (
-        QwenImage21Attention, QwenImage21AttnProcessor,
+        QwenImage21Attention, QwenImage21AttnProcessor, _qwenimage21_prepare_qkv,
     )
 
     if type(attn) is not QwenImage21Attention or "packed_qkv" in attn._modules:
         raise TypeError("expected an unpacked QwenImage21Attention")
     processor = attn.processor
-    if type(processor) not in (QwenImage21AttnProcessor, QwenImage21FlashAttnProcessor):
+    native_split = (
+        type(processor) is PackedQwenImage21AttnProcessor
+        and processor._prepare_qkv is _qwenimage21_prepare_qkv
+    )
+    if not native_split and type(processor) not in (QwenImage21AttnProcessor, QwenImage21FlashAttnProcessor):
         raise TypeError("packed QKV requires the native or Qwen Flash processor")
     if any(getattr(attn, name) for name in ("_forward_pre_hooks", "_forward_hooks")):
         raise RuntimeError("cannot replace attention with hooks")
@@ -230,6 +242,8 @@ def install_qwen_image_2_1_packed_qkv(
                 )
             else:
                 new_processor = PackedQwenImage21AttnProcessor()
+            if is_rocm_backend():
+                new_processor._parallel_config = processor._parallel_config
             installed.append((attn, source, group, processor, tuple(lora.org_forward for lora in group)))
             # The old Parameters retain their identity for rollback, but no longer
             # retain three extra base-weight storages after this block commits.

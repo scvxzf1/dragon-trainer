@@ -20,6 +20,7 @@ from safetensors.torch import load_file
 from library.env import resolve_under_home
 from library.log import setup_logging
 from library.models.krea2_raw.dit import SingleMMDiTConfig, SingleStreamDiT
+from library.models.krea2_raw.native_precision import _reject_hip_fp8
 from library.models.component_loader_utils import (
     is_quant_aux_key,
     validate_loaded_state_dict,
@@ -56,11 +57,13 @@ def load_krea2_dit(
     Returns:
         SingleStreamDiT 模型（权重已加载，可选 NF4 量化）。
     """
+    _reject_hip_fp8(dtype, source="DiT target dtype")
     if config is None:
         config = SingleMMDiTConfig.krea2_raw()
 
     from library.models.krea2_raw.quantize import (
         NF4_FORMAT_VERSION,
+        _require_bitsandbytes,
         inspect_nf4_checkpoint,
     )
 
@@ -76,13 +79,14 @@ def load_krea2_dit(
 
     is_st_file = os.path.isfile(dit_path) and os.path.splitext(dit_path)[1].lower() not in {".pt", ".pth", ".bin", ".ckpt"}
     if is_st_file and inspect_mixed_nf4(dit_path, family="krea2_raw") is not None:
-        from library.quantization.mixed_nf4 import load_mixed_nf4_into
-
         if nf4 or resolved_nf4_path:
             raise ValueError("Mixed NF4 cannot be combined with online NF4 or nf4_path")
         mixed_dtype = torch.bfloat16 if dtype is None else dtype
         if mixed_dtype != torch.bfloat16:
             raise ValueError("Mixed NF4 requires BF16 compute")
+        _require_bitsandbytes()
+        from library.quantization.mixed_nf4 import load_mixed_nf4_into
+
         with torch.device("meta"):
             model = SingleStreamDiT(config)
         load_mixed_nf4_into(model, dit_path, family="krea2_raw",
@@ -137,15 +141,13 @@ def load_krea2_dit(
 
     # NF4 量化要求 bf16 输入权重 (Params4bit 喂 bf16). 与 ConvRot 不同, NF4
     # 不接受 fp16 compute_dtype 训练路径, 这里强制对齐.
-    if (
-        (nf4 or self_contained_path or resolved_nf4_path)
-        and dtype is not None
-        and dtype != torch.bfloat16
-    ):
-        raise ValueError(
-            f"NF4 量化要求 dtype=bfloat16, got dtype={dtype}. "
-            f"NF4 compute_dtype 固定 bf16 (见 quantize.py COMPUTE_DTYPE)."
-        )
+    if nf4 or self_contained_path or resolved_nf4_path:
+        if dtype is not None and dtype != torch.bfloat16:
+            raise ValueError(
+                f"NF4 量化要求 dtype=bfloat16, got dtype={dtype}. "
+                f"NF4 compute_dtype 固定 bf16 (见 quantize.py COMPUTE_DTYPE)."
+            )
+        _require_bitsandbytes()
 
     # init_empty_weights 避免 __init__ 期间实例化全部权重，节省加载峰值内存。
     # 与 anima load_anima_model 同构（见 library/anima/weights.py:177）。
@@ -183,6 +185,7 @@ def load_krea2_dit(
     raw_sd = load_state_dict_from_path(dit_path, component="transformer", device="cpu")
     state_dict = {}
     for k, v in raw_sd.items():
+        _reject_hip_fp8(getattr(v, "dtype", None), source=f"DiT tensor {k!r}")
         for prefix in ("model.diffusion_model.", "transformer."):
             if k.startswith(prefix):
                 k = k[len(prefix):]

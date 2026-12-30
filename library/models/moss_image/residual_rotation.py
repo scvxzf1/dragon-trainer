@@ -95,7 +95,7 @@ def _fwht_last_dim(tensor: torch.Tensor, size: int) -> torch.Tensor:
 
 def _build_params(dim: int, device: torch.device, compute_dtype: torch.dtype) -> _RotationParams:
     groups, block = _factorize_dim(dim)
-    positions = torch.arange(dim, dtype=torch.long)
+    positions = torch.arange(dim, dtype=torch.long, device="cpu")
     if groups == 1:
         perm = positions
     else:
@@ -107,7 +107,7 @@ def _build_params(dim: int, device: torch.device, compute_dtype: torch.dtype) ->
 
     generator = torch.Generator(device="cpu")
     generator.manual_seed(0x4D4F5353)
-    signs = torch.where(torch.rand(dim, generator=generator) > 0.5, 1.0, -1.0)
+    signs = torch.where(torch.rand(dim, generator=generator, device="cpu") > 0.5, 1.0, -1.0)
 
     q3: torch.Tensor | None = None
     if groups == 3:
@@ -142,6 +142,12 @@ def _get_params(dim: int, device: torch.device, compute_dtype: torch.dtype) -> _
     return params
 
 
+def _apply_q3(q3: torch.Tensor, h: torch.Tensor) -> torch.Tensor:
+    # 保持 Q3 与 Hadamard 使用相同计算精度，避免 autocast 将 einsum 降为 BF16。
+    with torch.autocast(device_type=h.device.type, enabled=False):
+        return torch.einsum("ij,...jk->...ik", q3, h)
+
+
 def apply_residual_rotation(
     x: torch.Tensor,
     *,
@@ -170,11 +176,11 @@ def apply_residual_rotation(
         h = (h[..., params.perm] * params.signs).reshape(*shape[:-1], params.groups, params.block)
         h = _fwht_last_dim(h, params.block)
         if params.q3 is not None:
-            h = torch.einsum("ij,...jk->...ik", params.q3, h)
+            h = _apply_q3(params.q3, h)
     else:
         h = h.reshape(*shape[:-1], params.groups, params.block)
         if params.q3 is not None:
-            h = torch.einsum("ji,...jk->...ik", params.q3, h)
+            h = _apply_q3(params.q3.T, h)
         h = _fwht_last_dim(h, params.block)
         h = h.reshape(*shape) * params.signs
         h = h[..., params.inv_perm]

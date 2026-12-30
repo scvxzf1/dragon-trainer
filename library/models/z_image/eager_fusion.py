@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import weakref
+from contextlib import nullcontext
 from types import MethodType
 
 import torch
@@ -17,7 +18,7 @@ from diffusers.models.transformers.transformer_z_image import (
 from torch import nn
 from torch.nn import functional as F
 
-from library import ops
+from library.runtime.device_backend import is_rocm_backend
 
 
 def _has_block_swap(model) -> bool:
@@ -41,6 +42,8 @@ def _packed_projection(linears, model_ref=None):
     No cached module may pin a CUDA allocation across swap or preview offload.
     Reuse a packed allocation only while all projections still own its slices.
     """
+    from library import ops
+
     model = model_ref() if model_ref is not None else None
     if _has_block_swap(model):
         return None
@@ -77,6 +80,8 @@ def _packed_projection(linears, model_ref=None):
 
 
 def _feed_forward(self, x):
+    from library import ops
+
     projections = (self.w1, self.w3)
     packed = _packed_projection(projections, self._z_model_ref) if self._z_pack else None
     if packed is None:
@@ -117,10 +122,11 @@ class _EagerProcessor(ZSingleStreamAttnProcessor):
     def __call__(self, attn, hidden_states, encoder_hidden_states=None, attention_mask=None, freqs_cis=None):
         projections = (attn.to_q, attn.to_k, attn.to_v)
         packed = _packed_projection(projections, self._z_model_ref) if self.pack else None
+        hip_native = is_rocm_backend() and self._attention_backend in (None, AttentionBackendName.NATIVE)
         # Diffusers supplies None for equal lengths. Avoid varlen's per-row
         # CUDA length reads and K/V concatenations without changing global state.
         dense_flash = (
-            self._attention_backend == AttentionBackendName.FLASH_VARLEN
+            not hip_native and self._attention_backend == AttentionBackendName.FLASH_VARLEN
             and attention_mask is None and self._parallel_config is None
         )
         if packed is not None:
@@ -129,7 +135,7 @@ class _EagerProcessor(ZSingleStreamAttnProcessor):
             from library.quantization.jetfire_fused_wiring import project_shared_input
 
             outputs = project_shared_input(projections, hidden_states)
-        elif not dense_flash and (not self.rope or freqs_cis is None):
+        elif not hip_native and not dense_flash and (not self.rope or freqs_cis is None):
             return super().__call__(attn, hidden_states, encoder_hidden_states, attention_mask, freqs_cis)
         else:
             outputs = tuple(layer(hidden_states) for layer in projections)
@@ -139,6 +145,8 @@ class _EagerProcessor(ZSingleStreamAttnProcessor):
                                   or norm._backward_hooks or norm._backward_pre_hooks)
             for norm in (attn.norm_q, attn.norm_k)
         ):
+            from library import ops
+
             query, key = ops.fused_qknorm_rope_cos_sin(
                 query, key, freqs_cis.real, freqs_cis.imag,
                 q_weight=getattr(attn.norm_q, "weight", None),
@@ -156,12 +164,20 @@ class _EagerProcessor(ZSingleStreamAttnProcessor):
                     key = apply_rotary_emb(key, freqs_cis, use_real=False)
         if attention_mask is not None and attention_mask.ndim == 2:
             attention_mask = attention_mask[:, None, None, :]
-        attended = dispatch_attention_fn(
-            query, key.to(query.dtype), value, attn_mask=attention_mask,
-            dropout_p=0.0, is_causal=False,
-            backend=AttentionBackendName.FLASH if dense_flash else self._attention_backend,
-            parallel_config=self._parallel_config,
-        )
+        backend = AttentionBackendName.FLASH if dense_flash else self._attention_backend
+        context = nullcontext()
+        if hip_native:
+            from networks.attention_dispatch import sdpa_backend_context
+
+            # None would inherit Diffusers' global backend, bypassing the SDPA guard.
+            backend = AttentionBackendName.NATIVE
+            context = sdpa_backend_context("torch")
+        with context:
+            attended = dispatch_attention_fn(
+                query, key.to(query.dtype), value, attn_mask=attention_mask,
+                dropout_p=0.0, is_causal=False, backend=backend,
+                parallel_config=self._parallel_config,
+            )
         output = attn.to_out[0](attended.flatten(2, 3).to(query.dtype))
         return attn.to_out[1](output) if len(attn.to_out) > 1 else output
 
@@ -176,6 +192,14 @@ def _install_processor(attention):
     return attention.processor
 
 
+def install_z_image_hip_sdpa(attention):
+    """Use the same guarded dispatch for plain and fused Z-Image attention."""
+    processor = _install_processor(attention)
+    if not isinstance(processor, _EagerProcessor):
+        raise RuntimeError("Z-Image HIP SDPA cannot guard a custom attention processor")
+    processor._attention_backend = AttentionBackendName.NATIVE
+
+
 def install_z_image_flash_processors(dit):
     for block in dit.modules():
         if isinstance(block, ZImageTransformerBlock):
@@ -183,10 +207,14 @@ def install_z_image_flash_processors(dit):
 
 
 def _modulate(hidden, norm, scale):
+    from library import ops
+
     return ops.fused_rmsnorm_mod(hidden, norm.weight, scale, shift=None, eps=norm.eps, scale_offset=1.0)
 
 
 def _residual(hidden, output, norm, gate):
+    from library import ops
+
     return ops.fused_residual_gate_rmsnorm(hidden, output, norm.weight, gate, eps=norm.eps, tanh_gate=True)
 
 
@@ -208,6 +236,8 @@ def _block_forward(
 
 def install_z_image_eager_fusion(dit, *, pack_linears: bool | None = None) -> int:
     """Install once per block, returning the number of newly patched blocks."""
+    from library import ops
+
     norm, act, rope = ops.norm_fusion_enabled(), ops.act_fusion_enabled(), ops.rope_fusion_enabled()
     pack = ops.pack_fusion_enabled() if pack_linears is None else pack_linears
     if pack_linears is None and _has_block_swap(dit):
@@ -238,7 +268,7 @@ def install_z_image_eager_fusion(dit, *, pack_linears: bool | None = None) -> in
                 changed = True
             ffn._z_act = act
             ffn._z_pack = pack and not any(_is_jetfire_module(layer) for layer in (ffn, ffn.w1, ffn.w3, ffn.w2))
-        if rope or pack:
+        if rope or pack or is_rocm_backend():
             previous = block.attention.processor
             processor = _install_processor(block.attention)
             if processor is not previous:
