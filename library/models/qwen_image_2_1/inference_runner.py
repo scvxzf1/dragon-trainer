@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
-import gc
+from contextlib import closing, contextmanager
 import logging
 import os
+import sys
 from pathlib import Path
 from typing import Any, Optional, Tuple
 
@@ -19,8 +19,16 @@ from library.models.qwen_image_2_1.attention_backend import (
     normalize_qwen_image_2_1_attention_mode,
     prepare_qwen_image_2_1_attention,
 )
-from library.models.qwen_image_2_1.inference_text_encoder import encode_with_text_encoder
+from library.models.qwen_image_2_1.inference_text_encoder import (
+    _release_encoding_stage,
+    encode_with_text_encoder,
+)
 from library.models.qwen_image_2_1.preview_decode import decode_latent
+from library.models.qwen_image_2_1.preview_memory import (
+    empty_qwen_cache,
+    is_hip_device,
+    qwen_sdpa_context,
+)
 from library.models.qwen_image_2_1.sampling import generate_preview
 from library.models.qwen_image_2_1.strategy import (
     QwenImage21TextEncodingStrategy,
@@ -35,6 +43,14 @@ from library.ops.fusion_config import dit_triton_fusion_mode
 from library.runtime.device import clean_memory_on_device
 
 logger = logging.getLogger(__name__)
+
+
+def _clean_inference_memory(device: torch.device) -> None:
+    # FamilyInferenceRunner already moved modules to CPU and ran gc.collect().
+    if is_hip_device(device):
+        empty_qwen_cache(device)
+    else:
+        clean_memory_on_device(device)
 
 
 class QwenImage21InferenceRunner:
@@ -63,17 +79,15 @@ class QwenImage21InferenceRunner:
         runtime = FamilyInferenceRunner(
             self.family,
             device,
-            cleanup=clean_memory_on_device,
+            cleanup=_clean_inference_memory,
         )
-        positive, negative, reference = runtime.run_stage(
-            "conditions",
-            lambda: None,
-            lambda _: prepare_qwen_image_2_1_conditions(
-                args,
-                device,
-                runtime_dtype,
-            ),
-        )
+        # Edit also encodes the reference VAE inside the conditions stage.
+        with qwen_sdpa_context(device):
+            positive, negative, reference = runtime.run_stage(
+                "conditions",
+                lambda: None,
+                lambda _: prepare_qwen_image_2_1_conditions(args, device, runtime_dtype),
+            )
         return runtime.run_stage(
             "dit",
             lambda: load_qwen_image_2_1_dit_for_inference(
@@ -132,8 +146,7 @@ class QwenImage21InferenceRunner:
                 yield encoder
         finally:
             del encoder
-            gc.collect()
-            clean_memory_on_device(gen_settings.device)
+            _release_encoding_stage(gen_settings.device, sys.exception())
 
     def encode_batch_condition(self, encoder, args, gen_settings):
         task = str(getattr(args, "qwen_image_2_1_task", None) or "t2i").lower()
@@ -196,7 +209,8 @@ class QwenImage21InferenceRunner:
             if references is None:
                 images = _freeze_references(args)
                 try:
-                    references = _prepare_reference_latents(args, images, gen_settings.device)
+                    with qwen_sdpa_context(gen_settings.device):
+                        references = _prepare_reference_latents(args, images, gen_settings.device)
                 finally:
                     for image in images:
                         image.close()
@@ -208,6 +222,9 @@ class QwenImage21InferenceRunner:
         return encoded
 
     def load_batch_dit(self, args, gen_settings):
+        # Shared batch stages own release. Drain reference VAE work before DiT.
+        if is_hip_device(gen_settings.device):
+            empty_qwen_cache(gen_settings.device)
         return load_qwen_image_2_1_dit_for_inference(
             args,
             gen_settings.device,
@@ -230,6 +247,8 @@ class QwenImage21InferenceRunner:
         )
 
     def load_batch_vae(self, args, gen_settings):
+        if is_hip_device(gen_settings.device):
+            empty_qwen_cache(gen_settings.device)
         return load_qwen_image_2_1_vae(
             args.vae,
             dtype=gen_settings.runtime_dtype,
@@ -237,14 +256,16 @@ class QwenImage21InferenceRunner:
         )
 
     def decode_batch_item(self, vae, args, latent, gen_settings):
-        image = decode_latent(vae, latent.to(device=gen_settings.device))
-        save_pil_image(
-            args,
-            image,
-            seed=int(args.seed),
-            png_info_factory=_build_png_info,
-            prefix=get_time_flag(),
-        )
+        with torch.inference_mode(), qwen_sdpa_context(gen_settings.device):
+            image = decode_latent(vae, latent)
+        with closing(image):
+            save_pil_image(
+                args,
+                image,
+                seed=int(args.seed),
+                png_info_factory=_build_png_info,
+                prefix=get_time_flag(),
+            )
 
 
 _UNSUPPORTED_ANIMA_OPTIONS = {
@@ -383,8 +404,9 @@ def load_qwen_image_2_1_dit_for_inference(
     dit = load_qwen_image_2_1_transformer(args.dit, dtype=dtype, device=device)
     from library.quantization.qtip_inference import log_qtip_inference_summary
 
-    log_qtip_inference_summary(dit, family="qwen_image_2_1")
+    network = None
     try:
+        log_qtip_inference_summary(dit, family="qwen_image_2_1")
         prepare_qwen_image_2_1_attention(dit, mode, dtype=dtype, device=device)
         dit.eval().requires_grad_(False)
         network = _load_plain_lora(args, dit, device, dtype)
@@ -399,10 +421,11 @@ def load_qwen_image_2_1_dit_for_inference(
                 "qwen_image_2_1", installed=installed, logger_instance=logger
             )
         return dit, network
-    except BaseException:
-        del dit
-        gc.collect()
-        clean_memory_on_device(device)
+    except BaseException as error:
+        # A failed LoRA/fusion setup never hands its modules to run_stage.
+        runtime = FamilyInferenceRunner("qwen_image_2_1", device, cleanup=_clean_inference_memory)
+        runtime.release((dit, network), error=error)
+        del dit, network
         raise
 
 
@@ -433,16 +456,17 @@ def generate_qwen_image_2_1(
         "Qwen Image 2.1 sampling: steps=%s cfg=%s latent=(%s,%s)",
         prompt["sample_steps"], prompt["guidance_scale"], height // 16, width // 16,
     )
-    return generate_preview(
-        dit,
-        prompt,
-        positive,
-        negative,
-        reference,
-        device=device,
-        dtype=runtime_dtype,
-        seed=int(seed),
-    )
+    with qwen_sdpa_context(device):
+        return generate_preview(
+            dit,
+            prompt,
+            positive,
+            negative,
+            reference,
+            device=device,
+            dtype=runtime_dtype,
+            seed=int(seed),
+        )
 
 
 def save_qwen_image_2_1_output(
@@ -472,19 +496,20 @@ def save_qwen_image_2_1_output(
     runtime = FamilyInferenceRunner(
         "qwen_image_2_1",
         device,
-        cleanup=clean_memory_on_device,
+        cleanup=_clean_inference_memory,
     )
 
     def save_decoded_image(vae):
-        with torch.inference_mode():
+        with torch.inference_mode(), qwen_sdpa_context(device):
             image = decode_latent(vae, latent)
-        os.makedirs(args.save_path, exist_ok=True)
-        stem = f"{get_time_flag()}_{args.seed}"
-        if original_base_name is not None:
-            stem += f"_{Path(original_base_name).name}"
-        path = Path(args.save_path) / f"{stem}.png"
-        image.save(path, pnginfo=_build_png_info(args, args.seed, stem))
-        logger.info("Qwen Image 2.1 image saved to: %s", path)
+        with closing(image):
+            os.makedirs(args.save_path, exist_ok=True)
+            stem = f"{get_time_flag()}_{args.seed}"
+            if original_base_name is not None:
+                stem += f"_{Path(original_base_name).name}"
+            path = Path(args.save_path) / f"{stem}.png"
+            image.save(path, pnginfo=_build_png_info(args, args.seed, stem))
+            logger.info("Qwen Image 2.1 image saved to: %s", path)
 
     runtime.run_stage(
         "vae",
