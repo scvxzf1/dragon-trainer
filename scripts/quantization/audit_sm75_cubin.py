@@ -26,14 +26,20 @@ OPS = (
     "LDG.E.128",
     "STS.128",
     "STG.E.64",
+    "STG.E.128",
     "LDSM",
     "I2FP",
     "I2F",
+    "FADD",
     "FFMA",
+    "MOV",
+    "BAR.SYNC",
     "LDL",
     "STL",
     "BRA",
 )
+K32_OPS = ("IMMA.8816", "I2F", "I2FP", "FADD", "FFMA", "MOV", "IMAD.MOV", "BAR.SYNC")
+OPCODE = re.compile(r"/\*[0-9a-fA-F]+\*/\s+(?:@!?\w+\s+)?([\w.]+)")
 
 
 @dataclass(frozen=True)
@@ -41,17 +47,21 @@ class Launch:
     bn: int = 128
     bk: int = 64
     threads: int = 256
+    stages: int = 2
+    magic_bias_mode: int = 0
+    coalesced: bool = False
+    lora: bool = False
 
     @property
     def dynamic_smem(self) -> int:
-        return 2 * (128 + self.bn) * self.bk
+        return self.stages * (128 + self.bn) * self.bk
 
 
 BASELINES = {
     "jf_sm75_e8_bf16": Launch(),
     "jf_sm75_fp_bf16": Launch(),
     "jf_sm75_e8_fp16": Launch(),
-    "jf_sm75_e8_fp16_lora": Launch(),
+    "jf_sm75_e8_fp16_lora": Launch(lora=True),
     "jf_sm75_e8_bf16_tail": Launch(bn=64),
     "jf_sm75_e8_fp16_tail": Launch(bn=64),
     # Wave 2 FnId 8..15, in dispatch order.
@@ -61,6 +71,18 @@ BASELINES = {
         for scales in ("e8_e8", "fp_e8", "e8_fp", "fp_fp")
     },
 }
+WAVE4 = {
+    "jf_sm75_candidate_e": Launch(bk=32),
+    "jf_sm75_candidate_f": Launch(bk=32, stages=3),
+    "jf_sm75_candidate_g": Launch(bk=32, coalesced=True),
+    "jf_sm75_candidate_h": Launch(bk=32, coalesced=True),
+    "jf_sm75_candidate_i": Launch(bk=32, coalesced=True, lora=True),
+    "jf_sm75_candidate_j": Launch(bk=32, magic_bias_mode=1),
+    "jf_sm75_candidate_k": Launch(bk=32, magic_bias_mode=2),
+    "jf_sm75_candidate_m": Launch(bk=32, magic_bias_mode=1, coalesced=True),
+    "jf_sm75_candidate_n": Launch(bk=32, magic_bias_mode=2, coalesced=True, lora=True),
+    "jf_sm75_candidate_o": Launch(bk=32, stages=3, magic_bias_mode=2),
+}
 LAUNCHES = {
     **BASELINES,
     "jf_sm75_candidate_a": Launch(),
@@ -69,6 +91,7 @@ LAUNCHES = {
     "jf_sm75_candidate_b": Launch(bn=64, threads=128),
     "jf_sm75_candidate_c": Launch(bk=32),
     "jf_sm75_candidate_d": Launch(),
+    **WAVE4,
 }
 
 
@@ -149,23 +172,56 @@ def parse_ptxas(log: str) -> dict:
     return {name: result[name] for name in LAUNCHES}
 
 
+def count_ops(opcodes: list[str], ops: tuple[str, ...]) -> dict[str, int]:
+    instructions = Counter(opcodes)
+    return {
+        op: sum(
+            n
+            for inst, n in instructions.items()
+            if inst == op or inst.startswith(op + ".")
+        )
+        for op in ops
+    }
+
+
+def wave4_loop(name: str, section: str) -> dict[str, int]:
+    # Use the back edge enclosing the first IMMA to exclude address I2F.RP,
+    # the LoRA rank loop and the epilogue from the K32 counts.
+    first = section.find("IMMA.8816")
+    for branch in re.finditer(r"\bBRA(?:\.\w+)*\s+`?\(([\w.$]+)\)", section):
+        start = section.find("\n" + branch[1] + ":")
+        if 0 <= start < first < branch.start():
+            body = section[start : branch.start()]
+            break
+    else:
+        raise ValueError(f"Cannot locate K32 loop in {name}")
+    opcodes = OPCODE.findall(body)
+    counts = count_ops(opcodes, K32_OPS)
+    # ptxas can materialize the same seed via MOV or IMAD.MOV.U32.
+    counts["magic_loads"] = len(re.findall(r"\b0x4b400000\b", body, re.IGNORECASE))
+    lead = 0
+    for opcode in opcodes:
+        op = opcode.partition(".")[0]
+        if op == "IMMA":
+            lead += 1
+        elif lead and op in ("I2F", "I2FP", "FADD", "FFMA"):
+            break
+    counts["imma_before_conversion"] = lead
+    return counts
+
+
 def parse_sass(sass: str) -> dict:
     sections = re.split(r"(?m)^\s*\.section\s+\.text\.([^,\s]+)", sass)
     counts = {}
     for name, section in zip(sections[1::2], sections[2::2]):
-        instructions = Counter(
-            re.findall(r"/\*[0-9a-fA-F]+\*/\s+(?:@!?\w+\s+)?([\w.]+)", section)
-        )
-        if not instructions or name in counts:
+        opcodes = OPCODE.findall(section)
+        if not opcodes or name in counts:
             raise ValueError(f"Empty or duplicate SASS section for {name}")
-        counts[name] = {
-            op: sum(
-                n
-                for inst, n in instructions.items()
-                if inst == op or inst.startswith(op + ".")
-            )
-            for op in OPS
-        }
+        counts[name] = count_ops(opcodes, OPS)
+        if name in WAVE4:
+            loop = wave4_loop(name, section)
+            counts[name]["k32"] = loop
+            counts[name]["imma_before_conversion"] = loop["imma_before_conversion"]
     if missing := LAUNCHES.keys() - counts.keys():
         raise ValueError(f"Missing SASS sections: {sorted(missing)}")
     return counts
@@ -211,13 +267,37 @@ def audit(log: str, sass: str, sm_count: int) -> dict:
             sass=counts[name],
             **occupancy(stats["regs"], smem, launch, sm_count),
         )
-        if name in BASELINES:
+        if name in BASELINES or name in WAVE4:
             if stats["spill_stores"] or stats["spill_loads"]:
                 failures.append(f"{name} spills registers")
             if smem > 32768 or stats["regs"] > 128:
                 failures.append(f"{name} exceeds 32 KiB SMEM or 128 registers/thread")
+        if name in WAVE4:
+            loop = counts[name]["k32"]
+            biased = 32 * launch.magic_bias_mode
+            expected = {
+                "IMMA.8816": 64,
+                "I2F": 64 - biased,
+                "I2FP": 0,
+                "FADD": biased,
+                "FFMA": 64,
+                "BAR.SYNC": 1,
+            }
+            for op, count in expected.items():
+                if loop[op] != count:
+                    failures.append(
+                        f"{name} K32 {op} count {loop[op]}, expected {count}"
+                    )
+            if loop["magic_loads"] > 2:
+                failures.append(f"{name} reloads the IMMA seed more than twice per K32")
+            if stats["cta_per_sm"] < 2:
+                failures.append(f"{name} cannot fit two CTAs/SM")
+            if stats["stack_frame"] or counts[name]["LDL"] or counts[name]["STL"]:
+                failures.append(f"{name} uses local memory")
+            if launch.coalesced and not counts[name]["STG.E.128"]:
+                failures.append(f"{name} missing vectorized output stores")
         if not counts[name]["IMMA.8816"] or (
-            "lora" in name and not counts[name]["HMMA.1688"]
+            launch.lora and not counts[name]["HMMA.1688"]
         ):
             failures.append(f"{name} missing required tensor core instructions")
     return {"sm_count": sm_count, "kernels": resources, "failures": failures}
@@ -240,6 +320,17 @@ def print_summary(report: dict) -> None:
             f"| {name} | {row['threads']} | {row['regs']} | {row['smem']} | {row['stack_frame']} "
             f"| {row['spill_stores']}/{row['spill_loads']} | {row['cmem']} | {row['cta_per_sm']} "
             f"| {row['warps_per_sm']} | {waves} | {mix} |"
+        )
+    print(
+        "\nWave 4 K32 loop only. Seed loads include MOV and IMAD.MOV. Lead counts IMMA before conversion."
+    )
+    print("| Arm | " + " | ".join(K32_OPS) + " | Seed loads | Lead |")
+    print("|---|" + "---:|" * (len(K32_OPS) + 2))
+    for name in WAVE4:
+        loop = report["kernels"][name]["sass"]["k32"]
+        mix = " | ".join(str(loop[op]) for op in K32_OPS)
+        print(
+            f"| {name[-1].upper()} | {mix} | {loop['magic_loads']} | {loop['imma_before_conversion']} |"
         )
 
 

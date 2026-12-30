@@ -6,7 +6,9 @@ must be new. SM86 is a regression run of the same compute_75 PTX, never T10
 acceptance. No production extension or cubin is built, loaded or changed.
 
 Exit status: 0 pass, 2 CLI/preflight, 3 build/load, 4 numerical mismatch,
-5 unstable timing, 6 execution/telemetry/I/O failure. Power is an annotation.
+5 unstable timing, 6 thermal abort or execution/telemetry/I/O failure.
+Power is an annotation. Thermal limits are opt-in, e.g. --max-temp-c 72
+--cooldown-target-c 48 --warmups 10 --windows 8 --min-ms 150.
 """
 
 from __future__ import annotations
@@ -21,11 +23,13 @@ import re
 import statistics
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
+from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -50,10 +54,47 @@ KERNELS = {
 }
 BF16 = ("B0", "A", "B", "C", "D")
 ARMS = ("P", "L", "U", "F", *BF16)
+# F remains native cuBLAS. F_s3 and O use three shared-memory stages.
+W4_CANDIDATES = {
+    "E": "jf_sm75_candidate_e",
+    "F_s3": "jf_sm75_candidate_f",
+    "G": "jf_sm75_candidate_g",
+    "H": "jf_sm75_candidate_h",
+    "I": "jf_sm75_candidate_i",
+    "J": "jf_sm75_candidate_j",
+    "K": "jf_sm75_candidate_k",
+    "M": "jf_sm75_candidate_m",
+    "N": "jf_sm75_candidate_n",
+    "O": "jf_sm75_candidate_o",
+}
+W4_KERNELS = {"P_nobias": "jf_sm75_e8_fp16", **W4_CANDIDATES}
+W4_ARMS = ("F", "P", "P_nobias", "C", *W4_CANDIDATES)
+MAGIC_BIAS_PCT = {"J": 50, "K": 100, "M": 50, "N": 100, "O": 100}
+LORA = ("L", "U", "I", "N")
 WARMUPS, WINDOWS, MIN_MS = 30, 20, 500
 MAX_IQR_RATIO = 0.05
 TDP_W, TDP_MARK_W = 150, 150 * 0.95
 SEED = 75
+
+
+def launch_spec(name):
+    """Allow the champion header to land before the audit registry update."""
+    if name in LAUNCHES:
+        return LAUNCHES[name]
+    if name not in W4_KERNELS.values():
+        raise KeyError(name)
+    # P_nobias keeps P's BK=64. build_audit checks threads and shared
+    # memory against the included header before load.
+    bk = 64 if name == W4_KERNELS["P_nobias"] else 32
+    stages = 3 if name in (W4_KERNELS["F_s3"], W4_KERNELS["O"]) else 2
+    return SimpleNamespace(bn=128, bk=bk, threads=256, dynamic_smem=stages * 256 * bk)
+
+
+def select_items(parser, flag, raw, choices):
+    names = [name.strip() for name in raw.split(",")]
+    if len(names) != len(set(names)) or any(name not in choices for name in names):
+        parser.error(f"{flag} requires unique entries from {','.join(choices)}")
+    return tuple(choices[name] for name in names)
 
 
 def parse_args(argv=None):
@@ -64,6 +105,20 @@ def parse_args(argv=None):
     parser.add_argument("--expected-pci-bus-id", help="e.g. 0000:41:00.0")
     parser.add_argument("--out-dir", "--output-dir", type=Path, default=Path(f"jetfire-t10-{time.time_ns()}"))
     parser.add_argument("--rank", type=int, default=32, help="shared FP16 LoRA rank (1..64)")
+    parser.add_argument("--candidate-set", choices=("w3", "w4"), default="w3")
+    parser.add_argument("--shapes", help="comma-separated subset of MxNxK shapes (see --dry-run)")
+    parser.add_argument("--arms", help=f"comma-separated arms (w4 adds {','.join(W4_KERNELS)})")
+    parser.add_argument("--warmups", type=int, default=WARMUPS, help="warmup calls per arm (default 30)")
+    parser.add_argument("--windows", type=int, default=WINDOWS, help="windows per arm (default 20)")
+    parser.add_argument("--min-ms", type=int, default=MIN_MS, help="minimum ms per window (default 500)")
+    parser.add_argument("--max-temp-c", type=int, help="pause before a burst at or above this temperature")
+    parser.add_argument("--hard-abort-temp-c", type=int, help="stop at this temperature (default max + 6)")
+    parser.add_argument("--cooldown-target-c", type=int, help="resume at or below this value (default max - 1)")
+    parser.add_argument("--cooldown-timeout-s", type=int, default=180, help="cooldown limit (default 180 s)")
+    parser.add_argument(
+        "--allow-compositor-pid", type=int, action="append", default=[],
+        help="allow an idle kwin_wayland/Xorg PID using <=64 MiB (repeatable)",
+    )
     args = parser.parse_args(argv)
     if not 1 <= args.rank <= 64:
         parser.error("--rank must be in 1..64")
@@ -74,6 +129,39 @@ def parse_args(argv=None):
             pci_id(args.expected_pci_bus_id)
         except ValueError as exc:
             parser.error(str(exc))
+    if min(args.warmups, args.windows, args.min_ms, args.cooldown_timeout_s, *args.allow_compositor_pid) < 1:
+        parser.error("warmups, windows, min-ms, cooldown timeout and PIDs must be positive")
+    if args.max_temp_c is not None:
+        if args.hard_abort_temp_c is None:
+            args.hard_abort_temp_c = args.max_temp_c + 6
+        if args.cooldown_target_c is None:
+            args.cooldown_target_c = args.max_temp_c - 1
+        if not 0 <= args.cooldown_target_c < args.max_temp_c < args.hard_abort_temp_c:
+            parser.error("require 0 <= cooldown-target-c < max-temp-c < hard-abort-temp-c")
+    elif args.cooldown_target_c is not None:
+        parser.error("--cooldown-target-c requires --max-temp-c")
+    elif args.hard_abort_temp_c is not None and args.hard_abort_temp_c < 1:
+        parser.error("--hard-abort-temp-c must be positive")
+    if args.shapes is None:
+        args.shapes = SHAPES
+    else:
+        choices = {"x".join(map(str, shape)): shape for shape in SHAPES}
+        args.shapes = select_items(parser, "--shapes", args.shapes, choices)
+    w4 = args.candidate_set == "w4"
+    if args.arms is None:
+        args.arms = W4_ARMS if w4 else ARMS
+    else:
+        allowed = (*ARMS, *W4_KERNELS) if w4 else ARMS
+        args.arms = select_items(parser, "--arms", args.arms, {arm: arm for arm in allowed})
+    kernels = KERNELS | W4_KERNELS
+    args.kernels = {arm: kernels[arm] for arm in args.arms if arm in kernels}
+    wave4 = [name for arm, name in args.kernels.items() if arm in W4_CANDIDATES]
+    if wave4 and not args.dry_run:
+        header = CSRC / "jetfire_sm75_gemm.cuh"
+        source = header.read_text() if header.is_file() else ""
+        missing = [name for name in wave4 if not re.search(rf"\b{name}\b", source)]
+        if missing:
+            parser.error(f"missing Wave 4 kernels: {', '.join(missing)} (use --dry-run to plan)")
     return args
 
 
@@ -98,17 +186,19 @@ def rotated(items, index):
     return order[::-1] if index % 2 else order
 
 
-def schedule():
-    """Two samples per arm per round. Reverse the pairs and rotate the BF16 grid."""
-    for rnd in range(WINDOWS // 2):
-        for group in rotated((("P", "F"), ("L", "U"), BF16), rnd):
-            if group == BF16:
-                for window in (2 * rnd, 2 * rnd + 1):
-                    yield from ((window, arm) for arm in rotated(group, window))
-            else:
-                a, b = group if rnd % 2 == 0 else group[::-1]
-                for pos, arm in enumerate((a, b, b, a)):
-                    yield 2 * rnd + pos // 2, arm
+def schedule(arms=ARMS, windows=WINDOWS):
+    """Reverse paired baselines and rotate the selected candidates, including odd final windows."""
+    candidates = tuple(arm for arm in arms if arm in BF16 or arm in W4_KERNELS)
+    for rnd in range((windows + 1) // 2):
+        for group in rotated((("P", "F"), ("L", "U"), candidates), rnd):
+            if not group:
+                continue
+            for window in range(2 * rnd, min(windows, 2 * rnd + 2)):
+                if group == candidates:
+                    order = rotated(group, window)
+                else:
+                    order = group if (rnd + window) % 2 == 0 else group[::-1]
+                yield from ((window, arm) for arm in order if arm in arms)
 
 
 def decode_e8m0(scales):
@@ -179,29 +269,52 @@ def check_k32():
 
 def dry_run(args):
     print(
-        f"CPU dry-run | {check_k32()} | rank={args.rank} | {WARMUPS} warmups | "
-        f"{WINDOWS} windows >= {MIN_MS} ms/arm | IQR/median <= {MAX_IQR_RATIO:.0%}"
+        f"CPU dry-run | {check_k32()} | rank={args.rank} | {args.warmups} warmups | "
+        f"{args.windows} windows >= {args.min_ms} ms/arm | IQR/median <= {MAX_IQR_RATIO:.0%}"
     )
     print(
         f"T10 {TDP_W} W x 95% = {TDP_MARK_W} W throttle marker | 56 SM estimates, "
         "waves/remainders at 1/2/3 CTAs per SM"
     )
-    print("P/F base FP16, L/U LoRA FP16: ABBA/BAAB | B0/A/B/C/D BF16: rotated/reversed")
-    order = list(schedule())
-    for arm in ARMS:
-        if [i for i, name in order if name == arm] != list(range(WINDOWS)):
+    print(f"candidate-set={args.candidate_set}")
+    if args.arms == ARMS:
+        print("P/F base FP16, L/U LoRA FP16: ABBA/BAAB | B0/A/B/C/D BF16: rotated/reversed")
+    if args.hard_abort_temp_c is not None:
+        print(
+            f"max_temp_c={args.max_temp_c} hard_abort_temp_c={args.hard_abort_temp_c} "
+            f"cooldown_target_c={args.cooldown_target_c} cooldown_timeout_s={args.cooldown_timeout_s}"
+        )
+    order = list(schedule(args.arms, args.windows))
+    for arm in args.arms:
+        if [i for i, name in order if name == arm] != list(range(args.windows)):
             raise ValueError(f"incomplete schedule for {arm}")
-    print(f"{len(SHAPES)} shapes x {len(ARMS)} arms x {WINDOWS} windows = {len(order) * len(SHAPES)} samples")
-    print("U=K32 torch._int_mm + dequant + ATen LoRA | F=native cuBLAS FP16")
-    for arm, name in KERNELS.items():
-        spec = LAUNCHES[name]
-        print(f"{arm}={name} BN={spec.bn} BK={spec.bk} threads={spec.threads} smem={spec.dynamic_smem}")
-    for shape in SHAPES:
+    print(
+        f"{len(args.shapes)} shapes x {len(args.arms)} arms x {args.windows} windows = "
+        f"{len(order) * len(args.shapes)} samples"
+    )
+    native = {"U": "K32 torch._int_mm + dequant + ATen LoRA", "F": "native cuBLAS FP16"}
+    if labels := [f"{arm}={desc}" for arm, desc in native.items() if arm in args.arms]:
+        print(" | ".join(labels))
+    for arm, name in args.kernels.items():
+        spec = launch_spec(name)
+        note = " (pending audit registry)" if name not in LAUNCHES else ""
+        line = f"{arm}={name}{note} BN={spec.bn} BK={spec.bk} threads={spec.threads} smem={spec.dynamic_smem}"
+        if args.candidate_set == "w4":
+            line += " BF16" if arm in BF16 else " FP16"
+            line += " BIAS=true" if arm == "P" else " BIAS=false"
+            if arm in LORA:
+                line += " LoRA"
+            if arm in MAGIC_BIAS_PCT:
+                line += f" magic-bias={MAGIC_BIAS_PCT[arm]}%"
+        print(line)
+    for shape in args.shapes:
         plan = shape_plan(shape)
         grids = plan.pop("grids")
-        print(" ".join(f"{key}={value}" for key, value in plan.items()), "arms=" + ",".join(ARMS))
+        print(" ".join(f"{key}={value}" for key, value in plan.items()), "arms=" + ",".join(args.arms))
         for bn, grid in grids.items():
-            arms = ",".join(key for key, name in KERNELS.items() if LAUNCHES[name].bn == bn)
+            arms = ",".join(key for key, name in args.kernels.items() if launch_spec(name).bn == bn)
+            if not arms:
+                continue
             print(
                 f"  {arms} BN={bn} CTAs={grid['ctas']} waves={list(grid['waves'].values())} "
                 f"remainders={list(grid['remainder'].values())}"
@@ -234,11 +347,27 @@ def smi(device, fields):
     return dict(zip(fields, row, strict=True))
 
 
-def check_idle(device):
+def check_idle(device, allow_compositor_pid=()):
     row = smi(device, ("utilization.gpu", "memory.used", "memory.free"))
-    procs = run_tool("nvidia-smi", "-i", device, "--query-compute-apps=pid", "--format=csv,noheader,nounits")
-    others = [int(pid) for pid in procs.splitlines() if int(pid) != os.getpid()]
     util, used, free = map(int, row.values())
+    procs = run_tool(
+        "nvidia-smi", "-i", device, "--query-compute-apps=pid,process_name,used_gpu_memory",
+        "--format=csv,noheader,nounits",
+    )
+    others = []
+    for raw_pid, name, memory in csv.reader(procs.splitlines(), skipinitialspace=True):
+        pid = int(raw_pid)
+        if pid == os.getpid():
+            continue
+        if (
+            pid in allow_compositor_pid
+            and util == 0
+            and os.path.basename(name) in ("kwin_wayland", "Xorg")
+            and memory.isdecimal()
+            and int(memory) <= 64
+        ):
+            continue
+        others.append(pid)
     if others or not 0 <= util <= 5 or not 0 <= used <= 1024 or free < 8192:
         raise RuntimeError(f"GPU is not idle: {row}, other compute PIDs={others}")
     return row
@@ -290,7 +419,7 @@ def preflight(args):
     cap = tuple(map(int, info["compute_cap"].split(".")))
     if cap != (7, 5) and not (args.allow_sm86 and cap == (8, 6)):
         raise ValueError(f"unexpected capability {cap} (SM86 requires --allow-sm86)")
-    info["idle"] = check_idle(gpu)
+    info["idle"] = check_idle(gpu, args.allow_compositor_pid)
 
     import torch
 
@@ -324,14 +453,76 @@ TELEMETRY = (
 )
 
 
+class ThermalGate:
+    """Share fresh burst-boundary readings and background telemetry without retrying a failure."""
+
+    def __init__(self, args, sample):
+        self.args = args
+        self._sample = sample
+        self._lock = threading.Lock()
+        self._failed = threading.Event()
+        self.error = None
+        self.cooling = False
+
+    def check(self):
+        """Cheap enough for the launch loop. Never poll the device inside a timed batch."""
+        if self.error is not None:
+            raise RuntimeError(f"telemetry stopped: {self.error}")
+
+    def _fail(self, reason):
+        self.error = reason
+        self._failed.set()
+
+    def poll(self):
+        with self._lock:
+            self.check()
+            try:
+                reading = self._sample()
+                if self.args.hard_abort_temp_c is None:
+                    return
+                if not str(reading).isdecimal():
+                    raise ValueError(f"invalid temperature.gpu: {reading}")
+                temp = int(reading)
+                if temp >= self.args.hard_abort_temp_c:
+                    raise RuntimeError(f"thermal hard abort: {temp} C >= {self.args.hard_abort_temp_c} C")
+                if self.args.max_temp_c is not None:
+                    if temp >= self.args.max_temp_c:
+                        self.cooling = True
+                    elif temp <= self.args.cooldown_target_c:
+                        self.cooling = False
+            except Exception as exc:
+                self._fail(str(exc))
+                raise
+
+    def before_burst(self):
+        if self.args.hard_abort_temp_c is None:
+            self.check()
+            return
+        self.poll()
+        if not self.cooling:
+            return
+        deadline = time.monotonic() + self.args.cooldown_timeout_s
+        print(f"Cooling to <= {self.args.cooldown_target_c} C", flush=True)
+        while self.cooling:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            self._failed.wait(min(2, remaining))
+            self.check()
+            if time.monotonic() > deadline:
+                break
+            self.poll()
+        self.check()
+        # A late reading must not restart work after the timeout, even if it is cool.
+        if self.cooling or time.monotonic() > deadline:
+            self._fail(f"cooldown timeout after {self.args.cooldown_timeout_s} s")
+            self.check()
+
+
 @contextmanager
-def telemetry(directory, gpu, report):
+def telemetry(args, gpu, report):
     stop = threading.Event()
     stats = report["telemetry"] = {"samples": 0, "tdp_w": TDP_W, "marker_w": TDP_MARK_W, "marked": 0}
-
-    def check():
-        if "error" in stats:
-            raise RuntimeError(f"telemetry failed: {stats['error']}")
 
     def sample():
         row = smi(gpu, TELEMETRY)
@@ -343,15 +534,18 @@ def telemetry(directory, gpu, report):
         stream.flush()
         stats["samples"] += 1
         stats["marked"] += int(marked)
+        return row["temperature.gpu"]
+
+    gate = ThermalGate(args, sample)
 
     def poll():
         try:
             while not stop.wait(0.25):
-                sample()
+                gate.poll()
         except Exception as exc:  # noqa: BLE001 - surface worker failures on the benchmark thread
             stats["error"] = str(exc)
 
-    with (directory / "telemetry.csv").open("x", newline="") as stream:
+    with (args.out_dir / "telemetry.csv").open("x", newline="") as stream:
         writer = csv.writer(stream)
         writer.writerow(
             [
@@ -367,18 +561,18 @@ def telemetry(directory, gpu, report):
                 "t10_throttle_marker_142.5w",
             ]
         )
-        sample()
+        gate.poll()
         thread = threading.Thread(target=poll, name="t10-telemetry")
         thread.start()
         try:
-            yield check
+            yield gate
         finally:
             stop.set()
             thread.join()
-        check()
+        gate.check()
 
 
-def build_audit(directory, cap, report):
+def build_audit(directory, cap, report, kernels):
     from library.quantization import _jetfire_cuda_ops as ops
 
     tools = report["toolchain"] = {}
@@ -392,8 +586,8 @@ def build_audit(directory, cap, report):
     ccbin = ("-ccbin", host) if os.access(host, os.X_OK) else ()
     source, ptx, cubin = (directory / f"audit.{suffix}" for suffix in ("cu", "ptx", "cubin"))
     lines = ['#include "jetfire_sm75_gemm.cuh"']
-    for name in KERNELS.values():
-        spec = LAUNCHES[name]
+    for name in kernels.values():
+        spec = launch_spec(name)
         lines.append(f"static_assert({name}_smem_bytes == {spec.dynamic_smem});")
         lines.append(f"static_assert({name}_threads == {spec.threads});")
     source.write_text("\n".join(lines) + "\n")
@@ -422,7 +616,7 @@ def build_audit(directory, cap, report):
 
 
 @contextmanager
-def audit_module(driver, cubin, report):
+def audit_module(driver, cubin, report, kernels):
     import torch
 
     torch.cuda.set_device(0)
@@ -431,10 +625,10 @@ def audit_module(driver, cubin, report):
     cuda(driver.cuModuleLoad, ct.byref(module), os.fsencode(cubin))
     try:
         functions, occupancy = {}, {}
-        for arm, name in KERNELS.items():
+        for arm, name in kernels.items():
             func, count = ct.c_void_p(), ct.c_int()
             cuda(driver.cuModuleGetFunction, ct.byref(func), module, name.encode())
-            spec = LAUNCHES[name]
+            spec = launch_spec(name)
             cuda(
                 driver.cuOccupancyMaxActiveBlocksPerMultiprocessor,
                 ct.byref(count),
@@ -444,20 +638,19 @@ def audit_module(driver, cubin, report):
             )
             if count.value < 1:
                 raise RuntimeError(f"{name} has no resident CTAs")
-            functions[arm], occupancy[arm] = func, count.value
-        report.update(kernels=KERNELS, ctas_per_sm=occupancy)
+            functions[arm], occupancy[arm] = (func, spec), count.value
+        report.update(kernels=kernels, ctas_per_sm=occupancy)
         yield functions
     finally:
         cuda(driver.cuModuleUnload, module)
 
 
-def bind_kernel(driver, func, arm, shape, operands, output, hidden, up, stream):
+def bind_kernel(driver, func, spec, arm, shape, operands, output, hidden, up, stream):
     """Bind the complete jf_aligned ABI once, outside the measured loop."""
     m, n, k = shape
     mp = operands[0].size(0)
-    spec = LAUNCHES[KERNELS[arm]]
     grid = ((mp + 127) // 128) * (n // spec.bn)
-    lora = arm == "L"
+    lora = arm in LORA
     args = [
         *(ct.c_void_p(x.data_ptr()) for x in operands),
         ct.c_void_p(),
@@ -477,7 +670,7 @@ def bind_kernel(driver, func, arm, shape, operands, output, hidden, up, stream):
     return invoke
 
 
-def make_arms(driver, functions, shape, rank):
+def make_arms(driver, functions, shape, args, gate):
     import torch
 
     m, n, k = shape
@@ -493,28 +686,33 @@ def make_arms(driver, functions, shape, rank):
     a[m:].zero_()
     sa = integers(mp // 32, k // 32, 123, 126, torch.uint8)
     sb = integers(n // 32, k // 32, 123, 126, torch.uint8)
-    hidden, up = integers(m, rank).half() / 16, integers(n, rank).half() / 16
+    hidden, up = integers(m, args.rank).half() / 16, integers(n, args.rank).half() / 16
     x, w = dense(a, sa)[:m].half(), dense(b, sb).half()
     fp16 = torch.empty((m, n), device="cuda", dtype=torch.float16)
     bf16 = torch.empty_like(fp16, dtype=torch.bfloat16)
     stream = torch.cuda.current_stream().cuda_stream
     arms = {}
-    for arm, func in functions.items():
+    for arm, (func, spec) in functions.items():
         target = bf16 if arm in BF16 else fp16
-        arms[arm] = bind_kernel(driver, func, arm, shape, (a, b, sa, sb), target, hidden, up, stream)
+        arms[arm] = bind_kernel(driver, func, spec, arm, shape, (a, b, sa, sb), target, hidden, up, stream)
 
     def unfused():
         return k32_reference(a, b, sa, sb, hidden=hidden, up=up).half()
 
-    arms["U"] = unfused
-    arms["F"] = lambda: torch.mm(x, w.T, out=fp16)
+    if "U" in args.arms:
+        arms["U"] = unfused
+    if "F" in args.arms:
+        arms["F"] = lambda: torch.mm(x, w.T, out=fp16)
     # Reference is independent of both the header and the K32 implementation.
+    gate.check()
     base = x.float() @ w.float().T
-    lora = torch.addmm(base, hidden.float(), up.float().T).half()
-    references = {"base": base.half(), "bf16": base.bfloat16(), "lora": lora}
-    for arm in ARMS:
-        ref = references["bf16" if arm in BF16 else "lora" if arm in ("U", "L") else "base"]
-        if arm in KERNELS:
+    references = {"base": base.half(), "bf16": base.bfloat16()}
+    if any(arm in arms for arm in LORA):
+        references["lora"] = torch.addmm(base, hidden.float(), up.float().T).half()
+    for arm in args.arms:
+        gate.check()
+        ref = references["bf16" if arm in BF16 else "lora" if arm in LORA else "base"]
+        if arm in functions:
             (bf16 if arm in BF16 else fp16).fill_(math.nan)
         actual = arms[arm]()
         if actual.dtype != ref.dtype or not torch.equal(actual, ref):
@@ -523,37 +721,50 @@ def make_arms(driver, functions, shape, rank):
     return arms
 
 
-def event_batch(invoke, iterations):
+def event_batch(invoke, iterations, gate):
     import torch
 
     start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
     start.record()
     for _ in range(iterations):
+        gate.check()
         invoke()
     end.record()
     end.synchronize()
+    gate.check()
     elapsed = start.elapsed_time(end)
     if not math.isfinite(elapsed) or elapsed <= 0:
         raise RuntimeError(f"invalid CUDA Event interval: {elapsed}")
     return elapsed
 
 
-def measure(invoke, estimate_ms):
+def measure(invoke, estimate_ms, min_ms, gate):
     """Accumulate timed batches, excluding inter-batch host synchronizations."""
     duration, count = 0.0, 0
-    while duration < MIN_MS:
-        batch = max(1, math.ceil((MIN_MS - duration) / estimate_ms))
-        elapsed = event_batch(invoke, batch)
+    while duration < min_ms:
+        if count:
+            gate.before_burst()
+        batch = max(1, math.ceil((min_ms - duration) / estimate_ms))
+        elapsed = event_batch(invoke, batch, gate)
         duration += elapsed
         count += batch
         estimate_ms = elapsed / batch
     return {"iterations": count, "duration_ms": duration, "mean_ms": duration / count}
 
 
-def aggregate(samples):
-    if len(samples) != WINDOWS or not all(math.isfinite(x) and x > 0 for x in samples):
+def effective_tops(shape, median_ms):
+    """Count logical GEMM operations, excluding padding and any LoRA work."""
+    m, n, k = shape
+    return 2 * m * n * k / median_ms / 1e9
+
+
+def aggregate(samples, windows=WINDOWS):
+    if not samples or len(samples) != windows or not all(math.isfinite(x) and x > 0 for x in samples):
         raise ValueError("incomplete or invalid timing samples")
-    q1, median, q3 = statistics.quantiles(samples, n=4, method="inclusive")
+    if windows == 1:
+        q1 = median = q3 = samples[0]
+    else:
+        q1, median, q3 = statistics.quantiles(samples, n=4, method="inclusive")
     ratio = (q3 - q1) / median
     return {
         "median_ms": median,
@@ -563,16 +774,16 @@ def aggregate(samples):
     }
 
 
-def measure_shape(shape, arms, log, check):
+def measure_shape(shape, arms, log, gate, args):
     estimates = {}
-    samples = {arm: [] for arm in ARMS}
-    for arm in ARMS:
-        check()
-        estimates[arm] = event_batch(arms[arm], WARMUPS) / WARMUPS
-    for position, (window, arm) in enumerate(schedule()):
-        check()
+    samples = {arm: [] for arm in args.arms}
+    for arm in args.arms:
+        gate.before_burst()
+        estimates[arm] = event_batch(arms[arm], args.warmups, gate) / args.warmups
+    for position, (window, arm) in enumerate(schedule(args.arms, args.windows)):
+        gate.before_burst()
         start = time.time_ns()
-        timing = measure(arms[arm], estimates[arm])
+        timing = measure(arms[arm], estimates[arm], args.min_ms, gate)
         row = dict(
             shape=shape,
             arm=arm,
@@ -586,10 +797,51 @@ def measure_shape(shape, arms, log, check):
         log.flush()
         estimates[arm] = timing["mean_ms"]
         samples[arm].append(timing["mean_ms"])
-    stats = {arm: aggregate(values) for arm, values in samples.items()}
+    stats = {arm: aggregate(values, args.windows) for arm, values in samples.items()}
+    for item in stats.values():
+        item["effective_tops"] = effective_tops(shape, item["median_ms"])
     pairs = [("F", "P"), ("U", "L"), *(("B0", arm) for arm in BF16[1:])]
-    ratios = {f"{ref}/{arm}": stats[ref]["median_ms"] / stats[arm]["median_ms"] for ref, arm in pairs}
+    pairs.extend(("L" if arm in LORA else "P", arm) for arm in W4_KERNELS)
+    pairs.extend(("P_nobias", arm) for arm in W4_CANDIDATES if arm not in LORA)
+    pairs.append(("I", "N"))
+    ratios = {
+        f"{ref}/{arm}": stats[ref]["median_ms"] / stats[arm]["median_ms"]
+        for ref, arm in pairs
+        if ref in stats and arm in stats
+    }
     return {"arms": stats, "speedup": ratios, "stable": all(item["stable"] for item in stats.values())}
+
+
+def flush_summary(directory, report):
+    """Replace a complete snapshot in one step, preserving the previous one on failure."""
+    data = json.dumps(report, indent=2, allow_nan=False) + "\n"
+    fd, temp = tempfile.mkstemp(dir=directory, prefix=".summary-")
+    try:
+        with os.fdopen(fd, "w") as file:
+            file.write(data)
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(temp, directory / "summary.json")
+    finally:
+        Path(temp).unlink(missing_ok=True)
+
+
+def run_shapes(args, driver, info, report, functions, log, gate):
+    for shape in args.shapes:
+        gate.before_burst()
+        result = shape_plan(shape, info["sm_count"])
+        report["results"].append(result)
+        arms = make_arms(driver, functions, shape, args, gate)
+        result["numerics"] = "exact"
+        result.update(measure_shape(shape, arms, log, gate, args))
+        flush_summary(args.out_dir, report)
+        del arms
+        for arm, stats in result["arms"].items():
+            print(
+                f"{shape} {arm} median_ms={stats['median_ms']:.3f} "
+                f"effective={stats['effective_tops']:.1f} TOPS/TFLOPS"
+            )
+        print(f"{shape} stable={result['stable']} speedup={result['speedup']}", flush=True)
 
 
 def benchmark(args, driver, info, report):
@@ -597,26 +849,24 @@ def benchmark(args, driver, info, report):
 
     torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction = False
     torch.backends.cuda.matmul.allow_tf32 = False
-    report["stage"] = "build"
-    cubin = build_audit(args.out_dir, info["compute_cap"], report)
+    if args.hard_abort_temp_c is not None:
+        report["stage"] = "thermal"
+        ThermalGate(args, lambda: smi(info["uuid"], ("temperature.gpu",))["temperature.gpu"]).before_burst()
+    module = nullcontext({})
+    if args.kernels:
+        report["stage"] = "build"
+        cubin = build_audit(args.out_dir, info["compute_cap"], report, args.kernels)
+        module = audit_module(driver, cubin, report, args.kernels)
     report["stage"] = "preflight"
-    info["before_load"] = check_idle(info["uuid"])
+    info["before_load"] = check_idle(info["uuid"], args.allow_compositor_pid)
     report["stage"] = "load"
-    with audit_module(driver, cubin, report) as functions:
+    with module as functions:
         report["stage"] = "measure"
         with (
             (args.out_dir / "windows.jsonl").open("x") as log,
-            telemetry(args.out_dir, info["uuid"], report) as check,
+            telemetry(args, info["uuid"], report) as gate,
         ):
-            for shape in SHAPES:
-                check()
-                result = shape_plan(shape, info["sm_count"])
-                report["results"].append(result)
-                arms = make_arms(driver, functions, shape, args.rank)
-                result["numerics"] = "exact"
-                result.update(measure_shape(shape, arms, log, check))
-                del arms
-                print(f"{shape} stable={result['stable']} speedup={result['speedup']}", flush=True)
+            run_shapes(args, driver, info, report, functions, log, gate)
             report["peak_allocated_mib"] = torch.cuda.max_memory_allocated() / 2**20
             report["peak_reserved_mib"] = torch.cuda.max_memory_reserved() / 2**20
     report["stage"] = "complete"
@@ -631,9 +881,17 @@ def main(argv=None):
         "stage": "preflight",
         "rank": args.rank,
         "seed": SEED,
-        "warmups": WARMUPS,
-        "windows": WINDOWS,
-        "min_ms": MIN_MS,
+        "candidate_set": args.candidate_set,
+        "shapes": args.shapes,
+        "arms": args.arms,
+        "warmups": args.warmups,
+        "windows": args.windows,
+        "min_ms": args.min_ms,
+        "max_temp_c": args.max_temp_c,
+        "hard_abort_temp_c": args.hard_abort_temp_c,
+        "cooldown_target_c": args.cooldown_target_c,
+        "cooldown_timeout_s": args.cooldown_timeout_s,
+        "allow_compositor_pid": args.allow_compositor_pid,
         "max_iqr_ratio": MAX_IQR_RATIO,
         "results": [],
         "start_ns": time.time_ns(),
@@ -658,9 +916,7 @@ def main(argv=None):
     if created:
         report.update(exit_code=code, end_ns=time.time_ns())
         try:
-            with (args.out_dir / "summary.json").open("x") as file:
-                json.dump(report, file, indent=2, allow_nan=False)
-                file.write("\n")
+            flush_summary(args.out_dir, report)
         except (ValueError, OSError) as exc:
             print(f"summary failed: {exc}", file=sys.stderr)
             return 6
