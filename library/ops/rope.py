@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import torch
 
+from .fusion_config import _hip_wave64_enabled
+
 try:
     import triton
     import triton.language as tl
@@ -26,7 +28,7 @@ if triton is not None:
     def _rope_kernel(
         inputs, weight, coeffs, upstream, output, partials,
         xs, cs, gs, ys, rows, heads, length, eps, offset,
-        DIM: tl.constexpr, ROT: tl.constexpr, ADJACENT: tl.constexpr, MATRIX: tl.constexpr,
+        DIM: tl.constexpr, ROT: tl.constexpr, ADJACENT: tl.constexpr, MATRIX: tl.constexpr, COMPACT: tl.constexpr,
         BACKWARD: tl.constexpr, HEAD_FAST: tl.constexpr, BLOCK_ROWS: tl.constexpr, BLOCK_PAIRS: tl.constexpr,
     ):
         group = tl.program_id(0)
@@ -48,8 +50,12 @@ if triton is not None:
         head, seq = head.to(tl.int64), seq.to(tl.int64)
         mat00 = _load_coeff(coeffs[0], cs[0], batch, seq, pair, rotate)
         mat01 = _load_coeff(coeffs[1], cs[1], batch, seq, pair, rotate)
-        mat10 = _load_coeff(coeffs[2], cs[2], batch, seq, pair, rotate)
-        mat11 = _load_coeff(coeffs[3], cs[3], batch, seq, pair, rotate)
+        if COMPACT:
+            # One cos/sin pair per complex value. Reuse the positive sine before negation.
+            mat10, mat11 = mat01, mat00
+        else:
+            mat10 = _load_coeff(coeffs[2], cs[2], batch, seq, pair, rotate)
+            mat11 = _load_coeff(coeffs[3], cs[3], batch, seq, pair, rotate)
         if not MATRIX:
             mat01 = -mat01
         if not BACKWARD or weight is not None:
@@ -91,7 +97,15 @@ if triton is not None:
 
 
 _BHSD = (0, 1, 2, 3)
-_AXES = {"bhsd": _BHSD, "bshd": (0, 2, 1, 3), "sbhd": (1, 2, 0, 3)}
+_BSHD = (0, 2, 1, 3)
+_AXES = {"bhsd": _BHSD, "bshd": _BSHD, "blhd": _BSHD, "sbhd": (1, 2, 0, 3)}
+
+
+def _rope_launch_options(device: torch.device, block_rows: int, block_pairs: int) -> dict[str, int]:
+    if not _hip_wave64_enabled(device):
+        return {}
+    # Aim for four pairs per lane, capping the larger weight-gradient tiles at 256 threads.
+    return {"num_warps": max(1, min(4, block_rows * block_pairs // 256))}
 
 
 def _launch(inputs, weight, coeffs, options, upstream=None, need_input=True, need_weight=False):
@@ -115,7 +129,8 @@ def _launch(inputs, weight, coeffs, options, upstream=None, need_input=True, nee
             inputs, weight, coeffs, upstream, output, partials,
             xs, tuple(table.stride() for table in coeffs), strides(upstream), strides(output),
             rows, heads, length, eps, offset, dim, coeffs[0].size(-1) * 2, adjacent, matrix,
-            upstream is not None, xs[1] < xs[2], block_rows, block_pairs,
+            len(coeffs) == 2, upstream is not None, xs[1] < xs[2], block_rows, block_pairs,
+            **_rope_launch_options(inputs.device, block_rows, block_pairs),
         )
     return output, partials.sum(0).to(weight.dtype) if need_weight else None
 
@@ -129,12 +144,14 @@ class _Rotary(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, upstream):
+        if upstream is None:
+            return (None,) * len(ctx.needs_input_grad)
         inputs, weight, *coeffs = ctx.saved_tensors
         grad_input, grad_weight = _launch(
             upstream if inputs is None else inputs, weight, tuple(coeffs), ctx.options, upstream,
             *ctx.needs_input_grad[:2],
         )
-        return grad_input, grad_weight, None, None, None, None, None
+        return grad_input, grad_weight, None, *(None for _ in coeffs)
 
 
 def _split(values, adjacent):
@@ -157,7 +174,12 @@ def _apply(inputs, weight, coeffs, eps, offset, adjacent, matrix, axes=_BHSD):
     if weight is not None:
         values = values * torch.rsqrt(values.square().mean(-1, keepdim=True) + eps)
         values = values * (weight.float() + offset)
-    mat00, mat01, mat10, mat11 = (table[:, None].float() for table in coeffs)
+    tables = tuple(table[:, None].float() for table in coeffs)
+    if len(tables) == 2:
+        mat00, mat01 = tables
+        mat10, mat11 = mat01, mat00
+    else:
+        mat00, mat01, mat10, mat11 = tables
     rot_dim = mat00.size(-1) * 2
     first, second = _split(values[..., :rot_dim], adjacent)
     result0 = mat00 * first + (mat01 if matrix else -mat01) * second
@@ -235,10 +257,11 @@ def fused_qknorm_rope_cos_sin(
     interleaved: bool = False,
     layout: str = "bhsd",
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Rotate a prefix of Q/K in bhsd, bshd or sbhd layout, preserving dtype.
+    """Rotate a prefix of Q/K in bhsd, bshd (alias blhd) or sbhd layout, preserving dtype.
 
     Constant cos/sin tables accept [L, R], [B, L, R], [B, L, 1, R],
-    [B, 1, L, R] or [L, 1, 1, R], with singleton batch allowed. Split-half
+    [B, 1, L, R] or [L, 1, 1, R], with singleton batch allowed. Use [B, 1, R]
+    for per-batch constants when B == L to avoid ambiguity with [L, 1, 1, R]. Split-half
     uses R channels (even, <= D), including when R == D/2. Duplicate each
     MOSS half-table with cat((table, table), -1) before calling. For adjacent
     pairs (interleaved=True), R == D/2 means one coefficient per complex pair
@@ -246,7 +269,7 @@ def fused_qknorm_rope_cos_sin(
     Each optional weight enables FP32 RMSNorm over all D channels on its side.
     """
     if layout not in _AXES:
-        raise ValueError("expected rank-four q and k in bhsd, bshd or sbhd layout")
+        raise ValueError("expected rank-four q and k in bhsd, bshd, blhd or sbhd layout")
     axes = _AXES[layout]
     _check_pair(q, k, axes)
     if any(table.device != q.device or not table.is_floating_point() for table in (cos, sin)):
@@ -257,7 +280,7 @@ def fused_qknorm_rope_cos_sin(
     if width != sin.size(-1) or not 0 < width <= q.size(-1) or (not compact and width % 2):
         raise ValueError("cos/sin widths must match and describe an even rotation dimension <= D")
     if compact:
-        coeffs = cos, sin, sin, cos
+        coeffs = cos, sin
     else:
         cos0, cos1 = _split(cos, interleaved)
         sin0, sin1 = _split(sin, interleaved)

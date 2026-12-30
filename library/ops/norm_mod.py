@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import os
 from typing import Optional
 
 import torch
 import torch.nn.functional as F
 import triton
 import triton.language as tl
+
+from library.runtime.device_backend import is_rocm_backend
 
 
 @triton.jit
@@ -191,7 +194,8 @@ def _mod_shape(x: torch.Tensor, mod: torch.Tensor, sample_ids: Optional[torch.Te
 
 
 def _rmsnorm(x: torch.Tensor, weight: Optional[torch.Tensor], eps: float, weight_offset: float) -> torch.Tensor:
-    y = x.float() * torch.rsqrt(x.float().square().mean(dim=-1, keepdim=True) + eps)
+    x_fp32 = x.float()
+    y = x_fp32 * torch.rsqrt(x_fp32.square().mean(dim=-1, keepdim=True) + eps)
     if weight is not None:
         y = y * (weight.float() + weight_offset)
     return y.to(x.dtype)
@@ -208,10 +212,28 @@ def _contiguous(value):
     return None if value is None else value.contiguous()
 
 
-def _launch_args(x):
+def _num_warps(device: torch.device, width: int, *, reduction: bool = True) -> int:
+    # Preserve the original cutoff: forward passes padded BLOCK_D, backward passes D.
+    default = 8 if width >= 2048 else 4
+    if not reduction or not is_rocm_backend() or device.type != "cuda" or width > 8192:
+        return default
+    if os.getenv("DRAGON_HIP_WARP_TUNE") == "0":
+        return default
+    try:
+        props = torch.cuda.get_device_properties(device)
+    except (AssertionError, RuntimeError):
+        return default
+    if getattr(props, "warp_size", None) != 64:
+        return default
+    # Use one wave for short rows and four for wider blocks up to 8192 (D=6144 padded).
+    return 1 if width <= 2048 else 4
+
+
+def _launch_args(x, *, reduction=True):
     rows, dim, tokens = _rows(x)
     block_d = triton.next_power_of_2(dim)
-    return rows, dict(D=dim, BLOCK_D=block_d, TOKENS=tokens, num_warps=8 if block_d >= 2048 else 4)
+    warps = _num_warps(x.device, block_d, reduction=reduction)
+    return rows, dict(D=dim, BLOCK_D=block_d, TOKENS=tokens, num_warps=warps)
 
 
 def _partial(x, needed):
@@ -292,7 +314,7 @@ class _NormMod(torch.autograd.Function):
             dy.view(rows, dim), dx, dw_local, db_local, ds_local,
             None, None, None, None, None, dim, triton.next_power_of_2(dim), ctx.tokens, ctx.rms,
             ctx.weight_offset if ctx.rms else 0.0, ctx.scale_offset,
-            False, False, num_warps=8 if dim >= 2048 else 4)
+            False, False, num_warps=_num_warps(x.device, dim))
         dw = _sum_weight(dw_local, weight) if dw_local is not None else None
         db = _sum_weight(db_local, bias) if db_local is not None else None
         ds = _sum_mod(ds_local, ctx.scale_shape, scale.dtype, ids if ctx.has_ids else None) if ds_local is not None else None
@@ -303,7 +325,7 @@ class _NormMod(torch.autograd.Function):
 class _ResidualGate(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, out, gate, sample_ids, tanh_gate, token_gate):
-        rows, args = _launch_args(x)
+        rows, args = _launch_args(x, reduction=False)
         y = torch.empty(x.shape, device=x.device, dtype=x.dtype)
         out2 = out.contiguous()
         gate2 = gate.contiguous() if token_gate else gate.reshape(-1, args["D"]).contiguous()
@@ -334,7 +356,7 @@ class _ResidualGate(torch.autograd.Function):
             None, gate, ids, None, dout.view(rows, dim) if dout is not None else None,
             None, dg_local if dg_local is not None else dg, dim,
             triton.next_power_of_2(dim), ctx.tokens, ctx.token_gate, ctx.tanh_gate,
-            num_warps=8 if dim >= 2048 else 4)
+            num_warps=_num_warps(grad_out.device, dim, reduction=False))
         if dg_local is not None:
             dg = _sum_mod(dg_local, ctx.gate_shape, ctx.gate_dtype, ids)
         return dx, dout, dg, None, None, None
@@ -374,7 +396,7 @@ class _ResidualGateRmsNorm(torch.autograd.Function):
                 weight if ctx.has_weight else None, gate, None, inv, dout.view(rows, dim) if dout is not None else None,
                 dw_local, dg_local,
                 dim, triton.next_power_of_2(dim), ctx.tokens, False, ctx.tanh_gate,
-                num_warps=8 if dim >= 2048 else 4)
+                num_warps=_num_warps(out.device, dim))
         return dx, dout, _sum_weight(dw_local, weight), _sum_mod(dg_local, ctx.gate_shape, ctx.gate_dtype, None), None, None
 
 
@@ -432,7 +454,7 @@ class _ResidualGateNormMod(torch.autograd.Function):
             upstream.view(rows, dim), dout.view(rows, dim) if dout is not None else None, dg_local if dg_local is not None else dg,
             dim, triton.next_power_of_2(dim), ctx.tokens, ctx.is_rms,
             ctx.weight_offset if ctx.is_rms else 0.0, ctx.scale_offset, ctx.token_gate,
-            ctx.tanh_gate, num_warps=8 if dim >= 2048 else 4)
+            ctx.tanh_gate, num_warps=_num_warps(x_next.device, dim))
         dweight = _sum_weight(dw_local, weight) if dw_local is not None else None
         dbias = _sum_weight(db_local, bias) if db_local is not None else None
         dscale = _sum_mod(ds_local, ctx.scale_shape, scale.dtype, ids if ctx.has_ids else None) if ds_local is not None else None
