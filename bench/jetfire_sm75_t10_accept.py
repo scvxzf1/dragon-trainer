@@ -29,13 +29,12 @@ import time
 import uuid
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
-from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from scripts.quantization.audit_sm75_cubin import CSRC, LAUNCHES
+from scripts.quantization.audit_sm75_cubin import CSRC, LAUNCHES, Launch
 
 SHAPES = (
     (4608, 16384, 3072),
@@ -69,8 +68,25 @@ W4_CANDIDATES = {
 }
 W4_KERNELS = {"P_nobias": "jf_sm75_e8_fp16", **W4_CANDIDATES}
 W4_ARMS = ("F", "P", "P_nobias", "C", *W4_CANDIDATES)
-MAGIC_BIAS_PCT = {"J": 50, "K": 100, "M": 50, "N": 100, "O": 100}
+W5_KERNELS = {
+    "M": W4_KERNELS["M"],
+    "N": W4_KERNELS["N"],
+    **{arm: f"jf_sm75_candidate_{arm.lower()}" for arm in ("P375", "P625", "P750", "Q", "R", "S", "T")},
+}
+W5_ARMS = ("F", *(arm for arm in W5_KERNELS if arm != "T"))
+W5_NOTES = {"R": "G12", "S": "G16", "T": "hoisted LDG"}
+W5_PAIRS = (
+    ("F", "M"),
+    *(("M", arm) for arm in ("P375", "P625", "P750", "R", "S")),
+    ("N", "Q"),
+    ("F_lora", "Q"),
+)
+MAGIC_BIAS_PCT = {
+    "J": 50, "K": 100, "M": 50, "N": 100, "O": 100,
+    "P375": 37.5, "P625": 62.5, "P750": 75, "Q": 50, "R": 50, "S": 50, "T": 50,
+}
 LORA = ("L", "U", "I", "N")
+W5_LORA = (*LORA, "Q", "F_lora")
 WARMUPS, WINDOWS, MIN_MS = 30, 20, 500
 MAX_IQR_RATIO = 0.05
 TDP_W, TDP_MARK_W = 150, 150 * 0.95
@@ -81,13 +97,15 @@ def launch_spec(name):
     """Allow the champion header to land before the audit registry update."""
     if name in LAUNCHES:
         return LAUNCHES[name]
+    if name in W5_KERNELS.values():
+        return Launch(bk=32, coalesced=True, lora=name in (W5_KERNELS["N"], W5_KERNELS["Q"]))
     if name not in W4_KERNELS.values():
         raise KeyError(name)
     # P_nobias keeps P's BK=64. build_audit checks threads and shared
     # memory against the included header before load.
     bk = 64 if name == W4_KERNELS["P_nobias"] else 32
     stages = 3 if name in (W4_KERNELS["F_s3"], W4_KERNELS["O"]) else 2
-    return SimpleNamespace(bn=128, bk=bk, threads=256, dynamic_smem=stages * 256 * bk)
+    return Launch(bk=bk, stages=stages)
 
 
 def select_items(parser, flag, raw, choices):
@@ -105,9 +123,13 @@ def parse_args(argv=None):
     parser.add_argument("--expected-pci-bus-id", help="e.g. 0000:41:00.0")
     parser.add_argument("--out-dir", "--output-dir", type=Path, default=Path(f"jetfire-t10-{time.time_ns()}"))
     parser.add_argument("--rank", type=int, default=32, help="shared FP16 LoRA rank (1..64)")
-    parser.add_argument("--candidate-set", choices=("w3", "w4"), default="w3")
+    parser.add_argument("--candidate-set", choices=("w3", "w4", "w5"), default="w3")
     parser.add_argument("--shapes", help="comma-separated subset of MxNxK shapes (see --dry-run)")
-    parser.add_argument("--arms", help=f"comma-separated arms (w4 adds {','.join(W4_KERNELS)})")
+    parser.add_argument(
+        "--arms",
+        help=f"comma-separated arms (w4 adds {','.join(W4_KERNELS)}, "
+        f"w5 defaults to {','.join(W5_ARMS)}, optional T and F_lora)",
+    )
     parser.add_argument("--warmups", type=int, default=WARMUPS, help="warmup calls per arm (default 30)")
     parser.add_argument("--windows", type=int, default=WINDOWS, help="windows per arm (default 20)")
     parser.add_argument("--min-ms", type=int, default=MIN_MS, help="minimum ms per window (default 500)")
@@ -147,21 +169,30 @@ def parse_args(argv=None):
     else:
         choices = {"x".join(map(str, shape)): shape for shape in SHAPES}
         args.shapes = select_items(parser, "--shapes", args.shapes, choices)
-    w4 = args.candidate_set == "w4"
+    kernels = KERNELS.copy()
+    if args.candidate_set in ("w4", "w5"):
+        kernels.update(W4_KERNELS)
+    if args.candidate_set == "w5":
+        kernels.update(W5_KERNELS)
     if args.arms is None:
-        args.arms = W4_ARMS if w4 else ARMS
+        args.arms = {"w3": ARMS, "w4": W4_ARMS, "w5": W5_ARMS}[args.candidate_set]
     else:
-        allowed = (*ARMS, *W4_KERNELS) if w4 else ARMS
-        args.arms = select_items(parser, "--arms", args.arms, {arm: arm for arm in allowed})
-    kernels = KERNELS | W4_KERNELS
+        allowed = {arm: arm for arm in (*ARMS, *kernels)}
+        if args.candidate_set == "w5":
+            allowed["F_lora"] = "F_lora"
+        args.arms = select_items(parser, "--arms", args.arms, allowed)
     args.kernels = {arm: kernels[arm] for arm in args.arms if arm in kernels}
-    wave4 = [name for arm, name in args.kernels.items() if arm in W4_CANDIDATES]
-    if wave4 and not args.dry_run:
+    candidates = [name for arm, name in args.kernels.items() if arm in W4_CANDIDATES or arm in W5_KERNELS]
+    if candidates and not args.dry_run:
         header = CSRC / "jetfire_sm75_gemm.cuh"
         source = header.read_text() if header.is_file() else ""
-        missing = [name for name in wave4 if not re.search(rf"\b{name}\b", source)]
+        if args.candidate_set == "w5":
+            source = re.sub(r"//[^\n]*|/\*.*?\*/", " ", source, flags=re.DOTALL)
+        missing = [name for name in candidates if not re.search(rf"\b{name}\b", source)]
         if missing:
-            parser.error(f"missing Wave 4 kernels: {', '.join(missing)} (use --dry-run to plan)")
+            hint = "omit T from --arms or " if W5_KERNELS["T"] in missing else ""
+            wave = args.candidate_set[1:]
+            parser.error(f"missing Wave {wave} kernels: {', '.join(missing)} ({hint}use --dry-run to plan)")
     return args
 
 
@@ -188,7 +219,7 @@ def rotated(items, index):
 
 def schedule(arms=ARMS, windows=WINDOWS):
     """Reverse paired baselines and rotate the selected candidates, including odd final windows."""
-    candidates = tuple(arm for arm in arms if arm in BF16 or arm in W4_KERNELS)
+    candidates = tuple(arm for arm in arms if arm not in ("P", "F", "L", "U"))
     for rnd in range((windows + 1) // 2):
         for group in rotated((("P", "F"), ("L", "U"), candidates), rnd):
             if not group:
@@ -293,19 +324,33 @@ def dry_run(args):
         f"{len(order) * len(args.shapes)} samples"
     )
     native = {"U": "K32 torch._int_mm + dequant + ATen LoRA", "F": "native cuBLAS FP16"}
+    if "F_lora" in args.arms:
+        native["F_lora"] = f"native cuBLAS FP16 + LoRA r={args.rank} (unfused)"
     if labels := [f"{arm}={desc}" for arm, desc in native.items() if arm in args.arms]:
         print(" | ".join(labels))
+    if "Q" in args.arms:
+        print(f"Q includes fused LoRA r={args.rank}. F is base FP16 only. Use --arms F_lora,Q for matched work.")
+    if args.candidate_set == "w5":
+        pairs = [f"{ref}/{arm}" for ref, arm in speedup_pairs(args)]
+        if pairs:
+            print("Planned speedups: " + ", ".join(pairs))
     for arm, name in args.kernels.items():
         spec = launch_spec(name)
         note = " (pending audit registry)" if name not in LAUNCHES else ""
         line = f"{arm}={name}{note} BN={spec.bn} BK={spec.bk} threads={spec.threads} smem={spec.dynamic_smem}"
-        if args.candidate_set == "w4":
+        if args.candidate_set in ("w4", "w5"):
             line += " BF16" if arm in BF16 else " FP16"
             line += " BIAS=true" if arm == "P" else " BIAS=false"
-            if arm in LORA:
+            if arm in W5_LORA:
                 line += " LoRA"
             if arm in MAGIC_BIAS_PCT:
                 line += f" magic-bias={MAGIC_BIAS_PCT[arm]}%"
+        if args.candidate_set == "w5" and arm in W5_KERNELS:
+            line += f" STAGES={spec.stages}"
+            if spec.coalesced:
+                line += " coalesced STG.E.128"
+            if arm in W5_NOTES:
+                line += f" {W5_NOTES[arm]}"
         print(line)
     for shape in args.shapes:
         plan = shape_plan(shape)
@@ -572,6 +617,16 @@ def telemetry(args, gpu, report):
         gate.check()
 
 
+def audit_source(kernels):
+    """Require launch constants only for selected kernels, including opt-in T."""
+    lines = ['#include "jetfire_sm75_gemm.cuh"']
+    for name in kernels.values():
+        spec = launch_spec(name)
+        lines.append(f"static_assert({name}_smem_bytes == {spec.dynamic_smem});")
+        lines.append(f"static_assert({name}_threads == {spec.threads});")
+    return "\n".join(lines) + "\n"
+
+
 def build_audit(directory, cap, report, kernels):
     from library.quantization import _jetfire_cuda_ops as ops
 
@@ -585,12 +640,7 @@ def build_audit(directory, cap, report, kernels):
     host = Path(nvcc).with_name("x86_64-conda-linux-gnu-g++")
     ccbin = ("-ccbin", host) if os.access(host, os.X_OK) else ()
     source, ptx, cubin = (directory / f"audit.{suffix}" for suffix in ("cu", "ptx", "cubin"))
-    lines = ['#include "jetfire_sm75_gemm.cuh"']
-    for name in kernels.values():
-        spec = launch_spec(name)
-        lines.append(f"static_assert({name}_smem_bytes == {spec.dynamic_smem});")
-        lines.append(f"static_assert({name}_threads == {spec.threads});")
-    source.write_text("\n".join(lines) + "\n")
+    source.write_text(audit_source(kernels))
     # __CUDA_ARCH__ == 750 guards both the entry points and their MMA primitives.
     # For GA102 only the assembler target changes. Do not use the production cache.
     arch = "sm_" + cap.replace(".", "")
@@ -615,6 +665,17 @@ def build_audit(directory, cap, report, kernels):
     return cubin
 
 
+def lookup_kernel(driver, module, arm, name):
+    func = ct.c_void_p()
+    try:
+        cuda(driver.cuModuleGetFunction, ct.byref(func), module, name.encode())
+    except RuntimeError as exc:
+        if arm != "T":
+            raise
+        raise RuntimeError(f"cannot load optional T ({name}) from cubin. Omit T from --arms. {exc}") from exc
+    return func
+
+
 @contextmanager
 def audit_module(driver, cubin, report, kernels):
     import torch
@@ -626,8 +687,8 @@ def audit_module(driver, cubin, report, kernels):
     try:
         functions, occupancy = {}, {}
         for arm, name in kernels.items():
-            func, count = ct.c_void_p(), ct.c_int()
-            cuda(driver.cuModuleGetFunction, ct.byref(func), module, name.encode())
+            func = lookup_kernel(driver, module, arm, name)
+            count = ct.c_int()
             spec = launch_spec(name)
             cuda(
                 driver.cuOccupancyMaxActiveBlocksPerMultiprocessor,
@@ -650,7 +711,7 @@ def bind_kernel(driver, func, spec, arm, shape, operands, output, hidden, up, st
     m, n, k = shape
     mp = operands[0].size(0)
     grid = ((mp + 127) // 128) * (n // spec.bn)
-    lora = arm in LORA
+    lora = arm in W5_LORA
     args = [
         *(ct.c_void_p(x.data_ptr()) for x in operands),
         ct.c_void_p(),
@@ -666,6 +727,26 @@ def bind_kernel(driver, func, spec, arm, shape, operands, output, hidden, up, st
     def invoke(_keep_alive=(args, operands, hidden, up)):
         cuda(driver.cuLaunchKernel, *launch)
         return output
+
+    return invoke
+
+
+def bind_fp16_lora(x, w, hidden, up, output):
+    """Use the same logical rows and rank as Q/N, rounding only the final sum to FP16."""
+    import torch
+
+    product = torch.empty_like(output, dtype=torch.float32)
+    delta = torch.empty_like(product)
+    # CPU mm lacks the CUDA FP16-input / FP32-output overload.
+    options = {"out_dtype": torch.float32} if x.is_cuda else {}
+    if not x.is_cuda:
+        x, w, hidden, up = (tensor.float() for tensor in (x, w, hidden, up))
+    wt, upt = w.T, up.T
+
+    def invoke():
+        torch.mm(x, wt, out=product, **options)
+        torch.mm(hidden, upt, out=delta, **options)
+        return torch.add(product, delta, out=output)
 
     return invoke
 
@@ -703,15 +784,17 @@ def make_arms(driver, functions, shape, args, gate):
         arms["U"] = unfused
     if "F" in args.arms:
         arms["F"] = lambda: torch.mm(x, w.T, out=fp16)
+    if "F_lora" in args.arms:
+        arms["F_lora"] = bind_fp16_lora(x, w, hidden, up, fp16)
     # Reference is independent of both the header and the K32 implementation.
     gate.check()
     base = x.float() @ w.float().T
     references = {"base": base.half(), "bf16": base.bfloat16()}
-    if any(arm in arms for arm in LORA):
+    if any(arm in arms for arm in W5_LORA):
         references["lora"] = torch.addmm(base, hidden.float(), up.float().T).half()
     for arm in args.arms:
         gate.check()
-        ref = references["bf16" if arm in BF16 else "lora" if arm in LORA else "base"]
+        ref = references["bf16" if arm in BF16 else "lora" if arm in W5_LORA else "base"]
         if arm in functions:
             (bf16 if arm in BF16 else fp16).fill_(math.nan)
         actual = arms[arm]()
@@ -774,6 +857,16 @@ def aggregate(samples, windows=WINDOWS):
     }
 
 
+def speedup_pairs(args):
+    pairs = [("F", "P"), ("U", "L"), *(("B0", arm) for arm in BF16[1:])]
+    pairs.extend(("L" if arm in LORA else "P", arm) for arm in W4_KERNELS)
+    pairs.extend(("P_nobias", arm) for arm in W4_CANDIDATES if arm not in LORA)
+    pairs.append(("I", "N"))
+    if args.candidate_set == "w5":
+        pairs.extend(W5_PAIRS)
+    return [(ref, arm) for ref, arm in pairs if ref in args.arms and arm in args.arms]
+
+
 def measure_shape(shape, arms, log, gate, args):
     estimates = {}
     samples = {arm: [] for arm in args.arms}
@@ -800,14 +893,9 @@ def measure_shape(shape, arms, log, gate, args):
     stats = {arm: aggregate(values, args.windows) for arm, values in samples.items()}
     for item in stats.values():
         item["effective_tops"] = effective_tops(shape, item["median_ms"])
-    pairs = [("F", "P"), ("U", "L"), *(("B0", arm) for arm in BF16[1:])]
-    pairs.extend(("L" if arm in LORA else "P", arm) for arm in W4_KERNELS)
-    pairs.extend(("P_nobias", arm) for arm in W4_CANDIDATES if arm not in LORA)
-    pairs.append(("I", "N"))
     ratios = {
         f"{ref}/{arm}": stats[ref]["median_ms"] / stats[arm]["median_ms"]
-        for ref, arm in pairs
-        if ref in stats and arm in stats
+        for ref, arm in speedup_pairs(args)
     }
     return {"arms": stats, "speedup": ratios, "stable": all(item["stable"] for item in stats.values())}
 

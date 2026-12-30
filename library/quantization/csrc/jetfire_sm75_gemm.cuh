@@ -53,6 +53,7 @@ struct Stage {
     static_assert(BM % rows == 0 && BN % rows == 0);
     uint4 data[vectors];
 
+    template<bool EARLY_LDG = false>
     __device__ __forceinline__ void read(const int8_t* a, const int8_t* b, int stride, int k) {
         int row = threadIdx.x / (BK / 16);
         int col = (threadIdx.x % (BK / 16)) * 16;
@@ -61,7 +62,14 @@ struct Stage {
             constexpr int split = BM / rows;
             const int8_t* src = i < split ? a : b;
             int r = row + (i < split ? i : i - split) * rows;
-            data[i] = *reinterpret_cast<const uint4*>(src + int64_t(r) * stride + k + col);
+            auto* ptr = reinterpret_cast<const uint4*>(src + int64_t(r) * stride + k + col);
+#ifndef JF_SM75_ONLY_WAVE2
+            if constexpr (EARLY_LDG) {
+                data[i] = __ldg(ptr);  // ld.global.nc.v4.u32 on SM75
+                continue;
+            }
+#endif
+            data[i] = *ptr;
         }
     }
 
@@ -92,14 +100,24 @@ __device__ __forceinline__ uint32_t fragment_base(uint32_t base, int row, int la
 // |S8 dot32| <= 2^19, so the biased bits always have FP32 spacing 1.
 template<int MAGIC_BIAS_MODE = 0>
 __device__ __forceinline__ void dot32(
-    const uint32_t (&a)[4], const uint32_t (&b)[4], int n, float scale, float (&acc)[4]
+    const uint32_t (&a)[4], const uint32_t (&b)[4], int row_half, int n, float scale, float (&acc)[4]
 ) {
+#ifndef JF_SM75_ONLY_WAVE2
+    // Rank the eight m8n8 fragments per 32x16 panel by m8 within a
+    // dot32, then row half, then n. This keeps mode 1's exact split
+    // and avoids spills at 6/8 on CUDA 12.8. The MMA order is unchanged.
+    constexpr int eighths[] = {0, 4, 8, 3, 5, 6};
+    static_assert(MAGIC_BIAS_MODE >= 0 && MAGIC_BIAS_MODE <= 5);
+    constexpr int biased_fragments = eighths[MAGIC_BIAS_MODE];
+#else
     static_assert(MAGIC_BIAS_MODE >= 0 && MAGIC_BIAS_MODE <= 2);
+    constexpr int biased_fragments = 4 * MAGIC_BIAS_MODE;
+#endif
     constexpr int magic = 0x4b400000;
     constexpr float neg_magic = -12582912.0f;
     #pragma unroll
     for (int m = 0; m < 2; ++m) {
-        const bool biased = m < MAGIC_BIAS_MODE;
+        const bool biased = 4 * m + 2 * row_half + n < biased_fragments;
         const int seed = biased ? magic : 0;
         int dot[2] = {seed, seed};
         jf_mma_s8_m8n8k16(a[m], b[n], dot);
@@ -145,10 +163,10 @@ template<int WN>
 struct WarpTile {
     float acc[2][WN / 8][4];
 
-    template<bool LEFT_E8, bool RIGHT_E8, int BK, int MAGIC_BIAS_MODE = 0>
+    template<bool LEFT_E8, bool RIGHT_E8, int BK, int MAGIC_BIAS_MODE, class Publish>
     __device__ __forceinline__ void update(
         uint32_t addr_a, uint32_t addr_b, const void* sa, const void* sb,
-        int scale_a_row, int scale_stride, int k
+        int scale_a_row, int scale_stride, int k, Publish publish_next
     ) {
         // Keep a single K32 fragment set live at the two-CTA register limit.
         #pragma unroll 1
@@ -164,12 +182,15 @@ struct WarpTile {
                 int index = (p / 2) * scale_stride + sk;
                 float scale = left * load_scale<RIGHT_E8>(sb, index);
                 uint32_t b[4];
+                // T publishes into the other stage before the last B panel.
+                // A later use lets ptxas sink both read-only LDGs past all IMMA.
+                if (p == WN / 16 - 1) publish_next();
                 jf_ldmatrix_x4((addr_b ^ (sub * 32)) + p * 16 * BK, b);
                 #pragma unroll
                 for (int n = 0; n < 2; ++n) {
                     #pragma unroll
                     for (int m = 0; m < 2; ++m) {
-                        dot32<MAGIC_BIAS_MODE>(a[m], b, n, scale, acc[m][p * 2 + n]);
+                        dot32<MAGIC_BIAS_MODE>(a[m], b, m, n, scale, acc[m][p * 2 + n]);
                     }
                 }
             }
@@ -365,7 +386,7 @@ __device__ __forceinline__ void store_coalesced(
 
 template<bool LEFT_E8, bool RIGHT_E8, bool BIAS, bool LORA, int OUT_MODE, int BM, int BN, int BK,
          int STAGES, int GROUP_M, bool PREFETCH_REG, int THREADS = 256,
-         bool COALESCED = false, bool BURST = false, int MAGIC_BIAS_MODE = 0>
+         bool COALESCED = false, bool BURST = false, int MAGIC_BIAS_MODE = 0, bool EARLY_LDG = false>
 __device__ __forceinline__ void gemm(
     const int8_t* __restrict__ A, const int8_t* __restrict__ B,
     const void* __restrict__ SA, const void* __restrict__ SB,
@@ -415,13 +436,21 @@ __device__ __forceinline__ void gemm(
         #pragma unroll
         for (int i = 0; i < STAGES - 1; ++i) {
             if (i * BK < K_pad) {
-                buffer.read(a, b, K_pad, i * BK);
+                buffer.template read<EARLY_LDG>(a, b, K_pad, i * BK);
                 buffer.write(jf_sm75_smem + i * Buffer::bytes);
             }
         }
     }
     #pragma unroll 1
     for (int k = 0; k < K_pad; k += BK) {
+#ifndef JF_SM75_ONLY_WAVE2
+        Buffer next;
+        if constexpr (EARLY_LDG) {
+            static_assert(PREFETCH_REG && STAGES == 2 && BK == 32 && !BURST);
+            if (k < K_pad - ahead) next.template read<true>(a, b, K_pad, k + ahead);
+            __syncthreads();
+        } else
+#endif
         if constexpr (PREFETCH_REG) {
             // Publish the current stage and retire the previous one at the
             // same barrier. F/O hold k+2 in registers while k+1 is staged.
@@ -438,12 +467,22 @@ __device__ __forceinline__ void gemm(
         } else
 #endif
         {
+            auto publish_next = [&] {
+#ifndef JF_SM75_ONLY_WAVE2
+                if constexpr (EARLY_LDG) {
+                    // The CTA barrier retired all reads of this alternate stage.
+                    if (k < K_pad - ahead) next.write(jf_sm75_smem + (stage ^ Buffer::bytes));
+                }
+#endif
+            };
             warp.template update<LEFT_E8, RIGHT_E8, BK, MAGIC_BIAS_MODE>(
-                addr_a + stage, addr_b + stage, sa, sb, scale_a_row, stride, k);
+                addr_a + stage, addr_b + stage, sa, sb, scale_a_row, stride, k, publish_next);
         }
         if constexpr (PREFETCH_REG) {
-            if (k < K_pad - ahead) buffer.write(jf_sm75_smem + write_stage);
-            write_stage = stage;
+            if constexpr (!EARLY_LDG) {
+                if (k < K_pad - ahead) buffer.write(jf_sm75_smem + write_stage);
+                write_stage = stage;
+            }
         } else {
             __syncthreads();
         }
@@ -471,15 +510,15 @@ __device__ __forceinline__ void gemm(
 
 // Launch with NAME_smem_bytes of dynamic shared memory. Keep the full
 // jf_aligned kernel parameter list for the eventual host dispatch.
-#define JF_SM75_ENTRY(...) JF_SM75_ENTRY_IMPL(__VA_ARGS__, false, false, 0)
-#define JF_SM75_ENTRY_IMPL(NAME, LEFT_E8, RIGHT_E8, BIAS, LORA, OUT_MODE, BM, BN, BK, STAGES, GROUP_M, PREFETCH_REG, THREADS, COALESCED, BURST, MAGIC_BIAS_MODE) \
+#define JF_SM75_ENTRY(...) JF_SM75_ENTRY_IMPL(__VA_ARGS__, false, false, 0, false)
+#define JF_SM75_ENTRY_IMPL(NAME, LEFT_E8, RIGHT_E8, BIAS, LORA, OUT_MODE, BM, BN, BK, STAGES, GROUP_M, PREFETCH_REG, THREADS, COALESCED, BURST, MAGIC_BIAS_MODE, EARLY_LDG) \
 inline constexpr int NAME##_threads = THREADS; \
 inline constexpr int NAME##_smem_bytes = ((BM) + (BN)) * (BK) * (STAGES); \
 extern "C" __global__ __launch_bounds__(THREADS, 2) void NAME( \
     const int8_t* A, const int8_t* B, const void* SA, const void* SB, const void* bias, void* out, \
     int M, int N, int K, int Mp, int Np, int Kp, int Mt, int Nt, int Kt, \
     const uint16_t* hidden, const uint16_t* up, int rank) { \
-    jf_sm75::gemm<LEFT_E8, RIGHT_E8, BIAS, LORA, OUT_MODE, BM, BN, BK, STAGES, GROUP_M, PREFETCH_REG, THREADS, COALESCED, BURST, MAGIC_BIAS_MODE>( \
+    jf_sm75::gemm<LEFT_E8, RIGHT_E8, BIAS, LORA, OUT_MODE, BM, BN, BK, STAGES, GROUP_M, PREFETCH_REG, THREADS, COALESCED, BURST, MAGIC_BIAS_MODE, EARLY_LDG>( \
         A, B, SA, SB, bias, out, M, N, Mp, Kp, hidden, up, rank); \
 }
 
@@ -519,7 +558,7 @@ JF_SM75_ENTRY(jf_sm75_candidate_d, true, true, false, false, 0, 128, 128, 64, 2,
 // EXPERIMENTAL / UNVERIFIED ON SILICON
 // Wave 4: E8/E8 -> FP16, no bias. The vector store path prefers 16-byte aligned output.
 #define JF_SM75_WAVE4_MODE(NAME, STAGES, COALESCED, BURST, LORA, MODE) \
-    JF_SM75_ENTRY_IMPL(NAME, true, true, false, LORA, 1, 128, 128, 32, STAGES, 8, true, 256, COALESCED, BURST, MODE)
+    JF_SM75_ENTRY_IMPL(NAME, true, true, false, LORA, 1, 128, 128, 32, STAGES, 8, true, 256, COALESCED, BURST, MODE, false)
 #define JF_SM75_WAVE4(...) JF_SM75_WAVE4_MODE(__VA_ARGS__, 0)
 JF_SM75_WAVE4(jf_sm75_candidate_e, 2, false, false, false)
 JF_SM75_WAVE4(jf_sm75_candidate_f, 3, false, false, false)
@@ -536,6 +575,18 @@ JF_SM75_WAVE4_MODE(jf_sm75_candidate_m, 2, true,  false, false, 1)
 JF_SM75_WAVE4_MODE(jf_sm75_candidate_n, 2, true,  false, true,  2)
 JF_SM75_WAVE4_MODE(jf_sm75_candidate_o, 3, false, false, false, 2)
 #undef JF_SM75_WAVE4_MODE
+
+// Wave 5: vary one parameter of M at a time. Q reuses the TILE_R=16 epilogue.
+#define JF_SM75_WAVE5(NAME, MODE, GROUP_M, LORA, EARLY_LDG) \
+    JF_SM75_ENTRY_IMPL(NAME, true, true, false, LORA, 1, 128, 128, 32, 2, GROUP_M, true, 256, true, false, MODE, EARLY_LDG)
+JF_SM75_WAVE5(jf_sm75_candidate_p375, 3,  8, false, false)
+JF_SM75_WAVE5(jf_sm75_candidate_p625, 4,  8, false, false)
+JF_SM75_WAVE5(jf_sm75_candidate_p750, 5,  8, false, false)
+JF_SM75_WAVE5(jf_sm75_candidate_q,    1,  8, true,  false)
+JF_SM75_WAVE5(jf_sm75_candidate_r,    1, 12, false, false)
+JF_SM75_WAVE5(jf_sm75_candidate_s,    1, 16, false, false)
+JF_SM75_WAVE5(jf_sm75_candidate_t,    1,  8, false, true)
+#undef JF_SM75_WAVE5
 #endif
 #undef JF_SM75_ENTRY_IMPL
 #undef JF_SM75_ENTRY
