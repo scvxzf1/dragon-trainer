@@ -2357,7 +2357,7 @@ class Anima(ExplicitBlockSwapMixin, nn.Module):
             )
             import torch._inductor.config as _inductor_config
 
-            if _inductor_config.triton.mix_order_reduction and straddles_4096:
+            if getattr(_inductor_config.triton, "mix_order_reduction", False) and straddles_4096:
                 from library.runtime.dynamo import pin_inductor_flag
 
                 pin_inductor_flag("triton.mix_order_reduction", False)
