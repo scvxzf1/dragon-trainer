@@ -2,16 +2,39 @@
 
 from __future__ import annotations
 
+from importlib import import_module
+
 import torch
 from torch import nn
 from torch.nn import functional as F
 
-try:
-    from library import ops
-except ModuleNotFoundError as exc:
-    if exc.name != "triton":
+from library.runtime import device_backend
+
+
+def _load_fusion_ops():
+    hip = device_backend.is_rocm_backend()
+    if hip:
+        # HCU cannot translate CUDA __nv_* symbols. Probe the HIP module
+        # itself once, outside the block loop and torch.compile tracing.
+        try:
+            import_module("triton.language.extra.hip.libdevice")
+        except (ImportError, OSError):
+            return None
+
+    try:
+        from library import ops
+    except ImportError as exc:
+        if isinstance(exc, ModuleNotFoundError) and exc.name == "triton":
+            return None
+        # Shared SiTU imports CUDA libdevice even though Krea's SwiGLU and
+        # sigmoid gate use tl.sigmoid and never call SiTU.
+        if hip and exc.name in {"triton.language.extra.cuda", "triton.language.extra.cuda.libdevice"}:
+            return None
         raise
-    ops = None
+    return ops
+
+
+ops = _load_fusion_ops()
 
 
 def _plain(module, expected):
