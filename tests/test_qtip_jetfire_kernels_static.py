@@ -297,7 +297,9 @@ def test_wht_static_ir(fmt, dtype, stochastic):
         SIGN_MASK=(1 << 63) | 5, BLOCK_K=128 if fmt == "e8m0_k128" else 64, IS_E8M0=e8,
         STOCHASTIC_ROUNDING=stochastic,
     )
-    assert body.count("tt.gather ") == 6
+    assert body.count("tt.gather ") == 0
+    assert body.count("tt.split ") == 6
+    assert body.count("tt.join ") == 6
     assert body.count("tt.precise_divf") == (1 if e8 else 2)
 
 

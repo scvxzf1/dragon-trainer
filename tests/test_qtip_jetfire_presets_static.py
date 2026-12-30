@@ -50,6 +50,7 @@ def test_qtip4b_jetfire_options(family):
     if family == "moss_image":
         assert cfg["selective_checkpoint"] == "retain_attention"
         assert cfg["gradient_checkpointing"] is False
+        assert cfg["qtip_jetfire_cache_mib"] == 512
     else:
         assert cfg["selective_checkpoint"] == "off"
         assert cfg["gradient_checkpointing"] is True
@@ -64,7 +65,7 @@ def test_qtip4b_jetfire_options(family):
         "backward_scale_format": "fp32",
         "stochastic_rounding": True,
         "shared_qkv": True,
-        "cache_mib": 0,
+        "cache_mib": 512 if family == "moss_image" else 0,
     }
 
 

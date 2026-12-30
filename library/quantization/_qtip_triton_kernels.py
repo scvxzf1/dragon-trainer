@@ -5,6 +5,23 @@ import triton.language as tl
 
 
 @triton.jit
+def _wht64_butterfly(values, ROWS: tl.constexpr):
+    """6-stage in-register Walsh-Hadamard butterfly on (ROWS, 64) FP32 without tl.gather."""
+    a, b = tl.split(tl.reshape(values, (ROWS, 32, 2)))
+    v = tl.reshape(tl.join(a + b, a - b), (ROWS, 64))
+    a, b = tl.split(tl.permute(tl.reshape(v, (ROWS, 16, 2, 2)), (0, 1, 3, 2)))
+    v = tl.reshape(tl.permute(tl.join(a + b, a - b), (0, 1, 3, 2)), (ROWS, 64))
+    a, b = tl.split(tl.permute(tl.reshape(v, (ROWS, 8, 2, 4)), (0, 1, 3, 2)))
+    v = tl.reshape(tl.permute(tl.join(a + b, a - b), (0, 1, 3, 2)), (ROWS, 64))
+    a, b = tl.split(tl.permute(tl.reshape(v, (ROWS, 4, 2, 8)), (0, 1, 3, 2)))
+    v = tl.reshape(tl.permute(tl.join(a + b, a - b), (0, 1, 3, 2)), (ROWS, 64))
+    a, b = tl.split(tl.permute(tl.reshape(v, (ROWS, 2, 2, 16)), (0, 1, 3, 2)))
+    v = tl.reshape(tl.permute(tl.join(a + b, a - b), (0, 1, 3, 2)), (ROWS, 64))
+    a, b = tl.split(tl.permute(tl.reshape(v, (ROWS, 2, 32)), (0, 2, 1)))
+    return tl.reshape(tl.permute(tl.join(a + b, a - b), (0, 2, 1)), (ROWS, 64))
+
+
+@triton.jit
 def _qtip_wht64_kernel(
     X, Y, M, STRIDE_M, STRIDE_K, IN_COLS: tl.constexpr, OUT_COLS: tl.constexpr,
     BLOCKS_PER_ROW: tl.constexpr, SIGN_MASK: tl.constexpr, INVERSE: tl.constexpr,
@@ -21,12 +38,7 @@ def _qtip_wht64_kernel(
     negative = ((tl.full((), SIGN_MASK, tl.uint64) >> lanes.to(tl.uint64)) & 1) != 0
     if not INVERSE:
         values = tl.where(negative[None, :], -values, values)
-    for stage in tl.static_range(6):
-        stride = 1 << stage
-        partners = tl.broadcast_to((lanes ^ stride)[None, :], (BLOCK_ROWS, 64))
-        other = tl.gather(values, partners, axis=1)
-        values = tl.where((lanes[None, :] & stride) != 0, other - values, values + other)
-    values *= 0.125
+    values = _wht64_butterfly(values, BLOCK_ROWS) * 0.125
     if INVERSE:
         values = tl.where(negative[None, :], -values, values)
     tl.store(
