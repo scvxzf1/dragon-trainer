@@ -51,6 +51,18 @@ if flash_attn is not None:
     except ImportError:
         pass
 
+flash_attn_hip_compat_active = False
+if _flash_interface is not None and not flash_attn_v100_provider:
+    from library.runtime.device_backend import is_rocm_backend
+
+    if is_rocm_backend():
+        from networks.flash_attn_hip_compat import wrap_flash_attn_func
+
+        flash_attn_func = wrap_flash_attn_func(_flash_interface)
+        flash_attn_hip_compat_active = (
+            flash_attn_func is not _flash_interface.flash_attn_func
+        )
+
 _flash_attn_forward = getattr(_flash_interface, "_flash_attn_forward", None)
 _wrapped_flash_attn_forward = getattr(
     _flash_interface, "_wrapped_flash_attn_forward", None
