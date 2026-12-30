@@ -1,4 +1,4 @@
-import { FIELD_OPTIONS, FIELD_OPTION_LABELS } from "./domain/labels-options.js";
+import { FIELD_LABEL_ZH, FIELD_OPTIONS, FIELD_OPTION_LABELS } from "./domain/labels-options.js";
 
 export type TrainingFieldKind =
   "text" | "number" | "boolean" | "select" | "json";
@@ -310,6 +310,52 @@ export const TRAINING_FIELDS: TrainingFieldSpec[] = [
     group: "resources",
     kind: "select",
     options: FIELD_OPTIONS.base_compute.map(String),
+  },
+  {
+    key: "qtip_jetfire",
+    label: FIELD_LABEL_ZH.qtip_jetfire,
+    group: "resources",
+    kind: "boolean",
+    defaultValue: false,
+  },
+  {
+    key: "qtip_jetfire_scale",
+    label: FIELD_LABEL_ZH.qtip_jetfire_scale,
+    group: "resources",
+    kind: "select",
+    options: FIELD_OPTIONS.qtip_jetfire_scale.map(String),
+    defaultValue: "e8m0",
+  },
+  {
+    key: "qtip_jetfire_backward_scale",
+    label: FIELD_LABEL_ZH.qtip_jetfire_backward_scale,
+    group: "resources",
+    kind: "select",
+    options: FIELD_OPTIONS.qtip_jetfire_backward_scale.map(String),
+    defaultValue: "fp32",
+  },
+  {
+    key: "qtip_jetfire_stochastic_rounding",
+    label: FIELD_LABEL_ZH.qtip_jetfire_stochastic_rounding,
+    group: "resources",
+    kind: "boolean",
+    defaultValue: false,
+  },
+  {
+    key: "qtip_jetfire_shared_qkv",
+    label: FIELD_LABEL_ZH.qtip_jetfire_shared_qkv,
+    group: "resources",
+    kind: "boolean",
+    defaultValue: true,
+  },
+  {
+    key: "qtip_jetfire_cache_mib",
+    label: FIELD_LABEL_ZH.qtip_jetfire_cache_mib,
+    group: "resources",
+    kind: "number",
+    min: 0,
+    step: 64,
+    defaultValue: 0,
   },
   {
     key: "attn_mode",

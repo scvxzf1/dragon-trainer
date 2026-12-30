@@ -38,6 +38,13 @@ export const JETFIRE_FIELD_KEYS = new Set([
     'jetfire_mode', 'jetfire_scope', 'jetfire_fused_nonlinear', ...JETFIRE_BACKWARD_FIELD_KEYS,
 ]);
 
+// The current UI catalog omits QuantizationCapabilitySpec.supports_qtip_runtime.
+const QTIP_RUNTIME_FAMILIES = new Set(['krea2_raw', 'z_image', 'qwen_image_2_1', 'moss_image']);
+const QTIP_JETFIRE_CHILD_KEYS = new Set([
+    'qtip_jetfire_scale', 'qtip_jetfire_backward_scale', 'qtip_jetfire_stochastic_rounding',
+    'qtip_jetfire_shared_qkv', 'qtip_jetfire_cache_mib',
+]);
+
 const PIPELINE_PARALLEL_FIELD_KEYS = new Set([
     'pipeline_parallel',
     'pipeline_parallel_stages',
@@ -678,6 +685,29 @@ export function configFieldAvailability(key, context = {}) {
         }
         if (!jetfireFieldModeSupported(key, context.values)) {
             return unavailable('仅在 Jetfire 双向 INT8（bidirectional_int8）模式下生效。', 'jetfire-backward-mode');
+        }
+    }
+    if (key === 'qtip_jetfire' || QTIP_JETFIRE_CHILD_KEYS.has(key)) {
+        const parent = key === 'qtip_jetfire';
+        const active = toggleEnabled(context, 'qtip_jetfire');
+        const supported = ui?.supports_qtip_runtime ?? QTIP_RUNTIME_FAMILIES.has(familyCapability?.name);
+        if (supported !== true) {
+            return {
+                visible: parent,
+                enabled: parent && active,
+                code: 'qtip-jetfire-model-family',
+                reason: active ? '当前模型族不支持 QTIP 权重，请关闭 QTIP + Block INT8。' : '当前模型族不支持 QTIP 权重。',
+            };
+        }
+        if (parent && baseCompute !== 'bf16') {
+            return {
+                enabled: active,
+                code: 'qtip-jetfire-base-compute',
+                reason: 'QTIP 预量化权重要求 base_compute="bf16"，请将底模计算路径切换为 BF16 标准计算。',
+            };
+        }
+        if (!parent && !active) {
+            return { ...unavailable('请先开启 QTIP + Block INT8。', 'qtip-jetfire-disabled'), visible: false };
         }
     }
 

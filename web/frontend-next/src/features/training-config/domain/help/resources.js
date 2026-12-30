@@ -434,6 +434,56 @@ export const FIELD_HELP_RESOURCES_ZH = {
     ],
     relatedKeys: ['base_compute', 'jetfire_mode', 'jetfire_stochastic_rounding', 'torch_compile', 'dit_triton_fusion'],
   },
+  qtip_jetfire: {
+    version: 2,
+    summary: '对 QTIP 预量化权重在旋转域执行 Block INT8 计算，默认关闭（false）。',
+    recommendation: '选择 convert-qtip 导出的 qtip_1mad_v1 权重，保持 base_compute=bf16，再开启此项。',
+    constraints: [
+      '支持 Krea-2、Z-Image、Qwen Image 2.1 和 MOSS-Image。使用普通 LoRA、mixed_precision=bf16 和 torch_compile=false。',
+      { text: 'MOSS-Image 4-bit 在 GA102 上训练 1000 步，峰值已分配 / 预留显存为 7.78 / 9.37 GiB。', families: ['moss_image'] },
+    ],
+    relatedKeys: ['pretrained_model_name_or_path', 'base_compute', 'qtip_jetfire_scale', 'qtip_jetfire_backward_scale', 'qtip_jetfire_stochastic_rounding', 'qtip_jetfire_shared_qkv', 'qtip_jetfire_cache_mib'],
+  },
+  qtip_jetfire_scale: {
+    version: 2,
+    summary: '设置 QTIP 权重和前向激活的 INT8 分块尺度格式，默认 e8m0。',
+    recommendation: '通常保留 e8m0。需要对比缩放精度时可选 fp32。',
+    options: [
+      { value: 'e8m0', when: '每个 32×32 块使用 2 的幂作为尺度。' },
+      { value: 'fp32', when: '用单精度浮点数保存尺度。' },
+      { value: 'e8m0_k128', when: '沿 K 维让相邻四个块共享一个 E8M0 尺度（32×128）。' },
+    ],
+    relatedKeys: ['qtip_jetfire', 'qtip_jetfire_backward_scale'],
+  },
+  qtip_jetfire_backward_scale: {
+    version: 2,
+    summary: '设置 QTIP 反向梯度的 INT8 分块尺度格式，默认 fp32。',
+    recommendation: '建议保留 fp32，前向尺度可单独设置。',
+    options: [
+      { value: 'fp32', when: '用单精度浮点数保存梯度尺度。' },
+      { value: 'e8m0', when: '将梯度尺度限制为 2 的幂。' },
+    ],
+    relatedKeys: ['qtip_jetfire', 'qtip_jetfire_scale', 'qtip_jetfire_stochastic_rounding'],
+  },
+  qtip_jetfire_stochastic_rounding: {
+    version: 2,
+    summary: '量化 QTIP 前向激活和反向梯度时使用随机舍入，默认关闭（false）。',
+    recommendation: '需要减小舍入偏差时可开启。MOSS 的 qtip_4b_jetfire 档位会自动开启此项。',
+    relatedKeys: ['qtip_jetfire', 'qtip_jetfire_backward_scale', 'moss_compute_profile'],
+  },
+  qtip_jetfire_shared_qkv: {
+    version: 2,
+    summary: '让兼容的 QKV 或 QKV + Gate 投影共享一次输入旋转，默认开启（true）。',
+    recommendation: '保持开启可减少重复计算。需要对比各投影独立旋转的结果时再关闭。',
+    relatedKeys: ['qtip_jetfire'],
+  },
+  qtip_jetfire_cache_mib: {
+    version: 2,
+    summary: '设置从前向保留到反向的已解包 INT8 权重缓存预算，默认 0 MiB（关闭）。',
+    recommendation: '显存紧张时保留 0。有余量时可按 64 MiB 逐步增加预算，减少反向重复解包。',
+    constraints: ['预算必须是非负整数，单位为 MiB。'],
+    relatedKeys: ['qtip_jetfire'],
+  },
   dit_triton_fusion: {
     version: 2,
     summary: '在五个模型族的 Eager 训练和推理中融合支持的 DiT 算子，主要用于未开启 torch_compile 的路径（默认关闭）。',

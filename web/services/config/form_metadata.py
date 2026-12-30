@@ -211,6 +211,30 @@ FIELD_HELP: dict[str, dict[str, str]] = {
         "en": "[Experimental] Fuse normalization, modulation and MLP activations into 32x32 block-INT8 inputs on all five model families. Switching to Jetfire in the WebUI normally enables fusion. For Anima and Z-Image in eager mode (torch_compile=false) with DiT norm fusion (dit_triton_fusion=auto, all or a list containing norm), the WebUI leaves this choice manual. Loading a config preserves the saved value. The CLI default is off.",
         "ko": "[실험적] 다섯 모델 계열에서 정규화, 변조 및 MLP 활성 함수를 32x32 블록 INT8 입력으로 융합합니다. WebUI에서 Jetfire로 전환하면 일반적으로 켜집니다. Anima와 Z-Image의 eager 모드(torch_compile=false)에서 DiT norm 융합(dit_triton_fusion이 auto, all 또는 norm을 포함한 목록)을 사용하면 수동 선택을 유지합니다. 설정을 열 때는 저장된 값을 따릅니다. CLI 기본값은 꺼짐입니다.",
     },
+    "qtip_jetfire": {
+        "en": "Run Block INT8 in the QTIP rotation domain (default false). Requires a prequantized qtip_1mad_v1 checkpoint, base_compute=bf16, mixed_precision=bf16, torch_compile=false and plain LoRA. A 1,000-step MOSS-Image 4-bit run on GA102 peaked at 7.78 / 9.37 GiB of allocated / reserved VRAM.",
+        "ko": "QTIP 회전 영역에서 Block INT8 연산을 수행합니다(기본값 false). 사전 양자화된 qtip_1mad_v1 체크포인트와 base_compute=bf16, mixed_precision=bf16, torch_compile=false, 일반 LoRA가 필요합니다. GA102에서 MOSS-Image 4비트 모델을 1,000스텝 학습했을 때 최대 할당 / 예약 VRAM은 7.78 / 9.37 GiB였습니다.",
+    },
+    "qtip_jetfire_scale": {
+        "en": "Block scale format for QTIP weights and forward activations. Choose e8m0 (default), fp32 or e8m0_k128 to share an E8M0 scale across 128 columns.",
+        "ko": "QTIP 가중치와 순전파 활성값의 블록 스케일 형식입니다. e8m0(기본값), fp32 또는 128개 열이 E8M0 스케일을 공유하는 e8m0_k128을 선택합니다.",
+    },
+    "qtip_jetfire_backward_scale": {
+        "en": "Scale QTIP gradients during backpropagation with fp32 (default) or power-of-two e8m0 block scales.",
+        "ko": "QTIP 역전파 기울기에 fp32(기본값) 또는 2의 거듭제곱인 e8m0 블록 스케일을 적용합니다.",
+    },
+    "qtip_jetfire_stochastic_rounding": {
+        "en": "Use stochastic rounding for QTIP forward activations and backward gradients (default false). The MOSS qtip_4b_jetfire profile enables it.",
+        "ko": "QTIP 순전파 활성값과 역전파 기울기를 양자화할 때 확률적 반올림을 사용합니다(기본값 false). MOSS의 qtip_4b_jetfire 프로필에서는 켜집니다.",
+    },
+    "qtip_jetfire_shared_qkv": {
+        "en": "Share the QTIP input rotation across compatible QKV or QKV + Gate projections to avoid repeated work (default true).",
+        "ko": "호환되는 QKV 또는 QKV + Gate 투영이 QTIP 입력 회전 결과를 공유해 중복 연산을 줄입니다(기본값 true).",
+    },
+    "qtip_jetfire_cache_mib": {
+        "en": "VRAM budget in MiB for keeping unpacked INT8 weights from the forward pass through backpropagation. Set a nonnegative integer. The default 0 disables caching.",
+        "ko": "순전파에서 압축을 푼 INT8 가중치를 역전파까지 보관할 VRAM 예산입니다. MiB 단위로 0 이상의 정수를 입력하세요. 기본값 0은 캐시를 끕니다.",
+    },
     "dit_triton_fusion": {
         "en": "Eager DiT Triton fusion for training and inference: off (default), auto (no packing), all, or a comma-separated subset of norm, act, rope, pack. MOSS-specific settings take priority.",
         "ko": "Eager 학습 및 추론용 DiT Triton 융합입니다. off(기본값), auto(패킹 제외), all 또는 norm, act, rope, pack의 쉼표 구분 조합을 선택합니다. MOSS 전용 설정이 우선합니다.",
@@ -527,6 +551,12 @@ FORM_GROUPS = {
         "jetfire_backward_scale",
         "jetfire_stochastic_rounding",
         "jetfire_fused_nonlinear",
+        "qtip_jetfire",
+        "qtip_jetfire_scale",
+        "qtip_jetfire_backward_scale",
+        "qtip_jetfire_stochastic_rounding",
+        "qtip_jetfire_shared_qkv",
+        "qtip_jetfire_cache_mib",
         "dit_triton_fusion",
         "moss_compute_profile",
         "moss_triton_fusion",

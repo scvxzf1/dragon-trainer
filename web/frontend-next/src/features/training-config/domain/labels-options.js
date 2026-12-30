@@ -90,6 +90,12 @@ export const FIELD_LABEL_ZH = {
     jetfire_backward_scale: 'Jetfire 反向缩放格式',
     jetfire_stochastic_rounding: 'Jetfire 反向随机舍入 (Philox SR)',
     jetfire_fused_nonlinear: 'Jetfire 融合非线性 (Norm/激活→INT8)',
+    qtip_jetfire: 'QTIP + Block INT8',
+    qtip_jetfire_scale: 'QTIP 前向尺度',
+    qtip_jetfire_backward_scale: 'QTIP 反向尺度',
+    qtip_jetfire_stochastic_rounding: 'QTIP 反向随机舍入 (SR)',
+    qtip_jetfire_shared_qkv: 'QTIP 共享 QKV 输入旋转',
+    qtip_jetfire_cache_mib: 'QTIP 解包缓存预算 (MiB)',
     dit_triton_fusion: 'DiT Triton 融合算子',
     moss_compute_profile: 'MOSS 计算档位',
     moss_triton_fusion: 'MOSS Triton 融合算子',
@@ -381,6 +387,8 @@ export const FIELD_OPTIONS = {
     jetfire_mode: ['bidirectional_int8', 'forward_int8_backward_bf16'],
     jetfire_scope: ['main_blocks', 'mlp', 'all'],
     jetfire_backward_scale: ['fp32', 'e8m0'],
+    qtip_jetfire_scale: ['e8m0', 'fp32', 'e8m0_k128'],
+    qtip_jetfire_backward_scale: ['fp32', 'e8m0'],
     dit_triton_fusion: ['off', 'auto', 'all', 'norm', 'act', 'rope', 'pack'],
     moss_compute_profile: ['jetfire_fused_sr', 'qtip_4b_jetfire', 'jetfire_pure', 'bf16', 'custom'],
     moss_triton_fusion: ['off', 'all', 'situ', 'norm'],
@@ -546,6 +554,15 @@ export const FIELD_OPTION_LABELS = {
     },
     jetfire_backward_scale: {
         fp32: 'FP32 缩放',
+        e8m0: 'E8M0（2 的幂缩放）',
+    },
+    qtip_jetfire_scale: {
+        e8m0: 'E8M0（2 的幂缩放，默认）',
+        fp32: 'FP32（单精度缩放）',
+        e8m0_k128: 'E8M0 K128（沿 K 维每 128 列共享尺度）',
+    },
+    qtip_jetfire_backward_scale: {
+        fp32: 'FP32（单精度缩放，默认）',
         e8m0: 'E8M0（2 的幂缩放）',
     },
     dit_triton_fusion: {
