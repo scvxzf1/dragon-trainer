@@ -27,6 +27,7 @@ MOSS_RECOMMENDED_COMPUTE_DEFAULTS: dict[str, Any] = {
 
 MOSS_COMPUTE_PROFILE_CHOICES: tuple[str, ...] = (
     "jetfire_fused_sr",
+    "qtip_4b_jetfire",
     "jetfire_pure",
     "bf16",
     "custom",
@@ -35,6 +36,7 @@ MOSS_COMPUTE_PROFILE_CHOICES: tuple[str, ...] = (
 MOSS_COMPUTE_PROFILES: dict[str, dict[str, Any]] = {
     "jetfire_fused_sr": {
         "base_compute": "w8a8_jetfire",
+        "qtip_jetfire": False,
         "jetfire_mode": "bidirectional_int8",
         "jetfire_scope": "main_blocks",
         "jetfire_backward_scale": "fp32",
@@ -42,8 +44,20 @@ MOSS_COMPUTE_PROFILES: dict[str, dict[str, Any]] = {
         "jetfire_fused_nonlinear": True,
         "moss_triton_fusion": "all",
     },
+    "qtip_4b_jetfire": {
+        "base_compute": "bf16",
+        "qtip_jetfire": True,
+        "qtip_jetfire_scale": "e8m0",
+        "qtip_jetfire_backward_scale": "fp32",
+        "qtip_jetfire_stochastic_rounding": True,
+        "qtip_jetfire_shared_qkv": True,
+        "moss_triton_fusion": "all",
+        "gradient_checkpointing": False,
+        "selective_checkpoint": "retain_attention",
+    },
     "jetfire_pure": {
         "base_compute": "w8a8_jetfire",
+        "qtip_jetfire": False,
         "jetfire_mode": "bidirectional_int8",
         "jetfire_scope": "main_blocks",
         "jetfire_backward_scale": "fp32",
@@ -53,6 +67,7 @@ MOSS_COMPUTE_PROFILES: dict[str, dict[str, Any]] = {
     },
     "bf16": {
         "base_compute": "bf16",
+        "qtip_jetfire": False,
         "jetfire_mode": "bidirectional_int8",
         "jetfire_scope": "main_blocks",
         "jetfire_backward_scale": "fp32",
@@ -83,6 +98,16 @@ def normalize_moss_compute_profile(value: Any) -> str:
 
 def infer_moss_compute_profile(values: Mapping[str, Any]) -> str:
     """Return the matching compute profile name, or ``custom`` if modified."""
+    if is_flag_enabled(values.get("qtip_jetfire", False)):
+        qtip_preset = MOSS_COMPUTE_PROFILES["qtip_4b_jetfire"]
+        for key, expected in qtip_preset.items():
+            raw = values.get(key)
+            if isinstance(expected, bool):
+                if key not in values or is_flag_enabled(raw) is not expected:
+                    return "custom"
+            elif str(raw or "").strip().lower() != expected:
+                return "custom"
+        return "qtip_4b_jetfire"
     raw_compute = values.get("base_compute", "bf16")
     try:
         compute = normalize_base_compute(raw_compute)

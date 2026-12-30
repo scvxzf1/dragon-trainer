@@ -95,9 +95,10 @@ def add_sd_models_arguments(parser: argparse.ArgumentParser):
     parser.add_argument(
         "--moss_compute_profile",
         type=str,
-        choices=("jetfire_fused_sr", "jetfire_pure", "bf16", "custom"),
+        choices=("jetfire_fused_sr", "qtip_4b_jetfire", "jetfire_pure", "bf16", "custom"),
         default="custom",
         help="MOSS-Image compute profile preset: jetfire_fused_sr (default), "
+        "qtip_4b_jetfire (low-VRAM 4-bit QTIP + Block INT8), "
         "jetfire_pure, bf16, or custom (individual flags).",
     )
     parser.add_argument(
@@ -1040,6 +1041,44 @@ def _add_jetfire_training_arguments(parser: argparse.ArgumentParser) -> None:
     )
 
 
+class _NonNegativeIntAction(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        if values < 0:
+            raise argparse.ArgumentError(self, "expected a nonnegative integer")
+        setattr(namespace, self.dest, values)
+
+
+def _add_qtip_jetfire_training_arguments(parser: argparse.ArgumentParser) -> None:
+    from library.quantization.training import QTIP_JETFIRE_BACKWARD_SCALES, QTIP_JETFIRE_SCALES
+
+    group = parser.add_argument_group("QTIP 1MAD / Block INT8 training")
+    group.add_argument(
+        "--qtip_jetfire", action="store_true", default=False,
+        help="Use rotation-domain Block INT8 (QtipJetfireLinear) on prequantized qtip_1mad_v1 "
+        "checkpoints. Requires --base_compute bf16 --mixed_precision bf16 and plain LoRA.",
+    )
+    group.add_argument(
+        "--qtip_jetfire_scale", choices=QTIP_JETFIRE_SCALES, default="e8m0",
+        help="Block scale format for QTIP weights and forward activations.",
+    )
+    group.add_argument(
+        "--qtip_jetfire_backward_scale", choices=QTIP_JETFIRE_BACKWARD_SCALES, default="fp32",
+        help="Block scale format for QTIP backward gradients.",
+    )
+    group.add_argument(
+        "--qtip_jetfire_stochastic_rounding", action=argparse.BooleanOptionalAction, default=False,
+        help="Use stochastic rounding for QTIP Jetfire activations and gradients.",
+    )
+    group.add_argument(
+        "--qtip_jetfire_shared_qkv", action=argparse.BooleanOptionalAction, default=True,
+        help="Share input rotation across compatible QKV or QKV+Gate projections with --qtip_jetfire.",
+    )
+    group.add_argument(
+        "--qtip_jetfire_cache_mib", type=int, action=_NonNegativeIntAction, default=0,
+        help="MiB budget for caching unpacked INT8 weights from forward to backward (0 disables caching).",
+    )
+
+
 def add_dit_training_arguments(parser: argparse.ArgumentParser):
     parser.add_argument(
         "--use_text_cache",
@@ -1235,6 +1274,7 @@ def add_dit_training_arguments(parser: argparse.ArgumentParser):
         ),
     )
     _add_jetfire_training_arguments(parser)
+    _add_qtip_jetfire_training_arguments(parser)
     parser.add_argument(
         "--nf4_prequantized_path",
         type=str,
@@ -1485,6 +1525,7 @@ def add_dit_training_arguments(parser: argparse.ArgumentParser):
             "off",
             "adapter_aware",
             "split_attention",
+            "retain_attention",
             "every_other",
             "mlp_only",
             "mlp_layer1_only",
@@ -1499,6 +1540,8 @@ def add_dit_training_arguments(parser: argparse.ArgumentParser):
             "intermediates; split_attention caches fused self-attention SDPA in "
             "resident eager Anima blocks (attn_mode=torch or mem_efficient, "
             "gradient_checkpointing=false); "
+            "retain_attention keeps attention outputs on MOSS with --qtip_jetfire "
+            "(gradient_checkpointing=false, blocks_to_swap=0); "
             "mlp_only checkpoints each block's full MLP branch; mlp_layer1_only "
             "checkpoints only MLP layer1+GELU; peak_blocks_* applies only to "
             "--selective_checkpoint_blocks."

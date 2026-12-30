@@ -421,12 +421,19 @@ def check_training_compat(  # guard-ok: preserve established validation ordering
             message,
         )
 
-    if selective_checkpoint not in VALID_SELECTIVE_CHECKPOINTS:
+    valid_selective = VALID_SELECTIVE_CHECKPOINTS
+    if (
+        _bool_value(_get(config, "qtip_jetfire"))
+        and "retain_attention" in family_spec.quantization.selective_checkpoint_modes
+    ):
+        # The QTIP guard below also requires a matching manifest and no full checkpointing.
+        valid_selective = valid_selective | {"retain_attention"}
+    if selective_checkpoint not in valid_selective:
         out.error(
             "invalid_selective_checkpoint",
             "selective_checkpoint",
             "--selective_checkpoint must be one of: "
-            + ", ".join(sorted(VALID_SELECTIVE_CHECKPOINTS)),
+            + ", ".join(sorted(valid_selective)),
         )
     elif selective_checkpoint == "split_attention":
         attention = str(_get(config, "attn_mode", "") or "").strip().lower()

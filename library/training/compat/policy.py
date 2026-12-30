@@ -15,6 +15,7 @@ VALID_SELECTIVE_CHECKPOINTS = {
     "adapter_aware",
     "split_attention",
     "every_other",
+    "retain_attention",
     "mlp_only",
     "mlp_layer1_only",
     "peak_blocks_adapter_aware",

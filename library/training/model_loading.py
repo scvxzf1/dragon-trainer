@@ -249,6 +249,19 @@ def load_unet_lazily(trainer, args, weight_dtype, accelerator, text_encoders) ->
     ):
         from library.quantization.qtip_linear import enable_qtip_block_swap
         enable_qtip_block_swap(model)
+    from library.quantization.training import qtip_jetfire_enabled, resolve_qtip_jetfire_options
+    if qtip_jetfire_enabled(args):
+        from library.quantization.qtip_jetfire_wiring import apply_qtip_jetfire_to_training_model
+
+        qopts = resolve_qtip_jetfire_options(args)
+        apply_qtip_jetfire_to_training_model(
+            model,
+            family=family,
+            scale_format=qopts["scale_format"],
+            backward_scale_format=qopts["backward_scale_format"],
+            stochastic_rounding=qopts["stochastic_rounding"],
+            shared_qkv=qopts["shared_qkv"],
+        )
     return model, loaded_text_encoders
 
 

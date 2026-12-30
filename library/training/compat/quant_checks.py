@@ -119,6 +119,13 @@ def _check_qtip_checkpoint_compat(
     config: Mapping[str, Any] | object,
     spec: ModelFamilySpec | None,
 ) -> None:
+    from library.quantization.training import qtip_jetfire_enabled, qtip_training_errors
+
+    try:
+        jetfire = qtip_jetfire_enabled(config)
+    except ValueError as exc:
+        out.error("invalid_qtip_jetfire", "qtip_jetfire", str(exc))
+        return
     manifest, invalid_reason = _inspect_qtip_weights_manifest(config)
     if invalid_reason is not None:
         out.error(
@@ -126,9 +133,15 @@ def _check_qtip_checkpoint_compat(
             "pretrained_model_name_or_path",
             f"Invalid QTIP 1MAD checkpoint: {invalid_reason}.",
         )
-        return
     if manifest is None:
-        return
+        if not jetfire:
+            return
+        out.error(
+            "qtip_jetfire_requires_qtip_checkpoint",
+            "qtip_jetfire",
+            "--qtip_jetfire requires a prequantized qtip_1mad_v1 safetensors checkpoint "
+            "with a valid QTIP 1MAD manifest. Check --pretrained_model_name_or_path.",
+        )
     if spec is None:
         out.error(
             "qtip_unsupported_family",
@@ -136,16 +149,15 @@ def _check_qtip_checkpoint_compat(
             "Missing model family capability spec; refusing pre-quantized QTIP 1MAD training weights.",
         )
         return
-    if manifest["family"] != spec.name:
+    if manifest is not None and manifest["family"] != spec.name:
         out.error(
             "qtip_family_mismatch",
             "pretrained_model_name_or_path",
             f"QTIP 1MAD checkpoint belongs to family={manifest['family']!r}, "
             f"not {spec.name!r}.",
         )
-        return
-    from library.quantization.training import qtip_training_errors
-
+        if not jetfire:
+            return
     if not spec.quantization.supports_qtip_runtime:
         out.error(
             "qtip_unsupported_family",
@@ -155,16 +167,11 @@ def _check_qtip_checkpoint_compat(
         return
     errors = qtip_training_errors(spec.name, config)
     if errors:
-        field = (
-            "block_swap_transfer_dtype"
-            if str(_get(config, "base_compute", "bf16") or "bf16").strip().lower() == "bf16"
-            and str(_get(config, "block_swap_transfer_dtype", "bf16") or "bf16").strip().lower() != "bf16"
-            else (
-                "base_compute"
-                if str(_get(config, "base_compute", "bf16") or "bf16").strip().lower() != "bf16"
-                else "pretrained_model_name_or_path"
-            )
-        )
+        field = "qtip_jetfire" if jetfire else "pretrained_model_name_or_path"
+        if str(_get(config, "base_compute", "bf16") or "bf16").strip().lower() != "bf16":
+            field = "base_compute"
+        elif str(_get(config, "block_swap_transfer_dtype", "bf16") or "bf16").strip().lower() != "bf16":
+            field = "block_swap_transfer_dtype"
         out.error(
             "qtip_training_contract",
             field,
