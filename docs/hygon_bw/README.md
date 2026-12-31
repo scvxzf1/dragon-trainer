@@ -41,9 +41,9 @@
 | --- | --- | --- | --- | --- |
 | **Anima** | 已就绪（5.24 GiB） | 完成 | **真权重千步训练 + `--resume` + 双种子出图 + Kineto 剖析** | `suite_v2` 16/16、Phase 2 A/B、`mlpckpt+bs=2` 中位 `867.74 ms`（`2.305 img/s`） |
 | **MOSS-Image** | 已就绪（25.36 GiB） | 完成 | **真权重千步训练 + `--resume` + 双种子 `1024×1024` 出图 + Kineto 剖析** | `fusion=all` `bs=1` `1540.38 ms`（**+30.4%**）、`bs=2` `2772.67 ms`（**+44.8%** vs M0 / **3.00×** vs `torch`） |
-| **Krea-2** | 未下载 | Wave 3 完成 | **离线契约 + 真卡合成冒烟通过**（真权重待验收） | HIP 下 `_cudnn_attention` 路由 `sdpa_backend_context("torch")`，`krea2_attn_fp16` 显式 fail-closed |
-| **Z-Image** | 未下载 | Wave 3 完成 | **离线契约 + 真卡合成冒烟通过**（真权重待验收） | 原生 SDPA 护卫通过，`torch_compile` 禁令保持 |
-| **Qwen Image 2.1** | 未下载 | Wave 3 完成 | **离线契约 + 真卡合成冒烟通过**（真权重待验收） | 4D `[B,64,H,W]`、`native_silu`/`native_layer_norm` 与 native SDPA 护卫通过 |
+| **Krea-2** | 已落盘 `/tmp/models/krea2/`（`35.16 GB` + VAE 软链） | Wave 3 + P1/P4 完成 | **P2 LoRA 真卡 `B0/B1/B2` 与 `B2_nogckpt` 通过**（`2.97×`）；P4 全参根因已定位并本地修复（`a36b7324`），待 SSH 恢复补跑 | [three_family_bw_validation.md](three_family_bw_validation.md)；HIP 下 `_cudnn_attention` 路由 `sdpa_backend_context("torch")`，`krea2_attn_fp16` 显式 fail-closed |
+| **Z-Image** | 已落盘 `/tmp/models/z_image/`（`20.55 GB`） | Wave 3 + P1/P4 完成 | **P2 LoRA `B0/B1/B2` 通过**（`1.27×` / `-5.2 GiB`）；**P4 全参 `0→5→10` 续训通过**（冷启 TE 默认 GPU 修复已提交 `a36b7324`，待重测） | [three_family_bw_validation.md](three_family_bw_validation.md)；`torch_compile` 禁令保持，`diffusers 0.38.0` 暂走 `attn_mode=torch` |
+| **Qwen Image 2.1** | 已落盘 `/tmp/models/qwen_image_2_1/`（`33.13 GB`） | Wave 3 + P1/P4 完成 | **P2 LoRA `B0/B1/B2` 与 `B2_nogckpt` 通过**（`1.59×`）；**P4 全参 `0→5→10` + 双 CFG 冷启全绿** | [three_family_bw_validation.md](three_family_bw_validation.md)；依赖隔离 `/tmp/py_qwen21`（`diffusers 0.41.0.dev0`）与 `processor→tokenizer` 软链 |
 
 ## 文档导航
 
@@ -69,6 +69,7 @@
 ## 待办与明确边界
 
 - **明确不支持**：`bitsandbytes`（NF4 / 8-bit 优化器，无 DTK 26.04 官方包）、FP8 `_scaled_mm`、`triton 3.5.1`、`torch._inductor` 依赖 `nuw` LLVM IR 的特性、单卡/未验 RCCL 下的双卡 PP v0（显式 fail-closed）。
-- **真权重未验证项**：`krea2_raw`、`z_image`、`qwen_image_2_1` 仅完成离线契约与真卡合成算子冒烟，未下载大模型做真实端到端训练；双卡 RCCL/PP 未在多卡拓扑实测。
+- **三族待补验证项（远端 SSH 恢复后）**：`krea2_raw` 全参 `--attn_mode auto`（`flash`）1024/512 桶 `0→3→5` 与冷启出图、`z_image` 全参 GPU-TE 冷启出图验收与 `flash_varlen` 兼容性评估、`qwen_image_2_1` RGBA `.png` 原始 Alpha 通道出图验收、三族单步 Kineto `Core%` 与千步收敛对比；双卡 RCCL/PP 未在多卡拓扑实测（详见 [three_family_bw_validation.md](three_family_bw_validation.md)）。
+- **本地分支状态**：上述 P0/P1/P2/P4 与修复提交（含 `a36b7324`）均位于隔离分支 `codex/hygon-dcu-dtk-merge-dev-20261231`，尚未合入 `dev` 或推送。
 - **ComfyUI `_vendor/`**：已执行 `python tasks.py vendor-sync --check`，返回 `vendor trees fresh.`（无漂移）。
 - **本地备份**：轻量归档位于 `/mnt/ssd/hygon_bw_backups/20261231_10h/`（约 `325 MiB`，不含底模与优化器 `-state` 目录）。

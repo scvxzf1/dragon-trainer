@@ -3,7 +3,7 @@
 状态：P0/P1/P2 全部完成，P4 完成 `anima` / `z_image` / `qwen_image_2_1`（`krea2_raw` 512 桶待远端 SSH 恢复后补跑，详见 §4）；未合并 `dev`、未推送。
 
 测试硬件：单卡海光 **BW**（`gfx936` / 80 CU / 64 GiB HBM / DTK 26.04 / `torch 2.9.0+das.opt1.dtk2604` / `flash-attn 2.8.3` / `triton 3.3.0` / Host RAM `503 GiB`，可用 `433 GiB`）。
-代码基线：`codex/hygon-dcu-dtk-merge-dev-20261231`（含 P1 `734dd54d`、P4 入口 `21018f45`、修复 `3987c470` 与 `d063651b`）。数据集：`kayou_42`（离线缓存置于远端 `/tmp/caches/<family>/cache`）。
+代码基线：`codex/hygon-dcu-dtk-merge-dev-20261231`（含 P1 `734dd54d`、P4 入口 `21018f45`、修复 `3987c470` / `d063651b` / `a36b7324`）。数据集：`kayou_42`（离线缓存置于远端 `/tmp/caches/<family>/cache`）。
 
 相关静态审计与代码：
 - [krea2_bw_static_audit.md](krea2_bw_static_audit.md)、[z_image_bw_static_audit.md](z_image_bw_static_audit.md)、[qwen21_bw_static_audit.md](qwen21_bw_static_audit.md)
@@ -53,7 +53,7 @@
 | :--- | :--- | :--- | :--- | :---: |
 | **`anima`** (2B) | `bf16_adamw_sr`, `lr=5e-6`, `llm_adapter` 冻结 | **`0→5` + `5→10` 通过**（`4.84–5.26 s/step`） | **`llm_adapter_changed=0`**（5 与 10 步均零变动）；`er_sde`/24 步/CFG 4.5：`finite=true`, `clip_hi=0.018%`, **`MAE=67.494, PSNR=10.13 dB, corr=0.3855`** | **全绿 ✅** |
 | **`z_image`** (6.15B) | `muon_adamw`, `lr=1e-5`, `flow_shift=6.0` | **`0→5` + `5→10` 通过** | `changed_count=7`, `zero_delta_names=[]`, `max_abs_delta=0.25`, `header-only` 校验通过；冷启 `inference.py` 因 `library/models/z_image/inference_runner.py` 硬编码 `device="cpu"` 跑 8 GB Qwen3 TE 超 300s（**已在本地修复为默认 GPU、`--text_encoder_cpu` 退回 CPU**，待重测） | **训练/续训通过**（冷启已修，待重测） |
-| **`qwen_image_2_1`** (7.11B) | `muon_adamw`, `lr=2e-6`, **`cfg_dropout=0.0`**<br>*(对照：`bf16_adamw_sr` OOM `58.50+4.34 GiB`)* | **`0→5`（3m51s）+ `5→10` 通过**<br>(`loss 0.342→0.284 / 0.241→0.354`) | **双 CFG 冷启均通过**：<br>`CFG=1.0`：`finite=true`, `clip_hi=0.007%`, **`MAE=2.34, PSNR=31.57 dB, corr=0.9921`**（原生蒸馏保住）；<br>`CFG=3.0`：`finite=true`, `clip_hi=0.148%`, **`MAE=17.045, PSNR=20.31 dB, corr=0.9229`** | **全绿 ✅** |
+| **`qwen_image_2_1`** (7.11B) | `muon_adamw`, `lr=2e-6`, **`cfg_dropout=0.0`**<br>*(对照：`bf16_adamw_sr` OOM `58.50+4.34 GiB`)* | **`0→5`（3m51s）+ `5→10` 通过**<br>(`loss 0.342→0.284 / 0.241→0.354`) | **双 CFG 冷启均通过**：<br>`CFG=1.0`：`finite=true`, `clip_hi=0.007%`, **`MAE=2.34, PSNR=31.57 dB, corr=0.9921`**（原生蒸馏保住）；<br>`CFG=3.0`（对照 `base CFG=1.0`）：`finite=true`, `clip_hi=0.148%`, **`MAE=17.045, PSNR=20.31 dB, corr=0.9229`** | **全绿 ✅** |
 | **`krea2_raw`** (12.82B) | 常驻 `bf16_adamw_sr`（`95.52 GiB`）；`--cpu_offload_optimizer`（1024 / 512 桶） | 常驻被预检正确拒绝；1024 桶 `--cpu_offload_optimizer` **OOM（`56.83+4.40 GiB`，试图分配 `3.80 GiB`）**——日志证实 `scripts/krea2/train_full_ft.py` 硬编码 `set_attention_mode("torch")` 回落稠密 SDPA（**已在本地修复为 `--attn_mode auto`：GPU 默认 `flash`**，待重测 1024 与 512 桶）；512 桶已建缓存并启动 `0→3`，`07:16` 遇远端 `RC: 137` 中断 | 待远端 SSH 恢复后优先重测 `flash` 模式下 1024/512 桶 `0→3→5` 与冷启 | **边界与根因已定位，待重测** |
 
 **本阶段修复的真实 Bug（`d063651b`）**：`library/training/full_ft_core/io.py` 原先先将 7B–13B 参数 `.cpu()` 再按 `1M` 分块执行 CPU `torch.isfinite().all().item()`，在 12 核容器上引发 7,000 次 OpenMP 屏障耗时 12+ 分钟。改为在 GPU 上做 post-cast `isfinite`（毫秒级）后再拷回 CPU，`qwen_image_2_1` 导出与续训总耗时压至 `3m51s`。
