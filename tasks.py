@@ -32,6 +32,7 @@ from scripts.tasks import (
     dcw,
     downloads,
     inference,
+    jetfire,
     masking,
     preprocess,
     tagger,
@@ -345,6 +346,14 @@ COMMANDS = {
     "convert-base": (
         utilities.cmd_convert_base,
         "Unified base-model quantization catalog, plan, conversion, and verification",
+    ),
+    "jetfire-codegen": (
+        jetfire.cmd_codegen,
+        "Plan or compile Jetfire CUDA kernels offline and emit a launch manifest.",
+    ),
+    "jetfire-accept": (
+        jetfire.cmd_accept,
+        "Run Jetfire acceptance checks (offline by default).",
     ),
     # ── Experimental ──────────────────────────────────────────────────
     # Unstable methods kept under exp-* so they don't pollute the main command
