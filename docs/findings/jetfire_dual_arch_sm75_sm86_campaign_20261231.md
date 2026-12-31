@@ -426,3 +426,64 @@ W18 各组使用稳态步时中位数。末两列的百分比表示相对 FP16�
 
 - **已通过**：`audit_sm75_cubin.py`（40/40 符号、20/20 编码 / 34,880 指令）、`ruff check --no-cache`、`git diff --check`、密钥扫描、`vendor trees fresh.`；W19/W20 T10 8 步 42L MOSS 全部 `RC=0` 且 `avr_loss` 三位小数一致。
 - **待验收项**：100–200 步 MOSS 长步收敛验证；SM86 真卡回归（SM86 PTX SHA-256 逐字节不变）；其他四族（`anima`、`krea2_raw`、`z_image`、`qwen_image_2_1`）的 T10 真卡短训烟测与通用 FA2 前反向接入评估。
+
+## 14. 2027-01-01 · Wave 21（`5f1d4624`）：Anima-2B SM75 端到端体检与三项改造（`5.01 → 3.05–3.13 s/it`, `GPU 3.36 → 2.09 s`, `launches -61.5%`）
+
+### 14.1 实验口径与隔离缓存
+
+- **硬件**：`Tesla T10`（UUID `GPU-82301866-a770-fb04-0535-9a40fa990311`，CC `7.5`，56 SMs，16 GiB）。
+- **模型与配置**：`anima-base-v1.0.safetensors` + `qwen_3_06b_base.safetensors` + `qwen_image_vae.safetensors`，8 张 `0896×1200` 原生桶（`56×75=4200` tokens）隔离符号链接数据集；`--dtype float16` 预缓存 8 份 `_anima_te.safetensors`（零改动用户数据目录）；`train_batch_size=1, rank=32, alpha=32, lora_target_preset="attn_mlp", seed=42, lr=5e-5, lr_warmup_steps=50, max_train_steps=8, mixed_precision="fp16", attn_mode="mem_efficient", gradient_checkpointing=true`（Jetfire 臂启用 `w8a8_jetfire, bidirectional_int8, main_blocks, jetfire_backward_scale="fp32", SR, fused_nonlinear`）。
+
+### 14.2 改造前基线瓶颈定位（`dev @ b31e19b9`）
+
+在 T10 上首次完成 Anima-2B 8 步全量基线测试后发现，**旧主线 Jetfire 反而比 FP16 慢 +13% 至 +27%**：`arm_e_jf_fused_sr` 稳态 `4.86–5.00 s/it`（`8/8 [00:40, 5.01s/it]`，GPU `3,363.4 ms`，`24,324` launches）vs `arm_a_fp16_torch` `4.00–4.06 s/it`（`8/8 [00:32, 4.06s/it]`，GPU `2,865.8 ms`，`12,368` launches）。`nsys`（第 4 步）精确定位两处根因：
+
+1. **`fp32_residual` 误杀融合与 FP16 激活**：`library/training/bootstrap_helpers.py` 对 Anima `mixed_precision="fp16"` 调用 `unet.enable_fp32_residual()`，导致 `library/anima/models.py` 的 `bypass = use_fp32 or record_ops or self.fp32_residual`（及 `fp16_patch` 二次旁路）关闭了全部 Triton `fused_nonlinear` 与 `eager_fusion`——日志打印 `fused_producers=112` 但 `nsys` 中 Triton 融合核实际执行 **`0×`**。4/7 投影（`self_attn.qkv_proj`、`cross_attn.q_proj`、`mlp.layer1`、`mlp.layer2`）被迫吃 FP32 输入，`sm75_u3` 仅命中 `1,344/4,480`（30%），额外触发 `jf_sm75_e8_e8_fp32`（`311.13 ms, 224×`）、`jf_sm75_fp_e8_fp32`（`163.85 ms, 112×`）、`jf_q_fp32`（`76.68 ms, 336×`）及 FP32 `elem/copy` 风暴（`1,471.43 ms, 16,280×`）。
+2. **手写 SM75 PTX FA2 未接入 Anima**：`fmha_cutlassF`（`375.32 ms, 112×`）与 `fmha_cutlassB`（`715.29 ms, 56×`）合计 `1,090.61 ms`（占旧 Jetfire GPU 耗时 32.4%）。
+
+### 14.3 W21 三项改造落地（`5f1d4624`）
+
+1. **FP32 残差 / AdaLN 与 FP16 Jetfire 激活解耦**（`library/anima/models.py`、`library/quantization/jetfire_fused_wiring.py`、`library/quantization/jetfire_fused_nonlinear.py`、`tests/test_anima_w21_fp16_jetfire.py`）：残差加法、`FinalLayer` 与 AdaLN（补丁 `use_adaln_fp32` 避免 `t_emb_block` FP32 误降为 FP16 引发 `mat1/mat2` dtype 冲突）继续保持 FP32，而 Jetfire 融合生产者采用 `rounding="float"`、`out_dtype=torch.float16`，修复两处 `fp32_residual` / `fp16_patch` 旁路，使 **7/7 投影**全部吃 FP16 且不静默 downcast BF16 `crossattn_emb`。
+2. **SM75 PTX FA2 接入 Anima `self_attn`**（`library/ops/sm75_fa2.py`、`networks/attention_dispatch.py`、`tests/test_sm75_fa2_dispatch.py`）：零 `.cu` 重复，薄封装复用 MOSS `sm75_fa2_{fwd,bwd}`；严格 guard 仅对 `_anima_self_attn` 生效（`cross_attn`、`split_attention`、MOSS packed span、BF16、非 SM75、compile 路径均保留 SDPA）。
+3. **Anima 按块批量 LoRA 权重转换**（`library/anima/block_batch_cast.py`、`library/training/bootstrap.py`、`tests/test_anima_w21_batch_cast_and_loss.py`）：复用 `batch_cast_lora_weights` 包裹 `Block._forward`（`DRAGON_ANIMA_BATCH_CAST=0` 可关闭），兼容 `split_attention` / `PP` / `torch.compile` / `block_swap`。
+
+### 14.4 真 T10 端到端对比（同口径 8 步，`RC=0`）
+
+| 臂 | 8 步 tqdm 均速 | 稳态 `recent_s_per_step` | 峰值 Alloc / Res | `avr_loss` | `sm75_u3 / sm75_t` | 说明 |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| 基线 `arm_a_fp16_torch` | `4.06 s/it` | `4.00–4.06 s/it`\* | `5.92 / 6.19 GiB` | `0.217` | — | 旧 FP16 基准 |
+| 基线 `arm_b_fp16_eff` | `4.33 s/it` | `3.99–4.01 s/it` | `5.92 / 6.19 GiB` | `0.217` | — | `mem_efficient` FP16 |
+| 基线 `arm_c_jf_pure` | `4.57 s/it` | `4.83–5.07 s/it`\* | `4.49 / 4.73 GiB` | `0.189` | `1,344 / 3,136` | 旧纯 INT8 |
+| 基线 `arm_d_jf_unfused_sr` | `4.87 s/it` | `5.06–5.08 s/it`\* | `4.49 / 4.73 GiB` | `0.189` | `1,344 / 3,136` | 旧 INT8 + SR |
+| 基线 `arm_e_jf_fused_sr` | `5.01 s/it` | `4.86–4.99 s/it`\* | `4.49 / 4.73 GiB` | `0.189` | `1,344 / 3,136` | 旧 INT8 + 融合 + SR（Triton `0×`） |
+| 基线 `arm_f_jf_split_attn` | `4.84 s/it` | `4.65–4.82 s/it` | `4.93 / 5.20 GiB` | `0.189` | `1,344 / 3,136` | `selective_checkpoint=split_attention` |
+| 基线 `arm_g_jf_no_gc` | OOM | — | `15.23 GiB` 溢出 | — | — | 16 GiB T10 缺 `132 MiB` |
+| W21 `w21_fp16_torch` | `3.52 s/it` | `3.35–3.44 s/it` | `5.88 / 6.17 GiB` | `0.217` | — | 新 FP16（仅受益于 FA2+bcast） |
+| W21 `w21_jf_no_fa2` | `3.87 s/it` | `3.53–3.57 s/it` | `4.32 / 4.54 GiB` | `0.189` | `3,136 / 1,344` | 仅去 FA2 |
+| W21 `w21_jf_no_bcast` | `3.51 s/it` | `3.11 s/it` | `4.29 / 4.50 GiB` | `0.189` | `3,136 / 1,344` | 仅去 `block_batch_cast` |
+| W21 `w21_jf_split_attn` | `3.76 s/it` | `3.40 s/it` | `4.78 / 4.99 GiB` | `0.189` | `3,136 / 1,344` | `split_attention` 绕开 FA2 |
+| **W21 `w21_jf_fused_sr`** | **`3.54 s/it`** | **`3.11–3.14 s/it`\*** | **`4.29 / 4.50 GiB`（`-27.5%`）** | **`0.189`** | **`3,136 / 1,344`（`fb=0`）** | **完整 W21（`steps 5→8` 约 `3.0 s/it`）** |
+
+> \* 注：标注 `*` 的臂其 `logs/*.progress.jsonl` 被同目录后续 `nsys` 复跑覆盖（如 `w21_jf_fused_sr` 第 4 步含 `3.632 s` 采集尖峰），表中 tqdm 均速来自非 `nsys` 首次完整 `.log`；非 `nsys` 下 `w21_jf_fused_sr` 相对旧 `arm_e_jf_fused_sr` 约 **`1.42×`（tqdm 均速）/ `1.60×`（稳态步时）**，相对新 `w21_fp16_torch` 省 **`1.59 GiB`（`-27.5%`）** 峰值显存并快 **`~9%–11%`**，且 `avr_loss=0.189` 三位小数完全一致。
+
+### 14.5 第 4 步 `nsys` 算子结构变化（`arm_e_jf_fused_sr` → `w21_jf_fused_sr`）
+
+| 算子类别 | 基线 `arm_a`（FP16） | 基线 `arm_e`（旧 JF） | W21 `w21_jf_fused_sr` | 变化（vs 旧 JF） |
+| --- | ---: | ---: | ---: | --- |
+| **GPU 总耗时** | `2,865.8 ms` | `3,363.4 ms` | **`2,089.3 ms`** | **`-1,274.1 ms`（`-37.9%`）** |
+| **Kernel Launches** | `12,368` | `24,324` | **`9,371`** | **`-14,953`（`-61.5%`）** |
+| `jf_sm75_*_fp32` + `jf_q_fp32` | — | `551.66 ms` (`672×`) | **`0 ms` (`0×`)** | 完全清零 |
+| `jf_sm75_lora_u3_e8_e8_fp16_r32` | — | `60.74 ms` (`168×`) | **`384.01 ms` (`392×`)** | 7/7 投影全命中 |
+| `jf_sm75_fp_e8_fp16` | — | `26.98 ms` (`56×`) | **`185.62 ms` (`168×`)** | 全部转 FP16 |
+| `jf_q_fp16` + `jf_tr_64x64_u8` | — | `22.70 ms` (`392×`) | `41.91 ms` (`504×`) | FP32 量化迁移 |
+| Triton 融合非线性（4 核合计） | — | **`0 ms` (`0×`)** | **`118.63 ms` (`336×`)** | norm_mod_q `49.78`/gelu_q `33.49`/norm_mod_bwd `19.74`/gelu_bwd `15.62` |
+| SM75 FA2（`self_attn` 前反向） | — | — | **`493.29 ms` (`112×`)** | fwd `176.65` (`56×`) + bwd dKdV `187.51` (`28×`) + dQ `129.13` (`28×`) |
+| CUTLASS FMHA（剩余 `cross_attn`） | `1,100.28 ms` (`168×`) | `1,090.61 ms` (`168×`) | **`146.38 ms` (`84×`)** | **`-944.23 ms`**（仅剩 cross_attn：`F 43.59 + B 102.79`） |
+| `cuBLAS` 小 GEMM | `768.96 ms` (`2,696×`) | `139.26 ms` (`6,588×`) | `95.93 ms` (`1,744×`) | `-43.33 ms` / `-4,844×` |
+| `elem_copy_other` | `996.52 ms` (`9,504×`) | `1,471.43 ms` (`16,280×`) | **`623.47 ms` (`6,031×`)** | **`-847.96 ms`** / **`-62.9%` launches** |
+
+### 14.6 验证状态与后续方向
+
+- **已通过**：`tests/test_anima_w21_fp16_jetfire.py`（补丁后复跑 **`16 passed in 6.15s`**）、`tests/test_sm75_fa2_dispatch.py`（`27 passed in 4.45s`）、`tests/test_anima_w21_batch_cast_and_loss.py`（`12 passed in 9.36s`）；`ruff check --no-cache` 全绿、`git diff --check` 干净、密钥扫描零命中、`vendor trees fresh.`；5 个 W21 T10 臂全部 `RC=0`。
+- **已知备注**：`tests/test_sm75_fa2_fwd_static.py:364` 存在既有期望漂移（期望默认变体 `2`，代码为 `3`，本轮未改）；`family_registry.py` 中 MOSS 默认 `attn_mode` 仍为 `"torch"`（手写 SM75 FA2 PTX 需 `mem_efficient` 生效）；运行 `pytest` 时需避免设置 `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1`（本机环境会卡死无输出）。
+- **待验收项**：Anima / MOSS 100–200 步长步数收敛验证；GA102（SM86）回归；其余三族（`krea2_raw`、`z_image`、`qwen_image_2_1`）T10 短训烟测；以及 W22 候选方向（Anima 约 `~1.0 s` Host/launch 间隙与 `elem_copy_other 623.5 ms / 6,031×`、`cross_attn` CUTLASS `146.4 ms`、`self_attn` QKNorm+RoPE 融合）。
