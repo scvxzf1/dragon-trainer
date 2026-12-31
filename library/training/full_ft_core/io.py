@@ -207,9 +207,17 @@ class _CheckpointPolicy:
         for name in shapes:
             value = state[name]
             target = value.dtype if name in self.preserve_buffers else dtype
-            # Check *after* narrowing on CPU, which can overflow finite FP32 input.
-            tensor = value.detach().cpu().to(dtype=target).contiguous()
-            self.check_finite(name, tensor)
+            # Check *after* narrowing (on GPU when available to avoid thousands
+            # of slow CPU BF16 OpenMP isfinite barriers on 7B-13B exports).
+            detached = value.detach()
+            if detached.is_cuda:
+                cast = detached if detached.dtype == target else detached.to(dtype=target)
+                if not bool(torch.isfinite(cast).all().item()):
+                    raise ValueError(f"Non-finite {self.label} tensor (NaN/Inf): {name}")
+                tensor = cast.cpu().contiguous()
+            else:
+                tensor = detached.cpu().to(dtype=target).contiguous()
+                self.check_finite(name, tensor)
             if name in self.preserve_buffers:
                 self.check_buffer(model, name, tensor)
             if name not in excluded:
