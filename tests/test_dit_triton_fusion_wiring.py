@@ -88,6 +88,94 @@ def test_compat_fusion_warnings_and_chinese_messages():
         assert STATIC_COMPAT_MESSAGES_ZH[code]
 
 
+@pytest.mark.parametrize("moss,env", [
+    ("all", "off"), ("norm", "situ"), ("situ", "norm"),
+    ("off", "all"), ("off", "norm"), ("off", "situ"), ("off", "1"),
+])
+@pytest.mark.parametrize("dit,keep_rope,overlap", [
+    ("rope", True, False), ("RoPE, rope", True, False), ("off", False, False),
+    ("auto", True, True), ("all", True, True), ("norm,rope", True, True),
+    ("act,rope", True, True), ("rope,pack", True, True),
+    ("pack", False, True), ("norm", False, True), ("act", False, True),
+])
+def test_moss_fusion_resolution_and_compat_warnings(monkeypatch, moss, env, dit, keep_rope, overlap):
+    monkeypatch.setenv("MOSS_TRITON_FUSION", env)
+    monkeypatch.setenv("DRAGON_DIT_TRITON_FUSION", "all")
+    args = SimpleNamespace(model_family="moss_image", moss_triton_fusion=moss, dit_triton_fusion=dit,
+                           blocks_to_swap=2, gradient_checkpointing=True)
+    result = check_training_compat(args)
+    codes = {issue.code for issue in result.warnings}
+    assert ("dit_triton_fusion_moss_overlap" in codes) == overlap
+    assert "dit_triton_fusion_pack_block_swap" not in codes
+    assert all(issue.key not in {KEY, "moss_triton_fusion"} for issue in result.errors)
+
+    resolved = model_loading.resolve_moss_fusion_args(args)
+    local = moss if moss != "off" else env
+    expected = {"all": "norm,act", "1": "norm,act", "norm": "norm", "situ": "act"}[local]
+    if keep_rope:
+        expected += ",rope"
+    assert resolved.dit_triton_fusion == expected
+    assert args.dit_triton_fusion == dit
+
+
+@pytest.mark.parametrize("dit,env,swap,warning", [
+    ("off", "all", {"blocks_to_swap": 2}, True),
+    ("off", "pack", {"auto_block_swap": True}, True),
+    ("off", "auto", {"blocks_to_swap": 2}, False),
+    ("rope", "pack", {"blocks_to_swap": 2}, False),
+    ("pack,rope", "off", {"blocks_to_swap": 2}, True),
+    ("all", "off", {"blocks_to_swap": 0}, False),
+    ("pack", "off", {"blocks_to_swap": 2, "pipeline_parallel": True}, False),
+])
+def test_pack_warning_uses_shared_fallback_without_changing_runtime(monkeypatch, dit, env, swap, warning):
+    monkeypatch.setenv("MOSS_TRITON_FUSION", "false")
+    monkeypatch.setenv("DRAGON_DIT_TRITON_FUSION", env)
+    ops.set_dit_triton_fusion_mode("norm")
+    triton_ops.set_moss_triton_fusion_mode("situ")
+    result = check_training_compat({"model_family": "moss_image", KEY: dit, **swap})
+    codes = {issue.code for issue in result.warnings}
+    assert ("dit_triton_fusion_pack_block_swap" in codes) == warning
+    assert "dit_triton_fusion_moss_overlap" not in codes
+    assert ops.dit_triton_fusion_mode() == "norm"
+    assert triton_ops.moss_triton_fusion_mode() == "situ"
+
+
+def test_auto_block_swap_warns_only_when_moss_keeps_pack():
+    config = {"model_family": "moss_image", KEY: "pack", "blocks_to_swap": 0,
+              "auto_block_swap": True, "gradient_checkpointing": True}
+    code = "dit_triton_fusion_pack_block_swap"
+    shared = check_training_compat({**config, "moss_triton_fusion": "off"})
+    overridden = check_training_compat({**config, "moss_triton_fusion": "all"})
+    assert code in {issue.code for issue in shared.warnings}
+    assert code not in {issue.code for issue in overridden.warnings}
+
+
+def test_moss_env_only_overrides_moss_and_suppresses_jetfire_overlap(monkeypatch):
+    monkeypatch.setenv("MOSS_TRITON_FUSION", "on")
+    config = {KEY: "all", "blocks_to_swap": 2, "base_compute": "jetfire", "jetfire_fused_nonlinear": True}
+    for family, expected in (
+        ("moss_image", {"dit_triton_fusion_moss_overlap"}),
+        ("anima", {"dit_triton_fusion_pack_block_swap", "dit_triton_fusion_jetfire_fused_overlap"}),
+    ):
+        result = check_training_compat({**config, "model_family": family})
+        assert {issue.code for issue in result.warnings if issue.code.startswith(KEY)} == expected
+
+
+def test_jetfire_triton_fallback_has_nonblocking_chinese_message():
+    result = check_training_compat(
+        {"base_compute": "jetfire", "jetfire_fused_nonlinear": True, "mixed_precision": "fp16"},
+        device_capability=(7, 5), unverified_policy="strict",
+    )
+    code = "jetfire_fused_nonlinear_triton"
+    assert code in {issue.code for issue in result.warnings}
+    assert result.ok and not result.errors
+    assert "Triton" in STATIC_COMPAT_MESSAGES_ZH[code]
+    assert "qtip_4b_jetfire" in STATIC_COMPAT_MESSAGES_ZH["invalid_moss_compute_profile"]
+    for family in ("moss_image", "qwen_image_2_1", "z_image"):
+        message = STATIC_COMPAT_MESSAGES_ZH[f"{family}_base_compute"]
+        assert "w8a8_fp8" in message and "w8a8_mxfp8" in message
+
+
 @pytest.mark.parametrize("family", FAMILIES)
 def test_jetfire_overlap_tracks_only_competing_eager_producers(family):
     code = "dit_triton_fusion_jetfire_fused_overlap"
@@ -112,14 +200,15 @@ def test_jetfire_overlap_tracks_only_competing_eager_producers(family):
 
 
 def test_compat_qwen_pack_block_swap_exemption():
-    supported = check_training_compat({
-        "model_family": "qwen_image_2_1",
-        KEY: "all",
-        "blocks_to_swap": 16,
-        "base_compute": "bf16",
-        "block_swap_transfer_dtype": "bf16",
-    })
-    assert "dit_triton_fusion_pack_block_swap" not in {issue.code for issue in supported.warnings}
+    for transfer in ("bf16", "bfloat16"):
+        supported = check_training_compat({
+            "model_family": "qwen_image_2_1",
+            KEY: "all",
+            "blocks_to_swap": 16,
+            "base_compute": "bf16",
+            "block_swap_transfer_dtype": transfer,
+        })
+        assert "dit_triton_fusion_pack_block_swap" not in {issue.code for issue in supported.warnings}
 
     for overrides in ({"block_swap_transfer_dtype": "fp8"}, {"base_compute": "w8a8_jetfire"}):
         result = check_training_compat({
@@ -161,7 +250,9 @@ def test_krea2_inference_installs_pack_and_logs_after_lora(monkeypatch, caplog, 
     network = SimpleNamespace(
         cfg=SimpleNamespace(model_family="krea2_raw"),
         apply_to=lambda *args, **kwargs: events.append("apply"),
-        load_state_dict=lambda *args, **kwargs: SimpleNamespace(missing_keys=[], unexpected_keys=[]),
+        load_state_dict=lambda *args, **kwargs: events.append("load_state_dict") or SimpleNamespace(
+            missing_keys=[], unexpected_keys=[],
+        ),
         to=lambda *args, **kwargs: network,
         eval=lambda: network,
     )
@@ -197,7 +288,7 @@ def test_krea2_inference_installs_pack_and_logs_after_lora(monkeypatch, caplog, 
     loaded, attached = runner.load_krea2_dit_for_inference(args, torch.device("cpu"), torch.float32)
     assert loaded is dit
     assert attached is (network if with_lora else None)
-    assert events[-2:] == ["pack", "summary"]
+    assert events == (["apply", "load_state_dict", "pack", "summary"] if with_lora else ["pack", "summary"])
     assert any("family=krea2_raw" in record.message for record in caplog.records)
 
 
@@ -237,7 +328,11 @@ def test_z_image_skips_pack_when_block_swap_is_active(monkeypatch, swap_marker):
 
 def test_webui_options_match_ops():
     assert KEY in metadata.get_groups()["groups"]["Performance"]
-    assert all(metadata.FIELD_HELP[KEY][lang] for lang in ("en", "ko"))
+    for lang in ("zh", "en", "ko"):
+        for field in (KEY, "moss_triton_fusion"):
+            assert "rope" in metadata.FIELD_HELP[field][lang] and "pack" in metadata.FIELD_HELP[field][lang]
+        assert "mem_efficient" in metadata.FIELD_HELP["attn_mode"][lang]
+        assert "retain_attention" in metadata.FIELD_HELP["selective_checkpoint"][lang]
     domain = Path(__file__).resolve().parents[1] / "web/frontend-next/src/features/training-config/domain"
     labels = (domain / "labels-options.js").read_text(encoding="utf-8")
     choices = re.search(rf"^\s*{KEY}: (\[[^\n]+\]),", labels, re.MULTILINE)
@@ -374,6 +469,7 @@ def test_qwen_runner_installs_fusion_after_lora(monkeypatch, mode):
 
 
 @torch.no_grad()
+@torch.random.fork_rng(devices=[])
 def test_qwen_runner_packs_qkv_when_plain_lora_attached(monkeypatch):
     from diffusers import QwenImage21Transformer2DModel
     from library.models.qwen_image_2_1 import inference_runner as qwen_runner
@@ -381,16 +477,33 @@ def test_qwen_runner_packs_qkv_when_plain_lora_attached(monkeypatch):
     from library.models.qwen_image_2_1.fused_mlp import FrozenQwenImage21SwiGLU
     from networks.lora_modules.lora import LoRAModule
 
+    torch.manual_seed(42)
     dit = QwenImage21Transformer2DModel(
         num_layers=1, attention_head_dim=16, num_attention_heads=4, axes_dims_rope=(4, 6, 6),
-    ).to(dtype=torch.bfloat16).requires_grad_(False)
+    ).to(dtype=torch.bfloat16).requires_grad_(False).eval()
     block = dit.transformer_blocks[0]
+    inputs = (
+        torch.randn(1, 64, 2, 4, dtype=torch.bfloat16),
+        torch.randn(1, 6, 4096, dtype=torch.bfloat16),
+        torch.ones(1, 6, dtype=torch.bool),
+        torch.tensor([0.5]),
+    )
+    # Check each adapter before downstream layers attenuate its BF16 delta.
+    probe = inputs[0].flatten(2).transpose(1, 2).contiguous()
+    eager_qkv = []
     loras = []
     for name in ("to_q", "to_k", "to_v"):
-        lora = LoRAModule(name, getattr(block.attn, name), lora_dim=4, alpha=4).to(dtype=torch.bfloat16)
+        projection = getattr(block.attn, name)
+        base = projection(probe)
+        lora = LoRAModule(name, projection, lora_dim=4, alpha=4).to(dtype=torch.bfloat16).eval()
+        lora.lora_up.weight.normal_(std=0.1)
         lora.apply_to()
+        adapted = projection(probe)
+        assert not torch.allclose(adapted, base, rtol=0.016, atol=0.016), name
+        eager_qkv.append(adapted)
         loras.append(lora)
     network = SimpleNamespace(unet_loras=loras)
+    eager = forward_for_loss(dit, *inputs)
 
     monkeypatch.setattr(qwen_runner, "load_qwen_image_2_1_transformer", lambda *args, **kwargs: dit)
     monkeypatch.setattr(qwen_runner, "_load_plain_lora", lambda *args, **kwargs: network)
@@ -403,14 +516,10 @@ def test_qwen_runner_packs_qkv_when_plain_lora_attached(monkeypatch):
     assert attached is network
     assert isinstance(block.img_mlp, FrozenQwenImage21SwiGLU)
     assert "packed_qkv" in block.attn._modules
-    latent = forward_for_loss(
-        loaded,
-        torch.randn(1, 64, 2, 4, dtype=torch.bfloat16),
-        torch.randn(1, 6, 4096, dtype=torch.bfloat16),
-        torch.ones(1, 6, dtype=torch.bool),
-        torch.tensor([0.5]),
-    )
+    torch.testing.assert_close(block.attn.packed_qkv(probe), tuple(eager_qkv))
+    latent = forward_for_loss(loaded, *inputs)
     assert torch.isfinite(latent).all()
+    torch.testing.assert_close(latent, eager)
 
 
 @pytest.mark.parametrize("mode,qtip,packed", [
@@ -423,6 +532,9 @@ def test_moss_runner_freezes_non_qtip_dit_for_pack_fusion(monkeypatch, mode, qti
     dit = _moss_model()
     if qtip:
         dit._qtip_family = "moss_image"
+    inputs = (torch.randn(1, 128, 2, 2), torch.tensor([0.5]), torch.randn(1, 3, 32))
+    eager = dit(*inputs).sample
+    assert dit.layers[0]._qkv_cache is None
     monkeypatch.setattr(moss_runner, "load_moss_transformer", lambda *args, **kwargs: dit)
     ops.configure_dit_triton_fusion(mode)
     loaded = moss_runner._load_moss_dit(
@@ -431,6 +543,7 @@ def test_moss_runner_freezes_non_qtip_dit_for_pack_fusion(monkeypatch, mode, qti
 
     assert loaded is dit
     assert loaded.layers[0].proj["q"].weight.requires_grad is not packed
-    latent = loaded(torch.randn(1, 128, 2, 2), torch.tensor([0.5]), torch.randn(1, 3, 32)).sample
+    latent = loaded(*inputs).sample
     assert torch.isfinite(latent).all()
+    torch.testing.assert_close(latent, eager, rtol=1e-5, atol=1e-6)
     assert (loaded.layers[0]._qkv_cache is not None) is packed

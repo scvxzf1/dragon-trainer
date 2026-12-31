@@ -1,8 +1,9 @@
 """Jetfire acceptance from the repository root, offline by default.
 
---arch selects the production PTX builds. The five CPU suites always run together.
+--arch selects the production PTX builds. The CPU suites always run together.
 Hardware uses one full UUID per invocation. Select sm86 for the GA102 extension
 suite. The sm75 and both plans retain the SM75 GradScaler hardware matrix.
+The optional legacy W3 benchmark excludes production U3 32 KiB and FA2 bwd.
 GA102 benchmark results measure compute_75 PTX reassembled for SM86.
 
 Exit codes: 0 success/plan, 2 CLI/preflight, 3 compile/audit, 4 tests/numerics,
@@ -29,7 +30,7 @@ import sysconfig
 import tempfile
 import time
 import xml.etree.ElementTree as ET
-from functools import partial
+from functools import cache, partial
 from pathlib import Path
 
 if str(ROOT := Path(__file__).resolve().parents[2]) not in sys.path:
@@ -46,8 +47,44 @@ SM86_TEST = "test_sm86_partial_m_matches_full_tiles"
 # 49ba5230 collects 13 partial-tile cases and 26 other CUDA extension regressions.
 SM86_MIN_CASES = 39
 BENCH_SCRIPT = "bench/jetfire_sm75_t10_accept.py"
-CPU = ["tests/test_jetfire_sm75_offline.py", P0, *(f"tests/test_jetfire_sm75_wave{i}.py" for i in (3, 4, 5))]
-TARGETS = {"sm75": ("75", "75", 39), "sm86": ("80", "86", 75)}
+BENCH_SCOPE = (
+    f"Legacy W3 bench ({BENCH_SCRIPT}), arm L = {bench.KERNELS['L']}. "
+    "Production SM75 U3 32 KiB LoRA and FA2 bwd benchmarks are not integrated."
+)
+DIT_FUSION = "tests/test_dit_triton_fusion_wiring.py"
+CPU = [
+    "tests/test_jetfire_sm75_offline.py",
+    P0,
+    *(f"tests/test_jetfire_sm75_wave{i}.py" for i in (3, 4, 5)),
+    "tests/test_jetfire_fp16_lora_add_static.py",
+    "tests/test_jetfire_sm75_lora_offline.py",
+    "tests/test_jetfire_w8_cuda_wire.py",
+    "tests/test_jetfire_w11_arch_hints.py",
+    "tests/test_jetfire_w11_dx_prefetch.py",
+    "tests/test_jetfire_w11_sm86_tail_wire.py",
+    "tests/test_jetfire_w11_telemetry_smcount.py",
+    "tests/test_jetfire_w12_sm75_attn.py",
+    "tests/test_jetfire_w12_sm75_fused_guard.py",
+    "tests/test_sm75_fa2_bwd_static.py",
+    "tests/test_moss_retain_attention.py",
+    "tests/test_moss_qknorm_fp16_static.py",
+    "tests/test_moss_qtip_retain_attention_static.py",
+    DIT_FUSION,
+    "tests/test_run_jetfire_accept_offline.py",
+]
+# Only the Jetfire overlap, block-swap and MOSS fusion precedence contracts apply.
+DIT_CASES = (
+    "test_jetfire_overlap_tracks_only_competing_eager_producers",
+    "test_compat_qwen_pack_block_swap_exemption",
+    "test_moss_resolved_fusion_args_reach_qtip_before_swap",
+    "test_moss_loader_priority",
+)
+# These CUDA parity matrices use skipif rather than the hardware marker.
+CUDA_PARITY = (
+    "tests/test_moss_retain_attention.py::test_cuda_retain_attention_matches_full_checkpoint",
+    "tests/test_moss_qtip_retain_attention_static.py::test_cuda_qtip_lora_parity",
+)
+TARGETS = {"sm75": ("75", "75", 40), "sm86": ("80", "86", 75)}
 FORBIDDEN = ("cp.async", "L2::256B", "m16n8k32", "cvt.rn.bf16", "m16n8k16")
 OFFLINE = {"CUDA_VISIBLE_DEVICES": "", "PYTORCH_NVML_BASED_CUDA_CHECK": "1"}
 PYTEST_ENV = {"PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1", "PYTEST_ADDOPTS": "", "PYTEST_PLUGINS": ""}
@@ -75,7 +112,7 @@ def parse_args(argv):
     )
     parser.add_argument("--out-dir", type=Path, help="report directory (default: fresh temporary directory)")
     parser.add_argument("--gpu-uuid", help="single full GPU-... UUID, required for hardware")
-    parser.add_argument("--with-bench", action="store_true", help="run alternating F/P and U/L pairs after P0")
+    parser.add_argument("--with-bench", action="store_true", help=f"run F/P and U/L pairs after P0. {BENCH_SCOPE}")
     parser.add_argument("--allow-compositor", action="store_true", help="allow idle kwin_wayland up to 64 MiB")
     parser.add_argument(
         "--allow-compositor-pid",
@@ -200,7 +237,7 @@ def host_manifest(arch):
     entries = names("kFnNames")
     if arch == "sm75":
         entries = names("kSm75GemmNames") + [
-            name for name in entries if name.startswith(("jf_q_", "jf_tr_64x64_"))
+            name for name in entries if name.startswith(("jf_q_", "jf_tr_64x64_")) or name == "jf_lora_up_add_fp16"
         ]
         entries.extend(names("kSm75Bm64Names"))
         if "jf_sm75_lora::names" not in source:
@@ -453,19 +490,104 @@ def sm86_cases():
     raise Failure(2, f"SM86 hardware suite not applicable: {SM86_SUITE} lacks the complete {SM86_TEST} matrix")
 
 
+def cpu_selection(*, collect_only=False):
+    selection = ["-m", "not hardware"]
+    if not collect_only:
+        selection.extend(f"--deselect={node}" for node in CUDA_PARITY)
+    for file in CPU:
+        if file == DIT_FUSION:
+            selection.extend(f"{file}::{name}" for name in DIT_CASES)
+        else:
+            selection.append(file)
+    return selection
+
+
+@cache
+def cpu_cases():
+    """Resolve fixture IDs and stacked parametrizations with the same pytest as the run."""
+    result = subprocess.run(
+        [
+            sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "--collect-only", "-q", "--color=no",
+            *cpu_selection(collect_only=True),
+        ],
+        cwd=ROOT,
+        env=os.environ | OFFLINE | PYTEST_ENV | {"PYTHONDONTWRITEBYTECODE": "1"},
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    # -q prints one node ID per line. Check the selected count independently so
+    # a changed output format or a truncated listing cannot shrink the manifest.
+    totals = re.findall(r"^(\d+)(?:/\d+)? tests? collected\b", result.stdout, re.MULTILINE)
+    nodeids = [line for line in result.stdout.splitlines() if line.startswith("tests/") and ".py::" in line]
+    if result.returncode or totals != [str(len(nodeids))]:
+        raise Failure(4, f"cannot collect CPU cases: {result.stdout[-1000:]} {result.stderr[-500:]}")
+    files = set()
+    expected = set()
+    selected = 0
+    for nodeid in nodeids:
+        # Like pytest's JUnit writer, leave '::' inside parameter IDs intact.
+        address, bracket, params = nodeid.partition("[")
+        # --deselect matches prefixes. An unrelated CPU test sharing a prefix
+        # must still be required, even if pytest accidentally deselects it.
+        if address in CUDA_PARITY:
+            continue
+        selected += 1
+        file, *classes, name = address.split("::")
+        files.add(file)
+        classname = ".".join([file.removesuffix(".py").replace("/", "."), *classes])
+        expected.add((classname, name + bracket + params))
+    if files != set(CPU) or len(expected) != selected or not expected:
+        raise Failure(4, f"incomplete or duplicate CPU collection, file differences: {sorted(files ^ set(CPU))}")
+    return frozenset(expected)
+
+
+def sm86_regressions():
+    """The non-tile extension cases are required by identity too."""
+    return {
+        "test_cuda_ext_lazy_load_idempotent",
+        "test_disable_cuda_ext_env_keeps_triton_fallback",
+        "test_rejected_cubin_preserves_triton_dispatch",
+        "test_amp_after_layer_norm_preserves_linear_dtype_and_gradients",
+        "test_fp32_bias_cancels_dot_before_narrowing[dtype0-8.0]",
+        "test_fp32_bias_cancels_dot_before_narrowing[dtype1-2048.0]",
+        "test_cuda_prequantized_stacked_lora_parity",
+        *(f"test_down_split_matches_full_grid[{fmt}]" for fmt in ("e8m0", "fp32")),
+        *(f"test_cuda_fused_gelu_quant_fwd_bwd_parity[{mode}]" for mode in ("tanh", "none")),
+        *(f"test_cuda_lora_up_add_any_ranks_and_grads[{rank}]" for rank in (17, 32, 64)),
+        *(f"test_cuda_norm_mod_fwd_bwd_and_1pass_parity[{ln}-{width}]"
+          for ln in (False, True) for width in (2048, 4096, 4160, 257)),
+        *(f"test_cuda_fused_lora_epilogue_eager_and_compiled[{compiled}-{bias}]"
+          for compiled, bias in itertools.product((False, True), repeat=2)),
+    }
+
+
 def read_counts(path, hardware, sm86_ids=None):
-    cases = ET.parse(path).findall(".//testcase")
+    root = ET.parse(path).getroot()
+    cases = root.findall(".//testcase")
     failed = sum(c.find("failure") is not None or c.find("error") is not None for c in cases)
     skipped = sum(c.find("skipped") is not None for c in cases)
     names = {(c.get("classname"), c.get("name")) for c in cases}
     counts = {"passed": len(cases) - failed - skipped, "failed": failed, "skipped": skipped}
     if sm86_ids is not None:
-        matched = {name for cls, name in names if (cls or "").split(".")[-1] == Path(SM86_SUITE).stem}
-        complete = len(cases) == len(matched) >= SM86_MIN_CASES and sm86_ids <= matched
+        expected = {("tests.test_jetfire_cuda_ext", name) for name in sm86_ids | sm86_regressions()}
+        if len(expected) < SM86_MIN_CASES:
+            raise Failure(4, "incomplete SM86 case matrix")
     elif hardware:
-        complete = len(cases) == 24 and {name for _, name in names} == p0_cases()
+        expected = {("tests.test_jetfire_sm75", name) for name in p0_cases()}
     else:
-        complete = all(any((cls or "").split(".")[-1] == Path(file).stem for cls, _ in names) for file in CPU)
+        expected = cpu_cases()
+    suites = [root] if root.tag == "testsuite" else root.findall("testsuite")
+    complete = (
+        root.tag in ("testsuites", "testsuite")
+        and len(suites) == 1
+        and len(suites[0].findall("testcase")) == len(cases) == len(names)
+        and names == expected
+        and not any(node.tag in ("skipped", "failure", "error") for node in root.iter())
+        and all(node.get("tests", str(len(cases))) == str(len(cases)) for node in (root, *suites))
+        and all(node.get(attr, "0") == "0" for node in (root, *suites) for attr in ("skipped", "errors", "failures"))
+    )
     reasons = sorted({skip.get("message") or "skipped" for case in cases for skip in case.findall("skipped")})
     return counts, complete, reasons
 
@@ -485,7 +607,7 @@ def pytest_stage(run, hardware=False):
         flags = thermal_options(run.args) + hardware_gate(run)
         command = [sys.executable, "-c", HARDWARE_MAIN, "pytest", *flags, "--", *options, *selection]
     else:
-        command = [sys.executable, "-c", PYTEST_MAIN, *options, "-m", "not hardware", *CPU]
+        command = [sys.executable, "-c", PYTEST_MAIN, *options, *cpu_selection()]
     result = run.command(command, 4, extra=PYTEST_ENV, defer=True)
     if run.args.dry_run:
         return
@@ -500,7 +622,7 @@ def pytest_stage(run, hardware=False):
     if result.returncode or not complete or counts["skipped"] or counts["failed"] or not counts["passed"]:
         suite = "SM75 GradScaler" if hardware else "CPU"
         if sm86_ids is not None:
-            suite = f"SM86 extension (expected >= {SM86_MIN_CASES} cases including {len(sm86_ids)} tile cases)"
+            suite = f"SM86 extension ({len(sm86_ids) + len(sm86_regressions())} cases including {len(sm86_ids)} tile cases)"
         details = f", skips: {', '.join(reasons)}" if reasons else ""
         raise Failure(
             4, f"incomplete or failing {suite} suite (exit {result.returncode}): {counts}{details}, see {xml}"
@@ -693,6 +815,8 @@ def markdown(report):
     ]
     for name, tool in report["toolchain"].items():
         lines.append(f"- {name} `{tool['path']}` · {' '.join(tool['version'].splitlines())}")
+    if "bench_scope" in report:
+        lines.extend(["", "## Benchmark scope", "", report["bench_scope"]])
     if report.get("error"):
         lines.extend(["", report["error"]])
     lines.extend(
@@ -760,6 +884,10 @@ def execute(args, argv, out):
         "exit_code": 0,
         "rerun": f"cd {shlex.quote(str(ROOT))} && CUDA_VISIBLE_DEVICES={shlex.quote(mask)} {rerun}",
     }
+    if args.stage != "offline":
+        report["bench_scope"] = BENCH_SCOPE
+        if args.dry_run:
+            print(BENCH_SCOPE)
     start = time.monotonic()
     try:
         if not args.dry_run:

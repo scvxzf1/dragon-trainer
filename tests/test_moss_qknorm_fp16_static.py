@@ -5,7 +5,7 @@ import torch
 
 from library.models.moss_image import math as moss
 from library.models.moss_image import retain_attention, triton_ops
-from library.ops import fusion_config, rope
+from library.ops import fusion_config, norm_mod, rope
 
 
 @pytest.fixture(autouse=True)
@@ -33,13 +33,45 @@ def test_rms_norm_preserves_activation_dtype(dtype):
     norm = moss._RMSNorm(16)
     torch.nn.init.uniform_(norm.weight, 0.5, 1.5)
     x = torch.randn(2, 7, 3, 16, dtype=dtype, requires_grad=True)
-    ref = torch.nn.functional.rms_norm(x.float(), (16,), eps=1e-6).to(dtype) * norm.weight.to(dtype)
+    ref = torch.nn.functional.rms_norm(x.float(), (16,), norm.weight, eps=1e-6).to(dtype)
     actual = norm(x)
     assert actual.dtype == dtype and norm.weight.dtype == torch.float32
     torch.testing.assert_close(actual, ref, rtol=0, atol=0)
     dx, dw = torch.autograd.grad(actual.sum(), (x, norm.weight))
+    expected = torch.autograd.grad(ref.sum(), (x, norm.weight))
+    torch.testing.assert_close((dx, dw), expected, rtol=0, atol=0)
     assert dx.dtype == dtype and dw.dtype == torch.float32
     assert dx.isfinite().all() and dw.isfinite().all()
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_mixed_rmsnorm_triton_preserves_low_precision_storage(monkeypatch, dtype):
+    from triton.runtime.interpreter import InterpretedFunction
+
+    # Exercise the CUDA branch and the actual Triton bodies on CPU storage.
+    for name in ("_sample", "_norm_grad", "_norm_mod_fwd", "_norm_mod_bwd_dx"):
+        monkeypatch.setattr(norm_mod, name, InterpretedFunction(getattr(norm_mod, name).fn))
+    monkeypatch.setattr(norm_mod.tl, "sum", InterpretedFunction(norm_mod.tl.sum.fn))
+    monkeypatch.setattr(moss, "norm_fusion_enabled", lambda: True)
+    norm = moss._RMSNorm(16)
+    # The CPU interpreter truncates BF16 stores. Use binary-exact non-unit
+    # scales and unit normalized values to isolate storage and dW reduction.
+    with torch.no_grad():
+        norm.weight.copy_(torch.arange(8, 24) / 16)
+    x = torch.full((1, 8, 16), 8., dtype=dtype, requires_grad=True)
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda tensor: tensor is x))
+    out = norm(x)
+    assert out.dtype == dtype
+    assert out.grad_fn.saved_tensors[0] is x
+    assert out.grad_fn.saved_tensors[1] is norm.weight
+    grad = torch.full_like(out, 16384)
+    dx, dw = torch.autograd.grad(out, (x, norm.weight), grad)
+    ref = torch.nn.functional.rms_norm(x.float(), (16,), norm.weight, eps=1e-6).to(dtype)
+    expected_dw, = torch.autograd.grad(ref, norm.weight, grad)
+    assert dx.dtype == dtype and dx.isfinite().all()
+    assert dw.dtype == torch.float32 and dw.min() > 65504
+    torch.testing.assert_close(out, ref, rtol=0, atol=0)
+    torch.testing.assert_close(dw, expected_dw, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
@@ -163,6 +195,8 @@ def test_normalization_fallbacks(reason, rope_calls):
 
 def test_retained_qkv_is_normalized_once(rope_calls):
     block = moss._Block(32, 64, 2)
+    for norm in (block.q_norm, block.k_norm):
+        torch.nn.init.uniform_(norm.weight, 0.5, 1.5)
     x = torch.randn(1, 7, 32)
     positions = moss._RoPE(16, 10000)(2, 2, 3, "cpu")
     modulation = torch.zeros(1, 6, 32)
@@ -177,3 +211,69 @@ def test_retained_qkv_is_normalized_once(rope_calls):
     torch.testing.assert_close(actual, expected)
     call, = rope_calls
     assert call["q_weight"] is block.q_norm.weight and call["k_weight"] is block.k_norm.weight
+    weights = block.q_norm.weight, block.k_norm.weight
+    upstream = tuple(torch.randn_like(t) for t in actual[:2])
+    dw = torch.autograd.grad(actual[:2], weights, upstream)
+    ref = torch.autograd.grad(expected[:2], weights, upstream)
+    torch.testing.assert_close(dw, ref, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("mode", ["off", "rope"])
+def test_long_sequence_fp32_norm_weight_reduction(dtype, mode):
+    fusion_config.set_dit_triton_fusion_mode(mode)
+    norms = moss._RMSNorm(16), moss._RMSNorm(16)
+    for norm in norms:
+        torch.nn.init.uniform_(norm.weight, 0.5, 1.5)
+    # Identity rotation isolates the norm. A reduction over 4200 tokens
+    # with upstream 16 exceeds FP16 even though every activation is finite.
+    shape = (1, 4200, 16)
+    q, k = (torch.full(shape, value, dtype=dtype, requires_grad=True) for value in (1., -1.))
+    positions = torch.cat((torch.zeros(1, 4200, 8), torch.ones(1, 4200, 8)), -1)
+    actual = moss._attention_heads(q, k, torch.ones_like(q), positions, 1, qk_norms=norms)[:2]
+    expected = tuple(
+        torch.nn.functional.rms_norm(t.float(), (16,), norm.weight, eps=1e-6).to(dtype).unsqueeze(2)
+        for t, norm in zip((q, k), norms, strict=True)
+    )
+    params = (q, k, norms[0].weight, norms[1].weight)
+    upstream = tuple(torch.full_like(t, 16) for t in actual)
+    grads = torch.autograd.grad(actual, params, upstream)
+    ref_grads = torch.autograd.grad(expected, params, upstream)
+    for dw in grads[2:]:
+        assert dw.dtype == torch.float32 and dw.isfinite().all() and dw.abs().min() > 65504
+    torch.testing.assert_close(actual + grads, expected + ref_grads, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("mode", ["off", "rope"])
+@pytest.mark.parametrize("promoted", [0, 1])
+def test_heterogeneous_norm_hook_rounds_after_rope(dtype, mode, promoted):
+    fusion_config.set_dit_triton_fusion_mode(mode)
+    norms = moss._RMSNorm(16), moss._RMSNorm(16)
+    for norm in norms:
+        torch.nn.init.uniform_(norm.weight, 0.5, 1.5)
+    calls = []
+
+    def hook(module, args, out):
+        calls.append(module)
+        return out.float() + 0.00123
+
+    norms[promoted].register_forward_hook(hook)
+    q, k, v = (torch.randn(2, 7, 32, dtype=dtype, requires_grad=True) for _ in range(3))
+    positions = moss._RoPE(16, 10000)(2, 2, 3, "cpu").to(dtype)
+    actual = moss._attention_heads(q, k, v, positions, 2, qk_norms=norms)
+    assert calls == [norms[promoted]] and all(t.dtype == v.dtype for t in actual)
+    expected = []
+    for i, t in enumerate((q, k)):
+        normalized = torch.nn.functional.rms_norm(
+            t.unflatten(-1, (2, 16)).float(), (16,), norms[i].weight, eps=1e-6,
+        ).to(dtype).float()
+        if i == promoted:
+            normalized = normalized + 0.00123
+        expected.append(moss._rotate(normalized, positions.float()).to(dtype))
+    expected = (*expected, v.unflatten(-1, (2, 16)))
+    upstream = tuple(torch.randn_like(t) for t in actual)
+    params = (q, k, v, norms[0].weight, norms[1].weight)
+    grads = torch.autograd.grad(actual, params, upstream)
+    ref_grads = torch.autograd.grad(expected, params, upstream)
+    torch.testing.assert_close(actual + grads, expected + ref_grads, rtol=0, atol=0)

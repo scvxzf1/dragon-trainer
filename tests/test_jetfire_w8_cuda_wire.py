@@ -125,7 +125,7 @@ def test_sm75_switch_and_rank_table(tmp_path):
     assert names == list(lora.U3[:4] * 16 + lora.U3[4:8] * 16 + lora.U3[8:] * 32)
 
 
-@pytest.mark.parametrize(("compute", "sm", "count"), [(75, 75, 39), (80, 86, 75)])
+@pytest.mark.parametrize(("compute", "sm", "count"), [(75, 75, 40), (80, 86, 75)])
 def test_production_symbols_and_resources(tmp_path, compute, sm, count):
     for tool in ("nvcc", "ptxas", "cuobjdump", "nvdisasm"):
         if not (base.BIN / tool).is_file():
@@ -156,13 +156,35 @@ def test_production_symbols_and_resources(tmp_path, compute, sm, count):
     if sm == 75:
         assert not lora.FORBIDDEN_PTX.search(ptx)
         assert not lora.FORBIDDEN_SASS.search(sass)
+        lora.check_ptx(ptx, expected=expected)
+        report = base.audit(log, sass, 56, production=True)
+        assert not report["failures"]
+        assert report["kernels"].keys() == set(base.PRODUCTION) | set(lora.U3)
         for name, args in entries:
             row = stats[name]
             assert row["spill_loads"] == row["spill_stores"] == row["stack_frame"] == 0, name
             if name in lora.U3:
                 assert re.findall(r"\.param\s+\.[ubs](\d+)", args) == lora.ABI, name
                 assert row["regs"] <= 128 and row["static_smem"] == 0, name
-        parts = re.split(r"(?m)^\s*\.section\s+\.text\.([^,\s]+)", sass)
-        sections = dict(zip(parts[1::2], parts[2::2], strict=True))
-        for name in lora.U3:
-            lora.check_sass(name, sections[name])  # Includes masked U16 vs FP32 bias loads.
+                kernel = report["kernels"][name]
+                assert kernel["regs"] == row["regs"] and kernel["threads"] == 256
+                assert kernel["smem"] == kernel["dynamic_smem"] == 32768
+                assert (kernel["cta_per_sm"], kernel["warps_per_sm"]) == (2, 16)
+                mix = kernel["sass"]
+                assert (mix["IMMA.8816"], mix["HMMA.1688"], mix["BAR.SYNC"]) == (256, 32, 5)
+                assert mix["LDG.E.128"] == 10 and mix["k32"]["LDG.E.128"] == 8
+                assert (mix["STG.E.128"], mix["STG.E.64"]) == ((0, 32) if "_fp32_" in name else (8, 0))
+        _reject_bad_u3(log, sass)
+
+
+def _reject_bad_u3(log, sass):
+    name = lora.U3[-1]
+    prefix, marker, body = log.partition(f"Function properties for {name}")
+    assert marker
+    bad = prefix + marker + body.replace("bytes cmem[0]", "bytes smem", 1)
+    report = base.audit(bad, sass, 56, production=True)
+    assert any(name in error and "SMEM" in error for error in report["failures"])
+    prefix, marker, body = sass.partition(f".text.{name},")
+    assert marker
+    with pytest.raises(ValueError, match=rf"{name}.*vector loads/stores"):
+        base.audit(log, prefix + marker + body.replace("STG.E.64", "STG.E.128", 1), 56, production=True)

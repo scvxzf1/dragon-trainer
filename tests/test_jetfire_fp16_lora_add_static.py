@@ -9,7 +9,8 @@ from torch import nn
 from library.quantization import _jetfire_cuda_ops as ops
 from library.quantization import jetfire_fused_wiring as wiring
 from library.quantization import jetfire_triton as jt
-from library.quantization.jetfire_adaptive_policy import DeviceProfile
+from library.quantization.jetfire_adaptive_policy import DeviceProfile, GemmRequest, decide_dispatch
+from library.quantization.jetfire_wiring import apply_jetfire_to_training_model
 from library.runtime.block_swap_payload import set_block_swap_payload_placement
 from networks.lora_modules import base
 from networks.lora_modules.lora import LoRAModule
@@ -19,6 +20,54 @@ class _CudaFlag(torch.Tensor):
     """Exercise Python routing only. Storage and device stay on CPU."""
 
     is_cuda = True
+
+
+@pytest.mark.parametrize("shape", [(2, 7), (2, 5, 7), (2, 3, 4, 5, 7), (2, 3, 1, 4, 5, 7)])
+def test_linear_rank_dropout_shares_one_mask_across_all_token_axes(shape):
+    adapter = LoRAModule("rank", nn.Linear(7, 7), lora_dim=7, alpha=7, rank_dropout=0.5)
+    hidden = torch.ones(shape)
+    with torch.random.fork_rng(devices=[]):
+        keep = torch.rand(2, 7) > 0.5
+        expected_rng = torch.get_rng_state()
+    dropped, scale = adapter._apply_rank_dropout(hidden)
+    assert scale == 2.0 and torch.equal(torch.get_rng_state(), expected_rng)
+    expected = keep.reshape(2, *([1] * (len(shape) - 2)), 7).expand_as(hidden)
+    torch.testing.assert_close(dropped, expected.float())
+
+
+def test_failed_fused_shape_check_precedes_both_dropout_draws(monkeypatch):
+    adapter = LoRAModule("rank", nn.Linear(7, 7), dropout=0.25, rank_dropout=0.5)
+    x = torch.ones(2, 3, 4, 5, 7)
+    monkeypatch.setattr(adapter, "_gate", lambda lx, work: lx[:, :1])
+    before = torch.get_rng_state()
+    assert adapter._prepare_fused_epilogue_inputs(x) is None
+    assert torch.equal(torch.get_rng_state(), before)
+
+
+@pytest.mark.parametrize("skip", [False, True])
+def test_fp32_chunks_share_module_and_rank_dropout(monkeypatch, skip):
+    layer = nn.Linear(4, 4, bias=False, dtype=torch.float16)
+    adapter = LoRAModule("chunk", layer, lora_dim=4, alpha=4, module_dropout=0.5, rank_dropout=0.5)
+    adapter.fp32_compute = True
+    with torch.no_grad():
+        layer.weight.zero_()
+        adapter.lora_down.weight.copy_(torch.eye(4))
+        adapter.lora_up.weight.copy_(torch.eye(4))
+    adapter.apply_to()
+    adapter.org_forward = Mock(wraps=adapter.org_forward)
+    draw = Mock(return_value=0.25 if skip else 0.75)
+    monkeypatch.setattr(base.random, "random", draw)
+    x = torch.ones(2, 2048, 4, dtype=torch.float16, requires_grad=True)
+    with torch.random.fork_rng(devices=[]):
+        keep = torch.zeros(2, 4) if skip else torch.rand(2, 4) > 0.5
+        expected_rng = torch.get_rng_state()
+    result = layer(x)
+    draw.assert_called_once_with()
+    assert torch.equal(torch.get_rng_state(), expected_rng)
+    assert [call.args[0].shape[-2] for call in adapter.org_forward.call_args_list] == [256] * 8
+    expected = (2 * keep[:, None, :]).to(x.dtype).expand_as(x)
+    torch.testing.assert_close(result, expected)
+    torch.testing.assert_close(torch.autograd.grad(result.sum(), x)[0], expected)
 
 
 @pytest.mark.parametrize("dtype,amp,allowed", [
@@ -67,8 +116,6 @@ def projection(sm75_runtime):
     (8192, None, True),
     (8256, None, False),  # next aligned K above the default limit
     (8256, "8256", True),
-    (3072, "invalid", False),
-    (3072, "-1", False),
 ])
 def test_sm75_fp16_u3_max_k(monkeypatch, sm75_runtime, k, max_k, allowed):
     if max_k is not None:
@@ -80,6 +127,25 @@ def test_sm75_fp16_u3_max_k(monkeypatch, sm75_runtime, k, max_k, allowed):
     codes = torch.empty_like(layer._jetfire_codes)
     assert wiring._allows_fused_lora(layer, x, codes, "e8m0", adapter) is allowed
     assert adapter._can_fuse_direct_epilogue(x, layer) is allowed
+
+
+@pytest.mark.parametrize("value", ["invalid", "1.5", "", "-1", "0"])
+def test_sm75_invalid_max_k_is_explicit(monkeypatch, projection, value):
+    layer, adapter, x = projection
+    monkeypatch.setenv("JETFIRE_SM75_FUSED_LORA_MAX_K", value)
+    message = "JETFIRE_SM75_FUSED_LORA_MAX_K.*JETFIRE_SM75_FUSED_LORA=0"
+    with pytest.raises(ValueError, match=message):
+        adapter._can_fuse_direct_epilogue(x, layer)
+    with pytest.raises(ValueError, match=message):
+        wiring._allows_fused_lora(layer, x, torch.empty_like(layer._jetfire_codes), "e8m0", adapter)
+
+
+def test_sm75_max_k_default_and_explicit_disable(monkeypatch, projection):
+    layer, adapter, x = projection
+    assert wiring._sm75_fused_lora_max_k() == 8192
+    monkeypatch.setenv("JETFIRE_SM75_FUSED_LORA", "0")
+    assert not adapter._can_fuse_direct_epilogue(x, layer)
+    assert not wiring._allows_fused_lora(layer, x, torch.empty_like(layer._jetfire_codes), "e8m0", adapter)
 
 
 @pytest.mark.parametrize("rank,scale", [
@@ -170,12 +236,95 @@ def test_direct_fp16_uses_native_gate(monkeypatch, projection, case):
     layer._jetfire_rowwise = case == "rowwise"
     if case == "weight_fp32":
         layer._jetfire_scale_format = "fp32"
-    monkeypatch.setattr(base, "_jetfire_triton_helpers", (lambda: True, jt._autocast_linear_input))
-    monkeypatch.setattr(wiring, "is_jetfire_cuda_loaded", lambda device: case != "other_device")
+    loaded = Mock(return_value=case != "other_device")
+    monkeypatch.setattr(base, "_jetfire_triton_helpers", (loaded, jt._autocast_linear_input))
+    monkeypatch.setattr(wiring, "is_jetfire_cuda_loaded", loaded)
     adapter.apply_to()
     layer(x)
+    loaded.assert_called_once_with(device=x.device)
     assert layer._jetfire_fused_lora_forward.call_count == int(case == "eligible")
     assert layer._jetfire_base_forward.call_count == int(case != "eligible")
+
+
+@pytest.mark.parametrize("mode,allowed", [("bidirectional_int8", True), ("forward_int8_backward_bf16", False)])
+def test_patched_linear_binds_actual_mode_for_direct_and_prequant(sm75_runtime, mode, allowed):
+    layer = nn.Linear(128, 128, bias=False).requires_grad_(False)
+    adapter = LoRAModule("first", layer, lora_dim=16)
+    adapter.apply_to()
+    network = nn.Module()
+    network.unet_loras = nn.ModuleList([adapter])
+    summary = apply_jetfire_to_training_model(nn.Sequential(layer), network, mode=mode, scope="all")
+    assert summary.lora_patched == 1 and layer._jetfire_mode == mode
+    x = torch.ones(128, 128, dtype=torch.float16).as_subclass(_CudaFlag)
+    codes = torch.empty_like(layer._jetfire_codes)
+    assert adapter._can_fuse_direct_epilogue(x, layer) is allowed
+    assert wiring._allows_fused_lora(layer, x, codes, "e8m0", adapter) is allowed
+
+
+def test_direct_checks_packed_weight_but_not_fp_input_alignment(projection):
+    layer, adapter, x = projection
+    x = torch.ones(x.numel() + 1, dtype=x.dtype)[1:].view(x.shape).as_subclass(_CudaFlag)
+    assert x.is_contiguous() and x.data_ptr() % 16
+    assert adapter._can_fuse_direct_epilogue(x, layer)
+    codes = layer._jetfire_codes
+    layer._jetfire_codes = torch.empty(codes.numel() + 1, dtype=torch.int8)[1:].view_as(codes)
+    assert not adapter._can_fuse_direct_epilogue(x, layer)
+
+
+@pytest.mark.parametrize("loaded", [False, True])
+def test_bf16_direct_and_prequant_query_input_device(monkeypatch, projection, loaded):
+    layer, adapter, x = projection
+    x = x.bfloat16()
+    layer.forward = layer._jetfire_base_forward = Mock(return_value=x)
+    layer._jetfire_fused_lora_forward = Mock(return_value=x)
+    layer._jetfire_prequant_base_forward = Mock(return_value=x)
+    layer._jetfire_prequant_fused_lora_forward = Mock(return_value=x)
+    adapter.apply_to()
+    direct, prequant = Mock(return_value=loaded), Mock(return_value=loaded)
+    monkeypatch.setattr(base, "_jetfire_triton_helpers", (direct, jt._autocast_linear_input))
+    monkeypatch.setattr(wiring, "is_jetfire_cuda_loaded", prequant)
+    profile = DeviceProfile((8, 9), native_loaded=loaded)
+    monkeypatch.setattr(wiring, "_dispatch_profile", lambda device, native_loaded: (profile, False))
+    layer(x)
+    direct.assert_called_once_with(device=x.device)
+    assert layer._jetfire_fused_lora_forward.call_count == int(loaded)
+    codes = torch.empty_like(layer._jetfire_codes)
+    wiring.invoke_jetfire_prequantized(layer, x, codes, torch.ones(4, 4, dtype=torch.uint8), "e8m0")
+    prequant.assert_called_once_with(device=x.device)
+    layer._jetfire_prequant_fused_lora_forward.assert_not_called()
+
+
+@pytest.mark.parametrize("cap,n,dtype,tier", [
+    ((7, 5), 127, "fp16", "native_sm75_padded"),
+    ((8, 6), 127, "bf16", "native_sm86_general"),
+    ((8, 9), 128, "bf16", "native_sm86_general"),
+])
+def test_prequant_general_and_padded_tiers_keep_fusion_off(cap, n, dtype, tier):
+    request = GemmRequest(128, n, 128, out_dtype=dtype, has_lora=True, lora_rank=16, ptr_aligned16=True)
+    decision = decide_dispatch(DeviceProfile(cap, native_loaded=True), request)
+    assert decision.tier == tier and not decision.allow_fused_lora
+
+
+@pytest.mark.parametrize("rank,right_scale,allowed", [
+    (64, "e8m0", True), (64, "e8m0_k128", True), (65, "e8m0", False), (64, "fp32", False),
+])
+def test_sm75_u3_adapter_and_weight_contract(projection, rank, right_scale, allowed):
+    layer, _, x = projection
+    layer._jetfire_scale_format = right_scale
+    adapter = LoRAModule("first", layer, lora_dim=rank)
+    assert adapter._can_fuse_direct_epilogue(x, layer) is allowed
+
+
+def test_sm75_padded_offsets_use_logical_rows_and_physical_stride():
+    profile = DeviceProfile((7, 5), native_loaded=True)
+    request = GemmRequest(131071, 16383, 64, ptr_aligned16=True)
+    decision = decide_dispatch(profile, request)
+    assert decision.tier == "native_sm75_padded"
+    assert decision.pad_shape == (131072, 16384, 64)
+    # Crossing the int32 limit in the output, packed A or packed B is still unsafe.
+    for shape in ((131072, 16383, 64), (131071, 128, 16321), (128, 131071, 16321)):
+        decision = decide_dispatch(profile, GemmRequest(*shape, ptr_aligned16=True))
+        assert (decision.tier, decision.reason) == ("triton_int8", "padded_offset_overflow")
 
 
 @pytest.mark.parametrize("prequantized", [False, True])
@@ -218,6 +367,41 @@ def test_host_fp16_cannot_launch_bf16_up_add():
     kernels = ops._KERNEL_CU.read_text(encoding="utf-8")
     guard = kernels.split("void jf_lora_up_add_bf16(", 1)[0].rsplit("#if ", 1)[-1]
     assert guard.startswith("!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800")
+
+
+def test_up_add_and_transpose_spill_long_row_grids_into_z():
+    host = " ".join(ops._HOST_CPP.read_text(encoding="utf-8").split())
+    assert "dim3(col_tiles, std::min<int64_t>(row_tiles, 65535), (row_tiles + 65534) / 65535)" in host
+    assert "tile_grid((M + 63) / 64, (N + 63) / 64)" in host
+    assert "tile_rows = use_ilp2 ? 128 : 64" in host
+    assert "tile_grid((K_pad + tile_rows - 1) / tile_rows, (N_pad + 63) / 64)" in host
+    for fn in ("FN_LORA_UP_ADD_BF16", "FN_TR_128X64_U8", "right_e8m0 ? FN_TR_U8 : FN_TR_F32"):
+        assert f"checked_fn(ds, {fn}), grid.x, grid.y, grid.z" in host
+
+    kernels = ops._KERNEL_CU.read_text(encoding="utf-8")
+    for fn, extent, start, scales in (
+        ("jf_transpose_impl", "(R_pad + 63) / 64", "br = row_tile * 64", 2),
+        ("jf_tr_128x64_u8", "(R_pad + 127) / 128", "br_base = row_tile * 128", 4),
+        ("jf_lora_up_add_bf16", "(M + BM - 1) / BM", "bm = row_tile * BM", None),
+    ):
+        body = kernels.split(f"void {fn}(", 1)[1].split("\n}", 1)[0]
+        row = body.index("row_tile = blockIdx.z * gridDim.y + blockIdx.y")
+        guard = body.index(f"if (row_tile >= {extent}) return")
+        assert row < guard < body.index(start) < body.index("__syncthreads()")
+        if scales:
+            assert f"sr = (row_tile * {scales})" in body
+
+
+def test_sm75_host_checks_realigned_codes_and_scalar_bias():
+    host = " ".join(ops._HOST_CPP.read_text(encoding="utf-8").split())
+    gemm = host.split("static torch::Tensor jf_gemm_internal(", 1)[1]
+    check = gemm.index("uintptr_t(a_ptr) | uintptr_t(rc_ptr)")
+    assert gemm.index("auto aligned_codes =") < gemm.index("auto lc_c =") < check
+    assert gemm.index("lc_c = lc_c.clone()") < gemm.index("a_ptr = lc_c.data_ptr") < check
+    assert "uintptr_t(left_codes.data_ptr()) | uintptr_t(right_codes.data_ptr())" not in gemm
+    assert "scalar_alignment = out_dtype == torch::kFloat32 ? 4u : 2u" in gemm
+    assert "uintptr_t(Y.data_ptr()) & (2 * scalar_alignment - 1)" in gemm
+    assert "uintptr_t(bias_ptr) & (scalar_alignment - 1)" in gemm
 
 
 def test_sm75_u3_fp16_host_table_and_launch_signature():

@@ -121,14 +121,27 @@ def _fused_situ_glu_quantize_block_int8_2d_kernel(
 
 
 @triton.jit
-def _fused_situ_glu_bwd_kernel(X, DY, DX, K: tl.constexpr, BLOCK: tl.constexpr):
+def _load_grad(DY, grad_extra_ptr, offsets, mask, HAS_GRAD_EXTRA: tl.constexpr):
+    grad = tl.load(DY + offsets, mask, other=0)
+    if HAS_GRAD_EXTRA is True:
+        extra = tl.load(grad_extra_ptr + offsets, mask, other=0)
+        # Match the materialized ATen add before any FP32 derivative or reduction.
+        grad = (grad + extra).to(grad.dtype)
+    return grad.to(tl.float32)
+
+
+@triton.jit
+def _fused_situ_glu_bwd_kernel(
+    X, DY, DX, K: tl.constexpr, BLOCK: tl.constexpr,
+    grad_extra_ptr=None, HAS_GRAD_EXTRA: tl.constexpr = False,
+):
     row = tl.program_id(0).to(tl.int64)
     cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
     mask = cols < K
     base = row * (2 * K) + cols
     hidden = tl.load(X + base, mask, other=0).to(tl.float32)
     gate = tl.load(X + base + K, mask, other=0).to(tl.float32)
-    grad = tl.load(DY + row * K + cols, mask, other=0).to(tl.float32)
+    grad = _load_grad(DY, grad_extra_ptr, row * K + cols, mask, HAS_GRAD_EXTRA)
     tg = _tanh(gate / 4.0)
     th = _tanh(hidden / 25.0)
     sigmoid = tl.sigmoid(gate)
@@ -260,13 +273,13 @@ def _mod_grad(grad, factor, DY, SCALE, ROUND: tl.constexpr):
 
 
 @triton.jit
-def _norm_backward_tile(X, DY, WEIGHT, SCALE, rows, cols, mod_rows, mean, rstd, M, D,
+def _norm_backward_tile(X, DY, grad_extra_ptr, WEIGHT, SCALE, rows, cols, mod_rows, mean, rstd, M, D,
                         HAS_WEIGHT: tl.constexpr, HAS_MOD: tl.constexpr,
-                        ROUND_INPUT: tl.constexpr, ROUND_AFFINE: tl.constexpr):
+                        ROUND_INPUT: tl.constexpr, ROUND_AFFINE: tl.constexpr, HAS_GRAD_EXTRA: tl.constexpr):
     mask = (rows[:, None] < M) & (cols[None, :] < D)
     indices = rows[:, None] * D + cols[None, :]
     values = tl.load(X + indices, mask, other=0).to(tl.float32)
-    grad = tl.load(DY + indices, mask, other=0).to(tl.float32)
+    grad = _load_grad(DY, grad_extra_ptr, indices, mask, HAS_GRAD_EXTRA)
     if HAS_MOD:
         factor = _mod_factor(SCALE, mod_rows[:, None] * D + cols[None, :], mask, ROUND_INPUT or ROUND_AFFINE)
         grad = _mod_grad(grad, factor, DY, SCALE, ROUND_INPUT or ROUND_AFFINE)
@@ -293,6 +306,7 @@ def _norm_mod_bwd_row_kernel(
     BLOCK_D: tl.constexpr, IS_LAYERNORM: tl.constexpr, HAS_WEIGHT: tl.constexpr,
     HAS_MOD: tl.constexpr, HAS_SAMPLE_IDS: tl.constexpr,
     ROUND_INPUT: tl.constexpr = False, ROUND_AFFINE: tl.constexpr = False,
+    grad_extra_ptr=None, HAS_GRAD_EXTRA: tl.constexpr = False,
 ):
     rows = tl.program_id(0).to(tl.int64) + tl.arange(0, 1)
     cols = tl.arange(0, BLOCK_D)
@@ -301,8 +315,10 @@ def _norm_mod_bwd_row_kernel(
         mean = tl.load(MEAN + rows)
     rstd = tl.load(RSTD + rows)
     mod_rows = _mod_rows(SAMPLE_IDS, rows, M, SEQ_LEN, HAS_SAMPLE_IDS)
-    normalized, grad = _norm_backward_tile(X, DY, WEIGHT, SCALE, rows, cols, mod_rows, mean, rstd, M, D,
-                                           HAS_WEIGHT, HAS_MOD, ROUND_INPUT, ROUND_AFFINE)
+    normalized, grad = _norm_backward_tile(
+        X, DY, grad_extra_ptr, WEIGHT, SCALE, rows, cols, mod_rows, mean, rstd, M, D,
+        HAS_WEIGHT, HAS_MOD, ROUND_INPUT, ROUND_AFFINE, HAS_GRAD_EXTRA,
+    )
     dot = tl.sum(normalized * grad, 1) / D
     total = tl.full((1,), 0.0, tl.float32)
     if IS_LAYERNORM:
@@ -317,6 +333,7 @@ def _fused_norm_mod_bwd_dx_kernel(
     BLOCK_K: tl.constexpr, IS_LAYERNORM: tl.constexpr, HAS_WEIGHT: tl.constexpr,
     HAS_MOD: tl.constexpr, HAS_SAMPLE_IDS: tl.constexpr,
     ROUND_INPUT: tl.constexpr = False, ROUND_AFFINE: tl.constexpr = False,
+    grad_extra_ptr=None, HAS_GRAD_EXTRA: tl.constexpr = False,
 ):
     rows = tl.program_id(0).to(tl.int64) * 8 + tl.arange(0, 8)
     mean = tl.full((8,), 0.0, tl.float32)
@@ -328,8 +345,10 @@ def _fused_norm_mod_bwd_dx_kernel(
     total = tl.full((8,), 0.0, tl.float32)
     for start in tl.range(0, D, BLOCK_K, num_stages=1):
         cols = start + tl.arange(0, BLOCK_K)
-        normalized, grad = _norm_backward_tile(X, DY, WEIGHT, SCALE, rows, cols, mod_rows, mean, rstd, M, D,
-                                               HAS_WEIGHT, HAS_MOD, ROUND_INPUT, ROUND_AFFINE)
+        normalized, grad = _norm_backward_tile(
+            X, DY, grad_extra_ptr, WEIGHT, SCALE, rows, cols, mod_rows, mean, rstd, M, D,
+            HAS_WEIGHT, HAS_MOD, ROUND_INPUT, ROUND_AFFINE, HAS_GRAD_EXTRA,
+        )
         dot += tl.sum(normalized * grad, 1)
         if IS_LAYERNORM:
             total += tl.sum(grad, 1)
@@ -337,8 +356,10 @@ def _fused_norm_mod_bwd_dx_kernel(
     total = total / D
     for start in tl.range(0, D, BLOCK_K, num_stages=1):
         cols = start + tl.arange(0, BLOCK_K)
-        normalized, grad = _norm_backward_tile(X, DY, WEIGHT, SCALE, rows, cols, mod_rows, mean, rstd, M, D,
-                                               HAS_WEIGHT, HAS_MOD, ROUND_INPUT, ROUND_AFFINE)
+        normalized, grad = _norm_backward_tile(
+            X, DY, grad_extra_ptr, WEIGHT, SCALE, rows, cols, mod_rows, mean, rstd, M, D,
+            HAS_WEIGHT, HAS_MOD, ROUND_INPUT, ROUND_AFFINE, HAS_GRAD_EXTRA,
+        )
         dx = _norm_dx(X, normalized, grad, dot, total, rstd, ROUND_INPUT and not IS_LAYERNORM)
         tl.store(DX + rows[:, None] * D + cols[None, :], dx, (rows[:, None] < M) & (cols[None, :] < D))
 
@@ -350,6 +371,7 @@ def _fused_norm_mod_bwd_params_kernel(
     HAS_MOD: tl.constexpr, HAS_SAMPLE_IDS: tl.constexpr,
     ROUND_INPUT: tl.constexpr = False, ROUND_AFFINE: tl.constexpr = False,
     ROW_BLOCK: tl.constexpr = 64,
+    grad_extra_ptr=None, HAS_GRAD_EXTRA: tl.constexpr = False,
 ):
     tile = tl.program_id(0)
     if HAS_MOD and not HAS_SAMPLE_IDS:
@@ -368,7 +390,7 @@ def _fused_norm_mod_bwd_params_kernel(
     if IS_LAYERNORM:
         values -= tl.load(MEAN + rows, valid, other=0)[:, None]
     norm = values * tl.load(RSTD + rows, valid, other=0)[:, None]
-    grad = tl.load(DY + indices, mask, other=0).to(tl.float32)
+    grad = _load_grad(DY, grad_extra_ptr, indices, mask, HAS_GRAD_EXTRA)
     if HAS_MOD:
         if HAS_SAMPLE_IDS:
             mod_rows = _mod_rows(SAMPLE_IDS, rows, M, SEQ_LEN, True)

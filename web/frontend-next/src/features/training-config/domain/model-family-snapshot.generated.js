@@ -531,6 +531,7 @@ export const FALLBACK_MODEL_FAMILIES = Object.freeze([
     ],
     "supported_attention_modes": [
       "flash",
+      "mem_efficient",
       "sdpa",
       "torch"
     ],
@@ -570,6 +571,7 @@ export const FALLBACK_MODEL_FAMILIES = Object.freeze([
       "supports_adaptive_swap_capacity": true,
       "accepted_attention_modes": [
         "flash",
+        "mem_efficient",
         "sdpa",
         "torch"
       ],

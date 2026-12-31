@@ -104,6 +104,9 @@ class DispatchDecision:
     FP32 intermediate and conversion back to the requested output dtype.
     allow_fused_lora is conditional on the first adapter passing the existing
     non-rowwise and _can_fuse_epilogue_up gates before dropout preparation.
+    On SM75 the caller also verifies the U3 contract (rank 1..64 and
+    E8M0 right scales, including replicated K128). The tier flag alone
+    does not validate the adapter or select a U3 kernel.
     tail_hint is advisory only. It never selects a tier or authorizes a launch.
     """
 
@@ -127,10 +130,15 @@ def _round_up(value: int, tile: int) -> int:
     return (value + tile - 1) // tile * tile
 
 
-def _fits_offsets(m: int, n: int, k: int) -> bool:
-    # The two code tensors use packed extents. The result uses logical M*N.
-    largest_operand = _round_up(max(m, n), 32) * _round_up(k, 32)
-    return max(largest_operand, m * n) <= 2**31 - 1
+def _fits_offsets(m: int, n: int, k: int, *, padded_shape: Shape | None = None) -> bool:
+    # jf_gemm_internal allocates only M output rows, even when SM75 pads A.
+    if padded_shape is not None:
+        mp, np, kp = padded_shape
+        output = m * np
+    else:
+        mp, np, kp = _round_up(m, 32), _round_up(n, 32), _round_up(k, 32)
+        output = m * n
+    return max(mp * kp, np * kp, output) <= 2**31 - 1
 
 
 def _invalid_request(cap: Capability, req: GemmRequest, stochastic_rounding: bool) -> str | None:
@@ -211,7 +219,7 @@ def _sm75_dispatch(
         ratio = (shape[0] * shape[1] * shape[2]) / (req.m * req.n * req.k)
         if ratio > max_pad_waste:
             return _fallback(req, "pad_waste_exceeded", triton_blocker, ratio)
-        if not _fits_offsets(*shape):
+        if not _fits_offsets(req.m, req.n, req.k, padded_shape=shape):
             return _fallback(req, "padded_offset_overflow", triton_blocker, ratio)
     if not req.ptr_aligned16:
         return _fallback(req, "unaligned_pointer", triton_blocker, ratio)
@@ -222,6 +230,7 @@ def _sm75_dispatch(
     if req.bias_dtype == "bf16":
         warnings += ("promote_bias_bf16_to_fp32",)
     if shape is not None:
+        # Keep padded U3 fusion disabled pending a T10 benchmark of the full path.
         return DispatchDecision("native_sm75_padded", "pad_within_budget", shape, ratio, warnings=warnings)
     return DispatchDecision(
         "native_sm75_champion", "sm75_aligned", warnings=warnings,
@@ -293,6 +302,8 @@ def decide_dispatch(
                 allow_fused_lora=request.has_lora and request.transpose_right,
                 tail_hint=_aligned_tail_hint(profile, request),
             )
+        # General SM86 and SM89 prequantized LoRA need separate benchmarks
+        # before enabling fusion. Direct BF16 has its own existing route.
         return DispatchDecision("native_sm86_general", "sm80_plus_general")
     if cap == (7, 5):
         return _sm75_dispatch(profile, request, mp, aligned, max_pad_waste, triton_blocker)

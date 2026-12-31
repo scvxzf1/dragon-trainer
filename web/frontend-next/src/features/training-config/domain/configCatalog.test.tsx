@@ -41,7 +41,7 @@ it("uses declared true defaults only for missing booleans in sparse configs", ()
     .toEqual({ torch_compile: false });
 });
 
-it("gates shared Triton fusion and superseded MOSS fusion", () => {
+it("gates shared Triton fusion for pipeline parallelism and compilation", () => {
   for (const [context, code] of [
     [{ values: { dit_triton_fusion: "off", pipeline_parallel: true } }, "dit-triton-fusion-pipeline-parallel"],
     [{ values: { dit_triton_fusion: "off", torch_compile: true } }, "dit-triton-fusion-torch-compile"],
@@ -53,14 +53,18 @@ it("gates shared Triton fusion and superseded MOSS fusion", () => {
   expect(configFieldAvailability("dit_triton_fusion", {
     values: { dit_triton_fusion: "auto", pipeline_parallel: true, torch_compile: true },
   })).toMatchObject({ enabled: true, code: null });
-  expect(configFieldAvailability("moss_triton_fusion", {
-    modelFamily: "moss_image",
-    values: { dit_triton_fusion: "auto", moss_triton_fusion: "off" },
-  })).toMatchObject({
-    enabled: false,
-    code: "moss-triton-fusion-superseded-by-dit",
-    reason: expect.stringContaining("dit_triton_fusion"),
-  });
+});
+
+it.each(["rope", "auto", "all", "norm,rope"])("keeps MOSS fusion editable with dit_triton_fusion=%s", (dit) => {
+  for (const moss of ["off", "all", "norm", "situ"]) {
+    const context = {
+      modelFamily: "moss_image",
+      values: { dit_triton_fusion: dit, moss_triton_fusion: moss },
+    };
+    for (const key of ["moss_triton_fusion", "dit_triton_fusion"]) {
+      expect(configFieldAvailability(key, context)).toMatchObject({ enabled: true, code: null });
+    }
+  }
 });
 
 const jetfireSelectFields = [

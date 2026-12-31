@@ -358,7 +358,7 @@ def _prequantized_lora_product(
         and out_dtype == torch.bfloat16
         and lh_2d.dtype == torch.bfloat16
         and lora_w.dtype == torch.bfloat16
-        and is_jetfire_cuda_loaded()
+        and is_jetfire_cuda_loaded(device=x_2d.device)
     ):
         carrier = x_2d if x_2d.shape[-1] == padded_cols else x_2d.new_empty((m, padded_cols))
         return torch.ops.dragon_jetfire.prequantized_lora_forward.default(
@@ -649,14 +649,8 @@ class QtipJetfireLinear(QtipReferenceLinear):
         # Keep managed slots identifiable as providers even before placement starts.
         if self.is_block_swap_enabled and _enabled_unpack_cache() is not None:
             return lambda: _qweight_to_device(self._pack(), device)
-        if shared:
-            return _packed_for_input(self, self._pack, device)
-        qweight = self.qweight
-        if self.is_block_swap_enabled and (qweight.packed_codes.device != device or qweight.scales.device != device):
-            return QtipTrellisTensor(
-                qweight.shape, qweight.packed_codes.to(device), qweight.scales.to(device), qweight.config,
-            )
-        return qweight
+        # Both standalone and shared backward must reacquire a borrowed slot.
+        return _packed_for_input(self, self._pack, device)
 
     def _jetfire_fused_lora_forward(
         self, inputs: torch.Tensor, lora_h: torch.Tensor, lora_w: torch.Tensor,
@@ -736,8 +730,10 @@ def estimate_qtip_jetfire_transient_bytes(
 __all__ = [
     "QtipJetfireLinear",
     "QtipJetfireLinearFunction",
+    "QtipJetfireLinearLoraFunction",
     "dequantize_qtip_to_block_int8",
     "estimate_qtip_jetfire_transient_bytes",
     "qtip_jetfire_linear",
+    "qtip_jetfire_linear_lora",
     "rotate_and_quantize_activation",
 ]

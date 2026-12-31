@@ -135,7 +135,7 @@ class TestHarness:
                 for index, name in enumerate(sorted(runner.p0_cases())[:count]):
                     if outcome == "duplicate":
                         name = "test_sm75_hardware_gradscaler_overflow[clipped-nan-rn-fp32]"
-                    case = ET.SubElement(cases, "testcase", classname="test_jetfire_sm75", name=name)
+                    case = ET.SubElement(cases, "testcase", classname="tests.test_jetfire_sm75", name=name)
                     if outcome == "skip" and index == 0:
                         ET.SubElement(case, "skipped")
                 ET.ElementTree(cases).write(cmd[cmd.index("--junitxml") + 1])
@@ -344,7 +344,7 @@ def test_sm86_evidence(tmp_path, monkeypatch, fault, code):
         ids = sorted(runner.sm86_cases())
         assert len(ids) == 13
         if fault != "partial":
-            ids.extend(f"test_generic_cuda[{i}]" for i in range(26))
+            ids.extend(sorted(runner.sm86_regressions()))
         for idx, name in enumerate(ids):
             if fault == "missing" and not idx:
                 continue

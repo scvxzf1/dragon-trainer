@@ -261,7 +261,9 @@ def _apply(inputs, weight, coeffs, eps, offset, adjacent, matrix, axes=_BHSD):
     values = inputs.permute(axes).float()
     if weight is not None:
         values = values * torch.rsqrt(values.square().mean(-1, keepdim=True) + eps)
-        values = values * (weight.float() + offset)
+        # Keep the broadcast multiplication and its weight reduction in FP32.
+        scale = weight.float()
+        values = values * (scale + offset if offset else scale)
     tables = tuple(table[:, None].float() for table in coeffs)
     if len(tables) == 2:
         mat00, mat01 = tables

@@ -21,7 +21,7 @@ BN64 = "jf_sm86_lora_tail_bn64"
 FLAGS = ("-std=c++20", "-Wall", "-Wextra", "-Werror")
 
 
-@pytest.mark.parametrize(("compute", "sm", "count"), [(75, 75, 39), (80, 86, 75)])
+@pytest.mark.parametrize(("compute", "sm", "count"), [(75, 75, 40), (80, 86, 75)])
 def test_production_cubin(tmp_path, compute, sm, count):
     for tool in ("nvcc", "ptxas", "cuobjdump"):
         if not (audit.BIN / tool).is_file():
@@ -79,7 +79,7 @@ def host_toolchain():
     root = Path(torch.__file__).resolve().parent
     return root / "lib", [
         compiler, *FLAGS, f"-D_GLIBCXX_USE_CXX11_ABI={int(torch._C._GLIBCXX_USE_CXX11_ABI)}",
-        "-isystem", root / "include", "-isystem", root / "include/torch/csrc/api/include",
+        "-isystem", root / "include", "-isystem", root / "include/torch/csrc/api/include", "-I", audit.CSRC,
     ]
 
 
@@ -160,6 +160,7 @@ def test_dispatch_cpu(tmp_path, host_toolchain):
 
     source = "\n".join((
         "#include <torch/types.h>\n#include <cassert>\n#include <cstdlib>\n#include <string_view>",
+        '#include "jetfire_sm75_lora.cuh"',
         section("enum FnId {", "static const char* kFnNames"),
         section("static inline bool sm86_tail_enabled()", "struct DeviceState"),
         _REQUEST,

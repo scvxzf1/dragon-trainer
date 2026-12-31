@@ -2,19 +2,19 @@
 export const FIELD_HELP_RESOURCES_ZH = {
   attn_mode: {
     version: 2,
-    summary: '选择注意力算子后端，影响算子兼容性、显存峰值与运行速度。',
+    summary: '选择注意力后端。MOSS-Image 在 SM75 上使用 FP16 和 retain_attention 时建议选 mem_efficient。',
     recommendation: '支持 FlashAttention 的显卡优先选 flash；旧卡（如 V100）或遇到内核报错时改选 torch / sdpa。',
     options: [
       { value: 'flash', when: '追求最快速度与低显存，且环境已装 flash-attn。' },
       { value: 'torch', when: 'PyTorch 原生调度最稳（旧卡、MOSS 或排障时选此项）。' },
-      { value: 'sdpa', when: 'PyTorch SDPA（Krea-2 / Z-Image / Qwen 下等效 torch）。' },
-      { value: 'mem_efficient', when: 'Anima 使用 PyTorch 省显存注意力子路径时。' },
+      { value: 'sdpa', when: 'PyTorch SDPA（Krea-2 / Z-Image / Qwen / MOSS 下等效 torch）。' },
+      { value: 'mem_efficient', when: 'Anima 或 MOSS-Image 使用 PyTorch 省显存注意力时。MOSS 在 SM75 上可配合 FP16 和 retain_attention 使用专用 FA2 反向核。' },
       { value: 'xformers', when: 'Anima 环境已安装兼容版 xformers 时。' },
       { value: 'sageattn', when: 'Anima 仅推理对比用（训练不开放）。' },
       { value: 'flex', when: 'Anima 启用 PyTorch FlexAttention 时。' },
     ],
     constraints: [
-      { text: 'MOSS-Image 仅支持 torch 与 sdpa，不开放 flash / xformers。', families: ['moss_image'] },
+      { text: 'MOSS-Image 支持 torch、sdpa、mem_efficient 和 flash（限 BF16），不支持 xformers。', families: ['moss_image'] },
       { text: 'Krea-2、Z-Image 与 Qwen-Image 2.1 开放 torch / sdpa / flash（后两者 flash 仅限 BF16）。', families: ['krea2_raw', 'z_image', 'qwen_image_2_1'] },
     ],
     relatedKeys: ['v100_flash_stability', 'debug_finite_checks'],
@@ -521,7 +521,7 @@ export const FIELD_HELP_RESOURCES_ZH = {
     ],
     constraints: [
       '实际生效的算子取决于模型族、精度和适配器。CLI 或 TOML 可用英文逗号组合子项，例如 norm,rope。',
-      'MOSS-Image 优先使用专属开关，只有 moss_triton_fusion 为 off 时才继承全局设置。',
+      'MOSS 训练启用专属融合时，由 moss_triton_fusion 接管 norm/act 并排除 pack。显式选择 rope、auto、all 或含 rope 的组合会保留 RoPE，仅设置 DRAGON_DIT_TRITON_FUSION 不会补入 RoPE。',
     ],
     relatedKeys: ['torch_compile', 'blocks_to_swap', 'moss_triton_fusion', 'jetfire_fused_nonlinear'],
   },
@@ -546,7 +546,7 @@ export const FIELD_HELP_RESOURCES_ZH = {
   },
   moss_triton_fusion: {
     version: 2,
-    summary: '开启 MOSS-Image 专用 Triton 逐元素融合算子（SiTU-GLU 与 RMSNorm/AdaLN），降低激活读写与峰值显存（默认关闭）。',
+    summary: 'MOSS-Image 专属融合控制 SiTU-GLU 与 RMSNorm/AdaLN，可与显式 dit_triton_fusion=rope 组合，启用时排除 pack。',
     recommendation: '训练 MOSS-Image 时建议选 all：在 GA102 20GB（1024×1024、bs=2）下实测步时降低约 22%、峰值显存降 1.53 GiB，并可与 w8a8_jetfire 或 QTIP 1MAD 叠加生效。',
     options: [
       { value: 'off', when: '默认读取环境变量 MOSS_TRITON_FUSION，专属模式仍为 off 时继承 dit_triton_fusion。' },
@@ -556,9 +556,10 @@ export const FIELD_HELP_RESOURCES_ZH = {
     ],
     constraints: [
       { text: '仅用于 MOSS-Image（model_family=moss_image）；其他模型族报错拦截。', families: ['moss_image'] },
+      'all、situ 和 norm 均可叠加显式 rope（含 auto、all）。专属模式生效时会排除 pack，并忽略共享环境变量 DRAGON_DIT_TRITON_FUSION。要继承全部共享设置，请同时关闭此项和 MOSS_TRITON_FUSION。',
       '与 BF16、w8a8_jetfire 及 QTIP 1MAD 兼容；若已开启 jetfire_fused_nonlinear，由 Jetfire 融合路径接管对应调制/FFN 计算。',
     ],
-    relatedKeys: ['base_compute', 'jetfire_fused_nonlinear', 'moss_te_quantization', 'blocks_to_swap'],
+    relatedKeys: ['dit_triton_fusion', 'base_compute', 'jetfire_fused_nonlinear', 'moss_te_quantization', 'blocks_to_swap'],
   },
   convrot_group_size: {
     version: 2,
@@ -765,7 +766,7 @@ export const FIELD_HELP_RESOURCES_ZH = {
     options: [
       { value: 'off', when: '关闭选择性重算（默认；使用 gradient_checkpointing 开关控制）。' },
       { value: 'every_other', when: '每隔一个块做一次完整重算，减少反向传播时的计算量。' },
-      { value: 'retain_attention', when: 'MOSS-Image 专用：仅保留每层注意力输出与 FP32 logsumexp（约 +1 GiB），反向免重算前向注意力，并可与 QTIP / LoRA 叠加。' },
+      { value: 'retain_attention', when: 'MOSS-Image 使用 BF16、Jetfire 或 QTIP + Jetfire 时可选。保留每层注意力输出与 FP32 logsumexp（约 +1 GiB），反向免重算前向注意力。SM75 FP16 请搭配 attn_mode=mem_efficient。' },
       { value: 'adapter_aware', when: '缓存较小的 adapter 中间态、重算底模大激活（Anima 推荐）。' },
       { value: 'split_attention', when: 'Anima 全层重算时缓存自注意力结果。需关闭编译和换块，使用 torch 或 mem_efficient 的融合 SDPA，未命中会报错。' },
       { value: 'mlp_only', when: '仅重算 MLP 层激活。' },

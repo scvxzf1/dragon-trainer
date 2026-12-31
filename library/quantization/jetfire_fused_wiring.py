@@ -1,6 +1,7 @@
 """Opt-in Jetfire producer/consumer binding after adapters and before compilation."""
 from __future__ import annotations
 
+import inspect
 import logging
 import os
 from collections.abc import Sequence
@@ -107,6 +108,12 @@ def bind_jetfire_consumers(unet, *, scale_format: str = "e8m0") -> int:
         standalone = type(module) is JetfireTritonLinear
         if not standalone and not callable(getattr(module, "_jetfire_prequant_base_forward", None)):
             continue
+        # _make_base_forward captures the same mode in all four Linear
+        # closures. Resolve it once at binding, outside forward and tracing.
+        if not standalone:
+            base = getattr(module, "_jetfire_base_forward", None)
+            if inspect.isfunction(base) and "mode" in base.__code__.co_freevars:
+                module._jetfire_mode = inspect.getclosurevars(base).nonlocals["mode"]
         chain = _resolve_adapters(module)
         module._jetfire_adapters = chain
         module._jetfire_bound_forward = vars(module).get("forward")
@@ -158,7 +165,23 @@ def invoke_jetfire_prequantized(module, x_fp, x_codes, x_scales, x_scale_format)
     return _project_prequantized(module, x_fp, x_codes, x_scales, x_scale_format, defer_down=False)
 
 
+def _sm75_fused_lora_max_k() -> int:
+    # W17 U3 32 KiB pipeline beats W15 base + LoRA through K=8192 (MOSS down 1.053x).
+    value = os.getenv("JETFIRE_SM75_FUSED_LORA_MAX_K", "8192")
+    try:
+        limit = int(value)
+    except ValueError:
+        limit = None
+    if limit is None or limit <= 0:
+        raise ValueError(
+            f"JETFIRE_SM75_FUSED_LORA_MAX_K must be a positive integer, got {value!r}. "
+            "Use JETFIRE_SM75_FUSED_LORA=0 to disable fusion."
+        )
+    return limit
+
+
 def _allows_fused_lora(module, x_fp, x_codes, x_scale_format, first) -> bool:
+    """Both callers have checked native availability on x_fp.device."""
     # Inspect the resident payload only. Calling the pack provider here could copy
     # swapped weights or capture a view across the checkpoint boundary.
     if isinstance(module, JetfireTritonLinear):
@@ -172,16 +195,12 @@ def _allows_fused_lora(module, x_fp, x_codes, x_scale_format, first) -> bool:
     if codes is None or (x_codes is not None and codes.device != x_codes.device):
         return False
     if x_fp.dtype == torch.float16:
-        # U3 accepts either activation scale, but only E8M0 weights. A mixed
-        # bias selects the promoted FP32 entry. SM75 needs real pointer checks.
+        # U3 accepts either activation scale, but only E8M0 weights. SM75
+        # accumulates each K32 dot separately using the four replicated
+        # E8M0 scale bytes stored for each K128 group.
         if torch.compiler.is_compiling() or os.getenv("JETFIRE_SM75_FUSED_LORA", "1") != "1":
             return False
-        # W17 U3 32 KiB pipeline beats W15 base + LoRA through K=8192 (MOSS down 1.053x).
-        try:
-            max_k = int(os.getenv("JETFIRE_SM75_FUSED_LORA_MAX_K", "8192"))
-        except ValueError:
-            return False
-        if x_fp.shape[-1] > max_k:
+        if x_fp.shape[-1] > _sm75_fused_lora_max_k():
             return False
         if weight_format not in ("e8m0", _K128) or (bias is not None and bias.dtype != torch.float16):
             return False
@@ -194,9 +213,9 @@ def _allows_fused_lora(module, x_fp, x_codes, x_scale_format, first) -> bool:
         if x_codes is not None and (x_codes.dtype != torch.int8 or not x_codes.is_contiguous()):
             return False
     if x_codes is None:
-        # Direct FP16 linear quantizes into fresh storage. Check the input and
-        # resident weight here. jf_gemm_internal checks both packed pointers.
-        if x_fp.dtype != torch.float16 or x_scale_format is not None or not is_jetfire_cuda_loaded(device=x_fp.device):
+        # Direct FP16 quantization allocates fresh codes. Only the resident
+        # weight has a packed pointer here, regardless of the FP input offset.
+        if x_fp.dtype != torch.float16 or x_scale_format is not None:
             return False
         x_scale_format = weight_format
     profile, _ = _dispatch_profile(x_fp.device, native_loaded=True)
@@ -204,24 +223,23 @@ def _allows_fused_lora(module, x_fp, x_codes, x_scale_format, first) -> bool:
         return False
     if torch.compiler.is_compiling():
         # Neither data_ptr nor storage_offset is traceable in a full graph.
-        # On SM80+ jf_gemm_internal checks both addresses and realigns offset
-        # views before the epilogue. SM75 requires alignment at the call site.
+        # jf_gemm_internal realigns offset views before the epilogue.
         aligned = (profile.cap >= (8, 0) and x_codes.dtype == codes.dtype == torch.int8
                    and x_codes.is_contiguous() and codes.is_contiguous())
     else:
-        aligned = _codes_aligned16(x_codes if x_codes is not None else x_fp, codes)
+        aligned = _codes_aligned16(x_codes if x_codes is not None else codes, codes)
     rows, inner = _matrix_shape(x_fp.shape)
     request = GemmRequest.from_matmul(
         rows, module.out_features, inner, dtype=x_fp.dtype, bias_dtype=bias.dtype if bias is not None else None,
         left_scale=x_scale_format, right_scale=weight_format, k128_format=_K128,
-        mode=getattr(module, "mode", _INT8_BACKWARD), transpose_right=True,
+        mode=getattr(module, "_jetfire_mode", getattr(module, "mode", _INT8_BACKWARD)), transpose_right=True,
         ptr_aligned16=aligned, lora_rank=first.lora_dim,
     )
     decision = decide_dispatch(profile, request)
     return decision.allow_fused_lora
 
 
-def _project_prequantized(module, x_fp, x_codes, x_scales, x_scale_format, *, defer_down):
+def _project_prequantized(module, x_fp, x_codes, x_scales, x_scale_format, *, defer_down, fanout=None):
     chain = _bound_chain(module)
     if chain is None:
         return module(x_fp)
@@ -241,6 +259,10 @@ def _project_prequantized(module, x_fp, x_codes, x_scales, x_scale_format, *, de
             fused_first = first._prepare_fused_epilogue_inputs(x_fp)
 
     if fused_first is not None:
+        # The down projection already used the first view. The fused epilogue
+        # returns base dX directly and dH through that earlier down projection.
+        if fanout is not None:
+            x_fp = next(fanout)
         # Only a single native LoRA epilogue can cross the checkpoint boundary.
         # Failed preparation must fall through here without drawing dropout twice.
         if defer_down and len(chain) == 1 and type(module) is nn.Linear:
@@ -257,19 +279,26 @@ def _project_prequantized(module, x_fp, x_codes, x_scales, x_scale_format, *, de
     else:
         result = module._jetfire_prequant_base_forward(x_fp, x_codes, x_scales, x_scale_format)
 
-    # The standalone CUDA up-add is BF16-only, and Triton rounds its rank-16
-    # delta to BF16. Keep subsequent FP16 adapters on forward_with_base.
+    # Only the SM75 cubin exports the FP16 up-add. Check the projection's
+    # actual device once, including when the first adapter missed the GEMM.
+    fp16_up_add = (
+        bool(rest_chain) and cuda_ext_active and result.dtype == torch.float16
+        and result.device.type == "cuda" and result.device == x_fp.device
+        and _dispatch_profile(result.device, native_loaded=True)[0].cap == (7, 5)
+    )
     for adapter in rest_chain:
-        if (result.is_cuda and result.ndim >= 2 and result.dtype == torch.bfloat16
+        if fanout is not None:
+            x_fp = next(fanout)
+        if (result.ndim >= 2 and (fp16_up_add or (result.is_cuda and result.dtype == torch.bfloat16))
                 and type(adapter.lora_up) is nn.Linear and not adapter._uses_fp32_compute()
                 and getattr(adapter.lora_up, "bias", None) is None
-                and (not torch.is_autocast_enabled("cuda") or torch.get_autocast_dtype("cuda") == torch.bfloat16)):
+                and (not torch.is_autocast_enabled("cuda") or torch.get_autocast_dtype("cuda") == result.dtype)):
             if cuda_ext_active and 1 <= adapter.lora_dim <= 64:
                 result = adapter._forward_with_base(
                     x_fp, result, up_add=torch.ops.dragon_jetfire._lora_up_add_any.default,
                 )
                 continue
-            if adapter.lora_dim == 16:
+            if result.dtype == torch.bfloat16 and adapter.lora_dim == 16:
                 result = adapter._forward_with_base(x_fp, result, up_add=torch.ops.dragon_jetfire._lora_up_add.default)
                 continue
         result = adapter.forward_with_base(x_fp, result)
@@ -285,6 +314,37 @@ def project(module, value):
     return module(value)
 
 
+def _project_qkv_fanout(modules, x_fp, codes, scales, scale_format=None, chains=None):
+    """Split only fully bound QKV groups whose individual input edges are known."""
+    if (len(modules) != 3 or not torch.is_grad_enabled() or torch.compiler.is_compiling()
+            or x_fp.dtype not in (torch.float16, torch.bfloat16)
+            or os.getenv("DRAGON_FUSED_GRAD_ADD", "1") != "1"):
+        return None
+    if chains is None:
+        # Preserve project()'s binding checks and ordinary-module fallbacks for
+        # mixed groups, including a metadata-only carrier after replacement.
+        chains = tuple(getattr(module, "_jetfire_adapters", None) for module in modules)
+        if any(chain is None or _use_chunked_fp32_adapter(chain, x_fp) for chain in chains):
+            return None
+    n_edges = len(modules) + sum(len(chain) for chain in chains)
+    if n_edges > 6:
+        return None
+
+    from library.ops.fused_grad_add import _SharedInputFanoutFn
+
+    # Eager autograd visits these independent edges in reverse construction
+    # order: V, K, Q. Within a projection the base is built first unless the
+    # LoRA down feeds a fused epilogue. Allocate a slot at each actual use.
+    fanout = reversed(_SharedInputFanoutFn.apply(x_fp, n_edges))
+    return tuple(
+        _project_prequantized(
+            module, next(fanout), codes, scales, scale_format or _consumer_scale_format(module),
+            defer_down=False, fanout=fanout,
+        )
+        for module in modules
+    )
+
+
 def project_shared_input(modules: Sequence[nn.Module], x: torch.Tensor | tuple) -> tuple[torch.Tensor, ...]:
     """Quantize a shared activation once across multiple Jetfire projections.
 
@@ -292,8 +352,13 @@ def project_shared_input(modules: Sequence[nn.Module], x: torch.Tensor | tuple) 
     normal Tensor. When at least two consumers are Jetfire-eligible with a
     matching scale format, ``x`` is quantized once and reused across every
     eligible consumer while preserving autograd gradients through ``x``.
+    Set ``DRAGON_FUSED_GRAD_ADD=0`` to use eager QKV gradient accumulation.
     """
     if isinstance(x, tuple):
+        if x[0].requires_grad:
+            outputs = _project_qkv_fanout(modules, *x)
+            if outputs is not None:
+                return outputs
         return tuple(project(module, x) for module in modules)
     chains = tuple(_bound_chain(module) for module in modules)
     eligible = [
@@ -313,6 +378,10 @@ def project_shared_input(modules: Sequence[nn.Module], x: torch.Tensor | tuple) 
     else:
         packed = _linear_quantize(x_q, scale_format=scale_format)
         codes, scales = packed.codes, packed.scales
+        if x_q.requires_grad and len(eligible) == len(modules):
+            outputs = _project_qkv_fanout(modules, x_q, codes, scales, scale_format, chains)
+            if outputs is not None:
+                return outputs
     return tuple(
         invoke_jetfire_prequantized(module, x_q, codes, scales, scale_format)
         if index in eligible
@@ -500,11 +569,12 @@ def checkpoint_anima_down(block, *args, context_fn=None, **kwargs):
     return block._gated_residual_add(residual, gate, branch)
 
 
-def moss_norm(block, x, norm, scale, shift, dtype, sample_ids, group):
+def moss_norm(block, x, norm, scale, shift, dtype, sample_ids, group, *, split_grad=False):
     if getattr(block, f"_jetfire_{group}_ok") and not _has_hooks(norm):
         return fused_norm_mod_quantize_block_int8_2d(
             x, norm.weight, scale=scale, shift=shift, sample_ids=sample_ids, out_dtype=dtype, rounding="input",
             scale_format=block._jetfire_scale_format, write_fp=getattr(block, f"_jetfire_{group}_fp"),
+            split_grad=split_grad,
         )
     if sample_ids is None:
         return (norm(x) * (1 + scale[:, None]) + shift[:, None]).to(dtype)

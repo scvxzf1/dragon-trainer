@@ -17,6 +17,7 @@ from library.ops import (
     fused_qknorm_rope_cos_sin,
     fused_residual_gate,
     fused_residual_gate_norm_mod,
+    fused_rmsnorm,
     pack_frozen_linears,
     pack_fusion_enabled,
     rope_fusion_enabled,
@@ -54,11 +55,16 @@ class _RMSNorm(nn.Module):
 
     def forward(self, x):
         if x.is_cuda and norm_fusion_enabled():
-            # PyTorch 2.12 CUDA autocast promotes F.rms_norm to FP32 even when
-            # fast_rms_norm has matched the weight dtype to the projection.
             with torch.autocast("cuda", enabled=False):
+                # Native fast_rms_norm casts W to X's dtype, including dW.
+                # Triton keeps X/Y in low precision and reduces dW in FP32.
+                if self.weight.dtype == torch.float32 and x.dtype in (torch.float16, torch.bfloat16):
+                    return fused_rmsnorm(x, self.weight, _RMS_EPS)
                 return fast_rms_norm(x, self.weight, _RMS_EPS)
-        y = x.float() * torch.rsqrt(x.float().square().mean(-1, keepdim=True) + _RMS_EPS)
+        values = x.float()
+        y = values * torch.rsqrt(values.square().mean(-1, keepdim=True) + _RMS_EPS)
+        if self.weight.dtype == torch.float32:
+            return (y * self.weight).to(x.dtype)
         return y.to(x.dtype) * self.weight.to(x.dtype)
 
 
@@ -111,7 +117,8 @@ def _attention_heads(q, k, v, rope, heads, tables=None, *, use_flash=False, qk_n
     if tables is None:
         tables = _rope_tables(rope)
     fuse_rope = rope_fusion_enabled() and not rope.requires_grad
-    # Raw projections pass their norms here. Already normalized Q/K omit them.
+    # Both eager and retained blocks pass raw projections and normalize here once.
+    # Callers with already normalized Q/K omit qk_norms.
     q_weight = k_weight = None
     if qk_norms is not None:
         q_norm, k_norm = qk_norms
@@ -119,6 +126,9 @@ def _attention_heads(q, k, v, rope, heads, tables=None, *, use_flash=False, qk_n
             q_weight, k_weight = q_norm.weight, k_norm.weight
         else:
             q, k = q_norm(q), k_norm(k)
+            if q.dtype != k.dtype:
+                # A hook can promote just one side. Round both only after rotation.
+                q, k = q.float(), k.float()
     if fuse_rope:
         q, k = fused_qknorm_rope_cos_sin(
             q, k, *tables, q_weight=q_weight, k_weight=k_weight,
@@ -576,7 +586,9 @@ def run_moss_block_sequence(
     first_len = int(samples[0].shape[1])
     if all(int(sample.shape[1]) == first_len for sample in samples):
         x_batched = torch.cat(samples, dim=0)
-        rope = ropes[0]
+        # The text-length cache normally shares one object. Distinct tensors
+        # may have different positions or independent gradients, even at equal S.
+        rope = ropes[0] if all(r is ropes[0] for r in ropes) else torch.cat(ropes, dim=0)
         tables = _rope_tables(rope)
         for layer_index, layer in enumerate(layers):
             if blocks_to_swap:

@@ -4,6 +4,8 @@
 
 import contextlib
 import random
+from collections.abc import Iterable
+from contextvars import ContextVar
 
 import torch
 from library.log import setup_logging
@@ -14,6 +16,135 @@ import logging  # noqa: E402
 logger = logging.getLogger(__name__)
 
 _jetfire_triton_helpers = None
+
+
+def _foreach_cast(tensors, dtype):
+    result = tuple(torch.empty_like(t, dtype=dtype) for t in tensors)
+    torch._foreach_copy_(result, tensors)
+    return result
+
+
+class _BatchCastWeightsFn(torch.autograd.Function):
+    """One cast edge for a block. Only FP32 master Parameters enter this Function."""
+
+    @staticmethod
+    def forward(ctx, dtype, cached, *weights):
+        ctx.set_materialize_grads(False)
+        if cached is not None:
+            # Reuse storage, never the graph (in particular after no-grad forward).
+            values = tuple(value.detach() for value in cached)
+            # A multi-output Function otherwise marks *all* outputs differentiable
+            # when any input needs grad, even a temporarily frozen weight's slot.
+            ctx.mark_non_differentiable(*(v for v, w in zip(values, weights, strict=True) if not w.requires_grad))
+            return values
+        return _foreach_cast(weights, dtype)
+
+    @staticmethod
+    def backward(ctx, *grads):
+        # A skipped adapter or the other half of a split replay must get None.
+        active = tuple(g for g in grads if g is not None)
+        if torch.is_grad_enabled():
+            # _foreach_copy_ itself has no derivative. Preserve create_graph=True.
+            converted = iter(g.float() for g in active)
+        else:
+            converted = iter(_foreach_cast(active, torch.float32) if active else ())
+        return None, None, *(next(converted) if g is not None else None for g in grads)
+
+
+def _has_lora_hooks(module):
+    return bool(module._forward_hooks or module._forward_pre_hooks
+                or module._backward_hooks or module._backward_pre_hooks)
+
+
+def _batch_cast_parameters(modules, dtype):
+    from .lora import LoRAModule
+
+    device = None
+    weights = {}
+    for module in modules:
+        # MOSS projections have their forward bound by LoRAModule.apply_to().
+        adapter = module if isinstance(module, BaseLoRAModule) else getattr(module.forward, "__self__", None)
+        if (
+            type(adapter) is not LoRAModule or not adapter.training or not adapter.enabled
+            or adapter._fused or (adapter.fp32_compute and dtype == torch.float16)
+            or _has_lora_hooks(adapter) or (module is not adapter and _has_lora_hooks(module))
+        ):
+            continue
+        for linear in (adapter.lora_down, adapter.lora_up):
+            if type(linear) is not torch.nn.Linear or _has_lora_hooks(linear):
+                continue
+            weight = linear.weight
+            if (
+                type(weight) is not torch.nn.Parameter or not weight.requires_grad
+                or weight.dtype != torch.float32 or weight.device.type not in ("cpu", "cuda")
+                or not weight.is_contiguous() or weight.is_inference()
+                or weight._backward_hooks or weight._post_accumulate_grad_hooks
+            ):
+                continue
+            if device is None:
+                device = weight.device
+            if weight.device == device:
+                weights[id(weight)] = weight
+    return tuple(weights.values())
+
+
+class _LoRABatchCastScope:
+    def __init__(self, weights, dtype):
+        self.weights = weights
+        self.dtype = dtype
+        self.index = {id(w): (i, w._version) for i, w in enumerate(weights)}
+        self.values = _BatchCastWeightsFn.apply(dtype, None, *weights)
+        self.used = set()
+
+    def cast(self, weight, work):
+        entry = self.index.get(id(weight))
+        if entry is None or work != self.dtype or not weight.requires_grad:
+            return weight.to(work)
+        i, version = entry
+        value = self.values[i]
+        if weight._version != version or weight.dtype != torch.float32 or weight.device != value.device:
+            return weight.to(work)
+        if not torch.is_grad_enabled():
+            return value.detach() if value.requires_grad else value
+        if not value.requires_grad or i in self.used:
+            # Each differentiable use must widen its gradient *before* the
+            # master accumulates it. Sharing an edge would sum in FP16/BF16.
+            self.values = _BatchCastWeightsFn.apply(work, self.values, *self.weights)
+            self.used.clear()
+        self.used.add(i)
+        return self.values[i]
+
+
+_LORA_BATCH_CAST = ContextVar("lora_batch_cast", default=None)
+
+
+@contextlib.contextmanager
+def batch_cast_lora_weights(modules: Iterable[torch.nn.Module], dtype: torch.dtype):
+    """Batch one block's classic LoRA adapters or their patched projections.
+
+    Enter separately for independent blocks. A no-grad pass and its grad-enabled
+    replay may also share one scope. The graph owns any tensors needed after exit.
+    """
+    weights = ()
+    if dtype in (torch.float16, torch.bfloat16) and not torch.is_inference_mode_enabled():
+        weights = _batch_cast_parameters(modules, dtype)
+    scope = _LoRABatchCastScope(weights, dtype) if weights else None
+    token = _LORA_BATCH_CAST.set(scope)
+    try:
+        yield
+    finally:
+        _LORA_BATCH_CAST.reset(token)
+        if scope is not None:
+            # A copied context may outlive this block.
+            scope.index.clear()
+            scope.weights = scope.values = ()
+
+
+def _lora_weight(weight: torch.Tensor, work: torch.dtype) -> torch.Tensor:
+    # Dynamo cannot trace ContextVar.get. Compiled blocks keep their native cast.
+    if not torch.compiler.is_compiling() and (scope := _LORA_BATCH_CAST.get(None)) is not None:
+        return scope.cast(weight, work)
+    return weight.to(work)
 
 
 def _get_jetfire_triton_helpers():
@@ -164,6 +295,9 @@ class BaseLoRAModule(torch.nn.Module):
 
     supports_conv2d: bool = False
     supports_packed_qkv: bool = False
+    # Only the builder can opt into skipping the initial buffer. Direct
+    # callers and T-LoRA always use the registered mask.
+    _identity_timestep_mask: torch.Tensor | None = None
 
     def __init__(
         self,
@@ -197,17 +331,37 @@ class BaseLoRAModule(torch.nn.Module):
         self.register_buffer("alpha", torch.tensor(alpha))
 
         self._has_channel_scale = False
-        # Default all-ones mask → identity multiply. Prefer applying the mask
-        # only on the training path (scaffold: `_gate` runs after the eval
-        # early-return; custom forwards should gate with `self.training`).
-        # Always-a-tensor avoids None-vs-Tensor branches under torch.compile.
-        # T-LoRA rebinds via LoRANetwork.set_timestep_mask.
         self.register_buffer(
             "_timestep_mask",
             torch.ones(1, lora_dim, dtype=torch.float32),
             persistent=False,
         )
         self.enabled = True
+
+    @property
+    def _timestep_mask_active(self) -> bool:
+        mask = self._buffers["_timestep_mask"]
+        # A shared mask rebound by set_timestep_mask is always active.
+        if mask is not self._identity_timestep_mask:
+            return True
+        # Eager copy_ bumps host metadata without reading device values.
+        # Dynamo cannot branch on a tensor version. Inference tensors lack one.
+        return not torch.compiler.is_compiling() and (
+            mask.is_inference() or mask._version != 0
+        )
+
+    @_timestep_mask_active.setter
+    def _timestep_mask_active(self, active: bool) -> None:
+        self._identity_timestep_mask = None if active else self._timestep_mask
+
+    def _apply(self, fn, recurse=True):
+        # Device/dtype moves can replace the buffer and reset its version.
+        if self._identity_timestep_mask is None:
+            return super()._apply(fn, recurse=recurse)
+        active = self._timestep_mask_active
+        result = super()._apply(fn, recurse=recurse)
+        self._timestep_mask_active = active
+        return result
 
     def _register_channel_scale(
         self,
@@ -248,23 +402,21 @@ class BaseLoRAModule(torch.nn.Module):
             return x
         return x * self.inv_scale.to(device=x.device, dtype=x.dtype)
 
-    def _apply_rank_dropout(self, lx: torch.Tensor):
-        if self.rank_dropout is not None and self.training:
-            if self.rank_dropout <= 0.0:
-                return lx, self.scale
-            if self.rank_dropout >= 1.0:
-                return torch.zeros_like(lx), self.scale
-            mask = (
-                torch.rand((lx.size(0), self.lora_dim), device=lx.device)
-                > self.rank_dropout
-            )
-            if len(lx.size()) == 3:
-                mask = mask.unsqueeze(1)
-            elif len(lx.size()) == 4:
-                mask = mask[:, :, None, None] if _is_conv2d_layout(self, lx) else mask[:, None, None, :]
-            lx = lx * mask
-            return lx, self.scale * (1.0 / (1.0 - self.rank_dropout))
-        return lx, self.scale
+    def _rank_dropout_mask(self, x: torch.Tensor) -> torch.Tensor:
+        # One draw per sample and rank, shared across all token/spatial axes.
+        mask = torch.rand((x.size(0), self.lora_dim), device=x.device) > self.rank_dropout
+        if _is_conv2d_layout(self, x):
+            return mask[:, :, None, None]
+        return mask.reshape(x.size(0), *((1,) * (x.ndim - 2)), self.lora_dim)
+
+    def _apply_rank_dropout(self, lx: torch.Tensor, mask: torch.Tensor | None = None):
+        if self.rank_dropout is None or not self.training or self.rank_dropout <= 0.0:
+            return lx, self.scale
+        if self.rank_dropout >= 1.0:
+            return torch.zeros_like(lx), self.scale
+        if mask is None:
+            mask = self._rank_dropout_mask(lx)
+        return lx * mask, self.scale * (1.0 / (1.0 - self.rank_dropout))
 
     def _rank_compute_dtype(
         self, org_forwarded: torch.Tensor, default_dtype: torch.dtype | None = None
@@ -301,21 +453,26 @@ class BaseLoRAModule(torch.nn.Module):
                 and _is_direct_jetfire_base(org_module, self.org_forward)
             ):
                 is_cuda_loaded, autocast_input = _get_jetfire_triton_helpers()
-                if is_cuda_loaded():
+                if is_cuda_loaded(device=x.device):
                     x = autocast_input(x)
                     if self._can_fuse_direct_epilogue(x, org_module):
                         prepared = self._prepare_fused_epilogue_inputs(x)
                         if prepared is not None:
                             return fused_fwd(x, *prepared)
             return BaseLoRAModule.forward_with_base(self, x, self.org_forward(x))
+        # Share module and rank dropout across all slices of this forward.
+        skip = self._skip_module()
+        rank_mask = None
+        if not skip and self.rank_dropout is not None and 0.0 < self.rank_dropout < 1.0:
+            rank_mask = self._rank_dropout_mask(x)
         step = seq // chunks
         out = None
         for index in range(chunks):
             lo, hi = index * step, (index + 1) * step
             piece = x[..., lo:hi, :]
-            value = BaseLoRAModule.forward_with_base(
-                self, piece, self.org_forward(piece)
-            )
+            value = self.org_forward(piece)
+            if not skip:
+                value = self._forward_training(piece, value, rank_mask=rank_mask)
             if out is None:
                 out = torch.empty(
                     (*value.shape[:-2], seq, value.shape[-1]),
@@ -330,13 +487,19 @@ class BaseLoRAModule(torch.nn.Module):
     def _uses_fp32_compute(self) -> bool:
         return bool(self.training and self.fp32_compute)
 
-    def _prepare_bottleneck(self, x: torch.Tensor, work: torch.dtype) -> tuple[torch.Tensor, float]:
+    def _prepare_bottleneck(
+        self, x: torch.Tensor, work: torch.dtype, *, rank_mask=None, for_fusion=False,
+    ) -> tuple[torch.Tensor, float] | None:
         with self._rank_autocast_context(x, work):
             lx = _chunked_down(self, x, work)
             lx = self._gate(lx, work)
+            # A failed fused preparation retries the ordinary adapter. Check
+            # the actual gated shape before either dropout consumes RNG.
+            if for_fusion and lx.shape != (*x.shape[:-1], self.lora_dim):
+                return None
             if self.dropout is not None:
                 lx = torch.nn.functional.dropout(lx, p=self.dropout)
-            lx, scale = self._apply_rank_dropout(lx)
+            lx, scale = self._apply_rank_dropout(lx, rank_mask)
             return lx.to(work), self.multiplier * scale
 
     def _can_fuse_direct_epilogue(self, x: torch.Tensor, module) -> bool:
@@ -376,14 +539,15 @@ class BaseLoRAModule(torch.nn.Module):
 
     def _prepare_fused_epilogue_inputs(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor] | None:
         work = x.dtype
-        lx, eff_scale = self._prepare_bottleneck(x, work)
-        if lx.shape[:-1] != x.shape[:-1]:
+        prepared = self._prepare_bottleneck(x, work, for_fusion=True)
+        if prepared is None:
             return None
+        lx, eff_scale = prepared
         with self._rank_autocast_context(x, work):
             scaled = lx if eff_scale == 1.0 else lx * eff_scale
             up_weight = self.lora_up.weight
             if up_weight.dtype != work:
-                up_weight = up_weight.to(work)
+                up_weight = _lora_weight(up_weight, work)
             return scaled, up_weight
 
     def forward_with_base(self, x: torch.Tensor, org_forwarded: torch.Tensor) -> torch.Tensor:
@@ -400,11 +564,13 @@ class BaseLoRAModule(torch.nn.Module):
 
         if self._skip_module():
             return org_forwarded
+        return self._forward_training(x, org_forwarded, up_add=up_add)
 
+    def _forward_training(self, x, org_forwarded, *, rank_mask=None, up_add=None):
         work = self._rank_compute_dtype(org_forwarded)
         up_module = getattr(self, "lora_up", None)
         can_scale_in_bottleneck = getattr(up_module, "bias", None) is None
-        lx, eff_scale = self._prepare_bottleneck(x, work)
+        lx, eff_scale = self._prepare_bottleneck(x, work, rank_mask=rank_mask)
         with self._rank_autocast_context(x, work):
             if can_scale_in_bottleneck:
                 # Scale inside the rank-r bottleneck before expanding to
@@ -412,7 +578,7 @@ class BaseLoRAModule(torch.nn.Module):
                 # and extra MulBackward0 graph state (~237 MiB saved per MLP).
                 lx = lx * eff_scale
                 if up_add is not None and lx.shape[:-1] == org_forwarded.shape[:-1]:
-                    return up_add(org_forwarded, lx, up_module.weight.to(work))
+                    return up_add(org_forwarded, lx, _lora_weight(up_module.weight, work))
             lx = _chunked_up(self, lx, work, org_forwarded.dtype)
         # Cast to the base output's dtype *immediately*.  ``work`` is fp32 for a
         # fp32-master adapter, so ``lx`` is [B, L, out_features] fp32; the caller
@@ -445,6 +611,8 @@ class BaseLoRAModule(torch.nn.Module):
         )
 
     def _gate(self, lx: torch.Tensor, work: torch.dtype) -> torch.Tensor:
+        if not self._timestep_mask_active:
+            return lx
         mask = self._timestep_mask
         if _is_conv2d_layout(self, lx):
             mask = mask.reshape(1, -1, 1, 1)

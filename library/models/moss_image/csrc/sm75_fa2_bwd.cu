@@ -1,6 +1,6 @@
 // Production SM75 FP16 FlashAttention-2 backward (v4_64x64_pref_8w).
-// Non-causal, dropout=0, D=128, scale=1/sqrt(128). Q, K, V, O, dO, dQ, dK, dV
-// are 16B-aligned contiguous BSHD FP16. LSE is contiguous [B, H, LSE_S] FP32
+// Non-causal, dropout=0, D=128, scale=1/sqrt(128). All FP16 tensors are contiguous
+// BSHD. Q/K/V/dO use uint4 (16B), O uses half2 (4B). LSE is contiguous [B, H, LSE_S] FP32
 // natural-log (LSE_S may be padded >= S). Delta is dense [B, H, S] FP32.
 // Zero atomics; zero libtorch headers so nvcc compiles in ~2s via ctypes.
 #include <cuda_runtime.h>
@@ -8,7 +8,6 @@
 #include <math_constants.h>
 #include <limits.h>
 #include <stdint.h>
-#include <type_traits>
 
 namespace {
 constexpr int D = 128;
@@ -26,8 +25,44 @@ struct Frag { unsigned x[4]; };
 struct Acc { float x[4]; };
 struct Incoming { uint4 x[4], y[4]; };
 struct Stats { float log2_lse, delta; };
-struct Group16 { static constexpr int cols = 32, slice = 64; };
-struct V2 { static constexpr int rows = ROWS, cols = COLS, slice = SLICE, threads = THREADS; };
+
+// For |dO| < 2^-10 and finite FP16 O,V, |dP - delta| < 2*128*65504/1024.
+// Even at P=1, 32x headroom fits after sm_scale. Preserve small dS on long rows.
+constexpr float ds_gain = 32.f;
+
+__device__ __forceinline__ unsigned check_pair(unsigned pair) {
+    // Two FP16 magnitudes. Set each sign bit iff its magnitude >= 0x1400 (2^-10).
+    // Addition cannot carry between the two unsigned 16-bit lanes.
+    return (pair & 0x7fff7fffu) + 0x6c006c00u;
+}
+
+__device__ __forceinline__ bool large_dout(const Frag (&data)[8]) {
+    unsigned flags = 0;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) flags |= check_pair(data[i].x[j]);
+    }
+    return (flags & 0x80008000u) != 0;
+}
+
+__device__ __forceinline__ bool large_dout(const uint4 (&data)[4]) {
+    unsigned flags = 0;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const uint4 t = data[i];
+        flags |= check_pair(t.x) | check_pair(t.y) | check_pair(t.z) | check_pair(t.w);
+    }
+    return (flags & 0x80008000u) != 0;
+}
+
+__device__ __forceinline__ void undo_gain(Acc* dg) {
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) dg[j].x[i] *= 1.f / ds_gain;
+    }
+}
 
 __device__ __forceinline__ void mma(Acc& c, unsigned a0, unsigned a1, unsigned b) {
     asm volatile(
@@ -172,8 +207,9 @@ __device__ __forceinline__ void normalize16(
 
 template<bool KV>
 __device__ __forceinline__ void pack16(
-    half* ds, half* p, const Acc* prob, const Acc* dp, const Stats* stats, int row, int col) {
+    half* ds, half* p, const Acc* prob, const Acc* dp, const Stats* stats, int row, int col, bool boosted) {
     const int lane = threadIdx.x & 31;
+    const float scale = boosted ? sm_scale * ds_gain : sm_scale;
     #pragma unroll
     for (int j = 0; j < 2; ++j) {
         #pragma unroll
@@ -184,7 +220,8 @@ __device__ __forceinline__ void pack16(
                 const int cc = j * 8 + (lane & 3) * 2 + i;
                 const float d = KV ? __shfl_sync(0xffffffff, stats[0].delta, (col & 16) + cc)
                                    : stats[h].delta;
-                grad[i] = prob[j].x[2*h+i] * (dp[j].x[2*h+i] - d);
+                // Scale dS in FP32 before packing for dQ/dK. dV uses unscaled P.
+                grad[i] = prob[j].x[2*h+i] * (dp[j].x[2*h+i] - d) * scale;
             }
             const int off = weight_offset(row + 8*h, col + 8*j) + lane * 2;
             *reinterpret_cast<half2*>(ds + off) = __floats2half2_rn(grad[0], grad[1]);
@@ -220,7 +257,6 @@ __device__ __forceinline__ void update64(Acc* out, const half* weights, const ha
     }
 }
 
-template<bool Scale>
 __device__ __forceinline__ void store_stripe(
     half* dst, const Acc* out, int first, int stripe, int S, int H) {
     const int lane = threadIdx.x & 31;
@@ -231,9 +267,8 @@ __device__ __forceinline__ void store_stripe(
             #pragma unroll
             for (int j = 0; j < 8; ++j) {
                 const int c = stripe * 64 + 8*j + 2*(lane & 3);
-                constexpr float factor = Scale ? sm_scale : 1.0f;
                 *reinterpret_cast<half2*>(dst + int64_t(r) * H * D + c) =
-                    __floats2half2_rn(out[j].x[2*h] * factor, out[j].x[2*h+1] * factor);
+                    __floats2half2_rn(out[j].x[2*h], out[j].x[2*h+1]);
             }
         }
     }
@@ -258,9 +293,13 @@ __global__ void preprocess_delta(const half* o, const half* dout, float* delta, 
 }
 
 template<bool KV>
-__global__ void fa2_bwd_pref64(const half* q, const half* k, const half* v, const half* dout,
-                               const float* lse, const float* delta, half* grad, half* dv,
-                               int S, int H, int64_t lse_stride_h) {
+__global__ void
+#ifdef __maxnreg__
+__maxnreg__(KV ? 227 : 192)  // Keep the original SM75 register budget.
+#endif
+fa2_bwd_pref64(const half* q, const half* k, const half* v, const half* dout,
+               const float* lse, const float* delta, half* grad, half* dv,
+               int S, int H, int64_t lse_stride_h) {
     __shared__ __align__(16) half smem[2 * MATRIX + (KV ? 2 : 1) * WEIGHTS];
     half *x = smem, *y = x + MATRIX, *ds = y + MATRIX, *p = ds + WEIGHTS;
     const int bh = blockIdx.y, start = blockIdx.x * ROWS;
@@ -268,7 +307,7 @@ __global__ void fa2_bwd_pref64(const half* q, const half* k, const half* v, cons
     const int stripe = (threadIdx.x >> 5) & 1;
     const int64_t off = head_base(bh, S, H);
     const half *sx = (KV ? q : k) + off, *sy = (KV ? dout : v) + off;
-    lse += bh * lse_stride_h;
+    lse += int64_t(bh) * lse_stride_h;
     delta += int64_t(bh) * S;
     Frag a[8], b[8];
     keep_owner(a, b, x, y, (KV ? k : q) + off, (KV ? v : dout) + off, start, row, S, H);
@@ -279,6 +318,8 @@ __global__ void fa2_bwd_pref64(const half* q, const half* k, const half* v, cons
         stats[1] = query_stats<false>(lse, delta, m + 8, S);
     }
     Acc dg[8] = {}, dval[8] = {};
+    bool boosted = true;
+    if constexpr (!KV) boosted = !__syncthreads_or(large_dout(b));
     Incoming incoming;
     if (S >= COLS) fetch64<true>(incoming, sx, sy, 0, S, H);
     else fetch64<false>(incoming, sx, sy, 0, S, H);
@@ -286,7 +327,17 @@ __global__ void fa2_bwd_pref64(const half* q, const half* k, const half* v, cons
     for (int base = 0; base < S; base += COLS) {
         const bool full = base + COLS <= S && start + ROWS <= S;
         publish64(incoming, x, y);
-        __syncthreads();
+        // dQ owns a fixed dO tile. dK streams dO and can switch to unit
+        // gain once. Reuse the publish barrier for the uniform decision.
+        if (KV && boosted) {
+            const bool large = __syncthreads_or(large_dout(incoming.y));
+            if (large) {
+                undo_gain(dg);
+                boosted = false;
+            }
+        } else {
+            __syncthreads();
+        }
         if constexpr (KV) {
             const int m = base + stripe * 32 + lane;
             stats[0] = full ? query_stats<true>(lse, delta, m, S)
@@ -302,7 +353,7 @@ __global__ void fa2_bwd_pref64(const half* q, const half* k, const half* v, cons
             else normalize16<KV, false>(s, stats, start + row, base + col, S, group);
             dot_slice16(dp, b, y, col);
             dot_slice16(dp, b + 4, y + 4096, col);
-            pack16<KV>(ds, p, s, dp, stats, row, col);
+            pack16<KV>(ds, p, s, dp, stats, row, col, boosted);
         }
         __syncthreads();
         const int next = base + COLS;
@@ -316,8 +367,9 @@ __global__ void fa2_bwd_pref64(const half* q, const half* k, const half* v, cons
         if constexpr (KV) update64(dval, p, y, tid);
         __syncthreads();
     }
-    store_stripe<true>(grad + off, dg, start + row, stripe, S, H);
-    if constexpr (KV) store_stripe<false>(dv + off, dval, start + row, stripe, S, H);
+    if (boosted) undo_gain(dg);
+    store_stripe(grad + off, dg, start + row, stripe, S, H);
+    if constexpr (KV) store_stripe(dv + off, dval, start + row, stripe, S, H);
 }
 
 bool valid_shape(int B, int S, int H) {
@@ -330,7 +382,8 @@ extern "C" int sm75_fa2_bwd_launch(
     const float* lse, float* delta, half* dq, half* dk, half* dv,
     int B, int S, int H, int64_t lse_stride_h, cudaStream_t stream) {
     if (!q || !k || !v || !o || !dout || !lse || !delta || !dq || !dk || !dv ||
-        !valid_shape(B, S, H) || lse_stride_h < S) {
+        !valid_shape(B, S, H) || lse_stride_h < S ||
+        uint64_t(lse_stride_h) > INT64_MAX / sizeof(float) / (uint64_t(B) * H)) {
         return cudaErrorInvalidValue;
     }
     preprocess_delta<<<dim3((S + 7) / 8, B * H), THREADS, 0, stream>>>(o, dout, delta, S, H);

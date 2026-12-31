@@ -29,6 +29,12 @@ _SHARED = "library.quantization.qtip_jetfire_shared"
 _MIXED = {"q", "v", "ffn_up_gate", "ffn_down"}
 
 
+@pytest.fixture(autouse=True)
+def _isolate_rng():
+    with torch.random.fork_rng(devices=[]):
+        yield
+
+
 @pytest.fixture(scope="module", autouse=True)
 def _small_matrices():
     threads = torch.get_num_threads()
@@ -100,7 +106,9 @@ def _attach(name: str, layer: nn.Module, patch: str, device: str) -> LoRAModule:
 
 
 def _stack(kind="plain", *, bits=4, patch="default", depth=1, device="cpu", mode="torch"):
-    torch.manual_seed(123)
+    torch.random.default_generator.manual_seed(123)
+    if device == "cuda":
+        torch.cuda.manual_seed(123)
     dim = 256 if device == "cuda" else 64
     blocks, adapters = [], {}
     for index in range(depth):
@@ -212,7 +220,7 @@ def test_mixed_accumulates_twice_with_frozen_inputs(cpu_attention, requires):
 
 @pytest.mark.parametrize("trainable", ["rope", "x", "modulation", "q", "v", "o", "norms", "tied"])
 def test_partial_and_empty_parameter_groups(cpu_attention, trainable):
-    torch.manual_seed(32)
+    torch.random.default_generator.manual_seed(32)
     block = moss._Block(64, 128, 4).bfloat16().requires_grad_(False)
     if trainable == "norms":
         for norm in (block.norm1, block.norm2, block.q_norm, block.k_norm):
@@ -268,8 +276,15 @@ def test_efficient_retains_padded_lse_and_philox(monkeypatch, fail_backward):
         assert not use_flash
         return x.unflatten(-1, (3, heads, dim)).unbind(2)
 
+    def post(block, x, attn, mod, *, replay_grad=None):
+        if torch.is_grad_enabled():
+            assert torch.equal(replay_grad, dy)
+        else:
+            assert replay_grad is None
+        return attn
+
     monkeypatch.setattr(retain, "_pre_attn", pre)
-    monkeypatch.setattr(retain, "_post_attn", lambda block, x, attn, mod: attn)
+    monkeypatch.setattr(retain, "_post_attn", post)
     y = retain.run_retained_attention_block(block, x, torch.empty(0), torch.empty(0))
     ctx = y.grad_fn
     assert ctx.attn_mode == "efficient" and len(ctx.saved_tensors) == 5
@@ -438,7 +453,8 @@ def test_disconnected_attention(cpu_attention, monkeypatch, use_x):
     blocks, adapters = _stack()
     x, rope, mod = _inputs(blocks[0])
 
-    def post(block, x, attn, modulation):
+    def post(block, x, attn, modulation, *, replay_grad=None):
+        assert (replay_grad is not None) == torch.is_grad_enabled()
         return x * 2 if use_x else torch.zeros_like(x)
 
     monkeypatch.setattr(retain, "_post_attn", post)
@@ -464,7 +480,7 @@ def test_strided_qkv_and_attention_grad(cpu_attention, monkeypatch):
     def pre(*args, **kwargs):
         return tuple(strided(t) for t in original_pre(*args, **kwargs))
 
-    def post(block, x, attn, modulation):
+    def post(block, x, attn, modulation, *, replay_grad=None):
         if attn.requires_grad:
 
             def grad_hook(grad):
@@ -472,7 +488,7 @@ def test_strided_qkv_and_attention_grad(cpu_attention, monkeypatch):
                 return strided(grad)
 
             attn.register_hook(grad_hook)
-        return original_post(block, x, attn, modulation)
+        return original_post(block, x, attn, modulation, replay_grad=replay_grad)
 
     monkeypatch.setattr(retain, "_pre_attn", pre)
     monkeypatch.setattr(retain, "_post_attn", post)
@@ -573,7 +589,7 @@ def test_shared_qtip_wrapped_query_uses_base_dtype(cpu_attention, monkeypatch):
 
     shared.project_qtip_shared_input = project
     monkeypatch.setitem(sys.modules, _SHARED, shared)
-    monkeypatch.setattr(block, "_qkv", lambda y: pytest.fail("wrapped QTIP must share"))
+    monkeypatch.setattr(block, "_qkv", lambda y, *, normalize: pytest.fail("wrapped QTIP must share"))
     actual = _run(blocks, adapters, inputs, retained=True)
     for name, expected in ref.items():
         torch.testing.assert_close(actual[name], expected, rtol=0, atol=0)
@@ -608,7 +624,8 @@ def test_qkv_fallback(cpu_attention, monkeypatch, kind, reason):
     original = block._qkv
     calls = []
 
-    def project(y, *, normalize=True):
+    def project(y, *, normalize):
+        assert normalize is False
         calls.append(torch.is_grad_enabled())
         return original(y, normalize=normalize)
 
@@ -627,9 +644,9 @@ def test_prequantized_jetfire_tuple_is_forwarded_unchanged(cpu_attention, monkey
     monkeypatch.setitem(sys.modules, _SHARED, shared)
     monkeypatch.setattr(retain, "_modulate", lambda *args: payload)
 
-    def project(y, *, normalize=True):
-        assert y is payload
+    def project(y, *, normalize):
         assert normalize is False
+        assert y is payload
         return x, x, x
 
     monkeypatch.setattr(block, "_qkv", project)
@@ -637,10 +654,14 @@ def test_prequantized_jetfire_tuple_is_forwarded_unchanged(cpu_attention, monkey
     assert q.shape == k.shape == v.shape == (1, 8, 4, 16)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 8,
+    reason="QTIP Block INT8 kernels require SM80+",
+)
 @pytest.mark.parametrize("mode", ["flash", "torch"])
 def test_cuda_qtip_lora_parity(mode):
     if mode == "flash":
         pytest.importorskip("flash_attn")
-    blocks, adapters = _stack("qtip", device="cuda", mode=mode)
-    _parity(blocks, adapters, _inputs(blocks[0], device="cuda"))
+    with torch.random.fork_rng(devices=[torch.cuda.current_device()]):
+        blocks, adapters = _stack("qtip", device="cuda", mode=mode)
+        _parity(blocks, adapters, _inputs(blocks[0], device="cuda"))
