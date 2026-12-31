@@ -265,6 +265,45 @@ def _bf16(grad):
     return None if grad is None else grad.to(torch.bfloat16)
 
 
+def _triton_ln_mod_bwd(
+    x: Tensor, dy: Tensor, scale: Tensor, mean: Tensor, rstd: Tensor, shift: Tensor | None, *,
+    dx_next: Tensor | None = None, gate: Tensor | None = None, branch: Tensor | None = None,
+    need_branch_grad: bool = False, need_scale_grad: bool, need_shift_grad: bool, need_gate_grad: bool = False,
+) -> LayerNormGrad:
+    """Use the saved BF16 residual (or plain input) and HIP's separate FP32 statistics."""
+    import triton
+    from . import norm_mod
+
+    rows, dim = mean.numel(), x.shape[-1]
+    # Flat [M,D] inputs still have B samples, each with M/B tokens.
+    tokens = rows // scale.shape[0]
+    stats = torch.stack((rstd, mean), dim=-1)
+    dx = torch.empty_like(x)
+    dbranch = torch.empty_like(x) if need_branch_grad else None
+    ds = norm_mod._partial(x, need_scale_grad)
+    dg = norm_mod._partial(x, need_gate_grad)
+    norm_mod._norm_mod_bwd_dx[(rows,)](
+        x, None, None, scale, None, stats, dy, dx, None, None, ds,
+        branch, gate, dx_next, dbranch, dg,
+        D=dim, BLOCK_D=triton.next_power_of_2(dim), TOKENS=tokens, RMS=False,
+        WEIGHT_OFFSET=0.0, SCALE_OFFSET=1.0, TOKEN_GATE=False, TANH_GATE=False,
+        num_warps=norm_mod._num_warps(x.device, dim),
+    )
+    return LayerNormGrad(
+        dx, dbranch,
+        norm_mod._sum_mod(ds, scale.shape, scale.dtype, None),
+        norm_mod._sum_mod(dy, shift.shape, shift.dtype, None) if need_shift_grad else None,
+        norm_mod._sum_mod(dg, gate.shape, gate.dtype, None) if need_gate_grad else None,
+    )
+
+
+def _select_ln_mod_bwd(rows, need_scale_grad, need_shift_grad, need_gate_grad=False):
+    # gfx936 favors HIP for short frozen batches. Trainable modulation contends on atomicAdd.
+    if rows > 4224 or need_scale_grad or need_shift_grad or need_gate_grad:
+        return _triton_ln_mod_bwd
+    return bw_ln_mod_bwd_bf16
+
+
 class _LayerNormQuant(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, scale, shift, eps):
@@ -280,9 +319,11 @@ class _LayerNormQuant(torch.autograd.Function):
         x, scale, shift, mean, rstd = ctx.saved_tensors
         if dy is None:
             return None, None, None, None
-        grad = bw_ln_mod_bwd_bf16(x, _dense_grad(dy), scale, mean, rstd, shift,
-                                  need_scale_grad=ctx.needs_input_grad[1], need_shift_grad=ctx.needs_input_grad[2])
-        return grad.dx if ctx.needs_input_grad[0] else None, _bf16(grad.dscale), _bf16(grad.dshift), None
+        needs = ctx.needs_input_grad
+        bwd = _select_ln_mod_bwd(mean.numel(), needs[1], needs[2])
+        grad = bwd(x, _dense_grad(dy), scale, mean, rstd, shift,
+                   need_scale_grad=needs[1], need_shift_grad=needs[2])
+        return grad.dx if needs[0] else None, _bf16(grad.dscale), _bf16(grad.dshift), None
 
 
 class _ResidualLayerNormQuant(torch.autograd.Function):
@@ -301,7 +342,8 @@ class _ResidualLayerNormQuant(torch.autograd.Function):
     def backward(ctx, dx_next, dy, _dq, _ds):
         x_next, scale, shift, mean, rstd, gate, branch = ctx.saved_tensors
         needs = ctx.needs_input_grad
-        grad = bw_ln_mod_bwd_bf16(
+        bwd = _select_ln_mod_bwd(mean.numel(), needs[3], needs[4], needs[2])
+        grad = bwd(
             x_next, torch.zeros_like(x_next) if dy is None else _dense_grad(dy), scale, mean, rstd, shift,
             dx_next=_dense_grad(dx_next), gate=gate, branch=branch, need_branch_grad=needs[1],
             need_gate_grad=needs[2], need_scale_grad=needs[3], need_shift_grad=needs[4],

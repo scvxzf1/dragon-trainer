@@ -742,11 +742,13 @@ class Attention(nn.Module):
         else:
             projected = self.qkv_proj(x) if self.is_selfattn else self.q_proj(x)
         if self.is_selfattn:
-            q, k, v = projected.unflatten(-1, (3, self.n_heads, self.head_dim)).unbind(dim=-3)
+            q, k, v = tuple(
+                p.squeeze(-3) for p in projected.unflatten(-1, (3, self.n_heads, self.head_dim)).chunk(3, dim=-3)
+            )
         else:
             q = projected.unflatten(-1, (self.n_heads, self.head_dim))
             kv = self.kv_proj(context)
-            k, v = kv.unflatten(-1, (2, self.n_heads, self.head_dim)).unbind(dim=-3)
+            k, v = tuple(p.squeeze(-3) for p in kv.unflatten(-1, (2, self.n_heads, self.head_dim)).chunk(2, dim=-3))
 
         from library.anima.eager_fusion import qknorm_rope
 

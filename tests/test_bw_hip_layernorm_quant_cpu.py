@@ -5,12 +5,13 @@ import ctypes
 import re
 from contextlib import nullcontext
 from types import SimpleNamespace
+from unittest.mock import MagicMock, Mock
 
 import pytest
 import torch
 from torch.nn import functional as F
 
-from library.ops import bw_hip_layernorm_quant as bw
+from library.ops import bw_hip_layernorm_quant as bw, norm_mod
 
 BF = torch.bfloat16
 EPS = 1e-6
@@ -202,6 +203,50 @@ def lib(monkeypatch):
     return fake
 
 
+@pytest.fixture
+def triton_bwd(lib, monkeypatch):
+    """Replace only the JIT launch. Exercise the actual packing and FP32 reductions."""
+    kernel = MagicMock()
+
+    def launch(x, weight, bias, scale, ids, stats, dy, dx, dw, db, ds,
+               branch, gate, upstream, dbranch, dg, **meta):
+        fw = lib.calls[0][1]
+        rows, dim, tokens, batch = fw[-6:-2]
+        kernel.__getitem__.assert_called_once_with((rows,))
+        assert weight is bias is ids is dw is db is None
+        assert meta == dict(D=dim, BLOCK_D=1 << (dim - 1).bit_length(), TOKENS=tokens, RMS=False,
+                            WEIGHT_OFFSET=0.0, SCALE_OFFSET=1.0, TOKEN_GATE=False, TANH_GATE=False,
+                            num_warps=norm_mod._num_warps(x.device, dim))
+        mean, rstd = (lib.tensors[p] for p in fw[-9:-7])
+        assert stats.shape == (rows, 2) and stats.dtype == torch.float32 and stats.is_contiguous()
+        assert torch.equal(stats[:, 0], rstd) and torch.equal(stats[:, 1], mean)
+        assert x.data_ptr() == (fw[5] if gate is not None else fw[0])
+        assert dy.dtype == dx.dtype == x.dtype == BF and dy.is_contiguous()
+        shape, mod = (batch, tokens, dim), (batch, 1, dim)
+        local_dx, local_db, *_ = _backward(
+            x.view(shape), dy.view(shape), scale.view(mod), mean, rstd,
+            upstream.view(shape) if upstream is not None else None,
+            gate.view(mod) if gate is not None else None, None,
+        )
+        dx.copy_(local_dx.view_as(dx))
+        if dbranch is not None:
+            assert dbranch.dtype == BF
+            dbranch.copy_(local_db.view_as(dbranch))
+        if ds is not None:
+            assert ds.dtype == torch.float32
+            z = (x.float().view(rows, dim) - mean[:, None]) * rstd[:, None]
+            ds.copy_(dy.float() * z.view_as(dy))
+        if dg is not None:
+            assert dg.dtype == torch.float32 and branch.data_ptr() == fw[1]
+            dg.copy_(local_dx.view_as(branch) * branch.float())
+        else:
+            assert branch is None
+
+    kernel.__getitem__.return_value.side_effect = launch
+    monkeypatch.setattr(norm_mod, "_norm_mod_bwd_dx", kernel)
+    return kernel.__getitem__.return_value
+
+
 @pytest.mark.parametrize("shape", [(6, 16), (2, 3, 16), (2, 1, 1, 3, 16)])
 @pytest.mark.parametrize("mod", [(2, 16), (2, 1, 16), (2, 1, 1, 1, 16)])
 def test_layout_and_optional_stores(lib, shape, mod):
@@ -220,9 +265,9 @@ def test_layout_and_optional_stores(lib, shape, mod):
 
 @pytest.mark.parametrize("residual,train,loss", [
     (False, True, "y"), (False, False, "y"), (True, True, "both"), (True, False, "both"),
-    (True, True, "x_next"), (True, False, "y"),
+    (True, True, "x_next"), (True, False, "x_next"), (True, False, "y"), (True, True, "y"),
 ])
-def test_functions_and_exact_abi(lib, residual, train, loss):
+def test_functions_and_exact_abi(lib, triton_bwd, residual, train, loss):
     x, branch, gate, scale, shift, dy, upstream = _inputs(13)
     if not residual:
         gate = branch = None
@@ -255,24 +300,35 @@ def test_functions_and_exact_abi(lib, residual, train, loss):
         x_next.backward(upstream.view(shape))
     else:
         y.backward(dy.view(shape))
-    assert len(lib.calls) == 2
-    (fname, fw), (bname, bw_args) = lib.calls
+    fname, fw = lib.calls[0]
     assert fname == ("bw_res_gate_ln_mod_quant_rw_bf16" if residual else "bw_ln_mod_quant_rw_bf16")
-    assert bname == "bw_ln_mod_bwd_bf16"
-    assert fw[-6:] == (6, 13, 3, 2, EPS, 1234) and bw_args[-5:] == (6, 13, 3, 2, 1234)
+    assert fw[-6:] == (6, 13, 3, 2, EPS, 1234)
     assert fw[-11:-9] == (q.data_ptr(), s.data_ptr())
-    assert bw_args[0] == saved.data_ptr() and bw_args[2] == scale.data_ptr()
-    assert bw_args[3:5] == fw[-9:-7]  # separate mean, rstd
-    assert bw_args[5] == (upstream.data_ptr() if upstream is not None else None)
-    assert bw_args[6] == (gate.data_ptr() if residual else None)
-    assert bw_args[7] == (branch.data_ptr() if residual and train else None)
-    if loss == "x_next":
-        assert not lib.tensors[bw_args[1]].any()
+    if train:
+        assert len(lib.calls) == 1
+        triton_bwd.assert_called_once()
+        args = triton_bwd.call_args.args
+        actual_dy = args[6]
+        assert (args[13] is None) == (upstream is None)
+        assert (args[15] is not None) == residual
     else:
-        assert bw_args[1] == dy.data_ptr()
-    for i, (t, ref) in enumerate(zip((x, branch, scale, shift, gate), expected_grads, strict=True)):
+        triton_bwd.assert_not_called()
+        assert len(lib.calls) == 2
+        bname, bw_args = lib.calls[1]
+        assert bname == "bw_ln_mod_bwd_bf16" and bw_args[-5:] == (6, 13, 3, 2, 1234)
+        assert bw_args[0] == saved.data_ptr() and bw_args[2] == scale.data_ptr()
+        assert bw_args[3:5] == fw[-9:-7]  # separate mean, rstd
+        assert bw_args[5] == (upstream.data_ptr() if upstream is not None else None)
+        assert bw_args[6] == (gate.data_ptr() if residual else None)
+        assert bw_args[7] is None and bw_args[10:13] == (None, None, None)
+        assert (bw_args[9] is not None) == residual
+        actual_dy = lib.tensors[bw_args[1]]
+    if loss == "x_next":
+        assert not actual_dy.any()
+    else:
+        assert actual_dy.data_ptr() == dy.data_ptr()
+    for t, ref in zip((x, branch, scale, shift, gate), expected_grads, strict=True):
         if t is None or not t.requires_grad:
-            assert bw_args[8 + i] is None
             if t is not None:
                 assert t.grad is None
         else:
@@ -280,15 +336,74 @@ def test_functions_and_exact_abi(lib, residual, train, loss):
             torch.testing.assert_close(t.grad, ref.view_as(t).bfloat16(), rtol=0, atol=0)
 
 
-def test_shift_none_and_gate_only(lib):
+def test_shift_none_and_gate_only(lib, triton_bwd):
     x, branch, gate, scale, _, _, _ = _inputs()
     gate.requires_grad_()
     nxt, y, _, _ = bw.bw_fused_res_gate_ln_mod_quant(x, branch, gate, scale)
     y.sum().backward()  # expanded/zero-stride dy
     assert gate.grad is not None and nxt.shape == x.shape
     assert lib.calls[0][1][4] is None
-    assert lib.calls[1][1][9:12] == (None, None, None)
-    assert lib.calls[1][1][12] is not None
+    assert len(lib.calls) == 1
+    triton_bwd.assert_called_once()
+    args = triton_bwd.call_args.args
+    assert args[10] is args[13] is args[14] is None and args[15] is not None
+
+
+@pytest.mark.parametrize("residual", [False, True])
+@pytest.mark.parametrize("rows", [4200, 4224, 4225, 8400])
+def test_frozen_backward_threshold(lib, triton_bwd, monkeypatch, residual, rows):
+    stack = Mock(wraps=torch.stack)
+    monkeypatch.setattr(torch, "stack", stack)
+    # Flat inputs distinguish the total row cutoff from per-sample TOKENS.
+    x = torch.randn(rows, 4, dtype=BF, requires_grad=True)
+    scale = torch.randn(5 if rows == 4225 else 2, 4, dtype=BF)
+    if residual:
+        branch = torch.randn_like(x, requires_grad=True)
+        _, y, *_ = bw.bw_fused_res_gate_ln_mod_quant(x, branch, torch.ones_like(scale), scale)
+    else:
+        y, *_ = bw.bw_fused_ln_mod_quant(x, scale)
+    stack.assert_not_called()
+    y.sum().backward()
+    assert x.grad.isfinite().all()
+    if residual:
+        assert torch.equal(branch.grad, x.grad)
+    if rows <= 4224:
+        stack.assert_not_called()
+        triton_bwd.assert_not_called()
+        assert lib.calls[1][0] == "bw_ln_mod_bwd_bf16"
+    else:
+        stack.assert_called_once()
+        triton_bwd.assert_called_once()
+        assert len(lib.calls) == 1
+
+
+@pytest.mark.parametrize("residual", [False, True])
+@pytest.mark.parametrize("trainable", ["scale", "shift"])
+def test_single_trainable_modulation_uses_triton(lib, triton_bwd, residual, trainable):
+    x, branch, gate, scale, shift, dy, _ = _inputs(13)
+    if not residual:
+        gate = branch = None
+    if trainable == "scale":
+        shift = None
+    _, _, expected = _reference(x, branch, gate, scale, shift, dy, None)
+    param = scale if trainable == "scale" else shift
+    param.requires_grad_()
+    if residual:
+        _, y, *_ = bw.bw_fused_res_gate_ln_mod_quant(x, branch, gate, scale, shift)
+    else:
+        y, *_ = bw.bw_fused_ln_mod_quant(x, scale, shift)
+    y.backward(dy)
+    assert len(lib.calls) == 1
+    triton_bwd.assert_called_once()
+    assert (triton_bwd.call_args.args[10] is not None) == (trainable == "scale")
+    assert torch.equal(param.grad, expected[2 if trainable == "scale" else 3].bfloat16())
+
+
+def test_plain_missing_dy_does_not_launch(lib, triton_bwd):
+    ctx = SimpleNamespace(saved_tensors=(None,) * 5)
+    assert bw._LayerNormQuant.backward(ctx, None, None, None) == (None,) * 4
+    assert not lib.calls
+    triton_bwd.assert_not_called()
 
 
 def test_cpu_rejected_without_compile(monkeypatch):

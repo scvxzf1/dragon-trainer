@@ -165,7 +165,7 @@ class _BWGeluQuantFn(torch.autograd.Function):
         if dy is None:
             return None
         (x,) = ctx.saved_tensors
-        return bw_gelu_bwd_bf16(x, dy.resolve_neg().contiguous())
+        return torch.ops.aten.gelu_backward.default(dy, x, approximate="none")
 
 
 def bw_fused_gelu_quant(x: Tensor) -> tuple[Tensor, Tensor, Tensor]:

@@ -218,7 +218,7 @@ def fake_lib(monkeypatch):
     return lib
 
 
-def test_autograd_5d_and_abi(fake_lib):
+def test_autograd_5d_and_abi(fake_lib, monkeypatch):
     x = torch.linspace(-3, 3, 2 * 1 * 3 * 4 * 7, dtype=BF).view(2, 1, 3, 4, 7).requires_grad_()
     y, q, s = bw.bw_fused_gelu_quant(x)
     assert y.shape == x.shape and y.dtype == BF and y.requires_grad
@@ -232,13 +232,22 @@ def test_autograd_5d_and_abi(fake_lib):
         assert torch.equal(actual, expected)
 
     dy = torch._neg_view(torch.arange(7, dtype=BF).expand_as(y))
+    (expected_dx,) = torch.autograd.grad(F.gelu(x, approximate="none"), x, dy)
+    backward = Mock(wraps=torch.ops.aten.gelu_backward.default)
+    monkeypatch.setattr(torch.ops.aten.gelu_backward, "default", backward)
     (dx,) = torch.autograd.grad(y, x, dy)
     assert dx.shape == x.shape and dx.dtype == BF
-    assert torch.equal(dx, _reference_dx(x.detach(), dy))
-    fake_lib.bw_gelu_bwd_bf16.assert_called_once()
-    args = fake_lib.bw_gelu_bwd_bf16.call_args.args
-    assert args[0] == x.data_ptr() and args[1] != dy.data_ptr()
-    assert args[2:] == (dx.data_ptr(), 24, 7, 1234)
+    assert torch.equal(dx, expected_dx)
+    backward.assert_called_once_with(dy, x, approximate="none")
+    fake_lib.bw_gelu_bwd_bf16.assert_not_called()
+
+
+def test_raw_hip_backward_abi_for_benchmark(fake_lib):
+    x = torch.linspace(-3, 3, 24 * 7, dtype=BF).view(24, 7)
+    dy = torch.ones_like(x)
+    dx = bw.bw_gelu_bwd_bf16(x, dy)
+    assert torch.equal(dx, _reference_dx(x, dy))
+    fake_lib.bw_gelu_bwd_bf16.assert_called_once_with(x.data_ptr(), dy.data_ptr(), dx.data_ptr(), 24, 7, 1234)
 
 
 def test_no_grad_quant_only_and_missing_dy(fake_lib):

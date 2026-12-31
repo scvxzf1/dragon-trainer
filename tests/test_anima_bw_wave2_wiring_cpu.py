@@ -14,7 +14,7 @@ from torch import nn
 from torch.nn import functional as F
 
 from library.anima import bw_fusion as bw, eager_fusion as eager, noise_target
-from library.anima.models import Anima
+from library.anima.models import Anima, Attention
 from library.ops import bw_hip_gelu_quant as gelu, bw_hip_layernorm_quant as ln, fusion_config
 from library.quantization import _jetfire_hip_ops as hip
 from library.quantization import jetfire_wiring
@@ -349,6 +349,32 @@ def test_project_rows_scoped_target_and_version(rig, monkeypatch):
         bw.project_rows(layer, rows)
         assert rig.calls[-1][1] is y and rig.calls[-1][2] is None
     assert len(rig.calls) == 4
+
+
+@pytest.mark.parametrize("context_dim", [None, 12], ids=["self_attn", "cross_attn"])
+def test_compute_qkv_matches_unbind_views_and_gradients(context_dim):
+    # Inspect the projection views before Q/K normalization can change their strides.
+    fusion_config.set_dit_triton_fusion_mode("off")
+    attn = Attention(16, context_dim=context_dim, n_heads=2, head_dim=8)
+    attn.q_norm, attn.k_norm = nn.Identity(), nn.Identity()
+    x = torch.randn(2, 7, 16, requires_grad=True)
+    if context_dim is None:
+        context = x
+        expected = attn.qkv_proj(x).unflatten(-1, (3, 2, 8)).unbind(-3)
+        inputs = (x, attn.qkv_proj.weight)
+    else:
+        context = torch.randn(2, 5, context_dim, requires_grad=True)
+        q = attn.q_proj(x).unflatten(-1, (2, 8))
+        k, v = attn.kv_proj(context).unflatten(-1, (2, 2, 8)).unbind(-3)
+        expected = q, k, v
+        inputs = (x, context, attn.q_proj.weight, attn.kv_proj.weight)
+
+    actual = attn.compute_qkv(x, context)
+    for view, ref in zip(actual, expected, strict=True):
+        torch.testing.assert_close(view, ref, rtol=0, atol=0, check_stride=True)
+    dy = tuple(torch.randn_like(t) for t in expected)
+    torch.testing.assert_close(torch.autograd.grad(actual, inputs, dy),
+                               torch.autograd.grad(expected, inputs, dy), rtol=0, atol=0)
 
 
 def test_cross_q_slot_pops_before_kv_and_restores_on_failure(rig, monkeypatch):
