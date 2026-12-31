@@ -53,6 +53,7 @@
 | [pitfalls.md](pitfalls.md) | 架构误判、SDPA（含 `Qwen3_5Model`）、Triton `hip.libdevice`、依赖兼容、MOSS CLI 与推理参数踩坑清单 |
 | [anima_validation.md](anima_validation.md) | Anima 首轮 S1/S2/S3、Kineto 剖析、`suite_v2`、Phase 2 集成 A/B、`223 passed` 回归与千步训练+出图验收 |
 | [moss_validation.md](moss_validation.md) | MOSS-Image-Base 42L `M0..M6` 基线、Phase 2 融合 A/B、千步训练+续训+出图与五族真卡合成冒烟（`9/9`） |
+| [native_int8_gfx936.md](native_int8_gfx936.md) | `gfx936` 硅片屋顶线、手写 `v_mmac` V1→V8 内核演进（`312.1 TOPS`）与原生 Rowwise INT8 端到端实测（`0.97 s/step`、`8.72×` vs `jf_triton`） |
 
 ## 待办与明确边界
 

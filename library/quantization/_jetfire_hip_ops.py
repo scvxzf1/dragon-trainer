@@ -1,0 +1,398 @@
+"""Lazy native Hygon BW (gfx936) HIP backend for fast rowwise INT8 training."""
+from __future__ import annotations
+
+import ctypes
+import hashlib
+import logging
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+from pathlib import Path
+from typing import Any
+
+import torch
+from torch import nn
+from torch.autograd.function import once_differentiable
+from torch.nn import functional as F
+
+from library.runtime.device_backend import is_rocm_backend
+
+logger = logging.getLogger(__name__)
+
+_HIP_SRC = Path(__file__).resolve().parent / "csrc" / "hip" / "jetfire_bw_kernels.hip"
+_BACKEND_ENV = "DRAGON_BW_INT8_BACKEND"
+_VALID_MODES = {"rocblas", "mmac", "off"}
+
+_LOCK = threading.RLock()
+_LIB: Any = None
+_LOAD_FAILED: str | None = None
+_STREAM_CACHE: dict[int, int] = {}
+
+
+def bw_int8_backend_mode() -> str:
+    """Return 'off', 'rocblas', or 'mmac' (explicit opt-in on Hygon BW ROCm)."""
+    raw = os.environ.get(_BACKEND_ENV, "").strip().lower()
+    if not raw or raw in {"0", "false", "no", "off", "none"}:
+        return "off"
+    if raw in {"1", "true", "yes", "on", "auto", "rocblas"}:
+        return "rocblas"
+    if raw in {"mmac", "v_mmac"}:
+        return "mmac"
+    logger.warning("Unknown %s=%r, disabling BW native INT8 backend", _BACKEND_ENV, raw)
+    return "off"
+
+
+def _find_hipcc() -> str | None:
+    for cand in (
+        "/opt/dtk/bin/hipcc",
+        "/opt/rocm/bin/hipcc",
+        shutil.which("hipcc"),
+    ):
+        if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+def _detect_offload_arch(device: torch.device | int | None = None) -> str | None:
+    try:
+        if isinstance(device, str):
+            device = torch.device(device)
+        if isinstance(device, torch.device) and device.type != "cuda":
+            device = None
+        props = torch.cuda.get_device_properties(device)
+        gcn = str(getattr(props, "gcnArchName", "") or "")
+        arch = gcn.split(":", 1)[0].strip()
+        return arch if arch.startswith("gfx") else None
+    except Exception:
+        return None
+
+
+def _cache_dir() -> Path:
+    base = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
+    d = base / "dragon_trainer" / "hip"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _bind_symbols(lib: ctypes.CDLL) -> ctypes.CDLL:
+    lib.bw_quant_rw_bf16.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
+    ]
+    lib.bw_quant_rw_bf16.restype = ctypes.c_int
+    lib.bw_epilogue_i32_bf16.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
+    ]
+    lib.bw_epilogue_i32_bf16.restype = ctypes.c_int
+    lib.bw_mmac_rw_128x128_k64.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
+    ]
+    lib.bw_mmac_rw_128x128_k64.restype = ctypes.c_int
+    return lib
+
+
+def ensure_bw_hip_loaded(device: torch.device | int | None = None) -> ctypes.CDLL | None:
+    """Lazily compile and load the native gfx936 HIP INT8 library."""
+    global _LIB, _LOAD_FAILED
+    if _LIB is not None:
+        return _LIB
+    if _LOAD_FAILED is not None:
+        return None
+    if not is_rocm_backend() or sys.platform != "linux" or not torch.cuda.is_available():
+        return None
+    if not _HIP_SRC.is_file():
+        _LOAD_FAILED = f"Missing HIP source: {_HIP_SRC}"
+        return None
+    with _LOCK:
+        if _LIB is not None:
+            return _LIB
+        if _LOAD_FAILED is not None:
+            return None
+        hipcc = _find_hipcc()
+        if not hipcc:
+            _LOAD_FAILED = "hipcc not found"
+            logger.warning("BW native INT8 disabled: hipcc not found")
+            return None
+        arch = _detect_offload_arch(device)
+        if not arch:
+            _LOAD_FAILED = "Unable to detect ROCm gfx arch"
+            return None
+        try:
+            digest = hashlib.sha256(_HIP_SRC.read_bytes()).hexdigest()[:12]
+            so_path = _cache_dir() / f"jetfire_bw_{arch}_{digest}.so"
+            if not so_path.is_file():
+                with tempfile.TemporaryDirectory(dir=so_path.parent) as tmp:
+                    tmp_so = Path(tmp) / so_path.name
+                    cmd = [
+                        hipcc, "-O3", f"--offload-arch={arch}",
+                        "-std=c++17", "-shared", "-fPIC",
+                        str(_HIP_SRC), "-o", str(tmp_so),
+                    ]
+                    subprocess.run(cmd, check=True, capture_output=True, text=True)
+                    tmp_so.replace(so_path)
+            _LIB = _bind_symbols(ctypes.CDLL(str(so_path)))
+            logger.info("Loaded Hygon BW native INT8 HIP backend: %s (arch=%s)", so_path.name, arch)
+            return _LIB
+        except Exception as exc:
+            _LOAD_FAILED = str(exc)
+            logger.warning("Failed to build/load BW native INT8 HIP backend: %s", exc)
+            return None
+
+
+def _current_stream_ptr(device: torch.device) -> ctypes.c_void_p:
+    return ctypes.c_void_p(torch.cuda.current_stream(device).cuda_stream)
+
+
+@torch.no_grad()
+def bw_pack_weight_rowwise(
+    weight: torch.Tensor, *, backend: str = "rocblas", pack_device: torch.device | str | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Pack BF16 weight [N, K] into per-out-channel INT8 + FP32 scale [N].
+
+    ``rocblas`` stores ``W_qt [K, N]`` contiguous (1.92x faster on MOSS_ffn_up!).
+    ``mmac`` stores ``W_q [N, K]`` contiguous for the native v_mmac kernel.
+    """
+    dev = pack_device if pack_device is not None else weight.device
+    w = weight.detach().to(device=dev, dtype=torch.float32)
+    amax = w.abs().amax(dim=1)
+    scale = (amax / 127.0).clamp_min(0.0).to(torch.float32)
+    inv_s = torch.where(amax > 0, 127.0 / amax.clamp_min(1e-30), torch.zeros_like(amax))
+    q = (w * inv_s[:, None]).round().clamp(-127.0, 127.0).to(torch.int8)
+    if backend == "rocblas":
+        return q.T.contiguous(), scale.contiguous()
+    return q.contiguous(), scale.contiguous()
+
+
+def bw_quantize_rowwise(
+    x_2d: torch.Tensor, lib: ctypes.CDLL, *, col_scale: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    m, k = x_2d.shape
+    q = torch.empty((m, k), dtype=torch.int8, device=x_2d.device)
+    s = torch.empty((m,), dtype=torch.float32, device=x_2d.device)
+    cs_ptr = ctypes.c_void_p(col_scale.data_ptr()) if col_scale is not None else ctypes.c_void_p(0)
+    rc = lib.bw_quant_rw_bf16(
+        ctypes.c_void_p(x_2d.data_ptr()), cs_ptr,
+        ctypes.c_void_p(q.data_ptr()), ctypes.c_void_p(s.data_ptr()),
+        m, k, _current_stream_ptr(x_2d.device),
+    )
+    if rc != 0:
+        raise RuntimeError(f"bw_quant_rw_bf16 failed with HIP error {rc}")
+    return q, s
+
+
+def _bw_fwd_2d(
+    x_2d: torch.Tensor,
+    w_packed: torch.Tensor,
+    w_scale: torch.Tensor,
+    bias: torch.Tensor | None,
+    backend: str,
+    lib: ctypes.CDLL,
+) -> torch.Tensor:
+    m, k = x_2d.shape
+    n = w_packed.shape[1] if backend == "rocblas" else w_packed.shape[0]
+    stream = _current_stream_ptr(x_2d.device)
+    if x_2d.dtype != torch.bfloat16 or not x_2d.is_contiguous():
+        x_2d = x_2d.to(torch.bfloat16).contiguous()
+    if bias is not None and (bias.dtype != torch.bfloat16 or not bias.is_contiguous()):
+        bias = bias.to(torch.bfloat16).contiguous()
+    b_ptr = ctypes.c_void_p(bias.data_ptr()) if bias is not None else ctypes.c_void_p(0)
+
+    # Small M or unaligned shapes fall back cleanly to BF16 dequant linear.
+    if m < 17 or (k & 7) != 0 or (n & 7) != 0:
+        if backend == "rocblas":
+            w_bf = (w_packed.T.to(torch.float32) * w_scale[:, None]).to(torch.bfloat16)
+        else:
+            w_bf = (w_packed.to(torch.float32) * w_scale[:, None]).to(torch.bfloat16)
+        return F.linear(x_2d, w_bf, bias)
+
+    q_x, s_x = bw_quantize_rowwise(x_2d, lib)
+    y = torch.empty((m, n), dtype=torch.bfloat16, device=x_2d.device)
+
+    if backend == "mmac" and (m & 127) == 0 and (n & 127) == 0 and (k & 63) == 0:
+        rc = lib.bw_mmac_rw_128x128_k64(
+            ctypes.c_void_p(q_x.data_ptr()), ctypes.c_void_p(w_packed.data_ptr()),
+            ctypes.c_void_p(s_x.data_ptr()), ctypes.c_void_p(w_scale.data_ptr()),
+            b_ptr, ctypes.c_void_p(y.data_ptr()), m, n, k, stream,
+        )
+        if rc != 0:
+            raise RuntimeError(f"bw_mmac_rw_128x128_k64 failed with HIP error {rc}")
+        return y
+
+    w_rhs = w_packed if backend == "rocblas" else w_packed.T
+    c_i32 = torch._int_mm(q_x, w_rhs)
+    rc = lib.bw_epilogue_i32_bf16(
+        ctypes.c_void_p(c_i32.data_ptr()),
+        ctypes.c_void_p(s_x.data_ptr()), ctypes.c_void_p(w_scale.data_ptr()),
+        b_ptr, ctypes.c_void_p(y.data_ptr()), m, n, stream,
+    )
+    if rc != 0:
+        raise RuntimeError(f"bw_epilogue_i32_bf16 failed with HIP error {rc}")
+    return y
+
+
+def _bw_bwd_2d(
+    dy_2d: torch.Tensor,
+    w_packed: torch.Tensor,
+    w_scale: torch.Tensor,
+    backend: str,
+    lib: ctypes.CDLL,
+) -> torch.Tensor:
+    m, n = dy_2d.shape
+    k = w_packed.shape[0] if backend == "rocblas" else w_packed.shape[1]
+    stream = _current_stream_ptr(dy_2d.device)
+    if dy_2d.dtype != torch.bfloat16 or not dy_2d.is_contiguous():
+        dy_2d = dy_2d.to(torch.bfloat16).contiguous()
+
+    if m < 17 or (n & 7) != 0 or (k & 7) != 0:
+        if backend == "rocblas":
+            w_bf = (w_packed.T.to(torch.float32) * w_scale[:, None]).to(torch.bfloat16)
+        else:
+            w_bf = (w_packed.to(torch.float32) * w_scale[:, None]).to(torch.bfloat16)
+        return dy_2d @ w_bf
+
+    # Exact fused backward: dX = dY @ W = (dY * w_scale[None, :]) @ W_q!
+    q_dy, s_dy = bw_quantize_rowwise(dy_2d, lib, col_scale=w_scale)
+    w_mat = w_packed.T if backend == "rocblas" else w_packed
+    c_i32 = torch._int_mm(q_dy, w_mat)
+    dx = torch.empty((m, k), dtype=torch.bfloat16, device=dy_2d.device)
+    rc = lib.bw_epilogue_i32_bf16(
+        ctypes.c_void_p(c_i32.data_ptr()),
+        ctypes.c_void_p(s_dy.data_ptr()), ctypes.c_void_p(0),
+        ctypes.c_void_p(0), ctypes.c_void_p(dx.data_ptr()), m, k, stream,
+    )
+    if rc != 0:
+        raise RuntimeError(f"bw_epilogue_i32_bf16(row) failed with HIP error {rc}")
+    return dx
+
+
+class _BWRowwiseLinearFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, w_packed, w_scale, bias, backend, lib):
+        ctx.save_for_backward(w_packed, w_scale)
+        ctx.backend = backend
+        ctx.lib = lib
+        ctx.orig_dtype = x.dtype
+        ctx.orig_shape = x.shape
+        x_2d = x.reshape(-1, x.shape[-1])
+        out = _bw_fwd_2d(x_2d, w_packed, w_scale, bias, backend, lib)
+        return out.reshape(*x.shape[:-1], out.shape[-1]).to(x.dtype)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, dy):
+        w_packed, w_scale = ctx.saved_tensors
+        dy_2d = dy.reshape(-1, dy.shape[-1])
+        dx = _bw_bwd_2d(dy_2d, w_packed, w_scale, ctx.backend, ctx.lib)
+        return dx.reshape(ctx.orig_shape).to(ctx.orig_dtype), None, None, None, None, None
+
+
+def bw_rowwise_linear(
+    x: torch.Tensor,
+    w_packed: torch.Tensor,
+    w_scale: torch.Tensor,
+    bias: torch.Tensor | None = None,
+    *,
+    backend: str = "rocblas",
+    lib: ctypes.CDLL | None = None,
+) -> torch.Tensor:
+    if lib is None:
+        lib = ensure_bw_hip_loaded(x.device)
+        if lib is None:
+            raise RuntimeError("Hygon BW native HIP INT8 backend is unavailable")
+    if w_scale.dtype == torch.int32:
+        w_scale = w_scale.view(torch.float32)
+    elif w_scale.dtype != torch.float32:
+        w_scale = w_scale.to(torch.float32)
+    if w_packed.device != x.device:
+        w_packed = w_packed.to(x.device)
+        w_scale = w_scale.to(x.device)
+    if bias is not None and bias.device != x.device:
+        bias = bias.to(x.device)
+    return _BWRowwiseLinearFn.apply(x, w_packed, w_scale, bias, backend, lib)
+
+
+def make_bw_rowwise_forward(
+    layer: nn.Linear, *, backend: str, pack_device: torch.device | str | None = None,
+):
+    """Pack a frozen nn.Linear into BW rowwise INT8 and return (forward, freed_bytes, packed_bytes)."""
+    lib = ensure_bw_hip_loaded(pack_device)
+    if lib is None:
+        raise RuntimeError("Hygon BW native HIP INT8 backend unavailable")
+    freed = int(layer.weight.numel() * layer.weight.element_size())
+    w_packed, w_scale = bw_pack_weight_rowwise(layer.weight, backend=backend, pack_device=pack_device)
+    packed = int(w_packed.numel() * w_packed.element_size() + w_scale.numel() * w_scale.element_size())
+    # Store FP32 scale bits as int32 so model.to(bf16/fp16) never truncates scale precision or size.
+    layer.register_buffer("_bw_i8_weight", w_packed, persistent=False)
+    layer.register_buffer("_bw_i8_scale_bits", w_scale.view(torch.int32), persistent=False)
+    layer._bw_i8_backend = backend
+
+    def forward(inputs: torch.Tensor) -> torch.Tensor:
+        return bw_rowwise_linear(
+            inputs, layer._bw_i8_weight, layer._bw_i8_scale_bits, layer.bias,
+            backend=backend, lib=lib,
+        )
+
+    return forward, freed, packed
+
+
+def apply_bw_rowwise_to_training_model(
+    *,
+    unet: nn.Module,
+    aliases: tuple[tuple[str, ...], ...],
+    loras_by_linear: dict[int, list[nn.Module]],
+    in_scope_fn,
+    is_frozen_fn,
+    install_lora_fn,
+    min_features: int,
+    scope: str,
+    pack_device: torch.device | str | None,
+    backend: str,
+    mode: str,
+    scale_format: str,
+    backward_scale_format: str,
+) -> tuple[int, int, int, int, int]:
+    """Pack all eligible frozen linears for Hygon BW native rowwise INT8.
+
+    Returns ``(lora_patched, module_replaced, skipped, freed_bytes, packed_bytes)``.
+    """
+    lib = ensure_bw_hip_loaded(pack_device)
+    if lib is None:
+        raise RuntimeError(
+            f"DRAGON_BW_INT8_BACKEND={backend!r} requested, but Hygon BW HIP INT8 backend failed to load"
+        )
+    lora_patched = module_replaced = patched_bases = freed_bytes = packed_bytes = 0
+    for paths in aliases:
+        if not all(in_scope_fn(name, scope) for name in paths):
+            continue
+        layer = unet.get_submodule(paths[0])
+        if not is_frozen_fn(layer, min_features):
+            continue
+        forward, freed, packed = make_bw_rowwise_forward(layer, backend=backend, pack_device=pack_device)
+        loras = loras_by_linear.get(id(layer))
+        if loras:
+            freed = install_lora_fn(layer, loras, forward)
+            lora_patched += len(loras)
+            patched_bases += 1
+        else:
+            layer.weight = nn.Parameter(
+                torch.empty(0, dtype=layer.weight.dtype, device=layer.weight.device),
+                requires_grad=False,
+            )
+            layer.forward = forward
+            module_replaced += 1
+        freed_bytes += freed
+        packed_bytes += packed
+    skipped = len(aliases) - patched_bases - module_replaced
+    logger.info(
+        "Hygon BW native INT8 (%s) applied: lora_bases=%d plain=%d skipped=%d freed=%.2fGB packed=%.2fGB",
+        backend, patched_bases, module_replaced, skipped,
+        freed_bytes / (1024 ** 3), packed_bytes / (1024 ** 3),
+    )
+    _ = (mode, scale_format, backward_scale_format)
+    return lora_patched, module_replaced, skipped, freed_bytes, packed_bytes
