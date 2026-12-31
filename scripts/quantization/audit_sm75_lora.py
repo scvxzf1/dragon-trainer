@@ -2,7 +2,8 @@
 
 Run with python scripts/quantization/audit_sm75_lora.py [--keep-tmp].
 The cubin includes the optional U2 entries. No CUDA driver is loaded.
-Instruction counts are static per K32/R16 loop body, occupancy is an estimate.
+W17 k32_4st_ld128 + burst counts are static per K128/R16 loop body.
+Occupancy is an estimate.
 """
 
 import argparse
@@ -22,12 +23,7 @@ else:
 
 
 RANKS = (1, 7, 16, 17, 32, 33, 48, 64)
-U3 = tuple(
-    f"jf_sm75_lora_u3_{left}_e8_{out}_r{rank}"
-    for rank in (16, 32, 64)
-    for out in ("fp16", "fp32")
-    for left in ("e8", "fp")
-)
+U3 = base.LORA_U3
 U2 = tuple(
     f"jf_sm75_lora_u2_{left}_e8_fp16_r{rank}"
     for rank in (16, 32)
@@ -43,7 +39,9 @@ FORBIDDEN_SASS = re.compile(
     r"STRONG\.CTA|LDGSTS|LDGDEPBAR|CPASYNC|IMMA\.168|HMMA\.16816|BF16|TF32|WGMMA|UTMA|STSM|"
     r"\b(?:LDL|STL|MEMBAR)\b"
 )
-LAUNCH = base.Launch(bk=32, coalesced=True, lora=True)
+LAUNCH = base.U3_LAUNCHES[U3[0]]
+IMMA = "mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32"
+HMMA = "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32"
 
 
 def compile_header(directory: Path) -> tuple[str, str, str]:
@@ -90,33 +88,82 @@ def check_rank_loop(name: str, body: str) -> None:
         raise ValueError(f"{name}: rank loop misses cooperative load or HMMA")
 
 
-def check_ptx(ptx: str) -> None:
-    if ".target sm_75" not in ptx or ".extern .shared .align 128" not in ptx:
+def check_ptx_batch(name: str, body: str) -> None:
+    # Kp is argument 11. Clamp vector reads to Kp-16 even when a stage
+    # is inactive. Only the four Kp guards may bypass scale loads and dots.
+    _, load, compute, panels, _, _ = body.split("bar.sync")
+    kp = re.search(r"ld\.param\.u32\s+(%r\d+), \[\w+_param_11\]", body)
+    if not kp or not re.search(
+        rf"add\.s32\s+(%r\d+), {kp[1]}, -16;\s+min\.s32\s+%r\d+, %r\d+, \1;", load
+    ):
+        raise ValueError(f"{name}: missing Kp-16 tail clamp")
+    if (load.count("ld.global.nc.v4.u32") != 8 or load.count("st.shared.v4.u32") != 8
+            or panels.count("ld.global.nc.v4.u32") != 2):
+        raise ValueError(f"{name}: wrong batch or LoRA vector loads/stores")
+    guards = list(re.finditer(
+        rf"setp\.ge\.s32\s+(%p\d+), (%r\d+), {kp[1]};\s+@\1 bra\s+([\w$]+);", compute
+    ))
+    if len(guards) != 4:
+        raise ValueError(f"{name}: expected four Kp guards")
+    k = guards[0][2]
+    end = 0
+    fp = int("_fp_e8_" in name)
+    for i, guard in enumerate(guards):
+        if guard.start() < end or (i and not re.search(
+            rf"add\.s32\s+{guard[2]}, {k}, {32 * i};", compute[end:guard.start()]
+        )):
+            raise ValueError(f"{name}: wrong K32 guard offset")
+        end = compute.find("\n" + guard[3] + ":", guard.end())
+        step = compute[guard.end():end]
+        # PTX has four SB references. ptxas merges each pair into one LDG.
+        if (
+            end < 0 or "@" in step or re.search(r"\b(?:bra|brx|ret|exit)\b", step)
+            or step.count(IMMA) != 64 or step.count("fma.rn.f32") != 64
+            or step.count("ldmatrix.sync.aligned.m8n8.x4.shared.b16") != 6
+            or step.count("ld.global.f32") != fp or step.count("ld.global.u8") != 5 - fp
+            or step.count(", 255;") != 5 - fp or step.count(", 4194304, 0,") != 5 - fp
+            or step.count("0fCB400000") != 64
+        ):
+            raise ValueError(f"{name}: incomplete K32 step or conditional NaN accumulation")
+    if not re.search(
+        rf"add\.s32\s+{k}, {k}, 128;\s+setp\.lt\.s32\s+(%p\d+), {k}, {kp[1]};\s+@\1 bra\s+",
+        compute[end:],
+    ):
+        raise ValueError(f"{name}: wrong K128 batch stride or bound")
+
+
+def check_ptx(ptx: str, *, expected=ENTRIES) -> None:
+    if ".target sm_75" not in ptx or not re.search(
+        r"\.extern \.shared \.align 128 \.b8 \w*jf_sm75_lora\w*\[\];", ptx
+    ):
         raise ValueError("Missing SM75 target or aligned dynamic SMEM")
     if bad := FORBIDDEN_PTX.search(ptx):
         raise ValueError(f"Forbidden SM75 PTX instruction: {bad[0]}")
     entries = re.findall(
         r"\.entry\s+(\w+)\s*\(([^)]*)\)([^{]*)\{(.*?)^\}", ptx, re.MULTILINE | re.DOTALL
     )
-    if sorted(name for name, *_ in entries) != sorted(ENTRIES):
+    if sorted(name for name, *_ in entries) != sorted(expected) or not set(U3).issubset(expected):
         raise ValueError("PTX entry manifest mismatch")
     for name, params, bounds, body in entries:
+        if name not in ENTRIES:
+            continue
         if re.findall(r"\.param\s+\.[ubs](\d+)", params) != ABI:
             raise ValueError(f"{name}: expected 18-argument GEMM ABI")
         if ".maxntid 256, 1, 1" not in bounds or ".minnctapersm 2" not in bounds:
             raise ValueError(f"{name}: incorrect launch bounds")
         required = {
-            "mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32": 64,
-            "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32": 32,
-            "ld.global.nc.v4.u32": 6,  # prologue, prefetch and LoRA
-            "bar.sync": 4,  # K32, two for the rank tile, final scratch handoff
+            IMMA: 256,
+            HMMA: 32,
+            "ld.global.nc.v4.u32": 10,
+            "bar.sync": 5,  # two for K128, two for R16, final scratch handoff
+            "st.global.v4.u32": 8 if "_fp16_" in name else 0,
+            "st.global.u32": 32 if "_fp16_" in name else 0,
+            "st.global.v2.f32": 32 if "_fp32_" in name else 0,
         }
         for op, count in required.items():
             if body.count(op) != count:
                 raise ValueError(f"{name}: expected {count} PTX {op}")
-        mainloop = body.split("bar.sync", 2)[1]
-        if mainloop.count("ld.global.f32") != int("_fp_e8_" in name):
-            raise ValueError(f"{name}: wrong activation scale type")
+        check_ptx_batch(name, body)
         check_rank_loop(name, body)
 
 
@@ -147,34 +194,37 @@ def check_sass(name: str, section: str) -> dict:
     ops = [op for _, op in base.INSTRUCTION.findall(section)]
     counts = base.count_ops(ops, base.OPS)
     loop = base.k32_loop(name, section)
-    magic = 48 if name in U2 else 32
     expected = {
-        "LDG.E.128": 2,
-        "LDG.E.128.CONSTANT.SYS": 2,
-        "IMMA.8816": 64,
-        "BAR.SYNC": 1,
-        "FFMA": 64,
-        "I2F": 64 - magic,
+        "LDG.E.128": 8,
+        "LDG.E.128.CONSTANT.SYS": 8,
+        "IMMA.8816": 256,
+        "BAR.SYNC": 2,
+        "FFMA": 256,
+        "I2F": 0,
         "I2FP": 0,
-        "FADD": magic,
+        "FADD": 256,
     }
     for op, count in expected.items():
         if loop[op] != count:
-            raise ValueError(f"{name}: expected {count} K32 {op}, got {loop[op]}")
-    if loop["last_ldg_pc"] >= loop["first_imma_pc"] or loop["magic_loads"] > 2:
+            raise ValueError(f"{name}: expected {count} K128 {op}, got {loop[op]}")
+    if loop["last_ldg_pc"] >= loop["first_imma_pc"] or loop["magic_loads"] != 8:
         raise ValueError(f"{name}: late prefetch or repeated IMMA seed reload")
-    accumulation = section[section.index("IMMA.8816") : section.rindex("FFMA") + 4]
-    if re.search(r"@!?\w+\s+FFMA|\b(?:BRA|BRX|JMP|EXIT|RET)\b", accumulation):
-        raise ValueError(f"{name}: conditional accumulation can suppress NaNs")
-    stores = 16 if "_fp32_" in name else 8
+    fp16 = "_fp16_" in name
     if (
-        counts["STG.E.128"] != stores
-        or counts["BAR.SYNC"] != 4
-        or counts["HMMA.1688"] != 32
+        counts["STG.E.128"] != (8 if fp16 else 0)
+        or counts["STG.E.64"] != (0 if fp16 else 32)
+        or ops.count("STG.E.SYS") != (32 if fp16 else 0)
+        or counts["BAR.SYNC"] != 5 or counts["STS.128"] != 12
+        or counts["LDG.E.128"] != 10 or ops.count("LDG.E.128.CONSTANT.SYS") != 10
+        or counts["HMMA.1688"] != 32 or counts["IMMA.8816"] != 256
+        or counts["I2F"] or counts["I2FP"]
     ):
-        raise ValueError(f"{name}: wrong vector store, barrier or HMMA count")
+        raise ValueError(f"{name}: wrong vector loads/stores, barriers or tensor core conversion")
     check_bias(name, section)
-    return {"k32": loop, "hmma": counts["HMMA.1688"], "stg128": counts["STG.E.128"]}
+    return {
+        "k32": loop, "hmma": counts["HMMA.1688"], "bar": counts["BAR.SYNC"],
+        "ldg128": counts["LDG.E.128"], "stg128": counts["STG.E.128"], "stg64": counts["STG.E.64"],
+    }
 
 
 def audit(ptx: str, log: str, sass: str) -> dict:
@@ -242,18 +292,32 @@ def _panel(src, start, k):
 
 
 def _convert(dot, magic):
-    # m8 fragments alternate within each 16-row half. U2 also biases
-    # fragment 1 in the first half of every 32-row warp.
+    # U3 seeds alternating m8 fragments. U2 also seeds fragment 1.
+    # The remaining fragments add the integer bias after both IMMA dots.
     seed = np.int32(0x4B400000)
-    biased = (dot + seed).view(np.float32) - np.float32(12582912)
     rows = np.arange(128)[:, None]
-    use_magic = (rows % 16 < 8) | ((magic == 6) & (rows % 32 < 16))
-    return np.where(use_magic, biased, dot.astype(np.float32))
+    seeded = (rows % 16 < 8) | ((magic == 6) & (rows % 32 < 16))
+    initial = np.where(seeded, seed, np.int32(0))
+    bits = (initial + dot) + (seed - initial)
+    return bits.view(np.float32) - np.float32(12582912)
+
+
+def _batches(a, b):
+    # Replicate load_batch's eight 16-byte vectors per row, including
+    # the clamped reads into unused stages of the final K128 batch.
+    kp = a.shape[1]
+    for k in range(0, kp, 128):
+        starts = np.minimum(k + np.arange(0, 128, 16), kp - 16)
+        cols = (starts[:, None] + np.arange(16)).reshape(4, 32)
+        lhs, rhs = a[:, cols].astype(np.int32), b[:, cols].astype(np.int32)
+        for sub in range(4):
+            if k + 32 * sub < kp:
+                yield k // 32 + sub, lhs[:, sub], rhs[:, sub]
 
 
 def tiled(a, b, sa, sb, hidden, up, bias, magic=4):
-    """Model K32, R16 and G8 ownership. Return FP32 before the final cast."""
-    mp, kp = a.shape
+    """Model four K32 stages, R16 and G8 ownership before the final cast."""
+    mp = a.shape[0]
     npad = b.shape[0]
     m, rank = hidden.shape
     sa, sb = _decode(sa), _decode(sb)
@@ -261,10 +325,7 @@ def tiled(a, b, sa, sb, hidden, up, bias, magic=4):
     writes = np.zeros_like(output, dtype=np.int32)
     for row, col, overlap in tiles(mp, npad):
         acc = np.zeros((128, 128), np.float32)
-        for i in range(kp // 32):
-            ks = slice(i * 32, (i + 1) * 32)
-            lhs = a[row : row + 128, ks].astype(np.int32)
-            rhs = b[col : col + 128, ks].astype(np.int32)
+        for i, lhs, rhs in _batches(a[row : row + 128], b[col : col + 128]):
             dot = lhs @ rhs.T
             left = sa[row // 32 : row // 32 + 4, i].repeat(32)
             right = sb[col // 32 : col // 32 + 4, i].repeat(32)
@@ -366,7 +427,7 @@ def main() -> int:
             print(f"Retained artifacts: {tmp}")
         report = audit(*compile_header(Path(tmp)))
     print(
-        "Kernel                         Reg  SMEM  CTA/SM  Stack  Spill S/L  IMMA HMMA  LDG128 STG128  BAR"
+        "Kernel                         Reg  SMEM  CTA/SM  Stack  Spill S/L  IMMA HMMA  LDG128 STG128 STG64  BAR"
     )
     for name in ENTRIES:
         r = report[name]
@@ -374,7 +435,7 @@ def main() -> int:
         print(
             f"{name:<31} {r['regs']} {r['smem']} {r['cta_per_sm']:>6} {r['stack_frame']:>6} "
             f"{r['spill_stores']:>7}/{r['spill_loads']} {loop['IMMA.8816']:>6} {r['hmma']:>4} "
-            f"{loop['LDG.E.128.CONSTANT.SYS']:>7} {r['stg128']:>6} {loop['BAR.SYNC']:>4}"
+            f"{r['ldg128']:>7} {r['stg128']:>6} {r['stg64']:>5} {r['bar']:>4}"
         )
     print("All entries passed. STRONG.CTA and forbidden instructions: 0")
     return 0

@@ -1,8 +1,4 @@
-"""Offline SM75 regression tests, plus an opt-in TU102 GradScaler matrix.
-
-The standalone header, precision policy and CPU oracle run on Wave 1. Only
-checks of the new production wiring wait for the corresponding Wave 2 source.
-"""
+"""Offline SM75 contracts and physical T10 U3 and GradScaler regressions."""
 
 from __future__ import annotations
 
@@ -71,8 +67,6 @@ def test_sm75_compat_fp16(monkeypatch):
 
 
 def test_sm75_target_cache_isolation(monkeypatch):
-    if not hasattr(ops, "_ptx_target_for_capability") and not hasattr(ops, "_SM75_GEMM"):
-        pytest.skip("Wave 2 host-ops pending: no _ptx_target_for_capability")
     targets = {
         (7, 5): "75", (8, 0): "80", (8, 6): "80", (8, 9): "80",
         (9, 0): "80", (7, 0): None, (6, 1): None,
@@ -208,10 +202,6 @@ def _source(path):
     return re.sub(r"//[^\n]*|/\*.*?\*/", "", path.read_text(encoding="utf-8"), flags=re.DOTALL)
 
 
-def _sm75_enabled():
-    return re.search(r"__CUDA_ARCH__\s*==\s*750\b", _source(_KERNELS)) is not None
-
-
 def _body(source, name):
     """Top-level C++ definitions in these sources close at column zero."""
     match = re.search(rf"\b{name}\s*\([^;{{]*\)\s*\{{(.*?)^\}}", source, re.MULTILINE | re.DOTALL)
@@ -221,9 +211,9 @@ def _body(source, name):
 
 def test_sm75_quant_nonfinite_source_guard():
     source = _source(_KERNELS)
+    assert re.search(r"__CUDA_ARCH__\s*==\s*750\b", source)
+    assert all(f'#include "{header}"' in source for header in (_GEMM.name, "jetfire_sm75_lora.cuh"))
     quant = _body(source, "jf_quant_warp_impl")
-    if "lane_bad" not in quant and not _sm75_enabled():
-        pytest.skip("Wave 2 kernels pending: jf_quant_warp_impl has no lane_bad")
 
     check = quant.index("lane_bad|=!isfinite(v)")
     assert quant.index("v=vals[p][e]") < check < quant.index("fmaxf(")
@@ -276,8 +266,6 @@ def _assert_sm75_manifest(source):
 
 def test_sm75_host_wiring_guard():
     source = _source(_HOST)
-    if "is_sm75" not in source and "jf_sm75_" not in source:
-        pytest.skip("Wave 2 host-ops pending: no SM75 DeviceState or symbol manifest")
     _assert_sm75_manifest(source)
     load = _body(source, "load_device")
     assert "ds.is_sm75=major==7&&minor==5;" in load
@@ -325,7 +313,8 @@ def test_sm75_host_wiring_guard():
     sm75 = re.search(r"if\(ds\.is_sm75\)\{([^{}]*)\}", gemm[:gemm.index("cuLaunchKernel(")])
     assert sm75, "missing SM75 validation before the first launch"
     guard = "TORCH_CHECK(!k128||(transpose_right&&left_e8m0&&right_e8m0&&K%128==0),"
-    assert guard in sm75[1] or "TORCH_CHECK(!k128," in sm75[1]
+    assert guard in sm75[1]
+    assert "TORCH_CHECK(!k128," not in gemm
 
     # Only SM86 can select the aligned K128 GEMMs.
     assert "use_k128=ds.is_sm86&&aligned_eligible&&k128&&transpose_right&&left_e8m0&&K%128==0;" in gemm
@@ -436,8 +425,7 @@ def _compile(directory, source, arch, *, audit_spills):
         assert proc.returncode == 0, proc.stdout + proc.stderr
         return proc.stdout + proc.stderr
 
-    # Keep production optimization for the SM75 spill check, including
-    # the standalone build on Wave 1. Symbol-only builds can compile fast.
+    # Keep production optimization for the spill check. Symbol-only builds can compile fast.
     fast = () if audit_spills else ("-Ofc=max",)
     run(
         "nvcc", *audit.CCBIN, "-std=c++17", "-O3", *fast, f"-arch=compute_{arch}", f"-code=compute_{arch}",
@@ -470,10 +458,7 @@ def _assert_sm75_ptx(ptx, log, entries):
 
 @pytest.mark.parametrize("unit", ["header", "compute_75", "compute_80"])
 def test_sm75_ptx_allowlist_and_symbols(unit):
-    integrated = _sm75_enabled()
-    if unit != "header" and not integrated and _GEMM.name not in _source(_KERNELS):
-        pytest.skip("Wave 2 kernels pending: no __CUDA_ARCH__ == 750 branch in jetfire_cuda_kernels.cu")
-    audit_spills = unit == "compute_75" or (unit == "header" and not integrated)
+    audit_spills = unit == "compute_75"
     for tool in (("nvcc", "ptxas") if audit_spills else ("nvcc",)):
         if not (_CUDA_BIN / tool).is_file():
             pytest.skip(f"offline CUDA 12.8 tool missing: {_CUDA_BIN / tool}")
@@ -505,17 +490,90 @@ def test_sm75_ptx_allowlist_and_symbols(unit):
             )
 
 
+@pytest.fixture
+def sm75_device():
+    device = torch.device("cuda", torch.cuda.current_device())
+    with torch.random.fork_rng(devices=[device.index]):
+        torch.cuda.manual_seed(7517)
+        yield device
+
+
+_HAS_SM75 = torch.cuda.is_available() and torch.cuda.get_device_capability() == (7, 5)
+
+
+def _u3_operand(rows, k, fmt, device):
+    # The FP32 scale 3/256 cannot be represented by E8M0. For K128 only
+    # the first K32 tile sees the peak. The next tile must still round
+    # half-integers to even using the shared scale, unlike K32 quantization.
+    data = torch.randint(-3, 4, (rows, k), device=device, dtype=torch.int8).half()
+    stride = 128 if fmt == "e8m0_k128" else 32
+    data[::32, ::stride] = 127
+    if fmt == "e8m0_k128":
+        data[:, 32::128] += 0.5
+    scale = 3 / 256 if fmt == "fp32" else 1 / 128
+    return data * scale, data.float().round_().mul_(scale)
+
+
 @pytest.mark.hardware
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires physical TU102/SM75 GPU")
+@pytest.mark.skipif(not _HAS_SM75, reason="requires physical T10/SM75 GPU")
+@pytest.mark.parametrize("m", [129, 4608])
+@pytest.mark.parametrize("scale_format,rank,bias_dtype", [
+    ("e8m0", 16, torch.float16),
+    ("fp32", 32, torch.float32),  # mixed bias selects the promoted U3 store
+    ("e8m0_k128", 64, torch.float16),
+])
+def test_t10_sm75_u3_forward_backward(sm75_device, monkeypatch, m, scale_format, rank, bias_dtype):
+    device = sm75_device
+    n, k = 3072, 8192
+    monkeypatch.setenv("JETFIRE_SM75_FUSED_LORA", "1")
+    ext = ops.ensure_jetfire_cuda_loaded(device=device)
+    assert ext is not None, ops._FAILED_REASON
+    weight_format = "e8m0_k128" if scale_format == "e8m0_k128" else "e8m0"
+    x, x_ref = _u3_operand(m, k, scale_format, device)
+    weight, w_ref = _u3_operand(n, k, weight_format, device)
+    if weight_format == "e8m0_k128":
+        codes, scales = ext.jf_quantize_k128(weight)
+    else:
+        codes, scales = ext.jf_quantize(weight, True, False, 0)
+    assert torch.all(scales == 120)  # E8M0 exponent -7, repeated in all four K32 slots
+    torch.testing.assert_close(codes.float() / 128, w_ref, rtol=0, atol=0)
+
+    def small(*shape):
+        return torch.randint(-1, 2, shape, device=device, dtype=torch.int8).half() / 128
+
+    x.requires_grad_()
+    hidden = small(m, rank).requires_grad_()
+    up = small(n, rank).requires_grad_()
+    bias = small(n).to(bias_dtype)
+    dy = small(m, n)
+    before = ops.get_native_dispatch_stats(device.index)
+    assert before is not None
+    y = torch.ops.dragon_jetfire.linear_lora_forward.default(
+        x, codes, scales, bias, None, hidden, up, n, k, scale_format, weight_format,
+        "bidirectional_int8", "e8m0", False,
+    )
+    after = ops.get_native_dispatch_stats(device.index)
+    assert after is not None and after["sm75_u3"] == before["sm75_u3"] + 1
+    dx, dh, dw = torch.autograd.grad(y, (x, hidden, up), dy)
+    # All products are multiples of 2^-15. Integer partial sums fit in
+    # FP32, including the long K=8192 dot. dY is E8M0-exact as well.
+    with torch.no_grad():
+        expected = x_ref @ w_ref.T + hidden.float() @ up.float().T + bias.float()
+        torch.testing.assert_close(y, expected.half(), rtol=0, atol=0)
+        torch.testing.assert_close(dx, (dy.float() @ w_ref).half(), rtol=0, atol=0)
+        torch.testing.assert_close(dh, (dy.float() @ up.float()).half(), rtol=0, atol=0)
+        torch.testing.assert_close(dw, (dy.float().T @ hidden.float()).half(), rtol=0, atol=0)
+
+
+@pytest.mark.hardware
+@pytest.mark.skipif(not _HAS_SM75, reason="requires physical T10/SM75 GPU")
 @pytest.mark.parametrize("scale_format", _FORMATS)
 @pytest.mark.parametrize("stochastic_rounding", [False, True], ids=["rn", "sr"])
 @pytest.mark.parametrize("bad", [math.nan, math.inf, -math.inf], ids=["nan", "posinf", "neginf"])
 @pytest.mark.parametrize("clip", [False, True], ids=["unclipped", "clipped"])
-def test_sm75_hardware_gradscaler_overflow(scale_format, stochastic_rounding, bad, clip):
+def test_sm75_hardware_gradscaler_overflow(sm75_device, scale_format, stochastic_rounding, bad, clip):
     """Only the native INT8 backward connects the poisoned dy to the optimizer."""
-    if torch.cuda.get_device_capability() != (7, 5):
-        pytest.skip("requires physical TU102/SM75 GPU")
-    ext = ops.ensure_jetfire_cuda_loaded()
+    ext = ops.ensure_jetfire_cuda_loaded(device=sm75_device)
     assert ext is not None, ops._FAILED_REASON
     weight = torch.eye(128, device="cuda", dtype=torch.float16)
     codes, scales = ext.jf_quantize(weight, True, False, 0)

@@ -35,6 +35,8 @@ def test_all_ranks_and_k32_boundaries():
         audit.cpu_case(rank, bool(rank & 1), False, True, shape=shape)
     for shape in ((1, 1, 1), (128, 128, 32), (161, 127, 63), (218, 129, 97)):
         audit.cpu_case(32, True, True, False, shape=shape)
+    for k in (128, 129, 160, 161, 192, 193, 224, 225, 256, 257):
+        audit.cpu_case(33, False, True, True, shape=(129, 131, k), nonfinite=True)
 
 
 def test_magic_bias_full_s8_dot_range_and_scale_sentinels():
@@ -179,12 +181,18 @@ def artifacts(cuda_tools, tmp_path_factory):
 def test_compiled_abi_resources_and_instruction_mix(artifacts):
     report = audit.audit(*artifacts)
     assert len(report) == 16
+    assert (audit.LAUNCH.bk, audit.LAUNCH.stages, audit.LAUNCH.k32_steps) == (32, 4, 4)
     for name, row in report.items():
         assert (row["smem"], row["cta_per_sm"]) == (32768, 2)
-        assert row["regs"] <= 128
-        assert row["k32"]["FADD"] == (48 if name in audit.U2 else 32)
-        assert row["k32"]["last_ldg_pc"] < row["k32"]["first_imma_pc"]
-        assert row["hmma"] == 32 and row["stg128"] == (16 if "_fp32_" in name else 8)
+        assert 0 < row["regs"] <= 128
+        assert row["stack_frame"] == row["spill_loads"] == row["spill_stores"] == 0
+        loop = row["k32"]
+        assert loop["IMMA.8816"] == loop["FFMA"] == loop["FADD"] == 256
+        assert loop["I2F"] == loop["I2FP"] == 0
+        assert loop["LDG.E.128.CONSTANT.SYS"] == loop["magic_loads"] == 8
+        assert loop["BAR.SYNC"] == 2 and loop["last_ldg_pc"] < loop["first_imma_pc"]
+        assert (row["hmma"], row["bar"], row["ldg128"]) == (32, 5, 10)
+        assert (row["stg128"], row["stg64"]) == ((0, 32) if "_fp32_" in name else (8, 0))
 
 
 def test_abi_and_instruction_audit_rejects_regressions(artifacts):
@@ -207,21 +215,69 @@ def test_abi_and_instruction_audit_rejects_regressions(artifacts):
             audit.check_sass(name, section + op)
     with pytest.raises(ValueError, match="conditional accumulation"):
         audit.check_sass(name, section.replace("FFMA ", "@P0 FFMA ", 1))
-    with pytest.raises(ValueError, match="K32 LDG"):
+    with pytest.raises(ValueError, match="K128 LDG"):
         audit.check_sass(
             name, section.replace("LDG.E.128.CONSTANT.SYS", "LDG.E.128.SYS")
         )
 
 
+def test_burst_tail_and_resource_regressions(artifacts):
+    ptx, log, sass = artifacts
+    for old, new, message in (
+        (audit.IMMA, "nop", "256 PTX"),
+        ("bar.sync", "bar.arrive", "5 PTX"),
+        (", -16;\n\tmin.s32", ", -8;\n\tmin.s32", "tail clamp"),
+        (", 4194304, 0,", ", 0, 0,", "NaN"),
+        ("fma.rn.f32", "@%p0 fma.rn.f32", "conditional"),
+    ):
+        assert old in ptx
+        with pytest.raises(ValueError, match=message):
+            audit.check_ptx(ptx.replace(old, new, 1))
+    for old, new, message in (
+        ("bytes cmem[0]", "bytes smem", "SMEM"),
+        ("0 bytes stack frame", "4 bytes stack frame", "spill or stack"),
+        ("0 bytes spill loads", "4 bytes spill loads", "spill or stack"),
+    ):
+        assert old in log
+        with pytest.raises(ValueError, match=message):
+            audit.audit(ptx, log.replace(old, new, 1), sass)
+    with pytest.raises(ValueError, match="register"):
+        audit.audit(ptx, re.sub(r"Used \d+ registers", "Used 129 registers", log, count=1), sass)
+    parts = re.split(r"(?m)^\s*\.section\s+\.text\.([^,\s]+)", sass)
+    sections = dict(zip(parts[1::2], parts[2::2], strict=True))
+    for name, store in ((audit.U3[0], "STG.E.128"), (audit.U3[-1], "STG.E.64")):
+        section = sections[name]
+        for old, new, message in (
+            (store, "STG.E.32", "vector loads/stores"),
+            ("IMMA.8816", "IMMA.8812", "incomplete K32"),
+            ("BAR.SYNC", "NOP", "K128 BAR"),
+            ("0x400000,", "0x0,", "NaN sentinel"),
+            ("FFMA ", "@!P0 FFMA ", "conditional accumulation"),
+            ("LDG.E.U8.SYS", "LDG.E.SYS", "wrong scale loads"),
+        ):
+            assert old in section
+            with pytest.raises(ValueError, match=message):
+                audit.check_sass(name, section.replace(old, new, 1))
+        guard = re.search(r"ISETP\.GE\.AND P\d+, PT, R\d+(?:\.reuse)?, c\[0x0\]\[0x1a4\], PT", section)
+        assert guard
+        with pytest.raises(ValueError, match="K32 guard"):
+            audit.check_sass(name, section.replace(guard[0], guard[0].replace("0x1a4", "0x1a0"), 1))
+        branches = re.findall(r"@P\d+ BRA", section[guard.end():])
+        assert len(set(branches[:4])) == 4
+        with pytest.raises(ValueError, match="K32 guard order"):
+            audit.check_sass(name, section.replace(branches[1], branches[0], 1))
+
+
 def test_default_header_with_production_cu(cuda_tools, tmp_path):
-    # Simulate Wave 7 wiring without editing the production TU or its ABI.
+    # Production includes U3 directly. A second include must be harmless.
     src = tmp_path / "integrated.cu"
     src.write_text(
         '#include "jetfire_cuda_kernels.cu"\n#include "jetfire_sm75_lora.cuh"\n'
     )
     log, sass = audit.base.compile_unit(tmp_path, src, "integrated")
     ptx = (tmp_path / "integrated.ptx").read_text()
-    expected = audit.base.PRODUCTION_ENTRIES.union(audit.U3)
+    expected = audit.base.PRODUCTION_ENTRIES
+    audit.check_ptx(ptx, expected=expected)
     assert sorted(re.findall(r"\.entry\s+(\w+)", ptx)) == sorted(expected)
     resources = audit.base.parse_ptxas(log, expected)
     sections = re.split(r"(?m)^\s*\.section\s+\.text\.([^,\s]+)", sass)

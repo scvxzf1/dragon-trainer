@@ -11,8 +11,9 @@ import torch
 from torch import nn
 from torch.autograd.function import once_differentiable
 
+from ._jetfire_cuda_ops import is_jetfire_cuda_loaded
 from .jetfire_runtime import _has_hooks
-from .jetfire_triton import _linear_product, _linear_quantize, _lora_up_backward, is_jetfire_cuda_loaded
+from .jetfire_triton import _linear_product, _linear_quantize, _lora_up_backward
 from .qtip_jetfire import (
     QtipJetfireLinear,
     _check_stochastic_rounding,
@@ -498,7 +499,7 @@ def project_qtip_shared_input(modules: Sequence[nn.Module], x: torch.Tensor) -> 
     starts = {next(iter(group)): group for group in groups.values()}
     bases: dict[int, torch.Tensor] = {}
     fused_indices: set[int] = set()
-    cuda_lora_ready = x.is_cuda and x.dtype == torch.bfloat16 and is_jetfire_cuda_loaded()
+    cuda_lora_ready = x.is_cuda and x.dtype == torch.bfloat16 and is_jetfire_cuda_loaded(device=x.device)
     outputs = []
     for index, module in enumerate(modules):
         if index in starts:
