@@ -53,8 +53,10 @@
 | [pitfalls.md](pitfalls.md) | 架构误判、SDPA（含 `Qwen3_5Model`）、Triton `hip.libdevice`、依赖兼容、MOSS CLI 与推理参数踩坑清单 |
 | [anima_validation.md](anima_validation.md) | Anima 首轮 S1/S2/S3、Kineto 剖析、`suite_v2`、Phase 2 集成 A/B、`223 passed` 回归与千步训练+出图验收 |
 | [moss_validation.md](moss_validation.md) | MOSS-Image-Base 42L `M0..M6` 基线、Phase 2 融合 A/B、千步训练+续训+出图与五族真卡合成冒烟（`9/9`） |
-| [native_int8_gfx936.md](native_int8_gfx936.md) | `gfx936` 硅片屋顶线、手写 `v_mmac` V1→V8 内核演进（`312.1 TOPS`）与原生 Rowwise INT8 端到端实测（`0.93–0.94 s/step`、`9.0–9.1×` vs `jf_triton`） |
+| [native_int8_gfx936.md](native_int8_gfx936.md) | `gfx936` 硅片屋顶线、手写 `v_mmac` V1→V8（`312.1 TOPS`）、Wave 1–4 融合核与端到端实测（**MOSS 42L `0.72 s/step` / `gckpt 0.95 s`、`11.75×` vs `jf_triton`**；**Anima 28L `bs=2 0.72 s/step` / `2.78 img/s`**） |
 | [fa2_bwd_gfx936.md](fa2_bwd_gfx936.md) | 手写原生 `v_mmac_bf16` FA2 反向 V1→V15 实测（`dV+dK 3.972 ms` 反超原厂 `4.082 ms`，`dv_mi3_lds` 达 `351.6 TF/s`）、LDS 并发门槛与暂不合入结论 |
+| [anima_bw_int8_audit.md](anima_bw_int8_audit.md) | Anima 28L 在海光 BW 上的 `rocBLAS INT8 + LoRA16 v4_lds16 + rope v3` 静态审计、边界风险与真卡入口 |
+| [w3_intmm_lora_audit.md](w3_intmm_lora_audit.md) | MOSS 单层 `_int_mm` Tensile tile、Q/K/V `lora_down` 融合与残留 `add/mm` 调用点审计 |
 
 ## 待办与明确边界
 

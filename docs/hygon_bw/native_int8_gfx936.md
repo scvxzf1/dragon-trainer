@@ -63,9 +63,13 @@
 | **`bw_rocblas_fuse_lora16`**（**+硬件 `v_mmac` 融合 `LoRA(r=16)` 尾声 + 三合一 RoPE**，`fused_r16=252`） | **`0.93–0.94 s`** | **`1.11 s/it`** | **`5.52 GiB`** | **`26.2 / 27.5 GiB`** | **`0.354`** | **`9.00×–9.10×`** | **`1.08×` 更快 + `-4.4 GiB`** |
 | `bw_rocblas_fuse_skip_o`（跳过 `.o`） | `0.94 s` | `1.15 s/it` | `5.82 GiB` | `26.5 / 27.8 GiB` | `0.354` | `9.00×` | `1.07×`（融合 LoRA 后 `.o` 不再倒挂） |
 | `bf16_r2_fused`（BF16 + `situ v4` + `rope v3` + `residual`） | **`0.98 s`** | `1.17 s/it` | `9.95 GiB` | `30.6 / 31.8 GiB` | `0.353` | `8.63×` | `1.03×` |
-| **`all_r2_no_rope`**（**+ Wave 1/2 全量 HIP 融合：`situ v4` + `lora_fwd/bwd v4_lds16` + `res` + `norm_quant` + `share_qkv`**） | **`0.85 s`** | **`1.02 s/it`** | **`5.52 GiB`** | **`25.1 / 26.4 GiB`** | **`0.354`** | **`9.95×`** | **`1.19×` 更快 + `-5.5 GiB`** |
-| **`all_r2_rope_v3`**（再加 `rope v3`） | **`0.85 s`** | `1.03 s/it` | **`5.52 GiB`** | **`25.1 / 26.4 GiB`** | **`0.354`** | **`9.95×`** | **`1.19×` 更快 + `-5.5 GiB`** |
-| **`all_r2_rope_v3_gckpt`**（+ `--gradient_checkpointing`） | **`1.14 s`** | **`1.32 s/it`** | **`5.52 GiB`** | **`7.34 / 8.18 GiB`** | **`0.354`** | **`7.42×`** | 较旧 `bw_rocblas_gckpt`（`1.32 s`）快 **`1.16×`（`-180 ms`）**，峰值 `-76%` |
+| `all_r2_no_rope`（旧推荐，`--moss_triton_fusion all` 静默关闭 `rope`） | `0.85 s` | `1.02 s/it` | `5.52 GiB` | `25.1 / 26.4 GiB` | `0.354` | `9.95×` | `1.19×` 更快 + `-5.5 GiB` |
+| `E_bf16_dit_all_hip_rope_v3`（同口径 BF16 + `--dit_triton_fusion all` + `rope v3`） | `0.86–0.87 s` | `1.06 s/it` | `9.95 GiB` | `30.5 / 34.0 GiB` | `0.353` | `9.78×` | 较旧 BF16（`1.01 s`）快 `-145 ms` |
+| **`B_dit_all_triton_rope`**（`--moss_triton_fusion off --dit_triton_fusion all` + Triton RoPE） | **`0.74 s`** | `1.04 s/it` | `5.52 GiB` | `25.0 / 26.5 GiB` | `0.354` | `11.43×` | 解锁 RoPE 净省 `-110 ms` |
+| **`M1_ctrl_rope_v3`**（**+ HIP `rope v3` 解锁命中 `86×`**） | **`0.72–0.73 s`** | **`1.01 s/it`** | **`5.52 GiB`** | **`25.1 / 26.4 GiB`** | **`0.354`** | **`11.67×`** | 较同口径 BF16 快 **`1.19×` + `-5.4 GiB`** |
+| **`M3_situ_quant`**（**主推：+ `DRAGON_BW_HIP_FUSE_SITU_QUANT=1`**） | **`0.72 s`** | **`1.01 s/it`** | **`5.52 GiB`** | **`25.1 / 26.7 GiB`** | **`0.354`** | **`11.75×`** | 零额外显存全稳 **`0.72 s`** |
+| `M2_cache_wt` / `M4_both_wt_situq`（+ `DRAGON_BW_INT8_CACHE_WT=1`） | **`0.72 s`** | **`1.01 s/it`** | — | `29.5 / 30.9–31.1 GiB` | `0.354` | `11.75×` | 预转置 `W_nk` 微基准省 `-6.7 ms`（`+4.4 GiB`） |
+| **`D_dit_all_hip_rope_v3_gckpt`**（低显存档：`CACHE_WT=0` + `gckpt`） | **`0.95–0.96 s`** | **`1.16 s/it`** | **`5.52 GiB`** | **`7.29 / 8.13 GiB`** | **`0.354`** | **`8.91×`** | **比旧无重算 BF16（`1.01 s`）更快且少 `-76%` 显存** |
 
 ### 4.2 Wave 1–2 多路 Codex HIP 融合迭代（2026-12-31）
 
@@ -86,7 +90,27 @@
 - **真实 42L `train.py` 15 步逐开关二分**：`A_ctrl` `0.94 s` → `B_situ` `0.92 s`（`-20 ms`）、`C_rope` `0.94 s`、`D_lfwd` `0.93 s`（`-10 ms`）、`E_lbwd` `0.91 s`（`-30 ms`）、`F_normq` `0.90 s`（`-40 ms`, `-1.0 GiB`）。
 - **启用环境变量**（全部 opt-in，零影响默认/CUDA 路径）：
   `DRAGON_BW_INT8_BACKEND=rocblas DRAGON_BW_INT8_FUSE_LORA=1 DRAGON_BW_INT8_FUSE_LORA_BWD=1 DRAGON_BW_HIP_LORA_FWD_VARIANT=v4_lds16 DRAGON_BW_HIP_LORA_BWD_VARIANT=v4_lds16 DRAGON_BW_HIP_FUSE_SITU=1 DRAGON_BW_HIP_SITU_VARIANT=v4 DRAGON_BW_HIP_FUSE_ROPE=1 DRAGON_BW_HIP_ROPE_VARIANT=v3 DRAGON_BW_HIP_FUSE_RESIDUAL=1 DRAGON_BW_HIP_FUSE_NORM_QUANT=1 DRAGON_BW_HIP_SHARE_QKV_QUANT=1`。
-- **同口径对比 GA102**：按 `bf16_eager` 等效口径，`MOSS_TRITON_FUSION`（`1.304×`）× `all_r2` INT8（`1.01 / 0.85 = 1.188×`）≈ **`1.55×`**，已逼近 GA102 的 **`1.567×`**（`1.291× × 1.214×`）。
+- **同口径对比 GA102**：按 `bf16_eager` 等效口径，`MOSS_TRITON_FUSION`（`1.304×`）× `M3_situ_quant`（`1.01 / 0.72 = 1.403×`）≈ **`1.83×`**，已显著超过 GA102 的 **`1.567×`**（`1.291× × 1.214×`）。
+
+### 4.3 Wave 3–4 关键突破：解锁 `rope_v3`（`-125 ms`）+ `situ_quant` + `CACHE_WT` + Anima 迁移（2026-12-31）
+
+1. **核心根因发现**：`library/training/model_loading.py:215-225` 的 `resolve_moss_fusion_args` 在 `--moss_triton_fusion all` 时按既有契约（见 `tests/test_dit_triton_fusion_wiring.py:297-314`）将 `dit_triton_fusion` 设为 `"norm,act"`，导致过往所有 MOSS `train.py` 跑次里 `rope_fusion_enabled()` 均为 `False`（整步 Kineto 实锤：`rope_kernel_v3` 命中 **`0`** 次，PyTorch `_fused_rms_norm` `30.21 ms` + `_fused_rms_norm_backward` `29.98 ms` + `CatArrayBatchedCopy` `32.67 ms` + `aten::mul` `30.97 ms` 合计 **`~124 ms/step`**）。
+   - **零侵入正确用法**：传入 **`--moss_triton_fusion off --dit_triton_fusion all`**（配合 `DRAGON_MOSS_HIP_TRITON_FUSION=1 DRAGON_BW_HIP_FUSE_ROPE=1 DRAGON_BW_HIP_ROPE_VARIANT=v3`）。复测 Kineto：`rope_kernel_v3` 命中 **`86`** 次（`15.92 ms`），`_fused_rms_norm` 降至 `0.19 ms`、`cuComputeGradInput` 清零、`CatArrayBatchedCopy` 降至 `0.21 ms`，端到端墙钟 **`850 ms → 724.5 ms`**（`-125 ms/step`）。
+2. **`_int_mm` 反向预转置 `W_nk`（`DRAGON_BW_INT8_CACHE_WT=1`）**：逐投影剖析确认 `0.485 ms` 慢核为 `ffn_down` 反向（非对齐问题，前向 `K=8192` 已达 `650.3 TOPS`），且全 6 投影改用连续 `W_nk [N, K]`（`Ailk`）均显著快于 `Wq.T`（`Alik`）：`M=4370` 净省 **`-6.7 ms/42L`**、`M=8740` 净省 **`-11.7 ms/42L`**（额外 `+4.43 GiB` 显存，低显存 `gckpt` 档建议保持关闭）。
+3. **融合 `SiTU-GLU + rowwise INT8 quant`（`DRAGON_BW_HIP_FUSE_SITU_QUANT=1`）**：新增 `bw_situ_quant_kernels.hip` / `bw_hip_situ_quant.py`（`threads=256, emit_y=True`），真卡逐位精确（`cos_y=1.000000000`、`q_diff=0`、`max_abs_s=0`），`M=4200, K=8192` `0.317 → 0.269 ms`（**`1.177×`, `-2.0 ms/42L`**），MOSS 端到端全稳 `0.72 s/step`（`25.1 / 26.7 GiB`）。
+4. **诚实记录与边界**：
+   - MOSS `--train_batch_size 2` 实测 `2.69 s/step`（`1.345 s/img`, `46.7 / 49.0 GiB`），慢于 `bs=1`（`0.72 s/img`）`1.87×`，常规训练保持 `bs=1`。
+   - `bw-w3-bhsd-vo` 实测 `B=2` **`GO`**（`-6.3 ms/42L`）、`B=1` **`NO-GO`**（HIP 转置 `0.095 ms` 慢于 PyTorch `0.055 ms`），暂不合入主路径（保留于独立工作树 `bw-w3-bhsd-vo`）。
+   - `probe_bw_qkv_lora.py` 显示 Q/K/V `d_down` 融合 `0.098 → 0.045 ms`（`2.188×`, `-2.2 ms/42L`），`stack_sum` 淘汰（`0.918 ms`），审计见 [w3_intmm_lora_audit.md](w3_intmm_lora_audit.md)。
+5. **Anima 28L 真实 `train.py` 端到端迁移实测（`bs=2`, `4200 tok`, `fused_r16=196`）**：审计见 [anima_bw_int8_audit.md](anima_bw_int8_audit.md)。
+   - 单层真卡 `bench_anima_bw_int8.py`：4 档 `M` 全部 `accuracy_passed=True`、`kernel_counts_passed=True`（`cos_y=0.999991`, `cos_dx=0.999987`, `min_lora_g=0.99958`），提速 `1.054×–1.062×`。
+   - 真实 28L `train.py` 30 步（`--dit_triton_fusion norm,act,rope` + `rope v3`）：
+     - 历史 `compiled_nogckpt_bs2`：`0.825 s/step`（`2.43 img/s`）| `32.03 / 34.14 GiB`
+     - `A_bf16_eager_bs2`：`0.78 s/step`（`2.56 img/s`）| `27.7 / 28.2 GiB` | `avr_loss=0.0991`
+     - **`A1_int8_norm_act_rope_wt_bs2`**：**`0.72 s/step`（`2.78 img/s`，较历史编译版 `+14.4%` 且 `-4.2 GiB`）** | `27.8 / 28.1 GiB` | `avr_loss=0.0931`
+     - `D_bf16_eager_bs2_gckpt`：`1.03 s/step` | `6.26 / 6.39 GiB`
+     - **`A2_int8_norm_act_rope_wt_bs2_gckpt`**：**`0.95 s/step`（`1.08×` vs BF16 `gckpt`）** | `6.38 / 6.65 GiB` | `avr_loss=0.0931`
+   - *注*：30 步 `avr_loss`（`0.0931` vs `0.0991`）仍需补 1000 步收敛与双种子出图复核；若使用 T-LoRA 动态掩码须关闭 `DRAGON_BW_INT8_FUSE_LORA`（见审计文档风险项）。
 
 ### 4.1 深度剖析结论：为何仍停在 `~0.93–0.94 s/step`（历史基线）
 

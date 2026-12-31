@@ -301,10 +301,16 @@ def _bw_fwd_2d(
     return y
 
 
-def _bw_bwd_mm(dy_2d, w_packed, w_scale, backend, lib):
+def _bw_bwd_weight(w_packed, backend, w_packed_t):
+    if backend != "rocblas":
+        return w_packed
+    return w_packed_t if w_packed_t is not None else w_packed.T
+
+
+def _bw_bwd_mm(dy_2d, w_packed, w_scale, backend, lib, w_packed_t=None):
     # dX = (dY * w_scale[None, :]) @ W_q. Both epilogues use only the row scale.
     q_dy, s_dy = bw_quantize_rowwise(dy_2d, lib, col_scale=w_scale)
-    w_mat = w_packed.T if backend == "rocblas" else w_packed
+    w_mat = _bw_bwd_weight(w_packed, backend, w_packed_t)
     return torch._int_mm(q_dy, w_mat), s_dy
 
 
@@ -314,6 +320,7 @@ def _bw_bwd_2d(
     w_scale: torch.Tensor,
     backend: str,
     lib: ctypes.CDLL,
+    w_packed_t: torch.Tensor | None = None,
 ) -> torch.Tensor:
     m, n = dy_2d.shape
     k = w_packed.shape[0] if backend == "rocblas" else w_packed.shape[1]
@@ -322,13 +329,11 @@ def _bw_bwd_2d(
         dy_2d = dy_2d.to(torch.bfloat16).contiguous()
 
     if m < 17 or (n & 7) != 0 or (k & 7) != 0:
-        if backend == "rocblas":
-            w_bf = (w_packed.T.to(torch.float32) * w_scale[:, None]).to(torch.bfloat16)
-        else:
-            w_bf = (w_packed.to(torch.float32) * w_scale[:, None]).to(torch.bfloat16)
+        w_mat = _bw_bwd_weight(w_packed, backend, w_packed_t)
+        w_bf = (w_mat.to(torch.float32) * w_scale[:, None]).to(torch.bfloat16)
         return dy_2d @ w_bf
 
-    c_i32, s_dy = _bw_bwd_mm(dy_2d, w_packed, w_scale, backend, lib)
+    c_i32, s_dy = _bw_bwd_mm(dy_2d, w_packed, w_scale, backend, lib, w_packed_t)
     dx = torch.empty((m, k), dtype=torch.bfloat16, device=dy_2d.device)
     rc = lib.bw_epilogue_i32_bf16(
         ctypes.c_void_p(c_i32.data_ptr()),
@@ -342,8 +347,8 @@ def _bw_bwd_2d(
 
 class _BWRowwiseLinearFn(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, w_packed, w_scale, bias, backend, lib):
-        ctx.save_for_backward(w_packed, w_scale)
+    def forward(ctx, x, w_packed, w_scale, bias, backend, lib, w_packed_t=None):
+        ctx.save_for_backward(w_packed, w_scale, w_packed_t)
         ctx.backend = backend
         ctx.lib = lib
         ctx.orig_dtype = x.dtype
@@ -355,10 +360,10 @@ class _BWRowwiseLinearFn(torch.autograd.Function):
     @staticmethod
     @once_differentiable
     def backward(ctx, dy):
-        w_packed, w_scale = ctx.saved_tensors
+        w_packed, w_scale, w_packed_t = ctx.saved_tensors
         dy_2d = dy.reshape(-1, dy.shape[-1])
-        dx = _bw_bwd_2d(dy_2d, w_packed, w_scale, ctx.backend, ctx.lib)
-        return dx.reshape(ctx.orig_shape).to(ctx.orig_dtype), None, None, None, None, None
+        dx = _bw_bwd_2d(dy_2d, w_packed, w_scale, ctx.backend, ctx.lib, w_packed_t)
+        return (dx.reshape(ctx.orig_shape).to(ctx.orig_dtype),) + (None,) * (len(ctx.needs_input_grad) - 1)
 
 
 def bw_rowwise_linear(
@@ -369,6 +374,7 @@ def bw_rowwise_linear(
     *,
     backend: str = "rocblas",
     lib: ctypes.CDLL | None = None,
+    w_packed_t: torch.Tensor | None = None,
 ) -> torch.Tensor:
     if lib is None:
         lib = ensure_bw_hip_loaded(x.device)
@@ -381,9 +387,11 @@ def bw_rowwise_linear(
     if w_packed.device != x.device:
         w_packed = w_packed.to(x.device)
         w_scale = w_scale.to(x.device)
+    if w_packed_t is not None and w_packed_t.device != x.device:
+        w_packed_t = w_packed_t.to(x.device)
     if bias is not None and bias.device != x.device:
         bias = bias.to(x.device)
-    return _BWRowwiseLinearFn.apply(x, w_packed, w_scale, bias, backend, lib)
+    return _BWRowwiseLinearFn.apply(x, w_packed, w_scale, bias, backend, lib, w_packed_t)
 
 
 def make_bw_rowwise_forward(
@@ -396,15 +404,21 @@ def make_bw_rowwise_forward(
     freed = int(layer.weight.numel() * layer.weight.element_size())
     w_packed, w_scale = bw_pack_weight_rowwise(layer.weight, backend=backend, pack_device=pack_device)
     packed = int(w_packed.numel() * w_packed.element_size() + w_scale.numel() * w_scale.element_size())
+    # rocBLAS uses [K, N] for forward and optionally a contiguous [N, K] for dX.
+    w_packed_t = None
+    if backend == "rocblas" and os.environ.get("DRAGON_BW_INT8_CACHE_WT", "0") == "1":
+        w_packed_t = w_packed.T.contiguous()
+        packed += w_packed_t.numel() * w_packed_t.element_size()
     # Store FP32 scale bits as int32 so model.to(bf16/fp16) never truncates scale precision or size.
     layer.register_buffer("_bw_i8_weight", w_packed, persistent=False)
+    layer.register_buffer("_bw_i8_weight_t", w_packed_t, persistent=False)
     layer.register_buffer("_bw_i8_scale_bits", w_scale.view(torch.int32), persistent=False)
     layer._bw_i8_backend = backend
 
     def forward(inputs: torch.Tensor) -> torch.Tensor:
         return bw_rowwise_linear(
             inputs, layer._bw_i8_weight, layer._bw_i8_scale_bits, layer.bias,
-            backend=backend, lib=lib,
+            backend=backend, lib=lib, w_packed_t=layer._bw_i8_weight_t,
         )
 
     return forward, freed, packed
@@ -438,7 +452,7 @@ class _BWRowwiseLoRA16Fn(torch.autograd.Function):
     """Fuse base BW_I8 epilogue + LoRA(r=16) up + scale + add in one kernel."""
 
     @staticmethod
-    def forward(ctx, x, w_packed, w_scale, bias, down_w, up_w, lora_scale, backend, lib):
+    def forward(ctx, x, w_packed, w_scale, bias, down_w, up_w, lora_scale, backend, lib, w_packed_t=None):
         x_2d = x.reshape(-1, x.shape[-1])
         if x_2d.dtype != torch.bfloat16 or not x_2d.is_contiguous():
             x_2d = x_2d.to(torch.bfloat16).contiguous()
@@ -447,7 +461,7 @@ class _BWRowwiseLoRA16Fn(torch.autograd.Function):
         lx = F.linear(x_2d, dw)  # [M, 16]
         m, k = x_2d.shape
         n = w_packed.shape[1] if backend == "rocblas" else w_packed.shape[0]
-        ctx.save_for_backward(w_packed, w_scale, x_2d, lx, dw, uw)
+        ctx.save_for_backward(w_packed, w_scale, x_2d, lx, dw, uw, w_packed_t)
         ctx.lora_scale = float(lora_scale)
         ctx.backend = backend
         ctx.lib = lib
@@ -490,7 +504,7 @@ class _BWRowwiseLoRA16Fn(torch.autograd.Function):
     @staticmethod
     @once_differentiable
     def backward(ctx, dy):
-        w_packed, w_scale, x_2d, lx, dw, uw = ctx.saved_tensors
+        w_packed, w_scale, x_2d, lx, dw, uw, w_packed_t = ctx.saved_tensors
         ls = ctx.lora_scale
         dy_2d = dy.reshape(-1, dy.shape[-1])
         if dy_2d.dtype != torch.bfloat16 or not dy_2d.is_contiguous():
@@ -508,18 +522,18 @@ class _BWRowwiseLoRA16Fn(torch.autograd.Function):
                 variant = os.environ.get("DRAGON_BW_HIP_LORA_BWD_VARIANT", "v3_lds8")
                 epilogue = _bw_lora16_epilogue(dy.device, variant, backward=True)
             if epilogue is not None:
-                c_i32, s_dy = _bw_bwd_mm(dy_2d, w_packed, w_scale, ctx.backend, ctx.lib)
+                c_i32, s_dy = _bw_bwd_mm(dy_2d, w_packed, w_scale, ctx.backend, ctx.lib, w_packed_t)
                 dx = epilogue(c_i32, s_dy, d_lx, dw)
             else:
-                dx_base = _bw_bwd_2d(dy_2d, w_packed, w_scale, ctx.backend, ctx.lib)
+                dx_base = _bw_bwd_2d(dy_2d, w_packed, w_scale, ctx.backend, ctx.lib, w_packed_t)
                 dx = dx_base + d_lx @ dw
             dx = dx.reshape(ctx.orig_shape).to(ctx.orig_dtype)
         return (
             dx, None, None, None,
             d_down.to(ctx.down_dtype) if d_down is not None else None,
             d_up.to(ctx.up_dtype) if d_up is not None else None,
-            None, None, None,
-        )
+            None, None, None, None,
+        )[:len(ctx.needs_input_grad)]
 
 
 def _is_fusable_lora16(lora: nn.Module) -> bool:
@@ -600,11 +614,14 @@ def apply_bw_rowwise_to_training_model(
                         if wp.device != inputs.device:
                             wp = wp.to(inputs.device)
                             ws = ws.to(inputs.device)
+                        wp_t = _layer._bw_i8_weight_t
+                        if wp_t is not None and wp_t.device != inputs.device:
+                            wp_t = wp_t.to(inputs.device)
                         ls = float(_lora.multiplier) * float(_lora.scale)
                         return _BWRowwiseLoRA16Fn.apply(
                             inputs, wp, ws, bias,
                             _lora.lora_down.weight, _lora.lora_up.weight,
-                            ls, _backend, _lib,
+                            ls, _backend, _lib, wp_t,
                         )
                     return _fused_forward
                 layer.forward = _make_fused_fwd(layer, loras[0], lib, backend, forward)

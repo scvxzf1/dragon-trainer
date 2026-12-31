@@ -3,6 +3,7 @@
 # daf706d2e1c7a6369c17b6d1658671aee6db1ebe (Apache-2.0).
 """Official MOSS normalization, SiTU, RoPE, and transformer blocks."""
 import os
+import warnings
 from contextlib import nullcontext
 
 import torch
@@ -448,13 +449,41 @@ class _Block(nn.Module):
             else:
                 x, y = self._ffn_input(x, attn_out, gate_a, scale_f, shift_f, dtype, use_norm)
                 combined = up_gate(y)
-            if situ_fusion_enabled():
+            down = self.proj['ffn_down']
+            use_situ = situ_fusion_enabled()
+            quant = None
+            if (
+                use_situ and x.is_cuda and os.environ.get("DRAGON_BW_HIP_FUSE_SITU_QUANT", "0") == "1"
+                and is_rocm_backend() and hasattr(down, "_bw_i8_backend")
+                and combined.is_cuda and combined.dtype == torch.bfloat16
+                and combined.is_contiguous() and not combined.is_neg()
+                and not combined.is_inference() and not torch.is_inference_mode_enabled()
+                # _bw_fwd_2d consumes rowwise codes only for M >= 17 and aligned K, N.
+                and combined.ndim in (2, 3) and combined.shape[-1] > 0
+                and combined.shape[-1] % 16 == 0 and down.out_features % 8 == 0
+                and combined.numel() // combined.shape[-1] >= 17
+            ):
+                try:
+                    from library.ops.bw_hip_situ_quant import bw_fused_situ_glu_quant
+                    from library.quantization._jetfire_hip_ops import shared_bw_prequant
+
+                    quant = bw_fused_situ_glu_quant(combined)
+                except (ImportError, OSError, RuntimeError, ValueError, AttributeError) as exc:
+                    warnings.warn(f"BW SiTU quant unavailable, using fused SiTU-GLU: {exc}", RuntimeWarning)
+            if quant is not None:
+                ffn_in, q_y, s_y = quant
+            elif use_situ:
                 ffn_in = fused_situ_glu(combined)
             else:
                 hidden, gate = combined.chunk(2, -1)
                 ffn_in = _situ(hidden, gate)
             del combined
-            ffn_out = self.proj['ffn_down'](ffn_in)
+            if quant is not None:
+                with shared_bw_prequant(ffn_in, q_y, s_y):
+                    ffn_out = down(ffn_in)
+                del quant, q_y, s_y
+            else:
+                ffn_out = down(ffn_in)
         return _residual(x, ffn_out, gate_f, use_norm)
 
     def _forward_packed(self, x, rope, modulation, spans, tables=None, sample_ids=None):
