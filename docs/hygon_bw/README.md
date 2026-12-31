@@ -56,7 +56,7 @@
 | [native_int8_gfx936.md](native_int8_gfx936.md) | `gfx936` 硅片屋顶线、手写 `v_mmac` V1→V8（`312.1 TOPS`）、Wave 1–4 融合核与端到端实测（**MOSS 42L `0.72 s/step` / `gckpt 0.95 s`、`11.75×` vs `jf_triton`**；**Anima 28L `bs=2 0.72 s/step` / `2.78 img/s`**） |
 | [fa2_bwd_gfx936.md](fa2_bwd_gfx936.md) | 手写原生 `v_mmac_bf16` FA2 反向 V1→V15 实测（`dV+dK 3.972 ms` 反超原厂 `4.082 ms`，`dv_mi3_lds` 达 `351.6 TF/s`）、LDS 并发门槛与暂不合入结论 |
 | [anima_bw_int8_audit.md](anima_bw_int8_audit.md) | Anima 28L 在海光 BW 上的 `rocBLAS INT8 + LoRA16 v4_lds16 + rope v3` 静态审计、边界风险与真卡入口 |
-| [anima_bw_opt_wave2_plan.md](anima_bw_opt_wave2_plan.md) | Anima 28L 非 FA2 优化 Wave 2 静态审计（`CatArrayBatchedCopy ×56`、文本共享量化、碎片与最小接线草案） |
+| [anima_bw_opt_wave2_plan.md](anima_bw_opt_wave2_plan.md) | Anima 28L 非 FA2 优化 Wave 2/2.5 审计与真卡实测收口（`chunk+squeeze` 清零 `CatArrayBatchedCopy`、混合 `GELU/LN`、`bs=2 0.718–0.719 s`） |
 | [w3_intmm_lora_audit.md](w3_intmm_lora_audit.md) | MOSS 单层 `_int_mm` Tensile tile、Q/K/V `lora_down` 融合与残留 `add/mm` 调用点审计 |
 | [moss_full_ft_static_audit.md](moss_full_ft_static_audit.md) | MOSS 全量微调前置审计、BF16 舍入 CPU 探针、算子兼容矩阵与初始方案 |
 | [moss_full_ft_validation.md](moss_full_ft_validation.md) | MOSS 5.08B 全量微调单卡 25 步冒烟、冷启推理与 `A0..A8` 消融（`A8` 吞吐最高，`A7` 微步最快） |

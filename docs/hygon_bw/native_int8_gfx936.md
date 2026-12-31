@@ -111,6 +111,10 @@
      - `D_bf16_eager_bs2_gckpt`：`1.03 s/step` | `6.26 / 6.39 GiB`
      - **`A2_int8_norm_act_rope_wt_bs2_gckpt`**：**`0.95 s/step`（`1.08×` vs BF16 `gckpt`）** | `6.38 / 6.65 GiB` | `avr_loss=0.0931`
    - *注*：30 步 `avr_loss`（`0.0931` vs `0.0991`）仍需补 1000 步收敛与双种子出图复核；若使用 T-LoRA 动态掩码须关闭 `DRAGON_BW_INT8_FUSE_LORA`（见审计文档风险项）。
+6. **Anima 28L Wave 2 / 2.5 非 FA2 收口（`0de952c6`）**：详见 [anima_bw_opt_wave2_plan.md §5](anima_bw_opt_wave2_plan.md#5-真卡实测收口wave-2--wave-25gfx936--dtk-2604)。
+   - `unbind(-3) → chunk(N, -3) + squeeze(-3)` 清零 `CatArrayBatchedCopy_contig`（`56 → 0` 次/步，真实 Block `bwd −167.6 µs/层 ≈ −4.69 ms/28L`）。
+   - 新增 opt-in `GELU+quant` 混合路径（`DRAGON_BW_ANIMA_GELU_QUANT=1`，逐位精确，ATen 反向）与居中 `LayerNorm+quant` 混合路径（`DRAGON_BW_ANIMA_LN_QUANT=1`，`M≤4224 && frozen` 走 HIP bwd，其余走 Triton `_norm_mod_bwd_dx`）。
+   - 真实 28L `train.py`（`bs=2`, `kayou_42`）：`A0_ctrl 0.729 s` → `W25_chunk_only 0.719 s` / `W25_ln_q 0.718 s` / `W25_gelu_ln_q 0.719 s`（`27.7 / 34.5 GiB`，同窗 loss 完全一致）。
 
 ### 4.1 深度剖析结论：为何仍停在 `~0.93–0.94 s/step`（历史基线）
 
