@@ -11,6 +11,7 @@ Compatibility facade. Submodules live under ``library/training/compat/``:
 from __future__ import annotations
 
 import logging
+import os
 from pathlib import Path as Path
 from typing import Any, Mapping
 
@@ -93,6 +94,27 @@ from library.training.compat.family_contracts import (
 from library.training.compat.qwen_contract import _check_qwen_image_2_1_contract
 
 logger = logging.getLogger(__name__)
+
+
+def _fusion_warning_modes(dit_mode: str, moss_mode: str, *, is_moss: bool) -> tuple[str, bool]:
+    """Mirror resolve_moss_fusion_args without reading or mutating pinned runtime modes."""
+    try:
+        if is_moss and moss_mode == "off" and (moss_env := os.getenv("MOSS_TRITON_FUSION")):
+            from library.models.moss_image.triton_ops import normalize_moss_triton_fusion
+
+            moss_mode = normalize_moss_triton_fusion(moss_env)
+        if is_moss and moss_mode != "off":
+            # Only explicit DiT requests reach the override, including auto/all.
+            return dit_mode, True
+        if dit_mode == "off" and (dit_env := os.getenv("DRAGON_DIT_TRITON_FUSION")):
+            from library.ops.fusion_config import normalize_dit_triton_fusion
+
+            dit_mode = normalize_dit_triton_fusion(dit_env)
+    except ValueError:
+        # Invalid environment values are diagnosed by the loader or FP8 checks.
+        return "off", False
+    return dit_mode, False
+
 
 def check_training_compat(  # guard-ok: preserve established validation ordering; this task adds focused checks only.
     config: Mapping[str, Any] | object,
@@ -184,6 +206,11 @@ def check_training_compat(  # guard-ok: preserve established validation ordering
     blocks_to_swap = _int_value(_get(config, "blocks_to_swap"), 0)
     if _bool_value(_get(config, "auto_block_swap"), False):
         blocks_to_swap = 1  # Check enabled-swap contracts before calibration.
+    block_swap_transfer_dtype = (
+        str(_get(config, "block_swap_transfer_dtype", "bf16") or "bf16").strip().lower()
+    )
+    if block_swap_transfer_dtype == "bfloat16":
+        block_swap_transfer_dtype = "bf16"
     torch_compile = _bool_value(_get(config, "torch_compile"), False)
     use_lokr = _bool_value(_get(config, "use_lokr"), False)
     network_module = str(_get(config, "network_module", "") or "")
@@ -245,10 +272,7 @@ def check_training_compat(  # guard-ok: preserve established validation ordering
     raw_dit_fusion = _get(config, "dit_triton_fusion", "off")
     dit_fusion = "off"
     if raw_dit_fusion != "off":
-        from library.ops.fusion_config import (
-            dit_triton_fusion_includes_pack,
-            normalize_dit_triton_fusion,
-        )
+        from library.ops.fusion_config import normalize_dit_triton_fusion
 
         try:
             dit_fusion = normalize_dit_triton_fusion(raw_dit_fusion)
@@ -299,19 +323,24 @@ def check_training_compat(  # guard-ok: preserve established validation ordering
         pipeline_parallel_error = exc
     compile_dynamic_seq = _bool_value(_get(config, "compile_dynamic_seq"), False)
     compile_seq_bands = _bool_value(_get(config, "compile_seq_bands"), False)
-    if dit_fusion != "off":
+    shared_fusion, moss_override = _fusion_warning_modes(
+        dit_fusion, moss_fusion, is_moss=family_spec.name == "moss_image",
+    )
+    if shared_fusion != "off":
+        from library.ops.fusion_config import dit_triton_fusion_includes_pack
+
         if torch_compile:
             out.warning(
                 "dit_triton_fusion_compile_bypass", "dit_triton_fusion",
                 "torch_compile takes precedence and bypasses eager Triton fusion on compiled blocks.",
             )
+        pack_requested = dit_triton_fusion_includes_pack(shared_fusion)
+        pack_enabled = pack_requested and not (moss_override or pipeline_parallel)
         qwen_pack_swap_supported = (
-            qwen_image_2_1_family
-            and base_compute == "bf16"
-            and str(_get(config, "block_swap_transfer_dtype", "bf16") or "bf16").lower() == "bf16"
+            qwen_image_2_1_family and base_compute == "bf16" and block_swap_transfer_dtype == "bf16"
         )
         if (
-            dit_triton_fusion_includes_pack(dit_fusion)
+            pack_enabled
             and (blocks_to_swap > 0 or _bool_value(_get(config, "auto_block_swap"), False))
             and not qwen_pack_swap_supported
         ):
@@ -319,12 +348,11 @@ def check_training_compat(  # guard-ok: preserve established validation ordering
                 "dit_triton_fusion_pack_block_swap", "dit_triton_fusion",
                 "Projection packing (pack) is skipped or incompatible with block swap; use dit_triton_fusion=auto.",
             )
-        moss_override = family_spec.name == "moss_image" and moss_fusion != "off"
         # Anima's GELU has no DiT act counterpart. RoPE and projection packing
         # never compete with an INT8 nonlinear producer.
-        subsets = dit_fusion.split(",")
+        subsets = shared_fusion.split(",")
         nonlinear_overlap = (
-            dit_fusion in {"auto", "all"} or "norm" in subsets
+            shared_fusion in {"auto", "all"} or "norm" in subsets
             or (family_spec.name != "anima" and "act" in subsets)
         )
         if (
@@ -336,10 +364,11 @@ def check_training_compat(  # guard-ok: preserve established validation ordering
                 "Jetfire takes precedence for overlapping norm or activation inputs to INT8 projections. "
                 "DiT can still fuse supported residual gates and Q/K rotation.",
             )
-        if moss_override:
+        if moss_override and (nonlinear_overlap or pack_requested):
             out.warning(
                 "dit_triton_fusion_moss_overlap", "moss_triton_fusion",
-                "moss_triton_fusion controls norm/act and excludes pack on MOSS (explicit rope in dit_triton_fusion is preserved); set moss_triton_fusion=off to use the full shared setting.",
+                "MOSS fusion controls norm/act and excludes pack, preserving explicit RoPE. "
+                "Disable both moss_triton_fusion and MOSS_TRITON_FUSION to use the full shared setting.",
             )
         if pipeline_parallel:
             out.warning(
@@ -635,11 +664,6 @@ def check_training_compat(  # guard-ok: preserve established validation ordering
             "in-graph; blocks_to_swap remains independent.",
         )
 
-    block_swap_transfer_dtype = (
-        str(_get(config, "block_swap_transfer_dtype", "bf16") or "bf16").strip().lower()
-    )
-    if block_swap_transfer_dtype == "bfloat16":
-        block_swap_transfer_dtype = "bf16"
     raw_restore_mode = str(_get(config, "block_swap_restore_mode", "slab") or "slab").strip().lower()
     block_swap_restore_mode = "foreach" if raw_restore_mode in {"default", "loop"} else raw_restore_mode
     adaptive_precision = str(_get(config, "adaptive_precision", "off") or "off").strip().lower()

@@ -46,6 +46,10 @@ STATIC_COMPAT_MESSAGES_ZH: dict[str, str] = {
     "invalid_jetfire_fused_nonlinear": (
         "jetfire_fused_nonlinear 仅支持布尔值（true / false）。"
     ),
+    "jetfire_fused_nonlinear_triton": (
+        "SM80 以下显卡没有 Jetfire 原生 CUDA BF16 融合非线性核，运行时会自动使用 Triton 融合核，"
+        "可继续训练。如需对比纯 INT8 基线，可关闭 jetfire_fused_nonlinear。"
+    ),
     "invalid_jetfire_dx_transpose_cache": (
         "jetfire_dx_transpose_cache 仅支持布尔值（true / false），默认开启。"
     ),
@@ -157,7 +161,7 @@ STATIC_COMPAT_MESSAGES_ZH: dict[str, str] = {
         "直接报错，compat_unverified_policy 任何档位都不会放行。"
     ),
     "qwen_image_2_1_base_compute": (
-        "Qwen Image 2.1 的底模计算仅支持 bf16 和实验性 w8a8_jetfire，不支持运行期 NF4 或 ConvRot。"
+        "Qwen Image 2.1 的底模计算支持 bf16、w8a8_jetfire、w8a8_fp8 和 w8a8_mxfp8，不支持运行期 NF4 或 ConvRot。"
         "预量化 mixed-NF4 权重必须使用 base_compute=bf16。"
     ),
     "qwen_image_2_1_mixed_nf4_base_compute": (
@@ -271,7 +275,7 @@ STATIC_COMPAT_MESSAGES_ZH: dict[str, str] = {
         "Z-Image 默认要求 mixed_precision=bf16；自适应 FP16/FP32 或纯 FP32 路径需配合 torch/sdpa 注意力。"
     ),
     "z_image_base_compute": (
-        "Z-Image 的底模计算仅支持 bf16 和实验性 w8a8_jetfire，不支持运行期 NF4 或 ConvRot。"
+        "Z-Image 的底模计算支持 bf16、w8a8_jetfire、w8a8_fp8 和 w8a8_mxfp8，不支持运行期 NF4 或 ConvRot。"
         "预量化 mixed-NF4 权重必须使用 base_compute=bf16。"
     ),
     "z_image_mixed_nf4_base_compute": (
@@ -308,7 +312,7 @@ STATIC_COMPAT_MESSAGES_ZH: dict[str, str] = {
         "以便为每种标签组合预编码文本缓存。"
     ),
     "moss_image_base_compute": (
-        "MOSS-Image 的底模计算仅支持 bf16 和实验性 w8a8_jetfire，不支持 DiT NF4 或 ConvRot。"
+        "MOSS-Image 的底模计算支持 bf16、w8a8_jetfire、w8a8_fp8 和 w8a8_mxfp8，不支持运行期 DiT NF4 或 ConvRot。"
         "文本编码器量化由 moss_te_quantization 单独控制。"
     ),
     "moss_image_int8_experimental": (
@@ -328,7 +332,8 @@ STATIC_COMPAT_MESSAGES_ZH: dict[str, str] = {
         "INT8 投影前重叠的归一化或激活由 Jetfire 优先融合。DiT 仍可融合支持的残差门控和 Q/K 旋转。"
     ),
     "dit_triton_fusion_moss_overlap": (
-        "MOSS 上 moss_triton_fusion 接管 norm/act 并排除 pack（显式指定的 dit_triton_fusion rope 会保留）；如需完整使用共享设置，请关闭 moss_triton_fusion。"
+        "MOSS 专属融合接管 norm/act 并排除 pack，保留显式指定的 rope（含 auto、all）。"
+        "如需完整使用 dit_triton_fusion，请同时关闭 moss_triton_fusion 和环境变量 MOSS_TRITON_FUSION。"
     ),
     "dit_triton_fusion_pipeline_parallel": (
         "分布式或流水线并行运行时会禁用 Eager Triton 融合。"
@@ -340,7 +345,7 @@ STATIC_COMPAT_MESSAGES_ZH: dict[str, str] = {
         "moss_triton_fusion 仅支持 model_family=moss_image（MOSS-Image 模型族）。"
     ),
     "invalid_moss_compute_profile": (
-        "moss_compute_profile 仅支持 jetfire_fused_sr、jetfire_pure、bf16 或 custom。"
+        "moss_compute_profile 仅支持 jetfire_fused_sr、qtip_4b_jetfire、jetfire_pure、bf16 或 custom。"
     ),
     "moss_compute_profile_family": (
         "moss_compute_profile 仅支持 model_family=moss_image（MOSS-Image 模型族）。"

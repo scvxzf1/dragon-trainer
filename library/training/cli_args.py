@@ -54,7 +54,9 @@ def add_dit_triton_fusion_argument(parser: argparse.ArgumentParser):
     parser.add_argument(
         "--dit_triton_fusion", type=str, action=_DitTritonFusionAction, default="off",
         help="Eager DiT Triton fusion: off (default; respects DRAGON_DIT_TRITON_FUSION), "
-        "auto (without packing), all, or a comma-separated subset of norm,act,rope,pack.",
+        "auto (without packing), all, or a comma-separated subset of norm,act,rope,pack. "
+        "During MOSS training, active MOSS fusion preserves explicit rope (including auto/all) "
+        "and excludes pack.",
     )
 
 
@@ -94,7 +96,9 @@ def add_sd_models_arguments(parser: argparse.ArgumentParser):
     parser.add_argument(
         "--moss_triton_fusion", type=str, choices=("off", "all", "situ", "norm"), default="off",
         help="MOSS-Image Triton elementwise kernel fusion: off (default; still respects MOSS_TRITON_FUSION env var), "
-        "all (SiTU-GLU + RMSNorm/AdaLN), situ, or norm.",
+        "all (SiTU-GLU + RMSNorm/AdaLN), situ, or norm. When active, controls norm/act, "
+        "drops pack and keeps rope explicitly requested via --dit_triton_fusion (including auto/all). "
+        "DRAGON_DIT_TRITON_FUSION alone cannot add rope in this case.",
     )
     parser.add_argument(
         "--moss_compute_profile",
@@ -1567,8 +1571,11 @@ def add_dit_training_arguments(parser: argparse.ArgumentParser):
             "intermediates; split_attention caches fused self-attention SDPA in "
             "resident eager Anima blocks (attn_mode=torch or mem_efficient, "
             "gradient_checkpointing=false); "
-            "retain_attention keeps attention outputs on MOSS with --qtip_jetfire "
-            "(gradient_checkpointing=false, blocks_to_swap=0); "
+            "retain_attention saves MOSS attention outputs and FP32 LSE for backward "
+            "with BF16, Jetfire or QTIP + Jetfire (gradient_checkpointing=false, "
+            "blocks_to_swap=0, auto_block_swap=false, no pipeline parallelism). "
+            "MOSS supports attn_mode=torch, sdpa, mem_efficient or flash (BF16). "
+            "Use mem_efficient for SM75 FP16 retained attention. "
             "mlp_only checkpoints each block's full MLP branch; mlp_layer1_only "
             "checkpoints only MLP layer1+GELU; peak_blocks_* applies only to "
             "--selective_checkpoint_blocks."

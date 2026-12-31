@@ -45,7 +45,7 @@ WebUI 通用 `image-test` 与训练预览是不同入口。前后端基于 `/api
 - 编辑采样样张使用现有提示词文件的单行 JSON 记录。多参考图通过有序数组 `reference_images` 指定，
   最多 4 张；顺序会保留。旧字段 `reference_image`（单一路径）继续兼容，但同一条记录不能同时填写
   `reference_image` 和 `reference_images`。例如：
-  `{"prompt":"给照片上色","sample_task":"edit","reference_images":["/data/ref-a.png","/data/ref-b.png"],"width":512,"height":512,"seed":42,"sample_steps":28,"guidance_scale":1}`。
+  `{"prompt":"给照片上色","sample_task":"edit","reference_images":["data/ref-a.png","data/ref-b.png"],"width":512,"height":512,"seed":42,"sample_steps":28,"guidance_scale":1}`。
   缩放到样张目标尺寸后，数组中参考图的总像素数最多为 4 Mi；超过会在启动预检查时拒绝。旧的纯文本提示词行继续有效；路径导入会复制到配置根的 `sample-references/`，不会改动数据集目录。
 - 采样多参考图只影响训练过程中的编辑预览，不改变编辑训练数据集的配对契约：目标图仍与其训练参考图一对一配对。
 
@@ -71,6 +71,14 @@ WebUI 预检查、CLI 启动和 `bootstrap` 共用同一份判定。2026-11 起�
 - 逐条依据见[审计](../findings/compat_unverified_audit_20261109.md)与
   [策略文档](../findings/compat_unverified_policy_20261109.md)（含 strict 差异账与已知后续）。
 
+### MOSS-Image 的融合与注意力
+
+在 WebUI 中可同时选择 `dit_triton_fusion=rope` 和 `moss_triton_fusion=all`、`norm` 或 `situ`。专属选项为 `off` 时，训练进程再读 `MOSS_TRITON_FUSION`。若仍关闭，则使用共享配置及其环境回退 `DRAGON_DIT_TRITON_FUSION`。
+
+专属融合生效时接管 `norm/act`、排除 `pack`，保留共享配置显式请求的 `rope`（含 `auto`、`all` 或带 `rope` 的列表）。仅从共享环境变量启用的 RoPE 不会保留。只选 `rope` 时无需处理重叠警告。请求被接管或排除的子项时，预检提示 `dit_triton_fusion_moss_overlap`。已排除的 `pack` 不会触发 `dit_triton_fusion_pack_block_swap`。
+
+MOSS 支持 `torch`、`sdpa`、`mem_efficient` 和 `flash`（限 BF16）。普通 BF16、Jetfire 和 QTIP + Jetfire 训练都可选择 `selective_checkpoint=retain_attention`，保留注意力输出和 FP32 LSE。此时关闭完整梯度重算、激活卸载、换块（含自动换块）和 PP，留空重算块编号。SM75 FP16 请选择 `attn_mode=mem_efficient`。
+
 ### Jetfire 实验组合
 
 训练默认使用 `base_compute="bf16"`。五族普通训练均可显式选择 Block INT8（Jetfire）。Linux 上的 SM75 和 SM80+ 优先使用原生 CUDA，扩展无法加载时回退 Triton。Jetfire 换块使用 `block_swap_transfer_dtype=bf16` 原样搬运打包载荷。`int8` 与 Jetfire 互斥，启用换块时也拒绝 `fp8_e4m3`；这些硬错误不能由 `--compat_unverified_policy` 放行。
@@ -86,13 +94,25 @@ WebUI 预检查、CLI 启动和 `bootstrap` 共用同一份判定。2026-11 起�
 
 **BF16 反向**要求所有选中的 GPU 均为 SM80 或更高架构。SM75 会将默认混合精度从 `bf16` 改写为 `fp16`，此时选择 `forward_int8_backward_bf16` 仍会触发硬错误 `jetfire_bf16_backward_requires_sm80`。SM75 请使用 `bidirectional_int8`。SM86 保留原生 `bf16`，支持 `S12` 滑窗和深 K 尾波分片。
 
+SM80 以下启用 `jetfire_fused_nonlinear` 会收到非阻断提示 `jetfire_fused_nonlinear_triton`。运行时使用 Triton 融合非线性核，可继续训练。
+
 **双向 INT8** 默认缓存 `dX` 所需的权重转置（`jetfire_dx_transpose_cache=true`）。容量上限 `jetfire_dx_transpose_cache_max_mib=384`（MiB），设为 `0` 可禁用。`--jetfire_stochastic_rounding` 默认关闭，CLI、TOML 和 WebUI 均可配置。
 
 启用编译仍会触发 `jetfire_torch_compile` 通用警告。Anima 已通过 GA102 常驻编译短训，其他族的编译门禁与验收范围见[多模型支持现状](../multi_model_support.md)。参数与分派条件见 [Jetfire M2.3](../experimental/jetfire-triton-m23.md)，实测对照见[双架构总报告](../findings/jetfire_dual_arch_sm75_sm86_campaign_20261231.md)。
 
+#### SM75 环境变量
+
+这些变量由训练进程读取。排查性能时可逐项关闭并保留其余训练配置，详细条件见[多模型支持现状](../multi_model_support.md#sm75-运行时开关)。
+
+| 默认值 | 关闭与回退 |
+| --- | --- |
+| `DRAGON_SM75_FA2_BWD=1` | MOSS 的 `mem_efficient` + `retain_attention` 在 SM75 FP16、非因果、头维 128 时尝试专用 FA2 反向。设 `0`、输入不匹配或扩展构建/加载失败时回退 PyTorch efficient SDPA 反向。不会切换前向后端。 |
+| `JETFIRE_SM75_FUSED_LORA=1` | SM75 FP16 eager 允许 U3 融合 LoRA 上投影。设 `0`，或编译、数据格式、对齐、秩等条件不满足时，分别计算底模投影和 LoRA 增量。 |
+| `JETFIRE_SM75_FUSED_LORA_MAX_K=8192` | 仅输入维度 `K <= 8192` 可进入默认 U3 路径。设 `4096` 可缩小范围，设 `0` 对全部正 K 关闭。超限或非整数值回退分离计算，不关闭 LoRA。 |
+
 ### QTIP 1MAD 离线预量化导入
 
-离线预量化 QTIP 1MAD `.safetensors` 权重（由 `python tasks.py convert-qtip` 导出，支持单文件及 `z_image`/`moss_image` Diffusers `transformer/` 源目录）不设独立 WebUI 切换开关：直接在 `pretrained_model_name_or_path` 填写导出后的 `.safetensors` 路径，并保持 `base_compute="bf16"`，由加载器按 header manifest 自动识别（`inference.py` 独立推理四族亦已通过 `qtip_inference.py` 自动识别接入，要求 `runtime_dtype="bf16"`、`compile=false`、`blocks_to_swap=0`）。CLI 启动与 WebUI 预检共用 `check_training_compat()`：跨族错配、未开放模型族、损坏或篡改的 QTIP header（`qtip_invalid_checkpoint`）以及运行合同冲突（须 `mixed_precision="bf16"`、`torch_compile=false`、full checkpoint 与 plain LoRA；支持 `blocks_to_swap > 0` 但须 `block_swap_transfer_dtype="bf16"`，拒绝 `int8`/`fp8_e4m3`；`qwen_image_2_1` 另禁融合/分段/KV 预览）在全部 `--compat_unverified_policy` 档位下均为硬错误。当前 `krea2_raw`（400 步质量对照 + `blocks_to_swap=12` 冒烟 + 独立推理真机验收）与 `moss_image`、`z_image`、`qwen_image_2_1`（三族全尺寸权重离线转制与 10 步 `train.py` 真机冒烟）均已在 GA102 实证通过；`anima` 维持拦截。
+离线预量化 QTIP 1MAD `.safetensors` 权重（由 `python tasks.py convert-qtip` 导出，支持单文件及 `z_image`/`moss_image` Diffusers `transformer/` 源目录）不设独立 WebUI 切换开关：直接在 `pretrained_model_name_or_path` 填写导出后的 `.safetensors` 路径，并保持 `base_compute="bf16"`，由加载器按 header manifest 自动识别（`inference.py` 独立推理四族亦已通过 `qtip_inference.py` 自动识别接入，要求 `runtime_dtype="bf16"`、`compile=false`、`blocks_to_swap=0`）。CLI 启动与 WebUI 预检共用 `check_training_compat()`：跨族错配、未开放模型族、损坏或篡改的 QTIP header（`qtip_invalid_checkpoint`）以及运行合同冲突（须 `mixed_precision="bf16"`、`torch_compile=false` 与 plain LoRA，通常使用 full checkpoint，MOSS 的 `qtip_4b_jetfire` 档位改用无换块的 `retain_attention`；完整重算支持 `blocks_to_swap > 0` 但须 `block_swap_transfer_dtype="bf16"`，拒绝 `int8`/`fp8_e4m3`；`qwen_image_2_1` 另禁融合/分段/KV 预览）在全部 `--compat_unverified_policy` 档位下均为硬错误。当前 `krea2_raw`（400 步质量对照 + `blocks_to_swap=12` 冒烟 + 独立推理真机验收）与 `moss_image`、`z_image`、`qwen_image_2_1`（三族全尺寸权重离线转制与 10 步 `train.py` 真机冒烟）均已在 GA102 实证通过；`anima` 维持拦截。
 
 ## 实现入口
 

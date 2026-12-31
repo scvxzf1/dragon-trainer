@@ -1,8 +1,16 @@
-# Jetfire 双架构（TU102 SM75 + GA102 SM86）七轮迭代总报告
+# Jetfire 双架构（TU102 SM75 + GA102 SM86）迭代总报告（至 W18）
 
-状态：双卡真机验收完成（主干集成 `95004433`，未合入脏 `dev`）
+状态：W18 已集成（`5fcd4e6f`），生产配置核对至 `0c8703dd`。历史各轮保留原测量条件和结果。
 
-## 1. 结论摘要
+## 当前生产摘要（2026-12-31，W18）
+
+- **生产配置** [代码事实] 在 `0c8703dd`，`library/quantization/csrc/jetfire_cuda_host.cpp` 的 `kSmemSm75=32768`（32 KiB），U3 与此常量一致。`library/quantization/jetfire_fused_wiring.py` 默认 `JETFIRE_SM75_FUSED_LORA_MAX_K=8192`（`MAX_K=8192`）。MOSS 的 SM75 FP16 FA2 反向核采用 `library/models/moss_image/csrc/sm75_fa2_bwd.cu` 的 `v4_64x64_pref_8w`。下文 16 KiB 和 K 上限 4096 对应早期轮次或消融组。
+- **反向核倍率** [转引 §12.1、§12.3] 原 §12 标题的 E2E 标注混淆了测量范围。**1.93×** 仅指 T10 第 4 步 42 层注意力反向累计核耗时之比，W16 CUTLASS 为 `2.029 s`，W18 FA2 的 dKdV 与 dQ 合计 `1.050 s`。
+- **整步倍率** [算术推导自 §12.3] T10、MOSS 42 层、8 步短训的 W18 默认组稳态为 `4.70–4.86 s/it`，中位数 `4.84 s/it`。相对 FP16 为 **1.61×**（`7.79 / 4.84`），相对旧 Bug 为 **2.11×**（`10.20 / 4.84`）。第 4 步 GPU 核累计耗时 `4.330 s` 单独统计。以上沿用历史记录，本次未重跑 GPU 实验。
+
+## 1. Wave 1–7 结论摘要
+
+历史状态：双卡真机验收完成（主干集成 `95004433`，未合入脏 `dev`）。
 
 本报告汇总围绕 `dragon-trainer` Jetfire Block INT8 CUDA 内核开展的 Wave 1–7 连续迭代与双卡真机验收结果。所有开发与集成均在独立分支链（`codex/sm75-wave1-integration` → … → `codex/sm75-wave7-integration`）完成，主仓未提交改动保持完全未触碰。
 
@@ -38,6 +46,8 @@
 ## 4. 真机核心实测数据
 
 ### 4.1 Tesla T10 (SM75, 56 SMs) Wave 6 七形状对决（`kSmemSm75=16384`，`36–58°C`，IQR `0.08%–0.99%`）
+
+表中耗时单位为 ms，括号内首项为 TOPS。正百分比表示等工作量下相对 `F` 的吞吐增幅，即 `(F 耗时 / 候选耗时 − 1) × 100%`。`U3` 倍率以 `F_lora` 为基准。
 
 | 形状（模型族） | `F` (cuBLAS FP16) | `P` (晋升 `FnId 8`) | `T` | `U2` (75% magic) | `F_lora` | `Q` | `U3` (`T`+LoRA16) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -122,6 +132,8 @@
 - **静态 SASS 对比**：
   - R1 `jf_sm86_dx_fused_fp_s12_k64_3st`（`LDG+SHFL+PRMT+STS+LDSM`）：`SHFL.BFLY=32 | PRMT=32 | IMMA.16832=32 | LDG.E.128=4 | LDGSTS=4 | LDSM=12 | LDS=7`
   - R2 `jf_sm86_dx_fused_fp_cpasync_k64_3st`（`cp.async` raw B + `0 SHFL` + `PRMT` 直喂 MMA，K32 折叠循环）：`SHFL.BFLY=0 | PRMT=48 | IMMA.16832=16 | LDG.E.128=0 | LDGSTS=8 | LDSM=2 | LDS=74`
+
+本表以现役串行耗时为基准。正百分比表示耗时增加，倍率为串行耗时除以原型耗时。
 
 | 形状 `(M×N×K)` | 现役串行 (`tr_64x64 + aligned`) | R1 (`LDG+SHFL+PRMT`) | R2 (`cp.async+0 SHFL+PRMT直喂`) |
 | --- | ---: | ---: | ---: |
@@ -225,6 +237,8 @@
 - **离线与真机 P0 回归**：`audit_sm75_cubin.py` 8/8（`13,416` 条指令）逐条一致；rebase 后离线 `test_jetfire_sm75.py` `32 passed, 24 skipped`（`20.08s`）；T10 真机全量 `test_jetfire_sm75.py` **`56 passed in 89.62s`（`24/24` P0 全过）**。
 - **晋升后 `FnId 8` vs 旧 `Prod T` 同窗 AB**（`t10_w15_accept/w15_vs_old_prod.json`，5/5 + 尾块/零输入/零 scale 全部 `exact_bits=True max_abs=0 rel_l2=0`，双侧 `E8M0=255 → NaN` 全过）：
 
+`vs 旧 Prod T` 为每周期每 SM 运算量（`O/c/SM`）增幅，`达 cuBLASLt` 为相对同形状 cuBLASLt 吞吐的百分比。第三行按表中数值复算为 `1,017.0 / 871.2 − 1 ≈ +16.7%`，与原记 `+16.0%` 有出入。保留原值，差异原因待核对原始记录。
+
 | 形状 | 旧 `Prod T` (`O/c/SM`) | **`W15 FnId 8`** (`ms / TOPS / O/c/SM`) | **vs 旧 `Prod T`** | **vs `cuBLAS FP16`** | **达 `cuBLASLt`** |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | `4608×3072×3072` | `858.2` | `1.242 ms / 70.01 /` **`980.9`** | **`+14.3%`** | `1.265×` | **`80.0%`** |
@@ -289,6 +303,8 @@
 
 同口径 8 步、`seed=42`、`fp16`、`w8a8_jetfire`、SR、`fused_nonlinear`、`attn_mode="mem_efficient"`、`rank=32`：
 
+本表和 §12.3 的相对列按稳态步时计算。百分比为 `(本组步时 / 该列基准步时 − 1) × 100%`，负值表示耗时下降。倍率为 `基准步时 / 本组步时`。显存列百分比按相对 FP16 的峰值 Alloc 变化计算。
+
 | 版本 | 8步总耗时 | 稳态步时（`recent_s_per_step`） | 峰值显存 Alloc / Res | `avr_loss`（第2→8步） | Jetfire 分派 | 相对旧 Bug | 相对 FP16 | 相对 W15 |
 | --- | ---: | ---: | ---: | --- | --- | ---: | ---: | ---: |
 | 旧 ATen Bug（W12 前） | — | `10.20 s/it` | — | — | — | `1.00×` | `+30.9%` | — |
@@ -306,7 +322,7 @@
   1. 手写 SM75 CUDA + PTX `mma.sync.aligned.m16n8k8` FlashAttention-2 反向核，直攻剩余最大头 `42 × 46.82 ms = 1.97 s`。
   2. 将 W15 `k32_4st_ld128 + BurstUnroll + STG.E.128`（32 KiB SMEM）推广至 SM75 `U3` LoRA epilogue，随后用 `JETFIRE_SM75_FUSED_LORA_MAX_K=8192` 复测 `down`。
 
-## 12. 2026-12-31 · Wave 17–18（`dev @ 5fcd4e6f`）：手写 SM75 PTX `mma.m16n8k8` FA2 反向核（`1.93×` E2E）与 `U3 32 KiB`（`MAX_K=8192`）晋升（`10.20 → 4.70–4.86 s/it`, `GPU 4.330 s`）
+## 12. 2026-12-31 · Wave 17–18（`dev @ 5fcd4e6f`）：手写 SM75 PTX `mma.m16n8k8` FA2 反向核（核耗时加速 `1.93×`）与 `U3 32 KiB`（`MAX_K=8192`）晋升（`10.20 → 4.70–4.86 s/it`, `GPU 4.330 s`）
 
 ### 12.1 W16 精确第 4 步 `nsys` 画像（`t10_w16_profile_step4/w16_kern_sum_cuda_gpu_kern_sum.csv`）
 
@@ -335,6 +351,8 @@
 
 - **接线**：独立零 libtorch 依赖模块 `library/models/moss_image/{csrc/sm75_fa2_bwd.cu,sm75_fa2_bwd.py}`（按源码 SHA 缓存 `.so`，支持 `DRAGON_SM75_FA2_BWD=0` 开关与非 SM75/异常形状回退），在 `retain_attention.py` 中 7 行接入 `mode == "efficient"`；`jetfire_fused_wiring.py` 默认 `JETFIRE_SM75_FUSED_LORA_MAX_K` 升至 **`8192`**，并同步 4 处旧 `16 KiB / 4096` 断言。
 - **同口径 8 步真 T10 A/B**（`t10_w18_moss_e2e/`，`seed=42, fp16, w8a8_jetfire, SR, fused_nonlinear, attn_mode="mem_efficient", rank=32`）：
+
+W18 各组使用稳态步时中位数。末两列的百分比表示相对 FP16（`7.79 s/it`）和旧 Bug（`10.20 s/it`）的步时变化，例如默认组 `4.84 / 7.79 − 1 ≈ -37.9%`。8 步总耗时和 `nsys` 单步 GPU 时间不参与这两列计算。
 
 | 版本 | 8步总耗时 | 稳态步时（`recent_s_per_step`） | GPU 总耗时（`nsys`） | 峰值 Alloc / Res | `avr_loss`（第2→8步） | 相对 FP16（`7.79`） | 相对旧 Bug（`10.20`） |
 | --- | ---: | ---: | ---: | ---: | --- | ---: | ---: |
