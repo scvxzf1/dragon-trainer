@@ -237,3 +237,71 @@
   - `arm_a_fp16`：稳态 `recent_s_per_step` 中位 **`7.79 s/it`**（Alloc `13.0 GiB` / Res `13.3 GiB`，第 12 步 `avr_loss=0.751`）
   - `arm_b_w15_pure`：稳态 **`7.59 s/it`**（**`-2.6%`**，Alloc **`8.64 GiB` / `-33.5%`**，`avr_loss=0.753`）
   - **`arm_c_w15_fused_sr`**：稳态 **`6.38 s/it`**（**`-18.1%` / `1.221×` vs FP16**，相对旧截图 `+29.0%` bug **`10.20 s/it`** 降 **`-37.5%` / `1.60×`**；Alloc **`7.92 GiB` / `-39.1%`**，Res `8.35 GiB`，`avr_loss=0.753`；日志确认 **`native=9072(sm75_t=9072) fallback_count=0 rejects=0`** 且 Triton FP16 融合正确命中）。
+
+## 11. 2026-12-31 · Wave 16（`dev @ 39994fbf`）：攻占 SM75 42L MOSS 非 GEMM 热点（`10.20 → 5.02–5.21 s/it`, `2.00×`）与 Triton FA2 双卡结论
+
+### 11.1 `nsys` 热点画像驱动与显式 `rope` 补丁（`f2ecf439`）
+
+在 W15 `arm_c_w15_fused_sr` 稳态第 4 步（`hidden=[1,128,84,50]`, `enc=[1,725,4096]`, GPU kernel 总计 `6.722 s`, `t10_w15_profile_step4/kern_sum.csv`）中：
+
+- `MEM_EFFICIENT` SDPA **`3.173 s (47.2%)`**：`fmha_cutlassB_f16_aligned_128x64_k128_sm75` `2.098 s (31.2%, 42×)` + `fmha_cutlassF_f16_aligned_32x128_rf_sm75` `1.075 s (16.0%, 86×)`。
+- `Jetfire SM75 T` **`1.808 s (26.9%)`**：`e8_e8` `1.189 s (504×)` + `fp_e8` `0.618 s (252×)`。
+- ATen Elementwise/Cast/Norm/Cat/Neg **`1.047 s (15.6%)`**：`add<Half>` `0.332 s (928×)`、`mul<float>` `0.178 s (1018×)`、`add<float>` `0.124 s (258×)`、`layer_norm<float,float,1>` + bwd `0.124 s (177×+85×)`、`direct_copy/float16_copy` `0.140 s (3232×)`、`cat` `0.104 s (256×)`、`neg` `0.042 s (256×)`。
+- LoRA FP16 GEMMs `0.317 s (4.7%)`、Triton 融合非线性/残差 `0.259 s (3.8%)`、Quant `0.067 s (1.0%)`、Transpose `0.032 s (0.5%)`。
+
+先落袋提交 **`f2ecf439`**（`fix(moss): preserve explicit rope in dit_triton_fusion`）：保留 MOSS 上显式 `dit_triton_fusion` 中的 `rope`（仍排除 `pack` 与未显式开启时的 env fallback）。
+
+### 11.2 W16 合入三槽与真机单算子实测（`39994fbf`）
+
+所有真机数据均固定 Tesla T10 UUID `GPU-82301866-a770-fb04-0535-9a40fa990311`（`cc=7.5, 56 SMs`）：
+
+- **S1 `retain_attention` 支持 `mem_efficient`（`library/models/moss_image/retain_attention.py`）**：
+  - 原样保留 CUTLASS 按 32 对齐的 padded LSE（如 `[1, 24, 4928]` when `S=4925`）与 Philox 标量。
+  - **关键真机 bug 修复**：PyTorch 2.12 SM75 `fmha_cutlassB` 在 `oh` 被拷贝为 `BHSD`-contiguous 步长 `(..., H*S*D, S*D, D, 1)` 时第 2 轮必现 `cudaErrorIllegalAddress`；改用零拷贝 BSHD 视图 `.contiguous().transpose(1, 2)`（目标步长 `(15129600, 128, 3072, 1)`），同步消掉每层 8 次冗余转置拷贝。
+  - 真 T10 单层 `S=4925`（`dim=3072, H=24, FFN=8192`）：**`204.30 → 193.85 ms`（`-10.45 ms/层`）**，`y_max=0.0, gx_max=0.0`（逐 bit 一致），单层峰值显存 `2.080 → 1.615 GiB`（`-476.5 MiB`）。
+  - 集成胶水：`_project_qkv(..., normalize=False)` 将 `qk_norms=(block.q_norm, block.k_norm)` 传入 `_attention_heads`，使 `retain_attention` 同样命中配对 QKNorm+RoPE。
+- **S3 `q_norm`/`k_norm` FP16 修复 + 配对 QKNorm+RoPE（`library/models/moss_image/math.py`, `library/ops/rope.py`）**：
+  - **根因定位**：① **PyTorch 2.12 CUDA autocast 会将 `F.rms_norm` 自动提升为 FP32**；② `_RMSNorm` fallback `y.to(x.dtype) * self.weight` 与 FP32 权重相乘也会静默升 FP32。修复后 `fast` 与 `fallback` 均保持输入 dtype（`torch.float16`）。
+  - 在 `library/ops/rope.py` 新增单次启动的 `_PairedRotary`（`q_norm + k_norm + RoPE`），真 T10 `_attention_heads`（`S=4925, H=24, D=128`）：**`6.672 → 1.612 ms`（`4.14×`, `-5.061 ms/层`）**，`q/k max_abs=3.91e-3`, `dq/dk max_abs=1.95e-3`。
+- **S4 SM75 FP16 融合 LoRA U3（`networks/lora_modules/base.py`, `library/quantization/jetfire_fused_wiring.py`）**：
+  - 审计确认 `jetfire_sm75_lora.cuh` 与 `jetfire_cuda_host.cpp:793–816,929–944` 已完整内置 SM75 FP16 U3 epilogue（无需重编 `.so`），仅 Python 门禁硬编码了 `torch.bfloat16`；独立 `rest_chain` `up-add` 仍保持 BF16-only 安全回退。
+  - 真 T10 实测（`M=4608, rank=32, e8m0`, `JETFIRE_SM75_FUSED_LORA=0 vs 1`）：
+    - `qkv_3072×3072`：`6.627 → 6.228 ms`（**`-0.399 ms`, `1.064×`**）
+    - `up_gate_3072×16384`：`27.103 → 26.701 ms`（**`-0.402 ms`, `1.015×`**）
+    - `down_8192×3072`：`10.454 → 10.620 ms`（`+0.166 ms`, `0.984×`，因 U3 仍为 16 KiB SMEM 未跟进 W15 base 32 KiB 升级）
+    - 精度：`y_max=1.95e-3`, `gx_max=5.96e-8`, `gu_max=1.79e-7`, `gd_max=1.43e-6`。
+  - 默认增加 `JETFIRE_SM75_FUSED_LORA_MAX_K=4096`，放行 Q/K/V/O + `up_gate`（5/6 投影），跳过退化的 `down K=8192`。
+
+### 11.3 S2 双卡 Triton FA2 反向实验结论（未入主线，及时止损）
+
+独立脚本 `bench/sm75_attn_bwd_lab.py`（备份于本次会话 `scratch/`，非生产文件；`1×24×4925×128` FP16，非因果，无 dropout）：
+
+| 实现 | GA102（SM86） | Tesla T10（SM75） |
+| --- | ---: | ---: |
+| `sdpa_eff` fwd | `5.24 ms` | **`12.67 ms`** (`23.5 TFLOPS`) |
+| `sdpa_eff` bwd | `67.77 ms` | **`46.82 ms`** (~`15.9 TFLOPS`, ~`23% MFU`) |
+| Triton `fa2_fwd`（`32×32_w4_s1`） | `5.25 ms`（`64×32`: **`4.01 ms`**） | `191.55 ms`（慢 `15×`） |
+| Triton `fa2_split` bwd（`32×32_w4_s1`） | `19.97 ms`（`32×32_s2`: **`18.63 ms`, `3.63×`**） | `5951.35 ms`（慢 `127×`） |
+
+**结论**：Triton 3.7 在 SM75 上把 `tl.dot` 降级为 FMA（未走 Tensor Core），**不可用于 SM75 FlashAttention**；但在 GA102（SM86）上对 `sdpa_eff` 快 `3.63×`（`rel_l2=4.0e-4`）。后续若继续压 SM75 `fmha_cutlassB`（`46.82 ms`），必须采用**手写 CUDA + PTX `mma.sync.aligned.m16n8k8`**（类似 `jetfire_sm75_gemm.cuh`）。
+
+### 11.4 42 层 MOSS-Image 真 T10 端到端 A/B（`t10_w16_moss_e2e/`）
+
+同口径 8 步、`seed=42`、`fp16`、`w8a8_jetfire`、SR、`fused_nonlinear`、`attn_mode="mem_efficient"`、`rank=32`：
+
+| 版本 | 8步总耗时 | 稳态步时（`recent_s_per_step`） | 峰值显存 Alloc / Res | `avr_loss`（第2→8步） | Jetfire 分派 | 相对旧 Bug | 相对 FP16 | 相对 W15 |
+| --- | ---: | ---: | ---: | --- | --- | ---: | ---: | ---: |
+| 旧 ATen Bug（W12 前） | — | `10.20 s/it` | — | — | — | `1.00×` | `+30.9%` | — |
+| FP16 基准（W15 `arm_a`） | — | `7.79 s/it` | `13.0 / 13.3 GiB` | `0.751` | — | `-23.6%` | `1.00×` | — |
+| W15 `arm_c`（`norope`） | `55 s` | `6.20–6.27 s/it` | `7.92 / 8.35 GiB` | `1.03 → 0.789` | `sm75_t=6048` | `-38.9%` | `-20.0%` | `1.00×` |
+| W15 + `f2ecf439`（`rope`） | `51 s` | `6.03–6.06 s/it` | `7.92 / 8.38 GiB` | `1.03 → 0.789` | `sm75_t=6048` | `-40.8%` | `-22.4%` | `-3.3%` |
+| **W16 `no_retain`（S3+S4）** | `50 s` | **`5.80–5.92 s/it`** | **`7.79 / 8.24 GiB`（`-40.1%`）** | **`1.03 → 0.789`** | `sm75_t=2688, sm75_u3=3360, fallback=0` | **`-43.1%` (`1.76×`)** | **`-25.5%` (`1.34×`)** | **`-7.6%`** |
+| **W16 `full`（S1+S3+S4）** | **`44 s`** | **`5.02–5.21 s/it`** | **`8.86 / 9.39 GiB`（`-31.8%`）** | **`1.03 → 0.789`** | `sm75_t=2664, sm75_u3=3360, fallback=0` | **`-50.0%` (`2.00×`)** | **`-34.4%` (`1.52×`)** | **`-17.8%`** |
+
+### 11.5 验证与后续最高 ROI 方向
+
+- **离线/集成验证**：Codex 3 槽定向 CPU `pytest`（S1 `20 passed, 5 skipped`、S3 `64 passed`、S4 `72 passed`），`w16-integration` `ruff check --no-cache` 全绿、`git diff --check` 干净、`vendor trees fresh.`；未触碰既有 `library/quantization/qtip_jetfire.py:17` `is_jetfire_cuda_loaded` 导入缺失问题。
+- **待验收项**：100–200 步长步数收敛验证。
+- **下一步最高 ROI 候选**：
+  1. 手写 SM75 CUDA + PTX `mma.sync.aligned.m16n8k8` FlashAttention-2 反向核，直攻剩余最大头 `42 × 46.82 ms = 1.97 s`。
+  2. 将 W15 `k32_4st_ld128 + BurstUnroll + STG.E.128`（32 KiB SMEM）推广至 SM75 `U3` LoRA epilogue，随后用 `JETFIRE_SM75_FUSED_LORA_MAX_K=8192` 复测 `down`。
