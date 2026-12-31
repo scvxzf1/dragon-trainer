@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import math
 import re
+import shutil
 import subprocess
 import tempfile
 from pathlib import Path
@@ -256,8 +257,14 @@ def _assert_sm75_manifest(source):
         assert array, table
         return tuple(re.findall(r'"(\w+)"', array[1]))
 
-    header = tuple(re.findall(r"^JF_SM75_WAVE2\((\w+),", _source(_GEMM), re.MULTILINE))
-    assert names("kSm75GemmNames") == header == _GEMMS
+    entries = re.findall(
+        r"^JF_SM75_WAVE2\((\w+),\s*(\w+),\s*(\w+),\s*(\d+)\)", _source(_GEMM), re.MULTILINE,
+    )
+    assert names("kSm75GemmNames") == tuple(entry[0] for entry in entries) == _GEMMS
+    for idx, (name, left, right, mode) in enumerate(entries):
+        assert left == ("false" if idx & 1 else "true"), name
+        assert right == ("false" if idx & 2 else "true"), name
+        assert mode == ("2" if idx & 4 else "1"), name
     assert names("kFnNames")[24:41] == _AUX
     assert _body(source, "sm75_fn_name") == (
         "if(id>=FN_128_E8_E8_FP16&&id<=FN_128_FP_FP_FP32){"
@@ -277,7 +284,7 @@ def test_sm75_host_wiring_guard():
     assert "ds.is_sm86=major==8&&minor==6;" in load
     assert "ds.is_sm75?sm75_fn_name(i):kFnNames[i]" in load
     assert load.index("if(!name)continue;") < load.index("cuModuleGetFunction(&ds.fns[i],ds.mod,name)")
-    assert re.search(r"\bkSmemSm75\s*=\s*16384\s*;", source)
+    assert re.search(r"\bkSmemSm75\s*=\s*32768\s*;", source)
     assert (
         "if(ds.is_sm75){if(i<FN_128_E8_E8_FP16||i>FN_128_FP_FP_FP32)continue;"
         "res=cuFuncSetAttribute(ds.fns[i],CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,kSmemSm75);"
@@ -287,10 +294,11 @@ def test_sm75_host_wiring_guard():
     assert checked.index("TORCH_CHECK(ds.fns[fn_id]!=nullptr,") < checked.index("returnds.fns[fn_id]")
     gemm = _body(source, "jf_gemm_internal")
     launch = gemm.index("cuLaunchKernel(checked_fn(ds,fn_id),grids-tail_tiles,")
-    # schedule() counts padded rows, even when the last tile slides back.
+    # The full G8 grid counts padded rows. Its fast divide relies on these element limits.
     assert "grid_rows=ds.is_sm75?M_pad:M;" in gemm[:launch]
     assert "grids=(unsignedint)(((grid_rows+BM-1)/BM)*((N+127)/128));" in gemm[:launch]
-    assert "grids_m=(M_pad+BM-1)/BM;" in _body(_source(_GEMM), "schedule")
+    for limits in ("left_codes.numel(),right_codes.numel(),M*N", "eff_Mp*eff_Kp,eff_Np*eff_Kp,M*eff_Np"):
+        assert f"std::max({{{limits}}})<=std::numeric_limits<int>::max()" in gemm[:launch]
 
     # SM75 has no BF16 GEMM. Allocate FP32 before dispatch, then narrow the result.
     allocation = gemm.index("autoY=torch::empty({M,N},left_codes.options().dtype(out_dtype));")
@@ -336,6 +344,87 @@ def test_sm75_host_wiring_guard():
     assert "jf_quantize_internal(grad_output," in backward and "jf_gemm_internal(" in backward
 
 
+def test_sm75_burst_coordinates():
+    """Exercise the actual grid and batch address arithmetic on the CPU."""
+    compiler = shutil.which("g++")
+    if not compiler or not (audit.CUDA_INCLUDE / "vector_functions.h").is_file():
+        pytest.skip("requires g++ and CUDA vector headers")
+    header = _source(_GEMM)
+    sector = re.search(
+        r"template<int BK>\s+__device__ __forceinline__ int sector\(.*?^}", header, re.MULTILINE | re.DOTALL,
+    )
+    assert sector
+    batch = header[header.index("__device__ __forceinline__ unsigned grid_div"):header.index("struct Warp :")]
+    # Exercise both extremes of the fast divide error, using CPU bit casts
+    # and aligned vector reads. No driver or device code is linked.
+    code = r"""
+    #include <vector_functions.h>
+    #include <algorithm>
+    #include <cassert>
+    #include <cmath>
+    #include <cstdint>
+    #include <cstring>
+    using std::min;
+    constexpr int stage_bytes = 8192;
+    uint3 threadIdx;
+    float direction;
+    float __uint_as_float(unsigned u) { float f; std::memcpy(&f, &u, 4); return f; }
+    float __fdividef(float x, float y) {
+        return std::nextafter(std::nextafter(x / y, direction), direction);
+    }
+    unsigned __float2uint_rn(float x) { return std::nearbyint(x); }
+    uint4 __ldg(const uint4* p) { return *p; }
+    """ + sector[0] + batch + r"""
+    void grid(int mp, int n) {
+        unsigned pid = 0;
+        for (int top = 0; top < mp; top += 1024) {
+            for (int c = 0; c < n; c += 128) {
+                for (int r = top; r < min(top + 1024, mp); r += 128) {
+                    int2 t = origin(pid++, mp, n);
+                    assert(t.x == r && t.y == (top / 1024 % 2 ? n - c - 128 : c));
+                }
+            }
+        }
+    }
+    void tail(int mp, int kp) {
+        // Label each 16-byte input vector by its offset, A followed by B.
+        uint4 src[512 * 16], dst[4 * stage_bytes / 16];
+        for (unsigned i = 0; i < 512 * 16; ++i) src[i] = make_uint4(i, 0, 0, 0);
+        auto a = reinterpret_cast<const int8_t*>(src);
+        for (int k = 0; k < kp; k += 128) {
+            for (threadIdx.x = 0; threadIdx.x < 256; ++threadIdx.x)
+                load_batch(reinterpret_cast<int8_t*>(dst), a, a + mp * kp, make_int2(128, 128), mp, kp, k);
+            for (int r = 0; r < 256; ++r) {
+                int row = r < 128 ? min(128 + r, mp - 1) : mp + r;
+                for (int c = 0; c < 128; c += 16) {
+                    int sub = c / 32 * 32;
+                    int offset = sub / 32 * stage_bytes + (sector<32>(r, c % 32) ^ sub);
+                    assert(dst[offset / 16].x == (row * kp + min(k + c, kp - 16)) / 16);
+                }
+            }
+        }
+    }
+    int main() {
+        for (float limit : {-INFINITY, INFINITY}) {
+            direction = limit;
+            for (int mp = 128; mp <= 3072; mp += 32) grid(mp, 17 * 128);
+            grid(128, (INT32_MAX / 32 / 128) * 128);  // M=1, Kp=32
+            grid((INT32_MAX / 128 / 32) * 32, 128);
+            grid(1056, (INT32_MAX / 1056 / 128) * 128);
+        }
+        for (int mp = 160; mp <= 256; mp += 32)
+            for (int kp = 32; kp <= 256; kp += 32) tail(mp, kp);
+    }
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        binary = Path(tmp) / "coordinates"
+        subprocess.run(
+            [compiler, "-std=c++17", "-O2", "-I", audit.CUDA_INCLUDE, "-x", "c++", "-", "-o", binary],
+            input=code, text=True, check=True, timeout=20,
+        )
+        subprocess.run([binary], check=True, timeout=5)
+
+
 def _compile(directory, source, arch, *, audit_spills):
     """Build PTX for the whole unit, then assemble the eight GEMMs once."""
     ptx = directory / "kernels.ptx"
@@ -371,12 +460,12 @@ def _assert_sm75_ptx(ptx, log, entries):
         # Six pointers, nine extents, two LoRA pointers and rank.
         widths = re.findall(r"\.param\s+\.[ubs](\d+)", entries[name])
         assert widths == ["64"] * 6 + ["32"] * 9 + ["64", "64", "32"], name
+        launch = re.search(rf"\.entry\s+{name}\s*\([^)]*\)([^{{]*)", ptx)
+        assert launch and ".maxntid 256, 1, 1" in launch[1] and ".minnctapersm 2" in launch[1], name
     if log is not None:
-        blocks = re.split(r"Compiling entry function '([^']+)'", log)
-        stats = dict(zip(blocks[1::2], blocks[2::2], strict=True))
-        for name in _GEMMS:
-            spills = re.findall(r"(\d+) bytes spill stores, (\d+) bytes spill loads", stats[name])
-            assert spills == [("0", "0")], (name, spills)
+        for name, stats in audit.parse_ptxas(log, frozenset(_GEMMS)).items():
+            assert stats["stack_frame"] == stats["spill_stores"] == stats["spill_loads"] == 0, (name, stats)
+            assert stats["regs"] <= 128 and stats["static_smem"] == 0, (name, stats)
 
 
 @pytest.mark.parametrize("unit", ["header", "compute_75", "compute_80"])
@@ -394,7 +483,7 @@ def test_sm75_ptx_allowlist_and_symbols(unit):
         source = _KERNELS
         if unit == "header":
             source = directory / "standalone.cu"
-            checks = [f"static_assert({name}_smem_bytes == 16384 && {name}_threads == 256);" for name in _GEMMS]
+            checks = [f"static_assert({name}_smem_bytes == 32768 && {name}_threads == 256);" for name in _GEMMS]
             source.write_text('#include "jetfire_sm75_gemm.cuh"\n' + "\n".join(checks) + "\n", encoding="utf-8")
         arch = "80" if unit == "compute_80" else "75"
         ptx, log = _compile(directory, source, arch, audit_spills=audit_spills)

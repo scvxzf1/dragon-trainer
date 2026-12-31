@@ -12,7 +12,7 @@ namespace jf_sm75 {
 // Output pairs require 4-byte alignment for BF16/FP16 and 8 bytes for FP32.
 // A full BN=64 grid also accepts N % 64 == 0. A split launch requires
 // N % 128 == 0 and the same GROUP_M for both phases.
-// No K128: two full stages cost 64 KiB, locking one CTA/SM and risking spills.
+// The sliding schedule below is for legacy entries and candidates only.
 struct Tile {
     int m, n, overlap_rows;
 };
@@ -563,18 +563,179 @@ __device__ __forceinline__ void gemm(
     }
 }
 
+// FnId 8..15 use a full grid, with no split launch or sliding tail.
+namespace burst {
+constexpr int stage_bytes = Stage<128, 128, 32, 256>::bytes;
+
+// Host checks Mp*Kp, N*Kp and M*N <= INT_MAX. Kp >= 32 bounds each
+// tile axis by 2^19. ceil(Mp/128) == ceil(M/128), so the grid has
+// < 2^17 + 2^19 CTAs. Both pid/8 and inner (< 8*cols) fit 23 bits.
+// The quotient is <= 2^19: even a 2-ulp divide error is < 0.5.
+// Round to floor or ceil, then correct an overshoot without I2F.RP.
+__device__ __forceinline__ unsigned grid_div(unsigned x, unsigned y) {
+    float a = __uint_as_float(0x4b000000u + x) - 8388608.f;
+    float b = __uint_as_float(0x4b000000u + y) - 8388608.f;
+    unsigned q = __float2uint_rn(__fdividef(a, b));
+    return q - (q * y > x);
+}
+
+__device__ __forceinline__ int2 origin(unsigned pid, int mp, int n) {
+    unsigned cols = n / 128;
+    unsigned group = grid_div(pid / 8, cols);
+    unsigned rows = min(8u, (mp + 127) / 128 - group * 8);
+    unsigned inner = pid - group * 8 * cols;
+    unsigned column = grid_div(inner, rows);
+    unsigned row = group * 8 + inner - column * rows;
+    if (group & 1) column = cols - 1 - column;
+    return make_int2(row * 128, column * 128);
+}
+
+// Eight consecutive lanes load a full K128 row. Rotate the row on
+// alternate batches to avoid keeping eight addresses live across the loop.
+__device__ __forceinline__ void load_batch(
+    int8_t* smem, const int8_t* a, const int8_t* b, int2 tile, int mp, int kp, int k
+) {
+    uint4 data[8];
+    int base_row = (threadIdx.x ^ (k & 128)) / 8;
+    int c = (threadIdx.x % 8) * 16;
+    int col = min(k + c, kp - 16);
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        int r = i * 32 + base_row;
+        const int8_t* src = i < 4 ? a : b;
+        int row = i < 4 ? min(tile.x + r, mp - 1) : tile.y + r - 128;
+        data[i] = __ldg(reinterpret_cast<const uint4*>(src + int64_t(row) * kp + col));
+    }
+    // Scatter into four K32 stages. The same XOR selects each LDSM sector.
+    int sub = (c / 32) * 32;
+    int offset = (sub / 32) * stage_bytes + (sector<32>(base_row, c % 32) ^ sub);
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        *reinterpret_cast<uint4*>(smem + i * 1024 + offset) = data[i];
+    }
+}
+
+struct Warp : WarpTile<64> {
+    // Eight independent m8n8 dots per panel, both K16 passes issued
+    // before the reverse drain. Do not elide zero * NaN in the FFMA.
+    __device__ __forceinline__ void burst(
+        const uint32_t (&fixed)[2][4], const uint32_t (&panel)[4], int p, float scale
+    ) {
+        int dots[4][2][2];
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            #pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                dots[r][j][0] = dots[r][j][1] = jf_sm75::MAGIC;
+                jf_mma_s8_m8n8k16(fixed[r / 2][r % 2], panel[j], dots[r][j]);
+            }
+        }
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            #pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                jf_mma_s8_m8n8k16(fixed[r / 2][2 + r % 2], panel[j + 2], dots[r][j]);
+            }
+        }
+        #pragma unroll
+        for (int r = 3; r >= 0; --r) {
+            #pragma unroll
+            for (int j = 1; j >= 0; --j) {
+                #pragma unroll
+                for (int t = 0; t < 2; ++t) {
+                    float x = __int_as_float(dots[r][j][t]) - 12582912.f;
+                    float& dst = acc[r / 2][2 * p + j][2 * (r % 2) + t];
+                    dst = fmaf(x, scale, dst);
+                }
+            }
+        }
+    }
+
+    template<bool LEFT_E8, bool RIGHT_E8>
+    __device__ __forceinline__ void update(
+        uint32_t ha, uint32_t hb, const void* sa, const void* sb,
+        int stride, int k, int sub, int ra, int rb
+    ) {
+        int sk = (k + sub) / 32;
+        int offset = (sub / 32) * stage_bytes;
+        uint32_t fixed[2][4];
+        jf_ldmatrix_x4((ha ^ sub) + offset, fixed[0]);
+        jf_ldmatrix_x4((ha ^ sub) + offset + 512, fixed[1]);
+        float left = load_scale<LEFT_E8>(sa, ra + sk);
+        #pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            float scale = left * load_scale<RIGHT_E8>(sb, rb + sk + (p / 2) * stride);
+            uint32_t panel[4];
+            jf_ldmatrix_x4((hb ^ sub) + offset + p * 512, panel);
+            burst(fixed, panel, p, scale);
+        }
+    }
+};
+
+template<bool LEFT_E8, bool RIGHT_E8, int OUT_MODE>
+__device__ __forceinline__ void gemm(
+    const int8_t* __restrict__ a, const int8_t* __restrict__ b,
+    const void* __restrict__ sa, const void* __restrict__ sb,
+    const void* bias, void* out, int m, int n, int mp, int kp
+) {
+    static_assert(OUT_MODE == 1 || OUT_MODE == 2);
+    extern __shared__ __align__(128) int8_t jf_sm75_smem[];
+    int lane = threadIdx.x & 31;
+    int wm = threadIdx.x / 64, wn = threadIdx.x / 32 % 2;
+    int2 tile = origin(blockIdx.x, mp, n);
+    int row = tile.x + wm * 32, col = tile.y + wn * 64;
+    int stride = kp / 32;
+    // Scale indices fit in 21 bits under the packed operand limits.
+    int ra = (min(row, mp - 1) / 32) * stride;
+    int rb = (col / 32) * stride;
+    uint32_t base = __cvta_generic_to_shared(jf_sm75_smem);
+    uint32_t ha = fragment_base<32>(base, wm * 32, lane);
+    uint32_t hb = fragment_base<32>(base + 4096, wn * 64, lane);
+    Warp warp = {};
+    #pragma unroll 1
+    for (int k = 0; k < kp; k += 128) {
+        if (k) __syncthreads();
+        load_batch(jf_sm75_smem, a, b, tile, mp, kp, k);
+        __syncthreads();
+        #pragma unroll
+        for (int sub = 0; sub < 128; sub += 32) {
+            if (k + sub < kp) warp.update<LEFT_E8, RIGHT_E8>(ha, hb, sa, sb, stride, k, sub, ra, rb);
+        }
+    }
+    if constexpr (OUT_MODE == 2) {
+        // Recompute float2 store coordinates instead of keeping them live
+        // across the unrolled loop at the two-CTA register limit.
+        unsigned t;
+        asm volatile("mov.u32 %0, %%tid.x;" : "=r"(t));
+        lane = t & 31;
+        row = tile.x + t / 64 * 32;
+        col = tile.y + t / 32 % 2 * 64;
+    }
+    if (bias) warp.add_bias<OUT_MODE>(bias, col, lane);
+    if constexpr (OUT_MODE == 1) {
+        __syncthreads();  // Retire the last LDSM before reusing warp scratch.
+        store_coalesced(warp, jf_sm75_smem, out, row, col, m, n, lane);
+    } else {
+        warp.store<2>(out, row, col, m, n, lane);
+    }
+}
+}  // namespace burst
+
 }  // namespace jf_sm75
 
 // Launch with NAME_smem_bytes of dynamic shared memory. Keep the full
-// jf_aligned kernel parameter list for the eventual host dispatch.
+// jf_aligned kernel parameter list for all entries.
+#define JF_SM75_KERNEL(NAME, THREADS) \
+extern "C" __global__ __launch_bounds__(THREADS, 2) void NAME( \
+    const int8_t* A, const int8_t* B, const void* SA, const void* SB, const void* bias, void* out, \
+    int M, int N, int K, int Mp, int Np, int Kp, int Mt, int Nt, int Kt, \
+    const uint16_t* hidden, const uint16_t* up, int rank)
+
 #define JF_SM75_ENTRY(...) JF_SM75_ENTRY_IMPL(__VA_ARGS__, false, false, 0, 0)
 #define JF_SM75_ENTRY_IMPL(NAME, LEFT_E8, RIGHT_E8, BIAS, LORA, OUT_MODE, BM, BN, BK, STAGES, GROUP_M, PREFETCH_REG, THREADS, COALESCED, BURST, MAGIC_BIAS_MODE, PREFETCH_STEPS) \
 inline constexpr int NAME##_threads = THREADS; \
 inline constexpr int NAME##_smem_bytes = jf_sm75::Stage<BM, BN, BK, THREADS>::bytes * (STAGES); \
-extern "C" __global__ __launch_bounds__(THREADS, 2) void NAME( \
-    const int8_t* A, const int8_t* B, const void* SA, const void* SB, const void* bias, void* out, \
-    int M, int N, int K, int Mp, int Np, int Kp, int Mt, int Nt, int Kt, \
-    const uint16_t* hidden, const uint16_t* up, int rank) { \
+JF_SM75_KERNEL(NAME, THREADS) { \
     jf_sm75::gemm<LEFT_E8, RIGHT_E8, BIAS, LORA, OUT_MODE, BM, BN, BK, STAGES, GROUP_M, PREFETCH_REG, THREADS, COALESCED, BURST, MAGIC_BIAS_MODE, PREFETCH_STEPS>( \
         A, B, SA, SB, bias, out, M, N, Mp, Kp, hidden, up, rank); \
 }
@@ -591,8 +752,11 @@ JF_SM75_ENTRY(jf_sm75_e8_fp16_tail, true,  true, false, false, 1, 128, 64,  64, 
 // FnId 8..15 in dispatch order. Bit 0 selects FP32 SA, bit 1 FP32 SB,
 // and bit 2 FP32 output. All eight entries accept optional bias.
 #define JF_SM75_WAVE2(NAME, LEFT_E8, RIGHT_E8, OUT_MODE) \
-    JF_SM75_ENTRY_IMPL(NAME, LEFT_E8, RIGHT_E8, true, false, OUT_MODE, 128, 128, 32, 2, 8, true, 256, \
-                       OUT_MODE == 1, false, 1, 1)
+inline constexpr int NAME##_threads = 256; \
+inline constexpr int NAME##_smem_bytes = 4 * jf_sm75::burst::stage_bytes; \
+JF_SM75_KERNEL(NAME, NAME##_threads) { \
+    jf_sm75::burst::gemm<LEFT_E8, RIGHT_E8, OUT_MODE>(A, B, SA, SB, bias, out, M, N, Mp, Kp); \
+}
 JF_SM75_WAVE2(jf_sm75_e8_e8_fp16, true,  true,  1)
 JF_SM75_WAVE2(jf_sm75_fp_e8_fp16, false, true,  1)
 JF_SM75_WAVE2(jf_sm75_e8_fp_fp16, true,  false, 1)
@@ -655,4 +819,5 @@ JF_SM75_ENTRY_IMPL(jf_sm75_candidate_u4, true, true, false, false, 1, 128, 64, 3
 #endif
 #undef JF_SM75_ENTRY_IMPL
 #undef JF_SM75_ENTRY
+#undef JF_SM75_KERNEL
 #endif

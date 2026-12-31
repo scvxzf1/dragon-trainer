@@ -239,7 +239,7 @@ static inline bool tr_ilp2_enabled() {
 }
 
 constexpr int kMaxDevs = 32;
-constexpr int kSmemSm75 = 16384;  // Two (128 + 128) x 32 INT8 stages (64 KiB L1 carveout).
+constexpr int kSmemSm75 = 32768;  // Four (128 + 128) x 32 INT8 stages = 32 KiB, 2 CTA/SM.
 constexpr int kSmemK128 = 2 * 2 * 128 * 128;  // Two complete A/B groups.
 constexpr int kSmem128 = 3 * (128 * 64 + 128 * 64); // 49152
 constexpr int kSmem64  = 3 * (64 * 64 + 128 * 64);  // 36864
@@ -696,7 +696,7 @@ static torch::Tensor jf_gemm_internal(
     auto aligned_right = (pad_sm75 || transpose_right) ? aligned_codes() : torch::Tensor{};
     torch::Tensor padded_a, padded_sa;
     if (pad_sm75) {
-        // The last M tile slides inside Mp. N and K loads are unmasked.
+        // Pad for all SM75 paths. FnId 8..15 clamp redundant M reads in the last tile.
         const int64_t eff_Mp = std::max<int64_t>(128, M_pad);
         const int64_t eff_Np = (N + 127) / 128 * 128;
         const int64_t eff_Kp = (K + 63) / 64 * 64;
