@@ -63,6 +63,7 @@
 | [krea2_bw_static_audit.md](krea2_bw_static_audit.md) | `krea2_raw`（12.9B / GQA 48:12）BW 静态审计、P2 `B0/B1/B2` 入口与 64 GiB 全参显存边界（`47.76 GiB` 权重+梯度） |
 | [z_image_bw_static_audit.md](z_image_bw_static_audit.md) | `z_image`（30L / `dim=3840`）BW 静态审计、P2 `B0/B1/B2` 入口与 64 GiB 全参预算 |
 | [qwen21_bw_static_audit.md](qwen21_bw_static_audit.md) | `qwen_image_2_1`（32L / RGBA）BW 静态审计、`diffusers 0.38.0` 阻塞与 `preview_decode.py` 去 Alpha 风险 |
+| [three_family_bw_validation.md](three_family_bw_validation.md) | 三族 P0/P1/P2/P4 真卡实测总表（`krea2` `2.97×`、`qwen21` `1.59×` & 全参双 CFG 通过、`anima` 冻结 `llm_adapter` 通过、`z_image` 训练/续训通过） |
 | [scripts/hygon_bw/README.md](../../scripts/hygon_bw/README.md) | BW 环境档位、MOSS / Anima LoRA 启动脚本与 MOSS 全量微调一键入口（`safe`、`muon-balanced`、`muon-fast`） |
 
 ## 待办与明确边界
