@@ -261,7 +261,15 @@ def resolve_adaptive_precision(args, *, get_capability=None) -> str:
             mixed = str(getattr(args, "mixed_precision", "bf16") or "bf16").strip().lower()
             candidate = {"bf16": "bf16", "fp16": "fp16", "no": "fp32"}.get(mixed, "fp32")
         else:
-            candidate = preferred_candidate(tuple(capability))
+            from library.runtime.device_backend import (
+                device_supports_native_bf16,
+                is_rocm_backend,
+            )
+
+            if get_capability is None and is_rocm_backend():
+                candidate = "bf16" if device_supports_native_bf16() else "fp16"
+            else:
+                candidate = preferred_candidate(tuple(capability))
         mode = spec.adaptive_runtime.auto_fp16_mode if candidate == "fp16" else candidate
     _require_adaptive_mode(spec, mode)
     args.adaptive_resolved_mode = mode

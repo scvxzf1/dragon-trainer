@@ -2,7 +2,16 @@
 
 from __future__ import annotations
 
+import os
+import subprocess
+import warnings
+import weakref
+
 import torch
+
+from library.runtime.device_backend import is_rocm_backend
+
+from .fusion_config import _hip_wave64_enabled
 
 try:
     import triton
@@ -26,7 +35,7 @@ if triton is not None:
     def _rope_kernel(
         inputs, weight, coeffs, upstream, output, partials,
         xs, cs, gs, ys, rows, heads, length, eps, offset,
-        DIM: tl.constexpr, ROT: tl.constexpr, ADJACENT: tl.constexpr, MATRIX: tl.constexpr,
+        DIM: tl.constexpr, ROT: tl.constexpr, ADJACENT: tl.constexpr, MATRIX: tl.constexpr, COMPACT: tl.constexpr,
         BACKWARD: tl.constexpr, HEAD_FAST: tl.constexpr, BLOCK_ROWS: tl.constexpr, BLOCK_PAIRS: tl.constexpr,
     ):
         group = tl.program_id(0)
@@ -48,8 +57,12 @@ if triton is not None:
         head, seq = head.to(tl.int64), seq.to(tl.int64)
         mat00 = _load_coeff(coeffs[0], cs[0], batch, seq, pair, rotate)
         mat01 = _load_coeff(coeffs[1], cs[1], batch, seq, pair, rotate)
-        mat10 = _load_coeff(coeffs[2], cs[2], batch, seq, pair, rotate)
-        mat11 = _load_coeff(coeffs[3], cs[3], batch, seq, pair, rotate)
+        if COMPACT:
+            # One cos/sin pair per complex value. Reuse the positive sine before negation.
+            mat10, mat11 = mat01, mat00
+        else:
+            mat10 = _load_coeff(coeffs[2], cs[2], batch, seq, pair, rotate)
+            mat11 = _load_coeff(coeffs[3], cs[3], batch, seq, pair, rotate)
         if not MATRIX:
             mat01 = -mat01
         if not BACKWARD or weight is not None:
@@ -97,13 +110,40 @@ if triton is not None:
         # Equal-head BSHD split-half RoPE. Each program handles one side, with
         # independent strides for packed projections and upstream gradients.
         if tl.program_id(1) == 0:
-            _rope_kernel(*q, DIM, ROT, False, False, BACKWARD, True, BLOCK_ROWS, BLOCK_PAIRS)
+            _rope_kernel(*q, DIM, ROT, False, False, False, BACKWARD, True, BLOCK_ROWS, BLOCK_PAIRS)
         else:
-            _rope_kernel(*k, DIM, ROT, False, False, BACKWARD, True, BLOCK_ROWS, BLOCK_PAIRS)
+            _rope_kernel(*k, DIM, ROT, False, False, False, BACKWARD, True, BLOCK_ROWS, BLOCK_PAIRS)
 
 
 _BHSD = (0, 1, 2, 3)
-_AXES = {"bhsd": _BHSD, "bshd": (0, 2, 1, 3), "sbhd": (1, 2, 0, 3)}
+_BSHD = (0, 2, 1, 3)
+_AXES = {"bhsd": _BHSD, "bshd": _BSHD, "blhd": _BSHD, "sbhd": (1, 2, 0, 3)}
+_bw_table_check = None
+
+
+def _bw_doubled_tables(cos, sin):
+    """HIP reads only the first half. General per-channel tables must stay on Triton."""
+    global _bw_table_check
+    # MOSS shares one pair across all layers. Check equality only once for
+    # that pair, without keeping either GPU tensor alive or trusting mutations.
+    cached = _bw_table_check
+    versioned = not cos.is_inference() and not sin.is_inference()
+    if (versioned and cached is not None and cached[0]() is cos and cached[1]() is sin
+            and cached[2] == cos._version and cached[3] == sin._version):
+        return cached[4]
+    if cos.is_cuda and torch.cuda.is_current_stream_capturing():
+        return False
+    doubled = all(torch.equal(*table.chunk(2, dim=-1)) for table in (cos, sin))
+    if versioned:
+        _bw_table_check = weakref.ref(cos), weakref.ref(sin), cos._version, sin._version, doubled
+    return doubled
+
+
+def _rope_launch_options(device: torch.device, block_rows: int, block_pairs: int) -> dict[str, int]:
+    if not _hip_wave64_enabled(device):
+        return {}
+    # Aim for four pairs per lane, capping the larger weight-gradient tiles at 256 threads.
+    return {"num_warps": max(1, min(4, block_rows * block_pairs // 256))}
 
 
 def _launch(inputs, weight, coeffs, options, upstream=None, need_input=True, need_weight=False, *, partner=None):
@@ -143,7 +183,8 @@ def _launch(inputs, weight, coeffs, options, upstream=None, need_input=True, nee
             return *result(*buffers), *result(*other_buffers)
         head_fast = inputs.stride(axes[1]) < inputs.stride(axes[2])
         _rope_kernel[(groups,)](
-            *args, dim, rot, adjacent, matrix, upstream is not None, head_fast, block_rows, block_pairs,
+            *args, dim, rot, adjacent, matrix, len(coeffs) == 2, upstream is not None, head_fast,
+            block_rows, block_pairs, **_rope_launch_options(inputs.device, block_rows, block_pairs),
         )
     return result(*buffers)
 
@@ -157,12 +198,14 @@ class _Rotary(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, upstream):
+        if upstream is None:
+            return (None,) * len(ctx.needs_input_grad)
         inputs, weight, *coeffs = ctx.saved_tensors
         grad_input, grad_weight = _launch(
             upstream if inputs is None else inputs, weight, tuple(coeffs), ctx.options, upstream,
             *ctx.needs_input_grad[:2],
         )
-        return grad_input, grad_weight, None, None, None, None, None
+        return grad_input, grad_weight, None, *(None for _ in coeffs)
 
 
 class _PairedRotary(torch.autograd.Function):
@@ -221,7 +264,12 @@ def _apply(inputs, weight, coeffs, eps, offset, adjacent, matrix, axes=_BHSD):
         # Keep the broadcast multiplication and its weight reduction in FP32.
         scale = weight.float()
         values = values * (scale + offset if offset else scale)
-    mat00, mat01, mat10, mat11 = (table[:, None].float() for table in coeffs)
+    tables = tuple(table[:, None].float() for table in coeffs)
+    if len(tables) == 2:
+        mat00, mat01 = tables
+        mat10, mat11 = mat01, mat00
+    else:
+        mat00, mat01, mat10, mat11 = tables
     rot_dim = mat00.size(-1) * 2
     first, second = _split(values[..., :rot_dim], adjacent)
     result0 = mat00 * first + (mat01 if matrix else -mat01) * second
@@ -298,11 +346,15 @@ def fused_qknorm_rope_cos_sin(
     eps: float = 1e-6,
     interleaved: bool = False,
     layout: str = "bhsd",
+    *,
+    out_layout: str | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Rotate a prefix of Q/K in bhsd, bshd or sbhd layout, preserving dtype.
+    """Rotate a prefix of Q/K in bhsd, bshd (alias blhd) or sbhd layout, preserving dtype.
 
+    Output follows the input layout unless bshd or bhsd is requested explicitly.
     Constant cos/sin tables accept [L, R], [B, L, R], [B, L, 1, R],
-    [B, 1, L, R] or [L, 1, 1, R], with singleton batch allowed. Split-half
+    [B, 1, L, R] or [L, 1, 1, R], with singleton batch allowed. Use [B, 1, R]
+    for per-batch constants when B == L to avoid ambiguity with [L, 1, 1, R]. Split-half
     uses R channels (even, <= D), including when R == D/2. Duplicate each
     MOSS half-table with cat((table, table), -1) before calling. For adjacent
     pairs (interleaved=True), R == D/2 means one coefficient per complex pair
@@ -311,28 +363,60 @@ def fused_qknorm_rope_cos_sin(
     Equal-shaped, weighted split-half BSHD inputs share a CUDA launch. Trainable
     weights additionally reduce per-group FP32 gradients after the backward kernel.
     """
+    layout = layout.lower()
+    if out_layout not in (None, "bshd", "bhsd"):
+        raise ValueError("out_layout must be bshd or bhsd")
     if layout not in _AXES:
-        raise ValueError("expected rank-four q and k in bhsd, bshd or sbhd layout")
+        raise ValueError("expected rank-four q and k in bhsd, bshd, blhd or sbhd layout")
     axes = _AXES[layout]
     _check_pair(q, k, axes)
     if any(table.device != q.device or not table.is_floating_point() for table in (cos, sin)):
         raise ValueError("cos and sin must be floating-point tensors on the input device")
-    cos, sin = (_table(table, q.size(axes[0]), q.size(axes[2])) for table in (cos, sin))
+    tables = cos, sin
+    cos, sin = (_table(table, q.size(axes[0]), q.size(axes[2])) for table in tables)
     width = cos.size(-1)
     compact = interleaved and width * 2 == q.size(-1)
     if width != sin.size(-1) or not 0 < width <= q.size(-1) or (not compact and width % 2):
         raise ValueError("cos/sin widths must match and describe an even rotation dimension <= D")
+    # HIP consumes full split-half MOSS tables. A width of 64 here would
+    # rotate only a prefix, unlike the compact format of the native kernel.
+    if (q.is_cuda and q.dtype == k.dtype == torch.bfloat16 and is_rocm_backend()
+            and os.environ.get("DRAGON_BW_HIP_FUSE_ROPE", "0") == "1"
+            and layout in ("bshd", "blhd") and not interleaved and q.shape == k.shape
+            and q.size(-1) == width == 128 and q.numel()
+            and not any(w is not None and w.requires_grad for w in (q_weight, k_weight))
+            and _bw_doubled_tables(*tables)):
+        variant = os.environ.get("DRAGON_BW_HIP_ROPE_VARIANT", "v2")
+        try:
+            from .bw_hip_rope import bw_fused_qknorm_rope_cos_sin
+
+            if variant not in ("v2", "v3"):
+                raise ValueError(f"Unsupported BW RoPE variant {variant!r}")
+            return bw_fused_qknorm_rope_cos_sin(
+                q, k, cos, sin, q_weight, k_weight, eps=eps, layout="bshd",
+                out_layout=out_layout or "bshd", variant=variant,
+            )
+        except (ImportError, OSError, RuntimeError, ValueError, AttributeError, subprocess.SubprocessError) as exc:
+            warnings.warn(f"BW RoPE {variant} unavailable, falling back to Triton: {exc}", RuntimeWarning)
     if compact:
-        coeffs = cos, sin, sin, cos
+        coeffs = cos, sin
     else:
         cos0, cos1 = _split(cos, interleaved)
         sin0, sin1 = _split(sin, interleaved)
         coeffs = cos0, sin0, sin1, cos1
-    if (q.is_cuda and q.numel() and triton is not None and layout == "bshd" and not interleaved
+    if (q.is_cuda and not is_rocm_backend() and q.numel() and triton is not None
+            and axes == _BSHD and not interleaved
             and q.shape == k.shape and q_weight is not None and k_weight is not None):
         options = eps, 0.0, False, False, axes
-        return _PairedRotary.apply(q, _checked_weight(q, q_weight), k, _checked_weight(k, k_weight), options, *coeffs)
-    return (
-        _apply(q, q_weight, coeffs, eps, 0.0, interleaved, False, axes),
-        _apply(k, k_weight, coeffs, eps, 0.0, interleaved, False, axes),
-    )
+        result = _PairedRotary.apply(
+            q, _checked_weight(q, q_weight), k, _checked_weight(k, k_weight), options, *coeffs,
+        )
+    else:
+        result = (
+            _apply(q, q_weight, coeffs, eps, 0.0, interleaved, False, axes),
+            _apply(k, k_weight, coeffs, eps, 0.0, interleaved, False, axes),
+        )
+    if out_layout is not None and _AXES[out_layout] != axes:
+        order = tuple(axes[i] for i in _AXES[out_layout])
+        return result[0].permute(order).contiguous(), result[1].permute(order).contiguous()
+    return result

@@ -258,13 +258,21 @@ def load_anima_model(
                 raise FileNotFoundError(f"No Anima DiT weight files found in {dit_path}")
             model_files = [str(p) for p in resolved_files]
         file_list = [model_files] if isinstance(model_files, str) else model_files
+        # On CUDA and HIP, an unindexed "cuda" follows the current logical device.
+        # Avoid initializing the runtime for CPU offload or fully specified pairs.
+        if device.type == loading_device.type == "cuda" and device != loading_device:
+            if device.index is None:
+                device = torch.device("cuda", torch.cuda.current_device())
+            elif loading_device.index is None:
+                loading_device = torch.device("cuda", torch.cuda.current_device())
+        load_on_device = loading_device == device
         if all(Path(p).suffix.lower() == ".safetensors" for p in file_list):
             sd = load_safetensors_with_lora(
                 model_files=model_files,
                 lora_weights_list=lora_weights_list,
                 lora_multipliers=lora_multipliers,
                 calc_device=device,
-                move_to_device=(loading_device == device),
+                move_to_device=load_on_device,
                 dit_weight_dtype=dit_weight_dtype,
                 weight_transform_hooks=rename_hooks,
             )
@@ -275,7 +283,7 @@ def load_anima_model(
             sd = _transform_anima_state_dict(
                 raw_sd,
                 dit_weight_dtype=dit_weight_dtype,
-                target_device=loading_device if loading_device == device else torch.device("cpu"),
+                target_device=loading_device if load_on_device else torch.device("cpu"),
             )
         validate_loaded_state_dict(model, sd, None, component="Anima DiT", path=dit_path)
         info = model.load_state_dict(sd, strict=False, assign=True)

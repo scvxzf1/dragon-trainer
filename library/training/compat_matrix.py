@@ -80,6 +80,7 @@ from library.training.compat.quant_checks import (  # noqa: F401 - compatibility
     _check_energy_eq,
     _check_family_base_compute,
     _check_fp8_compat,
+    _check_hip_quantization,
     _check_jetfire_compat,
     _check_qtip_checkpoint_compat,
     _inspect_qtip_weights_manifest,
@@ -130,8 +131,10 @@ def check_training_compat(  # guard-ok: preserve established validation ordering
 
     ``cuda_available`` / ``device_capability`` carry the caller's hardware
     context for the sm<80-only switches (``nf4_dir1`` / ``krea2_attn_fp16``)
-    and Jetfire's SM80+ dense BF16 backward. Without a hardware snapshot
-    the worker enforces the architecture requirement at startup.
+    and Jetfire's SM80+ dense BF16 backward. Leaving them ``None`` skips the
+    NVIDIA architecture check (the worker enforces Jetfire's requirement at
+    startup). HIP restrictions follow the PyTorch backend even when no device
+    context is supplied.
 
     ``selected_device_capabilities`` is the capability of every GPU the
     training subprocess will actually see (physical ``CUDA_VISIBLE_DEVICES``
@@ -269,6 +272,9 @@ def check_training_compat(  # guard-ok: preserve established validation ordering
         ):
             if active:
                 out.error("qwen_fused_projections_" + key, key, "Experimental projection packing requires " + detail)
+    from library.runtime.device_backend import is_rocm_backend
+
+    is_hip = is_rocm_backend()
     raw_dit_fusion = _get(config, "dit_triton_fusion", "off")
     dit_fusion = "off"
     if raw_dit_fusion != "off":
@@ -348,6 +354,16 @@ def check_training_compat(  # guard-ok: preserve established validation ordering
                 "dit_triton_fusion_pack_block_swap", "dit_triton_fusion",
                 "Projection packing (pack) is skipped or incompatible with block swap; use dit_triton_fusion=auto.",
             )
+        moss_nonlinear_blocked = False
+        if is_hip and family_spec.name == "moss_image":
+            import triton
+
+            # Mirror triton_ops._resolve_fusion for both local and inherited SiTU/norm
+            # without changing process-wide fusion settings during preflight.
+            moss_nonlinear_blocked = (
+                triton.__version__.startswith("3.3.")
+                and os.environ.get("DRAGON_MOSS_HIP_TRITON_FUSION", "").strip() != "1"
+            )
         # Anima's GELU has no DiT act counterpart. RoPE and projection packing
         # never compete with an INT8 nonlinear producer.
         subsets = shared_fusion.split(",")
@@ -357,14 +373,14 @@ def check_training_compat(  # guard-ok: preserve established validation ordering
         )
         if (
             base_compute == "w8a8_jetfire" and _bool_value(_get(config, "jetfire_fused_nonlinear"), False)
-            and nonlinear_overlap and not (torch_compile or pipeline_parallel or moss_override)
+            and nonlinear_overlap and not (torch_compile or pipeline_parallel or moss_override or moss_nonlinear_blocked)
         ):
             out.warning(
                 "dit_triton_fusion_jetfire_fused_overlap", "dit_triton_fusion",
                 "Jetfire takes precedence for overlapping norm or activation inputs to INT8 projections. "
                 "DiT can still fuse supported residual gates and Q/K rotation.",
             )
-        if moss_override and (nonlinear_overlap or pack_requested):
+        if moss_override and not moss_nonlinear_blocked and (nonlinear_overlap or pack_requested):
             out.warning(
                 "dit_triton_fusion_moss_overlap", "moss_triton_fusion",
                 "MOSS fusion controls norm/act and excludes pack, preserving explicit RoPE. "
@@ -669,6 +685,20 @@ def check_training_compat(  # guard-ok: preserve established validation ordering
     adaptive_precision = str(_get(config, "adaptive_precision", "off") or "off").strip().lower()
     convrot_active = base_compute in {"w8a16_convrot", "w8a8_convrot"}
     nf4_active = base_compute == "nf4"
+    attn_mode = str(_get(config, "attn_mode", "") or "").strip().lower()
+    if is_hip:
+        _check_hip_quantization(
+            out, config, canonical_family, base_compute,
+            block_swap_enabled=block_swap_enabled, transfer_dtype=block_swap_transfer_dtype,
+        )
+        if attn_mode in {"xformers", "sageattn", "sageattention", "flash4"}:
+            out.error("hip_attn_mode", "attn_mode",
+                      f"ROCm/HIP does not support attn_mode={attn_mode!r}. Use attn_mode=torch.")
+        if _bool_value(_get(config, "xformers")):
+            out.error("hip_xformers", "xformers", "Disable xformers on ROCm/HIP. Use attn_mode=torch.")
+        if family_spec.quantization.supports_v100_flash_stability and v100_flash_stability != "off":
+            out.error("hip_v100_flash_stability", "v100_flash_stability",
+                      "The V100 FlashAttention workaround is NVIDIA-only. Set v100_flash_stability=off on ROCm/HIP.")
     if base_compute in FP8_BASE_RECIPES:
         _check_fp8_compat(
             out, config, family_spec, base_compute,
@@ -679,9 +709,9 @@ def check_training_compat(  # guard-ok: preserve established validation ordering
     _check_jetfire_compat(
         out, config, active=base_compute == "w8a8_jetfire",
         block_swap_enabled=block_swap_enabled, transfer_dtype=block_swap_transfer_dtype,
-        torch_compile=torch_compile,
-        device_capability=device_capability,
-        selected_device_capabilities=selected_device_capabilities,
+        torch_compile=torch_compile, is_hip=is_hip,
+        device_capability=None if is_hip else device_capability,
+        selected_device_capabilities=None if is_hip else selected_device_capabilities,
     )
     _check_block_swap_disk_slab_compat(
         out,
@@ -718,7 +748,7 @@ def check_training_compat(  # guard-ok: preserve established validation ordering
     # 0.0084->0.0017 单调下降, LoRA grad 非零, DiT frozen 不变. 保留 warning:
     # NF4 block swap 主战场是 host RAM (master 5.66GB) 而非 GPU, 提醒用户关注
     # pinned master 内存预算.
-    if nf4_active and block_swap_enabled:
+    if nf4_active and block_swap_enabled and not is_hip:
         out.warning(
             "nf4_block_swap_host_ram",
             "base_compute",
@@ -765,7 +795,6 @@ def check_training_compat(  # guard-ok: preserve established validation ordering
     # dispatcher now hard-casts at the flash entry, so this is informational
     # rather than a hard block — still surface so operators know the combo is
     # on the known-risk path.
-    attn_mode = str(_get(config, "attn_mode", "") or "").strip().lower()
     convrot_scope = str(_get(config, "convrot_scope", "mlp") or "mlp").strip().lower()
     convrot_touches_attn = False
     if convrot_active:

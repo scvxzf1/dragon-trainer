@@ -60,6 +60,7 @@ from library.models.family_registry import (
     normalize_registered_family,
 )
 from library.models.pipeline_parallel import PipelineParallelConfig
+from library.runtime.device_backend import is_rocm_backend
 
 from .contract import (
     PipelineRuntimeConfig,
@@ -147,6 +148,17 @@ def _runtime_config(config: Mapping[str, Any] | object) -> PipelineRuntimeConfig
         raise PipelineParallelError(CODE_CONFIG_INVALID, str(exc)) from exc
 
 
+def _require_pp_transport(config: Mapping[str, Any] | object) -> None:
+    if is_rocm_backend() and pipeline_parallel_enabled(config):
+        raise PipelineParallelError(
+            CODE_RUNTIME_UNAVAILABLE,
+            "PP v0 is disabled on ROCm/HIP pending dual-GPU RCCL validation. "
+            "PyTorch uses the 'nccl' backend name for RCCL in 'cpu:gloo,cuda:nccl'. "
+            "Use pipeline_parallel=false for single-device training. "
+            "Refusing to fall back to DDP.",
+        )
+
+
 def require_pipeline_runtime(
     config: Mapping[str, Any] | object,
     *,
@@ -176,6 +188,7 @@ def require_pipeline_runtime(
     # ``validate_no_quantization``).  The gate used to keep its own refined copy
     # of this rule, which made "is this a quantized base?" answer two ways.
     validate_no_quantization(config)
+    _require_pp_transport(config)
     return runtime
 
 
@@ -251,6 +264,7 @@ def require_trainer_pp_admission(
     if not pipeline_parallel_enabled(config):
         return
     if trainer_pp_wired(config):
+        _require_pp_transport(config)
         return
     family, backend = family_runtime_backend(config)
     runtime = require_pipeline_runtime(config)

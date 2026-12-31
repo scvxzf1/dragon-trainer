@@ -18,7 +18,10 @@ _DIR1_ENABLED = False
 
 
 def _cuda_major_capability(device: torch.device | int | str | None = None) -> int | None:
-    if not torch.cuda.is_available():
+    from library.runtime.device_backend import is_rocm_backend
+
+    # Both dir1_supported and set_dir1_enabled must exclude HIP's GCN capability.
+    if is_rocm_backend() or not torch.cuda.is_available():
         return None
     if device is not None:
         dev = torch.device(device) if not isinstance(device, torch.device) else device

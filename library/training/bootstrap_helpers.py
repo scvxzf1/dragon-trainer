@@ -9,17 +9,43 @@ from __future__ import annotations
 import ast
 import logging
 import os
-from collections.abc import Mapping
+import re
+from collections.abc import Mapping, MutableMapping
 
 import torch
 
 from library.config.normalize import FP8_BASE_RECIPES, normalize_base_compute, resolve_jetfire_dx_cache
 from library.models.lora_target_presets import DEFAULT_LORA_TARGET_PRESET
+from library.runtime.device_backend import is_rocm_backend
 from networks import all_network_kwargs
 
 # Keep the original bootstrap logger identity so logging configuration and
 # logger-level monkeypatches remain shared across the delegation boundary.
 logger = logging.getLogger("library.training.bootstrap")
+
+
+def _filter_hip_allocator_config(environ: MutableMapping[str, str]) -> None:
+    """Drop unsupported expandable segments for lazy allocator init and child processes."""
+    if not is_rocm_backend():
+        return
+    for name in ("PYTORCH_CUDA_ALLOC_CONF", "PYTORCH_ALLOC_CONF"):
+        config = environ.get(name)
+        if not config:
+            continue
+        filtered = ",".join(
+            option for option in config.split(",")
+            if not re.fullmatch(r"\s*expandable_segments\s*:\s*true\s*", option, re.IGNORECASE)
+        )
+        if filtered != config:
+            if filtered.strip():
+                environ[name] = filtered.strip()
+            else:
+                del environ[name]
+
+
+# train.py sets its allocator default before importing torch. Filter as soon
+# as training bootstrap knows the build backend, without probing a device.
+_filter_hip_allocator_config(os.environ)
 
 _ANIMA_DEFAULT_TARGET_FAMILIES = frozenset({"anima"})
 NETWORK_KWARG_ALLOWLIST: tuple[str, ...] = all_network_kwargs()
@@ -363,7 +389,8 @@ def maybe_apply_jetfire_base(args, network, *, unet=None, accelerator=None) -> b
 
     mode = getattr(args, "jetfire_mode", "bidirectional_int8")
     device = getattr(accelerator, "device", None)
-    if getattr(device, "type", None) == "cuda":
+    is_hip = is_rocm_backend()
+    if getattr(device, "type", None) == "cuda" and not is_hip:
         from library.training.compat.quant_checks import (
             jetfire_arch_warning,
             jetfire_backward_error,
@@ -371,7 +398,9 @@ def maybe_apply_jetfire_base(args, network, *, unet=None, accelerator=None) -> b
 
         try:
             capability = torch.cuda.get_device_capability(device)
-        except Exception:  # noqa: BLE001 - a failed capability probe leaves the architecture unknown
+        except Exception:  # noqa: BLE001 - only the optional architecture hint can be skipped
+            if mode == "forward_int8_backward_bf16":
+                raise
             capability = None
         warning = jetfire_arch_warning(capability)
         if warning:
@@ -405,7 +434,10 @@ def maybe_apply_jetfire_base(args, network, *, unet=None, accelerator=None) -> b
     if k128_names:
         logger.info("[jetfire] K128 forward, K32 dY, projections=%d names=%s",
                     summary.k128_projections, args._jetfire_k128_names)
-    args._jetfire_backend = "cuda" if is_jetfire_cuda_loaded() else "triton"
+    if summary.mode.startswith("bw_"):
+        args._jetfire_backend = summary.mode
+    else:
+        args._jetfire_backend = "cuda" if not is_hip and is_jetfire_cuda_loaded() else "triton"
     logger.info(
         "[jetfire] mode=%s scope=%s scale_format=%s backward_scale_format=%s "
         "lora_patched=%d module_replaced=%d skipped=%d freed_base_bytes=%d packed_bytes=%d "
@@ -463,6 +495,9 @@ def should_auto_enable_lora_fp32_compute(args, accelerator, net_kwargs: dict) ->
     if getattr(args, "mixed_precision", None) != "fp16":
         return False
     if not torch.cuda.is_available():
+        return False
+
+    if is_rocm_backend():
         return False
     device = getattr(accelerator, "device", None)
     try:

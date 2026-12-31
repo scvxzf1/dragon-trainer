@@ -1,9 +1,26 @@
 """Streaming nonlinear producers for the row-major Jetfire payload."""
 import triton
 import triton.language as tl
-from triton.language.extra.cuda import libdevice
 
-from ._jetfire_triton_kernels import _scale_tiles, _store_tiles
+from ._jetfire_triton_kernels import _IS_HIP, _rint, _scale_tiles, _store_tiles, libdevice
+
+
+@triton.jit
+def _portable_tanh(x):
+    return 2.0 * tl.sigmoid(2.0 * x) - 1.0
+
+
+# Share the quantizer's backend. HCU rejects CUDA __nv_tanhf in both forward and backward.
+_tanh = getattr(libdevice, "tanh", None) or _portable_tanh
+_erf = getattr(libdevice, "erf", None) or tl.erf
+_HIP_NORM = tl.constexpr(_IS_HIP)
+
+
+def _forward_warps(kernel):
+    # The elementwise and norm launchers request eight NVIDIA warps (256 threads).
+    if not _IS_HIP:
+        return kernel
+    return triton.heuristics({"num_warps": lambda args: min(4, args.get("num_warps", 4))})(kernel)
 
 
 @triton.jit
@@ -22,10 +39,11 @@ def _emit(value, Y, Q, S, M, K, rows, cols, mask, start_k, ROW_TILES: tl.constex
     padded = tl.where(mask, rounded.to(tl.float32), 0.0)
     tile = padded.reshape((ROW_TILES, 32, COL_TILES, 32))
     scaled, stored = _scale_tiles(tile, IS_E8M0, CHECK_FINITE, K128)
-    _store_tiles(Q, S, libdevice.rint(scaled), stored, M, tl.cdiv(K, 32),
+    _store_tiles(Q, S, _rint(scaled), stored, M, tl.cdiv(K, 32),
                  tl.program_id(0) * ROW_TILES, start_k, ROW_TILES, COL_TILES)
 
 
+@_forward_warps
 @triton.jit
 def _fused_gelu_quantize_block_int8_2d_kernel(
     X, Y, Q, S, M, K, ROW_TILES: tl.constexpr, COL_TILES: tl.constexpr,
@@ -35,9 +53,9 @@ def _fused_gelu_quantize_block_int8_2d_kernel(
     rows, cols, mask = _tile_coords(M, K, ROW_TILES, COL_TILES)
     value = tl.load(X + rows[:, None] * K + cols[None, :], mask, other=0).to(tl.float32)
     if APPROX_TANH:
-        cdf = libdevice.tanh(0.7978845608028654 * (value + 0.044715 * value * value * value))
+        cdf = _tanh(0.7978845608028654 * (value + 0.044715 * value * value * value))
     else:
-        cdf = libdevice.erf(value * 0.7071067811865475)
+        cdf = _erf(value * 0.7071067811865475)
     _emit(0.5 * value * (1.0 + cdf), Y, Q, S, M, K, rows, cols, mask, tl.program_id(1) * COL_TILES,
           ROW_TILES, COL_TILES, IS_E8M0, WRITE_FP, CHECK_FINITE, K128)
 
@@ -49,15 +67,16 @@ def _fused_gelu_bwd_kernel(X, DY, DX, NUMEL, APPROX_TANH: tl.constexpr, BLOCK: t
     value = tl.load(X + offsets, mask, other=0).to(tl.float32)
     grad = tl.load(DY + offsets, mask, other=0).to(tl.float32)
     if APPROX_TANH:
-        cdf = libdevice.tanh(0.7978845608028654 * (value + 0.044715 * value * value * value))
+        cdf = _tanh(0.7978845608028654 * (value + 0.044715 * value * value * value))
         factor = 0.7978845608028654 * (1.0 + 0.134145 * value * value)
         deriv = 0.5 * (1.0 + cdf + value * (1.0 - cdf * cdf) * factor)
     else:
-        cdf = libdevice.erf(value * 0.7071067811865475)
+        cdf = _erf(value * 0.7071067811865475)
         deriv = 0.5 * (1.0 + cdf) + 0.3989422804014327 * value * tl.exp(-0.5 * value * value)
     tl.store(DX + offsets, grad * deriv, mask)
 
 
+@_forward_warps
 @triton.jit
 def _fused_swiglu_quantize_block_int8_2d_kernel(
     G, U, Y, Q, S, M, K, ROW_TILES: tl.constexpr, COL_TILES: tl.constexpr,
@@ -84,6 +103,7 @@ def _fused_swiglu_bwd_kernel(G, U, DY, DG, DU, NUMEL, BLOCK: tl.constexpr):
     tl.store(DU + offsets, grad * gate * sigmoid, mask)
 
 
+@_forward_warps
 @triton.jit
 def _fused_situ_glu_quantize_block_int8_2d_kernel(
     X, Y, Q, S, M, K, ROW_TILES: tl.constexpr, COL_TILES: tl.constexpr,
@@ -94,8 +114,8 @@ def _fused_situ_glu_quantize_block_int8_2d_kernel(
     offsets = rows[:, None] * (2 * K) + cols[None, :]
     hidden = tl.load(X + offsets, mask, other=0).to(tl.float32)
     gate = tl.load(X + offsets + K, mask, other=0).to(tl.float32)
-    active = 4.0 * libdevice.tanh(gate / 4.0) * tl.sigmoid(gate)
-    bounded = 25.0 * libdevice.tanh(hidden / 25.0)
+    active = 4.0 * _tanh(gate / 4.0) * tl.sigmoid(gate)
+    bounded = 25.0 * _tanh(hidden / 25.0)
     _emit(active * bounded, Y, Q, S, M, K, rows, cols, mask, tl.program_id(1) * COL_TILES,
           ROW_TILES, COL_TILES, IS_E8M0, WRITE_FP, CHECK_FINITE, K128)
 
@@ -122,8 +142,8 @@ def _fused_situ_glu_bwd_kernel(
     hidden = tl.load(X + base, mask, other=0).to(tl.float32)
     gate = tl.load(X + base + K, mask, other=0).to(tl.float32)
     grad = _load_grad(DY, grad_extra_ptr, row * K + cols, mask, HAS_GRAD_EXTRA)
-    tg = libdevice.tanh(gate / 4.0)
-    th = libdevice.tanh(hidden / 25.0)
+    tg = _tanh(gate / 4.0)
+    th = _tanh(hidden / 25.0)
     sigmoid = tl.sigmoid(gate)
     dh = grad * (4.0 * tg * sigmoid) * (1.0 - th * th)
     dg = grad * (25.0 * th) * sigmoid * ((1.0 - tg * tg) + 4.0 * tg * (1.0 - sigmoid))
@@ -195,6 +215,28 @@ def _round_product(value, X, WEIGHT, SCALE, HAS_WEIGHT: tl.constexpr,
 
 
 @triton.jit
+def _emit_norm_tile(
+    X, WEIGHT, BIAS, SCALE, SHIFT, Y, Q, S, rows, mod_rows, mean, rstd, M, D, start,
+    BLOCK_K: tl.constexpr, HAS_WEIGHT: tl.constexpr, HAS_BIAS: tl.constexpr, HAS_MOD: tl.constexpr,
+    IS_E8M0: tl.constexpr, WRITE_FP: tl.constexpr, CHECK_FINITE: tl.constexpr,
+    ROUND_INPUT: tl.constexpr, ROUND_AFFINE: tl.constexpr, HAS_SHIFT: tl.constexpr,
+):
+    cols = start + tl.arange(0, BLOCK_K)
+    mask = (rows[:, None] < M) & (cols[None, :] < D)
+    values = tl.load(X + rows[:, None] * D + cols[None, :], mask, other=0).to(tl.float32)
+    norm = (values - mean[:, None]) * rstd[:, None]
+    result = _affine(norm, X, WEIGHT, BIAS, cols, D, HAS_WEIGHT, HAS_BIAS, ROUND_INPUT, ROUND_AFFINE)
+    if HAS_MOD:
+        indices = mod_rows[:, None] * D + cols[None, :]
+        factor = _mod_factor(SCALE, indices, mask, ROUND_INPUT or ROUND_AFFINE)
+        result = _round_product(result * factor, X, WEIGHT, SCALE, HAS_WEIGHT, ROUND_INPUT, ROUND_AFFINE)
+        if HAS_SHIFT:
+            result = result + tl.load(SHIFT + indices, mask, other=0).to(tl.float32)
+    _emit(result, Y, Q, S, M, D, rows, cols, mask, start // 32, 1, BLOCK_K // 32, IS_E8M0, WRITE_FP, CHECK_FINITE)
+
+
+@_forward_warps
+@triton.jit
 def _fused_norm_mod_quantize_block_int8_2d_kernel(
     X, WEIGHT, BIAS, SCALE, SHIFT, SAMPLE_IDS, Y, Q, S, RSTD, MEAN, M, D, SEQ_LEN, EPS,
     BLOCK_K: tl.constexpr, IS_LAYERNORM: tl.constexpr, HAS_WEIGHT: tl.constexpr, HAS_BIAS: tl.constexpr,
@@ -208,21 +250,18 @@ def _fused_norm_mod_quantize_block_int8_2d_kernel(
         tl.store(RSTD + rows, rstd, rows < M)
     if IS_LAYERNORM and MEAN is not None:
         tl.store(MEAN + rows, mean, rows < M)
-    if HAS_MOD:
-        mod_rows = _mod_rows(SAMPLE_IDS, rows, M, SEQ_LEN, HAS_SAMPLE_IDS)
-    for start in tl.range(0, D, BLOCK_K, num_stages=1, disable_licm=True):
-        cols = start + tl.arange(0, BLOCK_K)
-        mask = (rows[:, None] < M) & (cols[None, :] < D)
-        values = tl.load(X + rows[:, None] * D + cols[None, :], mask, other=0).to(tl.float32)
-        norm = (values - mean[:, None]) * rstd[:, None]
-        result = _affine(norm, X, WEIGHT, BIAS, cols, D, HAS_WEIGHT, HAS_BIAS, ROUND_INPUT, ROUND_AFFINE)
-        if HAS_MOD:
-            indices = mod_rows[:, None] * D + cols[None, :]
-            factor = _mod_factor(SCALE, indices, mask, ROUND_INPUT or ROUND_AFFINE)
-            result = _round_product(result * factor, X, WEIGHT, SCALE, HAS_WEIGHT, ROUND_INPUT, ROUND_AFFINE)
-            if HAS_SHIFT:
-                result = result + tl.load(SHIFT + indices, mask, other=0).to(tl.float32)
-        _emit(result, Y, Q, S, M, D, rows, cols, mask, start // 32, 1, BLOCK_K // 32, IS_E8M0, WRITE_FP, CHECK_FINITE)
+    mod_rows = _mod_rows(SAMPLE_IDS, rows, M, SEQ_LEN, HAS_SAMPLE_IDS) if HAS_MOD else None
+    if _HIP_NORM:
+        # DTK's Triton 3.3 tl.range has no disable_licm keyword.
+        for start in tl.range(0, D, BLOCK_K, num_stages=1):
+            _emit_norm_tile(X, WEIGHT, BIAS, SCALE, SHIFT, Y, Q, S, rows, mod_rows, mean, rstd, M, D, start,
+                            BLOCK_K, HAS_WEIGHT, HAS_BIAS, HAS_MOD, IS_E8M0, WRITE_FP, CHECK_FINITE,
+                            ROUND_INPUT, ROUND_AFFINE, HAS_SHIFT)
+    else:
+        for start in tl.range(0, D, BLOCK_K, num_stages=1, disable_licm=True):
+            _emit_norm_tile(X, WEIGHT, BIAS, SCALE, SHIFT, Y, Q, S, rows, mod_rows, mean, rstd, M, D, start,
+                            BLOCK_K, HAS_WEIGHT, HAS_BIAS, HAS_MOD, IS_E8M0, WRITE_FP, CHECK_FINITE,
+                            ROUND_INPUT, ROUND_AFFINE, HAS_SHIFT)
 
 
 @triton.jit

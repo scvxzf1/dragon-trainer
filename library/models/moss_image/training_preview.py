@@ -11,13 +11,36 @@ import torch
 
 from library.models.moss_image.sampling import generate_moss_image
 from library.runtime.accelerator import prepare_dtype
+from library.runtime.device_backend import is_rocm_backend
 from library.training.preview_lifecycle import preview_lifecycle
 from library.training.preview_lifecycle import apply_preview_router_conditioning
 from library.training.sample_preview_common import (
     atomic_save_preview_latent, finish_preview_batch, load_prompts, should_sample,
 )
+from networks.attention_dispatch import sdpa_backend_context
 
 logger = logging.getLogger(__name__)
+
+
+def validate_moss_sampling_backend(device) -> None:
+    """Check the SiTU kernel's libdevice binding when local or inherited fusion is active."""
+    if not is_rocm_backend() or torch.device(device).type != "cuda":
+        return
+    from library.models.moss_image.triton_ops import situ_fusion_enabled
+
+    if not situ_fusion_enabled():
+        return
+    from library.ops import activations
+
+    # Both backends can be installed. SiTU uses the module bound in activations.
+    provider = getattr(activations, "libdevice", None)
+    name = getattr(provider, "__name__", None)
+    required = "triton.language.extra.hip.libdevice"
+    if name != required or not callable(getattr(provider, "tanh", None)):
+        raise RuntimeError(
+            f"MOSS-Image fused SiTU on HIP requires {required}.tanh (bound module: {name!r}). "
+            "Disable SiTU in moss_triton_fusion and activation fusion in dit_triton_fusion."
+        )
 
 
 def _resolve_sample_spec(args, prompt_dict, prompt_replacement):
@@ -74,6 +97,7 @@ def _stage_latent(args, latents, spec, epoch, steps):
 
 
 def _sample_local(accelerator, args, dit, network, prompts, outputs, replacement, epoch, steps):
+    validate_moss_sampling_backend(accelerator.device)
     dtype, _ = prepare_dtype(args)
     with preview_lifecycle(dit, network, disable_block_swap=getattr(args, "disable_block_swap_for_eval", False)):
         with torch.no_grad(), accelerator.autocast():
@@ -100,6 +124,7 @@ def _sample_local(accelerator, args, dit, network, prompts, outputs, replacement
                     ),
                 )
                 _stage_latent(args, latents, spec, epoch, steps)
+                del latents
 
 
 def sample_images(
@@ -151,7 +176,8 @@ def decode_moss_latent(vae, latent):
 
     if latent.ndim != 4 or latent.shape[1] != 128:
         raise ValueError("MOSS preview decoder expects [B,128,H,W]")
-    with torch.no_grad():
+    # Diffusers VAE attention bypasses the DiT dispatcher, including during retries.
+    with torch.no_grad(), sdpa_backend_context("torch"):
         latent = latent.to(device=model_device(vae), dtype=vae.dtype)
         return pixels_to_image(decode_moss_latents(vae, latent))
 

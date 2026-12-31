@@ -1,7 +1,8 @@
 """Qwen preview configuration and temporary, lossless block residency."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from collections.abc import Mapping
+import gc
 import logging
 from library.training.preview_decode_config import (
     add_arguments as add_decode_arguments, configuration_errors as decode_errors,
@@ -66,6 +67,79 @@ def needs_preview_offloader(config):
             and _get(config, "qwen_sample_blocks_to_swap", 0) > 0)
 
 
+def is_hip_device(device):
+    # Keep torch and the attention providers out of CLI/config-only imports.
+    if getattr(device, "type", None) != "cuda":
+        return False
+    from library.runtime.device_backend import is_rocm_backend
+
+    return is_rocm_backend()
+
+
+def qwen_sdpa_context(device):
+    """Constrain implicit Transformers/Diffusers SDPA only on HIP."""
+    if not is_hip_device(device):
+        return nullcontext()
+    from networks.attention_dispatch import sdpa_backend_context
+
+    return sdpa_backend_context("torch")
+
+
+def empty_qwen_cache(device):
+    """Call after offload and collection. DTK may still have pending stream work."""
+    import torch
+
+    if device.type != "cuda":
+        return
+    if is_hip_device(device):
+        with torch.cuda.device(device):
+            torch.cuda.synchronize(device)
+            torch.cuda.empty_cache()
+    else:
+        torch.cuda.empty_cache()
+
+
+def _preview_device(model, offloader):
+    from library.runtime.device_backend import is_rocm_backend
+
+    if not is_rocm_backend():
+        return None
+    # The first block can be parked on CPU during training.
+    device = getattr(offloader, "device", None)
+    if device is None:
+        device = getattr(model, "device", None)
+    if device is None and hasattr(model, "parameters"):
+        device = next((p.device for p in model.parameters() if p.device.type == "cuda"), None)
+    if isinstance(device, str):
+        import torch
+
+        return torch.device(device)
+    return device
+
+
+@contextmanager
+def _preview_execution(device):
+    """Release temporary preview allocations before restoring training residency."""
+    if not is_hip_device(device):
+        yield
+        return
+    error = None
+    try:
+        with qwen_sdpa_context(device):
+            yield
+    except BaseException as exc:
+        error = exc
+        raise
+    finally:
+        try:
+            gc.collect()
+            empty_qwen_cache(device)
+        except Exception as cleanup_error:
+            if error is None:
+                raise
+            error.add_note(f"Qwen preview cleanup failed: {cleanup_error!r}")
+
+
 @contextmanager
 def preview_swap_scope(model, config):
     """Restore the training topology even when entry or generation fails."""
@@ -95,7 +169,8 @@ def preview_swap_scope(model, config):
         switch = getattr(model, "switch_block_swap_for_inference", None)
         if switch:
             switch()
-        yield
+        with _preview_execution(_preview_device(model, offloader)):
+            yield
     except BaseException as exc:
         error = exc
         raise
@@ -130,7 +205,8 @@ def preview_state_scope(model, network, device):
             if network is not None:
                 from library.training.preview_lifecycle import reset_network_preview_routing
                 reset_network_preview_routing(network, include_timestep_mask=True)
-            yield
+            with _preview_execution(device):
+                yield
         except BaseException as exc:
             error = exc
             raise

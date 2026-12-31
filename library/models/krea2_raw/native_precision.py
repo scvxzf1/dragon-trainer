@@ -4,6 +4,19 @@ from types import MethodType
 import torch
 import torch.nn.functional as F
 
+from library.runtime.device_backend import is_rocm_backend
+
+
+def _reject_hip_fp8(
+    dtype: torch.dtype | None, *, source: str = "DiT", alternative: str = "BF16"
+) -> None:
+    # HIP exposes GCN versions through the CUDA API. They are not NVIDIA SMs.
+    # Check CPU-staged weights too, before a cast can hide their source dtype.
+    if is_rocm_backend() and str(dtype).startswith("torch.float8_"):
+        raise ValueError(
+            f"Krea-2 {source} cannot use FP8 ({dtype}) on ROCm/HIP/DTK. Use {alternative}."
+        )
+
 
 def _fp32_linear(self, x):
     # Installed before LoRA: its org_forward retains this base computation;

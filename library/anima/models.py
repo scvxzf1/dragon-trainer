@@ -2357,7 +2357,7 @@ class Anima(ExplicitBlockSwapMixin, nn.Module):
             )
             import torch._inductor.config as _inductor_config
 
-            if _inductor_config.triton.mix_order_reduction and straddles_4096:
+            if getattr(_inductor_config.triton, "mix_order_reduction", False) and straddles_4096:
                 from library.runtime.dynamo import pin_inductor_flag
 
                 pin_inductor_flag("triton.mix_order_reduction", False)
@@ -3099,9 +3099,10 @@ class LLMAdapterAttention(nn.Module):
             value_states = value_states.transpose(1, 2)
             # Expand kv_mask to 4D for SDPA broadcasting: [B, L] → [B, 1, 1, L]
             sdpa_mask = kv_mask[:, None, None, :] if kv_mask is not None else None
-            attn_output = F.scaled_dot_product_attention(
-                query_states, key_states, value_states, attn_mask=sdpa_mask
-            )
+            with attention_dispatch.sdpa_backend_context("torch"):
+                attn_output = F.scaled_dot_product_attention(
+                    query_states, key_states, value_states, attn_mask=sdpa_mask
+                )
             attn_output = attn_output.transpose(1, 2)
 
         attn_output = attn_output.reshape(*input_shape, -1).contiguous()

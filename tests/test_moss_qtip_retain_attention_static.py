@@ -276,8 +276,15 @@ def test_efficient_retains_padded_lse_and_philox(monkeypatch, fail_backward):
         assert not use_flash
         return x.unflatten(-1, (3, heads, dim)).unbind(2)
 
+    def post(block, x, attn, mod, *, replay_grad=None):
+        if torch.is_grad_enabled():
+            assert torch.equal(replay_grad, dy)
+        else:
+            assert replay_grad is None
+        return attn
+
     monkeypatch.setattr(retain, "_pre_attn", pre)
-    monkeypatch.setattr(retain, "_post_attn", lambda block, x, attn, mod: attn)
+    monkeypatch.setattr(retain, "_post_attn", post)
     y = retain.run_retained_attention_block(block, x, torch.empty(0), torch.empty(0))
     ctx = y.grad_fn
     assert ctx.attn_mode == "efficient" and len(ctx.saved_tensors) == 5
@@ -446,7 +453,8 @@ def test_disconnected_attention(cpu_attention, monkeypatch, use_x):
     blocks, adapters = _stack()
     x, rope, mod = _inputs(blocks[0])
 
-    def post(block, x, attn, modulation):
+    def post(block, x, attn, modulation, *, replay_grad=None):
+        assert (replay_grad is not None) == torch.is_grad_enabled()
         return x * 2 if use_x else torch.zeros_like(x)
 
     monkeypatch.setattr(retain, "_post_attn", post)
@@ -472,7 +480,7 @@ def test_strided_qkv_and_attention_grad(cpu_attention, monkeypatch):
     def pre(*args, **kwargs):
         return tuple(strided(t) for t in original_pre(*args, **kwargs))
 
-    def post(block, x, attn, modulation):
+    def post(block, x, attn, modulation, *, replay_grad=None):
         if attn.requires_grad:
 
             def grad_hook(grad):
@@ -480,7 +488,7 @@ def test_strided_qkv_and_attention_grad(cpu_attention, monkeypatch):
                 return strided(grad)
 
             attn.register_hook(grad_hook)
-        return original_post(block, x, attn, modulation)
+        return original_post(block, x, attn, modulation, replay_grad=replay_grad)
 
     monkeypatch.setattr(retain, "_pre_attn", pre)
     monkeypatch.setattr(retain, "_post_attn", post)

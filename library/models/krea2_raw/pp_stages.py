@@ -44,6 +44,8 @@ import torch.nn.functional as F
 from torch import Tensor, nn
 
 from library.models.krea2_raw.dit import _mask, temb
+from library.models.krea2_raw.native_precision import _reject_hip_fp8
+from library.runtime.device_backend import is_rocm_backend
 
 __all__ = [
     "Krea2StageState",
@@ -72,6 +74,10 @@ def krea2_token_cap(txtlen: int, imglen: int) -> int:
     total = int(txtlen) + int(imglen)
     pad = (-total) % 256
     return total + pad
+
+
+def _check_pp_activation(dtype: torch.dtype | None, name: str) -> None:
+    _reject_hip_fp8(dtype, source=f"PP {name}", alternative="mixed_precision=fp16")
 
 
 def _run_block_range(
@@ -114,6 +120,8 @@ def krea2_forward_first(
     """Run ``model.forward`` up to (and including) the leading block range."""
 
     compute_dtype = img.dtype
+    _check_pp_activation(compute_dtype, "first-stage image")
+    _check_pp_activation(context.dtype, "first-stage context")
     img = model.first(img).to(compute_dtype)
 
     t = model.tmlp(
@@ -173,6 +181,7 @@ def krea2_forward_last(
     """Run the trailing block range, the final layer and the image text-slice."""
 
     compute_dtype = state.hidden.dtype
+    _check_pp_activation(compute_dtype, "last-stage hidden state")
     attention_mask = _mask(state.mask, getattr(model, "attn_mode", "torch"))
     hidden = _run_block_range(blocks, state.hidden, state.tvec, state.freqs, attention_mask)
     final = model.last(hidden, state.tembed).to(compute_dtype)
@@ -246,6 +255,7 @@ class _Krea2StageBase(nn.Module):
         network: object | None = None,
     ) -> None:
         super().__init__()
+        _check_pp_activation(activation_dtype, f"stage {stage_index} activation_dtype")
         object.__setattr__(self, "_model", model)
         object.__setattr__(self, "_network", network)
         object.__setattr__(self, "_blocks", list(blocks))
@@ -351,7 +361,7 @@ class _Krea2StageBase(nn.Module):
                     owned.append(parameter)
         return owned
 
-    def _autocast(self):
+    def _autocast(self, device: torch.device):
         """Mirror ``_AnimaStageBase._trainer_autocast`` for the fp16 contract.
 
         fp16 policy promotes the residual stream to fp32 while the weights stay
@@ -364,7 +374,7 @@ class _Krea2StageBase(nn.Module):
         dtype = self._activation_dtype  # type: ignore[attr-defined]
         if dtype != torch.float16:
             return contextlib.nullcontext()
-        device = next(self._model.parameters()).device  # type: ignore[attr-defined]
+        # The first model parameter may belong to a different stage parked on CPU.
         if device.type == "cpu":
             return contextlib.nullcontext()
         return torch.autocast(device_type=device.type, dtype=torch.float16)
@@ -478,7 +488,7 @@ class Krea2FirstStage(_Krea2StageBase):
             patch=patch,
             device=latents_4d.device,
         )
-        with self._autocast():
+        with self._autocast(latents_4d.device):
             state = krea2_forward_first(
                 self.model,
                 self.blocks,
@@ -568,7 +578,7 @@ class Krea2LastStage(_Krea2StageBase):
             txtlen=self._max_text_tokens,  # type: ignore[attr-defined]
             imglen=self._img_tokens,  # type: ignore[attr-defined]
         )
-        with self._autocast():
+        with self._autocast(hidden.device):
             return krea2_forward_last(self.model, self.blocks, state)
 
 
@@ -595,8 +605,6 @@ class _SwappedBlockSlot:
                 shape = tuple(param.shape)
                 cpu_view = slab.narrow(0, offset, numel).view(shape)
                 cpu_view.copy_(param.data.detach(), non_blocking=False)
-                param._cpu_pinned = cpu_view  # type: ignore[attr-defined]
-                param.data = cpu_view
                 self.specs.append((param, dt, offset, shape, cpu_view))
                 offset += numel
             self.pinned_slabs[dt] = slab
@@ -747,30 +755,51 @@ def enable_stage_block_swap(stage_blocks, device, num_swap: int = 2) -> list[int
     draining both staging slots to 0 bytes outside the swapped block range.
     """
 
+    num_swap = int(num_swap)
+    if num_swap <= 0:
+        return []
     target_device = torch.device(device)
+    # Resolve the rank's current device once, including on HIP. A type-only
+    # match could park another rank's frozen weights on CPU.
+    if target_device.type == "cuda" and target_device.index is None:
+        target_device = torch.device("cuda", torch.cuda.current_device())
+    elif target_device.type == "cpu":
+        target_device = torch.device("cpu")
     owned = [
         (index, block)
         for index, block in enumerate(stage_blocks)
-        if any(True for _ in block.parameters())
-        and all(
-            p.device.type == target_device.type
-            for p in block.parameters()
-            if not p.requires_grad
-        )
+        if {p.device for p in block.parameters() if not p.requires_grad} == {target_device}
     ]
-    if len(owned) <= 1 or num_swap <= 0:
+    if len(owned) <= 1:
         return []
 
     pin = target_device.type == "cuda"
-    slots: list[_SwappedBlockSlot] = []
-    for global_index, block in owned[1 : 1 + int(num_swap)]:
-        slot = _SwappedBlockSlot(block, global_index=global_index, pin=pin)
-        if slot.specs:
-            slots.append(slot)
-    if not slots:
-        return []
+    try:
+        slots = [
+            _SwappedBlockSlot(block, global_index=index, pin=pin)
+            for index, block in owned[1 : 1 + num_swap]
+        ]
+        swapper = _AsyncStageBlockSwapper(slots, target_device)
+    except (RuntimeError, OSError, AttributeError) as exc:
+        if pin and is_rocm_backend():
+            exc.add_note(
+                f"Krea-2 PP block swap on ROCm/HIP/DTK ({target_device}) requires "
+                "pinned host memory and a copy stream. Check pipeline_parallel_blocks_to_swap."
+            )
+        raise
 
-    swapper = _AsyncStageBlockSwapper(slots, target_device)
+    # Only park weights once every slab and the copy stream are ready.
+    for slot in slots:
+        for param, _dt, _offset, _shape, cpu_view in slot.specs:
+            param._cpu_pinned = cpu_view  # type: ignore[attr-defined]
+            param.data = cpu_view
+    return _install_stage_swap_hooks(owned, swapper)
+
+
+def _install_stage_swap_hooks(
+    owned: list[tuple[int, nn.Module]], swapper: _AsyncStageBlockSwapper
+) -> list[int]:
+    slots = swapper.slots
     last_slot_pos = len(slots) - 1
 
     # Trigger forward H2D prefetch of slot 0 while the leading resident block computes.
