@@ -62,8 +62,33 @@
 | `bf16_rope3`（+三合一 RoPE） | `1.00 s` | `1.18 s/it` | `9.95 GiB` | `30.6 / 31.8 GiB` | `0.353` | `8.46×` | `1.01×` |
 | **`bw_rocblas_fuse_lora16`**（**+硬件 `v_mmac` 融合 `LoRA(r=16)` 尾声 + 三合一 RoPE**，`fused_r16=252`） | **`0.93–0.94 s`** | **`1.11 s/it`** | **`5.52 GiB`** | **`26.2 / 27.5 GiB`** | **`0.354`** | **`9.00×–9.10×`** | **`1.08×` 更快 + `-4.4 GiB`** |
 | `bw_rocblas_fuse_skip_o`（跳过 `.o`） | `0.94 s` | `1.15 s/it` | `5.82 GiB` | `26.5 / 27.8 GiB` | `0.354` | `9.00×` | `1.07×`（融合 LoRA 后 `.o` 不再倒挂） |
+| `bf16_r2_fused`（BF16 + `situ v4` + `rope v3` + `residual`） | **`0.98 s`** | `1.17 s/it` | `9.95 GiB` | `30.6 / 31.8 GiB` | `0.353` | `8.63×` | `1.03×` |
+| **`all_r2_no_rope`**（**+ Wave 1/2 全量 HIP 融合：`situ v4` + `lora_fwd/bwd v4_lds16` + `res` + `norm_quant` + `share_qkv`**） | **`0.85 s`** | **`1.02 s/it`** | **`5.52 GiB`** | **`25.1 / 26.4 GiB`** | **`0.354`** | **`9.95×`** | **`1.19×` 更快 + `-5.5 GiB`** |
+| **`all_r2_rope_v3`**（再加 `rope v3`） | **`0.85 s`** | `1.03 s/it` | **`5.52 GiB`** | **`25.1 / 26.4 GiB`** | **`0.354`** | **`9.95×`** | **`1.19×` 更快 + `-5.5 GiB`** |
+| **`all_r2_rope_v3_gckpt`**（+ `--gradient_checkpointing`） | **`1.14 s`** | **`1.32 s/it`** | **`5.52 GiB`** | **`7.34 / 8.18 GiB`** | **`0.354`** | **`7.42×`** | 较旧 `bw_rocblas_gckpt`（`1.32 s`）快 **`1.16×`（`-180 ms`）**，峰值 `-76%` |
 
-### 4.1 深度剖析结论：为何仍停在 `~0.93–0.94 s/step`
+### 4.2 Wave 1–2 多路 Codex HIP 融合迭代（2026-12-31）
+
+通过 5 个独立隔离工作树（`bw-fuse-situ`、`bw-fuse-rope`、`bw-fuse-lora-bwd`、`bw-fuse-norm-quant`、`bw-mmac-tail`）并发交付与 R2 迭代，全部通过真卡校验（`cos ≥ 0.99999`）并按实测择优合入：
+
+| 算子（MOSS `M=4370`，42L 口径） | 原始基线 | R1 最佳 | **R2 最佳（已接线）** | 加速比 | ×42 层净省 | 备注 |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| `SiTU-GLU` fwd+bwd（`bw_situ_kernels.hip`） | `1.048 ms` | `hip_v2` `0.809 ms` | **`hip_v4` `0.234 + 0.331 = 0.564 ms`** | **`1.86×`** | `-20.3 ms` | `LDS=0` / `Scratch=0`，`75.4%` HBM 屋顶（bwd `80.7%`） |
+| `QKNorm+RoPE` fwd+bwd（`bw_rope_kernels.hip`） | `1.127 ms`（`bhsd` `1.231`） | `v2` `0.475 ms` | **`v3` `0.217 + 0.243 = 0.460 ms`** | **`2.45×`** | `-28.0 ms` | 支持 `bshd`/`bhsd`；可训 bwd `2.641 → 0.330 ms`（`8.0×`） |
+| `LoRA16` FWD epilogue（`bw_lora_epilogue_kernels.hip`） | `1.121 ms` | `v3_lds8` `1.119 ms` | **`v4_lds16` `0.837 ms`** | **`1.34×`** | `-11.9 ms` | `64×128` 两段复用 `12.8 KB` LDS（4 CTA/CU） |
+| `LoRA16` BWD epilogue（`bw_lora_epilogue_kernels.hip`） | `1.189 ms` | `bwd_v3_lds8` `0.672 ms` | **`bwd_v4_lds16` `0.632 ms`** | **`1.88×`** | `-23.4 ms` | 融合 `c_i32*s + d_lx@dw`（`12.3 KB` LDS） |
+| `norm_mod_fwd+quant` / `res_gate_norm_mod_fwd+quant` | `0.205 / 0.237 ms` | **`0.145 / 0.191 ms`** | 同 R1（反向保留 Triton） | **`1.41× / 1.24×`** | `-4.4 ms` | 同步消除 Q/K/V 3 次重复 `quant`（`cos=1.000000`） |
+| `residual_fwd / bwd` | `0.107 / 0.060 ms` | **`0.064 / 0.055 ms`** | 同 R1 | **`1.67× / 1.10×`** | `-2.0 ms` | `cos=1.000000` |
+| *淘汰项*：`bw-mmac-tail`（`12 VGPR spill`） | `rocBLAS` `0.236–1.433 ms` | `0.431–1.913 ms` | 未合入 | `0.50–0.94×` | — | 诚实淘汰 |
+| *淘汰项*：`HIP norm_mod_bwd` / `res_gate_norm_mod_bwd` | Triton `0.100 / 0.129 ms` | `0.122 / 0.181 ms` | 未启用 | `0.72–0.82×` | — | 反向保留 Triton `_norm_mod_bwd_dx` |
+
+- **单层真实 MOSS `_Block` 消融（`M=4370`, 冻结 `norm/mod`）**：`baseline d58fb494` `18.797 ms` → **`ALL_R2_FUSED` `17.064 ms`（`1.102×`, `×42` 净省 `72.8 ms`）**，`cos_y=0.999999`、`cos_dx=0.999985`、`min_lora_g=0.999001`、`finite=True`；`k_bw_quant_rw_1pass<256, false>`（原 6 次）清零；`FA2 + _int_mm + LoRA epilogue + LoRA BF16 mm` 现占整层设备时间的 **`81.3%`**。
+- **真实 42L `train.py` 15 步逐开关二分**：`A_ctrl` `0.94 s` → `B_situ` `0.92 s`（`-20 ms`）、`C_rope` `0.94 s`、`D_lfwd` `0.93 s`（`-10 ms`）、`E_lbwd` `0.91 s`（`-30 ms`）、`F_normq` `0.90 s`（`-40 ms`, `-1.0 GiB`）。
+- **启用环境变量**（全部 opt-in，零影响默认/CUDA 路径）：
+  `DRAGON_BW_INT8_BACKEND=rocblas DRAGON_BW_INT8_FUSE_LORA=1 DRAGON_BW_INT8_FUSE_LORA_BWD=1 DRAGON_BW_HIP_LORA_FWD_VARIANT=v4_lds16 DRAGON_BW_HIP_LORA_BWD_VARIANT=v4_lds16 DRAGON_BW_HIP_FUSE_SITU=1 DRAGON_BW_HIP_SITU_VARIANT=v4 DRAGON_BW_HIP_FUSE_ROPE=1 DRAGON_BW_HIP_ROPE_VARIANT=v3 DRAGON_BW_HIP_FUSE_RESIDUAL=1 DRAGON_BW_HIP_FUSE_NORM_QUANT=1 DRAGON_BW_HIP_SHARE_QKV_QUANT=1`。
+- **同口径对比 GA102**：按 `bf16_eager` 等效口径，`MOSS_TRITON_FUSION`（`1.304×`）× `all_r2` INT8（`1.01 / 0.85 = 1.188×`）≈ **`1.55×`**，已逼近 GA102 的 **`1.567×`**（`1.291× × 1.214×`）。
+
+### 4.1 深度剖析结论：为何仍停在 `~0.93–0.94 s/step`（历史基线）
 
 - **Kineto 单步净耗时分解（42L MOSS `bw_rocblas_nogck`，`M≈4370`）**：
   - **FA2 注意力：`301.8 ms`（31.1%）** — 前向 `59.3 ms`（`165.6 TF/s`）、`dQ` `81.2 ms`（`121.2 TF/s`）、**`dK/dV` `161.3 ms`（仅 `60.9 TF/s`）**；

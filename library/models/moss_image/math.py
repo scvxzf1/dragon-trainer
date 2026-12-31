@@ -2,6 +2,9 @@
 # Adapted from MOSS-Image-SFT/pipeline_moss_image.py, HF revision
 # daf706d2e1c7a6369c17b6d1658671aee6db1ebe (Apache-2.0).
 """Official MOSS normalization, SiTU, RoPE, and transformer blocks."""
+import os
+from contextlib import nullcontext
+
 import torch
 from torch import nn
 from torch.utils.checkpoint import checkpoint
@@ -348,6 +351,14 @@ class _Block(nn.Module):
         if isinstance(y, tuple) or _has_jetfire_projection(projections):
             from library.quantization.jetfire_fused_wiring import project_shared_input
             q, k, v = project_shared_input(projections, y)
+        elif y.is_cuda and is_rocm_backend() and any(hasattr(layer, "_bw_i8_backend") for layer in projections):
+            from library.quantization._jetfire_hip_ops import bw_qkv_prequant
+
+            # BW has released the original weights, so even a partially packed
+            # triplet must call the individual layers instead of _packed_qkv.
+            share = all(hasattr(layer, "_bw_i8_backend") for layer in projections)
+            with bw_qkv_prequant(y) if share else nullcontext():
+                q, k, v = (layer(y) for layer in projections)
         else:
             packed = None
             if self._allow_qkv_pack and not getattr(self, "_jetfire_fused_enabled", False) and pack_fusion_enabled():
@@ -379,7 +390,25 @@ class _Block(nn.Module):
         dtype = _module_dtype(self.proj['q'])
         fused = getattr(self, "_jetfire_fused_enabled", False)
         use_norm = norm_fusion_enabled()
-        if fused and getattr(self, "_jetfire_qkv_ok", False):
+        bw_norm = (
+            x.is_cuda and is_rocm_backend() and not fused
+            and os.environ.get("DRAGON_BW_HIP_FUSE_NORM_QUANT", "0") == "1"
+            and x.dtype == dtype == modulation.dtype == torch.bfloat16
+            and not x.is_inference() and not torch.is_inference_mode_enabled()
+            and not modulation.requires_grad and _plain_norm(self.norm1) and _plain_norm(self.norm2)
+            and not self.norm1.weight.requires_grad and not self.norm2.weight.requires_grad
+            and (hasattr(self.proj["q"], "_bw_i8_backend") or hasattr(self.proj["ffn_up_gate"], "_bw_i8_backend"))
+        )
+        quant = None
+        if bw_norm:
+            from library.ops.norm_mod import bw_frozen_norm_mod_quant
+            from library.quantization._jetfire_hip_ops import shared_bw_prequant
+
+            if all(hasattr(self.proj[name], "_bw_i8_backend") for name in ("q", "k", "v")):
+                quant = bw_frozen_norm_mod_quant(x, self.norm1.weight, scale_a, shift_a)
+        if quant is not None:
+            _, y, q_y, s_y = quant
+        elif fused and getattr(self, "_jetfire_qkv_ok", False):
             from library.quantization.jetfire_fused_wiring import moss_norm
             y = moss_norm(self, x, self.norm1, scale_a, shift_a, dtype, None, "qkv")
         else:
@@ -388,7 +417,12 @@ class _Block(nn.Module):
             x.is_cuda and rope_fusion_enabled() and not rope.requires_grad
             and _plain_norm(self.q_norm) and _plain_norm(self.k_norm)
         )
-        q, k, v = self._qkv(y, fuse_qk_norm=fuse_qk)
+        if quant is not None:
+            with shared_bw_prequant(y, q_y, s_y):
+                q, k, v = self._qkv(y, fuse_qk_norm=fuse_qk)
+            del quant, q_y, s_y
+        else:
+            q, k, v = self._qkv(y, fuse_qk_norm=fuse_qk)
         attn_out = self.proj['o'](_attention(
             q, k, v, rope, self.heads, tables, use_flash=self.attn_mode == 'flash',
             q_weight=self.q_norm.weight if fuse_qk else None,
@@ -400,12 +434,26 @@ class _Block(nn.Module):
             del y, q, k, v, attn_out
             ffn_out = moss_ffn(self, x, scale_f, shift_f, dtype, None)
         else:
-            x, y = self._ffn_input(x, attn_out, gate_a, scale_f, shift_f, dtype, use_norm)
-            if situ_fusion_enabled():
-                ffn_in = fused_situ_glu(self.proj['ffn_up_gate'](y))
+            up_gate = self.proj['ffn_up_gate']
+            quant = None
+            if bw_norm and hasattr(up_gate, "_bw_i8_backend"):
+                quant = bw_frozen_norm_mod_quant(
+                    x, self.norm2.weight, scale_f, shift_f, out=attn_out, gate=gate_a,
+                )
+            if quant is not None:
+                x, y, q_y, s_y = quant
+                with shared_bw_prequant(y, q_y, s_y):
+                    combined = up_gate(y)
+                del quant, q_y, s_y
             else:
-                hidden, gate = self.proj['ffn_up_gate'](y).chunk(2, -1)
+                x, y = self._ffn_input(x, attn_out, gate_a, scale_f, shift_f, dtype, use_norm)
+                combined = up_gate(y)
+            if situ_fusion_enabled():
+                ffn_in = fused_situ_glu(combined)
+            else:
+                hidden, gate = combined.chunk(2, -1)
                 ffn_in = _situ(hidden, gate)
+            del combined
             ffn_out = self.proj['ffn_down'](ffn_in)
         return _residual(x, ffn_out, gate_f, use_norm)
 

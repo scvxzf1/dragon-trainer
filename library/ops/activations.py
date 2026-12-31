@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+import os
 from importlib import import_module
 
 import torch
@@ -33,6 +35,7 @@ def _situ_libdevice():
 
 
 libdevice = _situ_libdevice()
+_bw_situ_warned = False
 
 
 def _activation_launch(device: torch.device, width: int) -> tuple[int, dict[str, int]]:
@@ -269,6 +272,20 @@ class _FusedSituGLU(torch.autograd.Function):
 
 def fused_situ_glu(up_gate: torch.Tensor) -> torch.Tensor:
     """Compute MOSS SiTU-GLU from concatenated ``[hidden, gate]`` values."""
+    global _bw_situ_warned
+    if (up_gate.is_cuda and up_gate.dtype == torch.bfloat16 and is_rocm_backend()
+            and os.environ.get("DRAGON_BW_HIP_FUSE_SITU", "0") == "1"):
+        variant = os.environ.get("DRAGON_BW_HIP_SITU_VARIANT", "v2")
+        try:
+            from .bw_hip_situ import bw_fused_situ_glu
+
+            if variant not in ("v2", "v3", "v4"):
+                raise ValueError(f"Unsupported BW SiTU variant {variant!r}")
+            return bw_fused_situ_glu(up_gate, variant=variant)
+        except (ImportError, OSError, RuntimeError, ValueError, AttributeError) as exc:
+            if not _bw_situ_warned:
+                logging.getLogger(__name__).warning("BW SiTU %s unavailable, falling back to Triton: %s", variant, exc)
+                _bw_situ_warned = True
     return _FusedSituGLU.apply(up_gate)
 
 

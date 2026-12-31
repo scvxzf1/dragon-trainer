@@ -10,6 +10,8 @@ import subprocess
 import sys
 import tempfile
 import threading
+from contextlib import contextmanager, nullcontext
+from functools import cache, partial
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +32,7 @@ _LOCK = threading.RLock()
 _LIB: Any = None
 _LOAD_FAILED: str | None = None
 _STREAM_CACHE: dict[int, int] = {}
+_SHARED_PREQUANT = threading.local()
 
 
 def bw_int8_backend_mode() -> str:
@@ -192,6 +195,61 @@ def bw_quantize_rowwise(
     return q, s
 
 
+def _prequant_key(x: torch.Tensor):
+    # Inference tensors have no version counter, so mutations cannot be detected.
+    if (x.ndim not in (2, 3) or x.dtype != torch.bfloat16 or not x.is_contiguous()
+            or not x.numel() or x.is_inference() or x.is_neg()):
+        return None
+    return x.device, x.data_ptr(), x.shape, x._version
+
+
+def _shared_prequant_for(x: torch.Tensor):
+    slot = getattr(_SHARED_PREQUANT, "slot", None)
+    if slot is not None and slot[0] == _prequant_key(x):
+        return slot[1]
+    return None
+
+
+@contextmanager
+def shared_bw_prequant(x: torch.Tensor, q_x: torch.Tensor, s_x: torch.Tensor):
+    """Expose rowwise codes only to matching projections in this forward scope."""
+    key = _prequant_key(x)
+    if key is None:
+        yield
+        return
+    k = x.shape[-1]
+    m = x.numel() // k
+    if (q_x.shape != (m, k) or s_x.shape != (m,) or q_x.device != x.device or s_x.device != x.device
+            or q_x.dtype != torch.int8 or s_x.dtype != torch.float32
+            or not q_x.is_contiguous() or not s_x.is_contiguous()):
+        raise ValueError("Expected contiguous BW rowwise INT8 [M,K] and FP32 [M] on the input device")
+    previous = getattr(_SHARED_PREQUANT, "slot", None)
+    _SHARED_PREQUANT.slot = key, (q_x, s_x)
+    try:
+        yield
+    finally:
+        if previous is None:
+            del _SHARED_PREQUANT.slot
+        else:
+            _SHARED_PREQUANT.slot = previous
+
+
+def bw_qkv_prequant(x: torch.Tensor):
+    """Quantize once for three native projections unless norm1 already supplied the codes."""
+    if (not x.is_cuda or not is_rocm_backend() or _prequant_key(x) is None
+            or _shared_prequant_for(x) is not None or x.shape[-1] % 8 or x.numel() // x.shape[-1] < 17):
+        return nullcontext()
+    switch = os.environ.get("DRAGON_BW_HIP_SHARE_QKV_QUANT")
+    enabled = bw_int8_backend_mode() != "off" if switch is None else switch == "1"
+    if not enabled:
+        return nullcontext()
+    lib = ensure_bw_hip_loaded(x.device)
+    if lib is None:
+        return nullcontext()
+    q_x, s_x = bw_quantize_rowwise(x.view(-1, x.shape[-1]), lib)
+    return shared_bw_prequant(x, q_x, s_x)
+
+
 def _bw_fwd_2d(
     x_2d: torch.Tensor,
     w_packed: torch.Tensor,
@@ -199,6 +257,7 @@ def _bw_fwd_2d(
     bias: torch.Tensor | None,
     backend: str,
     lib: ctypes.CDLL,
+    prequant: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> torch.Tensor:
     m, k = x_2d.shape
     n = w_packed.shape[1] if backend == "rocblas" else w_packed.shape[0]
@@ -217,7 +276,7 @@ def _bw_fwd_2d(
             w_bf = (w_packed.to(torch.float32) * w_scale[:, None]).to(torch.bfloat16)
         return F.linear(x_2d, w_bf, bias)
 
-    q_x, s_x = bw_quantize_rowwise(x_2d, lib)
+    q_x, s_x = prequant if prequant is not None else bw_quantize_rowwise(x_2d, lib)
     y = torch.empty((m, n), dtype=torch.bfloat16, device=x_2d.device)
 
     if backend == "mmac" and (m & 127) == 0 and (n & 127) == 0 and (k & 63) == 0:
@@ -242,6 +301,13 @@ def _bw_fwd_2d(
     return y
 
 
+def _bw_bwd_mm(dy_2d, w_packed, w_scale, backend, lib):
+    # dX = (dY * w_scale[None, :]) @ W_q. Both epilogues use only the row scale.
+    q_dy, s_dy = bw_quantize_rowwise(dy_2d, lib, col_scale=w_scale)
+    w_mat = w_packed.T if backend == "rocblas" else w_packed
+    return torch._int_mm(q_dy, w_mat), s_dy
+
+
 def _bw_bwd_2d(
     dy_2d: torch.Tensor,
     w_packed: torch.Tensor,
@@ -262,10 +328,7 @@ def _bw_bwd_2d(
             w_bf = (w_packed.to(torch.float32) * w_scale[:, None]).to(torch.bfloat16)
         return dy_2d @ w_bf
 
-    # Exact fused backward: dX = dY @ W = (dY * w_scale[None, :]) @ W_q!
-    q_dy, s_dy = bw_quantize_rowwise(dy_2d, lib, col_scale=w_scale)
-    w_mat = w_packed.T if backend == "rocblas" else w_packed
-    c_i32 = torch._int_mm(q_dy, w_mat)
+    c_i32, s_dy = _bw_bwd_mm(dy_2d, w_packed, w_scale, backend, lib)
     dx = torch.empty((m, k), dtype=torch.bfloat16, device=dy_2d.device)
     rc = lib.bw_epilogue_i32_bf16(
         ctypes.c_void_p(c_i32.data_ptr()),
@@ -286,7 +349,7 @@ class _BWRowwiseLinearFn(torch.autograd.Function):
         ctx.orig_dtype = x.dtype
         ctx.orig_shape = x.shape
         x_2d = x.reshape(-1, x.shape[-1])
-        out = _bw_fwd_2d(x_2d, w_packed, w_scale, bias, backend, lib)
+        out = _bw_fwd_2d(x_2d, w_packed, w_scale, bias, backend, lib, _shared_prequant_for(x))
         return out.reshape(*x.shape[:-1], out.shape[-1]).to(x.dtype)
 
     @staticmethod
@@ -347,6 +410,30 @@ def make_bw_rowwise_forward(
     return forward, freed, packed
 
 
+@cache
+def _bw_lora16_epilogue(device: torch.device, variant: str, *, backward: bool):
+    """Resolve the optional BW library once, including failed builds on unsupported devices."""
+    if device.type != "cuda" or not is_rocm_backend():
+        return None
+    name = "bw_epilogue_i32_bf16_lora16_bwd" if backward else "bw_epilogue_i32_bf16_lora16"
+    try:
+        from . import _bw_lora_epilogue_ops as ops
+
+        # The Wave 1 wrapper exports *_v3 for the benchmark's v3_lds8 arm.
+        suffix = {"v3_lds8": "v3", "v4_lds16": "v4"}.get(variant)
+        if suffix is None:
+            raise ValueError(f"Unsupported BW LoRA16 variant {variant!r}")
+        fn = getattr(ops, f"{name}_{variant}", None) or getattr(ops, f"{name}_{suffix}", None)
+        if fn is None:
+            fn = partial(getattr(ops, name), variant=variant)
+        if ops.ensure_bw_lora_epilogue_loaded(device) is None:
+            return None
+        return fn
+    except (ImportError, AttributeError, OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+        logger.warning("%s (%s) unavailable, using original BW path: %s", name, variant, exc)
+        return None
+
+
 class _BWRowwiseLoRA16Fn(torch.autograd.Function):
     """Fuse base BW_I8 epilogue + LoRA(r=16) up + scale + add in one kernel."""
 
@@ -368,18 +455,26 @@ class _BWRowwiseLoRA16Fn(torch.autograd.Function):
         ctx.orig_shape = x.shape
         ctx.down_dtype = down_w.dtype
         ctx.up_dtype = up_w.dtype
+        prequant = _shared_prequant_for(x)
 
         if m < 17 or (k & 7) != 0 or (n & 7) != 0 or (n & 3) != 0 or uw.shape != (n, 16):
-            y = _bw_fwd_2d(x_2d, w_packed, w_scale, bias, backend, lib)
+            ctx.skip_lora_bwd_fuse = True
+            y = _bw_fwd_2d(x_2d, w_packed, w_scale, bias, backend, lib, prequant)
             y = y + F.linear(lx, uw) * float(lora_scale)
             return y.reshape(*x.shape[:-1], n).to(x.dtype)
 
         if bias is not None and (bias.dtype != torch.bfloat16 or not bias.is_contiguous()):
             bias = bias.to(torch.bfloat16).contiguous()
-        b_ptr = ctypes.c_void_p(bias.data_ptr()) if bias is not None else ctypes.c_void_p(0)
-        q_x, s_x = bw_quantize_rowwise(x_2d, lib)
+        q_x, s_x = prequant if prequant is not None else bw_quantize_rowwise(x_2d, lib)
         w_rhs = w_packed if backend == "rocblas" else w_packed.T
         c_i32 = torch._int_mm(q_x, w_rhs)
+        variant = os.environ.get("DRAGON_BW_HIP_LORA_FWD_VARIANT", "orig")
+        if variant != "orig":
+            epilogue = _bw_lora16_epilogue(x.device, variant, backward=False)
+            if epilogue is not None:
+                y = epilogue(c_i32, s_x, w_scale, bias, lx, uw, ctx.lora_scale)
+                return y.reshape(*x.shape[:-1], n).to(x.dtype)
+        b_ptr = ctypes.c_void_p(bias.data_ptr()) if bias is not None else ctypes.c_void_p(0)
         y = torch.empty((m, n), dtype=torch.bfloat16, device=x_2d.device)
         rc = lib.bw_epilogue_i32_bf16_lora16(
             ctypes.c_void_p(c_i32.data_ptr()),
@@ -400,14 +495,25 @@ class _BWRowwiseLoRA16Fn(torch.autograd.Function):
         dy_2d = dy.reshape(-1, dy.shape[-1])
         if dy_2d.dtype != torch.bfloat16 or not dy_2d.is_contiguous():
             dy_2d = dy_2d.to(torch.bfloat16).contiguous()
-        dx_base = _bw_bwd_2d(dy_2d, w_packed, w_scale, ctx.backend, ctx.lib) if ctx.needs_input_grad[0] else None
         d_up = (dy_2d.T @ lx) * ls if ctx.needs_input_grad[5] else None
         d_lx = (dy_2d @ uw) * ls if (ctx.needs_input_grad[0] or ctx.needs_input_grad[4]) else None
         d_down = (d_lx.T @ x_2d) if ctx.needs_input_grad[4] else None
-        if dx_base is not None:
-            dx = (dx_base + d_lx @ dw).reshape(ctx.orig_shape).to(ctx.orig_dtype)
-        else:
-            dx = None
+        dx = None
+        if ctx.needs_input_grad[0]:
+            k = x_2d.shape[1]
+            epilogue = None
+            if (dy_2d.shape[0] >= 17 and k % 4 == 0 and dw.shape == (16, k)
+                    and not getattr(ctx, "skip_lora_bwd_fuse", False)
+                    and os.environ.get("DRAGON_BW_INT8_FUSE_LORA_BWD", "1") == "1"):
+                variant = os.environ.get("DRAGON_BW_HIP_LORA_BWD_VARIANT", "v3_lds8")
+                epilogue = _bw_lora16_epilogue(dy.device, variant, backward=True)
+            if epilogue is not None:
+                c_i32, s_dy = _bw_bwd_mm(dy_2d, w_packed, w_scale, ctx.backend, ctx.lib)
+                dx = epilogue(c_i32, s_dy, d_lx, dw)
+            else:
+                dx_base = _bw_bwd_2d(dy_2d, w_packed, w_scale, ctx.backend, ctx.lib)
+                dx = dx_base + d_lx @ dw
+            dx = dx.reshape(ctx.orig_shape).to(ctx.orig_dtype)
         return (
             dx, None, None, None,
             d_down.to(ctx.down_dtype) if d_down is not None else None,

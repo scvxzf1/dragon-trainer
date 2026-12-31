@@ -2,7 +2,14 @@
 
 from __future__ import annotations
 
+import os
+import subprocess
+import warnings
+import weakref
+
 import torch
+
+from library.runtime.device_backend import is_rocm_backend
 
 from .fusion_config import _hip_wave64_enabled
 
@@ -99,6 +106,25 @@ if triton is not None:
 _BHSD = (0, 1, 2, 3)
 _BSHD = (0, 2, 1, 3)
 _AXES = {"bhsd": _BHSD, "bshd": _BSHD, "blhd": _BSHD, "sbhd": (1, 2, 0, 3)}
+_bw_table_check = None
+
+
+def _bw_doubled_tables(cos, sin):
+    """HIP reads only the first half. General per-channel tables must stay on Triton."""
+    global _bw_table_check
+    # MOSS shares one pair across all layers. Check equality only once for
+    # that pair, without keeping either GPU tensor alive or trusting mutations.
+    cached = _bw_table_check
+    versioned = not cos.is_inference() and not sin.is_inference()
+    if (versioned and cached is not None and cached[0]() is cos and cached[1]() is sin
+            and cached[2] == cos._version and cached[3] == sin._version):
+        return cached[4]
+    if cos.is_cuda and torch.cuda.is_current_stream_capturing():
+        return False
+    doubled = all(torch.equal(*table.chunk(2, dim=-1)) for table in (cos, sin))
+    if versioned:
+        _bw_table_check = weakref.ref(cos), weakref.ref(sin), cos._version, sin._version, doubled
+    return doubled
 
 
 def _rope_launch_options(device: torch.device, block_rows: int, block_pairs: int) -> dict[str, int]:
@@ -256,9 +282,12 @@ def fused_qknorm_rope_cos_sin(
     eps: float = 1e-6,
     interleaved: bool = False,
     layout: str = "bhsd",
+    *,
+    out_layout: str | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Rotate a prefix of Q/K in bhsd, bshd (alias blhd) or sbhd layout, preserving dtype.
 
+    Output follows the input layout unless bshd or bhsd is requested explicitly.
     Constant cos/sin tables accept [L, R], [B, L, R], [B, L, 1, R],
     [B, 1, L, R] or [L, 1, 1, R], with singleton batch allowed. Use [B, 1, R]
     for per-batch constants when B == L to avoid ambiguity with [L, 1, 1, R]. Split-half
@@ -268,24 +297,52 @@ def fused_qknorm_rope_cos_sin(
     over the whole head. Other widths give per-channel coefficients.
     Each optional weight enables FP32 RMSNorm over all D channels on its side.
     """
+    layout = layout.lower()
+    if out_layout not in (None, "bshd", "bhsd"):
+        raise ValueError("out_layout must be bshd or bhsd")
     if layout not in _AXES:
         raise ValueError("expected rank-four q and k in bhsd, bshd, blhd or sbhd layout")
     axes = _AXES[layout]
     _check_pair(q, k, axes)
     if any(table.device != q.device or not table.is_floating_point() for table in (cos, sin)):
         raise ValueError("cos and sin must be floating-point tensors on the input device")
-    cos, sin = (_table(table, q.size(axes[0]), q.size(axes[2])) for table in (cos, sin))
+    tables = cos, sin
+    cos, sin = (_table(table, q.size(axes[0]), q.size(axes[2])) for table in tables)
     width = cos.size(-1)
     compact = interleaved and width * 2 == q.size(-1)
     if width != sin.size(-1) or not 0 < width <= q.size(-1) or (not compact and width % 2):
         raise ValueError("cos/sin widths must match and describe an even rotation dimension <= D")
+    # HIP consumes full split-half MOSS tables. A width of 64 here would
+    # rotate only a prefix, unlike the compact format of the native kernel.
+    if (q.is_cuda and q.dtype == k.dtype == torch.bfloat16 and is_rocm_backend()
+            and os.environ.get("DRAGON_BW_HIP_FUSE_ROPE", "0") == "1"
+            and layout in ("bshd", "blhd") and not interleaved and q.shape == k.shape
+            and q.size(-1) == width == 128 and q.numel()
+            and not any(w is not None and w.requires_grad for w in (q_weight, k_weight))
+            and _bw_doubled_tables(*tables)):
+        variant = os.environ.get("DRAGON_BW_HIP_ROPE_VARIANT", "v2")
+        try:
+            from .bw_hip_rope import bw_fused_qknorm_rope_cos_sin
+
+            if variant not in ("v2", "v3"):
+                raise ValueError(f"Unsupported BW RoPE variant {variant!r}")
+            return bw_fused_qknorm_rope_cos_sin(
+                q, k, cos, sin, q_weight, k_weight, eps=eps, layout="bshd",
+                out_layout=out_layout or "bshd", variant=variant,
+            )
+        except (ImportError, OSError, RuntimeError, ValueError, AttributeError, subprocess.SubprocessError) as exc:
+            warnings.warn(f"BW RoPE {variant} unavailable, falling back to Triton: {exc}", RuntimeWarning)
     if compact:
         coeffs = cos, sin
     else:
         cos0, cos1 = _split(cos, interleaved)
         sin0, sin1 = _split(sin, interleaved)
         coeffs = cos0, sin0, sin1, cos1
-    return (
+    result = (
         _apply(q, q_weight, coeffs, eps, 0.0, interleaved, False, axes),
         _apply(k, k_weight, coeffs, eps, 0.0, interleaved, False, axes),
     )
+    if out_layout is not None and _AXES[out_layout] != axes:
+        order = tuple(axes[i] for i in _AXES[out_layout])
+        return result[0].permute(order).contiguous(), result[1].permute(order).contiguous()
+    return result
