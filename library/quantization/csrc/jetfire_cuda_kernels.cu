@@ -52,6 +52,18 @@ __device__ __forceinline__ void ldmatrix_b_16x32(const int8_t* sb_st, int n_base
 #include "jetfire_sm75_gemm.cuh"
 #undef JF_SM75_ONLY_WAVE2
 #include "jetfire_sm75_lora.cuh"
+
+// The standalone header also defines N64 controls. Leave those as declarations
+// with uninstantiated template bodies so only N128 enters the production ABI.
+#define JF_SM75_BENCH_ONLY(name, ...) name(__VA_ARGS__); template <int> __global__ void name(__VA_ARGS__)
+#define jf_sm75_bm64_n64_fp16(...) JF_SM75_BENCH_ONLY(jf_sm75_bm64_n64_fp16, __VA_ARGS__)
+#define jf_sm75_bm64_n64_fp32(...) JF_SM75_BENCH_ONLY(jf_sm75_bm64_n64_fp32, __VA_ARGS__)
+#include "jetfire_sm75_small_m.cuh"
+#undef jf_sm75_bm64_n64_fp32
+#undef jf_sm75_bm64_n64_fp16
+#undef JF_SM75_BENCH_ONLY
+static_assert(jf_sm75_bm64_n128_fp16_threads == 128 && jf_sm75_bm64_n128_fp16_smem_bytes == 12288);
+static_assert(jf_sm75_bm64_n128_fp32_threads == 128 && jf_sm75_bm64_n128_fp32_smem_bytes == 12288);
 #endif
 
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800

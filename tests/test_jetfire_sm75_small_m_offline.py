@@ -276,17 +276,18 @@ def test_only_sm75_emits_kernels(cuda_tools, tmp_path, arch):
 def test_default_header_with_production_unit(cuda_tools, tmp_path):
     src = tmp_path / "integrated.cu"
     src.write_text(
-        '#include "jetfire_cuda_kernels.cu"\n#include "jetfire_sm75_small_m.cuh"\n'
+        '#include "jetfire_cuda_kernels.cu"\n'
     )
     log, sass = audit.base.compile_unit(tmp_path, src, "integrated")
-    expected = audit.base.PRODUCTION_ENTRIES | audit.DEFAULT
+    expected = audit.base.PRODUCTION_ENTRIES
+    n128_entries = {"jf_sm75_bm64_n128_fp16", "jf_sm75_bm64_n128_fp32"}
     ptx = (tmp_path / "integrated.ptx").read_text()
     assert sorted(re.findall(r"\.entry\s+(\w+)", ptx)) == sorted(expected)
     resources = audit.base.parse_ptxas(log, expected)
     parts = re.split(r"(?m)^\s*\.section\s+\.text\.([^,\s]+)", sass)
     assert sorted(parts[1::2]) == sorted(expected)
     for name, section in zip(parts[1::2], parts[2::2], strict=True):
-        if name in audit.DEFAULT:
+        if name in n128_entries:
             audit.check_sass(name, section)
             row = resources[name]
             assert row["stack_frame"] == row["spill_stores"] == row["spill_loads"] == 0

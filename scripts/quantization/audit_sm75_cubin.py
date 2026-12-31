@@ -112,10 +112,12 @@ LORA_U3 = tuple(
     for output in ("fp16", "fp32")
     for left in ("e8", "fp")
 )
+BM64 = ("jf_sm75_bm64_n128_fp16", "jf_sm75_bm64_n128_fp32")
 PRODUCTION_ENTRIES = frozenset(
     {
         *PRODUCTION,
         *LORA_U3,
+        *BM64,
         "jf_tr_64x64_u8",
         "jf_tr_64x64_f32",
         *(
@@ -439,6 +441,13 @@ def audit(log: str, sass: str, sm_count: int, *, production: bool = False) -> di
         for name, stats in resources.items()
         if stats["spill_stores"] or stats["spill_loads"]
     ]
+    if production:
+        failures.extend(f"{name} uses stack" for name, stats in resources.items() if stats["stack_frame"])
+        if "STRONG.CTA" in sass:
+            failures.append("SM75 production SASS contains STRONG.CTA")
+        for name in BM64:
+            if resources[name]["regs"] > 128 or resources[name]["static_smem"]:
+                failures.append(f"{name} exceeds the four-CTA/SM resource budget")
     for name, launch in launches.items():
         stats = resources[name]
         smem = stats["static_smem"] + launch.dynamic_smem
@@ -495,7 +504,7 @@ def compare_production(directory: Path, report: dict) -> None:
     widths = ["64"] * 6 + ["32"] * 9 + ["64", "64", "32"]
     for name, params in entries:
         if (
-            (name in PRODUCTION or name in LORA_U3)
+            (name in PRODUCTION or name in LORA_U3 or name in BM64)
             and re.findall(r"\.param\s+\.[ubs](\d+)", params) != widths
         ):
             raise ValueError(f"{name} does not match the 18-argument ABI")

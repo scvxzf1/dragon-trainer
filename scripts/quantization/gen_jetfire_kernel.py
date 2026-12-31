@@ -6,23 +6,26 @@
   python scripts/quantization/gen_jetfire_kernel.py --group sm86_magic --emit-manifest /tmp/jf86.h
   python scripts/quantization/gen_jetfire_kernel.py --group sm86_tail --emit-manifest /tmp/tail.json
   python scripts/quantization/gen_jetfire_kernel.py --arch sm_86 --ptxas-opt 1
-  python scripts/quantization/gen_jetfire_kernel.py --dry-run --sweep sm75_small_m
+  python scripts/quantization/gen_jetfire_kernel.py --group sm75_small_m --emit-manifest /tmp/bm64.json
+  python scripts/quantization/gen_jetfire_kernel.py --group sm75_tail_wave --emit-manifest /tmp/bn64.json
 
 Each kernel overrides defaults. A sweep replaces the kernel list and expands
 defaults + base + one value per grid axis or one explicit variant. By default
 build the four SM75 kernels. --group all adds the nine SM86 magic entries.
-The seven experimental tail entries require --group sm86_tail or --sweep sm86_tail.
+Select sm75_small_m (BN128), sm75_tail_wave (BN64) or sm86_tail explicitly
+with --group or --sweep. Both SM75 BM64 groups share one compute_75 source.
 Each SM86 group shares compute_80 PTX, with one sm_86 cubin per entry.
 ptxas_opt defaults to -O3. Use -O1 for comparison with nvcc fixed at -O3. SM86 caps
 spill stores/loads at 8/8 bytes (8/12 for jf_sm86_lora_2stage) and requires
 zero stack/spill for non-LoRA O1. Bare --sweep selects the magic-bias sweeps.
-Name a planned group explicitly with
---plan-only or --dry-run to inspect proposals without generating a wrapper.
 The cache retains a standalone wrapper, template include, PTX, cubin, ptxas
 log and SASS per key. Add the repo's library/quantization/csrc to the include
 path to rebuild a wrapper. The manifest reports dynamic launch memory.
 Pass its smem_bytes to both cuFuncSetAttribute and cuLaunchKernel. The
 scorecard also accounts for static shared memory when computing occupancy.
+For BM64 BN64 only, the v1 JSON loader requires a 12 KiB launch allocation
+(5 CTA/SM). The native 8 KiB and 6 CTA/SM remain in the scorecard, C++ header
+and JSON native_smem_bytes/native_cta_per_sm fields.
 source_hash covers the wrapper, template and header closure. cache_key
 additionally binds the spec, generator, tool versions and compiler flags.
 When commands differ, the JSON scorecard lists them by kernel symbol.
@@ -49,7 +52,11 @@ else:
 HERE = Path(__file__).resolve().parent
 CSRC = HERE.parents[1] / "library/quantization/csrc"
 BIN = Path("/opt/conda-envs/cuda128/bin")
-GROUPS = {"sm75_curated": "sm_75", "sm86_magic": "sm_86", "sm86_tail": "sm_86", "all": None}
+SMALL_GROUPS = {"sm75_small_m": 128, "sm75_tail_wave": 64}
+SMALL_SYMBOLS = {f"jf_sm75_bm64_n{bn}_{out}": bn for bn in SMALL_GROUPS.values() for out in ("fp16", "fp32")}
+EXPLICIT_GROUPS = {"sm86_tail", *SMALL_GROUPS}
+GROUPS = {"sm75_curated": "sm_75", **dict.fromkeys(SMALL_GROUPS, "sm_75"),
+          "sm86_magic": "sm_86", "sm86_tail": "sm_86", "all": None}
 TAIL_SYMBOLS = {name for name in tail.KERNELS if name.startswith("jf_sm86_")}
 OUTPUTS = ("bf16", "fp16", "fp32")
 EIGHTHS = (0, 4, 8, 3, 5, 6)
@@ -129,6 +136,26 @@ def validate_sm86(spec):
         raise ValueError(f"{name}: parameters do not match JF_SM86_ENTRY")
 
 
+def validate_sm75_small(spec):
+    # These are fixed JF_SMALL_ENTRY symbols, including nullable output-typed bias.
+    name, bn = spec["name"], spec["bn"]
+    if SMALL_SYMBOLS.get(name) != bn or not name.endswith("_" + spec["out_mode"]):
+        raise ValueError(f"{name}: invalid SM75 BM64 symbol, BN or output mode")
+    fixed = {
+        "arch": "sm_75", "bm": 64, "bk": 32, "stages": 2, "group_m": 8, "threads": 128,
+        "left_e8": True, "right_e8": True, "prefetch_reg": True, "hoist_ldg": True,
+        "coalesce_stg128": True, "bias": True, "lora": False, "magic_bias_mode": 1,
+        "min_ctas_per_sm": 4 if bn == 128 else 6, "require_zero_spill": True,
+    }
+    for field, expected in fixed.items():
+        if spec[field] != expected:
+            raise ValueError(f"{name}: SM75 BM64 requires {field}={expected}")
+    args = (bn, spec["threads"], spec["min_ctas_per_sm"], str(spec["out_mode"] == "fp32").lower())
+    entry = rf"^JF_SMALL_ENTRY\({name},\s*" + r",\s*".join(map(str, args)) + r"\)$"
+    if not re.search(entry, (CSRC / "jetfire_sm75_small_m.cuh").read_text(), re.MULTILINE):
+        raise ValueError(f"{name}: parameters do not match JF_SMALL_ENTRY")
+
+
 def validate(spec):
     name = spec["name"]
     if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", name):
@@ -146,17 +173,20 @@ def validate(spec):
         pct = spec["magic_pct"]
         if spec["arch"] != "sm_86" or type(pct) is not int or pct not in range(0, 101, 25):
             raise ValueError(f"{name}: SM86 requires magic_pct in 0, 25, 50, 75, 100")
-    small_m = planned and bm == 64 and "model_family" in spec
-    if spec["arch"] == "sm_75" and ((bm != 128 and not small_m) or bn not in (64, 128) or bk not in (32, 64)):
-        raise ValueError(f"{name}: unsupported SM75 tile {bm}x{bn}x{bk}")
     if smem > spec["smem_cap_bytes"]:
         raise ValueError(f"{name}: {smem} bytes exceed smem_cap_bytes={spec['smem_cap_bytes']}")
+    if name in SMALL_SYMBOLS or (spec["arch"] == "sm_75" and bm == 64 and not planned):
+        validate_sm75_small(spec)
+        return smem
     if spec["arch"] == "sm_86":
         if smem > 99 * 1024 or threads % 32 or threads > 1024:
             raise ValueError(f"{name}: invalid SM86 launch size")
         if not planned:
             validate_sm86(spec)
         return smem
+    small_m = planned and bm == 64 and "model_family" in spec
+    if (bm != 128 and not small_m) or bn not in (64, 128) or bk not in (32, 64):
+        raise ValueError(f"{name}: unsupported SM75 tile {bm}x{bn}x{bk}")
     if smem > 32768 or stages not in (2, 3) or (stages == 3 and not spec["prefetch_reg"]):
         raise ValueError(f"{name}: SM75 requires <=32768 bytes and 2 stages or 3 with prefetch_reg")
     if small_m and threads != 128:
@@ -179,7 +209,7 @@ def load_specs(path: Path, sweep: str | None = None, *, arch=None, group=None) -
         if group not in GROUPS or arch is not None or sweep is not None:
             raise ValueError("select a single group without --arch or --sweep")
         arch = GROUPS[group]
-        if group == "sm86_tail":
+        if group in EXPLICIT_GROUPS:
             sweep = group
     doc = json.loads(path.read_text(), object_pairs_hook=unique_object)
     check_keys(doc, {"defaults", "kernels", "sweeps"}, "root")
@@ -230,10 +260,12 @@ def load_specs(path: Path, sweep: str | None = None, *, arch=None, group=None) -
             if sweep is None and (arch == "sm_86" or group == "all"):
                 include = status == "buildable"
             # Preserve the existing --arch, --group all and bare --sweep catalogs.
-            if name == "sm86_tail":
+            if name in EXPLICIT_GROUPS:
                 include = sweep == name
             for variant in variants:
                 check_keys(variant, FIELDS | {"name", "magic_pct"}, name)
+                if name in SMALL_GROUPS and SMALL_SYMBOLS.get(variant.get("name")) != SMALL_GROUPS[name]:
+                    raise ValueError(f"{name}: unsupported SM75 BM64 symbol: {variant.get('name')!r}")
                 if name == "sm86_tail" and variant.get("name") not in TAIL_SYMBOLS:
                     raise ValueError(f"unsupported SM86 tail symbol: {variant.get('name')!r}")
                 register(variant.pop("name", None), base | variant, include, status)
@@ -287,6 +319,20 @@ def sm75_wrapper(s, smem):
     return wrapper
 
 
+def sm75_small_template():
+    header = CSRC / "jetfire_sm75_small_m.cuh"
+    return header, header.read_text()
+
+
+def sm75_small_wrapper(_spec, _smem):
+    lines = ["// From jetfire_sm75_small_m.cuh", '#include "templates.inc"',
+             "namespace sm = jf_sm75_small_m;",
+             "static_assert(sm::BM == 64 && sm::BK == 32 && sm::STAGES == 2 && sm::GROUP_M == 8);"]
+    for name, bn in SMALL_SYMBOLS.items():
+        lines.append(f"static_assert({name}_threads == 128 && {name}_smem_bytes == {2 * (64 + bn) * 32});")
+    return "\n".join(lines) + "\n"
+
+
 def sm86_template():
     header = CSRC / "jetfire_sm86_exp.cuh"
     return header, header.read_text()
@@ -331,6 +377,8 @@ def resources(log, spec, dynamic):
     total = dynamic + static
     usage = occupancy(arch, spec["threads"], int(regs[0]), total)
     max_regs, min_ctas = spec["max_regs"], spec["min_ctas_per_sm"]
+    if name in SMALL_SYMBOLS and (stack or stores or loads or static):
+        raise ValueError(f"{name}: expected zero stack/spill and no static smem, got {stack}/{stores}/{loads}/{static}")
     if arch == "sm_86":
         max_regs, min_ctas = min(max_regs, 128), max(min_ctas, 2)
         if spec["ptxas_opt"] == 1 and not spec["lora"] and (stack or stores or loads):
@@ -354,7 +402,8 @@ def resources(log, spec, dynamic):
 
 
 def check_sm75_ptx(ptx, name):
-    if re.findall(r"\.entry\s+(\w+)", ptx) != [name] or not re.search(r"\.target\s+sm_75\b", ptx):
+    expected = sorted(SMALL_SYMBOLS) if name in SMALL_SYMBOLS else [name]
+    if sorted(re.findall(r"\.entry\s+(\w+)", ptx)) != expected or not re.search(r"\.target\s+sm_75\b", ptx):
         raise ValueError(f"{name}: wrong PTX target or entry")
     forbidden = re.search(r"cp\.async|L2::256B|m16n8k(?:32|16)|cvt\.\w+\.bf16|mma\.sp|mbarrier\.", ptx)
     if forbidden:
@@ -405,17 +454,20 @@ def audit_sm75_sass(sass, spec):
     ops = [op for _, op in INSTRUCTION.findall(sass)]
     if forbidden := sorted({op for op in ops if FORBIDDEN.search(op)}):
         raise ValueError(f"{name}: forbidden SASS {forbidden}")
+    if name in SMALL_SYMBOLS and (bad := re.search(r"STRONG\.CTA|WGMMA|UTMA|STSM|\b(?:LDL|STL|MEMBAR)\b", sass)):
+        raise ValueError(f"{name}: forbidden SASS {bad[0]}")
     stg = sum(op.startswith("STG.E.128") for op in ops)
     hmma = sum(op.startswith("HMMA.1688") for op in ops)
-    if spec["coalesce_stg128"] and stg != 8:
-        raise ValueError(f"{name}: expected 8 STG.E.128, got {stg}")
+    elements = spec["bm"] * spec["bn"] // spec["threads"]
+    expected_stg = elements // (4 if spec["out_mode"] == "fp32" else 8)
+    if spec["coalesce_stg128"] and stg != expected_stg:
+        raise ValueError(f"{name}: expected {expected_stg} STG.E.128, got {stg}")
     if hmma != (32 if spec["lora"] else 0):
         raise ValueError(f"{name}: unexpected HMMA.1688 count {hmma}")
     body = [(int(pc, 16), op) for pc, op in INSTRUCTION.findall(loop_body(sass, name))]
     counts = Counter(op.partition(".")[0] for _, op in body)
     mma = [pc for pc, op in body if op.startswith("IMMA.8816")]
     loads = [pc for pc, op in body if op.startswith("LDG.E.128")]
-    elements = spec["bm"] * spec["bn"] // spec["threads"]
     biased = elements * EIGHTHS[spec["magic_bias_mode"]] // 8
     expected = {"I2F": elements - biased, "FADD": biased, "FFMA": elements, "IMMA.8816": elements}
     actual = {key: counts[key] for key in expected}
@@ -486,6 +538,12 @@ BACKENDS = {
         "ptx": check_sm75_ptx,
         "sass": audit_sm75_sass,
     },
+    "sm75_small_m": {
+        "template": sm75_small_template,
+        "wrapper": sm75_small_wrapper,
+        "ptx": check_sm75_ptx,
+        "sass": audit_sm75_sass,
+    },
     "sm_86": {
         "template": sm86_template,
         "wrapper": sm86_wrapper,
@@ -502,7 +560,9 @@ BACKENDS = {
 
 
 def backend_key(spec):
-    # Magic and tail have the same target architecture but separate PTX and include graphs.
+    # Separate translation units and include graphs even on the same target.
+    if spec["name"] in SMALL_SYMBOLS:
+        return "sm75_small_m"
     if spec["arch"] == "sm_86" and spec["name"] in TAIL_SYMBOLS:
         return "sm86_tail"
     return spec["arch"]
@@ -673,7 +733,7 @@ def cached_result(directory):
     return None
 
 
-def shared_sm86_ptx(root, rows, nvcc, template, wrapper):
+def shared_ptx(root, rows, nvcc, template, wrapper, check_ptx):
     """Reuse a checksum-verified sibling from the same translation unit on partial misses."""
     import tempfile
 
@@ -685,14 +745,17 @@ def shared_sm86_ptx(root, rows, nvcc, template, wrapper):
         write_source(work, template, wrapper)
         run(work, nvcc)
         ptx = (work / "kernel.ptx").read_bytes()
-        check_sm86_ptx(ptx.decode(), rows[0]["symbol"])
+        check_ptx(ptx.decode(), rows[0]["symbol"])
         return ptx
 
 
 def build_arch(selected, root, lineinfo):
     first, smem = selected[0]
     arch = first["arch"]
-    backend = BACKENDS[backend_key(first)]
+    backend_name = backend_key(first)
+    backend = BACKENDS[backend_name]
+    # Only the original SM75 template emits a custom wrapper per symbol.
+    shared = backend_name != "sm_75"
     header, template = backend["template"]()
     make_wrapper = backend["wrapper"]
     common_cmds = commands(arch, lineinfo=lineinfo)
@@ -702,7 +765,7 @@ def build_arch(selected, root, lineinfo):
     # invalidates previous results, even when the wrapper ABI hasn't changed.
     common_source = digest([inputs["sha256"], template])
     audit = Path(sm86.__file__).read_text() if arch == "sm_86" else None
-    if backend_key(first) == "sm86_tail":
+    if backend_name == "sm86_tail":
         audit = [audit, Path(tail.__file__).read_text()]
     toolchain = digest([inputs["versions"], Path(__file__).read_text(), audit])
     rows, misses = [], []
@@ -710,9 +773,9 @@ def build_arch(selected, root, lineinfo):
     for spec, smem in selected:
         symbol = spec["name"]
         cmds = commands(arch, lineinfo=lineinfo, ptxas_opt=spec["ptxas_opt"],
-                        entry=symbol if arch == "sm_86" else None)
+                        entry=symbol if shared else None)
         by_symbol[symbol] = cmds
-        wrapper = first_wrapper if arch == "sm_86" else make_wrapper(spec, smem)
+        wrapper = first_wrapper if shared else make_wrapper(spec, smem)
         source_hash = digest([common_source, wrapper])
         key = digest([toolchain, cmds, spec, source_hash])
         directory = root / key
@@ -730,8 +793,8 @@ def build_arch(selected, root, lineinfo):
         from concurrent.futures import ThreadPoolExecutor, as_completed
 
         ptx = None
-        if arch == "sm_86":
-            ptx = shared_sm86_ptx(root, rows, common_cmds[0], template, first_wrapper)
+        if shared:
+            ptx = shared_ptx(root, rows, common_cmds[0], template, first_wrapper, backend["ptx"])
 
         def compile_miss(job):
             row, directory, wrapper, spec, smem = job
@@ -787,17 +850,27 @@ def build(selected: list[tuple[dict, int]], root: Path, *, lineinfo=False) -> di
             "kernels": rows, "built": len(rows) - hits, "hits": hits}
 
 
-def launch_entries(rows):
+def launch_entries(rows, *, json_v1=False):
     """Share the launch ABI across C++ and JSON. Only dynamic SMEM is passed at launch."""
     for row in rows:
         spec = row["spec"]
-        yield {
+        entry = {
             "symbol": row["symbol"], "arch": spec["arch"], "source_hash": row["source_hash"],
             "threads": spec["threads"], "smem_bytes": row["dynamic_smem"],
             "cta_per_sm": row["cta_per_sm"], "regs": row["regs"], "ptxas_opt": row["ptxas_opt"],
             "magic_pct": row["magic_pct"], "has_lora": spec["lora"], "hoist_ldg": spec["hoist_ldg"],
             "stack_frame": row["stack_frame"], "spill_s": row["spill_s"], "spill_l": row["spill_l"],
         }
+        if json_v1 and SMALL_SYMBOLS.get(row["symbol"]) == 64:
+            # The v1 reader's smallest SM75 allocation is 12 KiB. Reserve the
+            # extra 4 KiB at launch and account for it in the residency bound.
+            entry.update(native_smem_bytes=entry["smem_bytes"], native_cta_per_sm=entry["cta_per_sm"])
+            entry["smem_bytes"] = 12 * 1024
+            if entry["smem_bytes"] > spec["smem_cap_bytes"]:
+                raise ValueError(f"{row['symbol']}: v1 JSON launch exceeds smem_cap_bytes, use a C++ manifest")
+            usage = occupancy(entry["arch"], entry["threads"], entry["regs"], entry["smem_bytes"])
+            entry["cta_per_sm"] = usage["cta_per_sm"]
+        yield entry
 
 
 def manifest(rows):
@@ -869,7 +942,7 @@ def main():
     parser.add_argument("--sweep", nargs="?", const="*", metavar="NAME",
                         help="expand a named sweep, or the default magic-bias sweeps")
     parser.add_argument("--arch", choices=LIMITS, help="select matching recipes")
-    parser.add_argument("--group", choices=GROUPS, help="build SM75, SM86 magic, SM86 tail or both legacy groups (all)")
+    parser.add_argument("--group", choices=GROUPS, help="select one group (all = sm75_curated + sm86_magic)")
     parser.add_argument("--ptxas-opt", type=int, choices=(1, 3), help="override ptxas_opt for selected entries")
     parser.add_argument("--plan-only", "--dry-run", action="store_true", help="validate and plan without tools or cache")
     parser.add_argument("--cache-dir", type=Path, default=Path.home() / ".cache/jetfire/kernels")
@@ -909,7 +982,10 @@ def main():
             if args.emit_manifest == Path("-"):
                 print("\n```cpp\n" + manifest(report["kernels"]) + "```")
             elif args.emit_manifest and args.emit_manifest.suffix.lower() == ".json":
-                write_json(args.emit_manifest, {"schema_version": 1, "kernels": list(launch_entries(report["kernels"]))})
+                entries = list(launch_entries(report["kernels"], json_v1=True))
+                if any("native_smem_bytes" in entry for entry in entries):
+                    print("BN64 JSON v1 reserves 12 KiB (5 CTA/SM). Native C++ launch uses 8 KiB (6 CTA/SM).")
+                write_json(args.emit_manifest, {"schema_version": 1, "kernels": entries})
             elif args.emit_manifest:
                 args.emit_manifest.parent.mkdir(parents=True, exist_ok=True)
                 args.emit_manifest.write_text(manifest(report["kernels"]))

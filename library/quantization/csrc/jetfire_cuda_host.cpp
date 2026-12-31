@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "jetfire_sm75_lora.cuh"
+#include "jetfire_sm75_small_m.cuh"
 #include "jetfire_transpose_cache.cuh"
 
 namespace {
@@ -189,6 +190,24 @@ static constexpr const char* kSm75GemmNames[] = {
 };
 static_assert(std::size(kSm75GemmNames) == FN_128_FP_FP_FP32 - FN_128_E8_E8_FP16 + 1);
 
+static constexpr const char* kSm75Bm64Names[] = {
+    "jf_sm75_bm64_n128_fp16",
+    "jf_sm75_bm64_n128_fp32",
+};
+constexpr int kSm75Bm64Threads = 128;
+constexpr int kSm75Bm64Smem = 12288;  // Two (64 + 128) x 32 INT8 stages.
+
+// Compare the original BM128 grid with one CTA per SM. Padding N or K
+// for the fallback kernel must not make an unaligned request eligible.
+static inline unsigned int sm75_bm64_grid(int64_t Mp, int64_t N, int64_t K, int sm_count) {
+    if (N % 128 != 0 || K % 64 != 0) return 0;
+    const int64_t grid_128 = ((Mp + 127) / 128) * (N / 128);
+    if (grid_128 >= sm_count) return 0;
+    const char* enabled = std::getenv("JETFIRE_SM75_BM64");
+    if (enabled && std::string_view(enabled) == "0") return 0;
+    return jf_sm75_small_m::grid_size<128>(static_cast<int>(Mp), static_cast<int>(N));
+}
+
 static const char* sm75_fn_name(int id) {
     if (id >= FN_128_E8_E8_FP16 && id <= FN_128_FP_FP_FP32) {
         return kSm75GemmNames[id - FN_128_E8_E8_FP16];
@@ -217,6 +236,7 @@ struct DeviceState {
     bool is_sm86 = false;
     std::array<CUfunction, FN_COUNT> fns{};
     std::array<CUfunction, std::size(jf_sm75_lora::names)> sm75_lora_fns{};
+    std::array<CUfunction, std::size(kSm75Bm64Names)> sm75_bm64_fns{};
     std::once_flag loaded;
 
     bool has_bf16_kernel(FnId id) const {
@@ -303,6 +323,14 @@ static void load_device(DeviceState& ds, int dev, const std::string* cubin_path)
                 res = cuFuncSetAttribute(fn, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, jf_sm75_lora::smem_bytes);
                 TORCH_CHECK(res == CUDA_SUCCESS, "cuFuncSetAttribute(", name, ") failed: ", (int)res);
             }
+            for (size_t i = 0; i < ds.sm75_bm64_fns.size(); ++i) {
+                const char* name = kSm75Bm64Names[i];
+                auto& fn = ds.sm75_bm64_fns[i];
+                res = cuModuleGetFunction(&fn, ds.mod, name);
+                TORCH_CHECK(res == CUDA_SUCCESS, "cuModuleGetFunction(", name, ") failed: ", (int)res);
+                res = cuFuncSetAttribute(fn, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, kSm75Bm64Smem);
+                TORCH_CHECK(res == CUDA_SUCCESS, "cuFuncSetAttribute(", name, ") failed: ", (int)res);
+            }
         }
         if (cubin_path) g_cubin_paths[cap] = path;
     } catch (...) {
@@ -310,6 +338,7 @@ static void load_device(DeviceState& ds, int dev, const std::string* cubin_path)
         ds.mod = nullptr;
         ds.fns.fill(nullptr);
         ds.sm75_lora_fns.fill(nullptr);
+        ds.sm75_bm64_fns.fill(nullptr);
         cuDevicePrimaryCtxRelease(cu_dev);
         throw;
     }
@@ -798,8 +827,16 @@ static torch::Tensor jf_gemm_internal(
             tail_fn = (fn_id == FN_ALIGNED_E8_S12) ? FN_ALIGNED_E8_S12_TAIL : FN_ALIGNED_FP_S12_TAIL;
         }
     }
+    const unsigned int grid_bm64 = ds.is_sm75 && !has_lora && left_e8m0 && right_e8m0
+        ? sm75_bm64_grid(M_pad, logical_N, logical_K, ds.sm_count) : 0;
     CUresult res;
-    if (sm75_lora_fn) {
+    if (grid_bm64) {
+        // The validated physical dtype also selects the bias ABI after promotion.
+        CUfunction fn = ds.sm75_bm64_fns[out_dtype == torch::kFloat32];
+        res = cuLaunchKernel(
+            fn, grid_bm64, 1, 1, kSm75Bm64Threads, 1, 1, kSm75Bm64Smem, stream, params, nullptr
+        );
+    } else if (sm75_lora_fn) {
         res = cuLaunchKernel(
             sm75_lora_fn, jf_sm75_lora::grid_size(mp, np), 1, 1, jf_sm75_lora::threads, 1, 1,
             jf_sm75_lora::smem_bytes, stream, params, nullptr

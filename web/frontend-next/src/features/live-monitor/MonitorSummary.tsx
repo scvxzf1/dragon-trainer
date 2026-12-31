@@ -1,5 +1,5 @@
 import { finiteNumber, formatLearningRate, formatLoss, formatStep } from "../../components/trainingNumbers";
-import type { GpuInfo, TrainingStatus } from "./api";
+import type { GpuInfo, JetfireTelemetry, TrainingStatus } from "./api";
 import { isTrainingMetric } from "../../components/metricSemantics";
 import { validationLossSample } from "../../components/metricSeries";
 import { Activity, Cpu } from "lucide-react";
@@ -93,7 +93,33 @@ export function MonitorSummary({ status }: { status: TrainingStatus }) {
           {label === "采样最高温度" && highTemperature ? <span className="monitor-temperature-warning">高温预警</span> : null}
         </strong></div>)}
     </section>
+    {status.jetfire_telemetry && <JetfireCard data={status.jetfire_telemetry} />}
   </div>;
+}
+
+function JetfireCard({ data }: { data: JetfireTelemetry }) {
+  const { dispatch, dx_cache: cache, breaker_open: open } = data;
+  if (!dispatch?.available && !cache?.available && open == null) return null;
+  const tiers = dispatch?.available ? Object.entries(dispatch.tier_hits).sort(([a], [b]) => a.localeCompare(b)) : [];
+  return <section className="monitor-progress-copy" aria-label="Jetfire 遥测">
+    <div className="monitor-chip">
+      <strong>Jetfire</strong>
+      {data.epoch != null && <span>第 {formatStep(data.epoch)} 轮</span>}
+      {data.global_step != null && <span>第 {formatStep(data.global_step)} 步</span>}
+    </div>
+    {dispatch?.available && <>
+      <div className="monitor-chip" style={{ overflowWrap: "anywhere" }}>
+        <span>Tier 分布</span>
+        <strong>{tiers.map(([tier, count]) => `${tier} × ${formatStep(count)}`).join(" · ") || "暂无分派"}</strong>
+      </div>
+      <div className="monitor-chip" title="fallback_count"><span>回退次数</span><strong>{formatStep(dispatch.fallback_count)}</strong></div>
+    </>}
+    <div className="monitor-chip"><span>熔断器</span><strong>{open == null ? "未知" : open ? "已熔断" : "正常"}</strong></div>
+    {cache?.available && <>
+      <div className="monitor-chip"><span>dX 缓存命中率</span><strong>{quantity(cache.hit_rate * 100, "%", 1)}</strong></div>
+      <div className="monitor-chip"><span>估算节省</span><strong>{quantity(cache.bytes_saved_mib, " MiB", 2)}</strong></div>
+    </>}
+  </section>;
 }
 
 export function GpuDetails({ gpu, participation }: { gpu: GpuInfo; participation: string }) {

@@ -70,6 +70,8 @@ def get_status_snapshot(self) -> dict[str, Any]:
         "queue_item_id": self._current_queue_item_id,
         "gpu_whitelist": self.current_gpu_whitelist,
     }
+    if (telemetry := getattr(self, "_latest_jetfire_telemetry", None)) is not None:
+        snapshot["jetfire_telemetry"] = telemetry
 
     # 检测并附加格式化的训练异常提示
     anomaly_message = format_training_anomaly(snapshot)
@@ -273,6 +275,7 @@ def _reset_metric_runtime_state(self) -> None:
     self._metrics_history = []
     self._metric_seen_keys = set()
     self._last_lr_log_text = ""
+    self._latest_jetfire_telemetry = None
 
 def _reset_progress_rate_state(self) -> None:
     self._anchor = None
@@ -365,6 +368,7 @@ async def _handle_progress_jsonl_event(self, event: dict[str, Any]) -> None:
     ts = _progress_event_wall_ts(event, self.current_task_dir)
 
     if ev == "run_start":
+        self._latest_jetfire_telemetry = None
         total = _int_or_none(event.get("total_steps"))
         if total is not None and total > 0:
             self._progress_total_steps = total
@@ -394,6 +398,20 @@ async def _handle_progress_jsonl_event(self, event: dict[str, Any]) -> None:
                 "rate": rate_str,
                 "ts": ts,
             })
+        return
+
+    if ev == "jetfire_telemetry":
+        from library.quantization.jetfire_telemetry import sanitize_telemetry_for_json
+
+        # Also accept the flat payload of the original public Jetfire emitter.
+        data = sanitize_telemetry_for_json(event.get("snapshot", event))
+        for key in ("global_step", "epoch"):
+            value = event.get(key)
+            if type(value) is int and 0 <= value < 2**64:
+                data[key] = value
+        available = data["dispatch"]["available"] or data["dx_cache"]["available"] or data["breaker_open"] is not None
+        self._latest_jetfire_telemetry = data if available else None
+        await self._broadcast({"type": ev, "task_id": self.current_task_id})
         return
 
     if ev == "ckpt":

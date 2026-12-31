@@ -498,8 +498,9 @@ def run_training_loop(trainer, state: LoopState) -> None:
             getattr(args, "base_compute", None) == "w8a8_jetfire" or qtip_jetfire_enabled(args)
         ):
             from library.quantization.jetfire_telemetry import report_jetfire_telemetry
+            from library.training.progress import jetfire_epoch_sink
 
-            report_jetfire_telemetry(state.metadata, state.global_step, getattr(trainer, "progress_sink", None))
+            report_jetfire_telemetry(state.metadata, state.global_step, jetfire_epoch_sink(trainer, epoch + 1))
         _run_adapter_epoch_hooks(trainer, state)
 
         accelerator.wait_for_everyone()

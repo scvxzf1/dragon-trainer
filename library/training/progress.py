@@ -9,6 +9,7 @@ line-buffered, main-process only. One event per line:
      "total_steps": ..., "total_epochs": ..., "pid": ...}
     {"ev": "step", "ts": ..., "global_step": ..., "epoch": ..., "loss": ..., ...}
     {"ev": "val",  "ts": ..., "global_step": ..., "epoch": ..., "cmmd": ...}
+    {"ev": "jetfire_telemetry", "ts": ..., "global_step": ..., "epoch": ..., "snapshot": {...}}
     {"ev": "ckpt", "ts": ..., "global_step": ..., "path": ...}
     {"ev": "run_end", "ts": ..., "status": "ok|error|stopped", "final_step": ...,
      "error": ...}
@@ -29,6 +30,7 @@ import os
 import re
 import time
 from contextlib import contextmanager
+from types import SimpleNamespace
 from typing import Any, Callable, Optional
 
 logger = logging.getLogger(__name__)
@@ -340,6 +342,14 @@ class ProgressSink:
     def ckpt(self, *, global_step: int, path: str) -> None:
         self._emit("ckpt", global_step=global_step, path=path)
 
+    def jetfire_telemetry(self, *, step: int, epoch: int, snapshot: dict[str, Any]) -> None:
+        """Write host counters only, without the step logger's scalar conversions."""
+        if self._fh is None or type(step) is not int or type(epoch) is not int:
+            return
+        from library.quantization.jetfire_telemetry import sanitize_telemetry_for_json
+
+        self._emit("jetfire_telemetry", global_step=step, epoch=epoch, snapshot=sanitize_telemetry_for_json(snapshot))
+
     def close(self) -> None:
         if self._fh is not None:
             try:
@@ -348,6 +358,19 @@ class ProgressSink:
                 logger.debug("progress writer close failed (%s)", type(exc).__name__)
         self._fh = None
         self._closed = True
+
+
+def jetfire_epoch_sink(trainer, epoch: int):
+    """Bind the epoch to the reporter's public emit hook, preserving legacy sinks."""
+    progress = getattr(trainer, "progress_sink", None)
+    if not callable(getattr(progress, "jetfire_telemetry", None)):
+        return progress
+
+    def emit(ev: str, *, global_step: int, **snapshot: Any) -> None:
+        if ev == "jetfire_telemetry":
+            progress.jetfire_telemetry(step=global_step, epoch=epoch, snapshot=snapshot)
+
+    return SimpleNamespace(emit=emit)
 
 
 def _pid_alive(pid: Optional[int]) -> Optional[bool]:

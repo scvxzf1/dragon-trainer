@@ -104,6 +104,7 @@ class DispatchDecision:
     FP32 intermediate and conversion back to the requested output dtype.
     allow_fused_lora is conditional on the first adapter passing the existing
     non-rowwise and _can_fuse_epilogue_up gates before dropout preparation.
+    tail_hint is advisory only. It never selects a tier or authorizes a launch.
     """
 
     tier: Tier
@@ -112,6 +113,7 @@ class DispatchDecision:
     pad_waste_ratio: float = 1.0
     allow_fused_lora: bool = False
     warnings: tuple[str, ...] = ()
+    tail_hint: str | None = None
 
     def native_out_code(self, request: GemmRequest) -> int:
         """Return jf_gemm's output code, including the SM75 intermediate."""
@@ -165,8 +167,41 @@ def _fallback(
     )
 
 
+def _aligned_tail_hint(profile: DeviceProfile, req: GemmRequest) -> str | None:
+    """Wave 9 candidates for validated, aligned native K32 requests only."""
+    sms = profile.sm_count
+    if type(sms) is not int or sms <= 0 or req.k128 or req.left_scale != "e8m0" or req.right_scale != "e8m0":
+        return None
+    grid_128 = ((req.m + 127) // 128) * (req.n // 128)
+    if profile.cap == (7, 5):
+        # The 128-thread BM64 candidate has no fused LoRA epilogue.
+        return "sm75_bm64_n128" if not req.has_lora and grid_128 < sms else None
+    if profile.cap != (8, 6) or req.k < 128:
+        return None
+    wave = 2 * sms
+    if not req.has_lora:
+        # The experimental BM64 epilogue does not add bias.
+        return "sm86_bm64_n128_2stage" if req.bias_dtype is None and grid_128 < wave else None
+    if not req.transpose_right or req.lora_rank > 64:
+        return None
+    if grid_128 < wave:
+        return "sm86_lora_tail_bn64_full"
+    # Keep the complete waves intact. Match the host's deep-K quarter-wave rule.
+    if req.k >= 4096 and 0 < grid_128 % wave <= sms // 2:
+        return "sm86_lora_tail_bn64_split"
+    return None
+
+
+def recommend_tail_kernel(profile: DeviceProfile, request: GemmRequest) -> str | None:
+    """Query the hint with default eligibility checks, without probing a device.
+
+    With dispatch overrides, read the returned decision's tail_hint directly.
+    """
+    return decide_dispatch(profile, request).tail_hint
+
+
 def _sm75_dispatch(
-    req: GemmRequest, mp: int, aligned: bool, max_pad_waste: float, triton_blocker: str | None,
+    profile: DeviceProfile, req: GemmRequest, mp: int, aligned: bool, max_pad_waste: float, triton_blocker: str | None,
 ) -> DispatchDecision:
     shape = None
     ratio = 1.0
@@ -191,6 +226,7 @@ def _sm75_dispatch(
     return DispatchDecision(
         "native_sm75_champion", "sm75_aligned", warnings=warnings,
         allow_fused_lora=req.has_lora and req.transpose_right and not warnings,
+        tail_hint=_aligned_tail_hint(profile, req),
     )
 
 
@@ -255,10 +291,11 @@ def decide_dispatch(
             return DispatchDecision(
                 "native_sm86_aligned", "sm86_aligned",
                 allow_fused_lora=request.has_lora and request.transpose_right,
+                tail_hint=_aligned_tail_hint(profile, request),
             )
         return DispatchDecision("native_sm86_general", "sm80_plus_general")
     if cap == (7, 5):
-        return _sm75_dispatch(request, mp, aligned, max_pad_waste, triton_blocker)
+        return _sm75_dispatch(profile, request, mp, aligned, max_pad_waste, triton_blocker)
     return _fallback(request, "unsupported_native_cap", triton_blocker)
 
 

@@ -3,7 +3,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { useWebSocket } from "../../app/useWebSocket";
 import { liveMonitorKeys, type TrainingStatus } from "./api";
 
-const EVENT_TYPES = new Set(["status", "progress", "metrics", "log", "system"]);
+const EVENT_TYPES = new Set(["status", "progress", "metrics", "log", "system", "jetfire_telemetry"]);
 
 export type MonitorTerminalEvent = { taskId: string; state?: string; message?: string };
 
