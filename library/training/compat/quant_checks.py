@@ -5,7 +5,11 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Mapping
 
-from library.config.normalize import FP8_BASE_RECIPES
+from library.config.normalize import (
+    FP8_BASE_RECIPES,
+    JETFIRE_DX_CACHE_DEFAULTS,
+    normalize_jetfire_dx_cache_option,
+)
 from library.models.family_registry import ModelFamilySpec
 from library.training.compat.policy import (
     _CompatBuilder,
@@ -284,6 +288,19 @@ def _check_fp8_compat(
         reject("train_base", "requires frozen DiT base weights")
 
 
+_JETFIRE_DENSE_REQUIREMENT = (
+    "forward_int8_backward_bf16 requires SM80+ for dense BF16 backward, even with FP16 autocast. "
+    "On SM75 use --jetfire_mode bidirectional_int8 with --mixed_precision fp16."
+)
+
+
+def jetfire_backward_error(mode: str, capability: tuple[int, int] | None) -> str | None:
+    """Match adaptive dispatch: BF16 output promotion cannot enable dense BF16 backward."""
+    if mode == "forward_int8_backward_bf16" and capability is not None and capability < (8, 0):
+        return f"Jetfire SM{capability[0]}{capability[1]}: {_JETFIRE_DENSE_REQUIREMENT}"
+    return None
+
+
 def _check_jetfire_compat(
     out: _CompatBuilder,
     config: Mapping[str, Any] | object,
@@ -292,6 +309,8 @@ def _check_jetfire_compat(
     block_swap_enabled: bool,
     transfer_dtype: str,
     torch_compile: bool,
+    device_capability: tuple[int, int] | None = None,
+    selected_device_capabilities: tuple[tuple[int, int], ...] | None = None,
 ) -> None:
     for key, choices in (
         ("jetfire_mode", ("bidirectional_int8", "forward_int8_backward_bf16")),
@@ -305,8 +324,22 @@ def _check_jetfire_compat(
         value = _get(config, key, False)
         if not isinstance(value, bool):
             out.error(f"invalid_{key}", key, f"Expected a boolean, got {value!r}.")
+    for key, default in JETFIRE_DX_CACHE_DEFAULTS.items():
+        try:
+            normalize_jetfire_dx_cache_option(key, _get(config, key, default))
+        except ValueError as exc:
+            out.error(f"invalid_{key}", key, str(exc))
     if not active:
         return
+    mode = _get(config, "jetfire_mode", "bidirectional_int8")
+    # All selected workers need dense BF16 support. Without a hardware snapshot
+    # the worker checks its own resolved accelerator before packing weights.
+    capability = min(selected_device_capabilities or (), default=device_capability)
+    error = jetfire_backward_error(mode, capability)
+    if error:
+        out.error("jetfire_bf16_backward_requires_sm80", "jetfire_mode", error)
+    elif mode == "forward_int8_backward_bf16" and capability is None:
+        out.info("jetfire_bf16_backward_requires_sm80", "jetfire_mode", _JETFIRE_DENSE_REQUIREMENT)
     if transfer_dtype in {"int8", "int8_linear", "i8"}:
         out.error(
             "jetfire_block_swap_int8_mutex", "block_swap_transfer_dtype",

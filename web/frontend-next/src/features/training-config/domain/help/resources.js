@@ -283,7 +283,7 @@ export const FIELD_HELP_RESOURCES_ZH = {
   base_compute: {
     version: 2,
     summary: '底模计算默认使用 BF16。选择 Block INT8（Jetfire）后优先使用原生 CUDA，加载失败时自动回退 Triton。',
-    recommendation: '五个模型族在 sm80+ 上都可使用 Block INT8。使用 PP v0、DoRA 或预量化 mixed-NF4 权重时，请显式选择 bf16。Krea-2 低显存场景可选 nf4，Anima 和 Krea-2 也可用 ConvRot 做对照。底模计算路径独立于 LoRA 与优化器精度。',
+    recommendation: '五个模型族均提供 Block INT8。SM75 上请选择双向 INT8。使用 PP v0、DoRA 或预量化 mixed-NF4 权重时，请显式选择 bf16。Krea-2 低显存场景可选 nf4，Anima 和 Krea-2 也可用 ConvRot 做对照。底模计算路径独立于 LoRA 与优化器精度。',
     options: [
       { value: 'bf16', when: '默认使用 BF16 非量化底模。' },
       { value: 'w8a16_convrot', when: 'Anima / Krea-2 兼容对照方案：8-bit 权重 + 16-bit 激活旋转量化。' },
@@ -296,7 +296,7 @@ export const FIELD_HELP_RESOURCES_ZH = {
       {
         value: 'w8a8_jetfire',
         when: 'Block INT8（Jetfire）按 32×32 分块量化，默认前向与输入梯度均使用 INT8。',
-        detail: '切换到 Jetfire 通常会开启融合非线性。Anima 和 Z-Image 在未编译且已启用 DiT 归一化融合时保留原选择。Linux 上的 sm80+ 设备在编译工具链可用时默认加载原生 CUDA 扩展。扩展无法加载时自动回退到 Triton。',
+        detail: '切换到 Jetfire 通常会开启融合非线性。Anima 和 Z-Image 在未编译且已启用 DiT 归一化融合时保留原选择。Linux 上的 SM75 和 SM80+ 设备在编译工具链可用时默认加载原生 CUDA 扩展。扩展无法加载时自动回退到 Triton。',
       },
       {
         value: 'w8a8_fp8',
@@ -336,7 +336,7 @@ export const FIELD_HELP_RESOURCES_ZH = {
     constraints: [
       '运行期 nf4 仅限 Krea-2，ConvRot 仅限 Anima / Krea-2；预量化 mixed-NF4 与 QTIP 1MAD 权重均须保持 base_compute=bf16（不要改选 nf4）。',
       { text: '离线 QTIP 1MAD 预量化权重（python tasks.py convert-qtip 导出）支持 Krea-2 / Z-Image / Qwen Image 2.1 / MOSS-Image 的训练与 inference.py 独立推理（Anima 仍拦截；四族均已通过 GA102 完整权重真机冒烟，其中 Krea-2 已过 400 步质量对照、blocks_to_swap=12 与独立推理出图验证），训练要求 base_compute=bf16、mixed_precision=bf16、torch_compile=false 与 plain LoRA；启用 blocks_to_swap 时须保持 block_swap_transfer_dtype=bf16（拒绝 int8/fp8），Qwen 2.1 须关闭 qwen_fused_projections 与分段训练。', families: ['krea2_raw', 'z_image', 'qwen_image_2_1', 'moss_image'] },
-      'Jetfire 面向全部五个模型族（目标 sm80+），与 DoRA 和 PP v0 互斥。',
+      'w8a8_jetfire 与 DoRA 和 PP v0 互斥。SM75（如 T10、T4）要求 jetfire_mode=bidirectional_int8，混合精度仍须符合模型族要求。',
       'FP8 / MXFP8 要求冻结底模、mixed_precision=bf16、full_fp16=false。使用 eager 训练，关闭 torch_compile、流水线并行和 DoRA，不叠加其他底模量化。',
       '两种 FP8 路径都要求 dit_triton_fusion 和 moss_triton_fusion 为 off，同时检查 DRAGON_DIT_TRITON_FUSION 和 MOSS_TRITON_FUSION 环境变量。硬件未达门槛或 scaled_mm 正反向探测失败会直接报错，不自动回退。',
       'Jetfire、FP8 和 MXFP8 在 blocks_to_swap > 0 时须用 block_swap_transfer_dtype=bf16 原样搬运打包权重，不支持 int8 或 fp8_e4m3。',
@@ -358,8 +358,8 @@ export const FIELD_HELP_RESOURCES_ZH = {
   },
   jetfire_mode: {
     version: 2,
-    summary: '选择冻结线性层的 Jetfire 前向与反向计算路径。',
-    recommendation: '优先保持默认 bidirectional_int8（前向与输入梯度均走 INT8 且前向保存激活约减半）；仅在怀疑反向 INT8 精度异常时切 forward_int8_backward_bf16 对照。',
+    summary: '选择冻结线性层的 Jetfire 前向与反向计算路径。SM75 仅支持双向 INT8。',
+    recommendation: '保持默认 bidirectional_int8。仅在 SM80 及以上显卡上排查反向精度问题时，才切换为 forward_int8_backward_bf16 做对照。',
     options: [
       { value: 'bidirectional_int8', when: '前向和输入梯度均走 INT8 矩阵乘法（默认推荐，省激活显存且速度更快）。' },
       { value: 'forward_int8_backward_bf16', when: '保留 INT8 前向，用反量化后的 BF16 权重计算输入梯度（排查误差对照用）。' },
@@ -368,7 +368,7 @@ export const FIELD_HELP_RESOURCES_ZH = {
       'BF16 反向仍使用量化载荷恢复的权重，不等同于原始 BF16 底模。',
     ],
     constraints: ['仅在 Block INT8（Jetfire）底模计算路径下生效。'],
-    relatedKeys: ['base_compute', 'jetfire_backward_scale', 'jetfire_stochastic_rounding', 'jetfire_fused_nonlinear'],
+    relatedKeys: ['base_compute', 'jetfire_backward_scale', 'jetfire_stochastic_rounding', 'jetfire_fused_nonlinear', 'jetfire_dx_transpose_cache'],
   },
   jetfire_scope: {
     version: 2,
@@ -434,6 +434,28 @@ export const FIELD_HELP_RESOURCES_ZH = {
     ],
     relatedKeys: ['base_compute', 'jetfire_mode', 'jetfire_stochastic_rounding', 'torch_compile', 'dit_triton_fusion'],
   },
+  jetfire_dx_transpose_cache: {
+    version: 2,
+    summary: '计算输入梯度（dX）时，跨分块复用已转置的 INT8 权重，默认开启（true）。',
+    recommendation: '分块反向时建议保留开启。显存紧张时可降低缓存上限或关闭此项。',
+    constraints: [
+      '原生 CUDA 的双向 INT8 反向可复用转置结果。BF16 反向和 Triton 回退路径不使用该缓存。',
+      '使用 w8a8_jetfire 时，此开关对应 JETFIRE_DX_TRANSPOSE_CACHE。使用 QTIP + Block INT8 时，训练端需单独传递该设置。',
+      { text: 'Krea-2 单层 FFN 分成 8 块时，反向计算实测提速 1.31×（T10）和 1.36×（GA102）。整步收益取决于分块和缓存命中情况。', families: ['krea2_raw'] },
+    ],
+    relatedKeys: ['jetfire_dx_transpose_cache_max_mib', 'jetfire_mode', 'qtip_jetfire'],
+  },
+  jetfire_dx_transpose_cache_max_mib: {
+    version: 2,
+    summary: '每张 GPU 的 dX 转置缓存上限，默认 384 MiB。请输入 0..4096 的整数，填 0 禁用缓存。',
+    recommendation: '按单层估算预算。Krea-2 一层的 3 个 FFN 权重转置合计约 288.28 MiB，默认上限即可容纳。',
+    constraints: [
+      '每张 GPU 最多保留 3 份转置结果，按需占用显存。关闭转置缓存后，此预算不生效。',
+      '表单单位为 MiB，训练端会将其换算为字节传给 JETFIRE_DX_TRANSPOSE_CACHE_MAX_BYTES。',
+      'QTIP 解包缓存由 qtip_jetfire_cache_mib 单独控制，两项缓存会分别占用显存。',
+    ],
+    relatedKeys: ['jetfire_dx_transpose_cache', 'qtip_jetfire_cache_mib'],
+  },
   qtip_jetfire: {
     version: 2,
     summary: '对 QTIP 预量化权重在旋转域执行 Block INT8 计算，默认关闭（false）。',
@@ -482,7 +504,7 @@ export const FIELD_HELP_RESOURCES_ZH = {
     summary: '设置从前向保留到反向的已解包 INT8 权重缓存预算，默认 0 MiB（关闭）。',
     recommendation: '显存紧张时保留 0。有余量时可按 64 MiB 逐步增加预算，减少反向重复解包。',
     constraints: ['预算必须是非负整数，单位为 MiB。'],
-    relatedKeys: ['qtip_jetfire'],
+    relatedKeys: ['qtip_jetfire', 'jetfire_dx_transpose_cache_max_mib'],
   },
   dit_triton_fusion: {
     version: 2,

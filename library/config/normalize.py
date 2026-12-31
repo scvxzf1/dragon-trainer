@@ -9,6 +9,33 @@ _TRUTHY_STRINGS = frozenset({"1", "true", "yes", "on"})
 _FALSY_STRINGS = frozenset({"0", "false", "no", "off"})
 _DISABLED_STRINGS = _FALSY_STRINGS | frozenset({"", "none"})
 FP8_BASE_RECIPES = {"w8a8_fp8": "rowwise", "w8a8_mxfp8": "mxfp8_2d"}
+JETFIRE_DX_CACHE_DEFAULTS = {
+    "jetfire_dx_transpose_cache": True,
+    "jetfire_dx_transpose_cache_max_mib": 384,
+}
+
+
+def normalize_jetfire_dx_cache_option(key: str, value: Any) -> bool | int:
+    """Validate typed values before TOML coercion or process-wide CUDA settings."""
+    if key == "jetfire_dx_transpose_cache":
+        if not isinstance(value, bool):
+            raise ValueError(f"{key} must be a boolean, got {value!r}")
+    elif key == "jetfire_dx_transpose_cache_max_mib":
+        if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 4096:
+            raise ValueError(f"{key} must be an integer in 0..4096, got {value!r}")
+        return int(value)
+    else:
+        raise ValueError(f"Unknown Jetfire dX cache option: {key!r}")
+    return value
+
+
+def resolve_jetfire_dx_cache(args: Any) -> tuple[bool, int]:
+    """Read the same validated settings for bootstrap and checkpoint metadata."""
+    values = {
+        key: normalize_jetfire_dx_cache_option(key, getattr(args, key, default))
+        for key, default in JETFIRE_DX_CACHE_DEFAULTS.items()
+    }
+    return values["jetfire_dx_transpose_cache"], values["jetfire_dx_transpose_cache_max_mib"]
 
 
 def parse_bool(

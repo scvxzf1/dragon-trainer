@@ -51,6 +51,7 @@ __device__ __forceinline__ void ldmatrix_b_16x32(const int8_t* sb_st, int n_base
 #define JF_SM75_ONLY_WAVE2 1
 #include "jetfire_sm75_gemm.cuh"
 #undef JF_SM75_ONLY_WAVE2
+#include "jetfire_sm75_lora.cuh"
 #endif
 
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800

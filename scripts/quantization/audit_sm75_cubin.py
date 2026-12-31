@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -18,7 +19,25 @@ from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 
-BIN = Path("/opt/conda-envs/cuda128/bin")
+
+def cuda_bin() -> Path:
+    """Keep the compiler, assembler and disassembler on the same toolkit."""
+    for key in ("CUDA_HOME", "CUDA_PATH"):
+        if root := os.environ.get(key):
+            nvcc = Path(root).expanduser() / "bin" / "nvcc"
+            if nvcc.is_file() and os.access(nvcc, os.X_OK):
+                return nvcc.parent.resolve()
+    if nvcc_path := shutil.which("nvcc"):
+        return Path(nvcc_path).resolve().parent
+    return Path("/opt/conda-envs/cuda128/bin")
+
+
+BIN = cuda_bin()
+CUDA_INCLUDE = BIN.parent / "targets/x86_64-linux/include"
+if not (CUDA_INCLUDE / "cuda.h").is_file():
+    CUDA_INCLUDE = BIN.parent / "include"
+HOST = BIN / "x86_64-conda-linux-gnu-g++"
+CCBIN = ("-ccbin", HOST) if HOST.is_file() else ()
 CSRC = Path(__file__).resolve().parents[2] / "library/quantization/csrc"
 SHAPES = ((4608, 16384), (4608, 3072))
 # Turing nvdisasm uses I2F, including I2F.RP for some address arithmetic.
@@ -86,9 +105,17 @@ PRODUCTION = {
     for output in ("fp16", "fp32")
     for scales in ("e8_e8", "fp_e8", "e8_fp", "fp_fp")
 }
+# Separate jf_sm75_lora::names table. Keep FnId 8..15 as the standalone GEMM controls.
+LORA_U3 = tuple(
+    f"jf_sm75_lora_u3_{left}_e8_{output}_r{rank}"
+    for rank in (16, 32, 64)
+    for output in ("fp16", "fp32")
+    for left in ("e8", "fp")
+)
 PRODUCTION_ENTRIES = frozenset(
     {
         *PRODUCTION,
+        *LORA_U3,
         "jf_tr_64x64_u8",
         "jf_tr_64x64_f32",
         *(
@@ -176,12 +203,10 @@ def compile_cubin(directory: Path) -> tuple[str, str]:
 
 def compile_unit(directory: Path, source: str | Path, stem: str) -> tuple[str, str]:
     ptx, cubin = f"{stem}.ptx", f"{stem}.cubin"
-    host = BIN / "x86_64-conda-linux-gnu-g++"
-    ccbin = ("-ccbin", host) if host.exists() else ()
     run_tool(
         directory,
         "nvcc",
-        *ccbin,
+        *CCBIN,
         "-std=c++17",
         "-O3",
         "-arch=compute_75",
@@ -465,12 +490,12 @@ def compare_production(directory: Path, report: dict) -> None:
     expected = sorted(PRODUCTION_ENTRIES)
     if sorted(name for name, _ in entries) != expected or sorted(elf) != expected:
         raise ValueError(
-            "SM75 production PTX/ELF entry list differs from the 25-symbol ABI"
+            f"SM75 production PTX/ELF entry list differs from the {len(expected)}-symbol ABI"
         )
     widths = ["64"] * 6 + ["32"] * 9 + ["64", "64", "32"]
     for name, params in entries:
         if (
-            name in PRODUCTION
+            (name in PRODUCTION or name in LORA_U3)
             and re.findall(r"\.param\s+\.[ubs](\d+)", params) != widths
         ):
             raise ValueError(f"{name} does not match the 18-argument ABI")

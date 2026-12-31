@@ -14,7 +14,11 @@ import argparse
 import logging
 import os  # noqa: F401 - used by cli_args_verification via this module
 
-from library.config.normalize import normalize_block_int8_alias
+from library.config.normalize import (
+    JETFIRE_DX_CACHE_DEFAULTS,
+    normalize_block_int8_alias,
+    normalize_jetfire_dx_cache_option,
+)
 from library.datasets import base as _datasets_base  # noqa: F401 - high VRAM patch point
 from library.env import KNOWN_MODEL_FAMILIES
 from library.log import setup_logging
@@ -1008,12 +1012,22 @@ def add_masked_loss_arguments(parser: argparse.ArgumentParser):
     )
 
 
+class _JetfireCacheLimitAction(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        try:
+            setattr(namespace, self.dest, normalize_jetfire_dx_cache_option(self.dest, values))
+        except ValueError as exc:
+            raise argparse.ArgumentError(self, str(exc)) from exc
+
+
 def _add_jetfire_training_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--jetfire_mode",
         choices=["bidirectional_int8", "forward_int8_backward_bf16"],
         default="bidirectional_int8",
-        help="[EXPERIMENTAL] Backward path for --base_compute w8a8_jetfire.",
+        help="[EXPERIMENTAL] Backward path for --base_compute w8a8_jetfire. "
+        "Dense BF16 backward requires SM80+. On SM75 use bidirectional_int8 with --mixed_precision fp16 "
+        "on families that support native FP16.",
     )
     parser.add_argument(
         "--jetfire_scope",
@@ -1038,6 +1052,17 @@ def _add_jetfire_training_arguments(parser: argparse.ArgumentParser) -> None:
         action=argparse.BooleanOptionalAction,
         default=False,
         help="[EXPERIMENTAL] Fuse normalization and MLP activations into Jetfire block INT8 on all five model families.",
+    )
+    parser.add_argument(
+        "--jetfire_dx_transpose_cache", action=argparse.BooleanOptionalAction,
+        default=JETFIRE_DX_CACHE_DEFAULTS["jetfire_dx_transpose_cache"],
+        help="Cache Jetfire dX weight transposes (default: enabled). Overrides JETFIRE_DX_TRANSPOSE_CACHE.",
+    )
+    parser.add_argument(
+        "--jetfire_dx_transpose_cache_max_mib", type=int, action=_JetfireCacheLimitAction,
+        default=JETFIRE_DX_CACHE_DEFAULTS["jetfire_dx_transpose_cache_max_mib"],
+        help="Jetfire dX transpose cache limit in MiB (0..4096, default: 384, 0 disables caching). "
+        "Overrides JETFIRE_DX_TRANSPOSE_CACHE_MAX_BYTES.",
     )
 
 
@@ -1266,9 +1291,11 @@ def add_dit_training_arguments(parser: argparse.ArgumentParser):
             "13B->6.6GB, enables 24GB training; verified with block_swap (offloader "
             "NF4 path via Params4bit integral transport). Mutually exclusive with "
             "ConvRot. w8a8_jetfire (aliases: blockint8, block_int8, jetfire) uses "
-            "32x32 Block INT8 training for all five model families. On Linux SM80+ "
-            "it defaults to native CUDA when the build toolchain is available and "
-            "falls back to Triton if the extension cannot load. See --jetfire_mode and --jetfire_scope. "
+            "32x32 Block INT8 training for all five model families. Linux SM75 and SM80+ "
+            "default to native CUDA when the build toolchain is available, with a Triton fallback. "
+            "On SM75 the VRAM planner recommends --jetfire_mode bidirectional_int8 "
+            "and --mixed_precision fp16 for Anima and Krea-2. Dense BF16 backward requires SM80+. "
+            "See --jetfire_scope for target selection. "
             "w8a8_fp8 (rowwise) and w8a8_mxfp8 (2D MXFP8) require bf16 eager training "
             "and hardware support for both forward and backward scaled_mm."
         ),

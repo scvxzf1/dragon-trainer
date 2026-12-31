@@ -8,6 +8,8 @@ import json
 import os
 from typing import Any, Optional
 
+from library.config.normalize import resolve_jetfire_dx_cache
+
 # ---------------------------------------------------------------------------
 # Metadata key constants
 # ---------------------------------------------------------------------------
@@ -302,6 +304,8 @@ def add_dataset_metadata(
 
 def update_anima_metadata(metadata: dict[str, Any], args) -> None:
     """Stamp Anima-specific training knobs into checkpoint metadata."""
+    from library.quantization.training import qtip_jetfire_enabled
+
     metadata["ss_weighting_scheme"] = args.weighting_scheme
     metadata["ss_logit_mean"] = args.logit_mean
     metadata["ss_logit_std"] = args.logit_std
@@ -356,6 +360,10 @@ def update_anima_metadata(metadata: dict[str, Any], args) -> None:
     # Optional ConvRot W8A* training base path (default bf16 → still stamp for clarity).
     base_compute = str(getattr(args, "base_compute", "bf16") or "bf16")
     metadata["ss_base_compute"] = base_compute
+    if base_compute == "w8a8_jetfire" or (base_compute == "bf16" and qtip_jetfire_enabled(args)):
+        enabled, max_mib = resolve_jetfire_dx_cache(args)
+        metadata["ss_jetfire_dx_transpose_cache"] = str(enabled).lower()
+        metadata["ss_jetfire_dx_transpose_cache_max_mib"] = str(max_mib)
     if base_compute == "w8a8_jetfire" and getattr(args, "_jetfire_backend", None):
         metadata["ss_jetfire_backend"] = args._jetfire_backend
         if getattr(args, "_jetfire_k128_names", None):

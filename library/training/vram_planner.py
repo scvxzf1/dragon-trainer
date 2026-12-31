@@ -330,15 +330,22 @@ def _build_prequantized_templates(
 
 def _build_runtime_quant_templates(
     *,
-    spec: ModelFamilySpec,
     mem: VramPlannerCapabilitySpec,
     supports_bf16: bool,
+    supports_jetfire: bool,
     include_experimental: bool,
     prefer_eager: bool,
     common: dict[str, Any],
 ) -> list[dict[str, Any]]:
     templates: list[dict[str, Any]] = []
-    if supports_bf16 and "w8a8_jetfire" in spec.quantization.runtime_base_compute:
+    if supports_jetfire:
+        jetfire_patch: dict[str, Any] = {
+            "jetfire_fused_nonlinear": not (mem.jetfire_prefers_unfused_nonlinear_on_eager and prefer_eager),
+        }
+        note = "8-bit 分块 INT8 动态量化，大幅降权重量并保持 BF16 精度域。"
+        if not supports_bf16:
+            jetfire_patch["jetfire_mode"] = "bidirectional_int8"
+            note = "SM75 使用双向分块 INT8 和 FP16 混合精度。"
         templates.append(_make_candidate_template(
             **common,
             profile_id="w8a8_jetfire_eager",
@@ -347,10 +354,8 @@ def _build_runtime_quant_templates(
             gradient_checkpointing=True,
             eager_fusion=prefer_eager,
             prequantized_format=None,
-            extra_patch={
-                "jetfire_fused_nonlinear": not (mem.jetfire_prefers_unfused_nonlinear_on_eager and prefer_eager),
-            },
-            notes=["8-bit 分块 INT8 动态量化，大幅降权重量并保持 BF16 精度域。"],
+            extra_patch=jetfire_patch,
+            notes=[note],
         ))
     if supports_bf16 and mem.supports_runtime_nf4:
         templates.append(_make_candidate_template(
@@ -384,6 +389,7 @@ def _build_candidate_templates(
     spec: ModelFamilySpec,
     mem: VramPlannerCapabilitySpec,
     supports_bf16: bool,
+    supports_jetfire: bool,
     usable_vram_gib: float,
     num_blocks: int,
     resolution: int,
@@ -447,9 +453,9 @@ def _build_candidate_templates(
         notes=["原生全权重量精度，兼容全部适配器与常规微调。"],
     ))
     templates.extend(_build_runtime_quant_templates(
-        spec=spec,
         mem=mem,
         supports_bf16=supports_bf16,
+        supports_jetfire=supports_jetfire,
         include_experimental=include_experimental,
         prefer_eager=prefer_eager,
         common=common,
@@ -637,6 +643,13 @@ def plan_vram_profiles(
         top_k=top_k,
     )
     supports_bf16 = sm_tuple >= (NATIVE_BF16_TENSOR_CORE_MIN_MAJOR, 0)
+    # FP16/FP32 islands require a BF16 base. Only native FP16 can pair with Jetfire on SM75.
+    supports_sm75_fp16 = (
+        sm_tuple == (7, 5)
+        and spec.adaptive_runtime.supports_native_fp16
+        and "fp16" in spec.quantization.mixed_precisions
+    )
+    supports_jetfire = (supports_bf16 or supports_sm75_fp16) and "w8a8_jetfire" in spec.quantization.runtime_base_compute
     reserve_gib = max(vram_val * float(safety_margin_ratio), float(min_reserve_gib))
     usable_vram_gib = max(0.5, round(vram_val - reserve_gib, 2))
 
@@ -644,6 +657,7 @@ def plan_vram_profiles(
         spec=spec,
         mem=mem,
         supports_bf16=supports_bf16,
+        supports_jetfire=supports_jetfire,
         usable_vram_gib=usable_vram_gib,
         num_blocks=block_count,
         resolution=int(resolution),

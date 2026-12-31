@@ -21,9 +21,10 @@ from library.quantization import _jetfire_cuda_ops as ops
 from library.training import precision_policy
 from library.training.compat.policy import _CompatBuilder
 from library.training.compat.quant_checks import _check_jetfire_compat
+from scripts.quantization import audit_sm75_cubin as audit
 
 _CSRC = Path(__file__).resolve().parents[1] / "library/quantization/csrc"
-_CUDA_BIN = Path("/opt/conda-envs/cuda128/bin")
+_CUDA_BIN = audit.BIN
 _KERNELS = _CSRC / "jetfire_cuda_kernels.cu"
 _GEMM = _CSRC / "jetfire_sm75_gemm.cuh"
 _HOST = _CSRC / "jetfire_cuda_host.cpp"
@@ -203,7 +204,7 @@ def test_sm75_nonfinite_reference_oracle(scale_format, stochastic_rounding, patt
 
 
 def _source(path):
-    return re.sub(r"//[^\n]*|/\*.*?\*/", "", path.read_text(encoding="utf-8"), flags=re.S)
+    return re.sub(r"//[^\n]*|/\*.*?\*/", "", path.read_text(encoding="utf-8"), flags=re.DOTALL)
 
 
 def _sm75_enabled():
@@ -212,7 +213,7 @@ def _sm75_enabled():
 
 def _body(source, name):
     """Top-level C++ definitions in these sources close at column zero."""
-    match = re.search(rf"\b{name}\s*\([^;{{]*\)\s*\{{(.*?)^\}}", source, re.M | re.S)
+    match = re.search(rf"\b{name}\s*\([^;{{]*\)\s*\{{(.*?)^\}}", source, re.MULTILINE | re.DOTALL)
     assert match, f"missing definition of {name}"
     return re.sub(r"\s+", "", match[1])
 
@@ -225,7 +226,7 @@ def test_sm75_quant_nonfinite_source_guard():
 
     check = quant.index("lane_bad|=!isfinite(v)")
     assert quant.index("v=vals[p][e]") < check < quant.index("fmaxf(")
-    vote = re.search(r"tile_bad=\(?__any_sync\(0xffffffffu?,lane_bad\)", quant, re.I)
+    vote = re.search(r"tile_bad=\(?__any_sync\(0xffffffffu?,lane_bad\)", quant, re.IGNORECASE)
     assert vote and check < vote.start() < quant.index("__shfl_xor_sync")
     # K128 must publish all four warp flags before any of them reads a peer.
     group = quant[quant.index("ifconstexpr(K128)"):quant.index("if(tile_bad)")]
@@ -255,7 +256,7 @@ def _assert_sm75_manifest(source):
         assert array, table
         return tuple(re.findall(r'"(\w+)"', array[1]))
 
-    header = tuple(re.findall(r"^JF_SM75_WAVE2\((\w+),", _source(_GEMM), re.M))
+    header = tuple(re.findall(r"^JF_SM75_WAVE2\((\w+),", _source(_GEMM), re.MULTILINE))
     assert names("kSm75GemmNames") == header == _GEMMS
     assert names("kFnNames")[24:41] == _AUX
     assert _body(source, "sm75_fn_name") == (
@@ -337,22 +338,20 @@ def test_sm75_host_wiring_guard():
 
 def _compile(directory, source, arch, *, audit_spills):
     """Build PTX for the whole unit, then assemble the eight GEMMs once."""
-    ccbin = _CUDA_BIN / "x86_64-conda-linux-gnu-g++"
     ptx = directory / "kernels.ptx"
 
     def run(tool, *args):
         proc = subprocess.run(
-            [_CUDA_BIN / tool, *args], cwd=directory, capture_output=True, text=True, timeout=30,
+            [_CUDA_BIN / tool, *args], cwd=directory, capture_output=True, text=True, timeout=30, check=False,
         )
         assert proc.returncode == 0, proc.stdout + proc.stderr
         return proc.stdout + proc.stderr
 
     # Keep production optimization for the SM75 spill check, including
     # the standalone build on Wave 1. Symbol-only builds can compile fast.
-    host = ("-ccbin", ccbin) if ccbin.exists() else ()
     fast = () if audit_spills else ("-Ofc=max",)
     run(
-        "nvcc", *host, "-std=c++17", "-O3", *fast, f"-arch=compute_{arch}", f"-code=compute_{arch}",
+        "nvcc", *audit.CCBIN, "-std=c++17", "-O3", *fast, f"-arch=compute_{arch}", f"-code=compute_{arch}",
         "-ptx", "-I", _CSRC, source, "-o", ptx,
     )
     log = None
@@ -410,8 +409,8 @@ def test_sm75_ptx_allowlist_and_symbols(unit):
     else:
         _assert_sm75_ptx(ptx, log, entries)
         if unit == "compute_75":
-            expected = set(_GEMMS + _AUX)
-            assert len(entries) == 25 and entries.keys() == expected, (
+            expected = set(_GEMMS + _AUX + audit.LORA_U3)
+            assert len(entries) == 37 and entries.keys() == expected, (
                 entries.keys() - expected, expected - entries.keys(),
             )
 

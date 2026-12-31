@@ -25,7 +25,9 @@ _CSRC_DIR = Path(__file__).resolve().parent / "csrc"
 _KERNEL_CU = _CSRC_DIR / "jetfire_cuda_kernels.cu"
 _ARCH_TRAITS = _CSRC_DIR / "jetfire_arch_traits.cuh"
 _SM75_GEMM = _CSRC_DIR / "jetfire_sm75_gemm.cuh"
+_SM75_LORA = _CSRC_DIR / "jetfire_sm75_lora.cuh"
 _SM86_GEMM = _CSRC_DIR / "jetfire_sm86_gemm.cuh"
+_SM86_TAIL_EXP = _CSRC_DIR / "jetfire_sm86_tail_exp.cuh"
 _DX_TRANSPOSE_CACHE = _CSRC_DIR / "jetfire_transpose_cache.cuh"
 _HOST_CPP = _CSRC_DIR / "jetfire_cuda_host.cpp"
 _DISABLE_ENV = "DRAGON_JETFIRE_DISABLE_CUDA_EXT"
@@ -86,7 +88,11 @@ def _dispatch_profile(device: torch.device, native_loaded: bool) -> tuple[Device
 
 
 def _source_files() -> tuple[Path, ...]:
-    return _KERNEL_CU, _ARCH_TRAITS, _SM75_GEMM, _SM86_GEMM, _DX_TRANSPOSE_CACHE, _HOST_CPP
+    # Track the experimental tail header in the digest only. It exports no production kernels.
+    return (
+        _KERNEL_CU, _ARCH_TRAITS, _SM75_GEMM, _SM75_LORA, _SM86_GEMM, _SM86_TAIL_EXP,
+        _DX_TRANSPOSE_CACHE, _HOST_CPP,
+    )
 
 
 def _source_digest() -> str:

@@ -10,15 +10,16 @@ from pathlib import Path
 
 import pytest
 
+from scripts.quantization import audit_sm75_cubin as audit
+
 _CSRC = Path(__file__).resolve().parents[1] / "library" / "quantization" / "csrc"
 _HOST = _CSRC / "jetfire_cuda_host.cpp"
-_CUDA = Path("/opt/conda-envs/cuda128")
-_CXX = _CUDA / "bin/x86_64-conda-linux-gnu-g++"
-_NVCC = _CUDA / "bin/nvcc"
+_CXX = audit.HOST if audit.HOST.is_file() else shutil.which("g++")
+_NVCC = audit.BIN / "nvcc"
 
 
 def _run(*args):
-    result = subprocess.run(args, text=True, capture_output=True, timeout=60)
+    result = subprocess.run(args, text=True, capture_output=True, timeout=60, check=False)
     assert result.returncode == 0, result.stdout + result.stderr
 
 
@@ -330,14 +331,13 @@ int main() {
 
 
 def test_dx_cache_cpu(tmp_path):
-    cxx = _CXX if _CXX.is_file() else shutil.which("g++")
-    if not cxx:
+    if not _CXX:
         pytest.skip("CPU cache test requires g++")
     lib, flags = _torch_flags()
     source = tmp_path / "cache.cpp"
     exe = tmp_path / "cache"
     source.write_text(_CPU_TEST, encoding="utf-8")
-    _run(cxx, *flags, "-pthread", source, "-o", exe, "-L", lib, f"-Wl,-rpath,{lib}", "-ltorch_cpu", "-lc10")
+    _run(_CXX, *flags, "-pthread", source, "-o", exe, "-L", lib, f"-Wl,-rpath,{lib}", "-ltorch_cpu", "-lc10")
     _run(exe)
 
 
@@ -358,18 +358,18 @@ def test_dx_cache_host_wiring():
     assert "dy_e8, w_e8, false, grad_output.scalar_type()" in host
 
 
-@pytest.mark.skipif(not _CXX.is_file(), reason="CUDA 12.8 host compiler missing")
+@pytest.mark.skipif(not _CXX or not (audit.CUDA_INCLUDE / "cuda.h").is_file(), reason="CUDA headers or g++ missing")
 def test_dx_host_syntax():
     _, flags = _torch_flags()
     _run(
         _CXX, *flags, "-fPIC", "-fsyntax-only", "-DTORCH_EXTENSION_NAME=jetfire_dx_syntax",
         "-isystem", sysconfig.get_path("include"),
-        "-isystem", _CUDA / "targets/x86_64-linux/include", _HOST,
+        "-isystem", audit.CUDA_INCLUDE, _HOST,
     )
 
 
-@pytest.mark.skipif(not (_CXX.is_file() and _NVCC.is_file()), reason="CUDA 12.8 toolchain missing")
-@pytest.mark.parametrize(("arch", "count"), [("75", 25), ("86", 72)])
+@pytest.mark.skipif(not (_CXX and _NVCC.is_file()), reason="CUDA toolchain missing")
+@pytest.mark.parametrize(("arch", "count"), [("75", 37), ("86", 72)])
 def test_dx_ptx_symbols(tmp_path, arch, count):
     ptx = tmp_path / f"sm{arch}.ptx"
     _run(
@@ -387,8 +387,8 @@ def test_dx_ptx_symbols(tmp_path, arch, count):
 
     expected = manifest("kFnNames")
     if arch == "75":
-        # sm75_fn_name exposes eight GEMMs and FN_TR_U8 through FN_Q_FP32_K128.
-        expected = manifest("kSm75GemmNames") + expected[24:41]
+        # Eight GEMMs, FN_TR_U8 through FN_Q_FP32_K128 and the separate U3 table.
+        expected = manifest("kSm75GemmNames") + expected[24:41] + list(audit.LORA_U3)
     assert len(entries) == len(set(entries)) == count
     assert sorted(entries) == sorted(expected)
 

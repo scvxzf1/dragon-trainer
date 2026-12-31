@@ -22,7 +22,11 @@ import re
 from dataclasses import dataclass, replace
 from typing import Any, Optional
 
-from library.config.normalize import normalize_block_int8_alias
+from library.config.normalize import (
+    JETFIRE_DX_CACHE_DEFAULTS,
+    normalize_block_int8_alias,
+    normalize_jetfire_dx_cache_option,
+)
 
 
 class ConfigSchemaError(ValueError):
@@ -394,6 +398,8 @@ def is_known_key(key: str) -> bool:
 
 def _coerce_value(spec: ConfigKey, value: Any) -> Any:
     t = spec.type
+    if spec.name in JETFIRE_DX_CACHE_DEFAULTS:
+        return normalize_jetfire_dx_cache_option(spec.name, value)
     if spec.name == "base_compute" and isinstance(value, str):
         return normalize_block_int8_alias(value)
     if spec.name == "seed":
@@ -499,6 +505,8 @@ def validate_entry(
     try:
         coerced = _coerce_value(spec, value)
     except (TypeError, ValueError) as exc:
+        if resolved in JETFIRE_DX_CACHE_DEFAULTS:
+            raise ConfigSchemaError(f"[config] {loc}: {exc}") from exc
         msg = (
             f"[config] {loc}: {resolved!r} expects {spec.type}, "
             f"got {value!r}"

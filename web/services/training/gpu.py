@@ -5,7 +5,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import subprocess
-from typing import Any, Awaitable, Callable
+from collections.abc import Awaitable, Callable
+from typing import Any
 
 from web.services.training.service_state import _safe_error_detail
 
@@ -20,6 +21,7 @@ _CAPABILITY_BY_NAME: tuple[tuple[str, tuple[int, int]], ...] = (
     ("TITAN V", (7, 0)),
     ("V100", (7, 0)),
     ("T4", (7, 5)),
+    ("TESLA T10", (7, 5)),  # 16 GiB
     ("RTX 2080", (7, 5)),
     ("RTX 2070", (7, 5)),
     ("QUADRO RTX", (7, 5)),

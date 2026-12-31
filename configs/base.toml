@@ -119,6 +119,10 @@ skip_cache_check = true
 vae_chunk_size = 64
 vae_disable_cache = true
 masked_loss = true
+# Jetfire dX transpose cache. Training overrides JETFIRE_DX_TRANSPOSE_CACHE
+# and JETFIRE_DX_TRANSPOSE_CACHE_MAX_BYTES. Limit in MiB (0..4096, 0 disables).
+jetfire_dx_transpose_cache = true
+jetfire_dx_transpose_cache_max_mib = 384
 qwen_nf4_compile_experiment = false
 # NF4 Linear inner fp16 GEMM (dir1). Only meaningful with base_compute="nf4";
 # compute_dtype stays bfloat16, so the BF16 fail-closed contracts are unchanged.

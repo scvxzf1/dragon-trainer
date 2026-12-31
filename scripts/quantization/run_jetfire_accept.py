@@ -48,9 +48,8 @@ SM86_TEST = "test_sm86_partial_m_matches_full_tiles"
 SM86_MIN_CASES = 39
 BENCH_SCRIPT = "bench/jetfire_sm75_t10_accept.py"
 CPU = ["tests/test_jetfire_sm75_offline.py", P0, *(f"tests/test_jetfire_sm75_wave{i}.py" for i in (3, 4, 5))]
-TARGETS = {"sm75": ("75", "75", 25), "sm86": ("80", "86", 72)}
+TARGETS = {"sm75": ("75", "75", 37), "sm86": ("80", "86", 72)}
 FORBIDDEN = ("cp.async", "L2::256B", "m16n8k32", "cvt.rn.bf16", "m16n8k16")
-HOST = audit.BIN / "x86_64-conda-linux-gnu-g++"
 OFFLINE = {"CUDA_VISIBLE_DEVICES": "", "PYTORCH_NVML_BASED_CUDA_CHECK": "1"}
 PYTEST_ENV = {"PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1", "PYTEST_ADDOPTS": "", "PYTEST_PLUGINS": ""}
 PYTEST_MAIN = (
@@ -142,8 +141,8 @@ def toolchain(args):
             if not args.dry_run:
                 raise Failure(2, f"missing Python package {package}") from None
     paths = {"nvcc": audit.BIN / "nvcc", "ptxas": audit.BIN / "ptxas", "g++": shutil.which("g++") or "g++"}
-    if HOST.is_file():
-        paths["ccbin"] = HOST
+    if audit.HOST.is_file():
+        paths["ccbin"] = audit.HOST
     if args.arch != "sm86" and args.stage != "hardware":
         paths["nvdisasm"] = audit.BIN / "nvdisasm"
     for name, path in paths.items():
@@ -174,8 +173,8 @@ def host_command(compiler):
         sysconfig.get_path("include"),
         torch,
         torch / "torch/csrc/api/include",
+        audit.CUDA_INCLUDE,
         *sorted(site.glob("nvidia/*/include")),
-        audit.BIN.parent / "targets/x86_64-linux/include",
     ]
     return [
         compiler,
@@ -202,6 +201,9 @@ def host_manifest(arch):
     entries = names("kFnNames")
     if arch == "sm75":
         entries = names("kSm75GemmNames") + [name for name in entries if name.startswith(("jf_q_", "jf_tr_"))]
+        if "jf_sm75_lora::names" not in source:
+            raise Failure(3, "missing host table jf_sm75_lora::names")
+        entries.extend(audit.LORA_U3)
     return sorted(entries)
 
 
@@ -238,7 +240,7 @@ def audit_ptx(arch, ptx, log):
 
 def static_compile(run):
     tools = run.tools
-    ccbin = ["-ccbin", HOST] if "ccbin" in tools else []
+    ccbin = ["-ccbin", tools["ccbin"]["path"]] if "ccbin" in tools else []
     for arch in TARGETS if run.args.arch == "both" else (run.args.arch,):
         compute, sm, _ = TARGETS[arch]
         ptx = run.directory / f"compute_{compute}.ptx"

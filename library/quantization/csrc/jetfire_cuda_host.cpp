@@ -9,15 +9,18 @@
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <cstdlib>
 #include <iterator>
 #include <limits>
 #include <map>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <utility>
 #include <vector>
 
+#include "jetfire_sm75_lora.cuh"
 #include "jetfire_transpose_cache.cuh"
 
 namespace {
@@ -194,6 +197,12 @@ static const char* sm75_fn_name(int id) {
     return nullptr;
 }
 
+static inline bool sm75_fused_lora_enabled() {
+    // Read per request so A/B runs can share the same loaded module.
+    const char* enabled = std::getenv("JETFIRE_SM75_FUSED_LORA");
+    return !enabled || std::string_view(enabled) == "1";
+}
+
 constexpr int kMaxDevs = 32;
 constexpr int kSmemSm75 = 16384;  // Two (128 + 128) x 32 INT8 stages (64 KiB L1 carveout).
 constexpr int kSmemK128 = 2 * 2 * 128 * 128;  // Two complete A/B groups.
@@ -207,6 +216,7 @@ struct DeviceState {
     bool is_sm75 = false;
     bool is_sm86 = false;
     std::array<CUfunction, FN_COUNT> fns{};
+    std::array<CUfunction, std::size(jf_sm75_lora::names)> sm75_lora_fns{};
     std::once_flag loaded;
 
     bool has_bf16_kernel(FnId id) const {
@@ -284,11 +294,22 @@ static void load_device(DeviceState& ds, int dev, const std::string* cubin_path)
             }
             TORCH_CHECK(res == CUDA_SUCCESS, "cuFuncSetAttribute(", name, ") failed: ", (int)res);
         }
+        if (ds.is_sm75) {
+            for (size_t i = 0; i < ds.sm75_lora_fns.size(); ++i) {
+                const char* name = jf_sm75_lora::names[i];
+                auto& fn = ds.sm75_lora_fns[i];
+                res = cuModuleGetFunction(&fn, ds.mod, name);
+                TORCH_CHECK(res == CUDA_SUCCESS, "cuModuleGetFunction(", name, ") failed: ", (int)res);
+                res = cuFuncSetAttribute(fn, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, jf_sm75_lora::smem_bytes);
+                TORCH_CHECK(res == CUDA_SUCCESS, "cuFuncSetAttribute(", name, ") failed: ", (int)res);
+            }
+        }
         if (cubin_path) g_cubin_paths[cap] = path;
     } catch (...) {
         if (ds.mod) cuModuleUnload(ds.mod);
         ds.mod = nullptr;
         ds.fns.fill(nullptr);
+        ds.sm75_lora_fns.fill(nullptr);
         cuDevicePrimaryCtxRelease(cu_dev);
         throw;
     }
@@ -568,6 +589,7 @@ static torch::Tensor jf_gemm_internal(
     }
 
     const int64_t logical_N = N;
+    const int64_t logical_K = K;
     const bool pad_sm75 = ds.is_sm75 && (M_pad < 128 || N != N_pad || N % 128 != 0 ||
                                         K != K_pad || K % 64 != 0);
     const int8_t* rc_ptr = nullptr;
@@ -666,18 +688,26 @@ static torch::Tensor jf_gemm_internal(
                     "Jetfire SM75 GEMM requires ", alignment, "-byte aligned output and bias");
     }
 
-    int64_t R = has_lora ? lora_w_opt->size(1) : 0;
-    bool fuse_lora_in_kernel = !ds.is_sm75 && has_lora && (R >= 1 && R <= 64) && (out_dtype == torch::kBFloat16);
+    const int64_t R = has_lora ? lora_w_opt->size(1) : 0;
+    CUfunction sm75_lora_fn = nullptr;
+    if (ds.is_sm75 && has_lora && sm75_fused_lora_enabled()) {
+        // Select after bias conversion: FP32 also covers BF16 and mixed-bias promotion.
+        const int idx = jf_sm75_lora::index(R, left_e8m0, right_e8m0, out_dtype == torch::kFloat32);
+        if (idx >= 0) sm75_lora_fn = ds.sm75_lora_fns[idx];
+    }
+    const bool fuse_lora_in_kernel = sm75_lora_fn != nullptr ||
+        (!ds.is_sm75 && has_lora && R >= 1 && R <= 64 && out_dtype == torch::kBFloat16);
 
     const uint16_t* lh_ptr = nullptr;
     const uint16_t* lw_ptr = nullptr;
     int r_arg = 0;
     torch::Tensor lh_c, lw_c;
     if (fuse_lora_in_kernel) {
-        lh_c = (lora_h_opt->scalar_type() == torch::kBFloat16) ? *lora_h_opt : lora_h_opt->to(torch::kBFloat16);
+        const auto lora_dtype = ds.is_sm75 ? torch::kHalf : torch::kBFloat16;
+        lh_c = (lora_h_opt->scalar_type() == lora_dtype) ? *lora_h_opt : lora_h_opt->to(lora_dtype);
         lh_c = lh_c.reshape({M, R});
         if (!lh_c.is_contiguous()) lh_c = lh_c.contiguous();
-        lw_c = (lora_w_opt->scalar_type() == torch::kBFloat16) ? *lora_w_opt : lora_w_opt->to(torch::kBFloat16);
+        lw_c = (lora_w_opt->scalar_type() == lora_dtype) ? *lora_w_opt : lora_w_opt->to(lora_dtype);
         if (!lw_c.is_contiguous()) lw_c = lw_c.contiguous();
         lh_ptr = (const uint16_t*)lh_c.data_ptr();
         lw_ptr = (const uint16_t*)lw_c.data_ptr();
@@ -742,7 +772,8 @@ static torch::Tensor jf_gemm_internal(
             fn_id = FN_ALIGNED_FP_S12;
         }
     }
-    int m = (int)M, n = (int)N, k = (int)K;
+    // U3 bounds unpadded LoRA weights by logical N and stores with stride Np.
+    int m = (int)M, n = (int)(sm75_lora_fn ? logical_N : N), k = (int)(sm75_lora_fn ? logical_K : K);
     int mp = (int)M_pad, np = (int)N_pad, kp = (int)K_pad;
     int mt = (int)(M_pad / 32), nt = (int)(N_pad / 32), kt = (int)(K_pad / 32);
 
@@ -767,10 +798,18 @@ static torch::Tensor jf_gemm_internal(
             tail_fn = (fn_id == FN_ALIGNED_E8_S12) ? FN_ALIGNED_E8_S12_TAIL : FN_ALIGNED_FP_S12_TAIL;
         }
     }
-    CUresult res = cuLaunchKernel(
-        checked_fn(ds, fn_id), grids - tail_tiles, 1, 1, (unsigned int)threads, 1, 1,
-        (unsigned int)smem, stream, params, nullptr
-    );
+    CUresult res;
+    if (sm75_lora_fn) {
+        res = cuLaunchKernel(
+            sm75_lora_fn, jf_sm75_lora::grid_size(mp, np), 1, 1, jf_sm75_lora::threads, 1, 1,
+            jf_sm75_lora::smem_bytes, stream, params, nullptr
+        );
+    } else {
+        res = cuLaunchKernel(
+            checked_fn(ds, fn_id), grids - tail_tiles, 1, 1, (unsigned int)threads, 1, 1,
+            (unsigned int)smem, stream, params, nullptr
+        );
+    }
     TORCH_CHECK(res == CUDA_SUCCESS, "jf_gemm launch failed: ", (int)res);
     if (ds.is_sm86 && tail_tiles) {
         res = cuLaunchKernel(
