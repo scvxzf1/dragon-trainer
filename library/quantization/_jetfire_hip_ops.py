@@ -536,9 +536,17 @@ class _BWRowwiseLoRA16Fn(torch.autograd.Function):
         )[:len(ctx.needs_input_grad)]
 
 
-def _is_fusable_lora16(lora: nn.Module) -> bool:
-    if os.environ.get("DRAGON_BW_INT8_FUSE_LORA", "1").strip().lower() in {"0", "false", "no", "off"}:
+def _lora16_fusion_enabled() -> bool:
+    value = os.environ.get("DRAGON_BW_INT8_FUSE_LORA", "1").strip().lower()
+    return value not in {"0", "false", "no", "off"}
+
+
+def _is_fusable_lora16(lora: nn.Module, *, use_timestep_mask: bool = False) -> bool:
+    # T-LoRA can rebind an initially all-ones mask after packing. The fused
+    # kernel bypasses _gate, so decide once here, outside the forward path.
+    if use_timestep_mask or not _lora16_fusion_enabled():
         return False
+    mask = getattr(lora, "_timestep_mask", None)
     return (
         type(lora).__name__ == "LoRAModule"
         and getattr(lora, "lora_dim", None) == 16
@@ -552,7 +560,53 @@ def _is_fusable_lora16(lora: nn.Module) -> bool:
         and not getattr(lora, "_has_channel_scale", False)
         and not getattr(lora, "_has_gate", False)
         and "_forward" not in vars(lora)
+        and not getattr(lora, "_uses_fp32_compute", lambda: False)()
+        # _uses_fp32_compute() is inactive if packed in eval mode.
+        and not getattr(lora, "fp32_compute", False)
+        and (mask is None or (not mask.is_meta and bool((mask == 1).all().item())))
     )
+
+
+def _install_fused_lora16(layer: nn.Linear, lora: nn.Module, base_forward, *, backend: str, lib) -> int:
+    """Bind both entry points to this layer and keep the original adapter for eval."""
+    from library.runtime.convrot.free_base import free_linear_weight_storage
+
+    orig_lora_fwd = lora.forward
+    lora.org_forward = base_forward
+
+    def _fused_forward(inputs: torch.Tensor) -> torch.Tensor:
+        if not lora.enabled or getattr(lora, "_fused", False):
+            return base_forward(inputs)
+        if not lora.training:
+            return orig_lora_fwd(inputs)
+        ws = layer._bw_i8_scale_bits.view(torch.float32)
+        bias = layer.bias
+        if bias is not None and bias.device != inputs.device:
+            bias = bias.to(inputs.device)
+        wp = layer._bw_i8_weight
+        if wp.device != inputs.device:
+            wp = wp.to(inputs.device)
+            ws = ws.to(inputs.device)
+        wp_t = layer._bw_i8_weight_t
+        if wp_t is not None and wp_t.device != inputs.device:
+            wp_t = wp_t.to(inputs.device)
+        ls = float(lora.multiplier) * float(lora.scale)
+        return _BWRowwiseLoRA16Fn.apply(
+            inputs, wp, ws, bias,
+            lora.lora_down.weight, lora.lora_up.weight,
+            ls, backend, lib, wp_t,
+        )
+
+    def _bypass(x: torch.Tensor) -> torch.Tensor:
+        if lora.enabled and lora.training and not getattr(lora, "_fused", False):
+            return _fused_forward(x)
+        return orig_lora_fwd(x)
+
+    layer.forward = _fused_forward
+    lora.forward = _bypass
+    freed = free_linear_weight_storage(layer)
+    layer.weight.untyped_storage().resize_(0)
+    return freed
 
 
 def _skip_suffixes() -> tuple[str, ...]:
@@ -577,6 +631,7 @@ def apply_bw_rowwise_to_training_model(
     mode: str,
     scale_format: str,
     backward_scale_format: str,
+    use_timestep_mask: bool = False,
 ) -> tuple[int, int, int, int, int]:
     """Pack all eligible frozen linears for Hygon BW native rowwise INT8.
 
@@ -589,6 +644,11 @@ def apply_bw_rowwise_to_training_model(
         )
     lora_patched = module_replaced = patched_bases = fused_loras = freed_bytes = packed_bytes = 0
     skip_suffixes = _skip_suffixes()
+    if use_timestep_mask and loras_by_linear and _lora16_fusion_enabled():
+        logger.info(
+            "T-LoRA dynamic timestep mask disables LoRA16 fusion. "
+            "Hygon BW native INT8 remains enabled for base projections."
+        )
     for paths in aliases:
         if not all(in_scope_fn(name, scope) for name in paths):
             continue
@@ -600,45 +660,10 @@ def apply_bw_rowwise_to_training_model(
         forward, freed, packed = make_bw_rowwise_forward(layer, backend=backend, pack_device=pack_device)
         loras = loras_by_linear.get(id(layer))
         if loras:
-            if len(loras) == 1 and _is_fusable_lora16(loras[0]):
-                lora = loras[0]
-                def _make_fused_fwd(_layer, _lora, _lib, _backend, _fallback):
-                    def _fused_forward(inputs: torch.Tensor) -> torch.Tensor:
-                        if not _lora.enabled or not _lora.training or getattr(_lora, "_fused", False):
-                            return _fallback(inputs)
-                        ws = _layer._bw_i8_scale_bits.view(torch.float32)
-                        bias = _layer.bias
-                        if bias is not None and bias.device != inputs.device:
-                            bias = bias.to(inputs.device)
-                        wp = _layer._bw_i8_weight
-                        if wp.device != inputs.device:
-                            wp = wp.to(inputs.device)
-                            ws = ws.to(inputs.device)
-                        wp_t = _layer._bw_i8_weight_t
-                        if wp_t is not None and wp_t.device != inputs.device:
-                            wp_t = wp_t.to(inputs.device)
-                        ls = float(_lora.multiplier) * float(_lora.scale)
-                        return _BWRowwiseLoRA16Fn.apply(
-                            inputs, wp, ws, bias,
-                            _lora.lora_down.weight, _lora.lora_up.weight,
-                            ls, _backend, _lib, wp_t,
-                        )
-                    return _fused_forward
-                layer.forward = _make_fused_fwd(layer, loras[0], lib, backend, forward)
-                loras[0].org_forward = forward
-                # Replace LoRA's own forward so it doesn't recompute delta!
-                # Careful: keep lora.org_module_ref intact for checkpoint/merge.
-                orig_lora_fwd = loras[0].forward
-                def _make_bypass(_fused_fn, _orig_fn, _lora):
-                    def _bypass(x):
-                        if not _lora.enabled or not _lora.training or getattr(_lora, "_fused", False):
-                            return _orig_fn(x)
-                        return _fused_fn(x)
-                    return _bypass
-                loras[0].forward = _make_bypass(layer.forward, orig_lora_fwd, loras[0])
-                from library.runtime.convrot.free_base import free_linear_weight_storage
-                freed = free_linear_weight_storage(layer)
-                layer.weight.untyped_storage().resize_(0)
+            if len(loras) == 1 and _is_fusable_lora16(  # guard-ok: Once per 1x16 mask at pack time only.
+                loras[0], use_timestep_mask=use_timestep_mask,
+            ):
+                freed = _install_fused_lora16(layer, loras[0], forward, backend=backend, lib=lib)
                 fused_loras += 1
             else:
                 freed = install_lora_fn(layer, loras, forward)

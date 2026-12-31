@@ -57,6 +57,7 @@
 | [fa2_bwd_gfx936.md](fa2_bwd_gfx936.md) | 手写原生 `v_mmac_bf16` FA2 反向 V1→V15 实测（`dV+dK 3.972 ms` 反超原厂 `4.082 ms`，`dv_mi3_lds` 达 `351.6 TF/s`）、LDS 并发门槛与暂不合入结论 |
 | [anima_bw_int8_audit.md](anima_bw_int8_audit.md) | Anima 28L 在海光 BW 上的 `rocBLAS INT8 + LoRA16 v4_lds16 + rope v3` 静态审计、边界风险与真卡入口 |
 | [w3_intmm_lora_audit.md](w3_intmm_lora_audit.md) | MOSS 单层 `_int_mm` Tensile tile、Q/K/V `lora_down` 融合与残留 `add/mm` 调用点审计 |
+| [scripts/hygon_bw/README.md](../../scripts/hygon_bw/README.md) | 一键环境档位（`hygon_bw_env.sh`）与 MOSS / Anima 最优参数启动脚本 |
 
 ## 待办与明确边界
 

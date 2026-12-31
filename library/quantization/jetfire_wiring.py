@@ -259,6 +259,10 @@ def apply_jetfire_to_training_model(
     bw_backend = bw_int8_backend_mode()
     if (bw_backend != "off" and is_rocm_backend() and not block_swap
             and not fused_nonlinear and not _k128_names and mode == "bidirectional_int8"):
+        use_timestep_mask = bool(
+            getattr(getattr(network, "cfg", None), "use_timestep_mask", False)
+            or getattr(network, "use_timestep_mask", False)
+        )
         lp, mr, sk, fb, pb = apply_bw_rowwise_to_training_model(
             unet=unet, aliases=aliases, loras_by_linear=loras_by_linear,
             in_scope_fn=_in_scope, is_frozen_fn=_is_frozen_linear,
@@ -266,6 +270,7 @@ def apply_jetfire_to_training_model(
             min_features=min_features, scope=scope, pack_device=pack_device,
             backend=bw_backend, mode=mode, scale_format=scale_format,
             backward_scale_format=backward_scale_format,
+            use_timestep_mask=use_timestep_mask,
         )
         return JetfireApplySummary(
             lora_patched=lp, module_replaced=mr, skipped=sk,
