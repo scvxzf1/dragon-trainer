@@ -38,13 +38,10 @@ def test_selection_and_launch_contract():
 
 
 @pytest.mark.parametrize("sweep", ["sm75_small_m", "sm75_tail_wave"])
-def test_five_family_proposals_stay_planned(tmp_path, sweep):
+def test_five_family_groups_are_buildable(sweep):
     recipes = gen.load_specs(SPECS, sweep)
-    assert [s["model_family"] for s, _ in recipes] == list(gen.FAMILIES)
-    assert all(s["bm"] == 64 and s["status"] == "planned" for s, _ in recipes)
-    with pytest.raises(ValueError, match="planned templates"):
-        gen.build(recipes, tmp_path / "cache")
-    assert not (tmp_path / "cache").exists()
+    assert len(recipes) == 2
+    assert all(s["bm"] == 64 and s["status"] == "buildable" for s, _ in recipes)
 
 
 def override_entry(tmp_path, **fields):

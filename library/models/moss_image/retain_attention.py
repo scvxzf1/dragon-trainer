@@ -4,7 +4,7 @@ During forward, pre-attention and post-attention activations are discarded like 
 gradient checkpointing; only the block inputs plus the attention output ``O`` and FP32
 ``logsumexp`` are retained (~1.00 GiB across 42 layers at 4096 tokens, dim=3072, H=24).
 During backward, ``post_attn`` and ``pre_attn`` QKV are recomputed once and
-FlashAttention backward runs directly from the retained ``(O, LSE)`` — avoiding the
+attention backward runs directly from the retained ``(O, LSE)`` — avoiding the
 O(S^2) forward attention recomputation without retaining Q, K, V or FFN activations.
 """
 from __future__ import annotations
@@ -56,7 +56,7 @@ def _projection_dtype(block: _Block) -> torch.dtype:
 
 
 def _project_qkv(
-    block: _Block, y: torch.Tensor | tuple[torch.Tensor, ...],
+    block: _Block, y: torch.Tensor | tuple[torch.Tensor, ...], *, normalize: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     projections = tuple(block.proj[name] for name in ("q", "k", "v"))
     if (
@@ -65,18 +65,19 @@ def _project_qkv(
         or getattr(block, "_qtip_shared_disabled", False)
         or sum(_qtip_base(m) is not None for m in projections) < 2
     ):
-        return block._qkv(y)
+        return block._qkv(y, normalize=normalize)
     try:
         from library.quantization.qtip_jetfire_shared import project_qtip_shared_input
     except ImportError as exc:
         if exc.name != "library.quantization.qtip_jetfire_shared":
             raise
-        return block._qkv(y)
+        return block._qkv(y, normalize=normalize)
 
     # Keep BF16 consumers and LoRA in the original order. Normalize raw Q/K before RoPE.
     q, k, v = project_qtip_shared_input(projections, y)
-    q = block.q_norm(q.unflatten(-1, (block.heads, -1))).flatten(2)
-    k = block.k_norm(k.unflatten(-1, (block.heads, -1))).flatten(2)
+    if normalize:
+        q = block.q_norm(q.unflatten(-1, (block.heads, -1))).flatten(2)
+        k = block.k_norm(k.unflatten(-1, (block.heads, -1))).flatten(2)
     return q, k, v
 
 
@@ -91,8 +92,10 @@ def _pre_attn(block, x, rope, modulation, tables, *, use_flash: bool):
         y = moss_norm(block, x, block.norm1, scale_a, shift_a, dtype, None, "qkv")
     else:
         y = _modulate(block.norm1, x, scale_a, shift_a, dtype, use_norm, None, None)
-    q, k, v = _project_qkv(block, y)
-    return _attention_heads(q, k, v, rope, block.heads, tables, use_flash=use_flash)
+    q, k, v = _project_qkv(block, y, normalize=False)
+    return _attention_heads(
+        q, k, v, rope, block.heads, tables, use_flash=use_flash, qk_norms=(block.q_norm, block.k_norm),
+    )
 
 
 def _post_attn(block, x, attn_flat, modulation):
@@ -117,10 +120,10 @@ def _post_attn(block, x, attn_flat, modulation):
     return _residual(x2, ffn_out, gate_f, use_norm)
 
 
-def _attn_fwd_with_lse(q, k, v, *, use_flash: bool):
-    """Run Flash or ATen SDPA-Flash forward returning ``(out_blhd, lse, extra, mode)``."""
-    softmax_scale = q.shape[-1] ** -0.5
-    if use_flash:
+def _attn_fwd_with_lse(q, k, v, *, mode: str):
+    """Run Flash or ATen SDPA forward returning ``(out_blhd, lse, extra, mode)``."""
+    if mode == "flash":
+        softmax_scale = q.shape[-1] ** -0.5
         fa_fwd, _ = _flash_backend()
         qc, kc, vc = q.contiguous(), k.contiguous(), v.contiguous()
         out, lse, _, rng_state = fa_fwd(
@@ -129,7 +132,15 @@ def _attn_fwd_with_lse(q, k, v, *, use_flash: bool):
             softcap=0.0, alibi_slopes=None, return_softmax=False,
         )
         return out, lse, rng_state, "flash"
-    # ATen SDPA Flash expects [B, H, S, D] and returns [B, H, S, D] + LSE [B, H, S].
+    if mode == "efficient":
+        qh = q.contiguous().transpose(1, 2)
+        kh = k.contiguous().transpose(1, 2)
+        vh = v.contiguous().transpose(1, 2)
+        out_h, lse, seed, offset = torch.ops.aten._scaled_dot_product_efficient_attention(
+            qh, kh, vh, None, True, 0.0, False,
+        )
+        # CUTLASS may pad LSE along S. Backward needs the original buffer.
+        return out_h.transpose(1, 2).contiguous(), lse, (seed, offset), "efficient"
     qh = q.transpose(1, 2).contiguous()
     kh = k.transpose(1, 2).contiguous()
     vh = v.transpose(1, 2).contiguous()
@@ -141,8 +152,8 @@ def _attn_fwd_with_lse(q, k, v, *, use_flash: bool):
 
 def _attn_bwd_with_lse(dout_blhd, q, k, v, out_blhd, lse, extra, mode: str):
     """Compute ``(dq, dk, dv)`` in [B, S, H, D] layout using retained ``(out, lse)``."""
-    softmax_scale = q.shape[-1] ** -0.5
     if mode == "flash":
+        softmax_scale = q.shape[-1] ** -0.5
         _, fa_bwd = _flash_backend()
         qc, kc, vc = q.contiguous(), k.contiguous(), v.contiguous()
         dout = dout_blhd.contiguous()
@@ -152,12 +163,26 @@ def _attn_bwd_with_lse(dout_blhd, q, k, v, out_blhd, lse, extra, mode: str):
             0.0, softmax_scale, False, -1, -1, 0.0, None, False, rng_state=extra,
         )
         return dq, dk, dv
-    cum_q, cum_k, max_q, max_k, rng_state, unused = extra
+    if mode == "efficient":
+        seed, offset = extra
+        qc, kc, vc = q.contiguous(), k.contiguous(), v.contiguous()
+        oc, dc = out_blhd.contiguous(), dout_blhd.contiguous()
+        from .sm75_fa2_bwd import can_use_sm75_fa2_bwd, sm75_fa2_bwd
+        if can_use_sm75_fa2_bwd(qc, kc, vc, oc, lse, dc):
+            return sm75_fa2_bwd(dc, qc, kc, vc, oc, lse)
+        # PyTorch 2.12 SM75 CUTLASS backward can access invalid memory if oh loses its BSHD strides.
+        qh, kh, vh = qc.transpose(1, 2), kc.transpose(1, 2), vc.transpose(1, 2)
+        oh, dh = oc.transpose(1, 2), dc.transpose(1, 2)
+        dq_h, dk_h, dv_h, _ = torch.ops.aten._scaled_dot_product_efficient_attention_backward(
+            dh, qh, kh, vh, None, oh, lse, seed, offset, 0.0, [True, True, True, False], False,
+        )
+        return dq_h.transpose(1, 2), dk_h.transpose(1, 2), dv_h.transpose(1, 2)
     qh = q.transpose(1, 2).contiguous()
     kh = k.transpose(1, 2).contiguous()
     vh = v.transpose(1, 2).contiguous()
     oh = out_blhd.transpose(1, 2).contiguous()
     dh = dout_blhd.transpose(1, 2).contiguous()
+    cum_q, cum_k, max_q, max_k, rng_state, unused = extra
     dq_h, dk_h, dv_h = torch.ops.aten._scaled_dot_product_flash_attention_backward(
         dh, qh, kh, vh, oh, lse, cum_q, cum_k, max_q, max_k, 0.0, False, rng_state, unused,
     )
@@ -248,9 +273,10 @@ def _grads(
 
 class _RetainAttentionBlockFn(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, block, tables, use_flash, num_pre, x, rope, modulation, *params):
+    def forward(ctx, block, tables, mode, num_pre, x, rope, modulation, *params):
+        use_flash = mode == "flash"
         q, k, v = _pre_attn(block, x, rope, modulation, tables, use_flash=use_flash)
-        out_blhd, lse, extra, mode = _attn_fwd_with_lse(q, k, v, use_flash=use_flash)
+        out_blhd, lse, extra, mode = _attn_fwd_with_lse(q, k, v, mode=mode)
         if out_blhd.dtype != q.dtype or lse.dtype != torch.float32:
             raise RuntimeError(
                 f"MOSS retain_attention expected output {q.dtype} and LSE torch.float32, "
@@ -336,7 +362,8 @@ def run_retained_attention_block(block, x, rope, modulation, tables=None):
     pre_params, post_params = _split_params(block)
     if not (pre_params or post_params or x.requires_grad or rope.requires_grad or modulation.requires_grad):
         return block._forward(x, rope, modulation, tables)
+    mode = {"flash": "flash", "mem_efficient": "efficient"}.get(block.attn_mode, "sdpa")
     return _RetainAttentionBlockFn.apply(
-        block, tables, block.attn_mode == "flash", len(pre_params),
+        block, tables, mode, len(pre_params),
         x, rope, modulation, *pre_params, *post_params,
     )

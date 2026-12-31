@@ -34,7 +34,9 @@ def test_cuda_toolkit_precedence(tmp_path, monkeypatch):
 def test_header_invalidates_build_cache(header, monkeypatch):
     path = ops._CSRC_DIR / header
     assert path in ops._source_files()
-    assert "jetfire_sm86_tail_exp.cuh" not in ops._KERNEL_CU.read_text(encoding="utf-8")
+    if header == "jetfire_sm86_tail_exp.cuh":
+        cu = ops._KERNEL_CU.read_text(encoding="utf-8")
+        assert "JF_SM86_BENCH_ONLY" in cu and "jf_sm86_s12_g8" in cu
     digest = ops._source_digest()
     read = Path.read_bytes
     monkeypatch.setattr(Path, "read_bytes", lambda p: read(p) + (b"\n" if p == path else b""))
@@ -102,7 +104,7 @@ def test_sm75_switch_and_rank_table(tmp_path):
         setenv(key, "1", 1);
         assert(sm75_fused_lora_enabled());
         namespace u3 = jf_sm75_lora;
-        static_assert(u3::threads == 256 && u3::smem_bytes == 16384);
+        static_assert(u3::threads == 256 && u3::smem_bytes == 32768);
         static_assert(u3::index(0, true, true, false) < 0 && u3::index(65, true, true, false) < 0);
         for (int r = 1; r <= 64; ++r) {
             for (int mode = 0; mode < 4; ++mode) {
@@ -123,7 +125,7 @@ def test_sm75_switch_and_rank_table(tmp_path):
     assert names == list(lora.U3[:4] * 16 + lora.U3[4:8] * 16 + lora.U3[8:] * 32)
 
 
-@pytest.mark.parametrize(("compute", "sm", "count"), [(75, 75, 37), (80, 86, 72)])
+@pytest.mark.parametrize(("compute", "sm", "count"), [(75, 75, 39), (80, 86, 75)])
 def test_production_symbols_and_resources(tmp_path, compute, sm, count):
     for tool in ("nvcc", "ptxas", "cuobjdump", "nvdisasm"):
         if not (base.BIN / tool).is_file():

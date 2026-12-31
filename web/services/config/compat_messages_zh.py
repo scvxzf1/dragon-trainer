@@ -30,6 +30,14 @@ STATIC_COMPAT_MESSAGES_ZH: dict[str, str] = {
         "即使启用 FP16 混合精度也无法在 SM75 上执行 BF16 反向。"
         "SM75 请改用 jetfire_mode=bidirectional_int8，模型族支持时可配合 mixed_precision=fp16。"
     ),
+    "jetfire_arch_unverified_sm80_plus": (
+        "Jetfire 仅为 SM75 和 SM86 提供专项调优核。所选的其他 SM80+ 架构可安全运行通用 SM80+ 原生核，"
+        "不含 SM86 的 S12、尾波分片和 K128 优化，性能尚未实测。SM89、SM90+ 可按需对比原生 FP8。"
+    ),
+    "jetfire_arch_unverified_pre_sm75": (
+        "低于 SM75 的显卡无法使用 Jetfire 的 SM75/SM86 原生 CUDA cubin，将自动回退到 Triton 或 ATen。"
+        "BF16 反向仍需 SM80 及以上显卡。"
+    ),
     "invalid_jetfire_scope": "jetfire_scope 仅支持 main_blocks、mlp 或 all。",
     "invalid_jetfire_backward_scale": "jetfire_backward_scale 仅支持 fp32 或 e8m0。",
     "invalid_jetfire_stochastic_rounding": (
@@ -320,7 +328,7 @@ STATIC_COMPAT_MESSAGES_ZH: dict[str, str] = {
         "INT8 投影前重叠的归一化或激活由 Jetfire 优先融合。DiT 仍可融合支持的残差门控和 Q/K 旋转。"
     ),
     "dit_triton_fusion_moss_overlap": (
-        "MOSS 上 moss_triton_fusion 优先于 dit_triton_fusion；如需使用共享设置，请关闭 moss_triton_fusion。"
+        "MOSS 上 moss_triton_fusion 接管 norm/act 并排除 pack（显式指定的 dit_triton_fusion rope 会保留）；如需完整使用共享设置，请关闭 moss_triton_fusion。"
     ),
     "dit_triton_fusion_pipeline_parallel": (
         "分布式或流水线并行运行时会禁用 Eager Triton 融合。"
@@ -491,6 +499,11 @@ def format_compat_web_message(item: Any, *, device: Any = None) -> str:
         message = f"{DYNAMIC_COMPAT_PREFIXES_ZH[code]}：{raw_message}"
     elif code in STATIC_COMPAT_MESSAGES_ZH:
         message = STATIC_COMPAT_MESSAGES_ZH[code]
+        if code.startswith("jetfire_arch_unverified_"):
+            # Preserve the affected GPUs only, even when the selection also includes tuned GPUs.
+            labels, separator, _ = raw_message.partition(": ")
+            if separator and labels.startswith("SM"):
+                message = f"{labels}：{message}"
     elif code.startswith("moss_image_"):
         key = str(getattr(item, "key", "") or code.removeprefix("moss_image_"))
         message = f"MOSS-Image 训练契约限制（{key}）：{raw_message}"

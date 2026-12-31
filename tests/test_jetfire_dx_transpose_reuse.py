@@ -369,7 +369,7 @@ def test_dx_host_syntax():
 
 
 @pytest.mark.skipif(not (_CXX and _NVCC.is_file()), reason="CUDA toolchain missing")
-@pytest.mark.parametrize(("arch", "count"), [("75", 37), ("86", 72)])
+@pytest.mark.parametrize(("arch", "count"), [("75", 39), ("86", 74)])
 def test_dx_ptx_symbols(tmp_path, arch, count):
     ptx = tmp_path / f"sm{arch}.ptx"
     _run(
@@ -387,8 +387,9 @@ def test_dx_ptx_symbols(tmp_path, arch, count):
 
     expected = manifest("kFnNames")
     if arch == "75":
-        # Eight GEMMs, FN_TR_U8 through FN_Q_FP32_K128 and the separate U3 table.
+        # Eight GEMMs, FN_TR_U8 through FN_Q_FP32_K128 and the separate U3 and BM64 tables.
         expected = manifest("kSm75GemmNames") + expected[24:41] + list(audit.LORA_U3)
+        expected.extend(manifest("kSm75Bm64Names"))
     assert len(entries) == len(set(entries)) == count
     assert sorted(entries) == sorted(expected)
 

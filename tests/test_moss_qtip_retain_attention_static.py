@@ -5,6 +5,8 @@ from __future__ import annotations
 import sys
 import weakref
 from types import ModuleType
+from typing import TYPE_CHECKING
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -18,13 +20,10 @@ from library.quantization.jetfire_fused_wiring import (
     _producer_groups,
     bind_jetfire_consumers,
 )
-from library.quantization.qtip_jetfire import (
-    QtipConfig,
-    QtipJetfireLinear,
-    QtipTrellisTensor,
-    estimate_qtip_bytes,
-)
 from networks.lora_modules.lora import LoRAModule
+
+if TYPE_CHECKING:
+    from library.quantization.qtip_jetfire import QtipJetfireLinear
 
 _SHARED = "library.quantization.qtip_jetfire_shared"
 _MIXED = {"q", "v", "ffn_up_gate", "ffn_down"}
@@ -42,8 +41,8 @@ def _scores(q, k):
     return (q.transpose(1, 2).float() @ k.transpose(1, 2).float().transpose(-1, -2)) * (q.size(-1) ** -0.5)
 
 
-def _cpu_forward(q, k, v, *, use_flash):
-    assert not use_flash and q.device.type == "cpu"
+def _cpu_forward(q, k, v, *, mode):
+    assert mode == "sdpa" and q.device.type == "cpu"
     scores = _scores(q, k)
     lse = scores.logsumexp(-1)
     probs = (scores - lse.unsqueeze(-1)).exp()
@@ -68,7 +67,7 @@ def _cpu_backward(dout, q, k, v, out, lse, extra, mode):
 def cpu_attention(monkeypatch):
     def dispatch(q, k, v):
         # Ordinary _Block autograd differentiates the full softmax expression.
-        return _cpu_forward(q, k, v, use_flash=False)[0].flatten(2)
+        return _cpu_forward(q, k, v, mode="sdpa")[0].flatten(2)
 
     monkeypatch.setitem(sys.modules, _SHARED, None)
     monkeypatch.setattr(moss.attention_dispatch, "dispatch_attention", dispatch)
@@ -77,6 +76,8 @@ def cpu_attention(monkeypatch):
 
 
 def _qtip(linear: nn.Linear, bits: int) -> QtipJetfireLinear:
+    from library.quantization.qtip_jetfire import QtipConfig, QtipJetfireLinear, QtipTrellisTensor, estimate_qtip_bytes
+
     shape = (linear.out_features, linear.in_features)
     config = QtipConfig(bits=bits)
     size = estimate_qtip_bytes(shape, config)
@@ -247,6 +248,131 @@ def test_no_backward_saves_nothing(cpu_attention, monkeypatch, no_grad):
         assert torch.equal(out, block(*inputs))
 
 
+@pytest.mark.parametrize("fail_backward", [False, True])
+def test_efficient_retains_padded_lse_and_philox(monkeypatch, fail_backward):
+    # Keep the SM75 sequence and head count, with narrow heads and no quadratic CPU attention.
+    seq, heads, dim = 4925, 24, 8
+    block = moss._Block(heads * dim, 64, heads).requires_grad_(False)
+    block.attn_mode = "mem_efficient"
+    x = torch.randn(1, seq, 3 * heads * dim, dtype=torch.float16, requires_grad=True)
+    out_h = torch.randn(1, seq, heads, dim, dtype=x.dtype).transpose(1, 2)
+    lse = torch.randn(1, heads, 4928, dtype=torch.float32)
+    seed, offset = torch.tensor(31), torch.tensor(47)
+    grads = tuple(torch.randn_like(out_h) for _ in range(3))
+    fwd = Mock(return_value=(out_h, lse, seed, offset))
+    bwd = Mock(return_value=(*grads, None))
+    monkeypatch.setattr(torch.ops.aten, "_scaled_dot_product_efficient_attention", fwd)
+    monkeypatch.setattr(torch.ops.aten, "_scaled_dot_product_efficient_attention_backward", bwd)
+
+    def pre(block, x, *args, use_flash):
+        assert not use_flash
+        return x.unflatten(-1, (3, heads, dim)).unbind(2)
+
+    monkeypatch.setattr(retain, "_pre_attn", pre)
+    monkeypatch.setattr(retain, "_post_attn", lambda block, x, attn, mod: attn)
+    y = retain.run_retained_attention_block(block, x, torch.empty(0), torch.empty(0))
+    ctx = y.grad_fn
+    assert ctx.attn_mode == "efficient" and len(ctx.saved_tensors) == 5
+    assert ctx.extra[0] is seed and ctx.extra[1] is offset
+    assert ctx.saved_tensors[-1] is lse
+    assert y.is_contiguous() and torch.equal(y, out_h.transpose(1, 2).flatten(2))
+    dy = torch.randn_like(y)
+    if fail_backward:
+        bwd.side_effect = RuntimeError("efficient backward failed")
+        with pytest.raises(RuntimeError, match="efficient backward failed"):
+            y.backward(dy)
+        assert ctx.extra is None
+        return
+    y.backward(dy)
+    assert ctx.extra is None
+
+    fwd.assert_called_once()
+    bwd.assert_called_once()
+    assert not fwd.call_args.kwargs and not bwd.call_args.kwargs
+    forward, backward = fwd.call_args.args, bwd.call_args.args
+    assert forward[3:] == (None, True, 0.0, False)
+    assert backward[4] is None and backward[6] is lse
+    assert backward[7] is seed and backward[8] is offset
+    assert backward[9:] == (0.0, [True, True, True, False], False)
+    assert torch.equal(backward[0], dy.unflatten(-1, (heads, dim)).transpose(1, 2))
+    assert torch.equal(backward[5], out_h)
+    assert backward[5].data_ptr() == out_h.data_ptr()
+    assert all(t.stride() == out_h.stride() for t in (*forward[:3], *backward[:4], backward[5]))
+    for i, part in enumerate(x.unflatten(-1, (3, heads, dim)).unbind(2)):
+        assert torch.equal(forward[i], part.transpose(1, 2))
+        assert torch.equal(backward[i + 1], forward[i])
+    assert torch.equal(x.grad, torch.stack(grads, dim=2).transpose(1, 3).flatten(2))
+
+
+@pytest.mark.parametrize("strided", [False, True])
+def test_efficient_bshd_views(monkeypatch, strided):
+    # Full T10 shape for the zero-copy path, small slices for the copy fallback.
+    seq, heads, dim = (9, 4, 8) if strided else (4925, 24, 128)
+    shape = (1, seq, heads, dim)
+
+    def tensor():
+        if strided:
+            return torch.randn(*shape, 2, dtype=torch.float16)[..., 0]
+        return torch.empty(shape, dtype=torch.float16)
+
+    q, k, v, out, dout = (tensor() for _ in range(5))
+    out_h = out.contiguous().transpose(1, 2)
+    padded_lse = torch.empty(1, heads, (seq + 31) // 32 * 32)
+    fwd = Mock(return_value=(out_h, padded_lse, torch.tensor(1), torch.tensor(2)))
+    bwd = Mock(return_value=(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), None))
+    monkeypatch.setattr(torch.ops.aten, "_scaled_dot_product_efficient_attention", fwd)
+    monkeypatch.setattr(torch.ops.aten, "_scaled_dot_product_efficient_attention_backward", bwd)
+
+    retained, lse, extra, mode = retain._attn_fwd_with_lse(q, k, v, mode="efficient")
+    assert retained.is_contiguous()
+    retain._attn_bwd_with_lse(dout, q, k, v, out if strided else retained, lse, extra, mode)
+    backward = bwd.call_args.args
+    views = (*fwd.call_args.args[:3], *backward[:4], backward[5])
+    for view, source in zip(views, (q, k, v, dout, q, k, v, out), strict=True):
+        assert view.shape == (1, heads, seq, dim)
+        assert view.stride() == (seq * heads * dim, dim, heads * dim, 1)
+        if strided:
+            assert not source.is_contiguous() and torch.equal(view.transpose(1, 2), source)
+        else:
+            assert view.data_ptr() == source.data_ptr()
+
+
+@pytest.mark.parametrize("attn_mode", ["flash", "torch", "sdpa"])
+def test_retained_flash_backends(monkeypatch, attn_mode):
+    def flash_backward(*args, **kwargs):
+        for grad in args[6:9]:
+            grad.zero_()
+
+    blocks, _ = _stack(mode=attn_mode)
+    block = blocks[0]
+    out = torch.randn(1, 8, 4, 16, dtype=torch.bfloat16)
+    lse, rng = torch.randn(1, 4, 8), torch.tensor(123)
+    if attn_mode == "flash":
+        monkeypatch.setattr(moss, "_check_flash", lambda *args: None)
+        fwd = Mock(return_value=(out, lse, None, rng))
+        bwd = Mock(side_effect=flash_backward)
+        monkeypatch.setattr(retain, "_flash_backend", lambda: (fwd, bwd))
+    else:
+        out_h = out.transpose(1, 2).contiguous()
+        fwd = Mock(return_value=(out_h, lse, None, None, 8, 8, rng, None, None))
+        bwd = Mock(return_value=(out_h, out_h, out_h))
+        monkeypatch.setattr(torch.ops.aten, "_scaled_dot_product_flash_attention", fwd)
+        monkeypatch.setattr(torch.ops.aten, "_scaled_dot_product_flash_attention_backward", bwd)
+
+    y = retain.run_retained_attention_block(block, *_inputs(block))
+    ctx = y.grad_fn
+    assert ctx.attn_mode == ("flash" if attn_mode == "flash" else "sdpa")
+    y.sum().backward()
+    fwd.assert_called_once()
+    bwd.assert_called_once()
+    assert bwd.call_args.args[5] is lse
+    if attn_mode == "flash":
+        assert bwd.call_args.kwargs["rng_state"] is rng
+    else:
+        assert bwd.call_args.args[12] is rng
+    assert ctx.extra is None
+
+
 @pytest.mark.parametrize("failure", [None, "kernel", "count", "identity"])
 def test_saved_tensors_and_cleanup(cpu_attention, monkeypatch, failure):
     blocks, adapters = _stack("qtip")
@@ -408,6 +534,8 @@ def test_qtip_shared_preserves_qk_norm_and_lora(cpu_attention, monkeypatch, kind
     blocks, adapters = _stack(kind, bits=3)
     block = blocks[0]
     if kind == "mixed":
+        from library.quantization.qtip_jetfire import QtipJetfireLinear
+
         assert isinstance(block.proj["q"], QtipJetfireLinear)
         assert isinstance(block.proj["k"], nn.Linear) and block.proj["k"].weight.dtype == torch.bfloat16
         assert isinstance(block.proj["v"], QtipJetfireLinear)
@@ -467,6 +595,8 @@ def test_qkv_fallback(cpu_attention, monkeypatch, kind, reason):
     blocks, adapters = _stack(kind)
     block = blocks[0]
     if kind == "single":
+        from library.quantization.qtip_jetfire import QtipJetfireLinear
+
         assert isinstance(block.proj["q"], QtipJetfireLinear)
         assert all(isinstance(block.proj[name], nn.Linear) for name in ("k", "v"))
     block._qtip_shared_disabled = reason == "disabled"

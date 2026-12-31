@@ -89,7 +89,7 @@ template<bool Promote> void check_slab() {
 }
 
 int main() {
-    static_assert(lora::threads == 256 && lora::smem_bytes == 16384);
+    static_assert(lora::threads == 256 && lora::smem_bytes == 32768);
     static_assert(lora::index(0, true, true, false) < 0);
     static_assert(lora::index(65, false, true, false) < 0);
     static_assert(lora::index(32, true, false, true) < 0);
@@ -180,7 +180,7 @@ def test_compiled_abi_resources_and_instruction_mix(artifacts):
     report = audit.audit(*artifacts)
     assert len(report) == 16
     for name, row in report.items():
-        assert (row["smem"], row["cta_per_sm"]) == (16384, 2)
+        assert (row["smem"], row["cta_per_sm"]) == (32768, 2)
         assert row["regs"] <= 128
         assert row["k32"]["FADD"] == (48 if name in audit.U2 else 32)
         assert row["k32"]["last_ldg_pc"] < row["k32"]["first_imma_pc"]

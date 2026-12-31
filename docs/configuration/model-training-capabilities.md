@@ -56,7 +56,7 @@ WebUI 预检查、CLI 启动和 `bootstrap` 共用同一份判定。2026-11 起�
 
 | 档位 | 语义 | 放行范围 |
 | --- | --- | --- |
-| `strict` | 复现旧版判定，排障与回退用 | 全部 error（与旧版差异见策略文档 §1） |
+| `strict` | 复现旧版判定，排障与回退用 | 受该策略管理的未验证组合均为 error（与旧版差异见策略文档 §1） |
 | `warn`（默认） | 只放行“实现会生效、仅缺真机验收”的组合 | 审计 C1 的 7 个 code → warning |
 | `allow` | 额外放行族内从未读取、放行即 no-op 的键 | 再加 13 个 C2-ignored → warning |
 
@@ -73,9 +73,22 @@ WebUI 预检查、CLI 启动和 `bootstrap` 共用同一份判定。2026-11 起�
 
 ### Jetfire 实验组合
 
-训练默认使用 `base_compute="bf16"`。五族普通训练均可显式选择 Block INT8（Jetfire），此时优先使用原生 CUDA，扩展无法加载时回退 Triton。Jetfire 换块使用 `block_swap_transfer_dtype=bf16` 原样搬运打包载荷。`int8` 与 Jetfire 互斥，启用换块时也拒绝 `fp8_e4m3`；这些硬错误不能由 `--compat_unverified_policy` 放行。
+训练默认使用 `base_compute="bf16"`。五族普通训练均可显式选择 Block INT8（Jetfire）。Linux 上的 SM75 和 SM80+ 优先使用原生 CUDA，扩展无法加载时回退 Triton。Jetfire 换块使用 `block_swap_transfer_dtype=bf16` 原样搬运打包载荷。`int8` 与 Jetfire 互斥，启用换块时也拒绝 `fp8_e4m3`；这些硬错误不能由 `--compat_unverified_policy` 放行。
 
-预检仍报 `jetfire_torch_compile` 通用警告，即使 Anima 已通过 GA102 常驻编译短训；其他族不因此获准或视作已验收。`--jetfire_stochastic_rounding` 默认关闭，CLI、TOML 和 WebUI 均可配置。逐族证据见[多模型支持现状](../multi_model_support.md)，参数与限制见 [Jetfire M2.3](../experimental/jetfire-triton-m23.md)。
+**Wave 11 架构预检**覆盖 `base_compute=w8a8_jetfire` 及其别名 `blockint8`、`block_int8`、`jetfire`。WebUI 主动探测所选 GPU 的硬件信息，逐卡检查计算能力（`cap`）。相同计算能力只计一次，中文提示按警告码汇总受影响的架构。例如同时选择 SM86 和 SM89 时，只提示 SM89。
+
+| 计算能力 | 预检码 | 运行路径 |
+| --- | --- | --- |
+| `cap >= (8, 0) and cap != (8, 6)`（SM80、SM89、SM90+ 等） | `jetfire_arch_unverified_sm80_plus` | 使用通用 SM80+ 原生核，未启用 SM86 专项优化。SM89 / SM90+ 可对比原生 FP8。 |
+| `cap < (7, 5)`（如 SM70） | `jetfire_arch_unverified_pre_sm75` | 无法使用 Jetfire 原生 CUDA cubin，自动回退到 Triton 或 ATen。 |
+
+两项均为**非阻断 warning**，即使 `compat_unverified_policy=strict` 也不会拦截训练。启动时 `bootstrap_helpers.py` 对当前进程的 CUDA 设备复用同一判定，命中时输出 `[jetfire]` 警告。SM75 和 SM86 各有专项核，不触发这两类警告。
+
+**BF16 反向**要求所有选中的 GPU 均为 SM80 或更高架构。SM75 会将默认混合精度从 `bf16` 改写为 `fp16`，此时选择 `forward_int8_backward_bf16` 仍会触发硬错误 `jetfire_bf16_backward_requires_sm80`。SM75 请使用 `bidirectional_int8`。SM86 保留原生 `bf16`，支持 `S12` 滑窗和深 K 尾波分片。
+
+**双向 INT8** 默认缓存 `dX` 所需的权重转置（`jetfire_dx_transpose_cache=true`）。容量上限 `jetfire_dx_transpose_cache_max_mib=384`（MiB），设为 `0` 可禁用。`--jetfire_stochastic_rounding` 默认关闭，CLI、TOML 和 WebUI 均可配置。
+
+启用编译仍会触发 `jetfire_torch_compile` 通用警告。Anima 已通过 GA102 常驻编译短训，其他族的编译门禁与验收范围见[多模型支持现状](../multi_model_support.md)。参数与分派条件见 [Jetfire M2.3](../experimental/jetfire-triton-m23.md)，实测对照见[双架构总报告](../findings/jetfire_dual_arch_sm75_sm86_campaign_20261231.md)。
 
 ### QTIP 1MAD 离线预量化导入
 

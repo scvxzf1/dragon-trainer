@@ -80,8 +80,35 @@
         {"name": "jf_sm86_mb100_lora", "magic_pct": 100, "lora": true}
       ]
     },
+    "sm86_tail": {
+      "status": "buildable",
+      "base": {
+        "arch": "sm_86",
+        "ptxas_opt": 3,
+        "bm": 128,
+        "bn": 128,
+        "bk": 64,
+        "stages": 3,
+        "group_m": 12,
+        "threads": 256,
+        "out_mode": "bf16",
+        "coalesce_stg128": true,
+        "require_zero_spill": false,
+        "smem_cap_bytes": 49152
+      },
+      "variants": [
+        {"name": "jf_sm86_s12_g8", "magic_pct": 0, "group_m": 8},
+        {"name": "jf_sm86_s12_g16", "magic_pct": 0, "group_m": 16},
+        {"name": "jf_sm86_s12_2stage", "magic_pct": 0, "stages": 2},
+        {"name": "jf_sm86_bm64_n128", "magic_pct": 0, "bm": 64},
+        {"name": "jf_sm86_bm64_n128_2stage", "magic_pct": 0, "bm": 64, "stages": 2, "min_ctas_per_sm": 3},
+        {"name": "jf_sm86_lora_tail_bn64", "magic_pct": 0, "bn": 64, "lora": true},
+        {"name": "jf_sm86_lora_2stage", "magic_pct": 0, "stages": 2, "lora": true}
+      ]
+    },
     "sm75_small_m": {
-      "status": "planned",
+      "status": "buildable",
+      "note": "五族 shape 元数据（anima、krea2_raw、z_image、qwen_image_2_1、moss_image）共用 BM64 × BN128 小 M 入口，按输出精度编译。Mp >= 64，Mp/Kp 对齐 32，Np 对齐 128。",
       "base": {
         "arch": "sm_75",
         "bm": 64,
@@ -89,12 +116,21 @@
         "bk": 32,
         "threads": 128,
         "prefetch_reg": true,
-        "magic_bias_mode": 1
+        "hoist_ldg": true,
+        "coalesce_stg128": true,
+        "bias": true,
+        "magic_bias_mode": 1,
+        "smem_cap_bytes": 12288,
+        "min_ctas_per_sm": 4
       },
-      "grid": {"model_family": ["anima", "krea2_raw", "z_image", "qwen_image_2_1", "moss_image"]}
+      "variants": [
+        {"name": "jf_sm75_bm64_n128_fp16", "out_mode": "fp16"},
+        {"name": "jf_sm75_bm64_n128_fp32", "out_mode": "fp32"}
+      ]
     },
     "sm75_tail_wave": {
-      "status": "planned",
+      "status": "buildable",
+      "note": "五族 shape 元数据（anima、krea2_raw、z_image、qwen_image_2_1、moss_image）共用 BM64 × BN64 尾波入口，按输出精度编译。Mp >= 64，Mp/Kp 对齐 32，Np 对齐 64。原生启动使用 8 KiB（6 CTA/SM），v1 JSON 启动预留 12 KiB（5 CTA/SM）。",
       "base": {
         "arch": "sm_75",
         "bm": 64,
@@ -102,9 +138,17 @@
         "bk": 32,
         "threads": 128,
         "prefetch_reg": true,
-        "magic_bias_mode": 1
+        "hoist_ldg": true,
+        "coalesce_stg128": true,
+        "bias": true,
+        "magic_bias_mode": 1,
+        "smem_cap_bytes": 12288,
+        "min_ctas_per_sm": 6
       },
-      "grid": {"model_family": ["anima", "krea2_raw", "z_image", "qwen_image_2_1", "moss_image"]}
+      "variants": [
+        {"name": "jf_sm75_bm64_n64_fp16", "out_mode": "fp16"},
+        {"name": "jf_sm75_bm64_n64_fp32", "out_mode": "fp32"}
+      ]
     }
   }
 }

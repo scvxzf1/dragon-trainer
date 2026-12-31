@@ -1,6 +1,14 @@
 import { apiRequest } from "../../api/client";
 import { fetchHistoryImages, type HistoryLogRecord, type HistoryTaskSummary } from "../training-history/api";
 
+export type JetfireTelemetry = {
+  epoch?: number;
+  global_step?: number;
+  dispatch: { available: false } | { available: true; tier_hits: Record<string, number>; fallback_count: number };
+  breaker_open: boolean | null;
+  dx_cache: { available: false } | { available: true; hit_rate: number; bytes_saved_mib: number };
+};
+
 export type TrainingStatus = {
   status?: string;
   variant?: string;
@@ -22,6 +30,7 @@ export type TrainingStatus = {
     rate?: string;
   };
   latest_metric?: Record<string, unknown>;
+  jetfire_telemetry?: JetfireTelemetry;
   latest_system?: Record<string, unknown> & {
     vram_used_gb?: number;
     vram_total_gb?: number;

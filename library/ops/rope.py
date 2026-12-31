@@ -102,6 +102,18 @@ if triton is not None:
             tl.store(dest_out + left * ys[3], result0, valid)
             tl.store(dest_out + right * ys[3], result1, valid)
 
+    @triton.jit
+    def _paired_rope_kernel(
+        q, k, DIM: tl.constexpr, ROT: tl.constexpr, BACKWARD: tl.constexpr,
+        BLOCK_ROWS: tl.constexpr, BLOCK_PAIRS: tl.constexpr,
+    ):
+        # Equal-head BSHD split-half RoPE. Each program handles one side, with
+        # independent strides for packed projections and upstream gradients.
+        if tl.program_id(1) == 0:
+            _rope_kernel(*q, DIM, ROT, False, False, False, BACKWARD, True, BLOCK_ROWS, BLOCK_PAIRS)
+        else:
+            _rope_kernel(*k, DIM, ROT, False, False, False, BACKWARD, True, BLOCK_ROWS, BLOCK_PAIRS)
+
 
 _BHSD = (0, 1, 2, 3)
 _BSHD = (0, 2, 1, 3)
@@ -134,31 +146,47 @@ def _rope_launch_options(device: torch.device, block_rows: int, block_pairs: int
     return {"num_warps": max(1, min(4, block_rows * block_pairs // 256))}
 
 
-def _launch(inputs, weight, coeffs, options, upstream=None, need_input=True, need_weight=False):
+def _launch(inputs, weight, coeffs, options, upstream=None, need_input=True, need_weight=False, *, partner=None):
+    """Launch one side or two matching sides, each described by (x, weight, grad, need_x, need_w)."""
     eps, offset, adjacent, matrix, axes = options
     batch, heads, length, dim = (inputs.size(axis) for axis in axes)
     rows = batch * heads * length
     block_pairs = triton.next_power_of_2(dim // 2)
-    block_rows = max(1, min(32 if need_weight else 8, 2048 // block_pairs))
+    reduce_weight = need_weight or (partner is not None and partner[-1])
+    block_rows = max(1, min(32 if reduce_weight else 8, 2048 // block_pairs))
     groups = triton.cdiv(rows, block_rows)
-    output = None
-    if need_input:
-        output = torch.empty_like(inputs, memory_format=torch.preserve_format if matrix else torch.contiguous_format)
-    partials = torch.empty((groups, dim), device=inputs.device, dtype=torch.float32) if need_weight else None
+    cs = tuple(table.stride() for table in coeffs)
 
     def strides(tensor):
         return tuple(tensor.stride(axis) for axis in axes) if tensor is not None else None
 
-    xs = strides(inputs)
-    with torch.cuda.device(inputs.device):
-        _rope_kernel[(groups,)](
-            inputs, weight, coeffs, upstream, output, partials,
-            xs, tuple(table.stride() for table in coeffs), strides(upstream), strides(output),
-            rows, heads, length, eps, offset, dim, coeffs[0].size(-1) * 2, adjacent, matrix,
-            len(coeffs) == 2, upstream is not None, xs[1] < xs[2], block_rows, block_pairs,
-            **_rope_launch_options(inputs.device, block_rows, block_pairs),
+    def prepare(x, w, grad, need_x, need_w):
+        fmt = torch.preserve_format if matrix else torch.contiguous_format
+        output = torch.empty_like(x, memory_format=fmt) if need_x else None
+        partials = torch.empty((groups, dim), device=x.device, dtype=torch.float32) if need_w else None
+        args = (
+            x, w, coeffs, grad, output, partials,
+            strides(x), cs, strides(grad), strides(output),
+            rows, heads, length, eps, offset,
         )
-    return output, partials.sum(0).to(weight.dtype) if need_weight else None
+        return args, (output, partials, w)
+
+    def result(output, partials, w):
+        return output, partials.sum(0).to(w.dtype) if partials is not None else None
+
+    args, buffers = prepare(inputs, weight, upstream, need_input, need_weight)
+    rot = coeffs[0].size(-1) * 2
+    with torch.cuda.device_of(inputs):
+        if partner is not None:
+            other, other_buffers = prepare(*partner)
+            _paired_rope_kernel[(groups, 2)](args, other, dim, rot, upstream is not None, block_rows, block_pairs)
+            return *result(*buffers), *result(*other_buffers)
+        head_fast = inputs.stride(axes[1]) < inputs.stride(axes[2])
+        _rope_kernel[(groups,)](
+            *args, dim, rot, adjacent, matrix, len(coeffs) == 2, upstream is not None, head_fast,
+            block_rows, block_pairs, **_rope_launch_options(inputs.device, block_rows, block_pairs),
+        )
+    return result(*buffers)
 
 
 class _Rotary(torch.autograd.Function):
@@ -180,17 +208,51 @@ class _Rotary(torch.autograd.Function):
         return grad_input, grad_weight, None, *(None for _ in coeffs)
 
 
+class _PairedRotary(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, q, qw, k, kw, options, *coeffs):
+        ctx.save_for_backward(q, qw, k, kw, *coeffs)
+        ctx.options = options
+        ctx.set_materialize_grads(False)
+        out_q, _, out_k, _ = _launch(q, qw, coeffs, options, partner=(k, kw, None, True, False))
+        if not any(ctx.needs_input_grad[:2]):
+            ctx.mark_non_differentiable(out_q)
+        elif not any(ctx.needs_input_grad[2:4]):
+            ctx.mark_non_differentiable(out_k)
+        return out_q, out_k
+
+    @staticmethod
+    def backward(ctx, dq, dk):
+        q, qw, k, kw, *coeffs = ctx.saved_tensors
+        needs = ctx.needs_input_grad
+        # An unused output has no gradient, including for its norm weight.
+        if dq is None and dk is None:
+            return (None,) * len(needs)
+        if dq is None:
+            grads = None, None, *_launch(k, kw, tuple(coeffs), ctx.options, dk, *needs[2:4])
+        elif dk is None:
+            grads = *_launch(q, qw, tuple(coeffs), ctx.options, dq, *needs[:2]), None, None
+        else:
+            grads = _launch(q, qw, tuple(coeffs), ctx.options, dq, *needs[:2], partner=(k, kw, dk, *needs[2:4]))
+        return *grads, None, None, None, None, None
+
+
 def _split(values, adjacent):
     if adjacent:
         return values[..., ::2], values[..., 1::2]
     return values.chunk(2, dim=-1)
 
 
-def _apply(inputs, weight, coeffs, eps, offset, adjacent, matrix, axes=_BHSD):
+def _checked_weight(inputs, weight):
     if weight is not None:
         if weight.shape != (inputs.size(-1),) or weight.device != inputs.device or not weight.is_floating_point():
             raise ValueError("norm weights must be floating-point [D] on the input device")
-        weight = weight.contiguous()
+        return weight.contiguous()
+    return None
+
+
+def _apply(inputs, weight, coeffs, eps, offset, adjacent, matrix, axes=_BHSD):
+    weight = _checked_weight(inputs, weight)
     if inputs.is_cuda and inputs.numel():
         if triton is None:
             raise RuntimeError("CUDA QK RoPE requires Triton")
@@ -296,6 +358,8 @@ def fused_qknorm_rope_cos_sin(
     pairs (interleaved=True), R == D/2 means one coefficient per complex pair
     over the whole head. Other widths give per-channel coefficients.
     Each optional weight enables FP32 RMSNorm over all D channels on its side.
+    Equal-shaped, weighted split-half BSHD inputs share a CUDA launch. Trainable
+    weights additionally reduce per-group FP32 gradients after the backward kernel.
     """
     layout = layout.lower()
     if out_layout not in (None, "bshd", "bhsd"):
@@ -338,10 +402,18 @@ def fused_qknorm_rope_cos_sin(
         cos0, cos1 = _split(cos, interleaved)
         sin0, sin1 = _split(sin, interleaved)
         coeffs = cos0, sin0, sin1, cos1
-    result = (
-        _apply(q, q_weight, coeffs, eps, 0.0, interleaved, False, axes),
-        _apply(k, k_weight, coeffs, eps, 0.0, interleaved, False, axes),
-    )
+    if (q.is_cuda and not is_rocm_backend() and q.numel() and triton is not None
+            and axes == _BSHD and not interleaved
+            and q.shape == k.shape and q_weight is not None and k_weight is not None):
+        options = eps, 0.0, False, False, axes
+        result = _PairedRotary.apply(
+            q, _checked_weight(q, q_weight), k, _checked_weight(k, k_weight), options, *coeffs,
+        )
+    else:
+        result = (
+            _apply(q, q_weight, coeffs, eps, 0.0, interleaved, False, axes),
+            _apply(k, k_weight, coeffs, eps, 0.0, interleaved, False, axes),
+        )
     if out_layout is not None and _AXES[out_layout] != axes:
         order = tuple(axes[i] for i in _AXES[out_layout])
         return result[0].permute(order).contiguous(), result[1].permute(order).contiguous()

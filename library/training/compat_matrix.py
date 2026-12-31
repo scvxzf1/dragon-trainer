@@ -342,7 +342,7 @@ def check_training_compat(  # guard-ok: preserve established validation ordering
         if moss_override:
             out.warning(
                 "dit_triton_fusion_moss_overlap", "moss_triton_fusion",
-                "moss_triton_fusion overrides dit_triton_fusion on MOSS; set moss_triton_fusion=off to use the shared setting.",
+                "moss_triton_fusion controls norm/act and excludes pack on MOSS (explicit rope in dit_triton_fusion is preserved); set moss_triton_fusion=off to use the full shared setting.",
             )
         if pipeline_parallel:
             out.warning(

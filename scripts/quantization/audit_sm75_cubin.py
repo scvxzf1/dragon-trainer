@@ -97,10 +97,10 @@ class Launch:
         return self.stages * ((stage + chunk - 1) // chunk) * chunk
 
 
-# FnId 8..15, in host dispatch order.
+# FnId 8..15, in host dispatch order. One K128 batch holds four K32 stages.
 PRODUCTION = {
     f"jf_sm75_{scales}_{output}": Launch(
-        bk=32, bias_eighths=4, coalesced=output == "fp16"
+        bk=32, stages=4, bias_eighths=8, coalesced=output == "fp16", k32_steps=4
     )
     for output in ("fp16", "fp32")
     for scales in ("e8_e8", "fp_e8", "e8_fp", "fp_fp")
@@ -112,10 +112,12 @@ LORA_U3 = tuple(
     for output in ("fp16", "fp32")
     for left in ("e8", "fp")
 )
+BM64 = ("jf_sm75_bm64_n128_fp16", "jf_sm75_bm64_n128_fp32")
 PRODUCTION_ENTRIES = frozenset(
     {
         *PRODUCTION,
         *LORA_U3,
+        *BM64,
         "jf_tr_64x64_u8",
         "jf_tr_64x64_f32",
         *(
@@ -267,6 +269,36 @@ def count_ops(opcodes: list[str], ops: tuple[str, ...]) -> dict[str, int]:
     }
 
 
+def check_burst_steps(name: str, body: str) -> None:
+    # Only the four Kp tail guards may skip work. A conditional FFMA on
+    # a zero dot would silently suppress NaN propagation from either scale.
+    if re.search(r"@!?\w+\s+(?:FFMA|IMMA)\b|\b(?:BRX|JMP|EXIT|RET)\b", body):
+        raise ValueError(f"{name} expected unconditional K32 accumulation")
+    guards = list(re.finditer(r"@(P\d+) BRA `?\(([\w.$]+)\)", body))
+    if len(guards) != 4 or body.count("BRA") != 4:
+        raise ValueError(f"{name} expected four guarded K32 steps")
+    # Kp is parameter 11 at byte 0x1a4. Each branch must skip exactly one
+    # complete step, including the one SA and two SB scale loads.
+    left, right, _ = name.removeprefix("jf_sm75_").split("_")
+    e8 = int(left == "e8") + 2 * int(right == "e8")
+    end = 0
+    for guard in guards:
+        if guard.start() < end or not re.search(
+            rf"ISETP\.GE\.AND {guard[1]}, PT, R\d+, c\[0x0\]\[0x1a4\], PT", body[:guard.start()]
+        ):
+            raise ValueError(f"{name} unexpected K32 guard")
+        end = body.find("\n" + guard[2] + ":", guard.end())
+        step = body[guard.end():end]
+        ops = Counter(op for _, op in INSTRUCTION.findall(step))
+        if (
+            end < 0 or step.count("IMMA.8816") != 64 or ops["FFMA"] != 64
+            or ops["FADD"] != 64 or not re.search(r"\b0x4b400000\b", step, re.IGNORECASE)
+            or ops["LDSM.16.M88.4"] != 6 or ops["LDG.E.U8.SYS"] != e8
+            or ops["LDG.E.SYS"] != 3 - e8 or step.count(", 0xff,") != e8
+        ):
+            raise ValueError(f"{name} incomplete K32 step or wrong scale loads")
+
+
 def k32_loop(name: str, section: str) -> dict[str, int]:
     # Use the back edge enclosing the first IMMA to exclude address I2F.RP,
     # the LoRA rank loop and the epilogue from the K32 counts.
@@ -280,16 +312,8 @@ def k32_loop(name: str, section: str) -> dict[str, int]:
         raise ValueError(f"Cannot locate K32 loop in {name}")
     instructions = [(int(pc, 16), op) for pc, op in INSTRUCTION.findall(body)]
     opcodes = [op for _, op in instructions]
-    # The back edge is outside body. A skipped FFMA on a zero dot would
-    # suppress NaN propagation, even if the static FFMA count stayed at 64.
-    if name in PRODUCTION and (
-        re.search(r"@!?\w+\s+FFMA\b", body)
-        or any(
-            op.partition(".")[0] in {"BRA", "BRX", "JMP", "EXIT", "RET"}
-            for op in opcodes
-        )
-    ):
-        raise ValueError(f"{name} expected unconditional K32 accumulation")
+    if name in PRODUCTION:
+        check_burst_steps(name, body)
     counts = count_ops(opcodes, K32_OPS)
     # Only A/B prefetches, excluding prologue LDGs and the U8 scale loads.
     loads = [pc for pc, op in instructions if op.startswith("LDG.E.128")]
@@ -316,6 +340,11 @@ def k32_loop(name: str, section: str) -> dict[str, int]:
 
 
 def production_sass(name: str, section: str, size: int) -> dict:
+    # Include the grid division and epilogue in the conversion/fence check.
+    if bad := re.search(r"\b(?:I2FP?|LDGSTS|LDGDEPBAR|CPASYNC|MEMBAR|STSM|BF16|TF32)\b", section):
+        raise ValueError(f"{name} forbidden SASS {bad[0]}")
+    if PRODUCTION[name].coalesced and section.count("STG.E.SYS") != 32:
+        raise ValueError(f"{name} missing FP16 pair-aligned fallback")
     # nvdisasm assigns different local label numbers in the two cubins.
     # Hash both 64-bit words per SM75 instruction, including scheduling bits.
     words = re.findall(r"/\*\s+0x([0-9a-fA-F]{16})\s+\*/", section)
@@ -398,8 +427,8 @@ def occupancy(regs: int, smem: int, launch: Launch, sm_count: int) -> dict:
 def check_loop(name: str, launch: Launch, sass: dict) -> list[str]:
     failures = []
     loop = sass["k32"]
-    # Count the complete static loop body. U1 unrolls two K32s,
-    # U4 gives each warp half as many output columns.
+    # Production retires/publishes a whole batch at two barriers. U1
+    # unrolls two K32s, U4 gives each warp half as many output columns.
     steps = launch.k32_steps
     outputs = launch.bn // 2 * steps
     biased = outputs * launch.bias_eighths // 8
@@ -410,8 +439,10 @@ def check_loop(name: str, launch: Launch, sass: dict) -> list[str]:
         "I2FP": 0,
         "FADD": biased,
         "FFMA": outputs,
-        "BAR.SYNC": steps,
+        "BAR.SYNC": 2 if name in PRODUCTION else steps,
     }
+    if name in PRODUCTION and (sass["STS.128"] != 8 or sass["BAR.SYNC"] != 2 + int(launch.coalesced)):
+        failures.append(f"{name} unexpected stage stores or epilogue barrier")
     if name in HOISTED:
         expected["LDG.E.128.CONSTANT.SYS"] = 2 * steps
         expected["MEMBAR"] = 0
@@ -439,6 +470,13 @@ def audit(log: str, sass: str, sm_count: int, *, production: bool = False) -> di
         for name, stats in resources.items()
         if stats["spill_stores"] or stats["spill_loads"]
     ]
+    if production:
+        failures.extend(f"{name} uses stack" for name, stats in resources.items() if stats["stack_frame"])
+        if "STRONG.CTA" in sass:
+            failures.append("SM75 production SASS contains STRONG.CTA")
+        for name in BM64:
+            if resources[name]["regs"] > 128 or resources[name]["static_smem"]:
+                failures.append(f"{name} exceeds the four-CTA/SM resource budget")
     for name, launch in launches.items():
         stats = resources[name]
         smem = stats["static_smem"] + launch.dynamic_smem
@@ -463,8 +501,9 @@ def audit(log: str, sass: str, sm_count: int, *, production: bool = False) -> di
             if launch.coalesced and not counts[name]["STG.E.128"]:
                 failures.append(f"{name} missing vectorized output stores")
             if name in WAVE5 or name in HOISTED:
-                if smem != 16384 or stats["cta_per_sm"] != 2:
-                    failures.append(f"{name} expected 16 KiB SMEM and two CTAs/SM")
+                expected_smem = 32768 if name in PRODUCTION else 16384
+                if smem != expected_smem or stats["cta_per_sm"] != 2:
+                    failures.append(f"{name} expected {expected_smem} B SMEM and two CTAs/SM")
                 if launch.coalesced and counts[name]["STG.E.128"] != launch.bn // 16:
                     failures.append(f"{name} unexpected FP16 vector store count")
                 if not launch.coalesced and (
@@ -495,7 +534,7 @@ def compare_production(directory: Path, report: dict) -> None:
     widths = ["64"] * 6 + ["32"] * 9 + ["64", "64", "32"]
     for name, params in entries:
         if (
-            (name in PRODUCTION or name in LORA_U3)
+            (name in PRODUCTION or name in LORA_U3 or name in BM64)
             and re.findall(r"\.param\s+\.[ubs](\d+)", params) != widths
         ):
             raise ValueError(f"{name} does not match the 18-argument ABI")
@@ -546,7 +585,7 @@ def print_summary(report: dict) -> None:
             f"| {row['warps_per_sm']} | {waves} | {mix} |"
         )
     print(
-        "\nGEMM loop only (U1 = 2 x K32, U4 = half width). "
+        "\nGEMM loop only (FnId 8..15 = 4 x K32, U1 = 2 x K32, U4 = half width). "
         "Seed loads include MOV and IMAD.MOV. "
         "Lead counts IMMA before conversion. LDG PCs refer to LDG.E.128 only."
     )

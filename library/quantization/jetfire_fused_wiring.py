@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from collections.abc import Sequence
 from dataclasses import dataclass
 
@@ -168,9 +169,39 @@ def _allows_fused_lora(module, x_fp, x_codes, x_scale_format, first) -> bool:
         codes = codes_payload.weight if codes_payload is not None else getattr(module, "_jetfire_codes", None)
         bias = bias_payload.weight if bias_payload is not None else module.bias
         weight_format = getattr(module, "_jetfire_scale_format", "e8m0")
-    if codes is None or codes.device != x_codes.device:
+    if codes is None or (x_codes is not None and codes.device != x_codes.device):
         return False
+    if x_fp.dtype == torch.float16:
+        # U3 accepts either activation scale, but only E8M0 weights. A mixed
+        # bias selects the promoted FP32 entry. SM75 needs real pointer checks.
+        if torch.compiler.is_compiling() or os.getenv("JETFIRE_SM75_FUSED_LORA", "1") != "1":
+            return False
+        # W17 U3 32 KiB pipeline beats W15 base + LoRA through K=8192 (MOSS down 1.053x).
+        try:
+            max_k = int(os.getenv("JETFIRE_SM75_FUSED_LORA_MAX_K", "8192"))
+        except ValueError:
+            return False
+        if x_fp.shape[-1] > max_k:
+            return False
+        if weight_format not in ("e8m0", _K128) or (bias is not None and bias.dtype != torch.float16):
+            return False
+        if _K128 in (x_scale_format, weight_format) and x_fp.shape[-1] % 128:
+            return False
+        if codes.device != x_fp.device or codes.dtype != torch.int8 or not codes.is_contiguous():
+            return False
+        if first.lora_up.weight.device != x_fp.device or first.lora_down.weight.device != x_fp.device:
+            return False
+        if x_codes is not None and (x_codes.dtype != torch.int8 or not x_codes.is_contiguous()):
+            return False
+    if x_codes is None:
+        # Direct FP16 linear quantizes into fresh storage. Check the input and
+        # resident weight here. jf_gemm_internal checks both packed pointers.
+        if x_fp.dtype != torch.float16 or x_scale_format is not None or not is_jetfire_cuda_loaded(device=x_fp.device):
+            return False
+        x_scale_format = weight_format
     profile, _ = _dispatch_profile(x_fp.device, native_loaded=True)
+    if x_fp.dtype == torch.float16 and profile.cap != (7, 5):
+        return False
     if torch.compiler.is_compiling():
         # Neither data_ptr nor storage_offset is traceable in a full graph.
         # On SM80+ jf_gemm_internal checks both addresses and realigns offset
@@ -178,7 +209,7 @@ def _allows_fused_lora(module, x_fp, x_codes, x_scale_format, first) -> bool:
         aligned = (profile.cap >= (8, 0) and x_codes.dtype == codes.dtype == torch.int8
                    and x_codes.is_contiguous() and codes.is_contiguous())
     else:
-        aligned = _codes_aligned16(x_codes, codes)
+        aligned = _codes_aligned16(x_codes if x_codes is not None else x_fp, codes)
     rows, inner = _matrix_shape(x_fp.shape)
     request = GemmRequest.from_matmul(
         rows, module.out_features, inner, dtype=x_fp.dtype, bias_dtype=bias.dtype if bias is not None else None,
@@ -226,6 +257,8 @@ def _project_prequantized(module, x_fp, x_codes, x_scales, x_scale_format, *, de
     else:
         result = module._jetfire_prequant_base_forward(x_fp, x_codes, x_scales, x_scale_format)
 
+    # The standalone CUDA up-add is BF16-only, and Triton rounds its rank-16
+    # delta to BF16. Keep subsequent FP16 adapters on forward_with_base.
     for adapter in rest_chain:
         if (result.is_cuda and result.ndim >= 2 and result.dtype == torch.bfloat16
                 and type(adapter.lora_up) is nn.Linear and not adapter._uses_fp32_compute()

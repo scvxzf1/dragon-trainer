@@ -5,6 +5,35 @@ import { MonitorSummary } from "./MonitorSummary";
 afterEach(cleanup);
 afterEach(() => vi.useRealTimers());
 
+it("shows a read-only Jetfire summary only for the task with counters", () => {
+  const { rerender } = render(<MonitorSummary status={{}} />);
+  const card = () => screen.queryByRole("region", { name: "Jetfire 遥测" });
+  expect(card()).toBeNull();
+  rerender(<MonitorSummary status={{ jetfire_telemetry: {
+    epoch: 2, global_step: 42,
+    dispatch: { available: true, tier_hits: { native_sm75_champion: 8, triton_int8: 2 }, fallback_count: 2 },
+    breaker_open: true, dx_cache: { available: true, hit_rate: 0.75, bytes_saved_mib: 1.5 },
+  } }} />);
+  expect(card()).toHaveTextContent("第 2 轮");
+  expect(card()).toHaveTextContent("第 42 步");
+  expect(card()).toHaveTextContent("native_sm75_champion × 8 · triton_int8 × 2");
+  expect(screen.getByTitle("fallback_count")).toHaveTextContent("回退次数2");
+  expect(card()).toHaveTextContent("已熔断");
+  expect(card()).toHaveTextContent("dX 缓存命中率75.0%");
+  expect(card()).toHaveTextContent("估算节省1.50 MiB");
+  rerender(<MonitorSummary status={{ jetfire_telemetry: {
+    dispatch: { available: false }, breaker_open: false, dx_cache: { available: false },
+  } }} />);
+  expect(card()).toHaveTextContent("正常");
+  expect(card()).not.toHaveTextContent(/dX|Tier|回退次数/);
+  rerender(<MonitorSummary status={{ jetfire_telemetry: {
+    dispatch: { available: false }, breaker_open: null, dx_cache: { available: false },
+  } }} />);
+  expect(card()).toBeNull();
+  rerender(<MonitorSummary status={{ job: "training" }} />);
+  expect(card()).toBeNull();
+});
+
 it("shows the latest validation event separately from the training progress loss", () => {
   const { rerender } = render(<MonitorSummary status={{
     job: "training",

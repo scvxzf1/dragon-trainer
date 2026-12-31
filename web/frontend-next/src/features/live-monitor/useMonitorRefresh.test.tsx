@@ -28,9 +28,9 @@ describe("monitor event refresh", () => {
     return renderHook(() => useMonitorRefresh());
   }
 
-  it("coalesces event bursts and reads the confirmed task after the status barrier", async () => {
+  it.each(["progress", "jetfire_telemetry"])("coalesces %s bursts and reads the confirmed task after the status barrier", async (type) => {
     setup();
-    for (let i = 0; i < 50; i++) mocks.event({ type: "progress", task_id: "run-A", current: 99999 });
+    for (let i = 0; i < 50; i++) mocks.event({ type, task_id: "run-A", current: 99999 });
     await act(() => vi.advanceTimersByTimeAsync(749));
     expect(mocks.invalidateQueries).not.toHaveBeenCalled();
     await act(() => vi.advanceTimersByTimeAsync(1));

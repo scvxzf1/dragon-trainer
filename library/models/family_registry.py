@@ -510,7 +510,7 @@ MODEL_FAMILY_REGISTRY: dict[str, ModelFamilySpec] = {
         supported_inference_modes=frozenset({"single", "batch"}),
         supported_inference_samplers=frozenset({"euler"}),
         inference_lora_policy="plain_single",
-        supported_attention_modes=frozenset({"sdpa", "torch", "flash"}),
+        supported_attention_modes=frozenset({"sdpa", "torch", "mem_efficient", "flash"}),
         sdpa_aliases_to_torch=True,
         flash_runtime_dtypes=frozenset({"bf16"}),
         image_test_flow_shift_default=5.0,
@@ -527,7 +527,7 @@ MODEL_FAMILY_REGISTRY: dict[str, ModelFamilySpec] = {
             aqlora_default_scope="main-blocks",
         ),
         attention=AttentionCapabilitySpec(
-            canonical_modes=frozenset({"torch", "flash"}),
+            canonical_modes=frozenset({"torch", "mem_efficient", "flash"}),
             mode_aliases={"sdpa": "torch"},
             forbids_xformers_flag=True,
         ),
