@@ -104,7 +104,7 @@ def test_sm75_switch_and_rank_table(tmp_path):
         setenv(key, "1", 1);
         assert(sm75_fused_lora_enabled());
         namespace u3 = jf_sm75_lora;
-        static_assert(u3::threads == 256 && u3::smem_bytes == 16384);
+        static_assert(u3::threads == 256 && u3::smem_bytes == 32768);
         static_assert(u3::index(0, true, true, false) < 0 && u3::index(65, true, true, false) < 0);
         for (int r = 1; r <= 64; ++r) {
             for (int mode = 0; mode < 4; ++mode) {

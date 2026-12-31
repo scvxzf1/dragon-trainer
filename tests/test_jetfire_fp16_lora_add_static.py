@@ -64,9 +64,9 @@ def projection(sm75_runtime):
 @pytest.mark.parametrize("k,max_k,allowed", [
     (3072, None, True),
     (4096, None, True),
-    (4160, None, False),  # next aligned K above the default limit
-    (8192, None, False),
-    (8192, "8192", True),
+    (8192, None, True),
+    (8256, None, False),  # next aligned K above the default limit
+    (8256, "8256", True),
     (3072, "invalid", False),
     (3072, "-1", False),
 ])

@@ -176,9 +176,9 @@ def _allows_fused_lora(module, x_fp, x_codes, x_scale_format, first) -> bool:
         # bias selects the promoted FP32 entry. SM75 needs real pointer checks.
         if torch.compiler.is_compiling() or os.getenv("JETFIRE_SM75_FUSED_LORA", "1") != "1":
             return False
-        # On T10 the W15 base GEMM plus LoRA beats U3 at K=8192 (MOSS down).
+        # W17 U3 32 KiB pipeline beats W15 base + LoRA through K=8192 (MOSS down 1.053x).
         try:
-            max_k = int(os.getenv("JETFIRE_SM75_FUSED_LORA_MAX_K", "4096"))
+            max_k = int(os.getenv("JETFIRE_SM75_FUSED_LORA_MAX_K", "8192"))
         except ValueError:
             return False
         if x_fp.shape[-1] > max_k:

@@ -240,6 +240,7 @@ static inline bool tr_ilp2_enabled() {
 
 constexpr int kMaxDevs = 32;
 constexpr int kSmemSm75 = 32768;  // Four (128 + 128) x 32 INT8 stages = 32 KiB, 2 CTA/SM.
+static_assert(jf_sm75_lora::smem_bytes == kSmemSm75);
 constexpr int kSmemK128 = 2 * 2 * 128 * 128;  // Two complete A/B groups.
 constexpr int kSmem128 = 3 * (128 * 64 + 128 * 64); // 49152
 constexpr int kSmem64  = 3 * (64 * 64 + 128 * 64);  // 36864

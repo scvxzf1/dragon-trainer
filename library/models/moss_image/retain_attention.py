@@ -165,12 +165,14 @@ def _attn_bwd_with_lse(dout_blhd, q, k, v, out_blhd, lse, extra, mode: str):
         return dq, dk, dv
     if mode == "efficient":
         seed, offset = extra
+        qc, kc, vc = q.contiguous(), k.contiguous(), v.contiguous()
+        oc, dc = out_blhd.contiguous(), dout_blhd.contiguous()
+        from .sm75_fa2_bwd import can_use_sm75_fa2_bwd, sm75_fa2_bwd
+        if can_use_sm75_fa2_bwd(qc, kc, vc, oc, lse, dc):
+            return sm75_fa2_bwd(dc, qc, kc, vc, oc, lse)
         # PyTorch 2.12 SM75 CUTLASS backward can access invalid memory if oh loses its BSHD strides.
-        qh = q.contiguous().transpose(1, 2)
-        kh = k.contiguous().transpose(1, 2)
-        vh = v.contiguous().transpose(1, 2)
-        oh = out_blhd.contiguous().transpose(1, 2)
-        dh = dout_blhd.contiguous().transpose(1, 2)
+        qh, kh, vh = qc.transpose(1, 2), kc.transpose(1, 2), vc.transpose(1, 2)
+        oh, dh = oc.transpose(1, 2), dc.transpose(1, 2)
         dq_h, dk_h, dv_h, _ = torch.ops.aten._scaled_dot_product_efficient_attention_backward(
             dh, qh, kh, vh, None, oh, lse, seed, offset, 0.0, [True, True, True, False], False,
         )

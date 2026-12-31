@@ -19,11 +19,11 @@
 namespace jf_sm75_lora {
 inline constexpr int threads = 256;
 inline constexpr int stage_bytes = (128 + 128) * 32;
-inline constexpr int smem_bytes = 2 * stage_bytes;
+inline constexpr int smem_bytes = 4 * stage_bytes;
 inline constexpr int rank_tile = 16;
 inline constexpr int pitch = rank_tile + 8;
 static_assert(2 * 128 * pitch * sizeof(uint16_t) <= smem_bytes);
-static_assert(threads / 32 * 2048 == smem_bytes);
+static_assert(threads / 32 * 2048 <= smem_bytes);
 
 #ifdef __CUDACC__
 #define JF_LORA_HD __host__ __device__
@@ -45,15 +45,28 @@ struct Tile {
     int m, n, overlap;
 };
 
+// Same exact quotient as jf_sm75::burst::grid_div under the host's packed
+// size limits (inputs fit 23 bits, quotient <= 2^19). Avoid I2F.RP on SM75.
+JF_LORA_HD constexpr unsigned grid_div(unsigned x, unsigned y) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+    float a = __uint_as_float(0x4b000000u + x) - 8388608.f;
+    float b = __uint_as_float(0x4b000000u + y) - 8388608.f;
+    unsigned q = __float2uint_rn(__fdividef(a, b));
+    return q - (q * y > x);
+#else
+    return x / y;
+#endif
+}
+
 JF_LORA_HD constexpr Tile schedule(int pid, int mp, int np) {
     int columns = np / 128;
-    int group = pid / (8 * columns);
+    int group = grid_div(pid / 8, columns);
     int remaining = grid_rows(mp) - group * 8;
     int rows = remaining < 8 ? remaining : 8;
     int inner = pid - group * 8 * columns;
-    int first = (group * 8 + inner % rows) * 128;
+    int column = grid_div(inner, rows);
+    int first = (group * 8 + inner - column * rows) * 128;
     int m = first < mp - 128 ? first : mp - 128;
-    int column = inner / rows;
     if (group & 1) column = columns - 1 - column;
     return {m, column * 128, first - m};
 }
@@ -83,42 +96,69 @@ __device__ __forceinline__ int sector(int row, int k) {
     return (row * 32 + k) ^ ((row & 7) << 4);
 }
 
-struct Stage {
-    uint4 a, b;
-
-    __device__ __forceinline__ void read(const int8_t* A, const int8_t* B, int kp, int k) {
-        int64_t i = int64_t(threadIdx.x / 2) * kp + k + (threadIdx.x & 1) * 16;
-        a = __ldg(reinterpret_cast<const uint4*>(A + i));
-        b = __ldg(reinterpret_cast<const uint4*>(B + i));
+// W15 K128 batch. Eight adjacent lanes read one row, rotating the row
+// assignment on alternate batches. The sliding tile always fits Mp/Np.
+__device__ __forceinline__ void load_batch(
+    int8_t* smem, const int8_t* A, const int8_t* B, Tile tile, int kp, int k
+) {
+    uint4 data[8];
+    int base_row = (threadIdx.x ^ (k & 128)) / 8;
+    int c = (threadIdx.x & 7) * 16;
+    // Fill unused K32 stages from the last aligned vector of the same row.
+    int col = min(k + c, kp - 16);
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int8_t* src = i < 4 ? A : B;
+        int row = (i < 4 ? tile.m : tile.n) + (i % 4) * 32 + base_row;
+        data[i] = __ldg(reinterpret_cast<const uint4*>(src + int64_t(row) * kp + col));
     }
-
-    __device__ __forceinline__ void write(int8_t* dst) const {
-        int offset = sector(threadIdx.x / 2, (threadIdx.x & 1) * 16);
-        *reinterpret_cast<uint4*>(dst + offset) = a;
-        *reinterpret_cast<uint4*>(dst + 128 * 32 + offset) = b;
+    int sub = c / 32 * 32;
+    int offset = (sub / 32) * stage_bytes + (sector(base_row, c % 32) ^ sub);
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        *reinterpret_cast<uint4*>(smem + i * 1024 + offset) = data[i];
     }
-};
+}
 
-// Each 32x16 panel contains eight m8 fragments. U3 seeds four, U2 six.
-// |dot32| <= 524288, so FP32 spacing is exactly one around the seed.
+// Issue eight independent IMMA chains before draining in reverse order.
+// U3 seeds four fragments, U2 six. Add the same bias after IMMA for the
+// remaining dots to avoid I2F. |dot32| <= 2^19, so both conversions are exact.
 template<int Biased>
-__device__ __forceinline__ void dot32(
-    const uint32_t (&a)[4], const uint32_t (&b)[4], int half_row, int n,
-    float scale, float (&acc)[4]
+__device__ __forceinline__ void burst(
+    Acc& acc, const uint32_t (&a)[2][4], const uint32_t (&b)[4], int p, float scale
 ) {
     static_assert(Biased == 4 || Biased == 6);
+    constexpr int magic = 0x4b400000;
+    // Each m8 row group contributes two adjacent n8 fragments.
+    constexpr int seed[4] = {magic, Biased == 6 ? magic : 0, magic, 0};
+    int dots[4][2][2];
     #pragma unroll
-    for (int m = 0; m < 2; ++m) {
-        bool magic = 4 * m + 2 * half_row + n < Biased;
-        int seed = magic ? 0x4b400000 : 0;
-        int d[2] = {seed, seed};
-        jf_mma_s8_m8n8k16(a[m], b[n], d);
-        jf_mma_s8_m8n8k16(a[m + 2], b[n + 2], d);
+    for (int r = 0; r < 4; ++r) {
         #pragma unroll
-        for (int j = 0; j < 2; ++j) {
-            float x = magic ? __int_as_float(d[j]) - 12582912.0f : float(d[j]);
-            // P0: zero times a non-finite scale must still propagate NaN.
-            acc[2 * m + j] = fmaf(x, scale, acc[2 * m + j]);
+        for (int n = 0; n < 2; ++n) {
+            dots[r][n][0] = dots[r][n][1] = seed[r];
+            jf_mma_s8_m8n8k16(a[r / 2][r % 2], b[n], dots[r][n]);
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        #pragma unroll
+        for (int n = 0; n < 2; ++n) {
+            jf_mma_s8_m8n8k16(a[r / 2][2 + r % 2], b[2 + n], dots[r][n]);
+        }
+    }
+    #pragma unroll
+    for (int r = 3; r >= 0; --r) {
+        #pragma unroll
+        for (int n = 1; n >= 0; --n) {
+            #pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                int bits = dots[r][n][j] + (magic - seed[r]);
+                float x = __int_as_float(bits) - 12582912.0f;
+                float& dst = acc[r / 2][2 * p + n][2 * (r % 2) + j];
+                // P0: zero times a non-finite scale must still propagate NaN.
+                dst = fmaf(x, scale, dst);
+            }
         }
     }
 }
@@ -128,45 +168,36 @@ __device__ __forceinline__ void mainloop(
     Acc& acc, int8_t* smem, const int8_t* A, const int8_t* B, const void* SA,
     const uint8_t* SB, int kp, Tile tile, int wm, int wn, int lane
 ) {
-    A += int64_t(tile.m) * kp;
-    B += int64_t(tile.n) * kp;
     int stride = kp / 32;
-    int sa_row = tile.m / 32 + wm;
-    SB += int64_t(tile.n / 32 + wn * 2) * stride;
+    int ra = (tile.m / 32 + wm) * stride;
+    int rb = (tile.n / 32 + wn * 2) * stride;
     uint32_t base = __cvta_generic_to_shared(smem);
     uint32_t ha = base + sector(wm * 32 + (lane & 15), lane & 16);
     uint32_t hb = base + 128 * 32 + sector(wn * 64 + (lane & 15), lane & 16);
-    Stage first;
-    first.read(A, B, kp, 0);
-    first.write(smem);
-    int stage = 0;
     #pragma unroll 1
-    for (int k = 0; k < kp; k += 32) {
-        Stage next;
-        if (k < kp - 32) next.read(A, B, kp, k + 32);
-        __syncthreads();  // Publish current and retire alternate stage together.
-        int64_t index = int64_t(sa_row) * stride + k / 32;
-        float left;
-        if constexpr (LeftE8) left = jf_decode_e8m0(static_cast<const uint8_t*>(SA)[index]);
-        else left = static_cast<const float*>(SA)[index];
-        uint32_t a[2][4];
-        jf_ldmatrix_x4(ha + stage, a[0]);
-        jf_ldmatrix_x4(ha + stage + 16 * 32, a[1]);
+    for (int k = 0; k < kp; k += 128) {
+        if (k) __syncthreads();  // Retire all four stages before refilling.
+        load_batch(smem, A, B, tile, kp, k);
+        __syncthreads();
         #pragma unroll
-        for (int p = 0; p < 4; ++p) {
-            float scale = left * jf_decode_e8m0(SB[(p / 2) * stride + k / 32]);
-            if (p == 3 && k < kp - 32) next.write(smem + (stage ^ stage_bytes));
-            uint32_t b[4];
-            jf_ldmatrix_x4(hb + stage + p * 16 * 32, b);
+        for (int sub = 0; sub < 128; sub += 32) {
+            if (k + sub >= kp) continue;  // Guard both scales and the entire dot.
+            int sk = (k + sub) / 32;
+            int offset = (sub / 32) * stage_bytes;
+            uint32_t a[2][4];
+            jf_ldmatrix_x4((ha ^ sub) + offset, a[0]);
+            jf_ldmatrix_x4((ha ^ sub) + offset + 512, a[1]);
+            float left;
+            if constexpr (LeftE8) left = jf_decode_e8m0(static_cast<const uint8_t*>(SA)[ra + sk]);
+            else left = static_cast<const float*>(SA)[ra + sk];
             #pragma unroll
-            for (int n = 0; n < 2; ++n) {
-                #pragma unroll
-                for (int m = 0; m < 2; ++m) {
-                    dot32<Biased>(a[m], b, m, n, scale, acc[m][2 * p + n]);
-                }
+            for (int p = 0; p < 4; ++p) {
+                float scale = left * jf_decode_e8m0(SB[rb + sk + (p / 2) * stride]);
+                uint32_t b[4];
+                jf_ldmatrix_x4((hb ^ sub) + offset + p * 512, b);
+                burst<Biased>(acc, a, b, p, scale);
             }
         }
-        stage ^= stage_bytes;
     }
 }
 
@@ -257,16 +288,30 @@ __device__ __forceinline__ void add_bias(Acc& acc, const void* bias, int col, in
     }
 }
 
-// Repack 2 KiB per warp into aligned 16-byte stores. The ABI also permits
-// pair-aligned output views. A slab holds 16 FP16 rows or 8 FP32 rows.
+// FP32 pairs already span a full sector per four lanes. Only FP16 needs
+// the 2 KiB warp slab to repack into aligned 16-byte stores.
 template<bool Promote>
 __device__ __forceinline__ void store(
     const Acc& acc, int8_t* smem, void* out, int row, int col, int M, int np, int lane
 ) {
-    using Layout = Slab<Promote>;
+    int g = lane >> 2, t = lane & 3;
+    if constexpr (Promote) {
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            int m = row + r * 8 + g;
+            if (m >= M) continue;
+            #pragma unroll
+            for (int n = 0; n < 8; ++n) {
+                const float* pair = acc[r / 2][n] + (r & 1) * 2;
+                int64_t index = int64_t(m) * (np / 2) + col / 2 + n * 4 + t;
+                static_cast<float2*>(out)[index] = make_float2(pair[0], pair[1]);
+            }
+        }
+        return;
+    }
+    using Layout = Slab<false>;
     constexpr int cols = Layout::cols, rows = Layout::rows;
     auto* vectors = reinterpret_cast<uint4*>(smem) + (threadIdx.x / 32) * 128;
-    int g = lane >> 2, t = lane & 3;
     #pragma unroll
     for (int start = 0; start < 32; start += rows) {
         if (start) __syncwarp();
@@ -276,8 +321,7 @@ __device__ __forceinline__ void store(
             for (int n = 0; n < 8; ++n) {
                 const float* pair = acc[(start + r) / 16][n] + (((start + r) / 8) & 1) * 2;
                 int i = Layout::pair_index(r + g, n, t);
-                if constexpr (Promote) reinterpret_cast<float2*>(vectors)[i] = make_float2(pair[0], pair[1]);
-                else reinterpret_cast<uint32_t*>(vectors)[i] = jf_pack_fp16x2(pair[0], pair[1]);
+                reinterpret_cast<uint32_t*>(vectors)[i] = jf_pack_fp16x2(pair[0], pair[1]);
             }
         }
         __syncwarp();

@@ -56,7 +56,7 @@ def compile_header(directory: Path) -> tuple[str, str, str]:
     # launch constants in the same TU, independently of the occupancy model.
     for name in ENTRIES:
         lines.append(
-            f"static_assert({name}_threads == 256 && {name}_smem_bytes == 16384);"
+            f"static_assert({name}_threads == 256 && {name}_smem_bytes == 32768);"
         )
     source = directory / "lora.cu"
     source.write_text("\n".join(lines) + "\n")
@@ -188,7 +188,7 @@ def audit(ptx: str, log: str, sass: str) -> dict:
         if any(row[key] for key in ("spill_loads", "spill_stores", "stack_frame")):
             raise ValueError(f"{name}: spill or stack frame: {row}")
         smem = row["static_smem"] + LAUNCH.dynamic_smem
-        if not 0 < row["regs"] <= 128 or smem != 16384:
+        if not 0 < row["regs"] <= 128 or smem != 32768:
             raise ValueError(f"{name}: register or SMEM budget exceeded: {row}")
         ctas = base.occupancy(row["regs"], smem, LAUNCH, 56)["cta_per_sm"]
         if ctas != 2:
