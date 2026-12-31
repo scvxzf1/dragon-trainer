@@ -1,6 +1,7 @@
 """Opt-in Jetfire producer/consumer binding after adapters and before compilation."""
 from __future__ import annotations
 
+import inspect
 import logging
 import os
 from collections.abc import Sequence
@@ -107,6 +108,12 @@ def bind_jetfire_consumers(unet, *, scale_format: str = "e8m0") -> int:
         standalone = type(module) is JetfireTritonLinear
         if not standalone and not callable(getattr(module, "_jetfire_prequant_base_forward", None)):
             continue
+        # _make_base_forward captures the same mode in all four Linear
+        # closures. Resolve it once at binding, outside forward and tracing.
+        if not standalone:
+            base = getattr(module, "_jetfire_base_forward", None)
+            if inspect.isfunction(base) and "mode" in base.__code__.co_freevars:
+                module._jetfire_mode = inspect.getclosurevars(base).nonlocals["mode"]
         chain = _resolve_adapters(module)
         module._jetfire_adapters = chain
         module._jetfire_bound_forward = vars(module).get("forward")
@@ -158,7 +165,23 @@ def invoke_jetfire_prequantized(module, x_fp, x_codes, x_scales, x_scale_format)
     return _project_prequantized(module, x_fp, x_codes, x_scales, x_scale_format, defer_down=False)
 
 
+def _sm75_fused_lora_max_k() -> int:
+    # W17 U3 32 KiB pipeline beats W15 base + LoRA through K=8192 (MOSS down 1.053x).
+    value = os.getenv("JETFIRE_SM75_FUSED_LORA_MAX_K", "8192")
+    try:
+        limit = int(value)
+    except ValueError:
+        limit = None
+    if limit is None or limit <= 0:
+        raise ValueError(
+            f"JETFIRE_SM75_FUSED_LORA_MAX_K must be a positive integer, got {value!r}. "
+            "Use JETFIRE_SM75_FUSED_LORA=0 to disable fusion."
+        )
+    return limit
+
+
 def _allows_fused_lora(module, x_fp, x_codes, x_scale_format, first) -> bool:
+    """Both callers have checked native availability on x_fp.device."""
     # Inspect the resident payload only. Calling the pack provider here could copy
     # swapped weights or capture a view across the checkpoint boundary.
     if isinstance(module, JetfireTritonLinear):
@@ -172,16 +195,12 @@ def _allows_fused_lora(module, x_fp, x_codes, x_scale_format, first) -> bool:
     if codes is None or (x_codes is not None and codes.device != x_codes.device):
         return False
     if x_fp.dtype == torch.float16:
-        # U3 accepts either activation scale, but only E8M0 weights. A mixed
-        # bias selects the promoted FP32 entry. SM75 needs real pointer checks.
+        # U3 accepts either activation scale, but only E8M0 weights. SM75
+        # accumulates each K32 dot separately using the four replicated
+        # E8M0 scale bytes stored for each K128 group.
         if torch.compiler.is_compiling() or os.getenv("JETFIRE_SM75_FUSED_LORA", "1") != "1":
             return False
-        # W17 U3 32 KiB pipeline beats W15 base + LoRA through K=8192 (MOSS down 1.053x).
-        try:
-            max_k = int(os.getenv("JETFIRE_SM75_FUSED_LORA_MAX_K", "8192"))
-        except ValueError:
-            return False
-        if x_fp.shape[-1] > max_k:
+        if x_fp.shape[-1] > _sm75_fused_lora_max_k():
             return False
         if weight_format not in ("e8m0", _K128) or (bias is not None and bias.dtype != torch.float16):
             return False
@@ -194,9 +213,9 @@ def _allows_fused_lora(module, x_fp, x_codes, x_scale_format, first) -> bool:
         if x_codes is not None and (x_codes.dtype != torch.int8 or not x_codes.is_contiguous()):
             return False
     if x_codes is None:
-        # Direct FP16 linear quantizes into fresh storage. Check the input and
-        # resident weight here. jf_gemm_internal checks both packed pointers.
-        if x_fp.dtype != torch.float16 or x_scale_format is not None or not is_jetfire_cuda_loaded(device=x_fp.device):
+        # Direct FP16 quantization allocates fresh codes. Only the resident
+        # weight has a packed pointer here, regardless of the FP input offset.
+        if x_fp.dtype != torch.float16 or x_scale_format is not None:
             return False
         x_scale_format = weight_format
     profile, _ = _dispatch_profile(x_fp.device, native_loaded=True)
@@ -204,17 +223,16 @@ def _allows_fused_lora(module, x_fp, x_codes, x_scale_format, first) -> bool:
         return False
     if torch.compiler.is_compiling():
         # Neither data_ptr nor storage_offset is traceable in a full graph.
-        # On SM80+ jf_gemm_internal checks both addresses and realigns offset
-        # views before the epilogue. SM75 requires alignment at the call site.
+        # jf_gemm_internal realigns offset views before the epilogue.
         aligned = (profile.cap >= (8, 0) and x_codes.dtype == codes.dtype == torch.int8
                    and x_codes.is_contiguous() and codes.is_contiguous())
     else:
-        aligned = _codes_aligned16(x_codes if x_codes is not None else x_fp, codes)
+        aligned = _codes_aligned16(x_codes if x_codes is not None else codes, codes)
     rows, inner = _matrix_shape(x_fp.shape)
     request = GemmRequest.from_matmul(
         rows, module.out_features, inner, dtype=x_fp.dtype, bias_dtype=bias.dtype if bias is not None else None,
         left_scale=x_scale_format, right_scale=weight_format, k128_format=_K128,
-        mode=getattr(module, "mode", _INT8_BACKWARD), transpose_right=True,
+        mode=getattr(module, "_jetfire_mode", getattr(module, "mode", _INT8_BACKWARD)), transpose_right=True,
         ptr_aligned16=aligned, lora_rank=first.lora_dim,
     )
     decision = decide_dispatch(profile, request)

@@ -580,7 +580,9 @@ __device__ void jf_transpose_impl(
     int8_t* __restrict__ dst_q, SCALE_T* __restrict__ dst_s,
     int R_pad, int C_pad, int R_tiles, int C_tiles
 ) {
-    int br = blockIdx.y * 64, bc = blockIdx.x * 64;
+    const int row_tile = blockIdx.z * gridDim.y + blockIdx.y;
+    if (row_tile >= (R_pad + 63) / 64) return;
+    int br = row_tile * 64, bc = blockIdx.x * 64;
     int tid = threadIdx.x;
     int quad_id = tid >> 2, q = tid & 3;
     int r_quad = quad_id >> 2, c_chunk = quad_id & 3;
@@ -620,7 +622,7 @@ __device__ void jf_transpose_impl(
     }
 
     if (tid < 4 && src_s != nullptr) {
-        int sr = (blockIdx.y * 2) + (tid >> 1);
+        int sr = (row_tile * 2) + (tid >> 1);
         int sc = (blockIdx.x * 2) + (tid & 1);
         if (sr < R_tiles && sc < C_tiles) dst_s[(int64_t)sc * R_tiles + sr] = src_s[(int64_t)sr * C_tiles + sc];
     }
@@ -642,7 +644,9 @@ extern "C" __global__ void jf_tr_128x64_u8(
     int8_t* __restrict__ dst_q, void* __restrict__ dst_s,
     int R_pad, int C_pad, int R_tiles, int C_tiles
 ) {
-    int br_base = blockIdx.y * 128, bc = blockIdx.x * 64;
+    const int row_tile = blockIdx.z * gridDim.y + blockIdx.y;
+    if (row_tile >= (R_pad + 127) / 128) return;
+    int br_base = row_tile * 128, bc = blockIdx.x * 64;
     int tid = threadIdx.x;
     int quad_id = tid >> 2, q = tid & 3;
     int r_quad = quad_id >> 2, c_chunk = quad_id & 3;
@@ -699,7 +703,7 @@ extern "C" __global__ void jf_tr_128x64_u8(
         *(uint4*)(dst_q + (int64_t)out_r * R_pad + out_c1) = *reinterpret_cast<const uint4*>(&smem[1][dst_r][swz_l]);
 
     if (tid < 8 && src_s != nullptr) {
-        int sr = (blockIdx.y * 4) + (tid >> 1);
+        int sr = (row_tile * 4) + (tid >> 1);
         int sc = (blockIdx.x * 2) + (tid & 1);
         if (sr < R_tiles && sc < C_tiles)
             ((uint8_t*)dst_s)[(int64_t)sc * R_tiles + sr] = ((const uint8_t*)src_s)[(int64_t)sr * C_tiles + sc];
@@ -917,7 +921,9 @@ extern "C" __global__ void jf_lora_up_add_bf16(
     const uint16_t* __restrict__ W, uint16_t* __restrict__ OUT, int M, int N, int R
 ) {
     constexpr int BM = 64, BN = 64;
-    int bm = blockIdx.y * BM, bn = blockIdx.x * BN;
+    const int row_tile = blockIdx.z * gridDim.y + blockIdx.y;
+    if (row_tile >= (M + BM - 1) / BM) return;
+    int bm = row_tile * BM, bn = blockIdx.x * BN;
     int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
     int wm = wid >> 1, wn = wid & 1;
 

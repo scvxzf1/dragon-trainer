@@ -248,23 +248,21 @@ class BaseLoRAModule(torch.nn.Module):
             return x
         return x * self.inv_scale.to(device=x.device, dtype=x.dtype)
 
-    def _apply_rank_dropout(self, lx: torch.Tensor):
-        if self.rank_dropout is not None and self.training:
-            if self.rank_dropout <= 0.0:
-                return lx, self.scale
-            if self.rank_dropout >= 1.0:
-                return torch.zeros_like(lx), self.scale
-            mask = (
-                torch.rand((lx.size(0), self.lora_dim), device=lx.device)
-                > self.rank_dropout
-            )
-            if len(lx.size()) == 3:
-                mask = mask.unsqueeze(1)
-            elif len(lx.size()) == 4:
-                mask = mask[:, :, None, None] if _is_conv2d_layout(self, lx) else mask[:, None, None, :]
-            lx = lx * mask
-            return lx, self.scale * (1.0 / (1.0 - self.rank_dropout))
-        return lx, self.scale
+    def _rank_dropout_mask(self, x: torch.Tensor) -> torch.Tensor:
+        # One draw per sample and rank, shared across all token/spatial axes.
+        mask = torch.rand((x.size(0), self.lora_dim), device=x.device) > self.rank_dropout
+        if _is_conv2d_layout(self, x):
+            return mask[:, :, None, None]
+        return mask.reshape(x.size(0), *((1,) * (x.ndim - 2)), self.lora_dim)
+
+    def _apply_rank_dropout(self, lx: torch.Tensor, mask: torch.Tensor | None = None):
+        if self.rank_dropout is None or not self.training or self.rank_dropout <= 0.0:
+            return lx, self.scale
+        if self.rank_dropout >= 1.0:
+            return torch.zeros_like(lx), self.scale
+        if mask is None:
+            mask = self._rank_dropout_mask(lx)
+        return lx * mask, self.scale * (1.0 / (1.0 - self.rank_dropout))
 
     def _rank_compute_dtype(
         self, org_forwarded: torch.Tensor, default_dtype: torch.dtype | None = None
@@ -301,21 +299,26 @@ class BaseLoRAModule(torch.nn.Module):
                 and _is_direct_jetfire_base(org_module, self.org_forward)
             ):
                 is_cuda_loaded, autocast_input = _get_jetfire_triton_helpers()
-                if is_cuda_loaded():
+                if is_cuda_loaded(device=x.device):
                     x = autocast_input(x)
                     if self._can_fuse_direct_epilogue(x, org_module):
                         prepared = self._prepare_fused_epilogue_inputs(x)
                         if prepared is not None:
                             return fused_fwd(x, *prepared)
             return BaseLoRAModule.forward_with_base(self, x, self.org_forward(x))
+        # Share module and rank dropout across all slices of this forward.
+        skip = self._skip_module()
+        rank_mask = None
+        if not skip and self.rank_dropout is not None and 0.0 < self.rank_dropout < 1.0:
+            rank_mask = self._rank_dropout_mask(x)
         step = seq // chunks
         out = None
         for index in range(chunks):
             lo, hi = index * step, (index + 1) * step
             piece = x[..., lo:hi, :]
-            value = BaseLoRAModule.forward_with_base(
-                self, piece, self.org_forward(piece)
-            )
+            value = self.org_forward(piece)
+            if not skip:
+                value = self._forward_training(piece, value, rank_mask=rank_mask)
             if out is None:
                 out = torch.empty(
                     (*value.shape[:-2], seq, value.shape[-1]),
@@ -330,13 +333,19 @@ class BaseLoRAModule(torch.nn.Module):
     def _uses_fp32_compute(self) -> bool:
         return bool(self.training and self.fp32_compute)
 
-    def _prepare_bottleneck(self, x: torch.Tensor, work: torch.dtype) -> tuple[torch.Tensor, float]:
+    def _prepare_bottleneck(
+        self, x: torch.Tensor, work: torch.dtype, *, rank_mask=None, for_fusion=False,
+    ) -> tuple[torch.Tensor, float] | None:
         with self._rank_autocast_context(x, work):
             lx = _chunked_down(self, x, work)
             lx = self._gate(lx, work)
+            # A failed fused preparation retries the ordinary adapter. Check
+            # the actual gated shape before either dropout consumes RNG.
+            if for_fusion and lx.shape != (*x.shape[:-1], self.lora_dim):
+                return None
             if self.dropout is not None:
                 lx = torch.nn.functional.dropout(lx, p=self.dropout)
-            lx, scale = self._apply_rank_dropout(lx)
+            lx, scale = self._apply_rank_dropout(lx, rank_mask)
             return lx.to(work), self.multiplier * scale
 
     def _can_fuse_direct_epilogue(self, x: torch.Tensor, module) -> bool:
@@ -376,9 +385,10 @@ class BaseLoRAModule(torch.nn.Module):
 
     def _prepare_fused_epilogue_inputs(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor] | None:
         work = x.dtype
-        lx, eff_scale = self._prepare_bottleneck(x, work)
-        if lx.shape[:-1] != x.shape[:-1]:
+        prepared = self._prepare_bottleneck(x, work, for_fusion=True)
+        if prepared is None:
             return None
+        lx, eff_scale = prepared
         with self._rank_autocast_context(x, work):
             scaled = lx if eff_scale == 1.0 else lx * eff_scale
             up_weight = self.lora_up.weight
@@ -400,11 +410,13 @@ class BaseLoRAModule(torch.nn.Module):
 
         if self._skip_module():
             return org_forwarded
+        return self._forward_training(x, org_forwarded, up_add=up_add)
 
+    def _forward_training(self, x, org_forwarded, *, rank_mask=None, up_add=None):
         work = self._rank_compute_dtype(org_forwarded)
         up_module = getattr(self, "lora_up", None)
         can_scale_in_bottleneck = getattr(up_module, "bias", None) is None
-        lx, eff_scale = self._prepare_bottleneck(x, work)
+        lx, eff_scale = self._prepare_bottleneck(x, work, rank_mask=rank_mask)
         with self._rank_autocast_context(x, work):
             if can_scale_in_bottleneck:
                 # Scale inside the rank-r bottleneck before expanding to

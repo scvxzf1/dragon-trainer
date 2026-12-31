@@ -492,9 +492,13 @@ static inline torch::Tensor reshape_linear_out(const torch::Tensor& y_2d, const 
     return y_2d.reshape(out_sizes);
 }
 
+static dim3 tile_grid(int64_t row_tiles, int64_t col_tiles) {
+    // Spill long flattened batches into grid.z. Kernels skip excess row tiles.
+    return dim3(col_tiles, std::min<int64_t>(row_tiles, 65535), (row_tiles + 65534) / 65535);
+}
+
 static dim3 quant_grid(int64_t row_tiles, int64_t col_tiles) {
-    // Four warps across columns. Spill long flattened batches into grid.z.
-    return dim3((col_tiles + 3) / 4, std::min<int64_t>(row_tiles, 65535), (row_tiles + 65534) / 65535);
+    return tile_grid(row_tiles, (col_tiles + 3) / 4);  // Four warps across columns.
 }
 
 static std::tuple<torch::Tensor, torch::Tensor> jf_quantize_internal(
@@ -594,9 +598,9 @@ static torch::Tensor jf_lora_up_add_internal(
     int m = (int)M, n = (int)N, r = (int)R;
     void* params[] = { &bp, &hp, &wp, &op, &m, &n, &r };
     CUstream stream = (CUstream)at::cuda::getCurrentCUDAStream().stream();
+    const auto grid = tile_grid((M + 63) / 64, (N + 63) / 64);
     CUresult res = cuLaunchKernel(
-        checked_fn(ds, FN_LORA_UP_ADD_BF16),
-        (unsigned int)((N + 63) / 64), (unsigned int)((M + 63) / 64), 1,
+        checked_fn(ds, FN_LORA_UP_ADD_BF16), grid.x, grid.y, grid.z,
         128, 1, 1, 0, stream, params, nullptr
     );
     TORCH_CHECK(res == CUDA_SUCCESS, "jf_lora_up_add launch failed: ", (int)res);
@@ -676,8 +680,6 @@ static torch::Tensor jf_gemm_internal(
         // independently. Only SM86 can combine the integer dots before scaling.
         TORCH_CHECK(!k128 || (transpose_right && left_e8m0 && right_e8m0 && K % 128 == 0),
                     "Jetfire SM75 K128 requires transpose_right, two E8M0 operands and K divisible by 128");
-        TORCH_CHECK(((uintptr_t(left_codes.data_ptr()) | uintptr_t(right_codes.data_ptr())) & 15u) == 0,
-                    "Jetfire SM75 GEMM requires 16-byte aligned INT8 codes");
     }
 
     const int64_t logical_N = N;
@@ -739,18 +741,18 @@ static torch::Tensor jf_gemm_internal(
             int rp = (int)K_pad, cp = (int)N_pad, rt = rp / 32, ct = cp / 32;
             void* p_tr[] = { &sq, &ss, &dq, &ds_out, &rp, &cp, &rt, &ct };
             const bool use_ilp2 = right_e8m0 && !ds.is_sm75 && tr_ilp2_enabled();
+            const int tile_rows = use_ilp2 ? 128 : 64;
+            const auto grid = tile_grid((K_pad + tile_rows - 1) / tile_rows, (N_pad + 63) / 64);
             CUresult res_tr;
             if (use_ilp2) {
                 res_tr = cuLaunchKernel(
-                    checked_fn(ds, FN_TR_128X64_U8),
-                    (unsigned int)((N_pad + 63) / 64), (unsigned int)((K_pad + 127) / 128), 1,
+                    checked_fn(ds, FN_TR_128X64_U8), grid.x, grid.y, grid.z,
                     256, 1, 1, 0, stream, p_tr, nullptr
                 );
                 TORCH_CHECK(res_tr == CUDA_SUCCESS, "jf_tr_128x64 launch failed: ", (int)res_tr);
             } else {
                 res_tr = cuLaunchKernel(
-                    checked_fn(ds, right_e8m0 ? FN_TR_U8 : FN_TR_F32),
-                    (unsigned int)((N_pad + 63) / 64), (unsigned int)((K_pad + 63) / 64), 1,
+                    checked_fn(ds, right_e8m0 ? FN_TR_U8 : FN_TR_F32), grid.x, grid.y, grid.z,
                     256, 1, 1, 0, stream, p_tr, nullptr
                 );
                 TORCH_CHECK(res_tr == CUDA_SUCCESS, "jf_tr_64x64 launch failed: ", (int)res_tr);
@@ -763,6 +765,13 @@ static torch::Tensor jf_gemm_internal(
 
     auto lc_c = pad_sm75 ? std::move(padded_a) :
                 ((uintptr_t(left_codes.data_ptr()) & 15u) ? left_codes.clone() : left_codes);
+    // Padding N alone can leave A as the original contiguous offset view.
+    if (pad_sm75 && (uintptr_t(lc_c.data_ptr()) & 15u)) lc_c = lc_c.clone();
+    const int8_t* a_ptr = lc_c.data_ptr<int8_t>();
+    if (ds.is_sm75) {
+        TORCH_CHECK(((uintptr_t(a_ptr) | uintptr_t(rc_ptr)) & 15u) == 0,
+                    "Jetfire SM75 GEMM requires 16-byte aligned INT8 codes");
+    }
     const auto& ls_c = pad_sm75 ? padded_sa : left_scales;
     // The kernel reads bias in its output format. Accumulate mixed-dtype
     // biases before narrowing to avoid rounding away cancellation terms.
@@ -786,9 +795,12 @@ static torch::Tensor jf_gemm_internal(
         TORCH_CHECK((out_dtype == torch::kHalf || out_dtype == torch::kFloat32) &&
                     (!bias_ptr || bias_c.scalar_type() == out_dtype),
                     "Jetfire SM75 GEMM requires FP16 or FP32 output and matching bias");
-        const uintptr_t alignment = out_dtype == torch::kFloat32 ? 8u : 4u;
-        TORCH_CHECK(((uintptr_t(Y.data_ptr()) | uintptr_t(bias_ptr)) & (alignment - 1)) == 0,
-                    "Jetfire SM75 GEMM requires ", alignment, "-byte aligned output and bias");
+        // SM75 stores output pairs but loads each bias scalar separately.
+        const uintptr_t scalar_alignment = out_dtype == torch::kFloat32 ? 4u : 2u;
+        TORCH_CHECK((uintptr_t(Y.data_ptr()) & (2 * scalar_alignment - 1)) == 0,
+                    "Jetfire SM75 GEMM requires pair-aligned output");
+        TORCH_CHECK((uintptr_t(bias_ptr) & (scalar_alignment - 1)) == 0,
+                    "Jetfire SM75 GEMM requires ", scalar_alignment, "-byte aligned bias");
     }
 
     const int64_t R = has_lora ? lora_w_opt->size(1) : 0;
@@ -806,6 +818,9 @@ static torch::Tensor jf_gemm_internal(
     int r_arg = 0;
     torch::Tensor lh_c, lw_c;
     if (fuse_lora_in_kernel) {
+        // U3 reads FP16 hidden and up factors even for promoted FP32 output.
+        // Finite BF16/FP32 values outside the FP16 range (max 65504) can
+        // overflow on conversion. Callers must ensure both factors fit.
         const auto lora_dtype = ds.is_sm75 ? torch::kHalf : torch::kBFloat16;
         lh_c = (lora_h_opt->scalar_type() == lora_dtype) ? *lora_h_opt : lora_h_opt->to(lora_dtype);
         lh_c = lh_c.reshape({M, R});
@@ -817,7 +832,6 @@ static torch::Tensor jf_gemm_internal(
         r_arg = (int)R;
     }
 
-    const int8_t* a_ptr = lc_c.data_ptr<int8_t>();
     const void* sa_ptr = ls_c.data_ptr();
     void* y_ptr = Y.data_ptr();
 
