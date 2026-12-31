@@ -328,7 +328,7 @@ STATIC_COMPAT_MESSAGES_ZH: dict[str, str] = {
         "INT8 投影前重叠的归一化或激活由 Jetfire 优先融合。DiT 仍可融合支持的残差门控和 Q/K 旋转。"
     ),
     "dit_triton_fusion_moss_overlap": (
-        "MOSS 上 moss_triton_fusion 优先于 dit_triton_fusion；如需使用共享设置，请关闭 moss_triton_fusion。"
+        "MOSS 上 moss_triton_fusion 接管 norm/act 并排除 pack（显式指定的 dit_triton_fusion rope 会保留）；如需完整使用共享设置，请关闭 moss_triton_fusion。"
     ),
     "dit_triton_fusion_pipeline_parallel": (
         "分布式或流水线并行运行时会禁用 Eager Triton 融合。"

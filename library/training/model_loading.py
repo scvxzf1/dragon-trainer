@@ -213,15 +213,19 @@ def _default_fusion_args(args):
 
 
 def resolve_moss_fusion_args(args):
-    """Keep global RoPE/packing out of a MOSS-specific mode, including env overrides."""
+    """Apply MOSS-specific fusion while preserving explicit RoPE (never env fallback or pack)."""
     from copy import copy
     from library.models.moss_image.triton_ops import configure_moss_triton_fusion
+    from library.ops.fusion_config import normalize_dit_triton_fusion
 
     mode = configure_moss_triton_fusion(getattr(args, "moss_triton_fusion", "off"))
     if mode == "off":
         return args
     resolved = copy(args)
-    resolved.dit_triton_fusion = {"situ": "act", "norm": "norm", "all": "norm,act"}[mode]
+    base = {"situ": "act", "norm": "norm", "all": "norm,act"}[mode]
+    dit_mode = normalize_dit_triton_fusion(getattr(args, "dit_triton_fusion", "off"))
+    keep_rope = dit_mode in {"auto", "all"} or "rope" in dit_mode.split(",")
+    resolved.dit_triton_fusion = f"{base},rope" if keep_rope else base
     return resolved
 
 

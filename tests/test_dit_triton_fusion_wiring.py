@@ -286,7 +286,7 @@ def test_moss_resolved_fusion_args_reach_qtip_before_swap(monkeypatch):
     monkeypatch.setattr(model_loading, "validate_qtip_training", validate)
     monkeypatch.setattr(qtip_linear, "enable_qtip_block_swap", lambda m: events.append(("swap", m)))
     model_loading.load_unet_lazily(None, args, torch.float32, None, [])
-    assert events == [("load", "act", "act"), ("validate", model, "act"), ("swap", model)]
+    assert events == [("load", "act,rope", "act,rope"), ("validate", model, "act,rope"), ("swap", model)]
     assert args.dit_triton_fusion == "all"
 
 
@@ -294,22 +294,25 @@ def _moss_model():
     return MOSSImageTransformer(dim=64, ffn_dim=128, num_heads=4, num_layers=1, text_dim=32).eval()
 
 
-@pytest.mark.parametrize("local,env,expected", [
-    ("off", "off", (True, True, True, True)),
-    ("off", "situ", (True, False, False, False)),
-    ("norm", "situ", (False, True, False, False)),
-    ("all", "off", (True, True, False, False)),
+@pytest.mark.parametrize("local,env,dit_mode,expected", [
+    ("off", "off", "all", (True, True, True, True)),
+    ("off", "situ", "all", (True, False, True, False)),
+    ("norm", "situ", "all", (False, True, True, False)),
+    ("all", "off", "all", (True, True, True, False)),
+    ("all", "off", "rope", (True, True, True, False)),
+    ("all", "off", "pack", (True, True, False, False)),
+    ("all", "off", "off", (True, True, False, False)),
 ])
-def test_moss_loader_priority(monkeypatch, local, env, expected):
+def test_moss_loader_priority(monkeypatch, local, env, dit_mode, expected):
     from library.models.moss_image import weights
 
     monkeypatch.setenv("MOSS_TRITON_FUSION", env)
     monkeypatch.setenv("DRAGON_DIT_TRITON_FUSION", "all")
     monkeypatch.setattr(weights, "load_moss_transformer", lambda *args, **kwargs: _moss_model())
     args = SimpleNamespace(model_family="moss_image", pretrained_model_name_or_path="unused",
-                           moss_triton_fusion=local, dit_triton_fusion="all")
+                           moss_triton_fusion=local, dit_triton_fusion=dit_mode)
     model_loading.load_unet_lazily(SimpleNamespace(), args, torch.float32, SimpleNamespace(device="cpu"), [])
-    assert args.dit_triton_fusion == "all"
+    assert args.dit_triton_fusion == dit_mode
     assert (triton_ops.situ_fusion_enabled(), triton_ops.norm_fusion_enabled(),
             ops.rope_fusion_enabled(), ops.pack_fusion_enabled()) == expected
 
