@@ -8,11 +8,11 @@ import math
 import os
 import tempfile
 from collections.abc import Iterable, Mapping, Sequence
-from contextlib import nullcontext
+from contextlib import ExitStack
 from pathlib import Path
 
 import torch
-from safetensors import safe_open
+from safetensors import SafetensorError, safe_open
 from safetensors.torch import save_file
 
 from library.models.component_loader_utils import is_quant_aux_key
@@ -27,11 +27,13 @@ _METADATA = {
 _SHAPE_FIELDS = ("dim", "ffn_dim", "num_heads", "num_layers", "text_dim", "freq_dim", "latent_channels")
 _ROPE = "rope.bands"
 _CHUNK = 1 << 20
+_DTYPE_CODES = {torch.bfloat16: "BF16", torch.float16: "F16", torch.float32: "F32"}
+_ITEM_SIZES = {code: dtype.itemsize for dtype, code in _DTYPE_CODES.items()}
 _Shapes = Mapping[str, Sequence[int] | torch.Tensor]
 
 
 def _check_dtype(dtype: torch.dtype) -> None:
-    if dtype not in (torch.bfloat16, torch.float16, torch.float32):
+    if dtype not in _DTYPE_CODES:
         raise ValueError(f"MOSS requires BF16, FP16 or FP32, got dtype {dtype}")
 
 
@@ -109,13 +111,16 @@ def collect_moss_export_state_dict(
     return result
 
 
-def _read_header(handle: safe_open, dtype: torch.dtype) -> tuple[dict[str, torch.Size], dict[str, str]]:
+def _read_header(
+    handle: safe_open, dtype: torch.dtype
+) -> tuple[dict[str, torch.Size], dict[str, str], dict[str, str]]:
     """Inspect tensor descriptors without reading tensor data."""
     names = handle.keys()
     _check_names(names)
     metadata = handle.metadata() or {}
-    dtype_code = {torch.bfloat16: "BF16", torch.float16: "F16", torch.float32: "F32"}[dtype]
+    dtype_code = _DTYPE_CODES[dtype]
     shapes = {}
+    dtypes = {}
     for name in names:
         descriptor = handle.get_slice(name)
         actual = descriptor.get_dtype()
@@ -125,8 +130,78 @@ def _read_header(handle: safe_open, dtype: torch.dtype) -> tuple[dict[str, torch
         if actual not in allowed:
             raise ValueError(f"MOSS dtype mismatch for {name}: expected {sorted(allowed)}, got {actual}")
         shapes[name] = torch.Size(descriptor.get_shape())
+        dtypes[name] = actual
     _check_metadata(metadata, shapes)
-    return shapes, metadata
+    return shapes, metadata, dtypes
+
+
+def _verify_safetensors_layout(
+    path: Path,
+    shapes: Mapping[str, torch.Size],
+    expected_dtypes: Mapping[str, str],
+    metadata: Mapping[str, str],
+) -> int:
+    """Cross-check the raw header against safe_open and account for every byte without reading payload."""
+    size = path.stat().st_size
+    with path.open("rb", buffering=0) as stream:
+        prefix = stream.read(8)
+        header_len = int.from_bytes(prefix, "little")
+        if len(prefix) != 8 or not 0 < header_len <= min(size - 8, 100_000_000):
+            raise ValueError(f"Invalid safetensors header length in {path}")
+        raw = stream.read(header_len)
+    if len(raw) != header_len:
+        raise ValueError(f"Truncated safetensors header in {path}")
+    header = json.loads(raw.decode("utf-8"))
+    if not isinstance(header, dict):
+        raise ValueError(f"Invalid safetensors header in {path}")
+    raw_metadata = header.pop("__metadata__", None)
+    if ({} if raw_metadata is None else raw_metadata) != metadata:
+        raise ValueError(f"MOSS checkpoint metadata mismatch in {path}")
+    if header.keys() != shapes.keys() or expected_dtypes.keys() != shapes.keys():
+        raise ValueError(f"MOSS header key mismatch in {path}")
+
+    spans = []
+    for name, shape in shapes.items():
+        entry = header[name]
+        dtype = expected_dtypes[name]
+        if not isinstance(entry, dict) or dtype not in _ITEM_SIZES or entry.get("dtype") != dtype:
+            raise ValueError(f"MOSS header dtype mismatch for {name}")
+        dims = entry.get("shape")
+        if dims != list(shape) or any(type(dim) is not int or dim < 0 for dim in dims):
+            raise ValueError(f"MOSS header shape mismatch for {name}")
+        offsets = entry.get("data_offsets")
+        if (
+            not isinstance(offsets, list)
+            or len(offsets) != 2
+            or any(type(offset) is not int or offset < 0 for offset in offsets)
+        ):
+            raise ValueError(f"Invalid safetensors data_offsets for {name}")
+        start, end = offsets
+        if start > end or end - start != math.prod(shape) * _ITEM_SIZES[dtype]:
+            raise ValueError(f"Invalid safetensors byte count for {name}")
+        spans.append((start, end, name))
+
+    total_data_bytes = 0
+    for start, end, name in sorted(spans):
+        if start != total_data_bytes:
+            raise ValueError(f"Gap or overlap in safetensors data_offsets for {name}")
+        total_data_bytes = end
+    if 8 + header_len + total_data_bytes != size:
+        raise ValueError(f"Safetensors file size mismatch in {path}")
+    return size
+
+
+def _open_checkpoint(
+    files: ExitStack, path: Path, dtype: torch.dtype
+) -> tuple[safe_open, dict[str, torch.Size], dict[str, str], int]:
+    try:
+        handle = files.enter_context(safe_open(path, "pt", device="cpu"))
+    except SafetensorError as exc:
+        # Some safetensors versions reject malformed layouts before exposing descriptors.
+        raise ValueError(f"Invalid safetensors header in {path}: {exc}") from exc
+    shapes, metadata, dtypes = _read_header(handle, dtype)
+    size = _verify_safetensors_layout(path, shapes, dtypes, metadata)
+    return handle, shapes, metadata, size
 
 
 def _check_metadata(metadata: dict[str, str], shapes: Mapping[str, torch.Size]) -> None:
@@ -208,8 +283,12 @@ def verify_moss_full_ft_checkpoint(
     check_finite: bool = True,
     compute_delta: bool = False,
 ) -> dict[str, object]:
-    """Verify an export without loading a second state dict.
+    """Check headers, metadata, shapes, dtypes and exact byte layouts for both files.
 
+    Standalone verification defaults to reading every exported tensor for a
+    finite check. Saving passes check_finite=False unless readback_finite=True,
+    since collect_moss_export_state_dict already checks the cast CPU tensors.
+    With check_finite=False and compute_delta=False no tensor payload is read.
     When neither file has a v1 shape config, supply expected_state_shapes for
     non-production architectures. Delta mode always rejects non-finite operands.
     """
@@ -217,14 +296,15 @@ def verify_moss_full_ft_checkpoint(
     if compute_delta and reference_path is None:
         raise ValueError("compute_delta requires reference_path")
     path = Path(path).expanduser()
-    ref = nullcontext() if reference_path is None else safe_open(Path(reference_path).expanduser(), "pt", device="cpu")
-    with safe_open(path, "pt", device="cpu") as handle, ref as reference:
-        shapes, metadata = _read_header(handle, expected_dtype)
+    with ExitStack() as files:
+        handle, shapes, metadata, size = _open_checkpoint(files, path, expected_dtype)
+        reference = None
         ref_metadata = {}
         if expected_state_shapes is not None:
             _check_shapes(shapes, expected_state_shapes)
-        if reference is not None:
-            ref_shapes, ref_metadata = _read_header(reference, expected_dtype)
+        if reference_path is not None:
+            ref_path = Path(reference_path).expanduser()
+            reference, ref_shapes, ref_metadata, _ = _open_checkpoint(files, ref_path, expected_dtype)
             _check_shapes(shapes, ref_shapes)
         # Two bare files with the same missing layer are not an independent schema.
         if expected_state_shapes is None and "moss_shape_config" not in (metadata.keys() | ref_metadata.keys()):
@@ -232,7 +312,7 @@ def verify_moss_full_ft_checkpoint(
         report: dict[str, object] = {
             "path": str(path),
             "num_tensors": len(shapes),
-            "num_bytes": path.stat().st_size,
+            "num_bytes": size,
             "metadata": metadata,
         }
         if compute_delta and reference is not None:
@@ -250,9 +330,19 @@ def save_moss_full_ft_checkpoint(
     dtype: torch.dtype = torch.bfloat16,
     metadata: Mapping[str, object] | None = None,
     verify: bool = True,
+    readback_finite: bool = False,
     compute_sha256: bool = False,
 ) -> dict[str, object]:
-    """Publish one file atomically after optional readback and SHA-256 of the staged file."""
+    """Publish one checkpoint atomically after optional verification and SHA-256.
+
+    collect_moss_export_state_dict checks every CPU tensor for finite values
+    after casting and before writing. The default verify=True checks the staged
+    header, metadata, shapes, dtypes and exact byte layout without rereading the
+    ~10 GB payload. Set readback_finite=True to repeat the full finite check
+    from disk. Optional SHA-256 independently reads the entire staged file.
+    """
+    if readback_finite and not verify:
+        raise ValueError("readback_finite requires verify=True")
     path = Path(output_path).expanduser()
     if path.suffix.lower() != ".safetensors":
         raise ValueError("MOSS full fine-tune output must end in .safetensors")
@@ -271,7 +361,9 @@ def save_moss_full_ft_checkpoint(
         del state
         verification = digest = None
         if verify:
-            verification = verify_moss_full_ft_checkpoint(staged, expected_state_shapes=shapes, expected_dtype=dtype)
+            verification = verify_moss_full_ft_checkpoint(
+                staged, expected_state_shapes=shapes, expected_dtype=dtype, check_finite=readback_finite
+            )
             if verification["metadata"] != tags:
                 raise ValueError("MOSS checkpoint metadata mismatch")
             verification["path"] = str(path)

@@ -42,3 +42,29 @@ DIT='<PATH_TO_ANIMA_DIT>' TE='<PATH_TO_ANIMA_TE>' VAE='<PATH_TO_ANIMA_VAE>' \
 - 真机启动后检查日志中的 `mode=bw_rocblas_rowwise` 和 `fused_r16`。如有实验遗留的 `DRAGON_JETFIRE_K128_BLOCKS` 或 `DRAGON_BW_INT8_SKIP`，请在对照前清空。
 - `TLORA=1` 或透传 `--network_args use_timestep_mask=true` 会关闭 `DRAGON_BW_INT8_FUSE_LORA`。`TLORA=1` 只控制融合，不启用 T-LoRA。仅在训练 TOML 中配置掩码时也要指定 `TLORA=1`。MOSS 兼容检查仍限制时间步掩码。实际 rank 非 16 的层自动跳过 LoRA16 融合尾声。
 - 30 步数据仅反映短跑表现，长程收敛、出图质量和验证采样仍待验收。
+
+## MOSS 5.08B 全量微调（`run_moss_full_ft_opt.sh`）
+
+单卡启动器直接调用 `scripts/moss_image/train_full_ft.py`，独立设置 BF16 融合环境，关闭 INT8 和 LoRA 融合。请准备未量化的 DiT、配对的 MOSS latent 与 BF16 文本缓存。下表为 [海光 BW 全量微调实测](../../docs/hygon_bw/moss_full_ft_validation.md)，批量为 1，梯度累积 4 次。
+
+| MODE | 实验 | 优化器 | 梯度重算 | 吞吐（img/s） | 峰值 allocated / reserved（GiB） |
+| --- | --- | --- | --- | ---: | ---: |
+| `safe`（默认） | A8 | Adafactor，FP32 主权重 | 全部 | 0.580 | 45.91 / 49.66 |
+| `muon-balanced` | A6 | Muon + AdamW | 隔层 | 0.535 | 38.54 / 45.10 |
+| `muon-fast` | A7 | Muon + AdamW | 关闭 | 0.553 | 48.17 / 60.13 |
+
+推荐 `safe`，A8 的 FP32 主权重有效更新量为 BF16 Muon 的 5.26 倍。显存紧张时选 `muon-balanced`。`muon-fast` 实测每微步 975.8 ms，4214 tokens 时已预留 60.13/64 GiB，更长序列建议切回 `muon-balanced` 或 `safe`。
+
+```bash
+# 只打印命令，跳过路径检查和复制
+scripts/hygon_bw/run_moss_full_ft_opt.sh --dry-run
+
+# 从仓库根目录启动，VAE 用于核对缓存身份
+MODE=safe DIT='<PATH_TO_MOSS_DIT>' CACHE_DIR='<PATH_TO_MOSS_CACHE>' \
+  VAE='<PATH_TO_MOSS_VAE>' scripts/hygon_bw/run_moss_full_ft_opt.sh
+```
+
+- 也可用 `DATASET_CONFIG` 指向匹配缓存的 TOML。默认 `FREEZE_TEXT=1` 冻结文本嵌入层，`STEPS=100`、`SAVE_EVERY=50`，输出到 `output/hygon_bw_full_ft`。需要续训时先用 `SAVE_STATE=1` 保存状态，之后可用 `RESUME` 指向 `state-stepXXXXXXXX` 目录并省略 `DIT`。保持缓存路径和训练参数一致，`STEPS` 填目标总步数。
+- 远端 NFS 逐微步读取缓存每 4 个样本额外耗时约 1.37–1.53 秒。可用 `STAGE_CACHE=1` 暂存到本地 `STAGE_DIR`（默认 `/tmp/moss_full_ft_cache`）。目录不存在或为空时优先用 `rsync -a`，缺少 rsync 时用 `cp -a`。非空目录直接复用，不核对来源。请按数据集指定独立目录，刷新时换新目录或手动清理。
+- **暂存与 TOML** 同用时，训练入口按最终的 `--cache_dir` 匹配唯一子集。若 TOML 写死原 `cache_dir`，请在临时副本中改为暂存路径、关闭 `STAGE_CACHE`，或仅提供 `--vae` 并省略 TOML。
+- `full_ft_io.py` 默认导出校验只检查 safetensors 头部与精确字节布局，避免从 NFS 全量回读约 10 GB 权重。需要落盘后 payload 有限性复查时调用 `readback_finite=True`；`NO_VERIFY_EXPORT=1` 可显式跳过校验。

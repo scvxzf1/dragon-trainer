@@ -1,8 +1,11 @@
 """Small, real CPU checkpoints for the MOSS full fine-tune contract."""
 
 import hashlib
+import json
 import math
+from contextlib import contextmanager
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -112,6 +115,94 @@ def test_collect_rejects_meta_narrowing_overflow_and_modified_rope(model):
     model.to("meta")
     with pytest.raises(ValueError, match="meta"):
         collect_moss_export_state_dict(model)
+
+
+@pytest.mark.parametrize("readback", [False, True])
+def test_save_checks_all_tensors_before_write_and_only_rereads_on_request(model, tmp_path, monkeypatch, readback):
+    names = sorted(model.state_dict())
+    expected_reads = names if readback else []
+    check = Mock(wraps=full_ft_io._check_finite)
+    verify = Mock(wraps=verify_moss_full_ft_checkpoint)
+
+    def checked_names(spy):
+        return sorted(call.args[0] for call in spy.call_args_list)
+
+    def write(state, filename, *, metadata):
+        assert checked_names(check) == sorted(state) == names
+        check.reset_mock()
+        save_file(state, filename, metadata=metadata)
+
+    @contextmanager
+    def track_reads(*args, **kwargs):
+        with safe_open(*args, **kwargs) as handle:
+            reader = Mock(wraps=handle)
+            yield reader
+            assert checked_names(reader.get_tensor) == expected_reads
+
+    monkeypatch.setattr(full_ft_io, "_check_finite", check)
+    monkeypatch.setattr(full_ft_io, "save_file", write)
+    monkeypatch.setattr(full_ft_io, "safe_open", track_reads)
+    monkeypatch.setattr(full_ft_io, "verify_moss_full_ft_checkpoint", verify)
+    options = {"readback_finite": True} if readback else {}
+    save_moss_full_ft_checkpoint(model, tmp_path / "step.safetensors", **options)
+    verify.assert_called_once()
+    assert verify.call_args.kwargs["check_finite"] is readback
+    assert checked_names(check) == expected_reads
+
+
+def test_readback_finite_requires_verification(model, tmp_path):
+    path = tmp_path / "step.safetensors"
+    with pytest.raises(ValueError, match="readback_finite requires verify=True"):
+        save_moss_full_ft_checkpoint(model, path, readback_finite=True, verify=False)
+    assert not path.exists()
+
+
+def _write_raw_checkpoint(path, header, payload_bytes):
+    raw = json.dumps(header).encode("utf-8")
+    raw += b" " * (-len(raw) % 8)
+    path.write_bytes(len(raw).to_bytes(8, "little") + raw + bytes(payload_bytes))
+
+
+def test_fast_verify_uses_reference_rope_dtype_and_optional_metadata(tmp_path):
+    path = tmp_path / "step.safetensors"
+    reference = tmp_path / "bare.safetensors"
+    state = {"rope.bands": torch.zeros(8, dtype=torch.float32)}
+    save_file(state, path, metadata={})
+    header = {"__metadata__": None, "rope.bands": {"dtype": "BF16", "shape": [8], "data_offsets": [0, 16]}}
+    _write_raw_checkpoint(reference, header, 16)
+    report = verify_moss_full_ft_checkpoint(
+        path, expected_state_shapes=state, reference_path=reference, check_finite=False
+    )
+    assert report["metadata"] == {}
+    assert report["num_bytes"] == path.stat().st_size
+    _write_raw_checkpoint(reference, header, 8)
+    with pytest.raises(ValueError, match="Invalid safetensors header|size mismatch"):
+        verify_moss_full_ft_checkpoint(path, expected_state_shapes=state, reference_path=reference, check_finite=False)
+
+
+@pytest.mark.parametrize(
+    ("offsets", "payload_bytes", "error"),
+    [
+        ([16, 32], 16, "size mismatch"),  # truncated by 16 bytes
+        ([16, 32], 40, "size mismatch"),  # 8 trailing bytes
+        ([8, 24], 24, "overlap"),
+        ([18, 34], 34, "Gap"),
+        ([16, 30], 30, "byte count"),
+    ],
+)
+def test_fast_verify_rejects_bad_layout(tmp_path, offsets, payload_bytes, error):
+    path = tmp_path / "bad.safetensors"
+    header = {
+        Q0: {"dtype": "BF16", "shape": [8], "data_offsets": [0, 16]},
+        Q1: {"dtype": "BF16", "shape": [8], "data_offsets": offsets},
+    }
+    _write_raw_checkpoint(path, header, payload_bytes)
+    shapes = {name: torch.Size([8]) for name in header}
+    with pytest.raises(ValueError, match=f"Invalid safetensors header|{error}"):
+        verify_moss_full_ft_checkpoint(path, expected_state_shapes=shapes, check_finite=False)
+    # Rust may reject the file at open time. Exercise our independent layout check too.
+    with pytest.raises(ValueError, match=error):
+        full_ft_io._verify_safetensors_layout(path, shapes, dict.fromkeys(shapes, "BF16"), {})
 
 
 @pytest.mark.parametrize(

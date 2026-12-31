@@ -57,8 +57,9 @@
 | [fa2_bwd_gfx936.md](fa2_bwd_gfx936.md) | 手写原生 `v_mmac_bf16` FA2 反向 V1→V15 实测（`dV+dK 3.972 ms` 反超原厂 `4.082 ms`，`dv_mi3_lds` 达 `351.6 TF/s`）、LDS 并发门槛与暂不合入结论 |
 | [anima_bw_int8_audit.md](anima_bw_int8_audit.md) | Anima 28L 在海光 BW 上的 `rocBLAS INT8 + LoRA16 v4_lds16 + rope v3` 静态审计、边界风险与真卡入口 |
 | [w3_intmm_lora_audit.md](w3_intmm_lora_audit.md) | MOSS 单层 `_int_mm` Tensile tile、Q/K/V `lora_down` 融合与残留 `add/mm` 调用点审计 |
-| [moss_full_ft_static_audit.md](moss_full_ft_static_audit.md) | 单卡 BW 64 GiB MOSS 全量微调静态审计、BF16 舍入实测、算子兼容矩阵与入口蓝图 |
-| [scripts/hygon_bw/README.md](../../scripts/hygon_bw/README.md) | 一键环境档位（`hygon_bw_env.sh`）与 MOSS / Anima 最优参数启动脚本 |
+| [moss_full_ft_static_audit.md](moss_full_ft_static_audit.md) | MOSS 全量微调前置审计、BF16 舍入 CPU 探针、算子兼容矩阵与初始方案 |
+| [moss_full_ft_validation.md](moss_full_ft_validation.md) | MOSS 5.08B 全量微调单卡 25 步冒烟、冷启推理与 `A0..A8` 消融（`A8` 吞吐最高，`A7` 微步最快） |
+| [scripts/hygon_bw/README.md](../../scripts/hygon_bw/README.md) | BW 环境档位、MOSS / Anima LoRA 启动脚本与 MOSS 全量微调一键入口（`safe`、`muon-balanced`、`muon-fast`） |
 
 ## 待办与明确边界
 
