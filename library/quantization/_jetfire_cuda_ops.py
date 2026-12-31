@@ -17,6 +17,8 @@ from typing import Any
 
 import torch
 
+from library.runtime.device_backend import is_rocm_backend
+
 from .jetfire_adaptive_policy import AdaptiveCircuitBreaker, Capability, DeviceProfile
 
 logger = logging.getLogger(__name__)
@@ -317,7 +319,7 @@ def _mark_device_loaded(idx: int, cap: Capability) -> None:
 def ensure_jetfire_cuda_loaded(device: torch.device | int | None = None) -> Any | None:
     """Share the host extension and cached cubins, initializing each device independently."""
     global _LOADING, _EXT_MODULE, _FAILED_REASON
-    if torch.compiler.is_compiling() or _cuda_ext_disabled():
+    if is_rocm_backend() or torch.compiler.is_compiling() or _cuda_ext_disabled():
         return None
     if _EXT_MODULE is None and (sys.platform != "linux" or not torch.cuda.is_available()):
         return None

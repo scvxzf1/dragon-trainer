@@ -8,6 +8,8 @@ from typing import Callable
 
 import torch
 
+from library.runtime.device_backend import is_rocm_backend
+
 
 QWEN_IMAGE_21_ATTENTION_MODES = frozenset({"torch", "flash"})
 
@@ -42,7 +44,7 @@ def _load_diffusers_attention_api() -> _DiffusersAttentionApi:
         )
     except (ImportError, AttributeError) as exc:
         raise RuntimeError(
-            "Qwen Image 2.1 FlashAttention requires the Diffusers Qwen 2.1 "
+            "Qwen Image 2.1 attention requires the Diffusers Qwen 2.1 "
             "attention processor and dispatcher"
         ) from exc
     return _DiffusersAttentionApi(
@@ -51,6 +53,20 @@ def _load_diffusers_attention_api() -> _DiffusersAttentionApi:
         prepare_qkv=_qwenimage21_prepare_qkv,
         dispatch_attention=dispatch_attention_fn,
     )
+
+
+def _dispatch_native_attention(dispatch, query, key, value, **kwargs):
+    if not is_rocm_backend():
+        return dispatch(query, key, value, **kwargs)
+
+    from diffusers.models import AttentionBackendName
+    from networks.attention_dispatch import sdpa_backend_context
+
+    # A Diffusers backend override can re-enable cuDNN/Flash inside an outer
+    # SDPA scope. Pin native dispatch locally, including for prefix segments.
+    kwargs["backend"] = AttentionBackendName.NATIVE
+    with sdpa_backend_context("torch"):
+        return dispatch(query, key, value, **kwargs)
 
 
 class QwenImage21FlashAttnProcessor:
@@ -68,7 +84,8 @@ class QwenImage21FlashAttnProcessor:
     def _attend(self, query, key, value, attn_mask, backend):
         if backend == self._flash_backend:
             return _flash_varlen_attention(query, key, value, mask=attn_mask)
-        return self._api.dispatch_attention(
+        return _dispatch_native_attention(
+            self._api.dispatch_attention,
             query,
             key,
             value,
@@ -212,10 +229,22 @@ def prepare_qwen_image_2_1_attention(
     dtype: torch.dtype | None,
     device: torch.device | int | str | None = None,
 ) -> str:
-    """Configure packed FlashAttention without changing Diffusers global state."""
+    """Configure per-model attention without changing Diffusers global state."""
 
     normalized = normalize_qwen_image_2_1_attention_mode(mode)
     if normalized == "torch":
+        if is_rocm_backend():
+            from .packed_qkv import PackedQwenImage21AttnProcessor
+
+            api = _load_diffusers_attention_api()
+            for module in model.modules():
+                processor = getattr(module, "processor", None)
+                if type(processor) is api.processor_type:
+                    # Use the scoped dispatcher even before optional QKV packing.
+                    replacement = PackedQwenImage21AttnProcessor()
+                    replacement._prepare_qkv = api.prepare_qkv
+                    replacement._parallel_config = processor._parallel_config
+                    module.set_processor(replacement)
         return normalized
     if dtype != torch.bfloat16:
         raise RuntimeError(

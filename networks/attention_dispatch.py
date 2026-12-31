@@ -8,6 +8,7 @@ from dataclasses import dataclass, field, replace
 import torch
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
+from library.runtime import device_backend
 from networks._flash_packing import flash_packing
 
 try:
@@ -50,6 +51,15 @@ if flash_attn is not None:
         _flash_interface = importlib.import_module("flash_attn.flash_attn_interface")
     except ImportError:
         pass
+
+flash_attn_hip_compat_active = False
+if _flash_interface is not None and not flash_attn_v100_provider and device_backend.is_rocm_backend():
+    from networks.flash_attn_hip_compat import wrap_flash_attn_func
+
+    flash_attn_func = wrap_flash_attn_func(_flash_interface)
+    flash_attn_hip_compat_active = (
+        flash_attn_func is not _flash_interface.flash_attn_func
+    )
 
 _flash_attn_forward = getattr(_flash_interface, "_flash_attn_forward", None)
 _wrapped_flash_attn_forward = getattr(
@@ -98,7 +108,8 @@ def resolve_sm75_sdpa_mode(attn_mode: str, device: torch.device | None = None) -
         return attn_mode
     try:
         if (
-            torch.cuda.is_available()
+            not device_backend.is_rocm_backend()
+            and torch.cuda.is_available()
             and torch.cuda.get_device_capability(device) == (7, 5)
             and hasattr(SDPBackend, "EFFICIENT_ATTENTION")
             and torch.backends.cuda.mem_efficient_sdp_enabled()
@@ -112,9 +123,13 @@ def resolve_sm75_sdpa_mode(attn_mode: str, device: torch.device | None = None) -
 
 def sdpa_backend_context(attn_mode: str | None):
     """Scope an explicitly requested PyTorch SDPA backend to one call."""
+    if attn_mode == "mem_efficient" and not hasattr(SDPBackend, "EFFICIENT_ATTENTION"):
+        raise RuntimeError("attn_mode='mem_efficient' requires SDPBackend.EFFICIENT_ATTENTION")
+    if attn_mode in ("torch", "sdpa", "mem_efficient") and device_backend.is_rocm_backend():
+        # DTK may advertise Flash/cuDNN without compiled kernels. Exclude both
+        # per call and keep MATH available when efficient SDPA cannot run.
+        return sdpa_kernel([SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH])
     if attn_mode == "mem_efficient":
-        if not hasattr(SDPBackend, "EFFICIENT_ATTENTION"):
-            raise RuntimeError("attn_mode='mem_efficient' requires SDPBackend.EFFICIENT_ATTENTION")
         return sdpa_kernel(SDPBackend.EFFICIENT_ATTENTION)
     return nullcontext()
 
@@ -131,6 +146,7 @@ def flash_attn_device_supported(
     """
     if not torch.cuda.is_available():
         return False
+    is_hip = device_backend.is_rocm_backend()
     try:
         if device is not None:
             dev = torch.device(device) if not isinstance(device, torch.device) else device
@@ -142,7 +158,9 @@ def flash_attn_device_supported(
     except (RuntimeError, AssertionError, ValueError):
         return False
     if flash_attn_v100_provider:
-        return (major, minor) == (7, 0)
+        return (not is_hip) and (major, minor) == (7, 0)
+    if is_hip:
+        return True
     return major >= 8
 
 
@@ -662,6 +680,8 @@ def _mem_efficient_sdpa(q, k, v, mask, drop_rate, scale):
             )
     except RuntimeError as exc:
         # Preserve the original type (including OutOfMemoryError) and traceback.
+        if device_backend.is_rocm_backend():
+            raise
         exc.add_note(
             "attn_mode='mem_efficient' requires EFFICIENT_ATTENTION "
             f"(device={q.device}, dtype={q.dtype}, head_dim={q.shape[-1]}, "
@@ -805,14 +825,15 @@ def dispatch_attention(  # guard-ok: keep existing backend layout handling toget
     scale = attn_params.softmax_scale  # None = default 1/sqrt(head_dim)
 
     if attn_params.attn_mode == "torch":
-        x = torch.nn.functional.scaled_dot_product_attention(
-            q,
-            k,
-            v,
-            attn_mask=attn_params.attention_mask,
-            dropout_p=drop_rate,
-            scale=scale,
-        )
+        with sdpa_backend_context(attn_params.attn_mode):
+            x = torch.nn.functional.scaled_dot_product_attention(
+                q,
+                k,
+                v,
+                attn_mask=attn_params.attention_mask,
+                dropout_p=drop_rate,
+                scale=scale,
+            )
         del q, k, v
 
     elif attn_params.attn_mode == "mem_efficient":

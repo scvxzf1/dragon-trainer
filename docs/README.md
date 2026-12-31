@@ -48,6 +48,7 @@
 | [optimizations/](optimizations/README.md) | 编译、算子、显存与训练剖析专项说明 |
 | [proposal/](proposal/README.md) | 尚未落地或半活跃的设计提案与冻结验收契约 |
 | [agents/](agents/README.md) | 团队成员、Bot 身份、职责边界和协作方式 |
+| [hygon_bw/](hygon_bw/README.md) | 海光 BW（`gfx936` / DTK 26.04）适配开发、环境锁定、踩坑与真卡验收文档库 |
 
 每个分区的 `README.md` 负责列出该分区全部文档；本页只链接分区入口与仓库级参考。
 

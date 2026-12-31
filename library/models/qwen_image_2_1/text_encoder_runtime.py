@@ -19,6 +19,7 @@ from threading import Lock
 import torch
 
 from .cache_policy import resolve_cache_policy
+from .preview_memory import empty_qwen_cache, qwen_sdpa_context
 
 logger = logging.getLogger(__name__)
 _MEM_INFO_WARNING_LOCK = Lock()
@@ -195,7 +196,8 @@ def loaded_text_encoder_for_cache(
             f"core_parameters_gib={_parameter_bytes(core) / 1024**3:.2f}",
             flush=True,
         )
-        yield model
+        with qwen_sdpa_context(execution_device):
+            yield model
     except BaseException as error:
         stage_error = error
         raise
@@ -208,7 +210,7 @@ def loaded_text_encoder_for_cache(
             cleanup_errors.append(error)
         if execution_device.type == "cuda":
             try:
-                torch.cuda.empty_cache()
+                empty_qwen_cache(execution_device)
             except BaseException as error:
                 cleanup_errors.append(error)
         if cleanup_errors:

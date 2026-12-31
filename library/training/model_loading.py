@@ -593,25 +593,27 @@ def _load_anima_dit(trainer, args, weight_dtype, accelerator, text_encoders):
             )
         flash_doc, doc_reports_v100 = flash_attn_v100_doc(flash_attn)
         is_v100_fork = flash_attn_v100_provider or doc_reports_v100
+        from library.runtime.device_backend import format_device_tag, is_rocm_backend
+
+        is_hip = is_rocm_backend()
         try:
             major, minor = torch.cuda.get_device_capability(accelerator.device)
         except Exception as exc:
             raise RuntimeError(
-                "Unable to determine CUDA compute capability while configuring "
+                "Unable to determine GPU compute capability while configuring "
                 "attn_mode='flash'; refusing to skip the Volta/V100 safety check."
             ) from exc
         logger.info(
-            "Using Flash Attention 2 (flash_attn %s), gpu_sm=%s.%s, "
+            "Using Flash Attention 2 (flash_attn %s), gpu=%s, "
             "v100_fork=%s, v100_flash_stability=%s, debug_finite_checks=%s%s",
             getattr(flash_attn, "__version__", "unknown"),
-            major,
-            minor,
+            format_device_tag(accelerator.device, is_hip=is_hip, capability=(major, minor)),
             is_v100_fork,
             v100_flash_stability,
             debug_finite_checks,
             f", doc={flash_doc}" if flash_doc else "",
         )
-        if major == 7 and minor == 0 and is_v100_fork:
+        if (not is_hip) and major == 7 and minor == 0 and is_v100_fork:
             if loading_dtype != torch.float16:
                 raise RuntimeError(
                     "flash-attention-v100 only supports FP16 inputs; use "

@@ -12,11 +12,10 @@ from library.inference.family_runtime import validate_family_inference_options
 from library.models.moss_image.sampling import generate_moss_image
 from library.models.moss_image.strategy import MossImageTextEncodingStrategy, MossImageTokenizeStrategy
 from library.models.moss_image.text_encoder_runtime import load_moss_text_encoder
-from library.models.moss_image.training_preview import decode_moss_latent
-from library.models.moss_image.triton_ops import configure_moss_triton_fusion
+from library.models.moss_image.training_preview import decode_moss_latent, validate_moss_sampling_backend
 from library.models.moss_image.weights import load_moss_transformer, load_moss_vae
-from library.ops.fusion_config import pack_fusion_enabled
 from library.runtime.device import clean_memory_on_device
+from networks.attention_dispatch import sdpa_backend_context
 
 
 def _validate_moss_flash_precision(args, dtype=None):
@@ -29,14 +28,19 @@ def _validate_moss_flash_precision(args, dtype=None):
 
 def _load_moss_dit(args, dtype, device):
     _validate_moss_flash_precision(args, dtype)
-    configure_moss_triton_fusion(getattr(args, "moss_triton_fusion", "off"))
-    dit = load_moss_transformer(args.dit, dtype=dtype, device=device)
-    dit.set_attn_mode(getattr(args, "attn_mode", "torch"))
+    from library.models.moss_image.triton_ops import configure_moss_triton_fusion
+    from library.ops.fusion_config import log_dit_triton_fusion_summary, pack_fusion_enabled
     from library.quantization.qtip_inference import log_qtip_inference_summary
 
-    log_qtip_inference_summary(dit, family="moss_image")
-    from library.ops.fusion_config import log_dit_triton_fusion_summary
+    configure_moss_triton_fusion(getattr(args, "moss_triton_fusion", "off"))
+    validate_moss_sampling_backend(device)
+    dit = load_moss_transformer(args.dit, dtype=dtype, device=device)
+    # Fresh MOSS blocks already use the shared torch SDPA dispatcher.
+    attn_mode = getattr(args, "attn_mode", "torch")
+    if attn_mode != "torch":
+        dit.set_attn_mode(attn_mode)
 
+    log_qtip_inference_summary(dit, family="moss_image")
     log_dit_triton_fusion_summary("moss_image")
     if pack_fusion_enabled() and not getattr(dit, "_qtip_family", None):
         dit.requires_grad_(False)
@@ -142,11 +146,9 @@ class MossImageInferenceRunner:
             args.text_encoder,
             int(getattr(args, "max_token_length", None) or 4096),
         )
-        values = MossImageTextEncodingStrategy().encode_tokens(
-            tokenizer,
-            [encoder],
-            tokenizer.tokenize(prompt),
-        )
+        tokens = tokenizer.tokenize(prompt)
+        with sdpa_backend_context("torch"):
+            values = MossImageTextEncodingStrategy().encode_tokens(tokenizer, [encoder], tokens)
         return (
             values[0].to(device=device, dtype=dtype),
             values[1].to(device=device),
@@ -224,7 +226,7 @@ class MossImageInferenceRunner:
     def decode_batch_item(self, vae, args, latent, gen_settings):
         save_pil_image(
             args,
-            decode_moss_latent(vae, latent.to(device=gen_settings.device)),
+            decode_moss_latent(vae, latent),
             seed=int(args.seed),
             png_info_factory=_build_png_info,
             prefix="moss_image",

@@ -8,8 +8,8 @@ logger = logging.getLogger(__name__)
 
 # v2 adds the token cap to the cache identity: MOSS stores real-length states,
 # so a cache built at one max_token_length must not be read by another. v1
-# caches carry no cap and stay readable (legacy tolerance); they are simply not
-# proof of the cap they were built with, so rebuild for a v2 stamp.
+# caches carry no cap. Retain legacy reads only for the default length outside
+# explicit BF16, where the v2 stamp is required even for short captions.
 MOSS_TEXT_CACHE_SCHEMA = "moss_image_te_v2"
 MOSS_LEGACY_TEXT_CACHE_SCHEMAS = ("moss_image_te_v1",)
 MOSS_TEXT_TOKEN_CAP_KEY = "max_text_tokens"
@@ -79,6 +79,8 @@ def resolve_text_token_cap(value) -> int:
     """Token cap that participates in the MOSS text cache identity."""
     if value is None or value == "":
         value = MOSS_MAX_LENGTH
+    if isinstance(value, bool) or not isinstance(value, (int, str)):
+        raise ValueError(f"MOSS max_token_length must be an integer, got {value!r}")
     try:
         cap = int(value)
     except (TypeError, ValueError) as exc:
@@ -103,19 +105,28 @@ def text_cache_metadata(quantization: str,
 
 def _expected_metadata(metadata, quantization: str, max_text_tokens) -> dict[str, str]:
     schema = (metadata or {}).get("cache_schema")
-    if schema in MOSS_LEGACY_TEXT_CACHE_SCHEMAS:
-        legacy = text_cache_metadata(quantization)
-        legacy.pop(MOSS_TEXT_TOKEN_CAP_KEY)
-        legacy["cache_schema"] = schema
-        return legacy
-    return text_cache_metadata(quantization, max_text_tokens)
+    expected = text_cache_metadata(quantization, max_text_tokens)
+    if (schema in MOSS_LEGACY_TEXT_CACHE_SCHEMAS and quantization != "bf16"
+            and expected[MOSS_TEXT_TOKEN_CAP_KEY] == str(MOSS_MAX_LENGTH)):
+        expected["cache_schema"] = schema
+        if MOSS_TEXT_TOKEN_CAP_KEY not in metadata:
+            expected.pop(MOSS_TEXT_TOKEN_CAP_KEY)
+    return expected
 
 
 def validate_cache_metadata(metadata, quantization: str, path: str,
                             max_text_tokens=MOSS_MAX_LENGTH) -> None:
-    for key, expected in _expected_metadata(metadata, quantization, max_text_tokens).items():
+    required = _expected_metadata(metadata, quantization, max_text_tokens)
+    if "max_token_length" in (metadata or {}):
+        required["max_token_length"] = str(resolve_text_token_cap(max_text_tokens))
+    for key, expected in required.items():
         if (metadata or {}).get(key) != expected:
             raise ValueError(f"Incompatible MOSS text cache {path}: {key} must be {expected!r}")
+    # Generic paths are allowed, but a named sidecar must agree with its stamp.
+    name = Path(path).name
+    for mode in MOSS_CACHE_QUANTIZATIONS:
+        if name.endswith(f"_moss_image_te_{mode}.safetensors") and mode != quantization:
+            raise ValueError(f"Incompatible MOSS text cache {path}: filename quantization must be {quantization!r}")
 
 
 def resolve_text_encoder_path(path: str) -> str:

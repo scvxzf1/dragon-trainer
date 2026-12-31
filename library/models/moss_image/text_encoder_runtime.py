@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import gc
 import logging
 from pathlib import Path
 from types import SimpleNamespace
@@ -12,15 +11,50 @@ import torch
 from library.models.component_loader_utils import (
     is_quant_aux_key,
     is_prequantized_hf_dir,
+    is_quantized_hf_model,
     load_state_dict_from_path,
     place_loaded_module,
     read_hf_config,
+    read_hf_quantization_config,
     validate_loaded_state_dict,
 )
+from library.runtime import device_backend
+from library.runtime.device import clean_memory_on_device
 from .cache_policy import COMFY_W4A8, effective_quantization, resolve_text_encoder_path
-from library.models.component_loader_utils import is_quantized_hf_model
 
 logger = logging.getLogger(__name__)
+
+
+def _uses_bitsandbytes(config: dict) -> bool:
+    method = str(config.get("quant_method", "")).lower()
+    return (
+        method in {"bitsandbytes", "bnb", "nf4", "fp4"}
+        or any(config.get(key) for key in ("load_in_4bit", "load_in_8bit", "_load_in_4bit", "_load_in_8bit"))
+        or any(key.startswith("bnb_") for key in config)
+    )
+
+
+def _require_bitsandbytes(device: torch.device, *, requested: str = "nf4"):
+    if device_backend.is_rocm_backend():
+        raise RuntimeError(
+            f"MOSS TE moss_te_quantization={requested}: NF4/bitsandbytes requires CUDA "
+            "and is unsupported on HIP/ROCm/DTK. "
+            "Use an unquantized text encoder with --moss_te_quantization bf16."
+        )
+    if device.type != "cuda":
+        raise RuntimeError("MOSS NF4 text encoding requires CUDA placement; use quantization='bf16' explicitly for CPU")
+    if not device_backend.device_supports_native_bf16(device):
+        raise RuntimeError("MOSS NF4 requires a CUDA device supporting native BF16 compute")
+    try:
+        import bitsandbytes  # noqa: F401
+        import accelerate  # noqa: F401
+        from transformers import BitsAndBytesConfig
+    except (ImportError, OSError, RuntimeError) as exc:
+        raise RuntimeError(
+            "MOSS NF4 requires working bitsandbytes and accelerate. "
+            "No precision fallback is applied. Use --moss_te_quantization bf16 with unquantized weights."
+        ) from exc
+    return BitsAndBytesConfig
 
 
 class MossTextEncoderRuntime(torch.nn.Module):
@@ -70,8 +104,12 @@ class MossTextEncoderRuntime(torch.nn.Module):
         return super().requires_grad_(False)
 
     def release(self) -> None:
+        if self._encoder is None:
+            return
+        device = self.device
         self._encoder = None
-        gc.collect()
+        # None still runs GC, without touching the accelerator allocator.
+        clean_memory_on_device(device if device.type == "cuda" and torch.cuda.is_available() else None)
 
     def to(self, *args, **kwargs):
         device, dtype, non_blocking, _memory_format = torch._C._nn._parse_to(*args, **kwargs)
@@ -179,16 +217,38 @@ class MossTextEncoderRuntime(torch.nn.Module):
             logger.info("Loading ComfyUI Qwen3.5 9B W4A8 text tower from %s", self.path)
             self._encoder = load_comfy_w4a8(self.path, self.device)
             return self._encoder
-        if Path(self.path).is_file():
+        path = Path(self.path)
+        single_file = path.is_file()
+        quant_config = read_hf_quantization_config(path.parent if single_file else path, strict=True) or {}
+        native_bnb = _uses_bitsandbytes(quant_config)
+        backend = device_backend.get_device_backend(self.device)
+        context = f"MOSS TE moss_te_quantization={self.quantization} backend={backend} device={self.device}"
+        if native_bnb and (self.quantization == "bf16" or single_file):
+            raise RuntimeError(
+                f"{context}: incompatible bitsandbytes checkpoint. "
+                "Use unquantized weights with --moss_te_quantization bf16."
+            )
+        if single_file and self.quantization == "nf4":
+            raise RuntimeError(
+                f"{context}: online NF4 requires a Transformers directory. "
+                "Use --moss_te_quantization bf16 for an unquantized single file."
+            )
+        online_nf4 = self.quantization == "nf4" and not quant_config
+        if online_nf4 or native_bnb:
+            BitsAndBytesConfig = _require_bitsandbytes(self.device, requested=self.quantization)
+        if quant_config:
+            logger.info("%s: using native quantization_config (%s) from %s",
+                        context, quant_config.get("quant_method", "unknown"), self.path)
+        elif online_nf4:
+            logger.info("%s: loading NF4 via bitsandbytes with BF16 compute", context)
+        else:
+            # Keep the established 'auto' cache identity separate from explicit BF16.
+            logger.info("%s: loading BF16 without bitsandbytes", context)
+        if single_file:
             return self._load_single_file()
-        prequantized = is_prequantized_hf_dir(self.path)
-        if self.quantization == "nf4" and not prequantized and self.device.type != "cuda":
-            raise RuntimeError("MOSS NF4 text encoding requires CUDA placement; use quantization='bf16' explicitly for CPU")
         cfg = read_hf_config(self.path) or {}
         model_cls = self._resolve_model_cls(cfg)
-        if prequantized:
-            if self.quantization == "nf4":
-                logger.info("Detected prequantized MOSS text encoder at %s; using native quantization_config instead of online NF4", self.path)
+        if quant_config:
             kwargs = {"local_files_only": True, "dtype": "auto"}
             if self.device.type == "cuda":
                 kwargs["device_map"] = {"": str(self.device)}
@@ -196,15 +256,7 @@ class MossTextEncoderRuntime(torch.nn.Module):
             model = place_loaded_module(model, device=self.device, dtype=None)
         else:
             kwargs = {"local_files_only": True, "dtype": torch.bfloat16}
-            if self.quantization == "nf4":
-                if not torch.cuda.is_bf16_supported():
-                    raise RuntimeError("MOSS NF4 requires a CUDA device supporting BF16 compute")
-                try:
-                    import bitsandbytes  # noqa: F401
-                    from transformers import BitsAndBytesConfig
-                    import accelerate  # noqa: F401
-                except ImportError as exc:
-                    raise RuntimeError("MOSS NF4 requires bitsandbytes and accelerate; no precision fallback is applied") from exc
+            if online_nf4:
                 kwargs["quantization_config"] = BitsAndBytesConfig(
                     load_in_4bit=True, bnb_4bit_quant_type="nf4",
                     bnb_4bit_compute_dtype=torch.bfloat16, bnb_4bit_use_double_quant=True,
@@ -219,7 +271,13 @@ class MossTextEncoderRuntime(torch.nn.Module):
 
     @torch.no_grad()
     def forward(self, *args, **kwargs):
-        return self._load()(*args, **kwargs)
+        from networks.attention_dispatch import sdpa_backend_context
+
+        # DTK/ROCm reports flash/cudnn SDPA enabled while lacking both kernels;
+        # scope the call so transformers' Qwen3.5 SDPA does not crash loading
+        # flash_attn_2_cuda*.so (no-op nullcontext on NVIDIA CUDA).
+        with sdpa_backend_context("torch"):
+            return self._load()(*args, **kwargs)
 
 
 def load_moss_text_encoder(path, *, dtype, device="cpu", quantization="nf4"):

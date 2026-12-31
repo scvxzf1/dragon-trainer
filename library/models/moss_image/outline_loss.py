@@ -125,15 +125,17 @@ def damp_outline(error: torch.Tensor, weight, *, dirs=None) -> torch.Tensor:
 
     error = _validate_error(error)
     value = _validate_weight(weight)
-    if dirs is not None:
-        _validate_outline_dirs(dirs)
     if value == 1.0:
+        if dirs is not None:
+            _validate_outline_dirs(dirs)
         return error
 
     basis = _prepare_outline_dirs(error, dirs).to(dtype=torch.float32)
     work = error.float()
-    coefficients = torch.einsum("bchw,cd->bdhw", work, basis)
-    projection = torch.einsum("bdhw,cd->bchw", coefficients, basis)
+    # Autocast can downcast einsum even with two explicit FP32 operands.
+    with torch.autocast(device_type=work.device.type, enabled=False):
+        coefficients = torch.einsum("bchw,cd->bdhw", work, basis)
+        projection = torch.einsum("bdhw,cd->bchw", coefficients, basis)
     damped = work - (1.0 - math.sqrt(value)) * projection
     return damped.to(dtype=error.dtype)
 
@@ -164,10 +166,10 @@ def outline_weighted_mse(
     if not pred.is_floating_point() or not target.is_floating_point():
         raise TypeError("pred and target must use floating-point dtypes.")
     error = _validate_error(pred.float() - target.float())
-    if dirs is not None:
-        _validate_outline_dirs(dirs)
     plain_mse = error.square().mean()
     if value == 1.0:
+        if dirs is not None:
+            _validate_outline_dirs(dirs)
         return (plain_mse, plain_mse) if return_plain_mse else plain_mse
 
     weighted_mse = damp_outline(error, value, dirs=dirs).square().mean()

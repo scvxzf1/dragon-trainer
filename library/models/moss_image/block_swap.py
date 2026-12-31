@@ -7,6 +7,8 @@ import torch
 from library.runtime.block_swap_controller import ExplicitBlockSwapMixin
 from library.runtime.offloading import ModelOffloader
 
+from .activation_offload import _check_hip_offload_support
+
 
 class MOSSBlockSwapMixin(ExplicitBlockSwapMixin):
     _block_swap_container_attr = "layers"
@@ -23,6 +25,7 @@ def enable_moss_block_swap(model, blocks_to_swap: int, device, **kwargs):
         raise ValueError(f"MOSS blocks_to_swap must be 0..{len(model.layers) - 2}")
     if blocks_to_swap == 0:
         return None
+    _check_hip_offload_support(device)
     return model._init_explicit_block_swap(
         blocks_to_swap,
         device,

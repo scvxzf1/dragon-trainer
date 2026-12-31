@@ -70,6 +70,20 @@ def check_moss_training_contract(out, config, *, energy_eq_enabled=False):  # gu
             except ValueError:
                 pass
         reject(key, value not in accepted, f"requires {key} in {sorted(accepted)}; got {value!r}.")
+        if key == "moss_te_quantization" and value == "nf4":
+            from library.runtime.device_backend import is_rocm_backend
+
+            if is_rocm_backend():
+                # A native Comfy W4A8 file overrides the CLI's NF4 default.
+                from library.models.moss_image.cache_policy import effective_quantization
+
+                try:
+                    effective = effective_quantization(_get(config, "qwen3"), value)
+                except (OSError, ValueError) as exc:
+                    reject(key, True, f"cannot determine text encoder quantization: {exc}")
+                else:
+                    reject(key, effective == "nf4",
+                           "NF4 text encoding requires bitsandbytes. Set moss_te_quantization=bf16 on ROCm/HIP.")
         if key == "block_swap_transfer_dtype" and value == "int8":
             warning = (
                 "MOSS-Image int8 block-swap transfer is experimental: observed "

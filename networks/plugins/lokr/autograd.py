@@ -111,6 +111,12 @@ def _projection_chunk_rows(in_dim: int, out_dim: int, chunk_bytes=None) -> int:
 def _device_supports_lokr_triton(device: torch.device) -> bool:
     if device.type != "cuda":
         return False
+    # The LoKr Triton backward kernel relies on NVIDIA TF32 bitmask semantics
+    # and 32-wide warp assumptions; fall back cleanly on ROCm/HIP/DTK.
+    from library.runtime.device_backend import is_rocm_backend
+
+    if is_rocm_backend():
+        return False
     try:
         return torch.cuda.get_device_capability(device) >= _MIN_TRITON_CC
     except Exception:

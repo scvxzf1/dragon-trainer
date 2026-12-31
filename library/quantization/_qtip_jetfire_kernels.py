@@ -9,10 +9,8 @@ Inputs and their FP32 transforms are expected to be finite.
 import torch
 import triton
 import triton.language as tl
-from triton.language.extra.cuda import libdevice
-
 from ._hybrid_spec import ceil_div
-from ._jetfire_triton_kernels import _scale_tiles
+from ._jetfire_triton_kernels import _div_rn, _rint, _scale_tiles
 from ._qtip_triton_kernels import _trellis_states, _wht64_butterfly
 from .jetfire_block_int8 import _K128
 from .jetfire_triton import PackedBlockInt8Matrix, _check_float, _scale_dtype, _STOCHASTIC_SEEDS, _UINT64_MASK
@@ -57,7 +55,7 @@ def _quantize_and_store(
         rounded = _sr_round(scaled, noise)
     else:
         # Deterministic torch.round is ties-to-even, including negative halves.
-        rounded = libdevice.rint(scaled)
+        rounded = _rint(scaled)
     codes = tl.minimum(tl.maximum(rounded, -127.0), 127.0).to(tl.int8)
     # Every CTA owns complete output tiles, including all zero-padded rows.
     tl.store(Q + rows[:, None] * OUT_K + cols[None, :], codes.reshape((32, BLOCK_K)))
@@ -76,7 +74,7 @@ def _codewords_1mad_rn(states):
         (hashed & 255).to(tl.int32) + ((hashed >> 8) & 255).to(tl.int32)
         + ((hashed >> 16) & 255).to(tl.int32) + (hashed >> 24).to(tl.int32)
     )
-    return tl.div_rn((total - 510).to(tl.float32), 147.800537109375)
+    return _div_rn((total - 510).to(tl.float32), 147.800537109375)
 
 
 @triton.jit

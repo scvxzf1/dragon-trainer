@@ -16,6 +16,8 @@ BACKWARD_OP = "qwen_nf4_diagnostic::native_silu_backward"
 
 @torch.library.custom_op(FORWARD_OP, mutates_args=())
 def native_silu_forward(input: torch.Tensor) -> torch.Tensor:
+    # Keep SiLU opaque on HIP as well. ATen owns wave size and rounding,
+    # and SiLU preserves the input dtype even under BF16 autocast.
     return torch.ops.aten.silu.default(input)
 
 
