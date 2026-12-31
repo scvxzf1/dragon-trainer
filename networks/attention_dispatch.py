@@ -4,9 +4,9 @@ import importlib
 import warnings
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
+
 import torch
 from torch.nn.attention import SDPBackend, sdpa_kernel
-from typing import Optional, Union
 
 from networks._flash_packing import flash_packing
 
@@ -65,7 +65,7 @@ flash_attn_4_func = None
 flash_attn_4_varlen_func = None
 
 try:
-    from sageattention import sageattn_varlen, sageattn
+    from sageattention import sageattn, sageattn_varlen
 except ImportError:
     sageattn_varlen = None
     sageattn = None
@@ -76,10 +76,8 @@ except ImportError:
     xops = None
 
 try:
-    from torch.nn.attention.flex_attention import (
-        flex_attention as _flex_attention,
-        create_block_mask,
-    )
+    from torch.nn.attention.flex_attention import create_block_mask
+    from torch.nn.attention.flex_attention import flex_attention as _flex_attention
 
     # Do NOT pre-compile flex_attention here. When blocks are individually
     # compiled (compile_blocks / native-flatten mode), the outer torch.compile
@@ -94,9 +92,29 @@ except ImportError:
     create_block_mask = None
 
 
-def sdpa_backend_context(attn_mode: Optional[str]):
+def resolve_sm75_sdpa_mode(attn_mode: str, device: torch.device | None = None) -> str:
+    """Opt-in hint for Turing. Only SDPA can check the actual QKV and mask."""
+    if attn_mode not in ("torch", "sdpa") or (device is not None and device.type != "cuda"):
+        return attn_mode
+    try:
+        if (
+            torch.cuda.is_available()
+            and torch.cuda.get_device_capability(device) == (7, 5)
+            and hasattr(SDPBackend, "EFFICIENT_ATTENTION")
+            and torch.backends.cuda.mem_efficient_sdp_enabled()
+        ):
+            return "mem_efficient"
+    except (AssertionError, RuntimeError, ValueError, AttributeError):
+        # Unknown device or a build without this backend. Keep the caller's choice.
+        pass
+    return attn_mode
+
+
+def sdpa_backend_context(attn_mode: str | None):
     """Scope an explicitly requested PyTorch SDPA backend to one call."""
     if attn_mode == "mem_efficient":
+        if not hasattr(SDPBackend, "EFFICIENT_ATTENTION"):
+            raise RuntimeError("attn_mode='mem_efficient' requires SDPBackend.EFFICIENT_ATTENTION")
         return sdpa_kernel(SDPBackend.EFFICIENT_ATTENTION)
     return nullcontext()
 
@@ -523,19 +541,19 @@ def _cast_qkv_for_flash(
 
 @dataclass
 class AttentionParams:
-    attn_mode: Optional[str] = None
-    img_len: Optional[int] = None
-    attention_mask: Optional[torch.Tensor] = None
-    seqlens: Optional[torch.Tensor] = None
-    cu_seqlens: Optional[torch.Tensor] = None
-    max_seqlen: Optional[int] = None
-    softmax_scale: Optional[float] = (
+    attn_mode: str | None = None
+    img_len: int | None = None
+    attention_mask: torch.Tensor | None = None
+    seqlens: torch.Tensor | None = None
+    cu_seqlens: torch.Tensor | None = None
+    max_seqlen: int | None = None
+    softmax_scale: float | None = (
         None  # custom softmax scale (default: 1/sqrt(head_dim))
     )
-    crossattn_block_mask: Optional[object] = (
+    crossattn_block_mask: object | None = (
         None  # pre-computed BlockMask for cross-attention (flex mode only)
     )
-    selfattn_block_mask: Optional[object] = (
+    selfattn_block_mask: object | None = (
         None  # pre-computed BlockMask for self-attention padding (flex mode, static-shape training)
     )
     uniform_seqlens: bool = (
@@ -565,8 +583,8 @@ class AttentionParams:
 
     @staticmethod
     def create_attention_params(
-        attn_mode: Optional[str],
-        softmax_scale: Optional[float] = None,
+        attn_mode: str | None,
+        softmax_scale: float | None = None,
         *,
         v100_flash_stability: str = "off",
         debug_finite_checks: bool = False,
@@ -580,9 +598,9 @@ class AttentionParams:
 
     @staticmethod
     def create_attention_params_from_mask(
-        attn_mode: Optional[str],
-        img_len: Optional[int],
-        attention_mask: Optional[torch.Tensor],
+        attn_mode: str | None,
+        img_len: int | None,
+        attention_mask: torch.Tensor | None,
     ) -> "AttentionParams":
         if attention_mask is None:
             # No attention mask provided: assume all tokens are valid
@@ -631,11 +649,28 @@ class AttentionParams:
             )
 
 
-def dispatch_attention(
-    qkv_or_q: Union[torch.Tensor, list],
-    k: Optional[torch.Tensor] = None,
-    v: Optional[torch.Tensor] = None,
-    attn_params: Optional[AttentionParams] = None,
+def _mem_efficient_sdpa(q, k, v, mask, drop_rate, scale):
+    # Keep the traceable public context local to SDPA. Never retry with MATH.
+    try:
+        with sdpa_backend_context("mem_efficient"):
+            return torch.nn.functional.scaled_dot_product_attention(
+                q, k, v, attn_mask=mask, dropout_p=drop_rate, scale=scale
+            )
+    except RuntimeError as exc:
+        # Preserve the original type (including OutOfMemoryError) and traceback.
+        exc.add_note(
+            "attn_mode='mem_efficient' requires EFFICIENT_ATTENTION "
+            f"(device={q.device}, dtype={q.dtype}, head_dim={q.shape[-1]}, "
+            f"attn_mask={mask is not None}). No MATH fallback."
+        )
+        raise
+
+
+def dispatch_attention(  # guard-ok: keep existing backend layout handling together, SDPA diagnostics live above
+    qkv_or_q: torch.Tensor | list,
+    k: torch.Tensor | None = None,
+    v: torch.Tensor | None = None,
+    attn_params: AttentionParams | None = None,
     drop_rate: float = 0.0,
 ) -> torch.Tensor:
     """
@@ -656,7 +691,6 @@ def dispatch_attention(
     """
     if isinstance(qkv_or_q, list):
         q, k, v = qkv_or_q
-        q: torch.Tensor = q
         qkv_or_q.clear()
         del qkv_or_q
     else:
@@ -674,7 +708,7 @@ def dispatch_attention(
         k = k.transpose(1, 2)
         v = v.transpose(1, 2)
         scale = attn_params.softmax_scale
-        B, H, Q_LEN, D = q.shape
+        B, H, Q_LEN, _ = q.shape
         KV_LEN = k.shape[2]
 
         block_mask = None
@@ -714,23 +748,24 @@ def dispatch_attention(
 
     # If attention mask is provided and all sequence lengths are the same, we can trim the sequence
     seqlen_trimmed = False
-    if attn_params.attention_mask is not None and attn_params.seqlens is not None:
-        if attn_params.uniform_seqlens or torch.all(
-            attn_params.seqlens == attn_params.seqlens[0]
-        ):
-            seqlen = attn_params.seqlens[0].item()
-            q = q[:, :seqlen]
-            k = k[:, :seqlen]
-            v = v[:, :seqlen]
-            max_seqlen = attn_params.max_seqlen
-            attn_params = AttentionParams.create_attention_params(
-                attn_params.attn_mode,
-                softmax_scale=attn_params.softmax_scale,
-                v100_flash_stability=attn_params.v100_flash_stability,
-                debug_finite_checks=attn_params.debug_finite_checks,
-            )  # do not in-place modify
-            attn_params.max_seqlen = max_seqlen  # keep max_seqlen for padding
-            seqlen_trimmed = True
+    if (
+        attn_params.attention_mask is not None
+        and attn_params.seqlens is not None
+        and (attn_params.uniform_seqlens or torch.all(attn_params.seqlens == attn_params.seqlens[0]))
+    ):
+        seqlen = attn_params.seqlens[0].item()
+        q = q[:, :seqlen]
+        k = k[:, :seqlen]
+        v = v[:, :seqlen]
+        max_seqlen = attn_params.max_seqlen
+        attn_params = AttentionParams.create_attention_params(
+            attn_params.attn_mode,
+            softmax_scale=attn_params.softmax_scale,
+            v100_flash_stability=attn_params.v100_flash_stability,
+            debug_finite_checks=attn_params.debug_finite_checks,
+        )  # do not in-place modify
+        attn_params.max_seqlen = max_seqlen  # keep max_seqlen for padding
+        seqlen_trimmed = True
 
     # Determine tensor layout based on attention implementation
     if attn_params.attn_mode in ("torch", "mem_efficient") or (
@@ -764,19 +799,7 @@ def dispatch_attention(
         del q, k, v
 
     elif attn_params.attn_mode == "mem_efficient":
-        # Scope backend forcing to this call. Process-global CUDA backend flags
-        # would also affect the text encoder, VAE, and third-party components.
-        # The public context manager is traceable by torch.compile (covered by
-        # tests/test_mem_efficient_sdpa.py).
-        with sdpa_backend_context(attn_params.attn_mode):
-            x = torch.nn.functional.scaled_dot_product_attention(
-                q,
-                k,
-                v,
-                attn_mask=attn_params.attention_mask,
-                dropout_p=drop_rate,
-                scale=scale,
-            )
+        x = _mem_efficient_sdpa(q, k, v, attn_params.attention_mask, drop_rate, scale)
         del q, k, v
 
     elif attn_params.attn_mode == "xformers":
@@ -909,7 +932,7 @@ def attention_with_lse(
     v: torch.Tensor,
     *,
     attn_mode: str,
-    softmax_scale: Optional[float] = None,
+    softmax_scale: float | None = None,
     drop_rate: float = 0.0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """SDPA that returns ``(out, softmax_lse)``.

@@ -3,22 +3,24 @@
 # daf706d2e1c7a6369c17b6d1658671aee6db1ebe (Apache-2.0).
 """MOSS DiT: official state-dict names and per-sample true-length attention."""
 import torch
-from torch import nn
 from diffusers.configuration_utils import ConfigMixin, register_to_config
-from diffusers.models.modeling_utils import ModelMixin
 from diffusers.models.modeling_outputs import Transformer2DModelOutput
+from diffusers.models.modeling_utils import ModelMixin
+from torch import nn
+
+from .block_swap import MOSSBlockSwapMixin
 from .math import (
-    _RMSNorm,
-    _TextProjection,
     _Block,
-    _RoPE,
     _check_flash,
     _module_dtype,
+    _RMSNorm,
+    _RoPE,
+    _TextProjection,
     _validate_skip_layers,
     run_moss_block_sequence,
     time_sinusoid,
 )
-from .block_swap import MOSSBlockSwapMixin
+
 
 class MOSSImageTransformer(MOSSBlockSwapMixin, ModelMixin, ConfigMixin):
     """MOSSImage DiT with training-compatible state-dict names and SDPA or FlashAttention.
@@ -99,8 +101,8 @@ class MOSSImageTransformer(MOSSBlockSwapMixin, ModelMixin, ConfigMixin):
                 block.retain_attention = True
 
     def set_attn_mode(self, mode: str) -> None:
-        if mode not in ('torch', 'sdpa', 'flash'):
-            raise ValueError('MOSS supports only torch/sdpa/flash attention.')
+        if mode not in ('torch', 'sdpa', 'flash', 'mem_efficient'):
+            raise ValueError('MOSS supports only torch/sdpa/flash/mem_efficient attention.')
         if mode == 'flash':
             _check_flash(self.config.dim // self.config.num_heads)
         self.attn_mode = 'torch' if mode == 'sdpa' else mode

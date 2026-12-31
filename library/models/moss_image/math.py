@@ -122,11 +122,15 @@ def _check_flash(head_dim, tensor=None):
         )
 
 
-def _attention(q, k, v, rope, heads, tables=None, *, use_flash=False):
+def _attention(q, k, v, rope, heads, tables=None, *, use_flash=False, attn_mode='torch'):
     q, k, v = _attention_heads(q, k, v, rope, heads, tables, use_flash=use_flash)
     if use_flash:
         return attention_dispatch.dispatch_attention(
             q.contiguous(), k.contiguous(), v.contiguous(), attention_dispatch.AttentionParams(attn_mode='flash')
+        )
+    if attn_mode == 'mem_efficient':
+        return attention_dispatch.dispatch_attention(
+            q, k, v, attention_dispatch.AttentionParams(attn_mode='mem_efficient')
         )
     return attention_dispatch.dispatch_attention(q, k, v)
 
@@ -144,7 +148,7 @@ def _flash_seqlens(spans, total, device):
     return torch.tensor(offsets, dtype=torch.int32, device=device), longest
 
 
-def _attention_packed(q, k, v, rope, heads, spans, tables=None, *, use_flash=False):
+def _attention_packed(q, k, v, rope, heads, spans, tables=None, *, use_flash=False, attn_mode='torch'):
     # Keep BLHD until dispatch and concatenate its flattened outputs directly.
     # Each sample attends only to its own image and true-length text tokens.
     q, k, v = _attention_heads(q, k, v, rope, heads, tables, use_flash=use_flash)
@@ -158,8 +162,9 @@ def _attention_packed(q, k, v, rope, heads, spans, tables=None, *, use_flash=Fal
             cu, cu, longest, longest, 0.0, softmax_scale=None,
         )
         return out.reshape(1, total, heads * head_dim)
+    params = attention_dispatch.AttentionParams(attn_mode='mem_efficient') if attn_mode == 'mem_efficient' else None
     return torch.cat([
-        attention_dispatch.dispatch_attention(q[:, start:end], k[:, start:end], v[:, start:end])
+        attention_dispatch.dispatch_attention(q[:, start:end], k[:, start:end], v[:, start:end], params)
         for start, end in spans
     ], dim=1)
 
@@ -215,7 +220,7 @@ class _TextBlock(nn.Module):
         q, k, v = self.qkv(self.norm1(x)).chunk(3, -1)
         q = self.q_norm(q.unflatten(-1, (self.heads, -1))).flatten(2)
         k = self.k_norm(k.unflatten(-1, (self.heads, -1))).flatten(2)
-        x = x + self.proj(_attention(q, k, v, rope, self.heads, use_flash=self.attn_mode == 'flash'))
+        x = x + self.proj(_attention(q, k, v, rope, self.heads, use_flash=self.attn_mode == 'flash', attn_mode=self.attn_mode))
         y = self.norm2(x)
         ffn_pair = (self.ffn_up, self.ffn_gate)
         if _has_jetfire_projection(ffn_pair):
@@ -363,7 +368,7 @@ class _Block(nn.Module):
         else:
             y = _modulate(self.norm1, x, scale_a, shift_a, dtype, use_norm, None, None)
         q, k, v = self._qkv(y)
-        attn_out = self.proj['o'](_attention(q, k, v, rope, self.heads, tables, use_flash=self.attn_mode == 'flash'))
+        attn_out = self.proj['o'](_attention(q, k, v, rope, self.heads, tables, use_flash=self.attn_mode == 'flash', attn_mode=self.attn_mode))
         if fused and (getattr(self, "_jetfire_mlp_ok", False) or getattr(self, "_jetfire_down_ok", False)):
             from library.quantization.jetfire_fused_wiring import moss_ffn
             x = _residual(x, attn_out, gate_a, use_norm)
@@ -392,7 +397,7 @@ class _Block(nn.Module):
         else:
             y = _modulate(self.norm1, x, scale_a, shift_a, dtype, use_norm, spans, sample_ids)
         q, k, v = self._qkv(y)
-        attn_out = _attention_packed(q, k, v, rope, self.heads, spans, tables, use_flash=self.attn_mode == 'flash')
+        attn_out = _attention_packed(q, k, v, rope, self.heads, spans, tables, use_flash=self.attn_mode == 'flash', attn_mode=self.attn_mode)
         proj_o = self.proj['o'](attn_out)
         if fused and (getattr(self, "_jetfire_mlp_ok", False) or getattr(self, "_jetfire_down_ok", False)):
             from library.quantization.jetfire_fused_wiring import moss_ffn

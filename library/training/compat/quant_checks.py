@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any
 
 from library.config.normalize import (
     FP8_BASE_RECIPES,
@@ -12,11 +13,10 @@ from library.config.normalize import (
 )
 from library.models.family_registry import ModelFamilySpec
 from library.training.compat.policy import (
-    _CompatBuilder,
     _bool_value,
+    _CompatBuilder,
     _get,
 )
-
 
 # These are loader-owned header formats.  ``supports_mixed_nf4_export`` is a
 # broader capability and also covers the canonical manifest used by Z-Image and
@@ -335,6 +335,13 @@ def _check_jetfire_compat(
     # All selected workers need dense BF16 support. Without a hardware snapshot
     # the worker checks its own resolved accelerator before packing weights.
     capability = min(selected_device_capabilities or (), default=device_capability)
+    if _get(config, "jetfire_fused_nonlinear", False) is True and capability is not None and capability < (8, 0):
+        out.warning(
+            "jetfire_fused_nonlinear_triton", "jetfire_fused_nonlinear",
+            f"Jetfire SM{capability[0]}{capability[1]} has no native CUDA BF16 fused nonlinear kernels (SM80+). "
+            "Runtime automatically uses Triton fused kernels. For maximum stability or a plain INT8 baseline, "
+            "disable --jetfire_fused_nonlinear.",
+        )
     error = jetfire_backward_error(mode, capability)
     if error:
         out.error("jetfire_bf16_backward_requires_sm80", "jetfire_mode", error)
