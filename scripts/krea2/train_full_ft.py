@@ -33,6 +33,7 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from library.datasets.buckets import make_constant_token_bucket_resolutions
+from library.models.krea2_raw.attention_backend import prepare_krea2_attention
 from library.models.krea2_raw.dit import SingleMMDiTConfig, SingleStreamDiT
 from library.models.krea2_raw.family import forward_for_loss
 from library.models.krea2_raw.strategy import Krea2TextEncoderOutputsCachingStrategy, Krea2TextEncodingStrategy
@@ -60,6 +61,8 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--cpu_offload_optimizer", action="store_true",
                    help="Update a CPU copy synchronously. Required for BF16 AdamW on 64 GiB.")
     p.add_argument("--gradient_checkpointing", choices=("full", "every_other", "off"), default="full")
+    p.add_argument("--attn_mode", choices=("auto", "flash", "torch"), default="auto",
+                   help="auto picks torch for --dry_run_cpu and flash on GPU")
     p.add_argument("--lr", type=float, default=5e-6)
     p.add_argument("--weight_decay", type=float, default=0.0)
     p.add_argument("--max_grad_norm", type=float, default=1.0, help="0 disables clipping")
@@ -124,7 +127,13 @@ def _model(args: argparse.Namespace) -> SingleStreamDiT:
     if any(p.is_meta or p.dtype != torch.bfloat16 for p in model.parameters()):
         raise ValueError("Expected materialized BF16 DiT parameters")
     model.train().requires_grad_(True)
-    model.set_attention_mode("torch")
+    attn_mode = ("torch" if args.dry_run_cpu else "flash") if args.attn_mode == "auto" else args.attn_mode
+    prepare_krea2_attention(
+        model,
+        attn_mode,
+        dtype=torch.bfloat16,
+        device="cpu" if args.dry_run_cpu else "cuda",
+    )
     if args.gradient_checkpointing == "full":
         model.enable_gradient_checkpointing()
     else:

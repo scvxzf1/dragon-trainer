@@ -75,11 +75,21 @@ class ZImageInferenceRunner:
         return None
 
     @staticmethod
-    def _load_text_encoder(args):
+    def _resolve_text_encoder_device(args, device):
+        if getattr(args, "text_encoder_cpu", False):
+            return torch.device("cpu")
+        return torch.device(device)
+
+    @staticmethod
+    def _load_text_encoder(args, device="cpu"):
+        text_encoder_device = ZImageInferenceRunner._resolve_text_encoder_device(
+            args,
+            device,
+        )
         return load_z_image_text_encoder(
             args.text_encoder,
             dtype=resolve_text_encoder_dtype(args),
-            device="cpu",
+            device=text_encoder_device,
         )
 
     @staticmethod
@@ -123,7 +133,7 @@ class ZImageInferenceRunner:
         )
 
     def load_batch_text(self, args, gen_settings):
-        return self._load_text_encoder(args)
+        return self._load_text_encoder(args, gen_settings.device)
 
     def encode_batch_condition(self, encoder, args, gen_settings):
         return self._encode_conditions(
@@ -178,7 +188,7 @@ class ZImageInferenceRunner:
             cleanup=clean_memory_on_device,
         )
         cond, uncond = runtime.run_text(
-            lambda: self._load_text_encoder(args),
+            lambda: self._load_text_encoder(args, device),
             lambda encoder: self._encode_conditions(
                 encoder,
                 args,

@@ -30,13 +30,45 @@ def small_cpu_batches():
 def test_cli_help_and_defaults():
     result = subprocess.run([sys.executable, str(Path(ft.__file__).resolve()), "--help"],
                             capture_output=True, text=True, check=True, timeout=45)
-    for option in ("--cpu_offload_optimizer", "--dry_run_cpu", "--max_train_steps", "--resume", "--strict_buckets"):
+    for option in ("--cpu_offload_optimizer", "--dry_run_cpu", "--max_train_steps", "--resume", "--strict_buckets", "--attn_mode"):
         assert option in result.stdout
     args = ft._parser().parse_args([])
     assert args.optimizer == "bf16_adamw_sr"
     assert args.gradient_checkpointing == "full"
+    assert args.attn_mode == "auto"
     assert args.lr == 5e-6
     assert not args.cpu_offload_optimizer and not args.strict_buckets
+
+
+def test_attn_mode_auto_uses_flash_on_gpu_and_torch_on_cpu(monkeypatch, tmp_path):
+    from library.models.krea2_raw import weights as krea_weights
+
+    seen = []
+
+    def fake_prepare(model, mode, *, dtype, device):
+        seen.append((mode, dtype, device))
+        model.set_attention_mode("torch")
+        return mode
+
+    monkeypatch.setattr(ft, "prepare_krea2_attention", fake_prepare)
+    cpu_args = ft._parser().parse_args(["--dry_run_cpu"])
+    ft._model(cpu_args)
+
+    fake_dit = tmp_path / "krea.safetensors"
+    fake_dit.write_bytes(b"")
+    monkeypatch.setattr(ft, "_check_input", lambda _path: None)
+    monkeypatch.setattr(
+        krea_weights,
+        "load_krea2_dit",
+        lambda *_a, **_kw: ft.SingleStreamDiT(ft.TINY_CONFIG).bfloat16(),
+    )
+    gpu_args = ft._parser().parse_args(["--dit", str(fake_dit)])
+    ft._model(gpu_args)
+    assert seen == [("torch", torch.bfloat16, "cpu"), ("flash", torch.bfloat16, "cuda")]
+
+    explicit = ft._parser().parse_args(["--dry_run_cpu", "--attn_mode", "torch"])
+    ft._model(explicit)
+    assert seen[-1] == ("torch", torch.bfloat16, "cpu")
 
 
 @pytest.mark.parametrize("offload", [False, True])

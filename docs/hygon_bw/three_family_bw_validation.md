@@ -52,9 +52,9 @@
 | 模型族 | 配方（`full gckpt`, `grad_accum=2`） | 训练 & `--resume` | 关键校验与冷启 `inference.py`（`stats.json`） | 状态 |
 | :--- | :--- | :--- | :--- | :---: |
 | **`anima`** (2B) | `bf16_adamw_sr`, `lr=5e-6`, `llm_adapter` 冻结 | **`0→5` + `5→10` 通过**（`4.84–5.26 s/step`） | **`llm_adapter_changed=0`**（5 与 10 步均零变动）；`er_sde`/24 步/CFG 4.5：`finite=true`, `clip_hi=0.018%`, **`MAE=67.494, PSNR=10.13 dB, corr=0.3855`** | **全绿 ✅** |
-| **`z_image`** (6.15B) | `muon_adamw`, `lr=1e-5`, `flow_shift=6.0` | **`0→5` + `5→10` 通过** | `changed_count=7`, `zero_delta_names=[]`, `max_abs_delta=0.25`, `header-only` 校验通过；冷启 `inference.py` 因 `inference_runner.py` 默认将 8 GB Qwen3 TE 放 CPU 跑超 300s 超时 | **训练/续训通过**（冷启待改 GPU TE） |
+| **`z_image`** (6.15B) | `muon_adamw`, `lr=1e-5`, `flow_shift=6.0` | **`0→5` + `5→10` 通过** | `changed_count=7`, `zero_delta_names=[]`, `max_abs_delta=0.25`, `header-only` 校验通过；冷启 `inference.py` 因 `library/models/z_image/inference_runner.py` 硬编码 `device="cpu"` 跑 8 GB Qwen3 TE 超 300s（**已在本地修复为默认 GPU、`--text_encoder_cpu` 退回 CPU**，待重测） | **训练/续训通过**（冷启已修，待重测） |
 | **`qwen_image_2_1`** (7.11B) | `muon_adamw`, `lr=2e-6`, **`cfg_dropout=0.0`**<br>*(对照：`bf16_adamw_sr` OOM `58.50+4.34 GiB`)* | **`0→5`（3m51s）+ `5→10` 通过**<br>(`loss 0.342→0.284 / 0.241→0.354`) | **双 CFG 冷启均通过**：<br>`CFG=1.0`：`finite=true`, `clip_hi=0.007%`, **`MAE=2.34, PSNR=31.57 dB, corr=0.9921`**（原生蒸馏保住）；<br>`CFG=3.0`：`finite=true`, `clip_hi=0.148%`, **`MAE=17.045, PSNR=20.31 dB, corr=0.9229`** | **全绿 ✅** |
-| **`krea2_raw`** (12.82B) | 常驻 `bf16_adamw_sr`（`95.52 GiB`）；`--cpu_offload_optimizer`（1024 / 512 桶） | 常驻被预检正确拒绝；1024 桶 `--cpu_offload_optimizer` **OOM（`56.83+4.40 GiB`）**；512 桶缓存 `4/4` 已建并启动 `0→3`，**`07:16` 遇远端容器 `RC: 137` 中断** | 待远端 SSH 恢复后补跑 512 桶 `0→3→5` 与冷启 | **边界已实锤，512 桶待补** |
+| **`krea2_raw`** (12.82B) | 常驻 `bf16_adamw_sr`（`95.52 GiB`）；`--cpu_offload_optimizer`（1024 / 512 桶） | 常驻被预检正确拒绝；1024 桶 `--cpu_offload_optimizer` **OOM（`56.83+4.40 GiB`，试图分配 `3.80 GiB`）**——日志证实 `scripts/krea2/train_full_ft.py` 硬编码 `set_attention_mode("torch")` 回落稠密 SDPA（**已在本地修复为 `--attn_mode auto`：GPU 默认 `flash`**，待重测 1024 与 512 桶）；512 桶已建缓存并启动 `0→3`，`07:16` 遇远端 `RC: 137` 中断 | 待远端 SSH 恢复后优先重测 `flash` 模式下 1024/512 桶 `0→3→5` 与冷启 | **边界与根因已定位，待重测** |
 
 **本阶段修复的真实 Bug（`d063651b`）**：`library/training/full_ft_core/io.py` 原先先将 7B–13B 参数 `.cpu()` 再按 `1M` 分块执行 CPU `torch.isfinite().all().item()`，在 12 核容器上引发 7,000 次 OpenMP 屏障耗时 12+ 分钟。改为在 GPU 上做 post-cast `isfinite`（毫秒级）后再拷回 CPU，`qwen_image_2_1` 导出与续训总耗时压至 `3m51s`。
 
@@ -62,10 +62,10 @@
 
 ## 4. 待续项与安全边界
 
-- **远端 SSH 状态**：`07:16` `task-4304` 收到 `RC: 137` 后，后续 `ssh.zzai.scnet.cn` 返回 `Permission denied`（疑容器重启或口令轮换，已停止重试）。**所有持久日志、`STATUS.json` 与 `eval_infer/*.png` 位于 NFS `/root/private_data/dragon-dtk/runs/`**，恢复 SSH 后可直接轻资产回拉至 `/mnt/ssd/hygon_bw_backups/`（严禁回拉全量 `.safetensors` 或 `*-state/`）。
-- **未完成项**：
-  1. `krea2_raw` 512 桶 `--cpu_offload_optimizer 0→3→5` + 冷启；
-  2. `z_image` GPU-TE 冷启出图验收，及解锁 `flash_varlen`（补 `_wrapped_flash_attn_backward` 垫片后有望去掉 `gckpt=1` 限制）；
+- **远端 SSH 状态**：`07:16` `task-4304` 收到 `RC: 137`，`07:26` 后台 `hygon-bw-sync-assets.service` 亦报 `rc=137` 及连续 `rc=5 Permission denied`（疑容器重启或口令轮换，已停止重试）。**所有持久日志、`STATUS.json` 与 `eval_infer/*.png` 位于 NFS `/root/private_data/dragon-dtk/runs/`**，且已于 `07:17` 前被本地 `systemd` 自动同步至 `/mnt/ssd/hygon_bw_backups/zone_a_runs/`（同时发现自动同步器已误拉回约 `102 GB` 全量 `.safetensors`/`*-state/` 至 `/mnt/ssd` `20G` 与 `/mnt/3t` `81.7G`，导致 `/mnt/ssd` 仅余 `12G`、`/mnt/3t` 仅余 `52G`，须由用户确认清理策略或更新排除规则）。
+- **未完成项（待远端 SSH 恢复）**：
+  1. `krea2_raw` 同步本地 `--attn_mode auto`（`flash`）修复后，重测 `--cpu_offload_optimizer` 下 1024 / 512 桶 `0→3→5` + 冷启；
+  2. `z_image` 同步本地 TE 设备修复后，重测 GPU-TE 冷启出图验收，及评估解锁 `flash_varlen`（补 `_wrapped_flash_attn_backward` 垫片）；
   3. `qwen_image_2_1` RGBA `.png` 原始 Alpha 通道出图验收（避开 `preview_decode.py:27`）；
   4. 三族单步 Kineto `Core%` 归因与可选 P3 `bw_swiglu_quant` 评估；
   5. 千步收敛与双种子画质对比。

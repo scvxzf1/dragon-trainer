@@ -274,6 +274,31 @@ def test_z_image_runner_uses_shared_text_then_dit_stages(monkeypatch):
     ]
 
 
+def test_z_image_inference_text_encoder_device_policy(monkeypatch):
+    from library.models.z_image import inference_runner as z_image_runner
+
+    seen = []
+    monkeypatch.setattr(
+        z_image_runner,
+        "load_z_image_text_encoder",
+        lambda path, *, dtype, device: seen.append((path, dtype, device)) or object(),
+    )
+    gpu = torch.device("cuda:0")
+    args = SimpleNamespace(
+        text_encoder="te",
+        text_encoder_dtype="bf16",
+        runtime_dtype="bf16",
+        text_encoder_cpu=False,
+    )
+    z_image_runner.ZImageInferenceRunner._load_text_encoder(args, gpu)
+    args.text_encoder_cpu = True
+    z_image_runner.ZImageInferenceRunner._load_text_encoder(args, gpu)
+    assert seen == [
+        ("te", torch.bfloat16, gpu),
+        ("te", torch.bfloat16, torch.device("cpu")),
+    ]
+
+
 def test_z_image_runner_uses_shared_vae_stage(monkeypatch, tmp_path):
     from library.models.z_image import inference_runner as z_image_runner
 
