@@ -1,3 +1,7 @@
+// The standalone SM86 experiment includes this TU for its S12 controls.
+#ifndef JETFIRE_CUDA_KERNELS_CU
+#define JETFIRE_CUDA_KERNELS_CU
+
 #include <stdint.h>
 #include <math.h>
 
@@ -188,6 +192,25 @@ __device__ __forceinline__ void apply_lora_epilogue_bf16(
 }
 
 #include "jetfire_sm86_gemm.cuh"
+
+// Only the production TU owns these entries. Audit/codegen include this file
+// from the experiment (or a copy named templates.inc) and emit all seven later.
+#if !defined(__INCLUDE_LEVEL__) || __INCLUDE_LEVEL__ == 0
+// As for SM75 above, leave the five controls uninstantiated.
+#define JF_SM86_BENCH_ONLY(name, ...) name(__VA_ARGS__); template <int> __global__ void name(__VA_ARGS__)
+#define jf_sm86_s12_2stage(...) JF_SM86_BENCH_ONLY(jf_sm86_s12_2stage, __VA_ARGS__)
+#define jf_sm86_s12_g8(...) JF_SM86_BENCH_ONLY(jf_sm86_s12_g8, __VA_ARGS__)
+#define jf_sm86_s12_g16(...) JF_SM86_BENCH_ONLY(jf_sm86_s12_g16, __VA_ARGS__)
+#define jf_sm86_bm64_n128(...) JF_SM86_BENCH_ONLY(jf_sm86_bm64_n128, __VA_ARGS__)
+#define jf_sm86_lora_2stage(...) JF_SM86_BENCH_ONLY(jf_sm86_lora_2stage, __VA_ARGS__)
+#include "jetfire_sm86_tail_exp.cuh"
+#undef jf_sm86_lora_2stage
+#undef jf_sm86_bm64_n128
+#undef jf_sm86_s12_g16
+#undef jf_sm86_s12_g8
+#undef jf_sm86_s12_2stage
+#undef JF_SM86_BENCH_ONLY
+#endif
 
 // ============================================================================
 // 1. 128x128x64 (8 warps, 3 stages, 0-spill, 138 TOPS) Block-INT8 TT GEMM + optional LoRA epilogue
@@ -1971,3 +1994,4 @@ extern "C" __global__ void jf_norm_bwd_params_bf16(
     if (DB != nullptr) atomicAdd(DB + col, db_acc);
 }
 #endif  // SM80+ BF16 kernels
+#endif  // JETFIRE_CUDA_KERNELS_CU

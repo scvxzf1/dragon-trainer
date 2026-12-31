@@ -69,6 +69,47 @@ def is_jetfire_cuda_loaded(device: torch.device | int | None = None) -> bool:
     return profile is not None and profile.cap == torch.cuda.get_device_capability(idx)
 
 
+def get_native_dispatch_stats(device: int = -1) -> dict[str, int] | None:
+    """Read host counters from an already loaded extension, if supported."""
+    try:
+        ext = _EXT_MODULE
+        if ext is None or not hasattr(ext, "jf_dispatch_stats"):
+            return None
+        raw = ext.jf_dispatch_stats(device)
+        if type(raw) is not dict:
+            return None
+        counts = {}
+        for key, value in raw.items():
+            # Never coerce device scalars or other arbitrary objects.
+            if type(key) is not str or type(value) not in (int, float, str):
+                continue
+            try:
+                counts[key] = max(0, int(value))
+            except (ValueError, OverflowError):
+                continue
+        return counts
+    except Exception:
+        logger.debug("Jetfire native dispatch counters unavailable", exc_info=True)
+        return None
+
+
+def _probe_sm_count(idx: int) -> int:
+    """An unknown SM count disables tail hints without affecting the loader."""
+    try:
+        # Capability discovery normally initializes CUDA before the loader lock.
+        # Never start lazy initialization under that lock for an optional hint.
+        if _LOADING and not torch.cuda.is_initialized():
+            return 0
+        props = torch.cuda.get_device_properties(idx)
+        count = getattr(props, "multiProcessorCount", None)
+        if count is None:
+            count = props.multi_processor_count
+        return max(0, int(count))
+    except Exception:
+        logger.debug("Jetfire SM count unavailable for device %s", idx, exc_info=True)
+        return 0
+
+
 def _dispatch_profile(device: torch.device, native_loaded: bool) -> tuple[DeviceProfile, bool]:
     """Snapshot the tensor's device without consulting another device's last error."""
     if not native_loaded and (torch.compiler.is_compiling() or _cuda_ext_disabled() or not _FAILED_DEVICES):
@@ -82,7 +123,7 @@ def _dispatch_profile(device: torch.device, native_loaded: bool) -> tuple[Device
         # A failed capability probe must not turn a loader skip into a GEMM failure.
         return _UNAVAILABLE, False
     if native_loaded:
-        return DeviceProfile(cap, native_loaded=True), False
+        return DeviceProfile(cap, sm_count=_probe_sm_count(idx), native_loaded=True), False
     # Keep compiler output out of dispatch cache keys.
     failed = (idx, cap) in _FAILED_DEVICES
     return DeviceProfile(cap, failed_reason="load_failed" if failed else None), _BREAKER.is_open(idx, cap)
@@ -263,7 +304,7 @@ def _init_cubin(major: int, minor: int) -> Any:
 def _mark_device_loaded(idx: int, cap: Capability) -> None:
     """Update the per-device and legacy views together under the loader lock."""
     _BREAKER.reset(idx, cap)
-    _LOADED_PROFILES[idx] = DeviceProfile(cap, native_loaded=True)
+    _LOADED_PROFILES[idx] = DeviceProfile(cap, sm_count=_probe_sm_count(idx), native_loaded=True)
     _LOADED_CAPS.add(cap)
     if _FAILED_DEVICES.pop((idx, cap), None) is None:
         return

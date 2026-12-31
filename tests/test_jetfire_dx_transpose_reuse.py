@@ -369,7 +369,7 @@ def test_dx_host_syntax():
 
 
 @pytest.mark.skipif(not (_CXX and _NVCC.is_file()), reason="CUDA toolchain missing")
-@pytest.mark.parametrize(("arch", "count"), [("75", 39), ("86", 72)])
+@pytest.mark.parametrize(("arch", "count"), [("75", 39), ("86", 74)])
 def test_dx_ptx_symbols(tmp_path, arch, count):
     ptx = tmp_path / f"sm{arch}.ptx"
     _run(

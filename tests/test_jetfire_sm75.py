@@ -403,7 +403,7 @@ def test_sm75_ptx_allowlist_and_symbols(unit):
     entries = dict(symbols)
     assert len(entries) == len(symbols)
     if unit == "compute_80":
-        assert len(entries) == 72
+        assert len(entries) == 74
         assert not any(name.startswith("jf_sm75_") for name in entries)
         assert "jf_aligned_k128" in entries
     else:

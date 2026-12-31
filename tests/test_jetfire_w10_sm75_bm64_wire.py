@@ -30,7 +30,7 @@ def test_host_manifest_and_bias_abi():
     assert len(audit.PRODUCTION_ENTRIES) == 39
     assert runner.host_manifest("sm75") == sorted(audit.PRODUCTION_ENTRIES)
     sm86 = runner.host_manifest("sm86")
-    assert len(sm86) == len(set(sm86)) == 72
+    assert len(sm86) == len(set(sm86)) == 74
     assert not any(name.startswith("jf_sm75_") for name in sm86)
 
     source = ops._HOST_CPP.read_text(encoding="utf-8")
@@ -137,6 +137,6 @@ def test_sm86_production_cubin(tmp_path):
     ptx = (tmp_path / f"jetfire_kernels_{digest}_compute80.ptx").read_text(encoding="utf-8")
     elf = audit.run_tool(tmp_path, "cuobjdump", "--dump-elf-symbols", cubin)
     expected = runner.host_manifest("sm86")
-    assert len(expected) == 72 and ".target sm_80\n" in ptx
+    assert len(expected) == 74 and ".target sm_80\n" in ptx
     assert sorted(re.findall(r"\.entry\s+(\w+)\s*\(", ptx)) == expected
     assert sorted(re.findall(r"STO_ENTRY\s+(\S+)", elf)) == expected
