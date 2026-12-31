@@ -14,7 +14,9 @@ python tasks.py lora --base_compute blockint8 \
   --jetfire_backward_scale fp32
 ```
 
-CLI、TOML 和 WebUI 接受 `blockint8`、`block_int8`、`jetfire` 与 `w8a8_jetfire`，保存和训练元数据中的规范值为 `w8a8_jetfire`。Linux 上的 `sm80+` 设备优先使用原生 CUDA，首次构建需要 NVCC、ptxas、C++ 编译器和 Ninja。构建或加载失败自动使用 Triton。可在启动前设置 `DRAGON_JETFIRE_DISABLE_CUDA_EXT=1` 选择 Triton。检查 `[jetfire]` 日志里的 `backend` 或 LoRA 文件的 `ss_jetfire_backend` 可确认实际后端。
+CLI、TOML 和 WebUI 接受 `blockint8`、`block_int8`、`jetfire` 与 `w8a8_jetfire`，保存和训练元数据中的规范值为 `w8a8_jetfire`。
+
+Linux 上的 SM75 和 SM80+ 设备优先使用原生 CUDA。首次构建需要 NVCC、ptxas、C++ 编译器和 Ninja。构建或加载失败时自动回退 Triton。可在启动前设置 `DRAGON_JETFIRE_DISABLE_CUDA_EXT=1` 选择 Triton。检查 `[jetfire]` 日志里的 `backend` 或 LoRA 文件的 `ss_jetfire_backend` 可确认实际后端。
 
 沿用各族原有 LoRA 配置和磁盘缓存。Krea-2、Z-Image、Qwen Image 2.1、MOSS-Image 的 Jetfire 路径先在 CPU 装载未量化底模，再逐层打包；不开块交换时，共享训练流程将剩余参数和打包载荷一并迁移至训练设备。需为装载阶段预留足够主机内存。
 
@@ -25,6 +27,26 @@ CLI、TOML 和 WebUI 接受 `blockint8`、`block_int8`、`jetfire` 与 `w8a8_jet
 | `--jetfire_backward_scale` | `fp32` | `e8m0` 可用于双向 INT8 的梯度 scale；前向 scale 按 E8M0 打包 |
 | `--jetfire_stochastic_rounding` | `false` | 仅对 `bidirectional_int8` 反向 `dY` 量化启用 Philox 随机舍入；前向 `X` 和静态 `W` 保持 RTN。TOML 用 `jetfire_stochastic_rounding = true` 启用。 |
 | `--jetfire_fused_nonlinear` | `false` | 在五个模型族的受支持投影前融合非线性与 32×32 INT8 量化。可用 `--no-jetfire_fused_nonlinear` 显式关闭。 |
+| `--jetfire_dx_transpose_cache` | `true` | 原生 CUDA 双向 INT8 反向计算 `dX` 时，复用冻结权重的 INT8 转置，减少分块重复写入。用 `--no-jetfire_dx_transpose_cache` 关闭。 |
+| `--jetfire_dx_transpose_cache_max_mib` | `384` | SM75 与 SM80+ 使用相同的 LRU 缓存上限，单位 MiB。只接受 `0..4096` 的整数，设为 `0` 也会禁用缓存。 |
+
+### 架构适配边界
+
+- **SM75（Turing，Tesla T10）** 上，`precision_policy.py` 将默认 `mixed_precision=bf16` 自动改写为 `fp16`。请使用 `bidirectional_int8`。预检与调度策略均拒绝 `forward_int8_backward_bf16`，预检硬错误码为 `jetfire_bf16_backward_requires_sm80`。生产主核为 Champion `T`（`FnId 8–15`，16 KiB SMEM / 64 KiB L1）。
+- **SM86（Ampere，GA102）** 保留原生 `bf16`，对齐时使用 `S12` 滑窗核。`K128` 仅供显式选层实验。对无 bias、无融合 LoRA 的 E8 / FP32 尺度 `S12`，当 `K>=4096` 且已有完整波时，按 `rem = grids % (2 * sm_count)` 判断末波。若 `0 < rem <= sm_count/2`，仅将末波的每个 128×128 tile 沿 N 拆为两个 128×64 CTA（`2×128×64`）。`jetfire_sm86_tail_exp.cuh` 中的候选核不参与默认分派。
+- **其他 SM80+**，包括 SM80 A100、SM89 RTX 4090 / L40S、SM90+ H100 / Blackwell，尚未专项适配。扩展自动从 `compute_80` PTX 编译目标 `sm_XX` cubin，使用通用 `jf_128_*` / `jf_64_*` 原生核，保留 C++ BF16 LoRA epilogue 和 `dX` 转置缓存。此路径不启用 SM86 的 `S12` 滑窗、K128 专项核或尾波分片。
+- **低于 SM75** 的设备（如 SM70）无法使用 Jetfire 原生 CUDA cubin，自动回退到 Triton 或 ATen。BF16 反向仍要求 SM80 及以上。
+
+Wave 11 的[架构预检](../configuration/model-training-capabilities.md#jetfire-实验组合)对其他 SM80+ 返回 `jetfire_arch_unverified_sm80_plus`，对低于 SM75 的设备返回 `jetfire_arch_unverified_pre_sm75`。两者均为非阻断警告，`strict` 下也不拦截训练。SM75 和 SM86 不触发这两类警告。
+
+SM89 / SM90+ 可在相同模型、形状和训练配置下与原生 FP8 对照。各架构的实测范围见[双架构总报告](../findings/jetfire_dual_arch_sm75_sm86_campaign_20261231.md)。
+
+### SM75 环境变量
+
+以下开关默认开启，设为 `0` 可单独关闭对应优化，设为 `1` 仍须满足分派条件。
+
+- `JETFIRE_SM75_FUSED_LORA=0|1` 控制 `U3` 融合 LoRA，要求右侧权重尺度为 E8M0，`R=1..64`。
+- `JETFIRE_SM75_BM64=0|1` 控制小 M 的 `BM64×128`。仅在 `grid_128 < sm_count && !has_lora && e8_e8 && N%128==0 && K%64==0` 时启用。`grid_128` 是原 128×128 网格的 CTA 数，N、K 按补齐前的逻辑尺寸判断。`BM64×BN64` 在 T10 上未见稳定收益，不参与默认分派。
 
 ### 逐层启用前向 K128、反向 dY K32 实验
 
@@ -66,7 +88,11 @@ Anima 关闭非线性融合可让 DiT 合并残差门控和后续 AdaLN，手动
 
 单独修改 DiT 模式、在受支持的模型族或前反向模式间切换时保留手动选择。重新打开配置时沿用保存值，撤销计算路径修改时恢复原值。CLI 和 TOML 省略该开关时默认关闭。
 
-WebUI 与 CLI 共用[兼容预检](../configuration/model-training-capabilities.md)。Jetfire 编译仍会触发通用 `jetfire_torch_compile` 警告；初次排障可用 `blocks_to_swap=0`、`torch_compile=false` 建立 eager 对照。
+训练主进程在每个 epoch 结束时发送累计遥测快照，链路为 `loop.py` → `ProgressSink` → `/api/training/status` → `/next` 的 `live-monitor` 卡片。C++ custom op 快路径绕过 Python `triton_block_int8_matmul`，因此 `telemetry.dispatch.tier_hits` 仅统计 Python 层调用与回退。计数为零也可能用到了原生核。`dX` 缓存命中情况请查看 `dx_cache`。
+
+选择 `base_compute=w8a8_jetfire` 或其别名时，WebUI 预检会主动探测硬件，按所选 GPU 的计算能力去重，并用中文提示受影响的架构。训练启动时，`bootstrap_helpers.py` 对每个进程实际使用的 CUDA 设备复用同一判定，命中时输出带 `[jetfire]` 前缀的 warning。
+
+启用编译仍会触发通用 `jetfire_torch_compile` 警告。初次排障可用 `blocks_to_swap=0`、`torch_compile=false` 建立 eager 对照。
 
 ## 运行边界
 
@@ -74,10 +100,17 @@ WebUI 与 CLI 共用[兼容预检](../configuration/model-training-capabilities.
 - **块交换**：五族普通训练支持 `--blocks_to_swap` 配合 `--block_swap_transfer_dtype bf16`。打包在 offloader 捕获 CPU master 前完成，换块时原样搬运 INT8 codes、scale bits 和可选 bias，不转成 BF16；反向重取已恢复的载荷。`int8` 传输与 Jetfire 互斥，启用块交换时也拒绝 `fp8_e4m3`。
 - **编译**：常驻冻结的打包权重走可全图捕获的 custom op，块交换 provider 和可训练权重走原 `autograd.Function`。Anima 常驻编译已通过 GA102 短训。Krea-2 / Qwen Image 2.1 已通过单块动态全图捕获。在 SM86 上两族均完成常驻整模 5 步短训，Flash 变长注意力处均记录到图断，详见 [Wave 3 编译与 Z-Image 验收](../findings/jetfire_xfam_compile_zimage_20261225.md)。Z-Image / MOSS-Image 仍禁止编译。未验收 Jetfire 换块与编译同时启用。已编译模型不可再挂载 Jetfire，Anima 40 层允许 Jetfire，训练方法仍受 Plain LoRA 或 T-LoRA + OrthoLoRA 门禁约束。
 - Jetfire 与 DoRA、PP v0 互斥。预量化 mixed-NF4 权重与 `qwen_fused_projections` 均要求 `base_compute=bf16`，不能与 Jetfire 同用。运行期 `nf4` 仍仅限 Krea-2，ConvRot 仍仅限 Anima / Krea-2。
-- 首轮用 BF16 eager、`main_blocks`。`all` 保留 Z-Image 的 `t_embedder.mlp.0` 为稠密 Linear，因为上游前向直接读取其 `.weight.dtype`；仍不适用于 Anima 的 FP32 residual 输出投影等直接消费稠密权重的路径。
+- 首轮建议使用 eager 和 `main_blocks`，SM75 使用 FP16，SM80+ 使用 BF16。`all` 保留 Z-Image 的 `t_embedder.mlp.0` 为稠密 Linear，因为上游前向直接读取其 `.weight.dtype`；仍不适用于 Anima 的 FP32 residual 输出投影等直接消费稠密权重的路径。
 - 打包载荷不进入 LoRA safetensors。回载时仍使用相同的原生 BF16 底模及原有 LoRA 格式；换回 BF16 底模不等于逐位重现 Jetfire 前向。
 
 ## 验证
+
+`python tasks.py jetfire-codegen` 按规格生成内核，`python tasks.py jetfire-accept` 统一执行验收，默认离线。`jetfire_kernel_specs.json` 的 5/5 组均为 `buildable`（0 组 `planned`）。以下命令只生成构建和验收计划，不编译、不探测 GPU。验收试运行默认不写报告。
+
+```bash
+python tasks.py jetfire-codegen --group sm75_small_m --plan-only
+python tasks.py jetfire-accept --dry-run
+```
 
 CPU 单测覆盖 CLI/WebUI 预检、CPU 优先加载、LoRA 挂载、打包范围、dtype 移动和原生 BF16 回载。原生 CUDA 测试见 `tests/test_jetfire_cuda_ext.py`，覆盖扩展加载与回退、混合精度、融合 LoRA、反向和 SM86 的 Down 拆尾。
 
