@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import weakref
 from contextlib import contextmanager, nullcontext
 from functools import cache, partial
 from pathlib import Path
@@ -567,7 +568,9 @@ def _is_fusable_lora16(lora: nn.Module, *, use_timestep_mask: bool = False) -> b
     )
 
 
-def _install_fused_lora16(layer: nn.Linear, lora: nn.Module, base_forward, *, backend: str, lib) -> int:
+def _install_fused_lora16(
+    layer: nn.Linear, lora: nn.Module, base_forward, *, backend: str, lib, record_binding: bool = True,
+) -> int:
     """Bind both entry points to this layer and keep the original adapter for eval."""
     from library.runtime.convrot.free_base import free_linear_weight_storage
 
@@ -606,7 +609,24 @@ def _install_fused_lora16(layer: nn.Linear, lora: nn.Module, base_forward, *, ba
     lora.forward = _bypass
     freed = free_linear_weight_storage(layer)
     layer.weight.untyped_storage().resize_(0)
+    # Only the single-adapter installer has verified the static rank/mask contract.
+    if record_binding:
+        layer._bw_r16_lora_ref = weakref.ref(lora)
+        layer._bw_r16_forward = _fused_forward
     return freed
+
+
+def _is_bw_r16_layer_eligible(layer: nn.Module) -> bool:
+    """Check the live binding without re-reading the device mask checked at pack time."""
+    ref = getattr(layer, "_bw_r16_lora_ref", None)
+    lora = ref() if ref is not None else None
+    return (
+        lora is not None and layer.forward is getattr(layer, "_bw_r16_forward", None)
+        and hasattr(layer, "_bw_i8_weight") and getattr(layer, "_bw_i8_backend", None) == "rocblas"
+        and lora.training and getattr(lora, "enabled", True)
+        and not getattr(lora, "_fused", False) and not getattr(lora, "merged", False)
+        and not getattr(lora, "use_timestep_mask", False)
+    )
 
 
 def _skip_suffixes() -> tuple[str, ...]:
@@ -644,6 +664,11 @@ def apply_bw_rowwise_to_training_model(
         )
     lora_patched = module_replaced = patched_bases = fused_loras = freed_bytes = packed_bytes = 0
     skip_suffixes = _skip_suffixes()
+    record_binding = False
+    if type(unet).__name__ == "Anima" and backend == "rocblas" and scope == "main_blocks":
+        from library.anima.bw_fusion import requested_features
+
+        record_binding = any(requested_features())
     if use_timestep_mask and loras_by_linear and _lora16_fusion_enabled():
         logger.info(
             "T-LoRA dynamic timestep mask disables LoRA16 fusion. "
@@ -663,7 +688,9 @@ def apply_bw_rowwise_to_training_model(
             if len(loras) == 1 and _is_fusable_lora16(  # guard-ok: Once per 1x16 mask at pack time only.
                 loras[0], use_timestep_mask=use_timestep_mask,
             ):
-                freed = _install_fused_lora16(layer, loras[0], forward, backend=backend, lib=lib)
+                freed = _install_fused_lora16(
+                    layer, loras[0], forward, backend=backend, lib=lib, record_binding=record_binding,
+                )
                 fused_loras += 1
             else:
                 freed = install_lora_fn(layer, loras, forward)
