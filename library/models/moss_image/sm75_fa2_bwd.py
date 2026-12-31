@@ -7,6 +7,10 @@ import logging
 import os
 import shutil
 import subprocess
+import tempfile
+import threading
+import time
+from functools import lru_cache
 from pathlib import Path
 
 import torch
@@ -16,76 +20,143 @@ logger = logging.getLogger(__name__)
 _SOURCE = Path(__file__).resolve().parent / "csrc" / "sm75_fa2_bwd.cu"
 _HEAD_DIM = 128
 _CONDA_CUDA128 = Path("/opt/conda-envs/cuda128/bin")
-_LIB_CACHE: dict[str, ctypes.CDLL | None] = {}
+_FLAGS = ("-O3", "-std=c++17", "-arch=sm_75", "-shared", "-Xcompiler", "-fPIC")
+_LIB_CACHE: dict[Path, ctypes.CDLL] = {}
+_BUILD_LOCKS: dict[Path, threading.Lock] = {}
+_RETRY_AFTER: dict[Path, float] = {}
 _LOGGED_DISABLED = False
 
 
 def _find_nvcc_and_ccbin() -> tuple[str, str | None] | None:
     conda_nvcc = _CONDA_CUDA128 / "nvcc"
     conda_gxx = _CONDA_CUDA128 / "x86_64-conda-linux-gnu-g++"
-    if conda_nvcc.is_file() and os.access(conda_nvcc, os.X_OK):
-        return str(conda_nvcc), (str(conda_gxx) if conda_gxx.is_file() else None)
-    nvcc = shutil.which("nvcc")
-    if nvcc:
-        return nvcc, (str(conda_gxx) if conda_gxx.is_file() else None)
-    return None
+    nvcc = shutil.which(str(conda_nvcc)) or shutil.which("nvcc")
+    if not nvcc:
+        return None
+    return os.path.abspath(nvcc), shutil.which(str(conda_gxx))
+
+
+def _stamp(path: Path) -> tuple[int, int]:
+    stat = path.stat()
+    return stat.st_mtime_ns, stat.st_size
+
+
+@lru_cache(maxsize=4)
+def _source_digest(source: Path, stamp: tuple[int, int]) -> str:
+    return hashlib.sha256(source.read_bytes()).hexdigest()
+
+
+@lru_cache(maxsize=4)
+def _nvcc_version(nvcc: str, stamp: tuple[int, int]) -> str:
+    result = subprocess.run([nvcc, "--version"], check=True, capture_output=True, text=True, timeout=10)
+    return result.stdout.strip()
+
+
+def _build_key(nvcc: str, ccbin: str | None) -> str:
+    source = _source_digest(_SOURCE, _stamp(_SOURCE))
+    version = _nvcc_version(nvcc, _stamp(Path(nvcc)))
+    host = (ccbin, _stamp(Path(ccbin))) if ccbin else None
+    return hashlib.sha256(repr((source, nvcc, version, host, _FLAGS)).encode()).hexdigest()[:20]
+
+
+def _compile(nvcc: str, ccbin: str | None, so_path: Path) -> None:
+    so_path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=so_path.parent, prefix=so_path.stem, suffix=".tmp.so", delete=False) as tmp:
+        tmp_so = Path(tmp.name)
+    try:
+        cmd = [nvcc]
+        if ccbin:
+            cmd.append(f"-ccbin={ccbin}")
+        cmd.extend([*_FLAGS, str(_SOURCE), "-o", str(tmp_so)])
+        result = subprocess.run(cmd, check=True, capture_output=True, text=True, timeout=120)
+        if result.stderr:
+            logger.warning("SM75 FA2 bwd nvcc: %s", result.stderr.strip())
+        os.replace(tmp_so, so_path)
+    finally:
+        tmp_so.unlink(missing_ok=True)
+
+
+def _load_lib(so_path: Path) -> ctypes.CDLL:
+    lib = ctypes.CDLL(str(so_path))
+    fn = lib.sm75_fa2_bwd_launch
+    fn.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int64, ctypes.c_void_p,
+    ]
+    fn.restype = ctypes.c_int
+    return lib
 
 
 def _build_or_load_lib() -> ctypes.CDLL | None:
     global _LOGGED_DISABLED
-    if not _SOURCE.is_file():
-        return None
-    digest = hashlib.sha256(_SOURCE.read_bytes()).hexdigest()[:12]
-    if digest in _LIB_CACHE:
-        return _LIB_CACHE[digest]
-    cache_dir = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "dragon_trainer"
-    so_path = cache_dir / f"sm75_fa2_bwd_{digest}.so"
-    if not so_path.is_file():
-        found = _find_nvcc_and_ccbin()
-        if found is None:
-            if not _LOGGED_DISABLED:
-                logger.warning("SM75 FA2 bwd disabled: nvcc not found; falling back to PyTorch SDPA.")
-                _LOGGED_DISABLED = True
-            _LIB_CACHE[digest] = None
-            return None
-        nvcc, ccbin = found
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        tmp_so = cache_dir / f"sm75_fa2_bwd_{digest}.{os.getpid()}.tmp.so"
-        cmd = [nvcc]
-        if ccbin:
-            cmd.append(f"-ccbin={ccbin}")
-        cmd.extend([
-            "-O3", "-std=c++17", "-arch=sm_75",
-            "-shared", "-Xcompiler", "-fPIC",
-            str(_SOURCE), "-o", str(tmp_so),
-        ])
-        try:
-            subprocess.run(cmd, check=True, capture_output=True, text=True, timeout=120)
-            os.replace(tmp_so, so_path)
-        except Exception as exc:
-            tmp_so.unlink(missing_ok=True)
-            if not _LOGGED_DISABLED:
-                logger.warning("SM75 FA2 bwd compile failed (%s); falling back to PyTorch SDPA.", exc)
-                _LOGGED_DISABLED = True
-            _LIB_CACHE[digest] = None
-            return None
-    try:
-        lib = ctypes.CDLL(str(so_path))
-        fn = lib.sm75_fa2_bwd_launch
-        fn.argtypes = [
-            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
-            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
-            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int64, ctypes.c_void_p,
-        ]
-        fn.restype = ctypes.c_int
-    except Exception as exc:
+    found = _find_nvcc_and_ccbin()
+    if found is None:
         if not _LOGGED_DISABLED:
-            logger.warning("SM75 FA2 bwd load failed (%s); falling back to PyTorch SDPA.", exc)
+            logger.warning("SM75 FA2 bwd disabled: nvcc not found; falling back to PyTorch SDPA.")
             _LOGGED_DISABLED = True
-        _LIB_CACHE[digest] = None
         return None
-    _LIB_CACHE[digest] = lib
-    return lib
+    cache_dir = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "dragon_trainer"
+    try:
+        so_path = cache_dir / f"sm75_fa2_bwd_{_build_key(*found)}.so"
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.warning("SM75 FA2 bwd build key failed (%s): %s", exc, getattr(exc, "stderr", ""))
+        return None
+
+    with _BUILD_LOCKS.setdefault(so_path, threading.Lock()):
+        if so_path in _LIB_CACHE:
+            return _LIB_CACHE[so_path]
+        retry = _RETRY_AFTER.get(so_path)
+        if retry is not None and time.monotonic() < retry:
+            return None
+        try:
+            if retry is not None or not so_path.is_file():
+                _compile(*found, so_path)
+            lib = _load_lib(so_path)
+        except (OSError, subprocess.SubprocessError, AttributeError) as exc:
+            # Allow one immediate retry, then bound repeated failures across layers.
+            delay = 0 if retry is None else 30
+            _RETRY_AFTER[so_path] = time.monotonic() + delay
+            logger.warning(
+                "SM75 FA2 bwd build/load failed (%s): %s; using PyTorch SDPA, retry in %ds.",
+                exc, getattr(exc, "stderr", ""), delay,
+            )
+            return None
+        _RETRY_AFTER.pop(so_path, None)
+        _LIB_CACHE[so_path] = lib
+        return lib
+
+
+def _validate_sm75_fa2_bwd_inputs(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    out: torch.Tensor,
+    lse: torch.Tensor,
+    dout: torch.Tensor,
+) -> None:
+    if not q.is_cuda or q.ndim != 4:
+        raise ValueError("SM75 FA2 backward requires CUDA BSHD inputs")
+    batch, seq, heads, dim = q.shape
+    if dim != _HEAD_DIM or batch <= 0 or heads <= 0 or batch * heads > 65535 or not 0 < seq <= 2**31 - 65:
+        raise ValueError(f"Invalid SM75 FA2 backward BSHD shape: {q.shape}")
+    for name, tensor in (("q", q), ("k", k), ("v", v), ("out", out), ("dout", dout)):
+        alignment = 4 if name == "out" else 16
+        if (
+            tensor.shape != q.shape or tensor.device != q.device or tensor.dtype != torch.float16
+            or not tensor.is_contiguous() or tensor.data_ptr() % alignment
+        ):
+            raise ValueError(
+                f"{name} must be contiguous FP16 {tuple(q.shape)} on {q.device}, {alignment}-byte aligned"
+            )
+    if (
+        lse.device != q.device or lse.dtype != torch.float32 or lse.ndim != 3
+        or lse.shape[:2] != (batch, heads) or lse.size(2) < seq or not lse.is_contiguous()
+        or lse.data_ptr() % 4 or batch * heads * lse.size(2) * 4 > 2**63 - 1
+    ):
+        raise ValueError("lse must be contiguous FP32 [B, H, width >= S] on the input device")
+    if torch.cuda.get_device_capability(q.device) != (7, 5):
+        raise ValueError("SM75 FA2 backward requires compute capability 7.5")
 
 
 def can_use_sm75_fa2_bwd(
@@ -99,31 +170,9 @@ def can_use_sm75_fa2_bwd(
     """Return True when inputs match the SM75 FP16 D=128 non-causal BSHD contract."""
     if os.environ.get("DRAGON_SM75_FA2_BWD", "1") == "0":
         return False
-    if not q.is_cuda or q.dtype != torch.float16 or q.ndim != 4:
-        return False
-    if torch.cuda.get_device_capability(q.device) != (7, 5):
-        return False
-    batch, seq, heads, dim = q.shape
-    if dim != _HEAD_DIM or batch <= 0 or heads <= 0 or batch * heads > 65535 or seq <= 0 or seq > (2**31 - 65):
-        return False
-    tensors = (q, k, v, out, dout)
-    if any(
-        t.shape != q.shape
-        or t.device != q.device
-        or t.dtype != torch.float16
-        or not t.is_contiguous()
-        or (t.data_ptr() & 15) != 0
-        for t in tensors
-    ):
-        return False
-    if (
-        lse.device != q.device
-        or lse.dtype != torch.float32
-        or lse.ndim != 3
-        or lse.shape[:2] != (batch, heads)
-        or lse.shape[2] < seq
-        or not lse.is_contiguous()
-    ):
+    try:
+        _validate_sm75_fa2_bwd_inputs(q, k, v, out, lse, dout)
+    except ValueError:
         return False
     return _build_or_load_lib() is not None
 
@@ -137,6 +186,7 @@ def sm75_fa2_bwd(
     lse: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Compute ``(dq, dk, dv)`` in contiguous ``[B, S, H, 128]`` FP16 on SM75."""
+    _validate_sm75_fa2_bwd_inputs(q_bshd, k_bshd, v_bshd, out_bshd, lse, dout_bshd)
     lib = _build_or_load_lib()
     if lib is None:
         raise RuntimeError("SM75 FA2 backward library is unavailable.")
@@ -145,12 +195,14 @@ def sm75_fa2_bwd(
     dq = torch.empty_like(q_bshd)
     dk = torch.empty_like(k_bshd)
     dv = torch.empty_like(v_bshd)
-    stream = torch.cuda.current_stream(q_bshd.device).cuda_stream
-    status = int(lib.sm75_fa2_bwd_launch(
-        q_bshd.data_ptr(), k_bshd.data_ptr(), v_bshd.data_ptr(), out_bshd.data_ptr(), dout_bshd.data_ptr(),
-        lse.data_ptr(), delta.data_ptr(), dq.data_ptr(), dk.data_ptr(), dv.data_ptr(),
-        batch, seq, heads, int(lse.stride(1)), stream,
-    ))
+    # Contiguous singleton heads can have arbitrary stride(1). The kernel flattens B*H.
+    with torch.cuda.device(q_bshd.device):
+        stream = torch.cuda.current_stream(q_bshd.device).cuda_stream
+        status = int(lib.sm75_fa2_bwd_launch(
+            q_bshd.data_ptr(), k_bshd.data_ptr(), v_bshd.data_ptr(), out_bshd.data_ptr(), dout_bshd.data_ptr(),
+            lse.data_ptr(), delta.data_ptr(), dq.data_ptr(), dk.data_ptr(), dv.data_ptr(),
+            batch, seq, heads, int(lse.size(2)), stream,
+        ))
     if status != 0:
         raise RuntimeError(f"sm75_fa2_bwd_launch failed with CUDA error {status}")
     return dq, dk, dv

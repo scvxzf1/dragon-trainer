@@ -218,7 +218,9 @@ def _apply(inputs, weight, coeffs, eps, offset, adjacent, matrix, axes=_BHSD):
     values = inputs.permute(axes).float()
     if weight is not None:
         values = values * torch.rsqrt(values.square().mean(-1, keepdim=True) + eps)
-        values = values * (weight.float() + offset)
+        # Keep the broadcast multiplication and its weight reduction in FP32.
+        scale = weight.float()
+        values = values * (scale + offset if offset else scale)
     mat00, mat01, mat10, mat11 = (table[:, None].float() for table in coeffs)
     rot_dim = mat00.size(-1) * 2
     first, second = _split(values[..., :rot_dim], adjacent)

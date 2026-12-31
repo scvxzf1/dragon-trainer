@@ -9,9 +9,11 @@ O(S^2) forward attention recomputation without retaining Q, K, V or FFN activati
 """
 from __future__ import annotations
 
+import random
 import weakref
 from collections import deque
 from collections.abc import Iterator
+from contextlib import contextmanager, nullcontext
 from types import CellType
 
 import torch
@@ -271,10 +273,55 @@ def _grads(
     return tuple(next(result) if t.requires_grad else None for t in inputs)
 
 
+def _rng_snapshot(device):
+    # LoRA module dropout draws from Python, rank and activation dropout from torch.
+    cuda = torch.cuda.get_rng_state(device) if device.type == "cuda" else None
+    return torch.get_rng_state(), cuda, random.getstate()
+
+
+def _advanced_rng(before, after):
+    """Keep only generators that advanced during this part of the forward."""
+    cpu, cuda, python = before
+    return (
+        None if torch.equal(cpu, after[0]) else cpu,
+        None if cuda is None or torch.equal(cuda, after[1]) else cuda,
+        None if python == after[2] else python,
+    )
+
+
+@contextmanager
+def _replay_segment(device, autocast, rng):
+    cpu, cuda, python = rng
+    fork = nullcontext()
+    if cpu is not None or cuda is not None:
+        fork = torch.random.fork_rng(devices=[device] if cuda is not None else [])
+    enabled, dtype = autocast
+    # A cached cast from the no-grad forward must not detach a trainable weight.
+    with fork, torch.enable_grad(), torch.autocast(device.type, enabled=enabled, dtype=dtype, cache_enabled=False):
+        if cpu is not None:
+            torch.set_rng_state(cpu)
+        if cuda is not None:
+            torch.cuda.set_rng_state(cuda, device)
+        if python is None:
+            yield
+        else:
+            current = random.getstate()
+            try:
+                random.setstate(python)
+                yield
+            finally:
+                random.setstate(current)
+
+
 class _RetainAttentionBlockFn(torch.autograd.Function):
     @staticmethod
     def forward(ctx, block, tables, mode, num_pre, x, rope, modulation, *params):
         use_flash = mode == "flash"
+        ctx.autocast = (
+            (torch.is_autocast_enabled("cuda"), torch.get_autocast_dtype("cuda"))
+            if x.is_cuda else (torch.is_autocast_enabled("cpu"), torch.get_autocast_dtype("cpu"))
+        )
+        before = _rng_snapshot(x.device)
         q, k, v = _pre_attn(block, x, rope, modulation, tables, use_flash=use_flash)
         out_blhd, lse, extra, mode = _attn_fwd_with_lse(q, k, v, mode=mode)
         if out_blhd.dtype != q.dtype or lse.dtype != torch.float32:
@@ -283,7 +330,11 @@ class _RetainAttentionBlockFn(torch.autograd.Function):
                 f"got {out_blhd.dtype} and {lse.dtype}"
             )
         del q, k, v
+        # Recompute in reverse order. Attention itself has dropout=0.
+        after_attn = _rng_snapshot(x.device)
+        ctx.pre_rng = _advanced_rng(before, after_attn)
         y = _post_attn(block, x, out_blhd.flatten(2), modulation)
+        ctx.post_rng = _advanced_rng(after_attn, _rng_snapshot(x.device))
         ctx.block = block
         # Rebuild differentiable tables from the detached RoPE leaf during recomputation.
         ctx.tables = None if rope.requires_grad else tables
@@ -300,59 +351,67 @@ class _RetainAttentionBlockFn(torch.autograd.Function):
     @once_differentiable
     def backward(ctx, grad_output):
         try:
-            x, rope, modulation, out_blhd, lse = ctx.saved_tensors
-            block = ctx.block
-            pre, post = _split_params(block)
-            params = (*pre, *post)
-            if (
-                len(params) != ctx.num_params
-                or len(pre) != ctx.num_pre
-                or tuple(map(id, params)) != ctx.param_ids
-            ):
-                raise RuntimeError(
-                    "MOSS retain_attention trainable parameter mismatch between forward and backward "
-                    f"(count {ctx.num_params} -> {len(params)}, pre {ctx.num_pre} -> {len(pre)}). "
-                    "Keep parameter identities, order and requires_grad unchanged."
-                )
-            need_x, need_rope, need_mod = ctx.needs_input_grad[4:7]
-            x = x.detach().requires_grad_(need_x)
-            rope = rope.detach().requires_grad_(need_rope)
-            modulation = modulation.detach().requires_grad_(need_mod)
-            need_pre = need_x or need_rope or need_mod or bool(pre)
-
-            # Include pre slots here too: a tied parameter can contribute on both sides.
-            attn_flat = out_blhd.detach().flatten(2).requires_grad_(need_pre)
-            with torch.enable_grad():
-                y = _post_attn(block, x, attn_flat, modulation)
-            d_attn_flat, dx, dmod, *pgrads = _grads((y,), (attn_flat, x, modulation, *params), (grad_output,))
-            del y, attn_flat
-
-            drope = None
-            if d_attn_flat is not None:
-                with torch.enable_grad():
-                    qkv = _pre_attn(block, x, rope, modulation, ctx.tables, use_flash=ctx.use_flash)
-                d_qkv = _attn_bwd_with_lse(
-                    d_attn_flat.reshape_as(out_blhd).contiguous(),
-                    *qkv,
-                    out_blhd,
-                    lse,
-                    ctx.extra,
-                    ctx.attn_mode,
-                )
-                # Seed the residual contribution first, as in eager autograd. Adding it
-                # after RMSNorm's two x branches would change BF16 rounding.
-                dx, drope, dmod, *pre_grads = _grads(
-                    (x, modulation, *pre, *qkv),
-                    (x, rope, modulation, *pre),
-                    (dx, dmod, *pgrads[: ctx.num_pre], *d_qkv),
-                )
-                pgrads[: ctx.num_pre] = pre_grads
-            return (None, None, None, None, dx, drope, dmod, *pgrads)
+            # Only the replayed forwards use AMP. Nested autograd.grad must not
+            # downcast the backward matmuls under a caller's ambient autocast.
+            with torch.autocast(grad_output.device.type, enabled=False):
+                return _RetainAttentionBlockFn._backward(ctx, grad_output)
         finally:
-            ctx.block = None
-            ctx.tables = None
-            ctx.extra = None
-            ctx.param_ids = None
+            # Match the engine's saved-tensor lifetime, including repeated
+            # first-order grad/backward calls with retain_graph=True.
+            if not torch._C._autograd._get_current_graph_task_keep_graph():
+                ctx.block = ctx.tables = ctx.extra = ctx.param_ids = None
+                ctx.pre_rng = ctx.post_rng = None
+
+    @staticmethod
+    def _backward(ctx, grad_output):
+        x, rope, modulation, out_blhd, lse = ctx.saved_tensors
+        block = ctx.block
+        pre, post = _split_params(block)
+        params = (*pre, *post)
+        if (
+            len(params) != ctx.num_params
+            or len(pre) != ctx.num_pre
+            or tuple(map(id, params)) != ctx.param_ids
+        ):
+            raise RuntimeError(
+                "MOSS retain_attention trainable parameter mismatch between forward and backward "
+                f"(count {ctx.num_params} -> {len(params)}, pre {ctx.num_pre} -> {len(pre)}). "
+                "Keep parameter identities, order and requires_grad unchanged."
+            )
+        need_x, need_rope, need_mod = ctx.needs_input_grad[4:7]
+        x = x.detach().requires_grad_(need_x)
+        rope = rope.detach().requires_grad_(need_rope)
+        modulation = modulation.detach().requires_grad_(need_mod)
+        need_pre = need_x or need_rope or need_mod or bool(pre)
+
+        # Include pre slots here too: a tied parameter can contribute on both sides.
+        attn_flat = out_blhd.detach().flatten(2).requires_grad_(need_pre)
+        with _replay_segment(x.device, ctx.autocast, ctx.post_rng):
+            y = _post_attn(block, x, attn_flat, modulation)
+        d_attn_flat, dx, dmod, *pgrads = _grads((y,), (attn_flat, x, modulation, *params), (grad_output,))
+        del y, attn_flat
+
+        drope = None
+        if d_attn_flat is not None:
+            with _replay_segment(x.device, ctx.autocast, ctx.pre_rng):
+                qkv = _pre_attn(block, x, rope, modulation, ctx.tables, use_flash=ctx.use_flash)
+            d_qkv = _attn_bwd_with_lse(
+                d_attn_flat.reshape_as(out_blhd).contiguous(),
+                *qkv,
+                out_blhd,
+                lse,
+                ctx.extra,
+                ctx.attn_mode,
+            )
+            # Seed the residual contribution first, as in eager autograd. Adding it
+            # after RMSNorm's two x branches would change BF16 rounding.
+            dx, drope, dmod, *pre_grads = _grads(
+                (x, modulation, *pre, *qkv),
+                (x, rope, modulation, *pre),
+                (dx, dmod, *pgrads[: ctx.num_pre], *d_qkv),
+            )
+            pgrads[: ctx.num_pre] = pre_grads
+        return (None, None, None, None, dx, drope, dmod, *pgrads)
 
 
 def run_retained_attention_block(block, x, rope, modulation, tables=None):
