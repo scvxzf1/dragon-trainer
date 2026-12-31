@@ -998,6 +998,9 @@ class TrainingBootstrap:
 
         accelerator.unwrap_model(network).prepare_grad_etc(text_encoder, unet)
 
+        from library.anima.block_batch_cast import install_anima_block_batch_cast
+        install_anima_block_batch_cast(accelerator.unwrap_model(unet))
+
         if not cache_latents:
             vae.requires_grad_(False)
             vae.eval()

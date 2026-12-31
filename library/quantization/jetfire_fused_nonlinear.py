@@ -747,6 +747,7 @@ def _split_grad_payload(producer, args):
 
 
 def fused_gelu_quantize_block_int8_2d(x, *, approximate="none", out_dtype=None, scale_format="e8m0", write_fp=True):
+    """Round GELU to out_dtype before quantization. The input gradient retains x.dtype."""
     args = (x, approximate, out_dtype or x.dtype, scale_format, write_fp)
     if x.is_cuda and type(x) is Tensor and args[2] == x.dtype and not torch.compiler.is_compiling():
         return _CudaGelu.apply(*args)
@@ -780,6 +781,10 @@ def fused_norm_mod_quantize_block_int8_2d(
     out_dtype=None, scale_format="e8m0", write_fp=True, rounding="float", split_grad=False,
 ):
     """Modulation rows may be contiguous groups or indexed by one sample ID per token.
+
+    Triton accepts FP32 residuals with an FP16 carrier. Row statistics stay
+    FP32, _emit quantizes the rounded carrier, and backward writes dx in
+    x.dtype independently of the incoming carrier gradient's dtype.
 
     The private training overload exposes the two row statistics to setup_context
     without a second reduction. With split_grad, the payload is

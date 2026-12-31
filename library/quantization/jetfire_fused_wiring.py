@@ -483,15 +483,50 @@ def apply_jetfire_fused_nonlinear(unet, *, scale_format="e8m0") -> JetfireFusedN
     return JetfireFusedNonlinearSummary(enabled, producers, floating, scale_format)
 
 
+def anima_fp16_projection_input(module, value):
+    """Narrow only FP32 inputs to packed Jetfire projections on the FP16 path."""
+    if value.dtype == torch.float32 and (
+        (type(module) is JetfireTritonLinear and module.weight is None)
+        or getattr(module, "_jetfire_adapters", None) is not None
+    ):
+        return value.half()
+    return value
+
+
+def anima_fp16_activations(block, x, scale) -> bool:
+    """AdaLN may run in FP32 even when AMP selects FP16 for the projections."""
+    if x.dtype == torch.bfloat16 or scale.dtype == torch.bfloat16:
+        return False
+    if torch.is_autocast_enabled(x.device.type):
+        return torch.get_autocast_dtype(x.device.type) == torch.float16
+    dtype = getattr(block, "_jetfire_compute_dtype", None)
+    if dtype is None and scale.dtype == torch.float32:
+        # Standalone packed linears remember their compute dtype. LoRA-patched
+        # linears retain the original weight's dtype even after freeing storage.
+        consumer = block.self_attn.qkv_proj
+        dtype = getattr(consumer, "compute_dtype", None)
+        if dtype is None and getattr(consumer, "_jetfire_adapters", None) is not None:
+            dtype = consumer.weight.dtype
+    return (dtype or scale.dtype) == torch.float16
+
+
 def anima_norm(block, x, norm, scale, shift, group):
+    fp16 = (
+        getattr(block, "fp32_residual", False) and x.dtype == torch.float32
+        and anima_fp16_activations(block, x, scale)
+    )
+    out_dtype = torch.float16 if fp16 else torch.promote_types(x.dtype, scale.dtype)
     if getattr(block, f"_jetfire_{group}_ok") and not _has_hooks(norm):
+        # Keep the modulation and its VJP in FP32 until the carrier is emitted.
         carrier, codes, scales = fused_norm_mod_quantize_block_int8_2d(
             x, norm.weight, norm.bias, scale, shift, eps=norm.eps, is_layernorm=True,
             scale_format=block._jetfire_scale_format, write_fp=getattr(block, f"_jetfire_{group}_fp"),
-            rounding="affine", out_dtype=torch.promote_types(x.dtype, scale.dtype),
+            rounding="float" if fp16 else "affine", out_dtype=out_dtype,
         )
         return (carrier if group == "mlp" else carrier.flatten(1, 3)), codes, scales
     result = norm(x) * (1 + scale) + shift
+    if fp16:
+        result = result.half()
     return result if group == "mlp" else result.flatten(1, 3)
 
 
@@ -501,6 +536,7 @@ def _anima_activate(module, *inputs):
         return module.activation(hidden)
     return fused_gelu_quantize_block_int8_2d(
         hidden, approximate=module.activation.approximate, scale_format=module._jetfire_layer2_format,
+        out_dtype=torch.float16 if len(inputs) == 3 and inputs[0].dtype == torch.float16 else None,
         write_fp=module._jetfire_layer2_fp,
     )
 

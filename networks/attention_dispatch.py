@@ -3,7 +3,7 @@
 import importlib
 import warnings
 from contextlib import nullcontext
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 
 import torch
 from torch.nn.attention import SDPBackend, sdpa_kernel
@@ -561,6 +561,7 @@ class AttentionParams:
     )
     v100_flash_stability: str = "off"
     debug_finite_checks: bool = False
+    _anima_self_attn: bool = field(default=False, kw_only=True, repr=False)
 
     @property
     def supports_fp32(self) -> bool:
@@ -573,6 +574,9 @@ class AttentionParams:
 
     def for_attention_kind(self, *, is_selfattn: bool) -> "AttentionParams":
         """Specialize shared parameters for one self/cross attention call."""
+        # Equal lengths alone also match Anima cross-attention and MOSS packed spans.
+        if self.attn_mode in ("torch", "mem_efficient") and self._anima_self_attn != is_selfattn:
+            return replace(self, _anima_self_attn=is_selfattn)
         if (
             self.v100_flash_stability == "hybrid"
             and self.attn_mode == "flash"
@@ -701,6 +705,19 @@ def dispatch_attention(  # guard-ok: keep existing backend layout handling toget
         )
     if attn_params is None:
         attn_params = AttentionParams.create_attention_params("torch")
+
+    # Anima passes BSHD here. Check before mask trimming or the SDPA transpose.
+    if (
+        q.is_cuda and not torch.compiler.is_compiling() and attn_params._anima_self_attn
+        and attn_params.attn_mode in ("torch", "mem_efficient")
+        and attn_params.seqlens is None and attn_params.cu_seqlens is None
+    ):
+        from library.ops.sm75_fa2 import can_use_sm75_fa2_bshd, sm75_fa2_attention
+
+        if can_use_sm75_fa2_bshd(
+            q, k, v, attn_mask=attn_params.attention_mask, dropout_p=drop_rate, scale=attn_params.softmax_scale
+        ):
+            return sm75_fa2_attention(q, k, v).flatten(2)
 
     # Flex attention: early return using BlockMask for variable-length handling (compile-friendly)
     if attn_params.attn_mode == "flex":

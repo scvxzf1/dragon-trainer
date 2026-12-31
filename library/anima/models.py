@@ -786,7 +786,13 @@ class Attention(nn.Module):
         # Align Q/K/V dtypes for backends that reject mixed or fp32 stacks.
         # Flash hard-cast also lives in attention_dispatch (compile can still
         # promote all three to fp32); this covers mixed-dtype before dispatch.
-        if not attn_params.supports_fp32 or attn_params.requires_same_dtype:
+        # Keep BF16 text K/V intact. Torch SDPA also requires a matching
+        # query when the packed projections run outside autocast.
+        mixed_text_kv = (
+            not self.is_selfattn and isinstance(x, tuple) and q.dtype == torch.float16
+            and k.dtype == v.dtype == torch.bfloat16
+        )
+        if mixed_text_kv or not attn_params.supports_fp32 or attn_params.requires_same_dtype:
             half = (torch.float16, torch.bfloat16)
             if q.dtype != v.dtype or k.dtype != v.dtype or q.dtype not in half:
                 if v.dtype in half:
@@ -828,6 +834,12 @@ class Attention(nn.Module):
                 result,
                 f"{kind}.attention_output backend={attn_params.attn_mode}",
             )
+        # A backend may promote its output. Keep a bound Jetfire projection
+        # on the FP16 carrier path even in that case.
+        if result.dtype == torch.float32 and isinstance(x, tuple) and x[0].dtype == torch.float16:
+            from library.quantization.jetfire_fused_wiring import anima_fp16_projection_input
+
+            result = anima_fp16_projection_input(self.output_proj, result)
         out = self.output_dropout(self.output_proj(result))
         if check_finite:
             _assert_finite_tensor(
@@ -1339,8 +1351,11 @@ class FinalLayer(nn.Module):
         adaln_lora_B_T_3D: Optional[torch.Tensor] = None,
         use_fp32: bool = False,
     ):
-        mod_input = emb_B_T_D.float() if use_fp32 else emb_B_T_D
-        use_autocast_fp32 = use_fp32 and x_B_T_H_W_D.device.type != "cpu"
+        use_adaln_fp32 = use_fp32 or (
+            self.fp32_residual and emb_B_T_D.dtype == torch.float32
+        )
+        mod_input = emb_B_T_D.float() if use_adaln_fp32 else emb_B_T_D
+        use_autocast_fp32 = use_adaln_fp32 and x_B_T_H_W_D.device.type != "cpu"
         with torch.autocast(
             device_type=x_B_T_H_W_D.device.type,
             dtype=torch.float32,
@@ -1575,8 +1590,11 @@ class Block(nn.Module):
             )
         if use_fp32:
             x_B_T_H_W_D = x_B_T_H_W_D.float()
-        mod_input = emb_B_T_D.float() if use_fp32 else emb_B_T_D
-        use_autocast_fp32 = use_fp32 and x_B_T_H_W_D.device.type != "cpu"
+        use_adaln_fp32 = use_fp32 or (
+            self.fp32_residual and emb_B_T_D.dtype == torch.float32
+        )
+        mod_input = emb_B_T_D.float() if use_adaln_fp32 else emb_B_T_D
+        use_autocast_fp32 = use_adaln_fp32 and x_B_T_H_W_D.device.type != "cpu"
         # Compute AdaLN modulation parameters
         with torch.autocast(
             device_type=x_B_T_H_W_D.device.type,
@@ -1626,8 +1644,19 @@ class Block(nn.Module):
 
         B, T, H, W, D = x_B_T_H_W_D.shape
 
-        bypass = use_fp32 or record_ops or self.fp32_residual
+        bypass = use_fp32 or record_ops
         fuse = getattr(self, "_jetfire_fused_enabled", False) and not bypass
+        if fuse and self.fp32_residual:
+            from library.quantization.jetfire_fused_wiring import anima_fp16_activations, anima_fp16_projection_input
+
+            fuse = anima_fp16_activations(self, x_B_T_H_W_D, scale_self_attn_B_T_D)
+            if fuse:
+                x_B_T_H_W_D = x_B_T_H_W_D.float()
+                crossattn_emb = anima_fp16_projection_input(self.cross_attn.kv_proj, crossattn_emb)
+
+        # Even partially bound blocks must use the FP32 gated add at all three sites.
+        bypass_residual = bypass or self.fp32_residual
+        bypass_mlp = bypass or (self.fp32_residual and not fuse)
 
         def _adaln_fn(_x, _norm_layer, _scale, _shift, group):
             if fuse and getattr(self, f"_jetfire_{group}_ok", False):
@@ -1678,7 +1707,7 @@ class Block(nn.Module):
         x_B_T_H_W_D, normalized_x = residual_gate_norm_mod(
             self, x_B_T_H_W_D, gate_self_attn_B_T_1_1_D, result,
             self.layer_norm_cross_attn, scale_cross_attn_B_T_D, shift_cross_attn_B_T_D,
-            group="cross", bypass=bypass,
+            group="cross", bypass=bypass_residual,
         )
         if _finite_checks_enabled(attn_params.debug_finite_checks):
             _assert_finite_tensor(
@@ -1727,7 +1756,7 @@ class Block(nn.Module):
         x_B_T_H_W_D, normalized_x = residual_gate_norm_mod(
             self, x_B_T_H_W_D, gate_cross_attn_B_T_1_1_D, result,
             self.layer_norm_mlp, scale_mlp_B_T_D, shift_mlp_B_T_D,
-            group="mlp", bypass=bypass,
+            group="mlp", bypass=bypass_residual,
         )
         if _finite_checks_enabled(attn_params.debug_finite_checks):
             _assert_finite_tensor(
@@ -1757,7 +1786,7 @@ class Block(nn.Module):
             normalized_x = _adaln_fn(
                 x_B_T_H_W_D, self.layer_norm_mlp, scale_mlp_B_T_1_1_D, shift_mlp_B_T_1_1_D, "mlp"
             )
-        return x_B_T_H_W_D, gate_mlp_B_T_1_1_D, normalized_x, bypass, record_ops
+        return x_B_T_H_W_D, gate_mlp_B_T_1_1_D, normalized_x, bypass_mlp, record_ops
 
     def _forward(
         self,
@@ -2546,6 +2575,9 @@ class Anima(ExplicitBlockSwapMixin, nn.Module):
         t_embedding_B_T_D: torch.Tensor,
         crossattn_emb: torch.Tensor,
         attn_params,
+        *,
+        use_fp32: bool = False,
+        fp16_patch: bool = False,
         **block_kwargs,
     ) -> torch.Tensor:
         """The block loop — the per-block compiled hot path (see compile_blocks).
@@ -2590,11 +2622,23 @@ class Anima(ExplicitBlockSwapMixin, nn.Module):
                 self._mod_guidance_schedule[block_idx] * self._mod_guidance_delta
             ).unsqueeze(1)
 
+            # Only the automatic patch guard may be split. Explicit FP32
+            # requests (including pipeline stages) retain the fusion bypass.
+            block_use_fp32 = use_fp32 or fp16_patch
+            if (
+                fp16_patch and getattr(block, "_jetfire_fused_enabled", False)
+                and block.fp32_residual and not getattr(block._peak_probe, "record_block_ops", False)
+            ):
+                x = x.float()
+                t_emb_block = t_emb_block.float()
+                block_use_fp32 = False
+
             x = block(
                 x,
                 t_emb_block,
                 crossattn_emb,
                 attn_params,
+                use_fp32=block_use_fp32,
                 **block_kwargs,
             )
 
@@ -2733,7 +2777,9 @@ class Anima(ExplicitBlockSwapMixin, nn.Module):
         block_kwargs = {
             "rope_cos_sin": rope_cos_sin,
             "adaln_lora_B_T_3D": adaln_lora_B_T_3D,
+            # Stack wrappers also consume the original dtype-derived flag.
             "use_fp32": use_fp32,
+            "fp16_patch": use_fp32,
         }
 
         attn_params = attention_dispatch.AttentionParams.create_attention_params(
