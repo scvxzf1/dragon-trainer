@@ -1,12 +1,12 @@
-# Jetfire 双架构（TU102 SM75 + GA102 SM86）迭代总报告（至 W18）
+# Jetfire 双架构（TU102 SM75 + GA102 SM86）迭代总报告（至 W20b）
 
-状态：W18 已集成（`5fcd4e6f`），生产配置核对至 `0c8703dd`。历史各轮保留原测量条件和结果。
+状态：W19（`1b1eac87`）+ W20b 已合入 `dev`。历史各轮保留原测量条件和结果。
 
-## 当前生产摘要（2026-12-31，W18）
+## 当前生产摘要（2027-01-01，W20b）
 
-- **生产配置** [代码事实] 在 `0c8703dd`，`library/quantization/csrc/jetfire_cuda_host.cpp` 的 `kSmemSm75=32768`（32 KiB），U3 与此常量一致。`library/quantization/jetfire_fused_wiring.py` 默认 `JETFIRE_SM75_FUSED_LORA_MAX_K=8192`（`MAX_K=8192`）。MOSS 的 SM75 FP16 FA2 反向核采用 `library/models/moss_image/csrc/sm75_fa2_bwd.cu` 的 `v4_64x64_pref_8w`。下文 16 KiB 和 K 上限 4096 对应早期轮次或消融组。
-- **反向核倍率** [转引 §12.1、§12.3] 原 §12 标题的 E2E 标注混淆了测量范围。**1.93×** 仅指 T10 第 4 步 42 层注意力反向累计核耗时之比，W16 CUTLASS 为 `2.029 s`，W18 FA2 的 dKdV 与 dQ 合计 `1.050 s`。
-- **整步倍率** [算术推导自 §12.3] T10、MOSS 42 层、8 步短训的 W18 默认组稳态为 `4.70–4.86 s/it`，中位数 `4.84 s/it`。相对 FP16 为 **1.61×**（`7.79 / 4.84`），相对旧 Bug 为 **2.11×**（`10.20 / 4.84`）。第 4 步 GPU 核累计耗时 `4.330 s` 单独统计。以上沿用历史记录，本次未重跑 GPU 实验。
+- **生产配置** [代码事实] `library/quantization/csrc/jetfire_cuda_host.cpp` 的 `kSmemSm75=32768`（32 KiB），SM75 生产符号数 **40**（新增 `jf_lora_up_add_fp16`），`U3` 12/12 变体已升级至 **`Biased=6`**（`128 regs / 32768 B SMEM / 0 stack / 0 spill / -768` 条静态指令）。`library/quantization/jetfire_fused_wiring.py` 默认 `JETFIRE_SM75_FUSED_LORA_MAX_K=8192`。MOSS 的 SM75 FP16 FA2 前反向均默认启用（`DRAGON_SM75_FA2_FWD=1` 默认 `variant=3` `64x64_pref_4w`、`DRAGON_SM75_FA2_BWD=1` `v4_64x64_pref_8w` + `ds_gain=32`），`retain_attention` 支持跳过冻结 `gate_f` 下多余的 `ffn_down` U3 / 末端 residual 重算，且关闭 T-LoRA 时跳过全 1 `_timestep_mask` 乘法；`P1-1`（按块批量 LoRA cast）、`P1-2`（`DRAGON_FUSED_GRAD_ADD=1` QKV 6 路融合）、`P1-3`（`DRAGON_FUSED_FFN_DX=1` `split_grad=True` 融进 SiTU/Norm2 反向）均已上线。
+- **整步倍率（§13）** T10、MOSS 42 层、8 步短训的 W20b 默认组稳态为 **`4.05–4.18 s/it`**，中位数 **`4.16 s/it`**（8 步总耗时 `36 s`，第 4 步 `nsys` launch 数降至 **`4,615`**）。相对 Native FP16（`7.79 s/it`）为 **`1.87×`（`-46.6%`）**，相对旧 Bug（`10.20 s/it`）为 **`2.45×`（`-59.2%`）**。
+- **历史口径说明（W18 §12）**：原 §12 标题的 **1.93×** 仅指 T10 第 4 步 42 层注意力反向累计核耗时之比（W16 CUTLASS `2.029 s` → W18 FA2 `1.050 s`）；W18 整步相对 FP16 为 `1.61×`（`7.79 / 4.84`），相对旧 Bug 为 `2.11×`（`10.20 / 4.84`）。
 
 ## 1. Wave 1–7 结论摘要
 
@@ -373,3 +373,56 @@ W18 各组使用稳态步时中位数。末两列的百分比表示相对 FP16�
 - **已通过**：`ruff check --no-cache` 全绿、`git diff --check` 干净、`vendor trees fresh.`、`sm75_fa2_bwd.cu` `0 spill / 0 stack`、`MAX_K=8192` 契约通过、S2 T10 `56 passed (24/24 P0)`、W18 T10 42L MOSS 5 臂 E2E 全部 `RC=0` 且 `avr_loss` 三位小数一致。
 - **待验收项**：100–200 步长步数收敛验证；白名单外 `w18_fa2_u3_8k` 下 `sm75_fa2_bwd.cu` 6 条未使用 constexpr 成员 warning 可顺手清理。
 - **若继续冲向 `< 4.0 s/it` 的剩余大头**：① `jf_sm75_fp_e8_fp16`（`0.620 s / 14.3%`，`dX` 反向）；② `fmha_cutlassF`（`0.558 s / 12.9%`，当前仅 ~`24.7 TFLOPS`，手写 SM75 PTX `mma.m16n8k8` FA2 前向同样有 `~2×` 空间）；③ 消除 `8,055` launch 带来的 ~`0.5 s` CPU/autograd 间隙。
+
+## 13. Wave 19–20b：SM75 FA2 Forward PTX、FFN 尾重算跳过、Mask 短路、FP16 up-add、批量 Cast、梯度融合与 U3 Biased=6（T10 4.05–4.18 s/it，4,615 launches）
+
+状态：W19（`1b1eac87`）与 W20b 已完成真机验收并合入 `dev`。
+
+### 13.1 W19 核心落地（`1b1eac87`）
+
+- **SM75 手写 CUDA+PTX `mma.sync.aligned.m16n8k8` FA2 Forward**（`library/models/moss_image/csrc/sm75_fa2_fwd.cu`、`sm75_fa2_fwd.py`，默认 `DRAGON_SM75_FA2_FWD=1`、`variant=3`）：
+  - 输出连续 BSHD FP16 `O` 与无填充 natural-log FP32 `LSE` `[B,H,S]`，无缝喂给 `sm75_fa2_bwd`（零 transpose、零 padding 浪费）。
+  - T10 预热交替 AB/BA（20 对中位，对比 `fmha_cutlassF`）：
+    - `S=4200`：`cutlassF 9.802 ms (22.11 TF)` vs `v0 64x64_4w 5.744 ms (1.706×)`、`v2 128x64_8w 5.737 ms (1.709×)`、**`v3 64x64_pref_4w 5.362 ms (40.43 TF, 1.828×)`**。
+    - `S=4925`：`cutlassF 13.428 ms (22.20 TF)` vs `v0 64x64_4w 7.670 ms (1.751×)`、`v2 128x64_8w 7.508 ms (1.788×)`、**`v3 64x64_pref_4w 7.348 ms (40.56 TF, 1.827×, min 6.711 ms)`**。
+    - 精度：`o_rel=1.34e-4`、`lse_max=1.91e-6`；4 个变体均 `32 KiB SMEM / 0 stack / 0 spill / 0 警告`。
+  - 整网第 4 步 `nsys`：`fmha_cutlassF 558.02 ms (44×)` → **`fa2_fwd<(int)3> 286.63 ms (42×)`（`-271.39 ms / 1.95×`）**。
+- **P0-1 跳过 `retain_attention` 反向多余尾部重算**（`library/models/moss_image/retain_attention.py` `_FrozenTailVJP`）：当 `not gate_f.requires_grad` 且 `ffn_down` 为单层 Jetfire fused-LoRA 线性层时，反向不再重算 `ffn_down` U3 前向与末端 `_residual_fwd`；`nsys` 实测 `jf_sm75_lora_u3` `504 → 462`（**`-149.04 ms`**）、`_residual_fwd` `168 → 126`（**`-10.56 ms`**）。
+- **P0-2 全 1 `_timestep_mask` 短路**（`networks/lora_modules/base.py`、`networks/lora_anima/module_builders.py`）：关闭 `use_timestep_mask` 时 `_gate()` 直接返回原始 `lx`（消除 `1,764` 个无用 launch 与双向 FP16↔FP32 cast）。
+- **B14 SM75 FP16 独立 `jf_lora_up_add_fp16`**（`library/quantization/csrc/jetfire_cuda_kernels.cu`、`jetfire_cuda_host.cpp`、`jetfire_fused_wiring.py`）：`64 regs / 6144 B SMEM / 0 spill / 0 stack`，T10 `97 passed`；SM75 生产符号数同步 **`39 → 40`**，SM86 PTX（75 入口）SHA-256 逐字节未变。
+
+### 13.2 W19 流水线实验台（证伪项，未晋升）
+
+独立实验台 `w19_sm75_pipe_lab` 在 T10 上完成 `31/31` 逐 bit 对拍与 30 轮预热 + 20 对 AB/BA 计时（实验脚本已离线归档至本机实验目录，未入生产）：
+- 现役生产 `gemm_v0_prod`（`68.8–70.3 TOPS`）与 `u3_v0_prod`（`63.0–64.6 TOPS`）的 `128 regs / 32 KiB / 2 CTA/SM / K128` 流水线均击败以下候选：
+  - `gemm_v1_k64_dbuf`（`0.845–0.971×`）、`gemm_v2_k128_pref`（`206 regs → 1 CTA/SM`，`0.800–0.813×`）
+  - `u3_v1_dbuf_k64`（`0.851–0.863×`）、`u3_v2_lora_pref`（`0.816–0.958×`）
+  - `tr_v1_128x64_sm75`（仅 `4608×16384` `1.205×`，`3072×8192/3072×3072/4608×3072` 为 `0.912–0.958×`，暂留 `tr_v0_64x64`）
+- 唯一正收益候选 **`u3_v3_fma_order`（`Biased=4 → 6`）** 在 W20 晋升：`4608×16384×3072` `0.994×`、`4608×3072×8192` `1.057×`、`4608×3072×3072` `1.030×`。
+
+### 13.3 W20b 核心落地
+
+- **`P1-1` 按块批量 LoRA FP32↔FP16 权重转换**（`networks/lora_modules/{base,lora}.py`、`library/models/moss_image/retain_attention.py`）：基于 `ContextVar` 的 `batch_cast_lora_weights` + `_BatchCastWeightsFn`（`torch._foreach_copy_`），保留 FP32 master 与原参数身份；`nsys` 实测 `float16_copy` `1,014 → 6`（较 W18 `1,770` **`-99.7%`**）、`direct_copy` `518 → 14`（较 W18 `770` **`-98.2%`**）。
+- **`P1-2` QKV 6 路梯度单核融合**（`library/ops/fused_grad_add.py`、`library/quantization/jetfire_fused_wiring.py`，`DRAGON_FUSED_GRAD_ADD=1`）：`fused_add_chain_fp16` 严格保留原顺序逐次 FP16 舍入，`41` 层每层 `5 → 1` 次累加（**`-164` launches**），`nsys` 实测 `205 × add<Half> (50.33 ms) → 41 × fused_add_chain_fp16 (24.22 ms)`（**净省 `-26.11 ms` GPU**）。
+- **`P1-3` FFN `down` / `up_gate` 双梯度融合**（`library/quantization/{_jetfire_fused_nonlinear_kernels,jetfire_fused_nonlinear,jetfire_fused_wiring}.py`、`retain_attention.py`，`DRAGON_FUSED_FFN_DX=1`）：通过 `split_grad=True`（`_SplitGrad`）把 `base_dx + lora_dx` 融进 `_fused_situ_glu_bwd_kernel` 与 `_norm_mod_bwd_row_kernel`；`nsys` 实测 `add<Half>` `216 (68.64 ms) → 132 (30.99 ms)`（**`-84` launches / `-37.65 ms`**），扣除 Triton 反向增量 `+8.39 ms`（SiTU）与 `+3.24 ms`（Norm2），**净省 `-25.99 ms` GPU**。
+- **`U3 Biased=4 → 6`**（`library/quantization/csrc/jetfire_sm75_lora.cuh`、`scripts/quantization/{audit_sm75_lora,audit_sm75_cubin}.py`）：12/12 生产 U3 核保持 `128 regs / 32768 B SMEM / 0 stack / 0 spill / 2 CTA/SM`，每核 `-64` 条静态指令（`e8_e8_fp16_r32` `IADD3 232 → 176`）；`audit_sm75_cubin.py` **40/40 符号 / 20/20 编码（34,880 指令）**，SM86 PTX SHA-256 逐字节一致。
+
+### 13.4 42 层 MOSS-Image 真 T10 端到端全历程对比
+
+同口径 8 步（`seed=42, fp16, w8a8_jetfire, SR, fused_nonlinear, attn_mode="mem_efficient", retain_attention, rank=32`）：
+
+| 版本 | 8步总耗时 | 稳态步时（`recent_s_per_step`） | `nsys` Launches | `add<Half>` | `f16_copy` / `direct_copy` | 峰值 Alloc / Res | `avr_loss` | 相对 FP16（`7.79`） | 相对旧 Bug（`10.20`） |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: |
+| W15 `arm_c` | `55 s` | `6.20–6.27 s/it` | `11,953` | — | — | `7.92 / 8.35 GiB` | `1.03 → 0.789` | `1.25×` | `1.64×` |
+| W16 `full` | `44 s` | `5.02–5.21 s/it` | `8,307` | — | — | `8.86 / 9.39 GiB` | `1.03 → 0.789` | `1.52×` | `2.00×` |
+| W18 `full`（`5fcd4e6f`） | `41 s` | `4.70–4.86 s/it`（中位 `4.84`） | `8,055` | `421` (`118.8 ms`) | `1,770 / 770` | `8.86 / 9.24 GiB` | `1.03 → 0.789` | `1.61×` | `2.11×` |
+| W19 `full`（`1b1eac87`） | `37 s` | `4.24–4.38 s/it`（中位 `4.34`） | `6,207` | `421` (`119.0 ms`) | `1,014 / 518` | `8.83 / 9.18 GiB` | `1.03 → 0.789` | `1.79×` | `2.35×` |
+| W20（`P1-1+P1-2+Biased=6`） | `37 s` | `4.07–4.20 s/it`（中位 `4.17`） | `4,699` | `216` (`68.6 ms`) + `41` (`24.2 ms`) | `6 / 14` | `8.83 / 9.16 GiB` | `1.03 → 0.789` | `1.87×` | `2.45×` |
+| **W20b（`+ P1-3 split_grad`）** | **`36 s`** | **`4.05–4.18 s/it`（中位 `4.16`）** | **`4,615`** | **`132` (`31.0 ms`) + `41` (`24.2 ms`)** | **`6 / 14`** | **`8.90 / 9.27 GiB`** | **`1.03 → 0.789`** | **`1.87×` (`-46.6%`)** | **`2.45×` (`-59.2%`)** |
+
+- **GPU 合计耗时说明**：两次独立 `nsys` 采样间（W19 `3.866 s` vs W20b `3.872 s`）因 T10 升温降频导致未改动大核漂移 `+55.6 ms`（`fa2_bwd_dKdV +23.0 ms`、`fa2_bwd_dQ +13.6 ms`、`jf_sm75_fp_e8_fp16 +10.0 ms`、`U3 +9.0 ms`），掩盖了 `P1-2 + P1-3` 的 `-52.1 ms` 核级净收益；真实 8 步整网 wall 已稳定由 `4.34 → 4.16 s/it`（最低 `4.05 s/it`），总 launch 较 W18 下降 **`-42.7%`（`8,055 → 4,615`）**、较 W15 下降 **`-61.4%`**。
+
+### 13.5 验证与待验收项
+
+- **已通过**：`audit_sm75_cubin.py`（40/40 符号、20/20 编码 / 34,880 指令）、`ruff check --no-cache`、`git diff --check`、密钥扫描、`vendor trees fresh.`；W19/W20 T10 8 步 42L MOSS 全部 `RC=0` 且 `avr_loss` 三位小数一致。
+- **待验收项**：100–200 步 MOSS 长步收敛验证；SM86 真卡回归（SM86 PTX SHA-256 逐字节不变）；其他四族（`anima`、`krea2_raw`、`z_image`、`qwen_image_2_1`）的 T10 真卡短训烟测与通用 FA2 前反向接入评估。
