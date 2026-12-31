@@ -277,14 +277,28 @@ def _proc_starttime(pid: int) -> int | None:
 
 
 def _pid_alive(pid: int, expected_starttime: int | None) -> bool | None:
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return None
-    except OSError:
-        return False
+    if os.name == "nt":
+        # Windows defines CTRL_C_EVENT as 0, so os.kill(pid, 0) goes through
+        # GenerateConsoleCtrlEvent and sends Ctrl+C to console processes
+        # instead of probing liveness. Probe via psutil on Windows.
+        try:
+            import psutil
+        except ImportError:
+            return None
+        try:
+            if not psutil.pid_exists(pid):
+                return False
+        except (OSError, OverflowError, ValueError):
+            return None
+    else:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return None
+        except OSError:
+            return False
     if expected_starttime is None:
         return True
     actual = _proc_starttime(pid)

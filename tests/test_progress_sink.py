@@ -8,7 +8,7 @@ import argparse
 import json
 import os
 
-from library.training.progress import ProgressSink, _find_cmmd, _flatten_logs, read_status
+from library.training.progress import ProgressSink, _find_cmmd, _flatten_logs, _pid_alive, read_status
 
 
 def _read_events(path: str) -> list[dict]:
@@ -221,10 +221,33 @@ def test_read_status_val_event_and_empty_stream(tmp_path):
         read_status(str(empty))
 
 
+def test_pid_alive_windows_probes_psutil_not_os_kill(monkeypatch):
+    # On Windows os.kill(pid, 0) is CTRL_C_EVENT (GenerateConsoleCtrlEvent),
+    # so the liveness probe must never reach os.kill there.
+    psutil = pytest.importorskip("psutil")
+    monkeypatch.setattr("library.training.progress.os.name", "nt")
+
+    def _forbidden_kill(_pid, _sig):
+        raise AssertionError("os.kill(pid, 0) must not be used on Windows")
+
+    monkeypatch.setattr("library.training.progress.os.kill", _forbidden_kill)
+    monkeypatch.setattr(psutil, "pid_exists", lambda _pid: True)
+    assert _pid_alive(4242) is True
+
+    monkeypatch.setattr(psutil, "pid_exists", lambda _pid: False)
+    assert _pid_alive(4242) is False
+
+
 def _unused_pid() -> int:
     """A pid that is not running (walk down from an implausible one)."""
     for pid in range(4_194_303, 4_194_000, -1):
         try:
+            if os.name == "nt":
+                import psutil
+
+                if not psutil.pid_exists(pid):
+                    return pid
+                continue
             os.kill(pid, 0)
         except ProcessLookupError:
             return pid

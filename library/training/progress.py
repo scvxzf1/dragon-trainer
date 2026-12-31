@@ -378,6 +378,19 @@ def _pid_alive(pid: Optional[int]) -> Optional[bool]:
     # JSON booleans alias integers, and negative PIDs address process groups.
     if type(pid) is not int or pid <= 0:
         return None
+    if os.name == "nt":
+        # Windows defines CTRL_C_EVENT as 0, so os.kill(pid, 0) goes through
+        # GenerateConsoleCtrlEvent and sends Ctrl+C to console processes
+        # instead of probing liveness. Probe via psutil on Windows.
+        try:
+            import psutil
+        except ImportError:
+            return None
+        try:
+            return bool(psutil.pid_exists(pid))
+        except (OSError, OverflowError, ValueError) as exc:
+            logger.debug("progress PID probe failed (%s)", type(exc).__name__)
+            return None
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
