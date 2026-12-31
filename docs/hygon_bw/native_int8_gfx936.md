@@ -59,9 +59,29 @@
 | **`bw_rocblas_nogck`** | **`0.97 s`** | **`1.15 s/it`** | **`5.52 GiB`** | **`26.2 / 27.8 GiB`** | **`0.355`** | **`8.72×`** | **`1.04×` 更快 + `-4.4 GiB`** |
 | `bw_mmac_nogck` | `1.00 s` | `1.20 s/it` | `5.52 GiB` | `26.2 / 27.7 GiB` | `0.355` | `8.46×` | `1.01×` + `-4.4 GiB`（注：非 128 对齐 `M≈4370` 自动走 `rocblas`） |
 | **`bw_rocblas_gckpt`** | **`1.32 s`** | **`1.53 s/it`** | **`5.52 GiB`** | **`7.34 / 8.31 GiB`** | **`0.355`** | **`6.41×`** | `-76%` 峰值显存 |
+| `bf16_rope3`（+三合一 RoPE） | `1.00 s` | `1.18 s/it` | `9.95 GiB` | `30.6 / 31.8 GiB` | `0.353` | `8.46×` | `1.01×` |
+| **`bw_rocblas_fuse_lora16`**（**+硬件 `v_mmac` 融合 `LoRA(r=16)` 尾声 + 三合一 RoPE**，`fused_r16=252`） | **`0.93–0.94 s`** | **`1.11 s/it`** | **`5.52 GiB`** | **`26.2 / 27.5 GiB`** | **`0.354`** | **`9.00×–9.10×`** | **`1.08×` 更快 + `-4.4 GiB`** |
+| `bw_rocblas_fuse_skip_o`（跳过 `.o`） | `0.94 s` | `1.15 s/it` | `5.82 GiB` | `26.5 / 27.8 GiB` | `0.354` | `9.00×` | `1.07×`（融合 LoRA 后 `.o` 不再倒挂） |
+
+### 4.1 深度剖析结论：为何仍停在 `~0.93–0.94 s/step`
+
+- **Kineto 单步净耗时分解（42L MOSS `bw_rocblas_nogck`，`M≈4370`）**：
+  - **FA2 注意力：`301.8 ms`（31.1%）** — 前向 `59.3 ms`（`165.6 TF/s`）、`dQ` `81.2 ms`（`121.2 TF/s`）、**`dK/dV` `161.3 ms`（仅 `60.9 TF/s`）**；
+  - `_int_mm`（42 层冻结基座）：`166.4 ms`（`17.2%`，较 BF16 `283.0 ms` 快 **`1.70×`**）；
+  - LoRA `aten::mm`（1511 次）：`71.7 ms`（`7.4%`）；未融合 `add/mul/cat`：`65.9 + 39.1 + 32.2 = 137.2 ms`；
+  - `RMSNorm` 前反向：`59.8 ms`；`BW_I8_Epilogue`：`49.1 ms`；`BW_I8_Quant`：`31.4 ms`。
+- **已验证并淘汰的路线**：
+  - `torch.addmm` 融合 LoRA：`ffn_up` `0.471 → 0.502 ms`（倒退 6%）；
+  - `flash_attn_2_cuda.so` 隐藏环境变量（`force_blockm128/64`、`FWD_PREFETCH`、`prefix_cache_force_use_128`）：均不影响 `dK/dV` 反向（恒为 `5.846 ms`）；
+  - DTK `flash_attn_triton`：`VMFault` 崩溃；自写 Triton 3.3 `dK/dV` 扫参：全部仅 `1.7–6.9 TF/s`（DTK Triton 3.3 未将 `tl.dot` 降级至 `gfx936` `v_mmac`）；
+  - 标量 FMA 版 `k_epi_lora_tiled2`：`92.9 ms`（受 VALU 限制，改用 `v_mmac_f32_16x16x16bf16` 后降至 **`47.0 ms`**，`1.52×` 胜出 `71.5 ms` 分离版）。
+- **已验证并保留的两项优化**：
+  - `library/models/moss_image/math.py` 三合一 `fused_qknorm_rope_cos_sin(..., q_weight, k_weight)`：真实 `_Block` `22.152 → 21.021 ms/层`（42L 净省 `47.5 ms`，`cos=0.999996`）；
+  - `bw_epilogue_i32_bf16_lora16`（硬件 BF16 `v_mmac` + LDS 合并写）：`y/dx/d_down/d_up` 四张量校验全 **`cos=1.000000`**，端到端 `252/252` 全命中。
 
 ## 5. 待验收边界
 
+- 下一步突破 `0.93 s → ~0.75–0.80 s` 的唯一高收益路线：用 HIP 原生 `v_mmac_f32_16x16x16bf16` 手写 `gfx936` `dK/dV` 反向核（目标从 `60.9 TF/s / 161.3 ms` 拉升至 `150+ TF/s / ~65 ms`）。
 - `bw_mmac_nogck` 仅对 `M%128==0 && N%128==0 && K%64==0` 的切片走手写 `v_mmac` V8；真实变长分桶（如 `M≈4370`）自动回退 `rocblas`。后续可为 `mmac` 增加尾部/对齐垫片。
-- 尚未跑千步收敛与双种子出图画质对比（当前已完成 30 步端到端 loss 对齐：`0.355` vs `0.353`）。
+- 尚未跑千步收敛与双种子出图画质对比（当前已完成 30 步端到端 loss 对齐：`0.354` vs `0.353`）。
 - 未覆盖 `block_swap` 与 `jetfire_fused_nonlinear` 组合（当前显式保留原路径）。

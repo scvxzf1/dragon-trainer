@@ -88,6 +88,12 @@ def _bind_symbols(lib: ctypes.CDLL) -> ctypes.CDLL:
         ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
     ]
     lib.bw_epilogue_i32_bf16.restype = ctypes.c_int
+    lib.bw_epilogue_i32_bf16_lora16.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_float,
+        ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
+    ]
+    lib.bw_epilogue_i32_bf16_lora16.restype = ctypes.c_int
     lib.bw_mmac_rw_128x128_k64.argtypes = [
         ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
         ctypes.c_void_p, ctypes.c_void_p,
@@ -341,6 +347,101 @@ def make_bw_rowwise_forward(
     return forward, freed, packed
 
 
+class _BWRowwiseLoRA16Fn(torch.autograd.Function):
+    """Fuse base BW_I8 epilogue + LoRA(r=16) up + scale + add in one kernel."""
+
+    @staticmethod
+    def forward(ctx, x, w_packed, w_scale, bias, down_w, up_w, lora_scale, backend, lib):
+        x_2d = x.reshape(-1, x.shape[-1])
+        if x_2d.dtype != torch.bfloat16 or not x_2d.is_contiguous():
+            x_2d = x_2d.to(torch.bfloat16).contiguous()
+        dw = down_w.to(torch.bfloat16).contiguous()
+        uw = up_w.to(torch.bfloat16).contiguous()
+        lx = F.linear(x_2d, dw)  # [M, 16]
+        m, k = x_2d.shape
+        n = w_packed.shape[1] if backend == "rocblas" else w_packed.shape[0]
+        ctx.save_for_backward(w_packed, w_scale, x_2d, lx, dw, uw)
+        ctx.lora_scale = float(lora_scale)
+        ctx.backend = backend
+        ctx.lib = lib
+        ctx.orig_dtype = x.dtype
+        ctx.orig_shape = x.shape
+        ctx.down_dtype = down_w.dtype
+        ctx.up_dtype = up_w.dtype
+
+        if m < 17 or (k & 7) != 0 or (n & 7) != 0 or (n & 3) != 0 or uw.shape != (n, 16):
+            y = _bw_fwd_2d(x_2d, w_packed, w_scale, bias, backend, lib)
+            y = y + F.linear(lx, uw) * float(lora_scale)
+            return y.reshape(*x.shape[:-1], n).to(x.dtype)
+
+        if bias is not None and (bias.dtype != torch.bfloat16 or not bias.is_contiguous()):
+            bias = bias.to(torch.bfloat16).contiguous()
+        b_ptr = ctypes.c_void_p(bias.data_ptr()) if bias is not None else ctypes.c_void_p(0)
+        q_x, s_x = bw_quantize_rowwise(x_2d, lib)
+        w_rhs = w_packed if backend == "rocblas" else w_packed.T
+        c_i32 = torch._int_mm(q_x, w_rhs)
+        y = torch.empty((m, n), dtype=torch.bfloat16, device=x_2d.device)
+        rc = lib.bw_epilogue_i32_bf16_lora16(
+            ctypes.c_void_p(c_i32.data_ptr()),
+            ctypes.c_void_p(s_x.data_ptr()), ctypes.c_void_p(w_scale.data_ptr()),
+            b_ptr, ctypes.c_void_p(lx.data_ptr()), ctypes.c_void_p(uw.data_ptr()),
+            ctypes.c_float(float(lora_scale)),
+            ctypes.c_void_p(y.data_ptr()), m, n, _current_stream_ptr(x_2d.device),
+        )
+        if rc != 0:
+            raise RuntimeError(f"bw_epilogue_i32_bf16_lora16 failed with HIP error {rc}")
+        return y.reshape(*x.shape[:-1], n).to(x.dtype)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, dy):
+        w_packed, w_scale, x_2d, lx, dw, uw = ctx.saved_tensors
+        ls = ctx.lora_scale
+        dy_2d = dy.reshape(-1, dy.shape[-1])
+        if dy_2d.dtype != torch.bfloat16 or not dy_2d.is_contiguous():
+            dy_2d = dy_2d.to(torch.bfloat16).contiguous()
+        dx_base = _bw_bwd_2d(dy_2d, w_packed, w_scale, ctx.backend, ctx.lib) if ctx.needs_input_grad[0] else None
+        d_up = (dy_2d.T @ lx) * ls if ctx.needs_input_grad[5] else None
+        d_lx = (dy_2d @ uw) * ls if (ctx.needs_input_grad[0] or ctx.needs_input_grad[4]) else None
+        d_down = (d_lx.T @ x_2d) if ctx.needs_input_grad[4] else None
+        if dx_base is not None:
+            dx = (dx_base + d_lx @ dw).reshape(ctx.orig_shape).to(ctx.orig_dtype)
+        else:
+            dx = None
+        return (
+            dx, None, None, None,
+            d_down.to(ctx.down_dtype) if d_down is not None else None,
+            d_up.to(ctx.up_dtype) if d_up is not None else None,
+            None, None, None,
+        )
+
+
+def _is_fusable_lora16(lora: nn.Module) -> bool:
+    if os.environ.get("DRAGON_BW_INT8_FUSE_LORA", "1").strip().lower() in {"0", "false", "no", "off"}:
+        return False
+    return (
+        type(lora).__name__ == "LoRAModule"
+        and getattr(lora, "lora_dim", None) == 16
+        and isinstance(getattr(lora, "lora_down", None), nn.Linear)
+        and isinstance(getattr(lora, "lora_up", None), nn.Linear)
+        and getattr(lora.lora_down, "bias", None) is None
+        and getattr(lora.lora_up, "bias", None) is None
+        and getattr(lora, "dropout", None) is None
+        and getattr(lora, "rank_dropout", None) is None
+        and getattr(lora, "module_dropout", None) is None
+        and not getattr(lora, "_has_channel_scale", False)
+        and not getattr(lora, "_has_gate", False)
+        and "_forward" not in vars(lora)
+    )
+
+
+def _skip_suffixes() -> tuple[str, ...]:
+    raw = os.environ.get("DRAGON_BW_INT8_SKIP", "").strip()
+    if not raw:
+        return ()
+    return tuple(s.strip() for s in raw.split(",") if s.strip())
+
+
 def apply_bw_rowwise_to_training_model(
     *,
     unet: nn.Module,
@@ -366,9 +467,12 @@ def apply_bw_rowwise_to_training_model(
         raise RuntimeError(
             f"DRAGON_BW_INT8_BACKEND={backend!r} requested, but Hygon BW HIP INT8 backend failed to load"
         )
-    lora_patched = module_replaced = patched_bases = freed_bytes = packed_bytes = 0
+    lora_patched = module_replaced = patched_bases = fused_loras = freed_bytes = packed_bytes = 0
+    skip_suffixes = _skip_suffixes()
     for paths in aliases:
         if not all(in_scope_fn(name, scope) for name in paths):
+            continue
+        if skip_suffixes and any(name.endswith(skip_suffixes) for name in paths):
             continue
         layer = unet.get_submodule(paths[0])
         if not is_frozen_fn(layer, min_features):
@@ -376,7 +480,45 @@ def apply_bw_rowwise_to_training_model(
         forward, freed, packed = make_bw_rowwise_forward(layer, backend=backend, pack_device=pack_device)
         loras = loras_by_linear.get(id(layer))
         if loras:
-            freed = install_lora_fn(layer, loras, forward)
+            if len(loras) == 1 and _is_fusable_lora16(loras[0]):
+                lora = loras[0]
+                def _make_fused_fwd(_layer, _lora, _lib, _backend, _fallback):
+                    def _fused_forward(inputs: torch.Tensor) -> torch.Tensor:
+                        if not _lora.enabled or not _lora.training or getattr(_lora, "_fused", False):
+                            return _fallback(inputs)
+                        ws = _layer._bw_i8_scale_bits.view(torch.float32)
+                        bias = _layer.bias
+                        if bias is not None and bias.device != inputs.device:
+                            bias = bias.to(inputs.device)
+                        wp = _layer._bw_i8_weight
+                        if wp.device != inputs.device:
+                            wp = wp.to(inputs.device)
+                            ws = ws.to(inputs.device)
+                        ls = float(_lora.multiplier) * float(_lora.scale)
+                        return _BWRowwiseLoRA16Fn.apply(
+                            inputs, wp, ws, bias,
+                            _lora.lora_down.weight, _lora.lora_up.weight,
+                            ls, _backend, _lib,
+                        )
+                    return _fused_forward
+                layer.forward = _make_fused_fwd(layer, loras[0], lib, backend, forward)
+                loras[0].org_forward = forward
+                # Replace LoRA's own forward so it doesn't recompute delta!
+                # Careful: keep lora.org_module_ref intact for checkpoint/merge.
+                orig_lora_fwd = loras[0].forward
+                def _make_bypass(_fused_fn, _orig_fn, _lora):
+                    def _bypass(x):
+                        if not _lora.enabled or not _lora.training or getattr(_lora, "_fused", False):
+                            return _orig_fn(x)
+                        return _fused_fn(x)
+                    return _bypass
+                loras[0].forward = _make_bypass(layer.forward, orig_lora_fwd, loras[0])
+                from library.runtime.convrot.free_base import free_linear_weight_storage
+                freed = free_linear_weight_storage(layer)
+                layer.weight.untyped_storage().resize_(0)
+                fused_loras += 1
+            else:
+                freed = install_lora_fn(layer, loras, forward)
             lora_patched += len(loras)
             patched_bases += 1
         else:
@@ -390,8 +532,8 @@ def apply_bw_rowwise_to_training_model(
         packed_bytes += packed
     skipped = len(aliases) - patched_bases - module_replaced
     logger.info(
-        "Hygon BW native INT8 (%s) applied: lora_bases=%d plain=%d skipped=%d freed=%.2fGB packed=%.2fGB",
-        backend, patched_bases, module_replaced, skipped,
+        "Hygon BW native INT8 (%s) applied: lora_bases=%d (fused_r16=%d) plain=%d skipped=%d freed=%.2fGB packed=%.2fGB",
+        backend, patched_bases, fused_loras, module_replaced, skipped,
         freed_bytes / (1024 ** 3), packed_bytes / (1024 ** 3),
     )
     _ = (mode, scale_format, backward_scale_format)

@@ -90,7 +90,7 @@ def _rotate(x, rope, tables=None):
     return x * cos.unsqueeze(-2) + torch.cat((-b, a), -1) * sin.unsqueeze(-2)
 
 
-def _attention_heads(q, k, v, rope, heads, tables=None, *, use_flash=False):
+def _attention_heads(q, k, v, rope, heads, tables=None, *, use_flash=False, q_weight=None, k_weight=None):
     shape = (*q.shape[:2], heads, q.shape[-1] // heads)
     if use_flash:
         if not (q.device == k.device == v.device == rope.device):
@@ -101,8 +101,18 @@ def _attention_heads(q, k, v, rope, heads, tables=None, *, use_flash=False):
     if tables is None:
         tables = _rope_tables(rope)
     if rope_fusion_enabled() and not rope.requires_grad:
-        q, k = fused_qknorm_rope_cos_sin(q, k, *tables, interleaved=False, layout="bshd")
+        q, k = fused_qknorm_rope_cos_sin(
+            q, k, *tables, q_weight=q_weight, k_weight=k_weight, interleaved=False, layout="bshd"
+        )
     else:
+        if q_weight is not None:
+            q = fast_rms_norm(q, q_weight) if q.is_cuda and norm_fusion_enabled() else (
+                q.float() * torch.rsqrt(q.float().square().mean(-1, keepdim=True) + 1e-6)
+            ).to(q.dtype) * q_weight
+        if k_weight is not None:
+            k = fast_rms_norm(k, k_weight) if k.is_cuda and norm_fusion_enabled() else (
+                k.float() * torch.rsqrt(k.float().square().mean(-1, keepdim=True) + 1e-6)
+            ).to(k.dtype) * k_weight
         q = _rotate(q, rope, tables)
         k = _rotate(k, rope, tables)
     return q.to(v.dtype), k.to(v.dtype), v.reshape(shape)
@@ -123,8 +133,10 @@ def _check_flash(head_dim, tensor=None):
         )
 
 
-def _attention(q, k, v, rope, heads, tables=None, *, use_flash=False):
-    q, k, v = _attention_heads(q, k, v, rope, heads, tables, use_flash=use_flash)
+def _attention(q, k, v, rope, heads, tables=None, *, use_flash=False, q_weight=None, k_weight=None):
+    q, k, v = _attention_heads(
+        q, k, v, rope, heads, tables, use_flash=use_flash, q_weight=q_weight, k_weight=k_weight
+    )
     if use_flash:
         return attention_dispatch.dispatch_attention(
             q.contiguous(), k.contiguous(), v.contiguous(), attention_dispatch.AttentionParams(attn_mode='flash')
@@ -145,10 +157,12 @@ def _flash_seqlens(spans, total, device):
     return torch.tensor(offsets, dtype=torch.int32, device=device), longest
 
 
-def _attention_packed(q, k, v, rope, heads, spans, tables=None, *, use_flash=False):
+def _attention_packed(q, k, v, rope, heads, spans, tables=None, *, use_flash=False, q_weight=None, k_weight=None):
     # Keep BLHD until dispatch and concatenate its flattened outputs directly.
     # Each sample attends only to its own image and true-length text tokens.
-    q, k, v = _attention_heads(q, k, v, rope, heads, tables, use_flash=use_flash)
+    q, k, v = _attention_heads(
+        q, k, v, rope, heads, tables, use_flash=use_flash, q_weight=q_weight, k_weight=k_weight
+    )
     if use_flash:
         batch, total, _, head_dim = q.shape
         if batch != 1:
@@ -329,7 +343,7 @@ class _Block(nn.Module):
     def forward_packed(self, x, rope, modulation, spans):
         return self(x, rope, modulation, spans=spans)
 
-    def _qkv(self, y):
+    def _qkv(self, y, *, fuse_qk_norm: bool = False):
         projections = (self.proj["q"], self.proj["k"], self.proj["v"])
         if isinstance(y, tuple) or _has_jetfire_projection(projections):
             from library.quantization.jetfire_fused_wiring import project_shared_input
@@ -339,8 +353,9 @@ class _Block(nn.Module):
             if self._allow_qkv_pack and not getattr(self, "_jetfire_fused_enabled", False) and pack_fusion_enabled():
                 packed = self._packed_qkv()
             q, k, v = packed(y) if packed is not None else (layer(y) for layer in projections)
-        q = self.q_norm(q.unflatten(-1, (self.heads, -1))).flatten(2)
-        k = self.k_norm(k.unflatten(-1, (self.heads, -1))).flatten(2)
+        if not fuse_qk_norm:
+            q = self.q_norm(q.unflatten(-1, (self.heads, -1))).flatten(2)
+            k = self.k_norm(k.unflatten(-1, (self.heads, -1))).flatten(2)
         return q, k, v
 
     def _ffn_input(self, x, out, gate, scale, shift, dtype, use_norm, spans=None, sample_ids=None):
@@ -369,8 +384,16 @@ class _Block(nn.Module):
             y = moss_norm(self, x, self.norm1, scale_a, shift_a, dtype, None, "qkv")
         else:
             y = _modulate(self.norm1, x, scale_a, shift_a, dtype, use_norm, None, None)
-        q, k, v = self._qkv(y)
-        attn_out = self.proj['o'](_attention(q, k, v, rope, self.heads, tables, use_flash=self.attn_mode == 'flash'))
+        fuse_qk = (
+            x.is_cuda and rope_fusion_enabled() and not rope.requires_grad
+            and _plain_norm(self.q_norm) and _plain_norm(self.k_norm)
+        )
+        q, k, v = self._qkv(y, fuse_qk_norm=fuse_qk)
+        attn_out = self.proj['o'](_attention(
+            q, k, v, rope, self.heads, tables, use_flash=self.attn_mode == 'flash',
+            q_weight=self.q_norm.weight if fuse_qk else None,
+            k_weight=self.k_norm.weight if fuse_qk else None,
+        ))
         if fused and (getattr(self, "_jetfire_mlp_ok", False) or getattr(self, "_jetfire_down_ok", False)):
             from library.quantization.jetfire_fused_wiring import moss_ffn
             x = _residual(x, attn_out, gate_a, use_norm)
@@ -398,8 +421,16 @@ class _Block(nn.Module):
             y = moss_norm(self, x, self.norm1, scale_a, shift_a, dtype, sample_ids, "qkv")
         else:
             y = _modulate(self.norm1, x, scale_a, shift_a, dtype, use_norm, spans, sample_ids)
-        q, k, v = self._qkv(y)
-        attn_out = _attention_packed(q, k, v, rope, self.heads, spans, tables, use_flash=self.attn_mode == 'flash')
+        fuse_qk = (
+            x.is_cuda and rope_fusion_enabled() and not rope.requires_grad
+            and _plain_norm(self.q_norm) and _plain_norm(self.k_norm)
+        )
+        q, k, v = self._qkv(y, fuse_qk_norm=fuse_qk)
+        attn_out = _attention_packed(
+            q, k, v, rope, self.heads, spans, tables, use_flash=self.attn_mode == 'flash',
+            q_weight=self.q_norm.weight if fuse_qk else None,
+            k_weight=self.k_norm.weight if fuse_qk else None,
+        )
         proj_o = self.proj['o'](attn_out)
         if fused and (getattr(self, "_jetfire_mlp_ok", False) or getattr(self, "_jetfire_down_ok", False)):
             from library.quantization.jetfire_fused_wiring import moss_ffn
