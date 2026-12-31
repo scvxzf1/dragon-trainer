@@ -363,10 +363,21 @@ def maybe_apply_jetfire_base(args, network, *, unet=None, accelerator=None) -> b
 
     mode = getattr(args, "jetfire_mode", "bidirectional_int8")
     device = getattr(accelerator, "device", None)
-    if mode == "forward_int8_backward_bf16" and getattr(device, "type", None) == "cuda":
-        from library.training.compat.quant_checks import jetfire_backward_error
+    if getattr(device, "type", None) == "cuda":
+        from library.training.compat.quant_checks import (
+            jetfire_arch_warning,
+            jetfire_backward_error,
+        )
 
-        error = jetfire_backward_error(mode, torch.cuda.get_device_capability(device))
+        try:
+            capability = torch.cuda.get_device_capability(device)
+        except Exception:  # noqa: BLE001 - a failed capability probe leaves the architecture unknown
+            capability = None
+        warning = jetfire_arch_warning(capability)
+        if warning:
+            _, msg = warning
+            logger.warning("[jetfire] %s", msg)
+        error = jetfire_backward_error(mode, capability)
         if error:
             raise ValueError(error)
 

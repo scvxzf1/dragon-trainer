@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from library.config.normalize import normalize_base_compute
 from library.datasets.subsets import normalize_sample_ratio
 from library.training.compat_matrix import check_training_compat
 from web.services.continue_lora_service import inspect_continue_lora_weight as _inspect_continue_lora_weight
@@ -21,7 +22,6 @@ from web.services.config.preflight_runtime import (
     ROOT,
     _bool_value,
     _count_source_images,
-    _nonnegative_float_value,
     _normalize_path_pattern,
     _positive_int_or_none,
     _resolve_project_path,
@@ -68,7 +68,7 @@ def _inspect_network_weight_impl(
 
 @dataclass(frozen=True)
 class _CudaDeviceProbe:
-    """Local CUDA context for the sm<80-only fp16 inner-path switches."""
+    """Local CUDA context for the FP16 inner-path switches and Jetfire."""
 
     available: bool
     capability: tuple[int, int] | None
@@ -113,7 +113,13 @@ def _flag_enabled(cfg: dict[str, Any], flag: str) -> bool:
 
 
 def _fp16_inner_path_requires_probe(cfg: dict[str, Any]) -> bool:
-    return any(_flag_enabled(cfg, flag) for flag in FP16_INNER_PATH_FLAGS)
+    if any(_flag_enabled(cfg, flag) for flag in FP16_INNER_PATH_FLAGS):
+        return True
+    try:
+        return normalize_base_compute(cfg.get("base_compute")) == "w8a8_jetfire"
+    except ValueError:
+        # Leave invalid_base_compute reporting to check_training_compat.
+        return False
 
 
 def _probe_cuda_device() -> _CudaDeviceProbe:
@@ -140,7 +146,7 @@ def _probe_cuda_device() -> _CudaDeviceProbe:
 
 
 def _probe_cuda_device_for(cfg: dict[str, Any]) -> _CudaDeviceProbe | None:
-    """Probe CUDA only when one of the switches is on (avoids needless context)."""
+    """Probe local CUDA only for the FP16 inner-path switches or Jetfire."""
     if not _fp16_inner_path_requires_probe(cfg):
         return None
     return _probe_cuda_device()

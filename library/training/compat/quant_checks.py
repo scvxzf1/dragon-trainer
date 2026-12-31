@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator, Mapping
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any
 
 from library.config.normalize import (
     FP8_BASE_RECIPES,
@@ -12,11 +13,10 @@ from library.config.normalize import (
 )
 from library.models.family_registry import ModelFamilySpec
 from library.training.compat.policy import (
-    _CompatBuilder,
     _bool_value,
+    _CompatBuilder,
     _get,
 )
-
 
 # These are loader-owned header formats.  ``supports_mixed_nf4_export`` is a
 # broader capability and also covers the canonical manifest used by Z-Image and
@@ -301,6 +301,39 @@ def jetfire_backward_error(mode: str, capability: tuple[int, int] | None) -> str
     return None
 
 
+def _jetfire_arch_warnings(
+    capabilities: tuple[tuple[int, int] | None, ...],
+) -> Iterator[tuple[str, str]]:
+    """Group selected GPUs by dispatch path, including mixed generations."""
+    generic, fallback = [], []
+    for cap in sorted({cap for cap in capabilities if cap is not None}):
+        label = f"SM{cap[0]}{cap[1]}"
+        if cap >= (8, 0) and cap != (8, 6):
+            generic.append(label)
+        elif cap < (7, 5):
+            fallback.append(label)
+    if generic:
+        message = (
+            f"{', '.join(generic)}: Jetfire has tuned kernels only for SM75 and SM86. "
+            "These GPUs safely use generic SM80+ native CUDA kernels without SM86 S12, "
+            "tail-wave splitting or K128 optimizations. Performance is untested on these "
+            "architectures. On SM89/SM90+, consider benchmarking native FP8 as well."
+        )
+        yield "jetfire_arch_unverified_sm80_plus", message
+    if fallback:
+        message = (
+            f"{', '.join(fallback)}: Jetfire cannot use the native SM75/SM86 CUDA cubins "
+            "on GPUs below SM75 and automatically falls back to Triton or ATen. "
+            "Dense BF16 backward still requires SM80+."
+        )
+        yield "jetfire_arch_unverified_pre_sm75", message
+
+
+def jetfire_arch_warning(capability: tuple[int, int] | None) -> tuple[str, str] | None:
+    """Return the preflight hint for a single worker's device."""
+    return next(_jetfire_arch_warnings((capability,)), None)
+
+
 def _check_jetfire_compat(
     out: _CompatBuilder,
     config: Mapping[str, Any] | object,
@@ -331,6 +364,8 @@ def _check_jetfire_compat(
             out.error(f"invalid_{key}", key, str(exc))
     if not active:
         return
+    for code, message in _jetfire_arch_warnings(selected_device_capabilities or (device_capability,)):
+        out.warning(code, "base_compute", message)
     mode = _get(config, "jetfire_mode", "bidirectional_int8")
     # All selected workers need dense BF16 support. Without a hardware snapshot
     # the worker checks its own resolved accelerator before packing weights.
