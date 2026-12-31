@@ -125,6 +125,7 @@ PRODUCTION_ENTRIES = frozenset(
         *BM64,
         "jf_tr_64x64_u8",
         "jf_tr_64x64_f32",
+        "jf_lora_up_add_fp16",
         *(
             f"jf_q_{dtype}_{suffix}"
             for dtype in ("bf16", "fp16", "fp32")

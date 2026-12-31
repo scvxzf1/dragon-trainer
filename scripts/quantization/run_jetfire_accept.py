@@ -84,7 +84,7 @@ CUDA_PARITY = (
     "tests/test_moss_retain_attention.py::test_cuda_retain_attention_matches_full_checkpoint",
     "tests/test_moss_qtip_retain_attention_static.py::test_cuda_qtip_lora_parity",
 )
-TARGETS = {"sm75": ("75", "75", 39), "sm86": ("80", "86", 75)}
+TARGETS = {"sm75": ("75", "75", 40), "sm86": ("80", "86", 75)}
 FORBIDDEN = ("cp.async", "L2::256B", "m16n8k32", "cvt.rn.bf16", "m16n8k16")
 OFFLINE = {"CUDA_VISIBLE_DEVICES": "", "PYTORCH_NVML_BASED_CUDA_CHECK": "1"}
 PYTEST_ENV = {"PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1", "PYTEST_ADDOPTS": "", "PYTEST_PLUGINS": ""}
@@ -237,7 +237,7 @@ def host_manifest(arch):
     entries = names("kFnNames")
     if arch == "sm75":
         entries = names("kSm75GemmNames") + [
-            name for name in entries if name.startswith(("jf_q_", "jf_tr_64x64_"))
+            name for name in entries if name.startswith(("jf_q_", "jf_tr_64x64_")) or name == "jf_lora_up_add_fp16"
         ]
         entries.extend(names("kSm75Bm64Names"))
         if "jf_sm75_lora::names" not in source:

@@ -484,8 +484,8 @@ def test_sm75_ptx_allowlist_and_symbols(unit):
     else:
         _assert_sm75_ptx(ptx, log, entries)
         if unit == "compute_75":
-            expected = set(_GEMMS + _AUX + audit.LORA_U3 + audit.BM64)
-            assert len(entries) == 39 and entries.keys() == expected, (
+            expected = set(_GEMMS + _AUX + audit.LORA_U3 + audit.BM64) | {"jf_lora_up_add_fp16"}
+            assert len(entries) == 40 and entries.keys() == expected, (
                 entries.keys() - expected, expected - entries.keys(),
             )
 

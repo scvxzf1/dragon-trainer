@@ -2074,4 +2074,75 @@ extern "C" __global__ void jf_norm_bwd_params_bf16(
     if (DB != nullptr) atomicAdd(DB + col, db_acc);
 }
 #endif  // SM80+ BF16 kernels
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+// Four 32x32 warps. With 128 threads U3's two-loaders-per-row panel
+// covers exactly 64 rows, including zero fill for M, N and rank tails.
+extern "C" __global__ void jf_lora_up_add_fp16(
+    const uint16_t* __restrict__ BASE, const uint16_t* __restrict__ H,
+    const uint16_t* __restrict__ W, uint16_t* __restrict__ OUT, int M, int N, int R
+) {
+    using jf_sm75_lora::pitch;
+    constexpr int BM = 64, BN = 64;
+    const int row_tile = blockIdx.z * gridDim.y + blockIdx.y;
+    if (row_tile >= (M + BM - 1) / BM) return;
+    const int bm = row_tile * BM, bn = blockIdx.x * BN;
+    const int lane = threadIdx.x & 31, wm = threadIdx.x / 64, wn = (threadIdx.x / 32) & 1;
+    __shared__ __align__(16) uint16_t sH[BM * pitch], sW[BN * pitch];
+    const int offset = (lane & 15) * pitch + (lane >> 4) * 8;
+    const uint32_t ha = cvta_smem(sH + wm * 32 * pitch + offset);
+    const uint32_t wa = cvta_smem(sW + wn * 32 * pitch + offset);
+    constexpr int panel_stride = 16 * pitch * sizeof(uint16_t);
+    float acc[2][4][4] = {};
+    #pragma unroll 1
+    for (int k = 0; k < R; k += jf_sm75_lora::rank_tile) {
+        if (k) __syncthreads();  // Retire both panels before reusing them.
+        jf_sm75_lora::load_panel(sH, H, bm, M, R, k);
+        jf_sm75_lora::load_panel(sW, W, bn, N, R, k);
+        __syncthreads();
+        uint32_t a[2][4];
+        jf_ldmatrix_x4(ha, a[0]);
+        jf_ldmatrix_x4(ha + panel_stride, a[1]);
+        #pragma unroll
+        for (int p = 0; p < 2; ++p) {
+            uint32_t b[4];
+            jf_ldmatrix_x4(wa + p * panel_stride, b);
+            #pragma unroll
+            for (int s = 0; s < 4; s += 2) {
+                #pragma unroll
+                for (int m = 0; m < 2; ++m) {
+                    #pragma unroll
+                    for (int n = 0; n < 2; ++n) {
+                        jf_mma_f16_m16n8k8(a[m][s], a[m][s + 1], b[s + n], acc[m][2 * p + n]);
+                    }
+                }
+            }
+        }
+    }
+
+    // Keep the delta in FP32 until after the residual add. Odd strides
+    // and offset views may leave a pair only half-word aligned.
+    const bool paired = !(N & 1) && !((uintptr_t(BASE) | uintptr_t(OUT)) & 3u);
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int row = bm + wm * 32 + i * 8 + (lane >> 2);
+        if (row >= M) continue;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int col = bn + wn * 32 + j * 8 + (lane & 3) * 2;
+            if (col >= N) continue;
+            const int64_t idx = int64_t(row) * N + col;
+            const float* delta = acc[i / 2][j] + (i & 1) * 2;
+            if (paired) {
+                const uint32_t pair = *reinterpret_cast<const uint32_t*>(BASE + idx);
+                *reinterpret_cast<uint32_t*>(OUT + idx) = jf_pack_fp16x2(
+                    jf_fp16_to_float(uint16_t(pair)) + delta[0], jf_fp16_to_float(pair >> 16) + delta[1]);
+            } else {
+                OUT[idx] = jf_float_to_fp16(jf_fp16_to_float(BASE[idx]) + delta[0]);
+                if (col + 1 < N) OUT[idx + 1] = jf_float_to_fp16(jf_fp16_to_float(BASE[idx + 1]) + delta[1]);
+            }
+        }
+    }
+}
+#endif  // SM75 standalone LoRA
 #endif  // JETFIRE_CUDA_KERNELS_CU

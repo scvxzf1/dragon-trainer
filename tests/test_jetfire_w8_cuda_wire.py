@@ -125,7 +125,7 @@ def test_sm75_switch_and_rank_table(tmp_path):
     assert names == list(lora.U3[:4] * 16 + lora.U3[4:8] * 16 + lora.U3[8:] * 32)
 
 
-@pytest.mark.parametrize(("compute", "sm", "count"), [(75, 75, 39), (80, 86, 75)])
+@pytest.mark.parametrize(("compute", "sm", "count"), [(75, 75, 40), (80, 86, 75)])
 def test_production_symbols_and_resources(tmp_path, compute, sm, count):
     for tool in ("nvcc", "ptxas", "cuobjdump", "nvdisasm"):
         if not (base.BIN / tool).is_file():

@@ -102,6 +102,7 @@ enum FnId {
     FN_SM86_BM64_N128_2STAGE,
     FN_SM86_LORA_TAIL_BN64,
     FN_TR_128X64_U8,
+    FN_LORA_UP_ADD_FP16,
     FN_COUNT
 };
 
@@ -181,6 +182,7 @@ static const char* kFnNames[FN_COUNT] = {
     "jf_sm86_bm64_n128_2stage",
     "jf_sm86_lora_tail_bn64",
     "jf_tr_128x64_u8",
+    nullptr,  // FN_LORA_UP_ADD_FP16 is loaded with the SM75-only LoRA entries.
 };
 
 // Same scale/output bit order and 18 arguments as FnId 8..15.
@@ -393,6 +395,10 @@ static void load_device(DeviceState& ds, int dev, const std::string* cubin_path)
                 res = cuFuncSetAttribute(fn, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, kSm75Bm64Smem);
                 TORCH_CHECK(res == CUDA_SUCCESS, "cuFuncSetAttribute(", name, ") failed: ", (int)res);
             }
+            auto& up_add = ds.fns[FN_LORA_UP_ADD_FP16];
+            res = cuModuleGetFunction(&up_add, ds.mod, "jf_lora_up_add_fp16");
+            TORCH_CHECK(res == CUDA_SUCCESS && up_add != nullptr,
+                        "cuModuleGetFunction(jf_lora_up_add_fp16) failed: ", (int)res);
         }
         if (cubin_path) g_cubin_paths[cap] = path;
     } catch (...) {
@@ -570,6 +576,27 @@ static torch::Tensor jf_lora_up_add_internal(
     c10::cuda::CUDAGuard guard(base.device());
     DeviceState& ds = ensure_device_loaded(base.get_device());
     ds.count_dispatch(DK_LORA_UP_FALLBACK);
+    if (ds.is_sm75 && base.scalar_type() == torch::kHalf && hidden.scalar_type() == torch::kHalf &&
+        weight.scalar_type() == torch::kHalf && M > 0 && N > 0 && R >= 1 && R <= 64) {
+        auto base_c = base.contiguous();
+        auto hidden_c = hidden.contiguous();
+        auto weight_c = weight.contiguous();
+        auto out = torch::empty_like(base_c);
+        const void* bp = base_c.data_ptr();
+        const void* hp = hidden_c.data_ptr();
+        const void* wp = weight_c.data_ptr();
+        void* op = out.data_ptr();
+        int m = (int)M, n = (int)N, r = (int)R;
+        void* params[] = { &bp, &hp, &wp, &op, &m, &n, &r };
+        const auto grid = tile_grid((M + 63) / 64, (N + 63) / 64);
+        CUstream stream = (CUstream)at::cuda::getCurrentCUDAStream().stream();
+        CUresult res = cuLaunchKernel(
+            checked_fn(ds, FN_LORA_UP_ADD_FP16), grid.x, grid.y, grid.z,
+            128, 1, 1, 0, stream, params, nullptr
+        );
+        TORCH_CHECK(res == CUDA_SUCCESS, "jf_lora_up_add_fp16 launch failed: ", (int)res);
+        return out;
+    }
     if (M == 0 || N == 0 || R == 0 || R > 64 || base.scalar_type() != torch::kBFloat16 ||
         !ds.has_bf16_kernel(FN_LORA_UP_ADD_BF16)) {
         // Turing cannot rely on a dense BF16 matmul in the ATen fallback either.
@@ -1183,6 +1210,14 @@ torch::Tensor cuda_lora_up_add_any(
     const torch::Tensor& hidden,
     const torch::Tensor& weight
 ) {
+    // Internal GEMM callers also use the dense FP32 fallback. Only the
+    // standalone op requires a native output dtype and matching FP16 factors.
+    TORCH_CHECK_VALUE(base.scalar_type() == torch::kBFloat16 || base.scalar_type() == torch::kHalf,
+                      "_lora_up_add_any requires a BF16 or FP16 base");
+    if (base.scalar_type() == torch::kHalf) {
+        TORCH_CHECK_VALUE(hidden.scalar_type() == torch::kHalf && weight.scalar_type() == torch::kHalf,
+                          "_lora_up_add_any requires FP16 hidden and weight for an FP16 base");
+    }
     return jf_lora_up_add_internal(base, hidden, weight);
 }
 
@@ -2037,7 +2072,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("bias_opt"), py::arg("M"), py::arg("N"), py::arg("K"),
           py::arg("left_e8m0"), py::arg("right_e8m0"), py::arg("transpose_right"), py::arg("out_dtype_code"),
           py::arg("lora_h_opt") = py::none(), py::arg("lora_w_opt") = py::none(), py::arg("k128") = false);
-    m.def("jf_lora_up_add", &jf_lora_up_add, "Fused BF16 Tensor Core LoRA up + add");
+    m.def("jf_lora_up_add", &jf_lora_up_add, "Fused BF16 or SM75 FP16 Tensor Core LoRA up + add");
     m.def("jf_fused_gelu_quant", &jf_fused_gelu_quant, "Fused GeLU + 32x32 block INT8 quantizer");
     m.def("jf_fused_gelu_bwd", &jf_fused_gelu_bwd, "Fused GeLU backward");
     m.def("jf_fused_swiglu_quant", &jf_fused_swiglu_quant, "Fused SwiGLU + 32x32 block INT8 quantizer");

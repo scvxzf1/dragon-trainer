@@ -3,12 +3,14 @@
 During forward, pre-attention and post-attention activations are discarded like full
 gradient checkpointing; only the block inputs plus the attention output ``O`` and FP32
 ``logsumexp`` are retained (~1.00 GiB across 42 layers at 4096 tokens, dim=3072, H=24).
-During backward, ``post_attn`` and ``pre_attn`` QKV are recomputed once and
+During backward, ``post_attn`` (up to the last required activation) and QKV are recomputed once and
 attention backward runs directly from the retained ``(O, LSE)`` — avoiding the
 O(S^2) forward attention recomputation without retaining Q, K, V or FFN activations.
 """
 from __future__ import annotations
 
+import inspect
+import os
 import random
 import weakref
 from collections import deque
@@ -100,7 +102,84 @@ def _pre_attn(block, x, rope, modulation, tables, *, use_flash: bool):
     )
 
 
-def _post_attn(block, x, attn_flat, modulation):
+def _down_replay_options(block):
+    """Only bypass an unmodified, resident Jetfire Linear with one bound LoRA."""
+    from library.quantization import jetfire_fused_wiring as wiring
+    from library.quantization.jetfire_wiring import _make_base_forward
+
+    down = block.proj["ffn_down"]
+    chain = getattr(down, "_jetfire_adapters", None)
+    if (not getattr(block, "_jetfire_down_ok", False) or not getattr(block, "_jetfire_down_fp", False)
+            or type(down) is not nn.Linear or not chain or len(chain) != 1
+            or down.weight.requires_grad or (down.bias is not None and down.bias.requires_grad)
+            or down._compiled_call_impl is not None or nn.modules.module._has_any_global_hook()
+            or wiring._resolve_adapters(down) != chain or getattr(down, "_jetfire_rowwise", False)
+            or wiring._has_hooks(chain[0].lora_down) or wiring._has_hooks(chain[0].lora_up)
+            or getattr(getattr(down, wiring._SWAP_CODES, None), "_block_swap_placement_active", False)):
+        return None
+    # Like bind_jetfire_consumers, read the actual packing and backward options
+    # from the installed closure. Never infer backward scales or SR from defaults.
+    forward = getattr(down, "_jetfire_prequant_fused_lora_forward", None)
+    if (not inspect.isfunction(forward) or forward.__code__ not in _make_base_forward.__code__.co_consts
+            or forward.__name__ != "prequantized_lora"):
+        return None
+    return inspect.getclosurevars(forward).nonlocals
+
+
+class _FrozenTailVJP(torch.autograd.Function):
+    """Replay-only gradient edge for x2 + gate * Down. No consumer reads its value."""
+
+    @staticmethod
+    def forward(ctx, *inputs):
+        from library.quantization.jetfire_triton import _prequantized_lora_setup_context
+
+        *down_inputs, x2, gate, seed = inputs
+        _prequantized_lora_setup_context(ctx, down_inputs, None)
+        ctx.gate = gate
+        ctx.x_dtype, ctx.out_dtype = x2.dtype, down_inputs[0].dtype
+        # The incoming gradient already has the output metadata. Reuse its storage
+        # only as a target for _grads, without allocating a projection or residual.
+        return seed
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        from library.quantization.jetfire_triton import _lora_fused_autograd
+
+        # _residual_bwd with a frozen sample gate: mul uses FP32 opmath for
+        # half inputs and rounds once. Preserve eager promotion for mixed gates.
+        branch_dtype = torch.promote_types(ctx.out_dtype, ctx.gate.dtype)
+        dout = (grad_output.to(branch_dtype) * ctx.gate[:, None]).to(ctx.out_dtype)
+        down_grads = _lora_fused_autograd(ctx, dout)
+        # Seed x2 before norm2 contributes, and the carrier before LoRA down.
+        return (*down_grads, grad_output.to(ctx.x_dtype), None, None)
+
+
+def _replay_moss_ffn(block, x2, scale, shift, dtype, gate, options, seed):
+    """Match moss_ffn up to Down, including LoRA preparation and both dropout draws."""
+    from library.quantization import jetfire_fused_wiring as wiring
+
+    value = wiring.moss_norm(block, x2, block.norm2, scale, shift, dtype, None, "mlp")
+    combined = wiring.project(block.proj["ffn_up_gate"], value)
+    del value
+    hidden = wiring.fused_situ_glu_quantize_block_int8_2d(
+        combined, scale_format=block._jetfire_down_format, write_fp=block._jetfire_down_fp,
+    )
+    down = block.proj["ffn_down"]
+    result = wiring._project_prequantized(down, *hidden, wiring._consumer_scale_format(down), defer_down=True)
+    # A rejected epilogue already ran the ordinary projection. Never replay dropout twice.
+    if not isinstance(result, tuple):
+        return _residual(x2, result, gate, norm_fusion_enabled())
+    carrier, codes, scales, fmt, lora_h, lora_w = result
+    packed, bias = options["payload"](carrier)
+    return _FrozenTailVJP.apply(
+        carrier, codes, scales, packed.codes, packed.scales, bias, None, lora_h, lora_w,
+        *packed.shape, fmt, packed.scale_format, options["mode"], options["backward_scale_format"],
+        options["stochastic_rounding"], x2, gate, seed,
+    )
+
+
+def _post_attn(block, x, attn_flat, modulation, *, replay_grad=None):
+    """Return the block output, or just its VJP target when replay_grad is supplied."""
     _, _, gate_a, shift_f, scale_f, gate_f = modulation.unbind(1)
     dtype = _projection_dtype(block)
     fused = getattr(block, "_jetfire_fused_enabled", False)
@@ -110,6 +189,9 @@ def _post_attn(block, x, attn_flat, modulation):
         from library.quantization.jetfire_fused_wiring import moss_ffn
 
         x2 = _residual(x, attn_out, gate_a, use_norm)
+        options = _down_replay_options(block) if replay_grad is not None and not gate_f.requires_grad else None
+        if options is not None:
+            return _replay_moss_ffn(block, x2, scale_f, shift_f, dtype, gate_f, options, replay_grad)
         ffn_out = moss_ffn(block, x2, scale_f, shift_f, dtype, None)
     else:
         x2, y = block._ffn_input(x, attn_out, gate_a, scale_f, shift_f, dtype, use_norm)
@@ -135,9 +217,12 @@ def _attn_fwd_with_lse(q, k, v, *, mode: str):
         )
         return out, lse, rng_state, "flash"
     if mode == "efficient":
-        qh = q.contiguous().transpose(1, 2)
-        kh = k.contiguous().transpose(1, 2)
-        vh = v.contiguous().transpose(1, 2)
+        qc, kc, vc = q.contiguous(), k.contiguous(), v.contiguous()
+        from .sm75_fa2_fwd import can_use_sm75_fa2_fwd, sm75_fa2_fwd
+        if os.environ.get("DRAGON_SM75_FA2_BWD", "1") != "0" and can_use_sm75_fa2_fwd(qc, kc, vc):
+            out, lse = sm75_fa2_fwd(qc, kc, vc)
+            return out, lse, (None, None), "efficient"
+        qh, kh, vh = qc.transpose(1, 2), kc.transpose(1, 2), vc.transpose(1, 2)
         out_h, lse, seed, offset = torch.ops.aten._scaled_dot_product_efficient_attention(
             qh, kh, vh, None, True, 0.0, False,
         )
@@ -172,6 +257,11 @@ def _attn_bwd_with_lse(dout_blhd, q, k, v, out_blhd, lse, extra, mode: str):
         from .sm75_fa2_bwd import can_use_sm75_fa2_bwd, sm75_fa2_bwd
         if can_use_sm75_fa2_bwd(qc, kc, vc, oc, lse, dc):
             return sm75_fa2_bwd(dc, qc, kc, vc, oc, lse)
+        if seed is None or offset is None:
+            raise RuntimeError(
+                "SM75 FA2 forward ran without Philox state; keep DRAGON_SM75_FA2_BWD=1 for backward "
+                "or disable DRAGON_SM75_FA2_FWD=0 before forward."
+            )
         # PyTorch 2.12 SM75 CUTLASS backward can access invalid memory if oh loses its BSHD strides.
         qh, kh, vh = qc.transpose(1, 2), kc.transpose(1, 2), vc.transpose(1, 2)
         oh, dh = oc.transpose(1, 2), dc.transpose(1, 2)
@@ -387,7 +477,7 @@ class _RetainAttentionBlockFn(torch.autograd.Function):
         # Include pre slots here too: a tied parameter can contribute on both sides.
         attn_flat = out_blhd.detach().flatten(2).requires_grad_(need_pre)
         with _replay_segment(x.device, ctx.autocast, ctx.post_rng):
-            y = _post_attn(block, x, attn_flat, modulation)
+            y = _post_attn(block, x, attn_flat, modulation, replay_grad=grad_output)
         d_attn_flat, dx, dmod, *pgrads = _grads((y,), (attn_flat, x, modulation, *params), (grad_output,))
         del y, attn_flat
 

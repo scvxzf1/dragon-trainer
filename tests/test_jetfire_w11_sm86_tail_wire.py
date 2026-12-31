@@ -21,7 +21,7 @@ BN64 = "jf_sm86_lora_tail_bn64"
 FLAGS = ("-std=c++20", "-Wall", "-Wextra", "-Werror")
 
 
-@pytest.mark.parametrize(("compute", "sm", "count"), [(75, 75, 39), (80, 86, 75)])
+@pytest.mark.parametrize(("compute", "sm", "count"), [(75, 75, 40), (80, 86, 75)])
 def test_production_cubin(tmp_path, compute, sm, count):
     for tool in ("nvcc", "ptxas", "cuobjdump"):
         if not (audit.BIN / tool).is_file():

@@ -275,19 +275,24 @@ def _project_prequantized(module, x_fp, x_codes, x_scales, x_scale_format, *, de
     else:
         result = module._jetfire_prequant_base_forward(x_fp, x_codes, x_scales, x_scale_format)
 
-    # The standalone CUDA up-add is BF16-only, and Triton rounds its rank-16
-    # delta to BF16. Keep subsequent FP16 adapters on forward_with_base.
+    # Only the SM75 cubin exports the FP16 up-add. Check the projection's
+    # actual device once, including when the first adapter missed the GEMM.
+    fp16_up_add = (
+        bool(rest_chain) and cuda_ext_active and result.dtype == torch.float16
+        and result.device.type == "cuda" and result.device == x_fp.device
+        and _dispatch_profile(result.device, native_loaded=True)[0].cap == (7, 5)
+    )
     for adapter in rest_chain:
-        if (result.is_cuda and result.ndim >= 2 and result.dtype == torch.bfloat16
+        if (result.ndim >= 2 and (fp16_up_add or (result.is_cuda and result.dtype == torch.bfloat16))
                 and type(adapter.lora_up) is nn.Linear and not adapter._uses_fp32_compute()
                 and getattr(adapter.lora_up, "bias", None) is None
-                and (not torch.is_autocast_enabled("cuda") or torch.get_autocast_dtype("cuda") == torch.bfloat16)):
+                and (not torch.is_autocast_enabled("cuda") or torch.get_autocast_dtype("cuda") == result.dtype)):
             if cuda_ext_active and 1 <= adapter.lora_dim <= 64:
                 result = adapter._forward_with_base(
                     x_fp, result, up_add=torch.ops.dragon_jetfire._lora_up_add_any.default,
                 )
                 continue
-            if adapter.lora_dim == 16:
+            if result.dtype == torch.bfloat16 and adapter.lora_dim == 16:
                 result = adapter._forward_with_base(x_fp, result, up_add=torch.ops.dragon_jetfire._lora_up_add.default)
                 continue
         result = adapter.forward_with_base(x_fp, result)

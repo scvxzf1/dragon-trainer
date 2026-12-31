@@ -164,6 +164,9 @@ class BaseLoRAModule(torch.nn.Module):
 
     supports_conv2d: bool = False
     supports_packed_qkv: bool = False
+    # Only the builder can opt into skipping the initial buffer. Direct
+    # callers and T-LoRA always use the registered mask.
+    _identity_timestep_mask: torch.Tensor | None = None
 
     def __init__(
         self,
@@ -197,17 +200,37 @@ class BaseLoRAModule(torch.nn.Module):
         self.register_buffer("alpha", torch.tensor(alpha))
 
         self._has_channel_scale = False
-        # Default all-ones mask → identity multiply. Prefer applying the mask
-        # only on the training path (scaffold: `_gate` runs after the eval
-        # early-return; custom forwards should gate with `self.training`).
-        # Always-a-tensor avoids None-vs-Tensor branches under torch.compile.
-        # T-LoRA rebinds via LoRANetwork.set_timestep_mask.
         self.register_buffer(
             "_timestep_mask",
             torch.ones(1, lora_dim, dtype=torch.float32),
             persistent=False,
         )
         self.enabled = True
+
+    @property
+    def _timestep_mask_active(self) -> bool:
+        mask = self._buffers["_timestep_mask"]
+        # A shared mask rebound by set_timestep_mask is always active.
+        if mask is not self._identity_timestep_mask:
+            return True
+        # Eager copy_ bumps host metadata without reading device values.
+        # Dynamo cannot branch on a tensor version. Inference tensors lack one.
+        return not torch.compiler.is_compiling() and (
+            mask.is_inference() or mask._version != 0
+        )
+
+    @_timestep_mask_active.setter
+    def _timestep_mask_active(self, active: bool) -> None:
+        self._identity_timestep_mask = None if active else self._timestep_mask
+
+    def _apply(self, fn, recurse=True):
+        # Device/dtype moves can replace the buffer and reset its version.
+        if self._identity_timestep_mask is None:
+            return super()._apply(fn, recurse=recurse)
+        active = self._timestep_mask_active
+        result = super()._apply(fn, recurse=recurse)
+        self._timestep_mask_active = active
+        return result
 
     def _register_channel_scale(
         self,
@@ -457,6 +480,8 @@ class BaseLoRAModule(torch.nn.Module):
         )
 
     def _gate(self, lx: torch.Tensor, work: torch.dtype) -> torch.Tensor:
+        if not self._timestep_mask_active:
+            return lx
         mask = self._timestep_mask
         if _is_conv2d_layout(self, lx):
             mask = mask.reshape(1, -1, 1, 1)

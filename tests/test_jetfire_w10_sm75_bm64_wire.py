@@ -27,7 +27,7 @@ def test_small_m_header_invalidates_cache(monkeypatch):
 
 def test_host_manifest_and_bias_abi():
     assert audit.BM64 == BM64
-    assert len(audit.PRODUCTION_ENTRIES) == 39
+    assert len(audit.PRODUCTION_ENTRIES) == 40
     assert runner.host_manifest("sm75") == sorted(audit.PRODUCTION_ENTRIES)
     sm86 = runner.host_manifest("sm86")
     assert len(sm86) == len(set(sm86)) == 74
@@ -111,7 +111,7 @@ def test_sm75_production_cubin(tmp_path):
             pytest.skip(f"missing offline CUDA tool: {tool}")
     log, sass = audit.compile_unit(tmp_path, ops._KERNEL_CU, "sm75")
     ptx = (tmp_path / "sm75.ptx").read_text(encoding="utf-8")
-    assert runner.audit_ptx("sm75", ptx, log)["symbols"] == 39
+    assert runner.audit_ptx("sm75", ptx, log)["symbols"] == 40
     elf = audit.run_tool(tmp_path, "cuobjdump", "--dump-elf-symbols", "sm75.cubin")
     assert sorted(re.findall(r"STO_ENTRY\s+(\S+)", elf)) == sorted(audit.PRODUCTION_ENTRIES)
     assert not lora.FORBIDDEN_PTX.search(ptx)

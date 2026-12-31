@@ -234,6 +234,7 @@ def test_sm75_efficient_backward_dispatch_and_gradients(monkeypatch, seq, batch,
     if batch == 2 and heads == 24 and seq in (64, 129):
         # Exercise both a uniformly small dO and a mid-stream dK gain change.
         dout[:, :64].mul_(1e-4)
+    monkeypatch.setenv("DRAGON_SM75_FA2_FWD", "0")
     out, lse, extra, mode = retain._attn_fwd_with_lse(q, k, v, mode="efficient")
     assert mode == "efficient" and lse.size(2) >= seq
     # Poison the padding, even when CUTLASS happens to return the exact length.

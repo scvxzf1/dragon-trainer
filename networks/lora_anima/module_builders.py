@@ -357,6 +357,8 @@ def _instantiate_lora_module(
         **extra_kwargs,
     )
     lora.fp32_compute = bool(cfg.lora_fp32_compute)
+    if isinstance(lora, LoRAModule):
+        lora._timestep_mask_active = bool(getattr(cfg, "use_timestep_mask", False))
     lora.original_name = original_name
     return lora
 
