@@ -47,7 +47,7 @@ SM86_TEST = "test_sm86_partial_m_matches_full_tiles"
 SM86_MIN_CASES = 39
 BENCH_SCRIPT = "bench/jetfire_sm75_t10_accept.py"
 CPU = ["tests/test_jetfire_sm75_offline.py", P0, *(f"tests/test_jetfire_sm75_wave{i}.py" for i in (3, 4, 5))]
-TARGETS = {"sm75": ("75", "75", 39), "sm86": ("80", "86", 74)}
+TARGETS = {"sm75": ("75", "75", 39), "sm86": ("80", "86", 75)}
 FORBIDDEN = ("cp.async", "L2::256B", "m16n8k32", "cvt.rn.bf16", "m16n8k16")
 OFFLINE = {"CUDA_VISIBLE_DEVICES": "", "PYTORCH_NVML_BASED_CUDA_CHECK": "1"}
 PYTEST_ENV = {"PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1", "PYTEST_ADDOPTS": "", "PYTEST_PLUGINS": ""}
@@ -199,7 +199,9 @@ def host_manifest(arch):
 
     entries = names("kFnNames")
     if arch == "sm75":
-        entries = names("kSm75GemmNames") + [name for name in entries if name.startswith(("jf_q_", "jf_tr_"))]
+        entries = names("kSm75GemmNames") + [
+            name for name in entries if name.startswith(("jf_q_", "jf_tr_64x64_"))
+        ]
         entries.extend(names("kSm75Bm64Names"))
         if "jf_sm75_lora::names" not in source:
             raise Failure(3, "missing host table jf_sm75_lora::names")

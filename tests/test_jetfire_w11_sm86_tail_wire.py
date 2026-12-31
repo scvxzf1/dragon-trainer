@@ -21,7 +21,7 @@ BN64 = "jf_sm86_lora_tail_bn64"
 FLAGS = ("-std=c++20", "-Wall", "-Wextra", "-Werror")
 
 
-@pytest.mark.parametrize(("compute", "sm", "count"), [(75, 75, 39), (80, 86, 74)])
+@pytest.mark.parametrize(("compute", "sm", "count"), [(75, 75, 39), (80, 86, 75)])
 def test_production_cubin(tmp_path, compute, sm, count):
     for tool in ("nvcc", "ptxas", "cuobjdump"):
         if not (audit.BIN / tool).is_file():
@@ -193,7 +193,7 @@ void fallback(Request req) {
 int main() {
     constexpr auto key = "JETFIRE_SM86_TAIL";
     constexpr auto bm = FN_SM86_BM64_N128_2STAGE, bn = FN_SM86_LORA_TAIL_BN64;
-    static_assert(bm == 72 && bn == 73 && FN_COUNT == 74);
+    static_assert(bm == 72 && bn == 73 && FN_COUNT == 75);
     unsetenv(key);
     check({}, bm, 64, 24576);
     check({.R=1}, bn, 64, 36864);

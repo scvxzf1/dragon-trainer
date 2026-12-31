@@ -101,6 +101,7 @@ enum FnId {
     FN_ALIGNED_K128_LORA_BIAS,
     FN_SM86_BM64_N128_2STAGE,
     FN_SM86_LORA_TAIL_BN64,
+    FN_TR_128X64_U8,
     FN_COUNT
 };
 
@@ -179,6 +180,7 @@ static const char* kFnNames[FN_COUNT] = {
     "jf_aligned_k128_lora_bias",
     "jf_sm86_bm64_n128_2stage",
     "jf_sm86_lora_tail_bn64",
+    "jf_tr_128x64_u8",
 };
 
 // Same scale/output bit order and 18 arguments as FnId 8..15.
@@ -228,6 +230,11 @@ static inline bool sm75_fused_lora_enabled() {
 
 static inline bool sm86_tail_enabled() {
     const char* enabled = std::getenv("JETFIRE_SM86_TAIL");
+    return !enabled || std::string_view(enabled) == "1";
+}
+
+static inline bool tr_ilp2_enabled() {
+    const char* enabled = std::getenv("JETFIRE_TR_ILP2");
     return !enabled || std::string_view(enabled) == "1";
 }
 
@@ -730,12 +737,23 @@ static torch::Tensor jf_gemm_internal(
             auto ds_out = scales.data_ptr();
             int rp = (int)K_pad, cp = (int)N_pad, rt = rp / 32, ct = cp / 32;
             void* p_tr[] = { &sq, &ss, &dq, &ds_out, &rp, &cp, &rt, &ct };
-            CUresult res_tr = cuLaunchKernel(
-                checked_fn(ds, right_e8m0 ? FN_TR_U8 : FN_TR_F32),
-                (unsigned int)((N_pad + 63) / 64), (unsigned int)((K_pad + 63) / 64), 1,
-                256, 1, 1, 0, stream, p_tr, nullptr
-            );
-            TORCH_CHECK(res_tr == CUDA_SUCCESS, "jf_tr_64x64 launch failed: ", (int)res_tr);
+            const bool use_ilp2 = right_e8m0 && !ds.is_sm75 && tr_ilp2_enabled();
+            CUresult res_tr;
+            if (use_ilp2) {
+                res_tr = cuLaunchKernel(
+                    checked_fn(ds, FN_TR_128X64_U8),
+                    (unsigned int)((N_pad + 63) / 64), (unsigned int)((K_pad + 127) / 128), 1,
+                    256, 1, 1, 0, stream, p_tr, nullptr
+                );
+                TORCH_CHECK(res_tr == CUDA_SUCCESS, "jf_tr_128x64 launch failed: ", (int)res_tr);
+            } else {
+                res_tr = cuLaunchKernel(
+                    checked_fn(ds, right_e8m0 ? FN_TR_U8 : FN_TR_F32),
+                    (unsigned int)((N_pad + 63) / 64), (unsigned int)((K_pad + 63) / 64), 1,
+                    256, 1, 1, 0, stream, p_tr, nullptr
+                );
+                TORCH_CHECK(res_tr == CUDA_SUCCESS, "jf_tr_64x64 launch failed: ", (int)res_tr);
+            }
             return jetfire::dx::Transpose{std::move(codes), std::move(scales)};
         });
         rc_ptr = r_c_tmp.data_ptr<int8_t>();

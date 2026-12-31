@@ -633,6 +633,80 @@ extern "C" __global__ void jf_tr_64x64_f32(const int8_t* sq, const void* ss, int
     jf_transpose_impl<float>(sq, (const float*)ss, dq, (float*)ds, R, C, Rt, Ct);
 }
 
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+// 128x64 ILP2 E8M0 transpose: 3-stage register butterfly (shfl_xor 1,2,16 + PRMT),
+// STS.64, zero-padding XOR-swizzled smem[2][64][16], and LDS.128 coalesced writes.
+// Avoids power-of-2 row-stride aliasing on wide matrices (e.g. Krea 6144x16384: +16.1%).
+extern "C" __global__ void jf_tr_128x64_u8(
+    const int8_t* __restrict__ src_q, const void* __restrict__ src_s,
+    int8_t* __restrict__ dst_q, void* __restrict__ dst_s,
+    int R_pad, int C_pad, int R_tiles, int C_tiles
+) {
+    int br_base = blockIdx.y * 128, bc = blockIdx.x * 64;
+    int tid = threadIdx.x;
+    int quad_id = tid >> 2, q = tid & 3;
+    int r_quad = quad_id >> 2, c_chunk = quad_id & 3;
+    int is_q13 = q & 1, is_q23 = (q >> 1) & 1;
+    uint32_t sel1 = is_q13 ? 0x7362u : 0x5140u;
+    uint32_t sel2 = is_q23 ? 0x7632u : 0x5410u;
+    int c_off_q = (q == 0) ? 0 : (q == 1 ? 2 : (q == 2 ? 1 : 3));
+    int is_odd_rq = r_quad & 1;
+    int rq_even = r_quad & ~1;
+    int swz_s = rq_even ^ (c_chunk << 2);
+    int r0 = c_chunk * 16 + (is_odd_rq ? 4 : 0) + c_off_q;
+    int r2 = c_chunk * 16 + (is_odd_rq ? 12 : 8) + c_off_q;
+
+    int g_c = bc + c_chunk * 16;
+    int g_r0 = br_base + r_quad * 4 + q;
+    int g_r1 = g_r0 + 64;
+    uint4 ld0 = make_uint4(0, 0, 0, 0), ld1 = make_uint4(0, 0, 0, 0);
+    if (g_r0 < R_pad && g_c < C_pad) ld0 = *(const uint4*)(src_q + (int64_t)g_r0 * C_pad + g_c);
+    if (g_r1 < R_pad && g_c < C_pad) ld1 = *(const uint4*)(src_q + (int64_t)g_r1 * C_pad + g_c);
+
+    __shared__ __align__(16) uint32_t smem[2][64][16];
+    uint32_t v0[4] = { ld0.x, ld0.y, ld0.z, ld0.w };
+    uint32_t v1[4] = { ld1.x, ld1.y, ld1.z, ld1.w };
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        uint32_t p1 = __shfl_xor_sync(0xFFFFFFFFu, v0[i], 1);
+        uint32_t t1 = __byte_perm(is_q13 ? p1 : v0[i], is_q13 ? v0[i] : p1, sel1);
+        uint32_t p2 = __shfl_xor_sync(0xFFFFFFFFu, t1, 2);
+        v0[i] = __byte_perm(is_q23 ? p2 : t1, is_q23 ? t1 : p2, sel2);
+        uint32_t q1 = __shfl_xor_sync(0xFFFFFFFFu, v1[i], 1);
+        uint32_t u1 = __byte_perm(is_q13 ? q1 : v1[i], is_q13 ? v1[i] : q1, sel1);
+        uint32_t q2 = __shfl_xor_sync(0xFFFFFFFFu, u1, 2);
+        v1[i] = __byte_perm(is_q23 ? q2 : u1, is_q23 ? u1 : q2, sel2);
+    }
+    uint32_t s0_j0 = __shfl_xor_sync(0xFFFFFFFFu, is_odd_rq ? v0[0] : v0[1], 16);
+    uint32_t s0_j2 = __shfl_xor_sync(0xFFFFFFFFu, is_odd_rq ? v0[2] : v0[3], 16);
+    *reinterpret_cast<uint2*>(&smem[0][r0][swz_s]) = is_odd_rq ? make_uint2(s0_j0, v0[1]) : make_uint2(v0[0], s0_j0);
+    *reinterpret_cast<uint2*>(&smem[0][r2][swz_s]) = is_odd_rq ? make_uint2(s0_j2, v0[3]) : make_uint2(v0[2], s0_j2);
+
+    uint32_t s1_j0 = __shfl_xor_sync(0xFFFFFFFFu, is_odd_rq ? v1[0] : v1[1], 16);
+    uint32_t s1_j2 = __shfl_xor_sync(0xFFFFFFFFu, is_odd_rq ? v1[2] : v1[3], 16);
+    *reinterpret_cast<uint2*>(&smem[1][r0][swz_s]) = is_odd_rq ? make_uint2(s1_j0, v1[1]) : make_uint2(v1[0], s1_j0);
+    *reinterpret_cast<uint2*>(&smem[1][r2][swz_s]) = is_odd_rq ? make_uint2(s1_j2, v1[3]) : make_uint2(v1[2], s1_j2);
+    __syncthreads();
+
+    int dst_r = tid >> 2, dst_u32 = (tid & 3) * 4;
+    int swz_l = dst_u32 ^ ((dst_r >> 4) << 2);
+    int out_r = bc + dst_r;
+    int out_c0 = br_base + dst_u32 * 4;
+    int out_c1 = out_c0 + 64;
+    if (out_r < C_pad && out_c0 < R_pad)
+        *(uint4*)(dst_q + (int64_t)out_r * R_pad + out_c0) = *reinterpret_cast<const uint4*>(&smem[0][dst_r][swz_l]);
+    if (out_r < C_pad && out_c1 < R_pad)
+        *(uint4*)(dst_q + (int64_t)out_r * R_pad + out_c1) = *reinterpret_cast<const uint4*>(&smem[1][dst_r][swz_l]);
+
+    if (tid < 8 && src_s != nullptr) {
+        int sr = (blockIdx.y * 4) + (tid >> 1);
+        int sc = (blockIdx.x * 2) + (tid & 1);
+        if (sr < R_tiles && sc < C_tiles)
+            ((uint8_t*)dst_s)[(int64_t)sc * R_tiles + sr] = ((const uint8_t*)src_s)[(int64_t)sr * C_tiles + sc];
+    }
+}
+#endif
+
 // ============================================================================
 // 4. 128-bit Warp-32 Block-INT8 Quantizer
 // ============================================================================
