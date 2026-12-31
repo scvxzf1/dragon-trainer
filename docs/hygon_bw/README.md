@@ -60,6 +60,9 @@
 | [w3_intmm_lora_audit.md](w3_intmm_lora_audit.md) | MOSS 单层 `_int_mm` Tensile tile、Q/K/V `lora_down` 融合与残留 `add/mm` 调用点审计 |
 | [moss_full_ft_static_audit.md](moss_full_ft_static_audit.md) | MOSS 全量微调前置审计、BF16 舍入 CPU 探针、算子兼容矩阵与初始方案 |
 | [moss_full_ft_validation.md](moss_full_ft_validation.md) | MOSS 5.08B 全量微调单卡 25 步冒烟、冷启推理与 `A0..A8` 消融（`A8` 吞吐最高，`A7` 微步最快） |
+| [krea2_bw_static_audit.md](krea2_bw_static_audit.md) | `krea2_raw`（12.9B / GQA 48:12）BW 静态审计、P2 `B0/B1/B2` 入口与 64 GiB 全参显存边界（`47.76 GiB` 权重+梯度） |
+| [z_image_bw_static_audit.md](z_image_bw_static_audit.md) | `z_image`（30L / `dim=3840`）BW 静态审计、P2 `B0/B1/B2` 入口与 64 GiB 全参预算 |
+| [qwen21_bw_static_audit.md](qwen21_bw_static_audit.md) | `qwen_image_2_1`（32L / RGBA）BW 静态审计、`diffusers 0.38.0` 阻塞与 `preview_decode.py` 去 Alpha 风险 |
 | [scripts/hygon_bw/README.md](../../scripts/hygon_bw/README.md) | BW 环境档位、MOSS / Anima LoRA 启动脚本与 MOSS 全量微调一键入口（`safe`、`muon-balanced`、`muon-fast`） |
 
 ## 待办与明确边界
