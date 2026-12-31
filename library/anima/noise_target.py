@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import torch
 
+from library.anima.bw_fusion import bw_train_scope
 from library.training.forward import (
     build_forward_kwargs,
     compute_inversion_func_loss,
@@ -194,10 +195,11 @@ def forward_anima_velocity(anima, noisy, conditions, sigmas, *, context):
             t5_attn_mask=conditions.t5_attn_mask,
             timesteps=timesteps,
         )
-        prediction = anima(
-            noisy_5d, timesteps, forward.crossattn_emb,
-            padding_mask=padding_mask, **forward.kw,
-        )
+        with bw_train_scope(context, anima):
+            prediction = anima(
+                noisy_5d, timesteps, forward.crossattn_emb,
+                padding_mask=padding_mask, **forward.kw,
+            )
         if trainer is not None:
             _collect_anima_forward_extras(
                 context, anima, noisy_5d, sigmas, timesteps, padding_mask, forward, prediction,
