@@ -150,4 +150,45 @@
 
 `13/13 bitwise_equal=True (rel_l2=0.0)`，原始数据：`ga102_gen_vs_aligned_20261231/results.json`。长序列通用 `jf_128_*`（`130–146 TOPS`）vs 专项 `jf_aligned_*_s12`（`171–197 TOPS`）差距 **`1.315×–1.440×`**（`-23.9% ~ -30.6%`）；短行 `M=544` 通用 `jf_64_*`（`88–96 TOPS`）vs `jf_aligned_*_s12`（`135–162 TOPS`）差距 **`1.428×–1.691×`**（`-30.0% ~ -40.9%`）。
 
-*注：本节尚未提交至 `origin/dev`，待 Wave 11 第二批集成后一并收口。*
+### 7.4 P0-1B 与跨层常驻 `W^T` 裁定（仅技术沉淀，不动主线）
+
+基于 `dev @ f115f038` 与 GA102 12 层实测（`ga102_w11_aux_stream/results_12layers.json`，`108/108 bitwise_equal=True`）：
+
+- **双 CUDA stream 异步 `dX` 预转置**（`jetfire_dx_prefetch.py`，默认关闭 opt-in）：在满波 GDDR 饱和的 GA102 上，辅流 `jf_tr_64x64_u8` 与主流 `jf_aligned_fp_s12` 直接争抢带宽与 SM 槽位，实测 MOSS `50.82 → 51.00 / 50.76 ms`（`0.996× / 1.001×`，隐藏率 `-5.7% / +1.5%`）、Anima `28.69 → 28.34 / 28.67 ms`（`1.012× / 1.001×`，隐藏率 `+16.7% / +0.9%`），净收益接近噪声。
+- **跨层常驻 `W^T` 理论上限（`C` 臂）**：MOSS `1.070×`（`+7.0%` `dX`），Anima `1.079×`（`+7.9%` `dX`），折算整步训练收益仅约 **`1%–2%`**。按主干全量线性层打包 INT8 `W^T`（含 `+2 GiB` 余量）估算额外显存需求：Anima 2B `~1.4 GiB`（建议富余 `≥3.5 GiB`）、MOSS-Image `~4.4 GiB`（`≥6.5 GiB`）、Z-Image `~5.0 GiB`（`≥7.0 GiB`）、Qwen Image 2.1 `~9.4 GiB`（`≥11.5 GiB`）、Krea-2 13B `~11.8 GiB`（`≥14.0 GiB`，且 8-chunk 分块下现有 3 槽 LRU 命中率已达 `93%–97%`）。
+- **最终裁定（2026-12-31）**：**收益不足，不动主线**。保持现役单份 `W` + 单层 `384 MiB / 3 槽` LRU 缓存为唯一默认路径；双流预转置与核内融合转置结论仅作技术沉淀留痕。
+
+*注：本节 7.1–7.3 已随 `f115f038` 提交推送至 `origin/dev`；7.4 随 Wave 12 一并归档推送。*
+
+## 8. Wave 12（`codex/w12-integration @ 71e333de`）：SM75 融合非线性止血修复、MOSS `mem_efficient` 与 `v2` 稳态证伪
+
+基于 Tesla T10（SM75，56 SMs，FP16，`checkpoint=True`）定位并修复用户截图中的 **「INT8 + 融合 + SR 比 FP16 慢 +29.0%，纯 INT8 与 FP16 持平」** 异常；全量 4 文件离线测试 **`269 passed in 96.69s`**，`ruff`、`git diff --check` 与 `vendor-sync --check` 全绿。
+
+### 8.1 根因与修复要点（`71e333de`）
+
+- **`+29.0%` 严重回退根因**：`jetfire_cuda_host.cpp` 中 11 个融合非线性 CUDA 核全部为 SM80+ BF16-only（SM75 `has_bf16_kernel() == false`），旧逻辑静默落入 C++ **未融合 FP32 ATen 回退**（`FP16 → FP32 → ATen → FP16 → copy_ → 独立 jf_quantize_internal`）。
+- **止血修复**：`library/quantization/jetfire_fused_nonlinear.py` 新增 `_cuda_fused_nonlinear_ext()` 门禁，仅 `bfloat16 + cap >= (8,0)` 调用原生 CUDA 融合核；SM75/FP16 直路由至**现役 Triton 融合核**并打印单设备单次告警；`library/training/compat/quant_checks.py` 增加非阻塞提示。
+- **MOSS `mem_efficient` 端到端接线**：`networks/attention_dispatch.py` 新增 `resolve_sm75_sdpa_mode()` 与失败诊断（默认分派不变），`library/models/moss_image/{dit,math}.py` 与 `library/models/family_registry.py`（仅 MOSS 条目）打通 `mem_efficient` 全链路。
+
+### 8.2 Tesla T10 真机 6 臂消融（`t10_w12_ablation/results.json`，`exit 0`）
+
+| 形状（层数估算） | `A` (FP16) | `B` (INT8) | `C` (+SR) | **`D` (+SR+Triton FP16)** | `E` (+SR+旧 ATen FP32) | `F` (INT8+MATH) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **MOSS `4608` (42L)** | 181.035 ms (7.603 s, 1761.4 MiB) | 180.103 ms (7.564 s, 1685.3 MiB) | 179.874 ms (7.555 s, 1685.3 MiB) | **154.703 ms (6.498 s, 1103.8 MiB)** | 233.423 ms (9.804 s, 3482.7 MiB) | 426.253 ms (17.903 s, 8626.3 MiB) |
+| **Anima `4200` (28L)** | 97.276 ms (2.724 s, 801.4 MiB) | 97.786 ms (2.738 s, 774.8 MiB) | 103.107 ms (2.887 s, 774.8 MiB) | **96.226 ms (2.694 s, 774.8 MiB)** | 119.050 ms (3.333 s, 1168.6 MiB) | 243.556 ms (6.820 s, 4672.2 MiB) |
+
+- **关键对比**：MOSS `E vs A` **`+28.9%`**（与截图 `+29.0%` 吻合至 `0.1%`）；修复后 `D vs E` **`-33.7%`（`1.51×`）**、显存 **`-68.3%`**；`D vs A` **`-14.5%`**、显存 **`-37.3%`**。Anima `E vs A` `+22.4%`，`D vs A` `-1.1%`（`C` 存在单次毛刺，fwd `29.38` vs `25.29 ms`，bwd 持平 `72.66` vs `72.46 ms`）。
+- **独立算子（Triton FP16 vs 旧 ATen FP32）**：MOSS `situ_glu` `44.934 → 2.057 ms`（**`21.8×`**，显存 `-84.5%`）；MOSS `norm_mod` `9.148 → 1.065 ms`（**`8.6×`**，`-78.2%`）；Anima `gelu` `5.646 → 1.376 ms`（**`4.1×`**，`-62.2%`）；Anima `norm_mod` `4.713 → 1.188 ms`（**`4.0×`**，`-72.3%`）。
+- **SDPA 探针（T10 FP16 `head_dim=128`）**：MOSS `4608` `MATH 208.417 ms (8093.2 MiB)` vs `AUTO 51.895 ms` / `MEM_EFFICIENT 51.970 ms (291.1 MiB)`；Anima `4200` `MATH 115.562 ms (4503.4 MiB)` vs `AUTO 29.619 ms` / `MEM_EFFICIENT 29.640 ms (181.0 MiB)`。在检查点下 `MEM_EFFICIENT` 单独占块时约 58%，解释了纯 `B` 臂与 `A` 基本持平。
+
+### 8.3 SM75 `v2` 内核实验（Slot 3，未合入 — 稳态复测证伪）
+
+- 7 个实验核（`jetfire_sm75_v2_exp.cuh`）全部满足 `128 regs / 0 stack / 0 spill / 2 CTA/SM` 与 `84/84 bitwise_equal`，`mb100_*`/`k64_mb100` 将 `I2F` 从 `34` 压至 `0`。
+- 初测（`t10_w12_v2/results.json`，`status=unstable`）受 150 W TDP 频率波动（`1065–1590 MHz`）干扰，`k64_mb100` 表面达 `66.53 TOPS`；稳态热身配对复测（`147–148 W`，`1410–1470 MHz`，IQR `0.4%–2.3%`）证伪：`k64_mb100` 4/4 形状慢 **`0.943×–0.965×`**，`mb50_grp`（`0.993×–1.012×`）与 `mb100_dbreg`（`0.992×–1.007×`）与生产 `T` 持平。
+- **理论峰值利用率口径（56 SMs，dense INT8 `2,048` OPs/clk/SM）**：Wave 6 满波 `Prod T` **`66.7–68.9 TOPS`**（`1440–1470 MHz` 峰值 `165.2–168.6 TOPS` 的 **`39.6%–41.3%`**）；Wave 12 稳态长窗口 **`60.7–61.4 TOPS`**（`1470–1492 MHz` 峰值 `168.6–171.2 TOPS` 的 **`35.8%–36.4%`**），同窗 `cuBLAS FP16` 为 `55.0–58.5 TFLOPS`（FP16 峰值的 `65.0%–69.4%`）。证实 `I2F` 非主瓶颈，现役 `T` 已贴近 SM75 150 W TDP + 无 `cp.async`/`ldmatrix` 的 Pareto 边界，不合入 `v2`。
+
+### 8.4 待验收项
+
+- T10 上 42 层完整 MOSS 真实训练烟测（实测端到端 `s/step` 收益对比块外推 `6.50 s`）；
+- GA102 BF16 下对 `_cuda_fused_nonlinear_ext()` 门禁的快速非回归冒烟与 T10 `74` 符号版 `24/24` P0 复跑；
+- T10 上无 K32 scale 反量化的纯 `mma.m8n8k16` 微基准（用于剥离 Block INT8 缩放开销与 SM75 微架构天花板）。
