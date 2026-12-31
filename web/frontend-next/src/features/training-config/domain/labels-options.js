@@ -90,6 +90,8 @@ export const FIELD_LABEL_ZH = {
     jetfire_backward_scale: 'Jetfire 反向缩放格式',
     jetfire_stochastic_rounding: 'Jetfire 反向随机舍入 (Philox SR)',
     jetfire_fused_nonlinear: 'Jetfire 融合非线性 (Norm/激活→INT8)',
+    jetfire_dx_transpose_cache: 'Jetfire dX 权重转置缓存',
+    jetfire_dx_transpose_cache_max_mib: 'Jetfire dX 转置缓存上限 (MiB)',
     qtip_jetfire: 'QTIP + Block INT8',
     qtip_jetfire_scale: 'QTIP 前向尺度',
     qtip_jetfire_backward_scale: 'QTIP 反向尺度',

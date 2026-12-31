@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from typing import Any
 
-
 STATIC_COMPAT_MESSAGES_ZH: dict[str, str] = {
     "split_attention_contract": (
         "split_attention 仅适用于 Anima，请选 torch、sdpa 或 mem_efficient，"
@@ -24,6 +23,12 @@ STATIC_COMPAT_MESSAGES_ZH: dict[str, str] = {
     ),
     "invalid_jetfire_mode": (
         "jetfire_mode 仅支持 bidirectional_int8 或 forward_int8_backward_bf16。"
+        "SM75 请使用 bidirectional_int8，BF16 反向需要 SM80 及以上显卡。"
+    ),
+    "jetfire_bf16_backward_requires_sm80": (
+        "w8a8_jetfire 的 forward_int8_backward_bf16 需要 SM80 及以上显卡，"
+        "即使启用 FP16 混合精度也无法在 SM75 上执行 BF16 反向。"
+        "SM75 请改用 jetfire_mode=bidirectional_int8，模型族支持时可配合 mixed_precision=fp16。"
     ),
     "invalid_jetfire_scope": "jetfire_scope 仅支持 main_blocks、mlp 或 all。",
     "invalid_jetfire_backward_scale": "jetfire_backward_scale 仅支持 fp32 或 e8m0。",
@@ -33,6 +38,18 @@ STATIC_COMPAT_MESSAGES_ZH: dict[str, str] = {
     "invalid_jetfire_fused_nonlinear": (
         "jetfire_fused_nonlinear 仅支持布尔值（true / false）。"
     ),
+    "invalid_jetfire_dx_transpose_cache": (
+        "jetfire_dx_transpose_cache 仅支持布尔值（true / false），默认开启。"
+    ),
+    "invalid_jetfire_dx_transpose_cache_max_mib": (
+        "jetfire_dx_transpose_cache_max_mib 必须是 0..4096 的整数（MiB），默认 384，填 0 禁用转置缓存。"
+    ),
+    "invalid_qtip_jetfire": "qtip_jetfire 请填写布尔值（true / false）。",
+    "qtip_jetfire_requires_qtip_checkpoint": (
+        "开启 qtip_jetfire 需要带有效 qtip_1mad_v1 清单的预量化 safetensors 权重。"
+        "请检查 pretrained_model_name_or_path，使用普通底模时请关闭此项。"
+    ),
+    "qtip_unsupported_family": "当前模型族未声明 QTIP 1MAD 支持，请切换模型族或改用未量化底模。",
     "jetfire_block_swap_int8_mutex": (
         "W8A8 Jetfire 与 block_swap_transfer_dtype=int8 互斥；请改用 block_swap_transfer_dtype=bf16。"
     ),
@@ -446,6 +463,9 @@ STATIC_COMPAT_MESSAGES_ZH: dict[str, str] = {
 }
 
 DYNAMIC_COMPAT_PREFIXES_ZH: dict[str, str] = {
+    "qtip_invalid_checkpoint": "QTIP 1MAD 权重清单无效",
+    "qtip_family_mismatch": "QTIP 1MAD 权重与所选模型族不匹配",
+    "qtip_training_contract": "QTIP 1MAD 训练要求 base_compute=bf16，请检查以下配置",
     "pipeline_parallel_config": "流水线配置无效",
     "invalid_model_family": "模型族不受支持",
     "family_plain_lora_only": "当前模型族适配器类型受限",

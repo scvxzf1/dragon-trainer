@@ -5,6 +5,7 @@ import {
 import { isJetfireBaseCompute, modelFamilyCapability, normalizeModelFamily } from './model-family.js';
 import {
     JETFIRE_FIELD_KEYS,
+    isQtipJetfireChild,
     jetfireFieldModeSupported,
 } from './config-field-availability.js';
 import { configFieldCatalogEntry } from './config-field-catalog.js';
@@ -225,7 +226,11 @@ export function configFieldDisclosure(key, context = {}) {
     if (CONVROT_FIELD_KEYS.has(key) && !['w8a16_convrot', 'w8a8_convrot'].includes(baseCompute)) {
         return hidden(catalog, 'ConvRot 参数仅在 W8A16/W8A8 ConvRot 计算模式下显示。', 'feature-disabled');
     }
-    if (JETFIRE_FIELD_KEYS.has(key)) {
+    if (isQtipJetfireChild(key, baseCompute, context.values)) {
+        if (!toggleEnabled(context, 'qtip_jetfire')) {
+            return hidden(catalog, '请先开启 QTIP + Block INT8。', 'qtip-jetfire-disabled');
+        }
+    } else if (JETFIRE_FIELD_KEYS.has(key)) {
         if (!isJetfireBaseCompute(baseCompute)) {
             return hidden(catalog, 'Jetfire 参数仅在 Block INT8 底模计算模式下显示。', 'feature-disabled');
         }

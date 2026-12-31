@@ -1,9 +1,9 @@
 """Opt-in Jetfire producer/consumer binding after adapters and before compilation."""
 from __future__ import annotations
 
+import logging
 from collections.abc import Sequence
 from dataclasses import dataclass
-import logging
 
 import torch
 from torch import nn
@@ -12,8 +12,13 @@ from torch.utils.checkpoint import checkpoint
 
 from library.runtime.convrot.checks import is_dora_module
 
-from ._jetfire_cuda_ops import ensure_jetfire_cuda_loaded, is_jetfire_cuda_loaded
-from .jetfire_block_int8 import _K128
+from ._jetfire_cuda_ops import (
+    _dispatch_profile,
+    ensure_jetfire_cuda_loaded,
+    is_jetfire_cuda_loaded,
+)
+from .jetfire_adaptive_policy import GemmRequest, decide_dispatch
+from .jetfire_block_int8 import _K128, _matrix_shape
 from .jetfire_fused_nonlinear import (
     fused_gelu_quantize_block_int8_2d,
     fused_norm_mod_quantize_block_int8_2d,
@@ -22,8 +27,12 @@ from .jetfire_fused_nonlinear import (
 )
 from .jetfire_runtime import _check_jetfire_uncompiled, _has_hooks
 from .jetfire_triton import (
+    _INT8_BACKWARD,
+    _SWAP_BIAS,
+    _SWAP_CODES,
     JetfireTritonLinear,
     _autocast_linear_input,
+    _codes_aligned16,
     _linear_quantize,
     _scale_dtype,
 )
@@ -118,9 +127,10 @@ def _bound_chain(module):
     if hasattr(module, "_jetfire_adapters"):
         if module._jetfire_adapters is None:
             return None
-        if hasattr(module, "_jetfire_bound_forward"):
-            if module.__dict__.get("forward") is not module._jetfire_bound_forward or _has_hooks(module):
-                raise RuntimeError("Projection changed after Jetfire binding. Reapply apply_jetfire_fused_nonlinear.")
+        if hasattr(module, "_jetfire_bound_forward") and (
+            module.__dict__.get("forward") is not module._jetfire_bound_forward or _has_hooks(module)
+        ):
+            raise RuntimeError("Projection changed after Jetfire binding. Reapply apply_jetfire_fused_nonlinear.")
         return module._jetfire_adapters
     return _resolve_adapters(module)
 
@@ -147,13 +157,46 @@ def invoke_jetfire_prequantized(module, x_fp, x_codes, x_scales, x_scale_format)
     return _project_prequantized(module, x_fp, x_codes, x_scales, x_scale_format, defer_down=False)
 
 
+def _allows_fused_lora(module, x_fp, x_codes, x_scale_format, first) -> bool:
+    # Inspect the resident payload only. Calling the pack provider here could copy
+    # swapped weights or capture a view across the checkpoint boundary.
+    if isinstance(module, JetfireTritonLinear):
+        codes, bias, weight_format = module.codes, module.bias, module.scale_format
+    else:
+        codes_payload = getattr(module, _SWAP_CODES, None)
+        bias_payload = getattr(module, _SWAP_BIAS, None)
+        codes = codes_payload.weight if codes_payload is not None else getattr(module, "_jetfire_codes", None)
+        bias = bias_payload.weight if bias_payload is not None else module.bias
+        weight_format = getattr(module, "_jetfire_scale_format", "e8m0")
+    if codes is None or codes.device != x_codes.device:
+        return False
+    profile, _ = _dispatch_profile(x_fp.device, native_loaded=True)
+    if torch.compiler.is_compiling():
+        # Neither data_ptr nor storage_offset is traceable in a full graph.
+        # On SM80+ jf_gemm_internal checks both addresses and realigns offset
+        # views before the epilogue. SM75 requires alignment at the call site.
+        aligned = (profile.cap >= (8, 0) and x_codes.dtype == codes.dtype == torch.int8
+                   and x_codes.is_contiguous() and codes.is_contiguous())
+    else:
+        aligned = _codes_aligned16(x_codes, codes)
+    rows, inner = _matrix_shape(x_fp.shape)
+    request = GemmRequest.from_matmul(
+        rows, module.out_features, inner, dtype=x_fp.dtype, bias_dtype=bias.dtype if bias is not None else None,
+        left_scale=x_scale_format, right_scale=weight_format, k128_format=_K128,
+        mode=getattr(module, "mode", _INT8_BACKWARD), transpose_right=True,
+        ptr_aligned16=aligned, lora_rank=first.lora_dim,
+    )
+    decision = decide_dispatch(profile, request)
+    return decision.allow_fused_lora
+
+
 def _project_prequantized(module, x_fp, x_codes, x_scales, x_scale_format, *, defer_down):
     chain = _bound_chain(module)
     if chain is None:
         return module(x_fp)
     if _use_chunked_fp32_adapter(chain, x_fp):
         return module(x_fp)
-    cuda_ext_active = x_fp.is_cuda and is_jetfire_cuda_loaded()
+    cuda_ext_active = x_fp.is_cuda and is_jetfire_cuda_loaded(device=x_fp.device)
     rest_chain = chain
     fused_first = None
     if cuda_ext_active and chain:
@@ -161,7 +204,9 @@ def _project_prequantized(module, x_fp, x_codes, x_scales, x_scale_format, *, de
         can_prequant_lora = isinstance(module, JetfireTritonLinear) or hasattr(
             module, "_jetfire_prequant_fused_lora_forward"
         )
-        if can_prequant_lora and not getattr(module, "_jetfire_rowwise", False) and first._can_fuse_epilogue_up(x_fp):
+        if (can_prequant_lora and not getattr(module, "_jetfire_rowwise", False)
+                and first._can_fuse_epilogue_up(x_fp)
+                and _allows_fused_lora(module, x_fp, x_codes, x_scale_format, first)):
             fused_first = first._prepare_fused_epilogue_inputs(x_fp)
 
     if fused_first is not None:
@@ -308,7 +353,9 @@ def install_jetfire_projection_hooks(unet):
 
         install_z_image_jetfire_hooks(unet)
     if "diffusers.models.transformers.transformer_qwenimage21" in module_paths:
-        from library.models.qwen_image_2_1.jetfire_hooks import install_qwen_image_2_1_jetfire_hooks
+        from library.models.qwen_image_2_1.jetfire_hooks import (
+            install_qwen_image_2_1_jetfire_hooks,
+        )
 
         install_qwen_image_2_1_jetfire_hooks(unet)
 
@@ -370,7 +417,7 @@ def can_defer_anima_down(block, x, attn_params, use_fp32):
     from library.anima.models import GPT2FeedForward
 
     mlp = block.mlp
-    if not x.is_cuda or x.dtype != torch.bfloat16 or not is_jetfire_cuda_loaded():
+    if not x.is_cuda or x.dtype != torch.bfloat16 or not is_jetfire_cuda_loaded(device=x.device):
         return False
     if (use_fp32 or block.fp32_residual or getattr(block._peak_probe, "record_block_ops", False)
             or attn_params.debug_finite_checks or "_forward" in vars(block) or "_gated_residual_add" in vars(block)):
@@ -432,7 +479,11 @@ def moss_norm(block, x, norm, scale, shift, dtype, sample_ids, group):
 
 
 def moss_ffn(block, x, scale, shift, dtype, sample_ids):
-    from library.models.moss_image.math import _situ, fused_situ_glu, situ_fusion_enabled
+    from library.models.moss_image.math import (
+        _situ,
+        fused_situ_glu,
+        situ_fusion_enabled,
+    )
 
     value = moss_norm(block, x, block.norm2, scale, shift, dtype, sample_ids, "mlp")
     combined = project(block.proj["ffn_up_gate"], value)

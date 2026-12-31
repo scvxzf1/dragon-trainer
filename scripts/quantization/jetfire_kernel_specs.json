@@ -1,0 +1,110 @@
+{
+  "defaults": {
+    "arch": "sm_75",
+    "ptxas_opt": 3,
+    "bm": 128,
+    "bn": 128,
+    "bk": 64,
+    "stages": 2,
+    "group_m": 8,
+    "threads": 256,
+    "prefetch_reg": false,
+    "hoist_ldg": false,
+    "coalesce_stg128": false,
+    "magic_bias_mode": 0,
+    "out_mode": "fp16",
+    "left_e8": true,
+    "right_e8": true,
+    "bias": false,
+    "lora": false,
+    "smem_cap_bytes": 32768,
+    "max_regs": 128,
+    "require_zero_spill": true,
+    "min_ctas_per_sm": 2
+  },
+  "kernels": [
+    {"name": "sm75_prod_fp16"},
+    {
+      "name": "sm75_champion_t",
+      "bk": 32,
+      "prefetch_reg": true,
+      "hoist_ldg": true,
+      "coalesce_stg128": true,
+      "magic_bias_mode": 1
+    },
+    {
+      "name": "sm75_lora_q",
+      "bk": 32,
+      "prefetch_reg": true,
+      "coalesce_stg128": true,
+      "magic_bias_mode": 1,
+      "lora": true
+    },
+    {"name": "sm75_tail_128x64", "bn": 64}
+  ],
+  "sweeps": {
+    "magic_bias_sweep": {
+      "status": "buildable",
+      "base": {"bk": 32, "prefetch_reg": true, "coalesce_stg128": true},
+      "grid": {
+        "magic_bias_mode": [0, 3, 1, 4, 5, 2],
+        "group_m": [4, 8, 12]
+      }
+    },
+    "sm86_magic_bias": {
+      "status": "buildable",
+      "note": "GA102（82 SM）真机实测，7 个形状、11 个核、O3/O1 两档，22/22 数值校验通过。O3 在 7/7 个形状胜过 O1（120.42 vs 112.52 TOPS，+7.0%），故默认 O3。O1 虽消除非 LoRA 核的 8 B spill，但指令调度更差，仅用 --ptxas-opt 1 作对照。mb0（无 magic-bias）在 7/7 个形状均胜过 mb25/50/75/100，领先 7.5%–11.2%。",
+      "base": {
+        "arch": "sm_86",
+        "ptxas_opt": 3,
+        "bm": 128,
+        "bn": 128,
+        "bk": 64,
+        "stages": 3,
+        "group_m": 12,
+        "threads": 256,
+        "out_mode": "bf16",
+        "coalesce_stg128": true,
+        "require_zero_spill": false,
+        "smem_cap_bytes": 49152
+      },
+      "variants": [
+        {"name": "jf_sm86_mb0", "magic_pct": 0},
+        {"name": "jf_sm86_mb25", "magic_pct": 25},
+        {"name": "jf_sm86_mb50", "magic_pct": 50},
+        {"name": "jf_sm86_mb75", "magic_pct": 75},
+        {"name": "jf_sm86_mb100", "magic_pct": 100},
+        {"name": "jf_sm86_mb50_2stage", "magic_pct": 50, "stages": 2},
+        {"name": "jf_sm86_mb50_g8", "magic_pct": 50, "group_m": 8},
+        {"name": "jf_sm86_mb50_lora", "magic_pct": 50, "lora": true},
+        {"name": "jf_sm86_mb100_lora", "magic_pct": 100, "lora": true}
+      ]
+    },
+    "sm75_small_m": {
+      "status": "planned",
+      "base": {
+        "arch": "sm_75",
+        "bm": 64,
+        "bn": 128,
+        "bk": 32,
+        "threads": 128,
+        "prefetch_reg": true,
+        "magic_bias_mode": 1
+      },
+      "grid": {"model_family": ["anima", "krea2_raw", "z_image", "qwen_image_2_1", "moss_image"]}
+    },
+    "sm75_tail_wave": {
+      "status": "planned",
+      "base": {
+        "arch": "sm_75",
+        "bm": 64,
+        "bn": 64,
+        "bk": 32,
+        "threads": 128,
+        "prefetch_reg": true,
+        "magic_bias_mode": 1
+      },
+      "grid": {"model_family": ["anima", "krea2_raw", "z_image", "qwen_image_2_1", "moss_image"]}
+    }
+  }
+}

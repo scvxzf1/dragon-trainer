@@ -195,7 +195,8 @@ export function MemoryGuideDrawer({ expanded }: { expanded: boolean }) {
         </p>
         <p>
           <strong>④ 运行期量化</strong>
-          sm80+ 五族通用 Block INT8（Jetfire）；Krea-2 可选 4-bit NF4（外层 BF16）；Anima / Krea-2 支持 W8A16 ConvRot。
+          五个模型族均支持 Block INT8（Jetfire）。SM75（如 Tesla T10）请选择双向 INT8，BF16 反向需要 SM80+。
+          Krea-2 可选 4-bit NF4（外层 BF16）；Anima / Krea-2 支持 W8A16 ConvRot。
         </p>
         <p>
           <strong>⑤ 离线 QTIP / AQLoRA</strong>

@@ -4,7 +4,9 @@ import { FIELD_HELP_ZH } from "./domain/field-help.js";
 import { configureModelFamilyCapabilities, FALLBACK_MODEL_FAMILIES } from "./domain/model-family.js";
 import { fieldAvailability, fieldsForConfig, filterTrainingFields } from "./fieldCatalog";
 import { TRAINING_FIELDS } from "./trainingFields";
-import { draftFromMerged, trainingPatchValues } from "./trainingForm";
+import { partitionClusterFields } from "./fieldHierarchy";
+import { groupResourceFields } from "./resourceGroups";
+import { draftFromMerged, restoreKnownFormDefaults, trainingPatchValues } from "./trainingForm";
 
 const families = ["moss_image", "krea2_raw", "z_image", "qwen_image_2_1"];
 const defaults = {
@@ -16,6 +18,8 @@ const defaults = {
   qtip_jetfire_cache_mib: 0,
 };
 const children = Object.keys(defaults).filter((key) => key !== "qtip_jetfire");
+const dxDefaults = { jetfire_dx_transpose_cache: true, jetfire_dx_transpose_cache_max_mib: 384 };
+const dxKeys = Object.keys(dxDefaults);
 
 it("registers the six standalone QTIP resource controls with localized options and help", () => {
   const fields = TRAINING_FIELDS.filter(({ key }) => key.startsWith("qtip_jetfire"));
@@ -40,7 +44,7 @@ it("hydrates CLI defaults without changing the default MOSS profile or emitting 
   const config = { model_family: "moss_image" };
   const fields = fieldsForConfig(config);
   const draft = draftFromMerged(config, fields);
-  expect(draft).toMatchObject({ ...defaults, moss_compute_profile: "jetfire_fused_sr", base_compute: "w8a8_jetfire" });
+  expect(draft).toMatchObject({ ...defaults, ...dxDefaults, moss_compute_profile: "jetfire_fused_sr", base_compute: "w8a8_jetfire" });
   expect(trainingPatchValues(draft, draft, fields)).toEqual({});
 });
 
@@ -51,7 +55,7 @@ it.each(["anima", "unknown_family"])("locks QTIP on %s but allows disabling impo
   });
   const imported = { ...values, qtip_jetfire: true };
   expect(fieldAvailability("qtip_jetfire", imported, "lora")).toMatchObject({ visible: true, enabled: true });
-  for (const key of children) expect(fieldAvailability(key, imported, "lora").enabled, key).toBe(false);
+  for (const key of [...children, ...dxKeys]) expect(fieldAvailability(key, imported, "lora").enabled, key).toBe(false);
 });
 
 it("prefers explicit QTIP capabilities and locks undeclared new families", () => {
@@ -84,15 +88,36 @@ it.each(families)("requires BF16 to enable QTIP on %s and keeps conflicts editab
   }
 });
 
-it.each(families)("shows and enables all five children only with QTIP on %s", (model_family) => {
-  const values = { model_family, base_compute: "bf16" };
-  for (const key of children) {
+it.each(families)("shows the QTIP and shared dX controls independently of the saved Jetfire mode on %s", (model_family) => {
+  const values = { model_family, base_compute: "bf16", jetfire_mode: "forward_int8_backward_bf16" };
+  for (const key of [...children, ...dxKeys]) {
     for (const qtip_jetfire of [false, "false", true, "true"]) {
       const active = qtip_jetfire === true || qtip_jetfire === "true";
       expect(fieldAvailability(key, { ...values, qtip_jetfire }, "lora"), key)
         .toMatchObject({ visible: active, enabled: active });
     }
   }
+});
+
+it("groups both caches under QTIP and round-trips explicit opt-outs separately from unpacking", () => {
+  const config = { model_family: "krea2_raw", base_compute: "bf16", qtip_jetfire: true, qtip_jetfire_cache_mib: 128 };
+  const fields = fieldsForConfig(config);
+  const baseline = draftFromMerged(config, fields);
+  const visible = filterTrainingFields(fields, baseline, baseline, "", "applicable", "lora");
+  const compute = groupResourceFields(visible).find(({ id }) => id === "compute")!;
+  const { items } = partitionClusterFields(compute.fields, {
+    draft: baseline, baseline, ownKeys: new Set(), getAvailability: (key) => fieldAvailability(key, baseline, "lora"),
+  });
+  expect(items.find(({ field }) => field.key === "qtip_jetfire")?.children.map(({ key }) => key))
+    .toEqual([...children, ...dxKeys]);
+  const edits = { jetfire_dx_transpose_cache: false, jetfire_dx_transpose_cache_max_mib: 0 };
+  const patch = trainingPatchValues({ ...baseline, ...edits }, baseline, fields, config);
+  expect(patch).toEqual(edits);
+  const reloaded = draftFromMerged({ ...config, ...patch, qtip_jetfire: false }, fields);
+  expect(reloaded).toMatchObject({ ...edits, qtip_jetfire_cache_mib: 128 });
+  expect(trainingPatchValues({ ...reloaded, base_compute: "block_int8" }, reloaded, fields))
+    .toEqual({ base_compute: "w8a8_jetfire" });
+  expect(restoreKnownFormDefaults(reloaded, fields, new Set(dxKeys))).toMatchObject(dxDefaults);
 });
 
 it("preserves hidden imported settings and saves only the user's edits", () => {

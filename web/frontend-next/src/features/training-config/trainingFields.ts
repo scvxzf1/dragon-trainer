@@ -1,3 +1,4 @@
+import { FORM_UI_DEFAULTS } from "./domain/defaults.js";
 import { FIELD_LABEL_ZH, FIELD_OPTIONS, FIELD_OPTION_LABELS } from "./domain/labels-options.js";
 
 export type TrainingFieldKind =
@@ -312,11 +313,28 @@ export const TRAINING_FIELDS: TrainingFieldSpec[] = [
     options: FIELD_OPTIONS.base_compute.map(String),
   },
   {
+    key: "jetfire_dx_transpose_cache",
+    label: FIELD_LABEL_ZH.jetfire_dx_transpose_cache,
+    group: "resources",
+    kind: "boolean",
+    defaultValue: FORM_UI_DEFAULTS.jetfire_dx_transpose_cache as boolean,
+  },
+  {
+    key: "jetfire_dx_transpose_cache_max_mib",
+    label: FIELD_LABEL_ZH.jetfire_dx_transpose_cache_max_mib,
+    group: "resources",
+    kind: "number",
+    min: 0,
+    max: 4096,
+    step: 1,
+    defaultValue: FORM_UI_DEFAULTS.jetfire_dx_transpose_cache_max_mib as number,
+  },
+  {
     key: "qtip_jetfire",
     label: FIELD_LABEL_ZH.qtip_jetfire,
     group: "resources",
     kind: "boolean",
-    defaultValue: false,
+    defaultValue: FORM_UI_DEFAULTS.qtip_jetfire as boolean,
   },
   {
     key: "qtip_jetfire_scale",
@@ -324,7 +342,7 @@ export const TRAINING_FIELDS: TrainingFieldSpec[] = [
     group: "resources",
     kind: "select",
     options: FIELD_OPTIONS.qtip_jetfire_scale.map(String),
-    defaultValue: "e8m0",
+    defaultValue: FORM_UI_DEFAULTS.qtip_jetfire_scale as string,
   },
   {
     key: "qtip_jetfire_backward_scale",
@@ -332,21 +350,21 @@ export const TRAINING_FIELDS: TrainingFieldSpec[] = [
     group: "resources",
     kind: "select",
     options: FIELD_OPTIONS.qtip_jetfire_backward_scale.map(String),
-    defaultValue: "fp32",
+    defaultValue: FORM_UI_DEFAULTS.qtip_jetfire_backward_scale as string,
   },
   {
     key: "qtip_jetfire_stochastic_rounding",
     label: FIELD_LABEL_ZH.qtip_jetfire_stochastic_rounding,
     group: "resources",
     kind: "boolean",
-    defaultValue: false,
+    defaultValue: FORM_UI_DEFAULTS.qtip_jetfire_stochastic_rounding as boolean,
   },
   {
     key: "qtip_jetfire_shared_qkv",
     label: FIELD_LABEL_ZH.qtip_jetfire_shared_qkv,
     group: "resources",
     kind: "boolean",
-    defaultValue: true,
+    defaultValue: FORM_UI_DEFAULTS.qtip_jetfire_shared_qkv as boolean,
   },
   {
     key: "qtip_jetfire_cache_mib",
@@ -355,7 +373,7 @@ export const TRAINING_FIELDS: TrainingFieldSpec[] = [
     kind: "number",
     min: 0,
     step: 64,
-    defaultValue: 0,
+    defaultValue: FORM_UI_DEFAULTS.qtip_jetfire_cache_mib as number,
   },
   {
     key: "attn_mode",

@@ -94,6 +94,11 @@ const PARENT_BY_CHILD: Record<string, string> = {
   jetfire_backward_scale: "base_compute",
   jetfire_stochastic_rounding: "base_compute",
   jetfire_fused_nonlinear: "base_compute",
+  qtip_jetfire_scale: "qtip_jetfire",
+  qtip_jetfire_backward_scale: "qtip_jetfire",
+  qtip_jetfire_stochastic_rounding: "qtip_jetfire",
+  qtip_jetfire_shared_qkv: "qtip_jetfire",
+  qtip_jetfire_cache_mib: "qtip_jetfire",
   krea2_attn_fp16: "attn_mode",
   auto_block_swap_mode: "auto_block_swap",
   auto_block_swap_interval: "auto_block_swap",
@@ -174,7 +179,8 @@ export function isScopeHiddenInApplicable(
   if ((key === "krea2_attn_fp16" || key === "nf4_dir1") && !boolVal(key, draft)) {
     return !modelFamilyOptionSupported("base_compute", family, "nf4");
   }
-  if (JETFIRE_FIELD_KEYS.has(key) && !modelFamilyOptionSupported("base_compute", family, "w8a8_jetfire")) {
+  if (JETFIRE_FIELD_KEYS.has(key) && isJetfireBaseCompute(draft.base_compute)
+      && !modelFamilyOptionSupported("base_compute", family, "w8a8_jetfire")) {
     return true;
   }
   return false;
@@ -210,7 +216,6 @@ function isChildConditionActive(
   }
   if (key === "diff_output_preservation_class") return Boolean(strVal(draft.diff_output_preservation_trigger));
   if (key === "nf4_dir1") return strVal(draft.base_compute, "bf16") === "nf4" || boolVal(key, draft);
-  if (JETFIRE_FIELD_KEYS.has(key)) return isJetfireBaseCompute(draft.base_compute);
   if (key === "krea2_attn_fp16") {
     const attn = strVal(draft.attn_mode, "flash");
     return attn === "torch" || attn === "sdpa" || boolVal(key, draft);
@@ -248,6 +253,9 @@ export function partitionClusterFields(
     const overridden = defaults !== undefined && Object.hasOwn(defaults, key) && !sameTrainingValue(draft[key], defaults[key], kind);
     const availability = getAvailability(key);
     let parentKey = PARENT_BY_CHILD[key];
+    if (key === "jetfire_dx_transpose_cache" || key === "jetfire_dx_transpose_cache_max_mib") {
+      parentKey = isJetfireBaseCompute(draft.base_compute) ? "base_compute" : "qtip_jetfire";
+    }
     if (parentKey === "use_ortho" && !boolVal("use_ortho", draft) && boolVal("use_timestep_mask", draft) && byKey.has("use_timestep_mask")) {
       parentKey = "use_timestep_mask";
     }

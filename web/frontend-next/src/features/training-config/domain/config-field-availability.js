@@ -33,7 +33,10 @@ const CONVROT_FIELD_KEYS = new Set([
     'convrot_large_min_in_features',
 ]);
 
-const JETFIRE_BACKWARD_FIELD_KEYS = new Set(['jetfire_backward_scale', 'jetfire_stochastic_rounding']);
+const JETFIRE_DX_CACHE_KEYS = new Set(['jetfire_dx_transpose_cache', 'jetfire_dx_transpose_cache_max_mib']);
+const JETFIRE_BACKWARD_FIELD_KEYS = new Set([
+    'jetfire_backward_scale', 'jetfire_stochastic_rounding', ...JETFIRE_DX_CACHE_KEYS,
+]);
 export const JETFIRE_FIELD_KEYS = new Set([
     'jetfire_mode', 'jetfire_scope', 'jetfire_fused_nonlinear', ...JETFIRE_BACKWARD_FIELD_KEYS,
 ]);
@@ -251,6 +254,14 @@ export function fp8FieldAvailability(key, context) {
 export function jetfireFieldModeSupported(key, values) {
     return !JETFIRE_BACKWARD_FIELD_KEYS.has(key)
         || (values?.jetfire_mode ?? FORM_UI_DEFAULTS.jetfire_mode) === 'bidirectional_int8';
+}
+
+// QTIP uses its own INT8 backward even if an imported Jetfire mode requests BF16.
+export function isQtipJetfireChild(key, baseCompute, values) {
+    return QTIP_JETFIRE_CHILD_KEYS.has(key) || (
+        JETFIRE_DX_CACHE_KEYS.has(key) && baseCompute === 'bf16'
+        && normalizeBooleanConfigValue('qtip_jetfire', values?.qtip_jetfire)
+    );
 }
 
 function familyEnabled(family, adapter, method) {
@@ -676,7 +687,8 @@ export function configFieldAvailability(key, context = {}) {
             return unavailable('当前模型族未声明该 ConvRot 路径支持。', 'convrot-model-family');
         }
     }
-    if (JETFIRE_FIELD_KEYS.has(key)) {
+    const qtipChild = isQtipJetfireChild(key, baseCompute, context.values);
+    if (JETFIRE_FIELD_KEYS.has(key) && !qtipChild) {
         if (!isJetfireBaseCompute(baseCompute)) {
             return unavailable('请先将底模计算路径切换为 Block INT8（Jetfire）。', 'jetfire-base-compute');
         }
@@ -687,7 +699,7 @@ export function configFieldAvailability(key, context = {}) {
             return unavailable('仅在 Jetfire 双向 INT8（bidirectional_int8）模式下生效。', 'jetfire-backward-mode');
         }
     }
-    if (key === 'qtip_jetfire' || QTIP_JETFIRE_CHILD_KEYS.has(key)) {
+    if (key === 'qtip_jetfire' || qtipChild) {
         const parent = key === 'qtip_jetfire';
         const active = toggleEnabled(context, 'qtip_jetfire');
         const supported = ui?.supports_qtip_runtime ?? QTIP_RUNTIME_FAMILIES.has(familyCapability?.name);

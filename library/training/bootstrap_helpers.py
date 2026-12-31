@@ -14,7 +14,7 @@ from collections.abc import Mapping, MutableMapping
 
 import torch
 
-from library.config.normalize import FP8_BASE_RECIPES, normalize_base_compute
+from library.config.normalize import FP8_BASE_RECIPES, normalize_base_compute, resolve_jetfire_dx_cache
 from library.models.lora_target_presets import DEFAULT_LORA_TARGET_PRESET
 from library.runtime.device_backend import is_rocm_backend
 from networks import all_network_kwargs
@@ -352,6 +352,14 @@ def maybe_apply_convrot_base(args, network, *, unet=None) -> bool:  # guard-ok: 
     return True
 
 
+def _configure_jetfire_dx_cache(args) -> None:
+    # As for ConvRot, merged CLI/WebUI settings (including defaults) win over
+    # inherited env. A zero byte limit disables the cache independently of the flag.
+    enabled, max_mib = resolve_jetfire_dx_cache(args)
+    os.environ["JETFIRE_DX_TRANSPOSE_CACHE"] = "1" if enabled else "0"
+    os.environ["JETFIRE_DX_TRANSPOSE_CACHE_MAX_BYTES"] = str(max_mib * 1024 * 1024)
+
+
 def maybe_apply_jetfire_base(args, network, *, unet=None, accelerator=None) -> bool:
     """Attach Jetfire after adapter apply/load, before offloader master capture.
 
@@ -360,6 +368,11 @@ def maybe_apply_jetfire_base(args, network, *, unet=None, accelerator=None) -> b
     """
     base_compute = normalize_base_compute(getattr(args, "base_compute", "bf16"))
     if base_compute != "w8a8_jetfire":
+        from library.quantization.training import qtip_jetfire_enabled
+
+        # QTIP Jetfire linears are already installed by the BF16 model loader.
+        if base_compute == "bf16" and qtip_jetfire_enabled(args):
+            _configure_jetfire_dx_cache(args)
         return False
 
     from library.env import resolve_model_family
@@ -374,6 +387,17 @@ def maybe_apply_jetfire_base(args, network, *, unet=None, accelerator=None) -> b
     if unet is None:
         raise ValueError("Jetfire requires the DiT module to pack frozen base weights.")
 
+    mode = getattr(args, "jetfire_mode", "bidirectional_int8")
+    device = getattr(accelerator, "device", None)
+    if mode == "forward_int8_backward_bf16" and getattr(device, "type", None) == "cuda":
+        from library.training.compat.quant_checks import jetfire_backward_error
+
+        error = jetfire_backward_error(mode, torch.cuda.get_device_capability(device))
+        if error:
+            raise ValueError(error)
+
+    _configure_jetfire_dx_cache(args)
+
     from library.quantization import apply_jetfire_to_training_model
     from library.quantization._jetfire_cuda_ops import is_jetfire_cuda_loaded
     from library.quantization.jetfire_wiring import _k128_down_names
@@ -383,13 +407,13 @@ def maybe_apply_jetfire_base(args, network, *, unet=None, accelerator=None) -> b
     unet.requires_grad_(False)
     summary = apply_jetfire_to_training_model(
         unet, network,
-        mode=getattr(args, "jetfire_mode", "bidirectional_int8"),
+        mode=mode,
         scope=getattr(args, "jetfire_scope", "main_blocks"),
         backward_scale_format=getattr(args, "jetfire_backward_scale", "fp32"),
         stochastic_rounding=bool(getattr(args, "jetfire_stochastic_rounding", False)),
         fused_nonlinear=bool(getattr(args, "jetfire_fused_nonlinear", False)),
         _k128_names=k128_names,
-        pack_device=getattr(accelerator, "device", None),
+        pack_device=device,
     )
     args.base_compute = base_compute
     args._jetfire_k128_names = sorted(k128_names)

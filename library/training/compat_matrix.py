@@ -11,12 +11,12 @@ Compatibility facade. Submodules live under ``library/training/compat/``:
 from __future__ import annotations
 
 import logging
-from pathlib import Path
+from pathlib import Path as Path
 from typing import Any, Mapping
 
 from library.config.normalize import FP8_BASE_RECIPES, normalize_base_compute
 from library.models.family_registry import (
-    ModelFamilySpec,
+    ModelFamilySpec as ModelFamilySpec,
     get_model_family_spec,
     normalize_registered_family,
 )
@@ -24,7 +24,7 @@ from library.models.pipeline_parallel import (
     PipelineParallelConfig,
     validate_pipeline_parallel_config,
 )
-from library.training.compat.fp16_inner import (
+from library.training.compat.fp16_inner import (  # noqa: F401 - compatibility re-exports
     KREA2_ATTENTION_TORCH_ALIASES,
     NATIVE_BF16_TENSOR_CORE_MIN_MAJOR,
     NON_BF16_COMPUTE_PRECISIONS,
@@ -37,7 +37,7 @@ from library.training.compat.fp16_inner import (
     _normalized_capability,
     _normalized_krea2_attention_mode,
 )
-from library.training.compat.policy import (
+from library.training.compat.policy import (  # noqa: F401 - compatibility re-exports
     ALWAYS_ERROR_CODES,
     COMPAT_UNVERIFIED_POLICIES,
     COMPAT_UNVERIFIED_POLICY_KEY,
@@ -74,7 +74,7 @@ from library.training.compat.policy import (
     _with_network_args,
     resolve_unverified_policy,
 )
-from library.training.compat.quant_checks import (
+from library.training.compat.quant_checks import (  # noqa: F401 - compatibility re-exports
     _check_block_swap_disk_slab_compat,
     _check_energy_eq,
     _check_family_base_compute,
@@ -108,15 +108,17 @@ def check_training_compat(  # guard-ok: preserve established validation ordering
     """Validate optimization-flag combinations used by training and Web preflight.
 
     ``cuda_available`` / ``device_capability`` carry the caller's hardware
-    context for the sm<80-only switches (``nf4_dir1`` / ``krea2_attn_fp16``).
-    Leaving them ``None`` skips the NVIDIA architecture check. HIP restrictions
-    follow the PyTorch backend even when no device context is supplied.
+    context for the sm<80-only switches (``nf4_dir1`` / ``krea2_attn_fp16``)
+    and Jetfire's SM80+ dense BF16 backward. Leaving them ``None`` skips the
+    NVIDIA architecture check (the worker enforces Jetfire's requirement at
+    startup). HIP restrictions follow the PyTorch backend even when no device
+    context is supplied.
 
     ``selected_device_capabilities`` is the capability of every GPU the
     training subprocess will actually see (physical ``CUDA_VISIBLE_DEVICES``
-    indices); all of them must be sm<80. ``selection_unresolved`` marks a
-    selection whose capability could not be resolved, which downgrades the
-    architecture rule to a warning instead of a hard block.
+    indices). Every selected GPU must support the requested path.
+    ``selection_unresolved`` marks an incomplete selection for the inner
+    FP16 checks.
 
     ``unverified_policy`` (or the ``compat_unverified_policy`` config key)
     selects how audited unverified combinations are reported: ``strict``
@@ -674,6 +676,8 @@ def check_training_compat(  # guard-ok: preserve established validation ordering
         out, config, active=base_compute == "w8a8_jetfire",
         block_swap_enabled=block_swap_enabled, transfer_dtype=block_swap_transfer_dtype,
         torch_compile=torch_compile,
+        device_capability=device_capability,
+        selected_device_capabilities=selected_device_capabilities,
     )
     _check_block_swap_disk_slab_compat(
         out,

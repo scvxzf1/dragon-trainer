@@ -144,7 +144,7 @@ it("keeps edited Qwen sample swap counts visible when preview returns to inherit
 
 it.each(["anima", "krea2_raw", "z_image", "qwen_image_2_1", "moss_image"])("nests Jetfire fields under base compute only when Jetfire is active for %s", (model_family) => {
   const fields = fieldsForConfig({}).filter((field) =>
-    ["base_compute", "jetfire_mode", "jetfire_scope", "jetfire_backward_scale", "jetfire_stochastic_rounding", "jetfire_fused_nonlinear"].includes(field.key),
+    field.key === "base_compute" || field.key.startsWith("jetfire_"),
   );
   const jetfireFields = fields.filter((field) => field.key !== "base_compute");
   const baseline: TrainingDraft = { ...draftFromMerged({ base_compute: "bf16" }, fields), model_family };
@@ -174,12 +174,20 @@ it.each(["anima", "krea2_raw", "z_image", "qwen_image_2_1", "moss_image"])("nest
     for (const field of jetfireFields) expect(within(panel!).getByLabelText(field.label)).toBeEnabled();
     expect(within(panel!).getByRole("switch", { name: /反向随机舍入/ })).not.toBeChecked();
     expect(within(panel!).getByRole("switch", { name: /融合非线性/ })).not.toBeChecked();
+    expect(within(panel!).getByRole("switch", { name: /dX 权重转置缓存/ })).toBeChecked();
+    const limit = within(panel!).getByRole("spinbutton", { name: /dX 转置缓存上限/ });
+    expect(limit).toHaveValue(384);
+    expect(limit).toHaveAttribute("min", "0");
+    expect(limit).toHaveAttribute("max", "4096");
+    expect(limit).toHaveAttribute("step", "1");
 
     view.rerender(compute({ ...baseline, base_compute, jetfire_mode: "forward_int8_backward_bf16" }));
     expect(screen.getByLabelText("Jetfire 前反向模式")).toBeEnabled();
     expect(screen.getByLabelText("Jetfire 量化范围")).toBeEnabled();
     expect(screen.queryByLabelText("Jetfire 反向缩放格式")).not.toBeInTheDocument();
     expect(screen.queryByRole("switch", { name: /反向随机舍入/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("switch", { name: /dX 权重转置缓存/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("spinbutton", { name: /dX 转置缓存上限/ })).not.toBeInTheDocument();
     expect(screen.getByRole("switch", { name: /融合非线性/ })).toBeEnabled();
   }
 });

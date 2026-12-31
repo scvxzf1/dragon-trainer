@@ -188,12 +188,12 @@ FIELD_HELP: dict[str, dict[str, str]] = {
         "ko": "V100 Flash 진단 모드. off는 전체 Flash, hybrid는 크로스 어텐션을 Torch SDPA로 라우팅, safe는 유한성 검사를 즉시 수행합니다.",
     },
     "base_compute": {
-        "en": "Frozen base model compute defaults to bf16. Select Block INT8 (Jetfire, w8a8_jetfire) to quantize frozen projections. Select bf16 for PP v0, DoRA or pre-quantized mixed-NF4 weights. All five families support Block INT8. On Linux SM80+ with a build toolchain, it uses native CUDA by default and falls back to Triton if the extension cannot load. NF4 is specific to Krea-2 and ConvRot to Anima/Krea-2.",
-        "ko": "기본값은 bf16입니다. 동결된 선형 레이어를 양자화하려면 Block INT8(Jetfire, w8a8_jetfire)을 선택하세요. PP v0, DoRA 또는 사전 양자화된 mixed-NF4 가중치를 사용할 때는 bf16을 선택하세요. 5개 모델 계열 모두 Block INT8을 지원합니다. 빌드 도구가 있는 Linux SM80+에서는 기본적으로 네이티브 CUDA를 사용하고 확장을 불러올 수 없으면 Triton으로 자동 전환합니다. NF4는 Krea-2, ConvRot은 Anima/Krea-2 전용입니다.",
+        "en": "Frozen base model compute defaults to bf16. Select Block INT8 (Jetfire, w8a8_jetfire) to quantize frozen projections. Select bf16 for PP v0, DoRA or pre-quantized mixed-NF4 weights. All five families support Block INT8. On Linux SM75 and SM80+ with a build toolchain, it uses native CUDA by default and falls back to Triton if the extension cannot load. NF4 is specific to Krea-2 and ConvRot to Anima/Krea-2.",
+        "ko": "기본값은 bf16입니다. 동결된 선형 레이어를 양자화하려면 Block INT8(Jetfire, w8a8_jetfire)을 선택하세요. PP v0, DoRA 또는 사전 양자화된 mixed-NF4 가중치를 사용할 때는 bf16을 선택하세요. 5개 모델 계열 모두 Block INT8을 지원합니다. 빌드 도구가 있는 Linux SM75 및 SM80 이상에서는 기본적으로 네이티브 CUDA를 사용하고 확장을 불러올 수 없으면 Triton으로 자동 전환합니다. NF4는 Krea-2, ConvRot은 Anima/Krea-2 전용입니다.",
     },
     "jetfire_mode": {
-        "en": "[Experimental] With Block INT8 (Jetfire), use INT8 for both passes (bidirectional_int8) or BF16 for input gradients (forward_int8_backward_bf16).",
-        "ko": "[실험적] Block INT8(Jetfire)에서 순전파와 역전파를 모두 INT8로 실행하거나(bidirectional_int8), 입력 기울기만 BF16으로 계산합니다(forward_int8_backward_bf16).",
+        "en": "[Experimental] Use INT8 for both passes (bidirectional_int8, required on SM75). BF16 input gradients (forward_int8_backward_bf16) require SM80+.",
+        "ko": "[실험적] 순전파와 역전파를 모두 INT8로 실행합니다(bidirectional_int8, SM75 필수). 입력 기울기를 BF16으로 계산하려면(forward_int8_backward_bf16) SM80 이상이 필요합니다.",
     },
     "jetfire_scope": {
         "en": "[Experimental] Block INT8 (Jetfire) target layers: eligible frozen Linear layers in main blocks, only their MLP projections, or all eligible layers.",
@@ -210,6 +210,16 @@ FIELD_HELP: dict[str, dict[str, str]] = {
     "jetfire_fused_nonlinear": {
         "en": "[Experimental] Fuse normalization, modulation and MLP activations into 32x32 block-INT8 inputs on all five model families. Switching to Jetfire in the WebUI normally enables fusion. For Anima and Z-Image in eager mode (torch_compile=false) with DiT norm fusion (dit_triton_fusion=auto, all or a list containing norm), the WebUI leaves this choice manual. Loading a config preserves the saved value. The CLI default is off.",
         "ko": "[실험적] 다섯 모델 계열에서 정규화, 변조 및 MLP 활성 함수를 32x32 블록 INT8 입력으로 융합합니다. WebUI에서 Jetfire로 전환하면 일반적으로 켜집니다. Anima와 Z-Image의 eager 모드(torch_compile=false)에서 DiT norm 융합(dit_triton_fusion이 auto, all 또는 norm을 포함한 목록)을 사용하면 수동 선택을 유지합니다. 설정을 열 때는 저장된 값을 따릅니다. CLI 기본값은 꺼짐입니다.",
+    },
+    "jetfire_dx_transpose_cache": {
+        "zh": "原生 Jetfire 计算输入梯度（dX）时跨分块复用 INT8 权重转置，默认开启。每张 GPU 最多缓存 3 份转置结果。",
+        "en": "[Experimental] Reuse transposed INT8 weights across chunks when computing input gradients (dX) with native Jetfire. Enabled by default. The cache holds up to three projections per GPU.",
+        "ko": "[실험적] 네이티브 Jetfire에서 입력 기울기(dX)를 계산할 때 전치된 INT8 가중치를 청크 간에 재사용합니다. 기본값은 켜짐이며 GPU당 최대 3개의 투영을 저장합니다.",
+    },
+    "jetfire_dx_transpose_cache_max_mib": {
+        "zh": "每张 GPU 的 dX 转置缓存上限，默认 384 MiB，填写 0..4096 的整数，0 表示禁用。与 QTIP 解包缓存预算相互独立。",
+        "en": "[Experimental] Jetfire dX transpose cache limit per GPU in MiB. Enter an integer from 0 to 4096 (default 384). Zero disables caching. This budget is independent of qtip_jetfire_cache_mib.",
+        "ko": "[실험적] GPU당 Jetfire dX 전치 캐시 상한입니다. 0~4096 사이의 정수(MiB)를 입력하세요. 기본값은 384이며 0은 캐시를 끕니다. qtip_jetfire_cache_mib와 별개입니다.",
     },
     "qtip_jetfire": {
         "en": "Run Block INT8 in the QTIP rotation domain (default false). Requires a prequantized qtip_1mad_v1 checkpoint, base_compute=bf16, mixed_precision=bf16, torch_compile=false and plain LoRA. A 1,000-step MOSS-Image 4-bit run on GA102 peaked at 7.78 / 9.37 GiB of allocated / reserved VRAM.",
@@ -551,6 +561,8 @@ FORM_GROUPS = {
         "jetfire_backward_scale",
         "jetfire_stochastic_rounding",
         "jetfire_fused_nonlinear",
+        "jetfire_dx_transpose_cache",
+        "jetfire_dx_transpose_cache_max_mib",
         "qtip_jetfire",
         "qtip_jetfire_scale",
         "qtip_jetfire_backward_scale",
@@ -625,4 +637,4 @@ BASIC_FIELDS = {
     "validation_split_num",
 }
 
-__all__ = ["FIELD_HELP", "FORM_GROUPS", "BASIC_FIELDS"]
+__all__ = ["BASIC_FIELDS", "FIELD_HELP", "FORM_GROUPS"]
