@@ -35,6 +35,12 @@ def _get_jetfire_triton_helpers():
 def _is_direct_jetfire_base(org_module, org_forward) -> bool:
     if org_forward is getattr(org_module, "_jetfire_base_forward", None):
         return True
+    if (
+        getattr(org_module, "_is_qtip_jetfire_linear", False)
+        and getattr(org_forward, "__self__", None) is org_module
+        and getattr(org_forward, "__func__", None) is type(org_module).forward
+    ):
+        return True
     return (
         getattr(org_module, "_is_jetfire_triton_linear", False)
         and org_module.weight is None

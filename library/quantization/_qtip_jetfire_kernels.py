@@ -13,7 +13,7 @@ from triton.language.extra.cuda import libdevice
 
 from ._hybrid_spec import ceil_div
 from ._jetfire_triton_kernels import _scale_tiles
-from ._qtip_triton_kernels import _trellis_states
+from ._qtip_triton_kernels import _trellis_states, _wht64_butterfly
 from .jetfire_block_int8 import _K128
 from .jetfire_triton import PackedBlockInt8Matrix, _check_float, _scale_dtype, _STOCHASTIC_SEEDS, _UINT64_MASK
 from .qtip_trellis import QtipConfig, QtipTrellisTensor
@@ -113,12 +113,11 @@ def _qtip_wht64_quantize_block_int8_kernel(
     lanes = tl.arange(0, BLOCK_K)
     negative = ((tl.full((), SIGN_MASK, tl.uint64) >> (lanes & 63).to(tl.uint64)) & 1) != 0
     values = tl.where(negative[None, :], -values, values)
-    # XOR only the low six bits, keeping the two K128 butterflies independent.
-    for stage in tl.static_range(6):
-        stride = 1 << stage
-        partners = tl.broadcast_to((lanes ^ stride)[None, :], (32, BLOCK_K))
-        other = tl.gather(values, partners, axis=1)
-        values = tl.where((lanes[None, :] & stride) != 0, other - values, values + other)
+    # Pure in-register butterfly over independent 64-wide blocks (no tl.gather / smem round-trip).
+    if BLOCK_K == 64:
+        values = _wht64_butterfly(values, 32)
+    else:
+        values = tl.reshape(_wht64_butterfly(tl.reshape(values, (32 * (BLOCK_K // 64), 64)), 32 * (BLOCK_K // 64)), (32, BLOCK_K))
     _quantize_and_store(
         values * 0.125, Q, S, rows, cols, OUT_K, BLOCK_K, IS_E8M0, SR_SEED, STOCHASTIC_ROUNDING,
     )
@@ -218,7 +217,7 @@ def launch_qtip_wht64_quantize_block_int8(
             _qtip_wht64_quantize_block_int8_kernel[grid](
                 x, result.codes, result.scales, m, k, x.stride(0), x.stride(1), out_k, seed,
                 SIGN_MASK=mask, BLOCK_K=block_k, IS_E8M0=scale_format != "fp32",
-                STOCHASTIC_ROUNDING=stochastic_rounding, num_warps=4,
+                STOCHASTIC_ROUNDING=stochastic_rounding, num_warps=2 if block_k == 64 else 4,
                 # Round the noise multiply before addition and preserve subnormals at floor.
                 enable_fp_fusion=not stochastic_rounding, enable_reflect_ftz=not stochastic_rounding,
             )

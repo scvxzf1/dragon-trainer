@@ -33,8 +33,12 @@ qtip_jetfire_scale = "e8m0"
 qtip_jetfire_backward_scale = "fp32"
 qtip_jetfire_stochastic_rounding = true
 qtip_jetfire_shared_qkv = true
+# Bounded per-step INT8 unpack cache (GA102 retain_attention: 512 MiB cuts 36.8% decodes,
+# ~1.9% faster, +0.48 GiB peak / +0.06 GiB reserved). Set 0 for tight 8 GB VRAM.
+qtip_jetfire_cache_mib = 512
 moss_triton_fusion = "all"
 no_half_vae = true
+# Keep portable SDPA default; SM80+ setups with flash-attn installed can switch to "flash".
 attn_mode = "torch"
 gradient_checkpointing = false
 selective_checkpoint = "retain_attention"
