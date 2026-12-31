@@ -11,8 +11,9 @@ import torch
 from torch import nn
 from torch.autograd.function import once_differentiable
 
+from ._jetfire_cuda_ops import is_jetfire_cuda_loaded
 from .jetfire_runtime import _has_hooks
-from .jetfire_triton import _linear_product, _linear_quantize, _lora_up_backward, is_jetfire_cuda_loaded
+from .jetfire_triton import _linear_product, _linear_quantize, _lora_up_backward
 from .qtip_jetfire import (
     QtipJetfireLinear,
     _check_stochastic_rounding,

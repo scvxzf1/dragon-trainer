@@ -9,12 +9,12 @@ from torch.autograd.function import once_differentiable
 from library.runtime.block_swap_payload import BlockSwapManagedTensor
 
 from ._hybrid_spec import ceil_div
+from ._jetfire_cuda_ops import is_jetfire_cuda_loaded
 from .jetfire_triton import (
     PackedBlockInt8Matrix,
     _linear_product,
     _linear_quantize,
     _lora_up_backward,
-    is_jetfire_cuda_loaded,
 )
 from .qtip_linear import QtipReferenceLinear, _SWAP_BIAS
 from .qtip_triton import (

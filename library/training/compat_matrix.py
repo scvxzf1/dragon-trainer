@@ -11,6 +11,7 @@ Compatibility facade. Submodules live under ``library/training/compat/``:
 from __future__ import annotations
 
 import logging
+import os
 from pathlib import Path as Path
 from typing import Any, Mapping
 
@@ -245,6 +246,9 @@ def check_training_compat(  # guard-ok: preserve established validation ordering
         ):
             if active:
                 out.error("qwen_fused_projections_" + key, key, "Experimental projection packing requires " + detail)
+    from library.runtime.device_backend import is_rocm_backend
+
+    is_hip = is_rocm_backend()
     raw_dit_fusion = _get(config, "dit_triton_fusion", "off")
     dit_fusion = "off"
     if raw_dit_fusion != "off":
@@ -323,6 +327,16 @@ def check_training_compat(  # guard-ok: preserve established validation ordering
                 "Projection packing (pack) is skipped or incompatible with block swap; use dit_triton_fusion=auto.",
             )
         moss_override = family_spec.name == "moss_image" and moss_fusion != "off"
+        moss_nonlinear_blocked = False
+        if is_hip and family_spec.name == "moss_image":
+            import triton
+
+            # Mirror triton_ops._resolve_fusion for both local and inherited SiTU/norm
+            # without changing process-wide fusion settings during preflight.
+            moss_nonlinear_blocked = (
+                triton.__version__.startswith("3.3.")
+                and os.environ.get("DRAGON_MOSS_HIP_TRITON_FUSION", "").strip() != "1"
+            )
         # Anima's GELU has no DiT act counterpart. RoPE and projection packing
         # never compete with an INT8 nonlinear producer.
         subsets = dit_fusion.split(",")
@@ -332,14 +346,14 @@ def check_training_compat(  # guard-ok: preserve established validation ordering
         )
         if (
             base_compute == "w8a8_jetfire" and _bool_value(_get(config, "jetfire_fused_nonlinear"), False)
-            and nonlinear_overlap and not (torch_compile or pipeline_parallel or moss_override)
+            and nonlinear_overlap and not (torch_compile or pipeline_parallel or moss_override or moss_nonlinear_blocked)
         ):
             out.warning(
                 "dit_triton_fusion_jetfire_fused_overlap", "dit_triton_fusion",
                 "Jetfire takes precedence for overlapping norm or activation inputs to INT8 projections. "
                 "DiT can still fuse supported residual gates and Q/K rotation.",
             )
-        if moss_override:
+        if moss_override and not moss_nonlinear_blocked:
             out.warning(
                 "dit_triton_fusion_moss_overlap", "moss_triton_fusion",
                 "moss_triton_fusion controls norm/act and excludes pack on MOSS (explicit rope in dit_triton_fusion is preserved); set moss_triton_fusion=off to use the full shared setting.",
@@ -649,9 +663,6 @@ def check_training_compat(  # guard-ok: preserve established validation ordering
     convrot_active = base_compute in {"w8a16_convrot", "w8a8_convrot"}
     nf4_active = base_compute == "nf4"
     attn_mode = str(_get(config, "attn_mode", "") or "").strip().lower()
-    from library.runtime.device_backend import is_rocm_backend
-
-    is_hip = is_rocm_backend()
     if is_hip:
         _check_hip_quantization(
             out, config, canonical_family, base_compute,
@@ -675,9 +686,9 @@ def check_training_compat(  # guard-ok: preserve established validation ordering
     _check_jetfire_compat(
         out, config, active=base_compute == "w8a8_jetfire",
         block_swap_enabled=block_swap_enabled, transfer_dtype=block_swap_transfer_dtype,
-        torch_compile=torch_compile,
-        device_capability=device_capability,
-        selected_device_capabilities=selected_device_capabilities,
+        torch_compile=torch_compile, is_hip=is_hip,
+        device_capability=None if is_hip else device_capability,
+        selected_device_capabilities=None if is_hip else selected_device_capabilities,
     )
     _check_block_swap_disk_slab_compat(
         out,

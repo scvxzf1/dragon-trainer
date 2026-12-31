@@ -176,4 +176,4 @@ def test_retained_qkv_is_normalized_once(rope_calls):
     expected = moss._rotate(q, positions), moss._rotate(k, positions), v.unflatten(-1, (2, 16))
     torch.testing.assert_close(actual, expected)
     call, = rope_calls
-    assert call["q_weight"] is None and call["k_weight"] is None
+    assert call["q_weight"] is block.q_norm.weight and call["k_weight"] is block.k_norm.weight

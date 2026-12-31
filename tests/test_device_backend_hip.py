@@ -10,6 +10,7 @@ import torch
 
 from library.runtime import device_backend
 from library.training import bootstrap_helpers, precision_policy
+from library.training.compat_matrix import check_training_compat
 from networks import attention_dispatch
 
 
@@ -193,6 +194,90 @@ def test_precision_policy_hip_native_and_non_native_bf16(monkeypatch):
     precision_policy.resolve_mixed_precision(args_fb)
     assert args_fb.mixed_precision == "fp16"
     assert "hip/" in getattr(args_fb, "_mixed_precision_source", "")
+
+
+def test_hip_jetfire_skips_sm_checks_but_keeps_config_checks():
+    from library.training.compat.policy import _CompatBuilder
+    from library.training.compat.quant_checks import _check_jetfire_compat
+
+    out = _CompatBuilder()
+    _check_jetfire_compat(
+        out, {"jetfire_mode": "forward_int8_backward_bf16", "jetfire_fused_nonlinear": True},
+        active=True, is_hip=True, device_capability=(9, 3), selected_device_capabilities=((9, 3), (7, 0)),
+        block_swap_enabled=True, transfer_dtype="int8", torch_compile=True,
+    )
+    assert [issue.code for issue in out.errors] == ["jetfire_block_swap_int8_mutex"]
+    assert [issue.code for issue in out.warnings] == ["jetfire_torch_compile"]
+    assert not out.infos
+
+
+@pytest.mark.parametrize("selected", [None, ((9, 3),)])
+def test_hip_jetfire_preflight_has_no_cuda_hints(monkeypatch, selected):
+    monkeypatch.setattr(torch.version, "hip", "6.3.26093", raising=False)
+    result = check_training_compat(
+        {"base_compute": "w8a8_jetfire", "jetfire_mode": "forward_int8_backward_bf16"},
+        cuda_available=True, device_capability=(9, 3), selected_device_capabilities=selected,
+    )
+    assert result.ok, result.errors
+    assert not result.warnings and not result.infos
+
+
+@pytest.mark.parametrize(("local", "code"), [
+    ("norm", "dit_triton_fusion_moss_overlap"),
+    ("off", "dit_triton_fusion_jetfire_fused_overlap"),
+])
+@pytest.mark.parametrize(("version", "switch", "enabled"), [
+    ("3.3.0", "0", False), ("3.3.0", " 1 ", True), ("3.4.0", "0", True),
+])
+def test_hip_moss_overlap_hints_follow_fusion_guard(monkeypatch, local, code, version, switch, enabled):
+    import triton
+
+    monkeypatch.setattr(torch.version, "hip", "6.3.26093", raising=False)
+    monkeypatch.setattr(triton, "__version__", version)
+    monkeypatch.setenv("DRAGON_MOSS_HIP_TRITON_FUSION", switch)
+    result = check_training_compat({
+        "model_family": "moss_image", "moss_te_quantization": "bf16",
+        "base_compute": "w8a8_jetfire", "jetfire_fused_nonlinear": True,
+        "dit_triton_fusion": "act,rope", "moss_triton_fusion": local,
+    })
+    assert result.ok, result.errors
+    overlaps = [issue.code for issue in result.warnings if issue.code.endswith("_overlap")]
+    assert overlaps == ([code] if enabled else [])
+
+
+@pytest.mark.parametrize(("mode", "backend"), [
+    ("bidirectional_int8", "bw_rocblas_rowwise"),
+    ("forward_int8_backward_bf16", "triton"),
+])
+def test_hip_jetfire_bootstrap_uses_effective_backend(monkeypatch, caplog, mode, backend):
+    monkeypatch.setattr(torch.version, "hip", "6.3.26093", raising=False)
+    probe = Mock(return_value=(9, 3))
+    monkeypatch.setattr(torch.cuda, "get_device_capability", probe)
+    monkeypatch.setenv("DRAGON_BW_INT8_BACKEND", "rocblas")
+    monkeypatch.delenv("DRAGON_JETFIRE_K128_BLOCKS", raising=False)
+    monkeypatch.setattr(bootstrap_helpers, "_configure_jetfire_dx_cache", lambda args: None)
+    # Exercise real backend selection and summary generation without loading HIP kernels.
+    monkeypatch.setattr("library.quantization._jetfire_hip_ops.apply_bw_rowwise_to_training_model",
+                        lambda **kwargs: (0, 0, 0, 0, 0))
+    args = SimpleNamespace(model_family="anima", base_compute="w8a8_jetfire", jetfire_mode=mode)
+    with caplog.at_level("INFO", logger=bootstrap_helpers.logger.name):
+        assert bootstrap_helpers.maybe_apply_jetfire_base(
+            args, torch.nn.Module(), unet=torch.nn.Module(), accelerator=SimpleNamespace(device=torch.device("cuda:0")),
+        )
+    probe.assert_not_called()
+    assert all(term not in caplog.text for term in ("SM93", "SM80", "native CUDA", "FP8"))
+    assert args._jetfire_backend == backend
+    assert f"backend={backend}" in caplog.text
+
+
+def test_cuda_jetfire_dense_rejects_failed_probe(monkeypatch):
+    monkeypatch.setattr(torch.version, "hip", None, raising=False)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", Mock(side_effect=RuntimeError("probe failed")))
+    args = SimpleNamespace(model_family="anima", base_compute="w8a8_jetfire", jetfire_mode="forward_int8_backward_bf16")
+    with pytest.raises(RuntimeError, match="probe failed"):
+        bootstrap_helpers.maybe_apply_jetfire_base(
+            args, torch.nn.Module(), unet=torch.nn.Module(), accelerator=SimpleNamespace(device=torch.device("cuda:0")),
+        )
 
 
 def test_lokr_triton_disabled_on_hip(monkeypatch):

@@ -608,9 +608,9 @@ def test_qkv_fallback(cpu_attention, monkeypatch, kind, reason):
     original = block._qkv
     calls = []
 
-    def project(y):
+    def project(y, *, normalize=True):
         calls.append(torch.is_grad_enabled())
-        return original(y)
+        return original(y, normalize=normalize)
 
     monkeypatch.setattr(block, "_qkv", project)
     _parity(blocks, adapters, _inputs(block))
@@ -627,8 +627,9 @@ def test_prequantized_jetfire_tuple_is_forwarded_unchanged(cpu_attention, monkey
     monkeypatch.setitem(sys.modules, _SHARED, shared)
     monkeypatch.setattr(retain, "_modulate", lambda *args: payload)
 
-    def project(y):
+    def project(y, *, normalize=True):
         assert y is payload
+        assert normalize is False
         return x, x, x
 
     monkeypatch.setattr(block, "_qkv", project)

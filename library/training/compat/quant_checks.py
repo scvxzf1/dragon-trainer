@@ -377,6 +377,7 @@ def _check_jetfire_compat(
     block_swap_enabled: bool,
     transfer_dtype: str,
     torch_compile: bool,
+    is_hip: bool = False,
     device_capability: tuple[int, int] | None = None,
     selected_device_capabilities: tuple[tuple[int, int], ...] | None = None,
 ) -> None:
@@ -399,24 +400,25 @@ def _check_jetfire_compat(
             out.error(f"invalid_{key}", key, str(exc))
     if not active:
         return
-    for code, message in _jetfire_arch_warnings(selected_device_capabilities or (device_capability,)):
-        out.warning(code, "base_compute", message)
-    mode = _get(config, "jetfire_mode", "bidirectional_int8")
-    # All selected workers need dense BF16 support. Without a hardware snapshot
-    # the worker checks its own resolved accelerator before packing weights.
-    capability = min(selected_device_capabilities or (), default=device_capability)
-    if _get(config, "jetfire_fused_nonlinear", False) is True and capability is not None and capability < (8, 0):
-        out.warning(
-            "jetfire_fused_nonlinear_triton", "jetfire_fused_nonlinear",
-            f"Jetfire SM{capability[0]}{capability[1]} has no native CUDA BF16 fused nonlinear kernels (SM80+). "
-            "Runtime automatically uses Triton fused kernels. For maximum stability or a plain INT8 baseline, "
-            "disable --jetfire_fused_nonlinear.",
-        )
-    error = jetfire_backward_error(mode, capability)
-    if error:
-        out.error("jetfire_bf16_backward_requires_sm80", "jetfire_mode", error)
-    elif mode == "forward_int8_backward_bf16" and capability is None:
-        out.info("jetfire_bf16_backward_requires_sm80", "jetfire_mode", _JETFIRE_DENSE_REQUIREMENT)
+    if not is_hip:
+        for code, message in _jetfire_arch_warnings(selected_device_capabilities or (device_capability,)):
+            out.warning(code, "base_compute", message)
+        mode = _get(config, "jetfire_mode", "bidirectional_int8")
+        # All selected workers need dense BF16 support. Without a hardware snapshot
+        # the worker checks its own resolved accelerator before packing weights.
+        capability = min(selected_device_capabilities or (), default=device_capability)
+        if _get(config, "jetfire_fused_nonlinear", False) is True and capability is not None and capability < (8, 0):
+            out.warning(
+                "jetfire_fused_nonlinear_triton", "jetfire_fused_nonlinear",
+                f"Jetfire SM{capability[0]}{capability[1]} has no native CUDA BF16 fused nonlinear kernels (SM80+). "
+                "Runtime automatically uses Triton fused kernels. For maximum stability or a plain INT8 baseline, "
+                "disable --jetfire_fused_nonlinear.",
+            )
+        error = jetfire_backward_error(mode, capability)
+        if error:
+            out.error("jetfire_bf16_backward_requires_sm80", "jetfire_mode", error)
+        elif mode == "forward_int8_backward_bf16" and capability is None:
+            out.info("jetfire_bf16_backward_requires_sm80", "jetfire_mode", _JETFIRE_DENSE_REQUIREMENT)
     if transfer_dtype in {"int8", "int8_linear", "i8"}:
         out.error(
             "jetfire_block_swap_int8_mutex", "block_swap_transfer_dtype",
