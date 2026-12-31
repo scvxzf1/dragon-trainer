@@ -239,7 +239,7 @@ def _allows_fused_lora(module, x_fp, x_codes, x_scale_format, first) -> bool:
     return decision.allow_fused_lora
 
 
-def _project_prequantized(module, x_fp, x_codes, x_scales, x_scale_format, *, defer_down):
+def _project_prequantized(module, x_fp, x_codes, x_scales, x_scale_format, *, defer_down, fanout=None):
     chain = _bound_chain(module)
     if chain is None:
         return module(x_fp)
@@ -259,6 +259,10 @@ def _project_prequantized(module, x_fp, x_codes, x_scales, x_scale_format, *, de
             fused_first = first._prepare_fused_epilogue_inputs(x_fp)
 
     if fused_first is not None:
+        # The down projection already used the first view. The fused epilogue
+        # returns base dX directly and dH through that earlier down projection.
+        if fanout is not None:
+            x_fp = next(fanout)
         # Only a single native LoRA epilogue can cross the checkpoint boundary.
         # Failed preparation must fall through here without drawing dropout twice.
         if defer_down and len(chain) == 1 and type(module) is nn.Linear:
@@ -283,6 +287,8 @@ def _project_prequantized(module, x_fp, x_codes, x_scales, x_scale_format, *, de
         and _dispatch_profile(result.device, native_loaded=True)[0].cap == (7, 5)
     )
     for adapter in rest_chain:
+        if fanout is not None:
+            x_fp = next(fanout)
         if (result.ndim >= 2 and (fp16_up_add or (result.is_cuda and result.dtype == torch.bfloat16))
                 and type(adapter.lora_up) is nn.Linear and not adapter._uses_fp32_compute()
                 and getattr(adapter.lora_up, "bias", None) is None
@@ -308,6 +314,37 @@ def project(module, value):
     return module(value)
 
 
+def _project_qkv_fanout(modules, x_fp, codes, scales, scale_format=None, chains=None):
+    """Split only fully bound QKV groups whose individual input edges are known."""
+    if (len(modules) != 3 or not torch.is_grad_enabled() or torch.compiler.is_compiling()
+            or x_fp.dtype not in (torch.float16, torch.bfloat16)
+            or os.getenv("DRAGON_FUSED_GRAD_ADD", "1") != "1"):
+        return None
+    if chains is None:
+        # Preserve project()'s binding checks and ordinary-module fallbacks for
+        # mixed groups, including a metadata-only carrier after replacement.
+        chains = tuple(getattr(module, "_jetfire_adapters", None) for module in modules)
+        if any(chain is None or _use_chunked_fp32_adapter(chain, x_fp) for chain in chains):
+            return None
+    n_edges = len(modules) + sum(len(chain) for chain in chains)
+    if n_edges > 6:
+        return None
+
+    from library.ops.fused_grad_add import _SharedInputFanoutFn
+
+    # Eager autograd visits these independent edges in reverse construction
+    # order: V, K, Q. Within a projection the base is built first unless the
+    # LoRA down feeds a fused epilogue. Allocate a slot at each actual use.
+    fanout = reversed(_SharedInputFanoutFn.apply(x_fp, n_edges))
+    return tuple(
+        _project_prequantized(
+            module, next(fanout), codes, scales, scale_format or _consumer_scale_format(module),
+            defer_down=False, fanout=fanout,
+        )
+        for module in modules
+    )
+
+
 def project_shared_input(modules: Sequence[nn.Module], x: torch.Tensor | tuple) -> tuple[torch.Tensor, ...]:
     """Quantize a shared activation once across multiple Jetfire projections.
 
@@ -315,8 +352,13 @@ def project_shared_input(modules: Sequence[nn.Module], x: torch.Tensor | tuple) 
     normal Tensor. When at least two consumers are Jetfire-eligible with a
     matching scale format, ``x`` is quantized once and reused across every
     eligible consumer while preserving autograd gradients through ``x``.
+    Set ``DRAGON_FUSED_GRAD_ADD=0`` to use eager QKV gradient accumulation.
     """
     if isinstance(x, tuple):
+        if x[0].requires_grad:
+            outputs = _project_qkv_fanout(modules, *x)
+            if outputs is not None:
+                return outputs
         return tuple(project(module, x) for module in modules)
     chains = tuple(_bound_chain(module) for module in modules)
     eligible = [
@@ -336,6 +378,10 @@ def project_shared_input(modules: Sequence[nn.Module], x: torch.Tensor | tuple) 
     else:
         packed = _linear_quantize(x_q, scale_format=scale_format)
         codes, scales = packed.codes, packed.scales
+        if x_q.requires_grad and len(eligible) == len(modules):
+            outputs = _project_qkv_fanout(modules, x_q, codes, scales, scale_format, chains)
+            if outputs is not None:
+                return outputs
     return tuple(
         invoke_jetfire_prequantized(module, x_q, codes, scales, scale_format)
         if index in eligible
@@ -523,11 +569,12 @@ def checkpoint_anima_down(block, *args, context_fn=None, **kwargs):
     return block._gated_residual_add(residual, gate, branch)
 
 
-def moss_norm(block, x, norm, scale, shift, dtype, sample_ids, group):
+def moss_norm(block, x, norm, scale, shift, dtype, sample_ids, group, *, split_grad=False):
     if getattr(block, f"_jetfire_{group}_ok") and not _has_hooks(norm):
         return fused_norm_mod_quantize_block_int8_2d(
             x, norm.weight, scale=scale, shift=shift, sample_ids=sample_ids, out_dtype=dtype, rounding="input",
             scale_format=block._jetfire_scale_format, write_fp=getattr(block, f"_jetfire_{group}_fp"),
+            split_grad=split_grad,
         )
     if sample_ids is None:
         return (norm(x) * (1 + scale[:, None]) + shift[:, None]).to(dtype)

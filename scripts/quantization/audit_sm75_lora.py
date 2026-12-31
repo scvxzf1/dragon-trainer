@@ -192,7 +192,7 @@ def check_sass(name: str, section: str) -> dict:
     if bad := FORBIDDEN_SASS.search(section):
         raise ValueError(f"{name}: forbidden SASS {bad[0]}")
     ops = [op for _, op in base.INSTRUCTION.findall(section)]
-    counts = base.count_ops(ops, base.OPS)
+    counts = base.count_ops(ops, (*base.OPS, "IADD3"))
     loop = base.k32_loop(name, section)
     expected = {
         "LDG.E.128": 8,
@@ -222,6 +222,8 @@ def check_sass(name: str, section: str) -> dict:
         raise ValueError(f"{name}: wrong vector loads/stores, barriers or tensor core conversion")
     check_bias(name, section)
     return {
+        **base.instruction_encoding(name, section, len(ops)),
+        "IADD3": counts["IADD3"],
         "k32": loop, "hmma": counts["HMMA.1688"], "bar": counts["BAR.SYNC"],
         "ldg128": counts["LDG.E.128"], "stg128": counts["STG.E.128"], "stg64": counts["STG.E.64"],
     }
@@ -292,8 +294,8 @@ def _panel(src, start, k):
 
 
 def _convert(dot, magic):
-    # U3 seeds alternating m8 fragments. U2 also seeds fragment 1.
-    # The remaining fragments add the integer bias after both IMMA dots.
+    # U3 and U2 seed m8 row groups 0, 1 and 2. The four-seed control
+    # skips group 1. Unseeded groups add the bias after both IMMA dots.
     seed = np.int32(0x4B400000)
     rows = np.arange(128)[:, None]
     seeded = (rows % 16 < 8) | ((magic == 6) & (rows % 32 < 16))
@@ -315,7 +317,7 @@ def _batches(a, b):
                 yield k // 32 + sub, lhs[:, sub], rhs[:, sub]
 
 
-def tiled(a, b, sa, sb, hidden, up, bias, magic=4):
+def tiled(a, b, sa, sb, hidden, up, bias, magic=LAUNCH.bias_eighths):
     """Model four K32 stages, R16 and G8 ownership before the final cast."""
     mp = a.shape[0]
     npad = b.shape[0]
@@ -349,7 +351,7 @@ def tiled(a, b, sa, sb, hidden, up, bias, magic=4):
 
 
 def cpu_case(
-    rank, left_e8, promote, with_bias, *, nonfinite=False, shape=(137, 131, 65), magic=4
+    rank, left_e8, promote, with_bias, *, nonfinite=False, shape=(137, 131, 65), magic=LAUNCH.bias_eighths
 ):
     """Compare against dequantized FP64 GEMM plus one full dense LoRA dot."""
     m, n, k = shape
@@ -402,7 +404,8 @@ def cpu_parity() -> int:
             cpu_case(rank, left_e8, promote, bias, nonfinite=bad)
             cases += 1
         if rank <= 32:
-            cpu_case(rank, left_e8, False, True, magic=6)
+            # Keep the previous four-seed control alongside the six-seed default.
+            cpu_case(rank, left_e8, False, True, magic=4)
             cases += 1
     return cases
 
@@ -427,15 +430,16 @@ def main() -> int:
             print(f"Retained artifacts: {tmp}")
         report = audit(*compile_header(Path(tmp)))
     print(
-        "Kernel                         Reg  SMEM  CTA/SM  Stack  Spill S/L  IMMA HMMA  LDG128 STG128 STG64  BAR"
+        "Kernel                          Reg  SMEM  CTA/SM  Stack  Spill S/L  SASS IADD3  IMMA HMMA  BAR  LDG128 STG128 STG64"
     )
     for name in ENTRIES:
         r = report[name]
         loop = r["k32"]
         print(
             f"{name:<31} {r['regs']} {r['smem']} {r['cta_per_sm']:>6} {r['stack_frame']:>6} "
-            f"{r['spill_stores']:>7}/{r['spill_loads']} {loop['IMMA.8816']:>6} {r['hmma']:>4} "
-            f"{r['ldg128']:>7} {r['stg128']:>6} {r['stg64']:>5} {r['bar']:>4}"
+            f"{r['spill_stores']:>7}/{r['spill_loads']} {r['instructions']:>5} {r['IADD3']:>5} "
+            f"{loop['IMMA.8816']:>5} {r['hmma']:>4} {r['bar']:>4} "
+            f"{r['ldg128']:>7} {r['stg128']:>6} {r['stg64']:>5}"
         )
     print("All entries passed. STRONG.CTA and forbidden instructions: 0")
     return 0

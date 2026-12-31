@@ -26,7 +26,10 @@ def test_crop_slide_rank_tail_and_bias(rank, left_e8):
         mask[:, -2:] = True  # up and bias
         np.testing.assert_array_equal(np.isnan(bad), mask)
     if rank <= 32:
-        audit.cpu_case(rank, left_e8, False, True, magic=6)
+        np.testing.assert_array_equal(
+            audit.cpu_case(rank, left_e8, False, True, magic=6),
+            audit.cpu_case(rank, left_e8, False, True, magic=4),
+        )
 
 
 def test_all_ranks_and_k32_boundaries():
@@ -182,9 +185,19 @@ def test_compiled_abi_resources_and_instruction_mix(artifacts):
     report = audit.audit(*artifacts)
     assert len(report) == 16
     assert (audit.LAUNCH.bk, audit.LAUNCH.stages, audit.LAUNCH.k32_steps) == (32, 4, 4)
+    assert all(audit.base.U3_LAUNCHES[name].bias_eighths == 6 for name in audit.U3)
+    # CUDA 12.8, full kernel including IADD3.X. Each rank follows host
+    # order: e8/fp left for FP16 output, then e8/fp left for FP32 output.
+    assert [(report[name]["instructions"], report[name]["IADD3"]) for name in audit.U3] == [
+        (1968, 171), (1952, 170), (1616, 131), (1608, 131),  # R16
+        (1968, 176), (1952, 176), (1624, 136), (1608, 136),  # R32
+        (1968, 173), (1960, 177), (1624, 137), (1616, 137),  # R64
+    ]
     for name, row in report.items():
         assert (row["smem"], row["cta_per_sm"]) == (32768, 2)
         assert 0 < row["regs"] <= 128
+        if name in audit.U3:
+            assert row["regs"] == 128
         assert row["stack_frame"] == row["spill_loads"] == row["spill_stores"] == 0
         loop = row["k32"]
         assert loop["IMMA.8816"] == loop["FFMA"] == loop["FADD"] == 256
@@ -251,6 +264,7 @@ def test_burst_tail_and_resource_regressions(artifacts):
             (store, "STG.E.32", "vector loads/stores"),
             ("IMMA.8816", "IMMA.8812", "incomplete K32"),
             ("BAR.SYNC", "NOP", "K128 BAR"),
+            (", 0x4b400000,", ", 0x4b000000,", "wrong burst conversion"),
             ("0x400000,", "0x0,", "NaN sentinel"),
             ("FFMA ", "@!P0 FFMA ", "conditional accumulation"),
             ("LDG.E.U8.SYS", "LDG.E.SYS", "wrong scale loads"),

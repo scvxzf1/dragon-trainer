@@ -113,7 +113,7 @@ LORA_U3 = tuple(
     for left in ("e8", "fp")
 )
 U3_LAUNCHES = {
-    name: Launch(bk=32, stages=4, bias_eighths=4, coalesced="_fp16_" in name, lora=True, k32_steps=4)
+    name: Launch(bk=32, stages=4, bias_eighths=6, coalesced="_fp16_" in name, lora=True, k32_steps=4)
     for name in LORA_U3
 }
 PRODUCTION_LAUNCHES = {**PRODUCTION, **U3_LAUNCHES}
@@ -327,10 +327,10 @@ def check_burst_steps(name: str, body: str) -> None:
         ):
             raise ValueError(f"{name} incomplete K32 step or wrong scale loads")
         if lora:
-            # Burst seeds four (U3) or six (U2) fragments. The other
-            # fragments add the same magic integer after the signed dot.
+            # U3 and U2 seed six fragments. The other two require
+            # 64 * (2 / 8) post-IMMA integer bias additions per K32.
             adds = len(re.findall(r"\bIADD3\b[^;]*, 0x4b400000,", step))
-            if (adds != (16 if "_u2_" in name else 32)
+            if (adds != 16
                     or len(re.findall(r"ISETP\.NE\.AND [^;]*, 0xff, PT", step)) != e8
                     or len(re.findall(r"\bSEL R\d+, RZ, 0x400000, P\d+", step)) != e8):
                 raise ValueError(f"{name} wrong burst conversion or E8M0 NaN sentinel")
@@ -435,7 +435,6 @@ def parse_sass(sass: str, expected=frozenset(LAUNCHES)) -> dict:
             counts[name]["STRONG.CTA"] = sum(".STRONG.CTA" in op for op in opcodes)
         if name in U3_LAUNCHES:
             counts[name].update(_lora_audit().check_sass(name, section))
-            counts[name].update(instruction_encoding(name, section, len(opcodes)))
         elif name in K32_LAUNCHES:
             loop = k32_loop(name, section)
             counts[name]["k32"] = loop

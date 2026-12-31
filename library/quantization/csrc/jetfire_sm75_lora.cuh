@@ -121,7 +121,7 @@ __device__ __forceinline__ void load_batch(
 }
 
 // Issue eight independent IMMA chains before draining in reverse order.
-// U3 seeds four fragments, U2 six. Add the same bias after IMMA for the
+// U3 and U2 seed six of eight fragments. Add the same bias after IMMA for the
 // remaining dots to avoid I2F. |dot32| <= 2^19, so both conversions are exact.
 template<int Biased>
 __device__ __forceinline__ void burst(
@@ -385,16 +385,16 @@ extern "C" __global__ __launch_bounds__(jf_sm75_lora::threads, 2) void NAME( \
 }
 
 #define JF_LORA_U3(R) \
-    JF_LORA_ENTRY(jf_sm75_lora_u3_e8_e8_fp16_r##R, R, true,  false, 4) \
-    JF_LORA_ENTRY(jf_sm75_lora_u3_fp_e8_fp16_r##R, R, false, false, 4) \
-    JF_LORA_ENTRY(jf_sm75_lora_u3_e8_e8_fp32_r##R, R, true,  true,  4) \
-    JF_LORA_ENTRY(jf_sm75_lora_u3_fp_e8_fp32_r##R, R, false, true,  4)
+    JF_LORA_ENTRY(jf_sm75_lora_u3_e8_e8_fp16_r##R, R, true,  false, 6) \
+    JF_LORA_ENTRY(jf_sm75_lora_u3_fp_e8_fp16_r##R, R, false, false, 6) \
+    JF_LORA_ENTRY(jf_sm75_lora_u3_e8_e8_fp32_r##R, R, true,  true,  6) \
+    JF_LORA_ENTRY(jf_sm75_lora_u3_fp_e8_fp32_r##R, R, false, true,  6)
 JF_LORA_U3(16)
 JF_LORA_U3(32)
 JF_LORA_U3(64)
 #undef JF_LORA_U3
 
-// Experimental 75% conversion. Never selected by production dispatch.
+// Optional U2 entries share the U3 seed pattern. Never selected by production dispatch.
 #ifdef JF_SM75_LORA_ENABLE_U2
 JF_LORA_ENTRY(jf_sm75_lora_u2_e8_e8_fp16_r16, 16, true,  false, 6)
 JF_LORA_ENTRY(jf_sm75_lora_u2_fp_e8_fp16_r16, 16, false, false, 6)

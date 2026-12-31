@@ -89,11 +89,15 @@ def _validate(source, out_dtype, scale_format=None):
         _scale_dtype(scale_format)
 
 
-def _check_gradient(dy, source, shape):
+def _check_gradient(dy, source, shape, grad_extra=None):
     _validate(source, dy.dtype)
     _check_float(dy, "dy")
     if dy.shape != shape or dy.device != source.device or dy.device.type not in ("cpu", "cuda"):
         raise ValueError("dy must match the producer output shape and device")
+    if grad_extra is not None:
+        _check_float(grad_extra, "grad_extra")
+        if grad_extra.shape != dy.shape or grad_extra.dtype != dy.dtype or grad_extra.device != dy.device:
+            raise ValueError("grad_extra must match dy shape, dtype and device")
 
 
 def _check_swiglu(gate, up):
@@ -129,8 +133,10 @@ def _elementwise_cuda(kind, inputs, shape, out_dtype, scale_format, write_fp, **
     return outputs
 
 
-def _elementwise_cuda_backward(kind, dy, *inputs, **options):
-    if type(dy) is Tensor and all(type(value) is Tensor for value in inputs):
+def _elementwise_cuda_backward(kind, dy, *inputs, grad_extra=None, **options):
+    if grad_extra is not None:
+        options.update(grad_extra_ptr=grad_extra.contiguous(), HAS_GRAD_EXTRA=True)
+    elif type(dy) is Tensor and all(type(value) is Tensor for value in inputs):
         ext = _cuda_fused_nonlinear_ext(inputs[0], dy.dtype)
         if ext is not None:
             if kind == "gelu":
@@ -218,14 +224,24 @@ def _situ_forward(
 
 
 def _situ_backward(dy: Tensor, x: Tensor) -> Tensor:
-    _check_gradient(dy, x, _situ_shape(x))
+    return fused_situ_glu_quantize_bwd_sum(x, dy)
+
+
+def fused_situ_glu_quantize_bwd_sum(
+    combined: Tensor, grad_out: Tensor, grad_extra: Tensor | None = None,
+) -> Tensor:
+    """Differentiate [hidden, gate] after one addition in the carrier gradient dtype."""
+    x, dy = combined, grad_out
+    _check_gradient(dy, x, _situ_shape(x), grad_extra)
     if x.device.type == "cpu":
+        if grad_extra is not None:
+            dy = dy + grad_extra
         hidden, gate = _contiguous(*x.float().chunk(2, -1))
         tg, th, sigmoid = (gate / 4).tanh(), (hidden / 25).tanh(), gate.sigmoid()
         dh = dy.float() * (4 * tg * sigmoid) * (1 - th.square())
         dg = dy.float() * (25 * th) * sigmoid * (1 - tg.square() + 4 * tg * (1 - sigmoid))
         return torch.cat((dh, dg), -1).to(x.dtype)
-    return _elementwise_cuda_backward("situ_glu", dy, x)[0]
+    return _elementwise_cuda_backward("situ_glu", dy, x, grad_extra=grad_extra)[0]
 
 
 def _setup_elementwise(ctx, inputs, output):
@@ -502,7 +518,24 @@ def _norm_backward(
     dy: Tensor, x: Tensor, weight: Tensor | None, bias: Tensor | None, scale: Tensor | None,
     rstd: Tensor, mean: Tensor | None, sample_ids: Tensor | None, mask: int, rounding: str,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
-    _check_gradient(dy, x, x.shape)
+    return fused_norm_mod_quantize_bwd_sum(
+        x, dy, weight=weight, bias=bias, scale=scale, rstd=rstd, mean=mean,
+        sample_ids=sample_ids, mask=mask, rounding=rounding,
+    )
+
+
+def fused_norm_mod_quantize_bwd_sum(
+    x: Tensor, grad_out: Tensor, grad_extra: Tensor | None = None, *, rstd: Tensor,
+    weight: Tensor | None = None, bias: Tensor | None = None, scale: Tensor | None = None,
+    mean: Tensor | None = None, sample_ids: Tensor | None = None, mask: int = 1, rounding: str = "float",
+) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
+    """Use saved forward statistics. Mask bits 0..4 select x, weight, bias, scale and shift.
+
+    Unrequested slots are empty tensors. A residual seed belongs to dx after
+    this VJP and must never be included in the incoming carrier gradients.
+    """
+    dy = grad_out
+    _check_gradient(dy, x, x.shape, grad_extra)
     rows, _ = _norm_layout(x, weight, bias, scale, scale, sample_ids)
     for stat in (rstd, mean):
         if stat is not None and (stat.shape != (rows,) or stat.device != x.device
@@ -513,15 +546,18 @@ def _norm_backward(
     if (mask & 2 and weight is None) or (mask & 4 and bias is None) or (mask & 24 and scale is None):
         raise ValueError("Cannot request a gradient for an absent norm parameter")
     if x.device.type == "cpu":
+        if grad_extra is not None:
+            dy = dy + grad_extra
         return _cpu_norm_backward(dy, x, weight, bias, scale, rstd, mean, sample_ids, mask, rounding)
-    ext = _cuda_norm_ext(x, dy.dtype, weight, bias, scale) if type(dy) is Tensor else None
-    if ext is not None:
-        return ext.jf_norm_mod_bwd(dy, x, weight, bias, scale, rstd, mean, sample_ids, mask, rounding)
-    grads = _cuda_norm_gradients(dy, x, weight, bias, scale, rstd, mean, sample_ids, mask, rounding)
+    if grad_extra is None and type(dy) is Tensor:
+        ext = _cuda_norm_ext(x, dy.dtype, weight, bias, scale)
+        if ext is not None:
+            return ext.jf_norm_mod_bwd(dy, x, weight, bias, scale, rstd, mean, sample_ids, mask, rounding)
+    grads = _cuda_norm_gradients(dy, x, weight, bias, scale, rstd, mean, sample_ids, mask, rounding, grad_extra)
     return tuple(grad if grad is not None else x.new_empty(0) for grad in grads)
 
 
-def _cuda_norm_gradients(dy, x, weight, bias, scale, rstd, mean, sample_ids, mask, rounding):
+def _cuda_norm_gradients(dy, x, weight, bias, scale, rstd, mean, sample_ids, mask, rounding, grad_extra=None):
     import triton
 
     from . import _jetfire_fused_nonlinear_kernels as kernels
@@ -538,6 +574,8 @@ def _cuda_norm_gradients(dy, x, weight, bias, scale, rstd, mean, sample_ids, mas
         "HAS_SAMPLE_IDS": sample_ids is not None, "ROUND_INPUT": rounding == "input",
         "ROUND_AFFINE": rounding == "affine", "num_warps": 4,
     }
+    if grad_extra is not None:
+        options.update(grad_extra_ptr=grad_extra.contiguous(), HAS_GRAD_EXTRA=True)
     values, grad, weight, bias, scale, ids = _contiguous(x, dy, weight, bias, scale, sample_ids)
     with torch.cuda.device(x.device):
         if dx is not None:
@@ -663,8 +701,9 @@ class _CudaSitu(torch.autograd.Function):
         return result
 
     @staticmethod
-    def backward(ctx, dy, *unused):
-        return _situ_backward(dy, *ctx.saved_tensors), None, None, None
+    def backward(ctx, dy, *unused, grad_extra=None):
+        (combined,) = ctx.saved_tensors
+        return fused_situ_glu_quantize_bwd_sum(combined, dy, grad_extra), None, None, None
 
 
 class _CudaNorm(torch.autograd.Function):
@@ -675,9 +714,36 @@ class _CudaNorm(torch.autograd.Function):
         return result
 
     @staticmethod
-    def backward(ctx, dy, *unused):
-        grads = _norm_backward(dy, *ctx.saved_tensors, ctx.mask, ctx.rounding)
+    def backward(ctx, dy, *unused, grad_extra=None):
+        x, weight, bias, scale, rstd, mean, sample_ids = ctx.saved_tensors
+        grads = fused_norm_mod_quantize_bwd_sum(
+            x, dy, grad_extra, weight=weight, bias=bias, scale=scale, rstd=rstd, mean=mean,
+            sample_ids=sample_ids, mask=ctx.mask, rounding=ctx.rounding,
+        )
         return _norm_gradients(ctx, grads)
+
+
+class _SplitGrad(torch.autograd.Function):
+    """Two output edges over one carrier. A hook on one edge would see an already accumulated dy."""
+
+    @staticmethod
+    def forward(ctx, *args):
+        *inputs, producer = args
+        ctx.producer = producer
+        carrier, *metadata = producer.forward(ctx, *inputs)
+        return carrier, carrier.view_as(carrier), *metadata
+
+    @staticmethod
+    def backward(ctx, grad_out, grad_extra, *unused):
+        # set_materialize_grads(False) lets either consumer be absent.
+        if grad_out is None:
+            grad_out, grad_extra = grad_extra, None
+        return (*ctx.producer.backward(ctx, grad_out, grad_extra=grad_extra), None)
+
+
+def _split_grad_payload(producer, args):
+    base, extra, codes, scales, *_ = _SplitGrad.apply(*args, producer)
+    return (base, extra), codes, scales
 
 
 def fused_gelu_quantize_block_int8_2d(x, *, approximate="none", out_dtype=None, scale_format="e8m0", write_fp=True):
@@ -694,8 +760,16 @@ def fused_swiglu_quantize_block_int8_2d(gate, up, *, out_dtype=None, scale_forma
     return _fused_ops(gate).fused_swiglu_quant_fwd.default(*args)
 
 
-def fused_situ_glu_quantize_block_int8_2d(x, *, out_dtype=None, scale_format="e8m0", write_fp=True):
+def fused_situ_glu_quantize_block_int8_2d(
+    x, *, out_dtype=None, scale_format="e8m0", write_fp=True, split_grad=False,
+):
+    """With split_grad return ((base, extra), codes, scales) for two separate backward edges.
+
+    Both aliases are read-only. Keep write_fp=True if either consumer reads the activation.
+    """
     args = (x, out_dtype or x.dtype, scale_format, write_fp)
+    if split_grad:
+        return _split_grad_payload(_CudaSitu, args)
     if x.is_cuda and type(x) is Tensor and not torch.compiler.is_compiling():
         return _CudaSitu.apply(*args)
     return _fused_ops(x).fused_situ_glu_quant_fwd.default(*args)
@@ -703,15 +777,19 @@ def fused_situ_glu_quantize_block_int8_2d(x, *, out_dtype=None, scale_format="e8
 
 def fused_norm_mod_quantize_block_int8_2d(
     x, weight=None, bias=None, scale=None, shift=None, *, sample_ids=None, eps=1e-6, is_layernorm=False,
-    out_dtype=None, scale_format="e8m0", write_fp=True, rounding="float",
+    out_dtype=None, scale_format="e8m0", write_fp=True, rounding="float", split_grad=False,
 ):
     """Modulation rows may be contiguous groups or indexed by one sample ID per token.
 
     The private training overload exposes the two row statistics to setup_context
-    without a second reduction. Only the three projection inputs escape this wrapper.
+    without a second reduction. With split_grad, the payload is
+    ((base, extra), codes, scales), with two read-only views of the same carrier.
+    Keep write_fp=True if either consumer reads the activation.
     """
     args = (x, weight, bias, scale, shift, sample_ids, eps, is_layernorm, out_dtype or x.dtype,
             scale_format, write_fp, rounding)
+    if split_grad:
+        return _split_grad_payload(_CudaNorm, args)
     if torch.is_grad_enabled() and any(value is not None and value.requires_grad for value in args[:5]):
         if x.is_cuda and type(x) is Tensor and not torch.compiler.is_compiling():
             return _CudaNorm.apply(*args)[:3]

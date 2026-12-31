@@ -4,6 +4,8 @@
 
 import contextlib
 import random
+from collections.abc import Iterable
+from contextvars import ContextVar
 
 import torch
 from library.log import setup_logging
@@ -14,6 +16,135 @@ import logging  # noqa: E402
 logger = logging.getLogger(__name__)
 
 _jetfire_triton_helpers = None
+
+
+def _foreach_cast(tensors, dtype):
+    result = tuple(torch.empty_like(t, dtype=dtype) for t in tensors)
+    torch._foreach_copy_(result, tensors)
+    return result
+
+
+class _BatchCastWeightsFn(torch.autograd.Function):
+    """One cast edge for a block. Only FP32 master Parameters enter this Function."""
+
+    @staticmethod
+    def forward(ctx, dtype, cached, *weights):
+        ctx.set_materialize_grads(False)
+        if cached is not None:
+            # Reuse storage, never the graph (in particular after no-grad forward).
+            values = tuple(value.detach() for value in cached)
+            # A multi-output Function otherwise marks *all* outputs differentiable
+            # when any input needs grad, even a temporarily frozen weight's slot.
+            ctx.mark_non_differentiable(*(v for v, w in zip(values, weights, strict=True) if not w.requires_grad))
+            return values
+        return _foreach_cast(weights, dtype)
+
+    @staticmethod
+    def backward(ctx, *grads):
+        # A skipped adapter or the other half of a split replay must get None.
+        active = tuple(g for g in grads if g is not None)
+        if torch.is_grad_enabled():
+            # _foreach_copy_ itself has no derivative. Preserve create_graph=True.
+            converted = iter(g.float() for g in active)
+        else:
+            converted = iter(_foreach_cast(active, torch.float32) if active else ())
+        return None, None, *(next(converted) if g is not None else None for g in grads)
+
+
+def _has_lora_hooks(module):
+    return bool(module._forward_hooks or module._forward_pre_hooks
+                or module._backward_hooks or module._backward_pre_hooks)
+
+
+def _batch_cast_parameters(modules, dtype):
+    from .lora import LoRAModule
+
+    device = None
+    weights = {}
+    for module in modules:
+        # MOSS projections have their forward bound by LoRAModule.apply_to().
+        adapter = module if isinstance(module, BaseLoRAModule) else getattr(module.forward, "__self__", None)
+        if (
+            type(adapter) is not LoRAModule or not adapter.training or not adapter.enabled
+            or adapter._fused or (adapter.fp32_compute and dtype == torch.float16)
+            or _has_lora_hooks(adapter) or (module is not adapter and _has_lora_hooks(module))
+        ):
+            continue
+        for linear in (adapter.lora_down, adapter.lora_up):
+            if type(linear) is not torch.nn.Linear or _has_lora_hooks(linear):
+                continue
+            weight = linear.weight
+            if (
+                type(weight) is not torch.nn.Parameter or not weight.requires_grad
+                or weight.dtype != torch.float32 or weight.device.type not in ("cpu", "cuda")
+                or not weight.is_contiguous() or weight.is_inference()
+                or weight._backward_hooks or weight._post_accumulate_grad_hooks
+            ):
+                continue
+            if device is None:
+                device = weight.device
+            if weight.device == device:
+                weights[id(weight)] = weight
+    return tuple(weights.values())
+
+
+class _LoRABatchCastScope:
+    def __init__(self, weights, dtype):
+        self.weights = weights
+        self.dtype = dtype
+        self.index = {id(w): (i, w._version) for i, w in enumerate(weights)}
+        self.values = _BatchCastWeightsFn.apply(dtype, None, *weights)
+        self.used = set()
+
+    def cast(self, weight, work):
+        entry = self.index.get(id(weight))
+        if entry is None or work != self.dtype or not weight.requires_grad:
+            return weight.to(work)
+        i, version = entry
+        value = self.values[i]
+        if weight._version != version or weight.dtype != torch.float32 or weight.device != value.device:
+            return weight.to(work)
+        if not torch.is_grad_enabled():
+            return value.detach() if value.requires_grad else value
+        if not value.requires_grad or i in self.used:
+            # Each differentiable use must widen its gradient *before* the
+            # master accumulates it. Sharing an edge would sum in FP16/BF16.
+            self.values = _BatchCastWeightsFn.apply(work, self.values, *self.weights)
+            self.used.clear()
+        self.used.add(i)
+        return self.values[i]
+
+
+_LORA_BATCH_CAST = ContextVar("lora_batch_cast", default=None)
+
+
+@contextlib.contextmanager
+def batch_cast_lora_weights(modules: Iterable[torch.nn.Module], dtype: torch.dtype):
+    """Batch one block's classic LoRA adapters or their patched projections.
+
+    Enter separately for independent blocks. A no-grad pass and its grad-enabled
+    replay may also share one scope. The graph owns any tensors needed after exit.
+    """
+    weights = ()
+    if dtype in (torch.float16, torch.bfloat16) and not torch.is_inference_mode_enabled():
+        weights = _batch_cast_parameters(modules, dtype)
+    scope = _LoRABatchCastScope(weights, dtype) if weights else None
+    token = _LORA_BATCH_CAST.set(scope)
+    try:
+        yield
+    finally:
+        _LORA_BATCH_CAST.reset(token)
+        if scope is not None:
+            # A copied context may outlive this block.
+            scope.index.clear()
+            scope.weights = scope.values = ()
+
+
+def _lora_weight(weight: torch.Tensor, work: torch.dtype) -> torch.Tensor:
+    # Dynamo cannot trace ContextVar.get. Compiled blocks keep their native cast.
+    if not torch.compiler.is_compiling() and (scope := _LORA_BATCH_CAST.get(None)) is not None:
+        return scope.cast(weight, work)
+    return weight.to(work)
 
 
 def _get_jetfire_triton_helpers():
@@ -416,7 +547,7 @@ class BaseLoRAModule(torch.nn.Module):
             scaled = lx if eff_scale == 1.0 else lx * eff_scale
             up_weight = self.lora_up.weight
             if up_weight.dtype != work:
-                up_weight = up_weight.to(work)
+                up_weight = _lora_weight(up_weight, work)
             return scaled, up_weight
 
     def forward_with_base(self, x: torch.Tensor, org_forwarded: torch.Tensor) -> torch.Tensor:
@@ -447,7 +578,7 @@ class BaseLoRAModule(torch.nn.Module):
                 # and extra MulBackward0 graph state (~237 MiB saved per MLP).
                 lx = lx * eff_scale
                 if up_add is not None and lx.shape[:-1] == org_forwarded.shape[:-1]:
-                    return up_add(org_forwarded, lx, up_module.weight.to(work))
+                    return up_add(org_forwarded, lx, _lora_weight(up_module.weight, work))
             lx = _chunked_up(self, lx, work, org_forwarded.dtype)
         # Cast to the base output's dtype *immediately*.  ``work`` is fp32 for a
         # fp32-master adapter, so ``lx`` is [B, L, out_features] fp32; the caller

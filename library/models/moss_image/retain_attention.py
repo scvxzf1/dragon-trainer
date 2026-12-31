@@ -154,18 +154,54 @@ class _FrozenTailVJP(torch.autograd.Function):
         return (*down_grads, grad_output.to(ctx.x_dtype), None, None)
 
 
+def _can_split_ffn_dx(module, block, group):
+    chain = getattr(module, "_jetfire_adapters", None)
+    return (
+        os.environ.get("DRAGON_FUSED_FFN_DX", "1") == "1"
+        and not torch.compiler.is_compiling()
+        and getattr(block, f"_jetfire_{group}_ok", False)
+        and getattr(block, f"_jetfire_{group}_fp", False)
+        and type(module) is nn.Linear
+        and bool(chain)
+        and len(chain) == 1
+    )
+
+
 def _replay_moss_ffn(block, x2, scale, shift, dtype, gate, options, seed):
     """Match moss_ffn up to Down, including LoRA preparation and both dropout draws."""
     from library.quantization import jetfire_fused_wiring as wiring
 
-    value = wiring.moss_norm(block, x2, block.norm2, scale, shift, dtype, None, "mlp")
-    combined = wiring.project(block.proj["ffn_up_gate"], value)
+    up_gate = block.proj["ffn_up_gate"]
+    split_mlp = (
+        x2.is_cuda and x2.dtype in (torch.float16, torch.bfloat16)
+        and not wiring._has_hooks(block.norm2) and _can_split_ffn_dx(up_gate, block, "mlp")
+    )
+    value = wiring.moss_norm(
+        block, x2, block.norm2, scale, shift, dtype, None, "mlp", split_grad=split_mlp,
+    )
+    if split_mlp and isinstance(value, tuple) and isinstance(value[0], tuple):
+        (v_base, v_extra), v_codes, v_scales = value
+        combined = wiring._project_prequantized(
+            up_gate, v_base, v_codes, v_scales, wiring._consumer_scale_format(up_gate),
+            defer_down=False, fanout=iter((v_extra,)),
+        )
+    else:
+        combined = wiring.project(up_gate, value)
     del value
+    down = block.proj["ffn_down"]
+    split_down = combined.is_cuda and combined.dtype in (torch.float16, torch.bfloat16) and _can_split_ffn_dx(down, block, "down")
     hidden = wiring.fused_situ_glu_quantize_block_int8_2d(
         combined, scale_format=block._jetfire_down_format, write_fp=block._jetfire_down_fp,
+        split_grad=split_down,
     )
-    down = block.proj["ffn_down"]
-    result = wiring._project_prequantized(down, *hidden, wiring._consumer_scale_format(down), defer_down=True)
+    if split_down and isinstance(hidden[0], tuple):
+        (h_base, h_extra), h_codes, h_scales = hidden
+        result = wiring._project_prequantized(
+            down, h_base, h_codes, h_scales, wiring._consumer_scale_format(down),
+            defer_down=True, fanout=iter((h_extra,)),
+        )
+    else:
+        result = wiring._project_prequantized(down, *hidden, wiring._consumer_scale_format(down), defer_down=True)
     # A rejected epilogue already ran the ordinary projection. Never replay dropout twice.
     if not isinstance(result, tuple):
         return _residual(x2, result, gate, norm_fusion_enabled())
@@ -406,25 +442,29 @@ def _replay_segment(device, autocast, rng):
 class _RetainAttentionBlockFn(torch.autograd.Function):
     @staticmethod
     def forward(ctx, block, tables, mode, num_pre, x, rope, modulation, *params):
+        from networks.lora_modules.base import batch_cast_lora_weights
+
         use_flash = mode == "flash"
         ctx.autocast = (
             (torch.is_autocast_enabled("cuda"), torch.get_autocast_dtype("cuda"))
             if x.is_cuda else (torch.is_autocast_enabled("cpu"), torch.get_autocast_dtype("cpu"))
         )
+        cast_dtype = _projection_dtype(block)
         before = _rng_snapshot(x.device)
-        q, k, v = _pre_attn(block, x, rope, modulation, tables, use_flash=use_flash)
-        out_blhd, lse, extra, mode = _attn_fwd_with_lse(q, k, v, mode=mode)
-        if out_blhd.dtype != q.dtype or lse.dtype != torch.float32:
-            raise RuntimeError(
-                f"MOSS retain_attention expected output {q.dtype} and LSE torch.float32, "
-                f"got {out_blhd.dtype} and {lse.dtype}"
-            )
-        del q, k, v
-        # Recompute in reverse order. Attention itself has dropout=0.
-        after_attn = _rng_snapshot(x.device)
-        ctx.pre_rng = _advanced_rng(before, after_attn)
-        y = _post_attn(block, x, out_blhd.flatten(2), modulation)
-        ctx.post_rng = _advanced_rng(after_attn, _rng_snapshot(x.device))
+        with batch_cast_lora_weights(block.proj.values(), cast_dtype):
+            q, k, v = _pre_attn(block, x, rope, modulation, tables, use_flash=use_flash)
+            out_blhd, lse, extra, mode = _attn_fwd_with_lse(q, k, v, mode=mode)
+            if out_blhd.dtype != q.dtype or lse.dtype != torch.float32:
+                raise RuntimeError(
+                    f"MOSS retain_attention expected output {q.dtype} and LSE torch.float32, "
+                    f"got {out_blhd.dtype} and {lse.dtype}"
+                )
+            del q, k, v
+            # Recompute in reverse order. Attention itself has dropout=0.
+            after_attn = _rng_snapshot(x.device)
+            ctx.pre_rng = _advanced_rng(before, after_attn)
+            y = _post_attn(block, x, out_blhd.flatten(2), modulation)
+            ctx.post_rng = _advanced_rng(after_attn, _rng_snapshot(x.device))
         ctx.block = block
         # Rebuild differentiable tables from the detached RoPE leaf during recomputation.
         ctx.tables = None if rope.requires_grad else tables
@@ -475,32 +515,35 @@ class _RetainAttentionBlockFn(torch.autograd.Function):
         need_pre = need_x or need_rope or need_mod or bool(pre)
 
         # Include pre slots here too: a tied parameter can contribute on both sides.
-        attn_flat = out_blhd.detach().flatten(2).requires_grad_(need_pre)
-        with _replay_segment(x.device, ctx.autocast, ctx.post_rng):
-            y = _post_attn(block, x, attn_flat, modulation, replay_grad=grad_output)
-        d_attn_flat, dx, dmod, *pgrads = _grads((y,), (attn_flat, x, modulation, *params), (grad_output,))
-        del y, attn_flat
+        from networks.lora_modules.base import batch_cast_lora_weights
 
-        drope = None
-        if d_attn_flat is not None:
-            with _replay_segment(x.device, ctx.autocast, ctx.pre_rng):
-                qkv = _pre_attn(block, x, rope, modulation, ctx.tables, use_flash=ctx.use_flash)
-            d_qkv = _attn_bwd_with_lse(
-                d_attn_flat.reshape_as(out_blhd).contiguous(),
-                *qkv,
-                out_blhd,
-                lse,
-                ctx.extra,
-                ctx.attn_mode,
-            )
-            # Seed the residual contribution first, as in eager autograd. Adding it
-            # after RMSNorm's two x branches would change BF16 rounding.
-            dx, drope, dmod, *pre_grads = _grads(
-                (x, modulation, *pre, *qkv),
-                (x, rope, modulation, *pre),
-                (dx, dmod, *pgrads[: ctx.num_pre], *d_qkv),
-            )
-            pgrads[: ctx.num_pre] = pre_grads
+        attn_flat = out_blhd.detach().flatten(2).requires_grad_(need_pre)
+        with batch_cast_lora_weights(block.proj.values(), _projection_dtype(block)):
+            with _replay_segment(x.device, ctx.autocast, ctx.post_rng):
+                y = _post_attn(block, x, attn_flat, modulation, replay_grad=grad_output)
+            d_attn_flat, dx, dmod, *pgrads = _grads((y,), (attn_flat, x, modulation, *params), (grad_output,))
+            del y, attn_flat
+
+            drope = None
+            if d_attn_flat is not None:
+                with _replay_segment(x.device, ctx.autocast, ctx.pre_rng):
+                    qkv = _pre_attn(block, x, rope, modulation, ctx.tables, use_flash=ctx.use_flash)
+                d_qkv = _attn_bwd_with_lse(
+                    d_attn_flat.reshape_as(out_blhd).contiguous(),
+                    *qkv,
+                    out_blhd,
+                    lse,
+                    ctx.extra,
+                    ctx.attn_mode,
+                )
+                # Seed the residual contribution first, as in eager autograd. Adding it
+                # after RMSNorm's two x branches would change BF16 rounding.
+                dx, drope, dmod, *pre_grads = _grads(
+                    (x, modulation, *pre, *qkv),
+                    (x, rope, modulation, *pre),
+                    (dx, dmod, *pgrads[: ctx.num_pre], *d_qkv),
+                )
+                pgrads[: ctx.num_pre] = pre_grads
         return (None, None, None, None, dx, drope, dmod, *pgrads)
 
 

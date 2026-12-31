@@ -8,7 +8,7 @@ from typing import Dict, List
 import torch
 
 from ..attn_fuse import match_fused_spec
-from .base import BaseLoRAModule, _chunked_down, _chunked_up
+from .base import BaseLoRAModule, _chunked_down, _chunked_up, _lora_weight
 
 logger = logging.getLogger(__name__)
 
@@ -118,12 +118,12 @@ class LoRAModule(BaseLoRAModule):
 
     def _down(self, x_lora, work):
         if isinstance(self.lora_down, torch.nn.Linear):
-            return torch.nn.functional.linear(x_lora, self.lora_down.weight.to(work))
+            return torch.nn.functional.linear(x_lora, _lora_weight(self.lora_down.weight, work))
         return self.lora_down(x_lora)
 
     def _up(self, lx, work):
         if isinstance(self.lora_up, torch.nn.Linear):
-            return torch.nn.functional.linear(lx, self.lora_up.weight.to(work))
+            return torch.nn.functional.linear(lx, _lora_weight(self.lora_up.weight, work))
         return self.lora_up(lx)
 
     def _eval_delta(self, x, org_forwarded):
