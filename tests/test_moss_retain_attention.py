@@ -25,20 +25,23 @@ def test_moss_selective_checkpoint_accepts_retain_attention_and_clears():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-@pytest.mark.parametrize("attn_mode", ("torch", "flash"))
+@pytest.mark.parametrize("attn_mode", ("torch", "flash", "mem_efficient"))
 def test_cuda_retain_attention_matches_full_checkpoint(attn_mode):
+    if attn_mode != "mem_efficient" and torch.cuda.get_device_capability(0)[0] < 8:
+        pytest.skip("Retained FlashAttention requires SM80+")
     if attn_mode == "flash":
         pytest.importorskip("flash_attn")
     torch.manual_seed(123)
     device = torch.device("cuda:0")
-    dim, ffn_dim, heads = 256, 512, 4
-    seq = 128
+    dim, ffn_dim = 256, 512
+    # Exercise FP16 head_dim=128 and a non-aligned sequence on SM75.
+    dtype, heads, seq = (torch.float16, 2, 129) if attn_mode == "mem_efficient" else (torch.bfloat16, 4, 128)
 
     def build(mode: str):
         m = MOSSImageTransformer(
             dim=dim, ffn_dim=ffn_dim, num_heads=heads, num_layers=2,
             text_dim=64, freq_dim=32, latent_channels=8,
-        ).to(device=device, dtype=torch.bfloat16)
+        ).to(device=device, dtype=dtype)
         m.set_attn_mode(attn_mode)
         m.requires_grad_(False)
         for p in m.layers[0].proj["q"].parameters():
@@ -68,8 +71,8 @@ def test_cuda_retain_attention_matches_full_checkpoint(attn_mode):
             b.lora_down.weight.copy_(a.lora_down.weight)
             b.lora_up.weight.copy_(a.lora_up.weight)
 
-    x_base = torch.randn(1, seq, dim, device=device, dtype=torch.bfloat16)
-    mod_base = torch.randn(1, 6, dim, device=device, dtype=torch.bfloat16)
+    x_base = torch.randn(1, seq, dim, device=device, dtype=dtype)
+    mod_base = torch.randn(1, 6, dim, device=device, dtype=dtype)
     rope = m_ref.rope(8, 12, seq - 96, device).detach()
 
     outputs = []

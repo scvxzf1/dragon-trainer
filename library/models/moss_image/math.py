@@ -39,6 +39,9 @@ def _has_jetfire_projection(modules) -> bool:
     )
 
 
+_RMS_EPS = 1e-6
+
+
 class _RMSNorm(nn.Module):
     def __init__(self, dim):
         super().__init__()
@@ -46,9 +49,12 @@ class _RMSNorm(nn.Module):
 
     def forward(self, x):
         if x.is_cuda and norm_fusion_enabled():
-            return fast_rms_norm(x, self.weight)
-        y = x.float() * torch.rsqrt(x.float().square().mean(-1, keepdim=True) + 1e-6)
-        return y.to(x.dtype) * self.weight
+            # PyTorch 2.12 CUDA autocast promotes F.rms_norm to FP32 even when
+            # fast_rms_norm has matched the weight dtype to the projection.
+            with torch.autocast("cuda", enabled=False):
+                return fast_rms_norm(x, self.weight, _RMS_EPS)
+        y = x.float() * torch.rsqrt(x.float().square().mean(-1, keepdim=True) + _RMS_EPS)
+        return y.to(x.dtype) * self.weight.to(x.dtype)
 
 
 def _situ(hidden, gate):
@@ -89,7 +95,7 @@ def _rotate(x, rope, tables=None):
     return x * cos.unsqueeze(-2) + torch.cat((-b, a), -1) * sin.unsqueeze(-2)
 
 
-def _attention_heads(q, k, v, rope, heads, tables=None, *, use_flash=False):
+def _attention_heads(q, k, v, rope, heads, tables=None, *, use_flash=False, qk_norms=None):
     shape = (*q.shape[:2], heads, q.shape[-1] // heads)
     if use_flash:
         if not (q.device == k.device == v.device == rope.device):
@@ -99,8 +105,20 @@ def _attention_heads(q, k, v, rope, heads, tables=None, *, use_flash=False):
     q, k = q.reshape(shape), k.reshape(shape)
     if tables is None:
         tables = _rope_tables(rope)
-    if rope_fusion_enabled() and not rope.requires_grad:
-        q, k = fused_qknorm_rope_cos_sin(q, k, *tables, interleaved=False, layout="bshd")
+    fuse_rope = rope_fusion_enabled() and not rope.requires_grad
+    # Retained attention already normalized Q/K and leaves qk_norms unset.
+    q_weight = k_weight = None
+    if qk_norms is not None:
+        q_norm, k_norm = qk_norms
+        if fuse_rope and _plain_norm(q_norm) and _plain_norm(k_norm):
+            q_weight, k_weight = q_norm.weight, k_norm.weight
+        else:
+            q, k = q_norm(q), k_norm(k)
+    if fuse_rope:
+        q, k = fused_qknorm_rope_cos_sin(
+            q, k, *tables, q_weight=q_weight, k_weight=k_weight,
+            eps=_RMS_EPS, interleaved=False, layout="bshd",
+        )
     else:
         q = _rotate(q, rope, tables)
         k = _rotate(k, rope, tables)
@@ -122,8 +140,8 @@ def _check_flash(head_dim, tensor=None):
         )
 
 
-def _attention(q, k, v, rope, heads, tables=None, *, use_flash=False, attn_mode='torch'):
-    q, k, v = _attention_heads(q, k, v, rope, heads, tables, use_flash=use_flash)
+def _attention(q, k, v, rope, heads, tables=None, *, use_flash=False, attn_mode='torch', qk_norms=None):
+    q, k, v = _attention_heads(q, k, v, rope, heads, tables, use_flash=use_flash, qk_norms=qk_norms)
     if use_flash:
         return attention_dispatch.dispatch_attention(
             q.contiguous(), k.contiguous(), v.contiguous(), attention_dispatch.AttentionParams(attn_mode='flash')
@@ -148,10 +166,10 @@ def _flash_seqlens(spans, total, device):
     return torch.tensor(offsets, dtype=torch.int32, device=device), longest
 
 
-def _attention_packed(q, k, v, rope, heads, spans, tables=None, *, use_flash=False, attn_mode='torch'):
+def _attention_packed(q, k, v, rope, heads, spans, tables=None, *, use_flash=False, attn_mode='torch', qk_norms=None):
     # Keep BLHD until dispatch and concatenate its flattened outputs directly.
     # Each sample attends only to its own image and true-length text tokens.
-    q, k, v = _attention_heads(q, k, v, rope, heads, tables, use_flash=use_flash)
+    q, k, v = _attention_heads(q, k, v, rope, heads, tables, use_flash=use_flash, qk_norms=qk_norms)
     if use_flash:
         batch, total, _, head_dim = q.shape
         if batch != 1:
@@ -181,7 +199,7 @@ def _residual(x, out, gate, use_norm, spans=None, sample_ids=None):
 
 
 def _plain_norm(norm):
-    return (type(norm) is _RMSNorm and "forward" not in vars(norm)
+    return (type(norm) is _RMSNorm and "forward" not in vars(norm) and not norm._modules
             and not norm._forward_hooks and not norm._forward_pre_hooks
             and not norm._backward_hooks and not norm._backward_pre_hooks)
 
@@ -218,9 +236,10 @@ class _TextBlock(nn.Module):
 
     def _forward(self, x, rope):
         q, k, v = self.qkv(self.norm1(x)).chunk(3, -1)
-        q = self.q_norm(q.unflatten(-1, (self.heads, -1))).flatten(2)
-        k = self.k_norm(k.unflatten(-1, (self.heads, -1))).flatten(2)
-        x = x + self.proj(_attention(q, k, v, rope, self.heads, use_flash=self.attn_mode == 'flash', attn_mode=self.attn_mode))
+        x = x + self.proj(_attention(
+            q, k, v, rope, self.heads, use_flash=self.attn_mode == 'flash',
+            attn_mode=self.attn_mode, qk_norms=(self.q_norm, self.k_norm),
+        ))
         y = self.norm2(x)
         ffn_pair = (self.ffn_up, self.ffn_gate)
         if _has_jetfire_projection(ffn_pair):
@@ -327,7 +346,8 @@ class _Block(nn.Module):
     def forward_packed(self, x, rope, modulation, spans):
         return self(x, rope, modulation, spans=spans)
 
-    def _qkv(self, y):
+    def _qkv(self, y, *, normalize=True):
+        """Keep normalized Q/K for retain_attention and the shared QTIP projection wrapper."""
         projections = (self.proj["q"], self.proj["k"], self.proj["v"])
         if isinstance(y, tuple) or _has_jetfire_projection(projections):
             from library.quantization.jetfire_fused_wiring import project_shared_input
@@ -337,8 +357,9 @@ class _Block(nn.Module):
             if self._allow_qkv_pack and not getattr(self, "_jetfire_fused_enabled", False) and pack_fusion_enabled():
                 packed = self._packed_qkv()
             q, k, v = packed(y) if packed is not None else (layer(y) for layer in projections)
-        q = self.q_norm(q.unflatten(-1, (self.heads, -1))).flatten(2)
-        k = self.k_norm(k.unflatten(-1, (self.heads, -1))).flatten(2)
+        if normalize:
+            q = self.q_norm(q.unflatten(-1, (self.heads, -1))).flatten(2)
+            k = self.k_norm(k.unflatten(-1, (self.heads, -1))).flatten(2)
         return q, k, v
 
     def _ffn_input(self, x, out, gate, scale, shift, dtype, use_norm, spans=None, sample_ids=None):
@@ -367,8 +388,11 @@ class _Block(nn.Module):
             y = moss_norm(self, x, self.norm1, scale_a, shift_a, dtype, None, "qkv")
         else:
             y = _modulate(self.norm1, x, scale_a, shift_a, dtype, use_norm, None, None)
-        q, k, v = self._qkv(y)
-        attn_out = self.proj['o'](_attention(q, k, v, rope, self.heads, tables, use_flash=self.attn_mode == 'flash', attn_mode=self.attn_mode))
+        q, k, v = self._qkv(y, normalize=False)
+        attn_out = self.proj['o'](_attention(
+            q, k, v, rope, self.heads, tables, use_flash=self.attn_mode == 'flash',
+            attn_mode=self.attn_mode, qk_norms=(self.q_norm, self.k_norm),
+        ))
         if fused and (getattr(self, "_jetfire_mlp_ok", False) or getattr(self, "_jetfire_down_ok", False)):
             from library.quantization.jetfire_fused_wiring import moss_ffn
             x = _residual(x, attn_out, gate_a, use_norm)
@@ -396,8 +420,11 @@ class _Block(nn.Module):
             y = moss_norm(self, x, self.norm1, scale_a, shift_a, dtype, sample_ids, "qkv")
         else:
             y = _modulate(self.norm1, x, scale_a, shift_a, dtype, use_norm, spans, sample_ids)
-        q, k, v = self._qkv(y)
-        attn_out = _attention_packed(q, k, v, rope, self.heads, spans, tables, use_flash=self.attn_mode == 'flash', attn_mode=self.attn_mode)
+        q, k, v = self._qkv(y, normalize=False)
+        attn_out = _attention_packed(
+            q, k, v, rope, self.heads, spans, tables, use_flash=self.attn_mode == 'flash',
+            attn_mode=self.attn_mode, qk_norms=(self.q_norm, self.k_norm),
+        )
         proj_o = self.proj['o'](attn_out)
         if fused and (getattr(self, "_jetfire_mlp_ok", False) or getattr(self, "_jetfire_down_ok", False)):
             from library.quantization.jetfire_fused_wiring import moss_ffn

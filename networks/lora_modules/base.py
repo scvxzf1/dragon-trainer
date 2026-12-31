@@ -303,7 +303,7 @@ class BaseLoRAModule(torch.nn.Module):
                 is_cuda_loaded, autocast_input = _get_jetfire_triton_helpers()
                 if is_cuda_loaded():
                     x = autocast_input(x)
-                    if self._can_fuse_epilogue_up(x):
+                    if self._can_fuse_direct_epilogue(x, org_module):
                         prepared = self._prepare_fused_epilogue_inputs(x)
                         if prepared is not None:
                             return fused_fwd(x, *prepared)
@@ -339,7 +339,21 @@ class BaseLoRAModule(torch.nn.Module):
             lx, scale = self._apply_rank_dropout(lx)
             return lx.to(work), self.multiplier * scale
 
-    def _can_fuse_epilogue_up(self, x: torch.Tensor, *, target_dtype: torch.dtype = torch.bfloat16) -> bool:
+    def _can_fuse_direct_epilogue(self, x: torch.Tensor, module) -> bool:
+        if not self._can_fuse_epilogue_up(x):
+            return False
+        if x.dtype == torch.bfloat16:
+            return True
+        if getattr(module, "_is_qtip_jetfire_linear", False) or getattr(module, "_jetfire_rowwise", False):
+            return False
+        from library.quantization.jetfire_fused_wiring import _allows_fused_lora
+
+        return _allows_fused_lora(module, x, None, None, self)
+
+    def _can_fuse_epilogue_up(self, x: torch.Tensor, *, target_dtype: torch.dtype | None = None) -> bool:
+        """Check adapter eligibility before the caller checks the native GEMM."""
+        if target_dtype is None:
+            target_dtype = x.dtype
         up_module = getattr(self, "lora_up", None)
         down_module = getattr(self, "lora_down", None)
         return (
@@ -352,23 +366,24 @@ class BaseLoRAModule(torch.nn.Module):
             and x.is_cuda
             and x.ndim >= 2
             and x.dtype == target_dtype
-            and target_dtype == torch.bfloat16
+            and target_dtype in (torch.bfloat16, torch.float16)
             and 1 <= getattr(self, "lora_dim", 0) <= 64
             and type(up_module) is torch.nn.Linear
             and getattr(up_module, "bias", None) is None
             and type(down_module) is torch.nn.Linear
-            and (not torch.is_autocast_enabled("cuda") or torch.get_autocast_dtype("cuda") == torch.bfloat16)
+            and (not torch.is_autocast_enabled("cuda") or torch.get_autocast_dtype("cuda") == target_dtype)
         )
 
     def _prepare_fused_epilogue_inputs(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor] | None:
-        lx, eff_scale = self._prepare_bottleneck(x, torch.bfloat16)
+        work = x.dtype
+        lx, eff_scale = self._prepare_bottleneck(x, work)
         if lx.shape[:-1] != x.shape[:-1]:
             return None
-        with self._rank_autocast_context(x, torch.bfloat16):
+        with self._rank_autocast_context(x, work):
             scaled = lx if eff_scale == 1.0 else lx * eff_scale
             up_weight = self.lora_up.weight
-            if up_weight.dtype != torch.bfloat16:
-                up_weight = up_weight.to(torch.bfloat16)
+            if up_weight.dtype != work:
+                up_weight = up_weight.to(work)
             return scaled, up_weight
 
     def forward_with_base(self, x: torch.Tensor, org_forwarded: torch.Tensor) -> torch.Tensor:
