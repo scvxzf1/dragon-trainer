@@ -29,8 +29,9 @@ def _portable_div(x, y):
 
 # DTK 26.04 provides HIP rint. Some upstream 3.3 builds only expose nearbyint.
 _rint = getattr(libdevice, "rint", None) or getattr(libdevice, "nearbyint", None) or _round_to_even
-# Keep CUDA's tl.div_rn lowering off HCU. HIP libdevice may lack precise division.
-_div_rn = getattr(libdevice if _IS_HIP else tl, "div_rn", None) or _portable_div
+# DTK 26.04 triton 3.3.0 exposes hip.libdevice.div_rn in Python, but fails at
+# HIP load_binary with "named symbol not found". Use tl.fdiv(ieee_rounding=True).
+_div_rn = _portable_div if _IS_HIP else (getattr(tl, "div_rn", None) or _portable_div)
 
 
 @triton.jit
