@@ -161,3 +161,75 @@ def test_ineligible_sm75_flash_keeps_provider_error(sm75, monkeypatch, reason):
     with pytest.raises(RuntimeError, match="FlashAttention dense provider is unavailable"):
         dispatch.dispatch_attention(q, q, q, params, drop_rate=0.1 if reason == "dropout" else 0.0)
     sm75_fa2.sm75_fa2_attention.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("capability", "is_pp", "is_rocm", "expected"),
+    [
+        ((7, 5), False, False, "mem_efficient"),
+        ((7, 5), True, False, "flash"),
+        ((7, 5), False, True, "flash"),
+        ((8, 6), False, False, "flash"),
+        ((8, 9), False, False, "flash"),
+        ((7, 0), False, False, "flash"),
+    ],
+)
+def test_load_anima_dit_promotes_flash_only_on_non_pp_sm75(
+    monkeypatch, capability, is_pp, is_rocm, expected
+):
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    import library.anima.checkpoint as anima_ckpt
+    import library.anima.compat as anima_compat
+    import library.training.model_loading as model_loading
+    import library.training.pp.gate as pp_gate
+
+    logs: list[str] = []
+
+    class _Stop(Exception):
+        pass
+
+    args = SimpleNamespace(
+        base_compute="w8a8_jetfire",
+        xformers=False,
+        attn_mode=None,
+        pretrained_model_name_or_path="dummy",
+        v100_flash_stability="safe",
+        debug_finite_checks=False,
+        force_flash_attn=False,
+    )
+    trainer = SimpleNamespace(is_swapping_blocks=False)
+    accelerator = SimpleNamespace(device=torch.device("cuda", 0))
+
+    monkeypatch.setattr(dispatch, "_SM75_FA2_BY_DEVICE", {})
+    monkeypatch.setattr(dispatch, "flash_attn_v100_provider", False)
+    monkeypatch.setattr(dispatch.device_backend, "is_rocm_backend", lambda: is_rocm)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: capability)
+    monkeypatch.setattr(pp_gate, "pipeline_parallel_enabled", lambda _args: is_pp)
+    monkeypatch.setattr(dispatch, "flash_attn_func", MagicMock())
+    monkeypatch.setattr(dispatch, "flash_attn", MagicMock(__version__="2.x"))
+    monkeypatch.setattr(
+        dispatch,
+        "resolve_sm75_sdpa_mode",
+        lambda m, device=None: "mem_efficient" if (not is_rocm and capability == (7, 5)) else m,
+    )
+    monkeypatch.setattr(model_loading, "flash_attn_v100_doc", lambda _m: ("", False))
+    monkeypatch.setattr(model_loading, "resolve_v100_flash_stability", lambda _a: "off")
+    monkeypatch.setattr(model_loading, "resolve_debug_finite_checks", lambda _a, _v: False)
+    monkeypatch.setattr(anima_ckpt, "anima_checkpoint_sha256", lambda _p: "0")
+    monkeypatch.setattr(anima_ckpt, "inspect_anima_checkpoint", lambda _p: {})
+    monkeypatch.setattr(anima_ckpt, "apply_layout_to_args", lambda *_a, **_kw: None)
+    monkeypatch.setattr(anima_compat, "require_training_compatibility", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        model_loading.logger,
+        "info",
+        lambda msg, *a: logs.append(msg % a if a else msg),
+    )
+
+    with pytest.raises(Exception):
+        model_loading._load_anima_dit(trainer, args, torch.float16, accelerator, [])
+    promoted = any("promoting attn_mode=flash -> mem_efficient" in s for s in logs)
+    assert promoted is (expected == "mem_efficient")
+    assert args.attn_mode is None

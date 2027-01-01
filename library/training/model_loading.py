@@ -568,6 +568,21 @@ def _load_anima_dit(trainer, args, weight_dtype, accelerator, text_encoders):
     if args.attn_mode is not None:
         attn_mode = args.attn_mode
 
+    if attn_mode == "flash" and not pipeline_parallel_enabled(args):
+        from networks.attention_dispatch import _is_sm75_fa2_device, resolve_sm75_sdpa_mode
+
+        target_device = torch.device(accelerator.device)
+        if target_device.type == "cuda" and _is_sm75_fa2_device(target_device):
+            promoted_attn = resolve_sm75_sdpa_mode("torch", device=target_device)
+            if promoted_attn != "torch":
+                logger.info(
+                    "[anima] SM75 detected: promoting attn_mode=%s -> %s "
+                    "for native SM75 FA2 self-attention and efficient SDPA cross-attention",
+                    attn_mode,
+                    promoted_attn,
+                )
+                attn_mode = promoted_attn
+
     v100_flash_stability = resolve_v100_flash_stability(args)
     debug_finite_checks = resolve_debug_finite_checks(
         args, v100_flash_stability
