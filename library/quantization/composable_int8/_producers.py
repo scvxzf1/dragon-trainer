@@ -61,10 +61,11 @@ class _Norm(torch.autograd.Function):
             dx = torch.empty_like(x) if ctx.needs_input_grad[0] else None
             dw = _partial(x, ctx.needs_input_grad[1])
             ds = _partial(x, ctx.needs_input_grad[2])
+            tokens_arg = (1 << 30) if (ids is not None or rows == ctx.tokens) and rows < (1 << 30) else ctx.tokens
             with torch.cuda.device(x.device):
                 _norm_mod_bwd_dx[(rows,)](
                     x, w, None, scale.contiguous(), ids, stats, dy, dx, dw, None, ds, None, None, None, None, None,
-                    dim, triton.next_power_of_2(dim), ctx.tokens, w is not None, 0.0, 1.0, False, False, num_warps=4,
+                    dim, triton.next_power_of_2(dim), tokens_arg, w is not None, 0.0, 1.0, False, False, num_warps=4,
                 )
         dshift = _sum_mod(dy, ctx.shift_shape, ctx.shift_dtype, ids) if ctx.needs_input_grad[3] else None
         return dx, _sum_weight(dw, w), _sum_mod(ds, scale.shape, scale.dtype, ids), dshift, None, None, None, None

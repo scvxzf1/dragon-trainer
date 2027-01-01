@@ -134,7 +134,10 @@ def test_transpose_int8_cpu_and_triton_interpreter(n, k, rng):
     out = torch.empty_like(expected)
     assert transpose_int8(w, out=out) is out and torch.equal(out, expected)
     out.zero_()
-    InterpretedFunction(_transpose_kernel.fn)[((n + 63) // 64, (k + 63) // 64)](w, out, n, k, 64)
+    InterpretedFunction(_transpose_kernel.fn)[((n + 63) // 64, (k + 63) // 64)](w, out, n, k, 64, 64)
+    assert torch.equal(out, expected)
+    out.zero_()
+    InterpretedFunction(_transpose_kernel.fn)[((n + 31) // 32, (k + 255) // 256)](w, out, n, k, 32, 256)
     assert torch.equal(out, expected)
     with pytest.raises(ValueError, match="separate"):
         transpose_int8(w, out=w.view(k, n))
@@ -680,6 +683,75 @@ def test_sm86_candidate_filter_respects_backend_layout():
     assert not _tuning._fits_sm86(key, (128, 256, 64, 8, 5, 4, 0))
     assert _tuning._fits_sm86(("triton_groupwise", "dx"), (128, 128, 128, 8, 4, 4))
     assert all(_tuning._fits_sm86(("tilelang",), cfg) for cfg in tilelang_gemm._candidates(False))
+
+
+def test_sm86_rowwise_prior_and_tune_modes(monkeypatch, tmp_path):
+    full = triton_gemm.rowwise_tuner_candidates()
+    fast = triton_gemm.rowwise_fast_candidates()
+    assert set(fast).issubset(set(full))
+    for direction, m, n, k, mode in (
+        ("fwd", 128, 3072, 3072, "none"),
+        ("fwd", 4608, 3072, 3072, "none"),
+        ("fwd", 4608, 16384, 3072, "none"),
+        ("fwd", 4608, 3072, 8192, "none"),
+        ("fwd", 4608, 4096, 12288, "none"),
+        ("dx", 4608, 3072, 3072, "prepacked"),
+        ("dx", 4608, 3072, 16384, "prepacked"),
+        ("dx", 4608, 4096, 12288, "prepacked"),
+        ("dx", 4608, 8192, 3072, "prepacked"),
+        ("dx", 4608, 3072, 16384, "none"),
+    ):
+        cfg = _tuning.sm86_rowwise_prior(direction, m, n, k, mode)
+        assert cfg in fast and _tuning._fits_sm86(("triton_rowwise", direction), cfg)
+
+    monkeypatch.setenv("SM86_COMP_TUNE_MODE", "bad_mode")
+    with pytest.raises(ValueError, match="SM86_COMP_TUNE_MODE"):
+        _tuning.tune_mode()
+
+    monkeypatch.setattr(_tuning, "_hardware", lambda _dev: ("RTX 3080 Ti", 86, 82))
+    monkeypatch.setattr(_tuning, "_WINNERS", {})
+    key = ("triton_rowwise", "dx", 4608, 3072, 16384, "prepacked", None, "torch.float32", None)
+    x = torch.zeros((4, 4), dtype=torch.int8)
+    launched: list[tuple[int, ...]] = []
+
+    monkeypatch.setenv("SM86_COMP_TUNE_MODE", "prior")
+    monkeypatch.setattr(_tuning, "_time", lambda _fn: pytest.fail("prior mode must not benchmark"))
+    _tuning.tune(x, key, full, launched.append, str(tmp_path), fast_candidates=fast)
+    assert launched == [(128, 128, 128, 8, 3, 4, 0)]
+    assert not list(tmp_path.glob("composable-*.json"))
+
+    # Fast mode searches only the curated shortlist and persists the winner, which prior then honors.
+    monkeypatch.setenv("SM86_COMP_TUNE_MODE", "fast")
+    timed: list[tuple[int, ...]] = []
+    preferred = (128, 128, 64, 4, 3, 8, 0)
+
+    def fake_time(fn):
+        before = len(launched)
+        fn()
+        cfg = launched[before]
+        timed.append(cfg)
+        return 0.5 if cfg == preferred else 1.5
+
+    monkeypatch.setattr(_tuning, "_time", fake_time)
+    _tuning.tune(x, key, full, launched.append, str(tmp_path), fast_candidates=fast)
+    assert set(timed) == set(fast) and launched[-1] == preferred
+    assert len(list(tmp_path.glob("composable-*.json"))) == 1
+
+    # Fresh process in prior mode picks up the persisted disk winner without benchmarking.
+    monkeypatch.setattr(_tuning, "_WINNERS", {})
+    monkeypatch.setenv("SM86_COMP_TUNE_MODE", "prior")
+    monkeypatch.setattr(_tuning, "_time", lambda _fn: pytest.fail("cached disk winner must not benchmark"))
+    launched.clear()
+    _tuning.tune(x, key, full, launched.append, str(tmp_path), fast_candidates=fast)
+    assert launched == [preferred]
+
+    # Non-SM86 hardware has no SM86 prior and falls back to fast_candidates cleanly.
+    monkeypatch.setattr(_tuning, "_WINNERS", {})
+    monkeypatch.setattr(_tuning, "_hardware", lambda _dev: ("Tesla T10", 75, 40))
+    timed.clear()
+    monkeypatch.setattr(_tuning, "_time", fake_time)
+    _tuning.tune(x, key, full, launched.append, str(tmp_path), fast_candidates=fast)
+    assert set(timed) == set(fast) and launched[-1] == preferred
 
 
 def test_retained_cache_lifetime_and_producer_sharing_on_replay(monkeypatch, rng):

@@ -233,8 +233,12 @@ def _num_warps(device: torch.device, width: int, *, reduction: bool = True) -> i
     return 1 if width <= 2048 else 4
 
 
-def _launch_args(x, *, reduction=True):
+def _launch_args(x, *, reduction=True, has_ids: bool = False):
     rows, dim, tokens = _rows(x)
+    # Single-sample batches (rows == tokens) always map every row to sample 0, and packed batches read IDS.
+    # Pin TOKENS to a constant power-of-two so multi-resolution datasets do not recompile per resolution.
+    if (has_ids or rows == tokens) and rows < (1 << 30):
+        tokens = 1 << 30
     block_d = triton.next_power_of_2(dim)
     warps = _num_warps(x.device, block_d, reduction=reduction)
     return rows, dict(D=dim, BLOCK_D=block_d, TOKENS=tokens, num_warps=warps)
@@ -275,7 +279,7 @@ class _NormMod(torch.autograd.Function):
     def forward(ctx, x, weight, bias, scale, shift, eps, out_dtype, rms,
                 weight_offset, scale_offset, sample_ids):
         x2 = x.contiguous()
-        rows, args = _launch_args(x2)
+        rows, args = _launch_args(x2, has_ids=sample_ids is not None)
         ids = _contiguous(sample_ids)
         dummy = x2
         stats = torch.empty((rows, 1 if rms else 2), device=x.device, dtype=torch.float32)
@@ -384,7 +388,7 @@ def bw_frozen_norm_mod_quant(x, weight, scale, shift, *, out=None, gate=None, sa
 class _ResidualGate(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, out, gate, sample_ids, tanh_gate, token_gate):
-        rows, args = _launch_args(x, reduction=False)
+        rows, args = _launch_args(x, reduction=False, has_ids=sample_ids is not None)
         out2 = out.contiguous()
         gate2 = gate.contiguous() if token_gate else gate.reshape(-1, args["D"]).contiguous()
         ids = _contiguous(sample_ids)
@@ -487,7 +491,7 @@ class _ResidualGateNormMod(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, out, gate, weight, scale, shift, bias, eps, is_rms,
                 weight_offset, scale_offset, out_dtype, sample_ids, tanh_gate):
-        rows, args = _launch_args(x)
+        rows, args = _launch_args(x, has_ids=sample_ids is not None)
         ids = _contiguous(sample_ids)
         out2 = out.contiguous()
         weight_arg = _contiguous(weight)

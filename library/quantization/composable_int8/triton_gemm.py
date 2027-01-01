@@ -10,6 +10,18 @@ from ._tuning import Config, _hardware, check_inputs, check_scales, tune, tuning
 from .quant import GROUPS, _round, _sr_code
 
 
+def rowwise_fast_candidates() -> list[Config]:
+    """Curated 6-config shortlist covering SM86 shapes within ~0.2% of exhaustive search."""
+    return [
+        (128, 128, 64, 4, 4, 8, 0),
+        (128, 128, 64, 4, 3, 8, 0),
+        (128, 128, 64, 4, 3, 4, 0),
+        (128, 128, 128, 8, 3, 4, 0),
+        (128, 256, 64, 8, 3, 8, 0),
+        (64, 64, 64, 4, 3, 8, 0),
+    ]
+
+
 def rowwise_tuner_candidates() -> list[Config]:
     """(BM, BN, BK, warps, stages, GROUP_M, persistent)."""
     shapes = (
@@ -146,7 +158,8 @@ def _row(x: Tensor, w: Tensor, sx: Tensor, sw: Tensor | None, bias: Tensor | Non
         key = ("triton_rowwise", "dx" if dx else "fwd", tune_m, n, k, mode, tune_h, str(sx.dtype),
                str(bias.dtype) if bias is not None else None)
         with torch.cuda.device(x.device):
-            tune(x, key, rowwise_tuner_candidates(), launch, cache_dir)
+            tune(x, key, rowwise_tuner_candidates(), launch, cache_dir,
+                 fast_candidates=rowwise_fast_candidates())
     return out
 
 

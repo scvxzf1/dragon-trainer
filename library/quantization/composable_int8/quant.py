@@ -54,7 +54,7 @@ def _round(z, offsets, seed, SR: tl.constexpr):
 @triton.jit
 def _rows(X, UP, W, CS, MOD, SHIFT, IDS, STATS, Y, Q, S, seed, eps,
           K: tl.constexpr, BLOCK: tl.constexpr, SX: tl.constexpr, SU: tl.constexpr,
-          TOKENS: tl.constexpr, H: tl.constexpr, G: tl.constexpr, SR: tl.constexpr,
+          TOKENS, H: tl.constexpr, G: tl.constexpr, SR: tl.constexpr,
           GELU: tl.constexpr, SM: tl.constexpr, SS: tl.constexpr):
     row = tl.program_id(0)
     c = tl.arange(0, BLOCK)

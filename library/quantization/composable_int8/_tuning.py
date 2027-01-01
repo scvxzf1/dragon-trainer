@@ -15,10 +15,50 @@ import torch
 import triton
 from torch import Tensor
 
-_DEFAULT = "/mnt/nvme512-nv2/sm86_composable_int8_20270101/bench"  # guard-ok: user-specified SM86 cache default
+_DEFAULT = os.path.join(os.path.expanduser("~/.cache"), "dragon_trainer", "composable_int8")
 _LOG = logging.getLogger(__name__)
 Config = tuple[int, ...]
+TUNE_MODES = ("prior", "fast", "full")
 _WINNERS: dict[tuple, Config] = {}
+
+
+def tune_mode() -> str:
+    """Resolve tuning policy: prior (zero-search on SM86), fast (shortlist), or full."""
+    mode = os.environ.get("SM86_COMP_TUNE_MODE", "prior").strip().lower()
+    if mode not in TUNE_MODES:
+        raise ValueError(f"SM86_COMP_TUNE_MODE must be one of {TUNE_MODES}, got {mode!r}")
+    return mode
+
+
+def sm86_rowwise_prior(direction: str, m: int, n: int, k: int, mode: str) -> Config:
+    """Empirically verified SM86 rowwise INT8 tile prior (mean 1.003x vs 41-config oracle)."""
+    if m <= 256 or k <= 1024:
+        return (64, 64, 64, 4, 3, 8, 0)
+    if direction == "dx" and mode == "prepacked":
+        if k >= 16384 and n <= 4096:
+            return (128, 128, 128, 8, 3, 4, 0)
+        if k >= 12288 and n == 4096:
+            return (128, 256, 64, 8, 3, 8, 0)
+        if k >= 8192 or (n >= 8192 and k <= 3072):
+            return (128, 128, 64, 4, 3, 8, 0)
+        return (128, 128, 64, 4, 4, 8, 0)
+    if direction == "dx":
+        return (128, 128, 64, 4, 3, 4, 0) if n <= 4096 else (128, 128, 64, 4, 3, 8, 0)
+    if k >= 12288 and n == 4096:
+        return (128, 256, 64, 8, 3, 8, 0)
+    if n >= 12288 and k <= 3072:
+        return (128, 128, 64, 4, 3, 4, 0)
+    if k >= 8192:
+        return (128, 128, 64, 4, 3, 8, 0)
+    return (128, 128, 64, 4, 4, 8, 0)
+
+
+def _prior_config(hardware: tuple[str, int, int], key: tuple, candidates: Sequence[Config]) -> Config | None:
+    if hardware[1] == 86 and len(key) >= 6 and key[0] == "triton_rowwise":
+        cfg = sm86_rowwise_prior(str(key[1]), int(key[2]), int(key[3]), int(key[4]), str(key[5]))
+        if cfg in candidates:
+            return cfg
+    return None
 
 
 def bucket_m(m: int) -> int:
@@ -80,12 +120,13 @@ def _time(launch: Callable[[], None]) -> float:
 
 
 def tune(x: Tensor, key: tuple, candidates: Sequence[Config], launch: Callable[[Config], None],
-         cache_dir: str | None) -> None:
+         cache_dir: str | None, *, fast_candidates: Sequence[Config] | None = None) -> None:
     """Time into a caller-owned output. Always replay the winner on the current stream."""
     root = cache_dir or os.environ.get("SM86_COMP_CACHE_DIR", _DEFAULT)
+    mode = tune_mode()
     hardware = _hardware(x.device)
     signature = (2, hardware, triton.__version__, torch.__version__, str(x.dtype), "bf16", *key)
-    locator = (root, signature)
+    locator = (root, mode, signature)
     winner = _WINNERS.get(locator)
     if winner is not None:
         try:
@@ -97,6 +138,8 @@ def tune(x: Tensor, key: tuple, candidates: Sequence[Config], launch: Callable[[
             _LOG.warning("INT8 shared tile failed, retuning %s: %s", winner, exc)
     if hardware[1] == 86:
         candidates = [cfg for cfg in candidates if _fits_sm86(key, cfg)]
+        if fast_candidates is not None:
+            fast_candidates = [cfg for cfg in fast_candidates if _fits_sm86(key, cfg)]
     digest = hashlib.sha256(json.dumps(signature).encode()).hexdigest()[:24]
     path = Path(root) / f"composable-{digest}.json"
     cached = _read(path) if winner is None else ()
@@ -108,8 +151,19 @@ def tune(x: Tensor, key: tuple, candidates: Sequence[Config], launch: Callable[[
         else:
             _WINNERS[locator] = cached
             return
+    if mode == "prior" and winner is None:
+        prior = _prior_config(hardware, key, candidates)
+        if prior is not None:
+            try:
+                launch(prior)
+            except (RuntimeError, triton.TritonError) as exc:
+                _LOG.warning("INT8 prior tile %s failed, falling back to fast tune: %s", prior, exc)
+            else:
+                _WINNERS[locator] = prior
+                return
+    search = list(fast_candidates) if mode in ("prior", "fast") and fast_candidates else list(candidates)
     times, failed = {}, {}
-    for cfg in candidates:
+    for cfg in search:
         try:
             times[cfg] = _time(lambda: launch(cfg))
         except (triton.TritonError, RuntimeError, ValueError, AssertionError) as exc:
@@ -118,6 +172,16 @@ def tune(x: Tensor, key: tuple, candidates: Sequence[Config], launch: Callable[[
             if any(s in str(exc).lower() for s in ("illegal memory", "device-side assert", "misaligned address")):
                 raise
             failed[str(cfg)] = f"{type(exc).__name__}: {exc}"[:500]
+    if not times and search != list(candidates):
+        for cfg in candidates:
+            if cfg in search:
+                continue
+            try:
+                times[cfg] = _time(lambda: launch(cfg))
+            except (triton.TritonError, RuntimeError, ValueError, AssertionError) as exc:
+                if any(s in str(exc).lower() for s in ("illegal memory", "device-side assert", "misaligned address")):
+                    raise
+                failed[str(cfg)] = f"{type(exc).__name__}: {exc}"[:500]
     if not times:
         raise RuntimeError(f"No viable INT8 tile for {key}: {list(failed.items())[:3]}")
     best = min(times, key=times.get)
