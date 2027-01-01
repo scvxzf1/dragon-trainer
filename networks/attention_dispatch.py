@@ -503,6 +503,8 @@ def _flash_varlen_with_masks(q, k, v, *, query_valid, key_valid, softmax_scale, 
 
 
 _FLASH_HALF_DTYPES = (torch.float16, torch.bfloat16)
+_SM75_FA2_MODES = ("torch", "sdpa", "mem_efficient", "flash")
+_SM75_FA2_BY_DEVICE: dict[torch.device, bool] = {}
 
 
 def _preferred_flash_dtype(*tensors: torch.Tensor) -> torch.dtype:
@@ -592,15 +594,11 @@ class AttentionParams:
 
     def for_attention_kind(self, *, is_selfattn: bool) -> "AttentionParams":
         """Specialize shared parameters for one self/cross attention call."""
+        if self.attn_mode == "flash" and self.v100_flash_stability == "hybrid":
+            return self if is_selfattn else replace(self, attn_mode="torch", _anima_self_attn=False)
         # Equal lengths alone also match Anima cross-attention and MOSS packed spans.
-        if self.attn_mode in ("torch", "mem_efficient") and self._anima_self_attn != is_selfattn:
+        if self.attn_mode in _SM75_FA2_MODES and self._anima_self_attn != is_selfattn:
             return replace(self, _anima_self_attn=is_selfattn)
-        if (
-            self.v100_flash_stability == "hybrid"
-            and self.attn_mode == "flash"
-            and not is_selfattn
-        ):
-            return replace(self, attn_mode="torch")
         return self
 
     @staticmethod
@@ -671,6 +669,22 @@ class AttentionParams:
             )
 
 
+def _is_sm75_fa2_device(device: torch.device) -> bool:
+    if flash_attn_v100_provider or device_backend.is_rocm_backend():
+        return False
+    # Avoid a second capability query per Flash layer. An unindexed device
+    # follows the current CUDA device and cannot be cached.
+    if device in _SM75_FA2_BY_DEVICE:
+        return _SM75_FA2_BY_DEVICE[device]
+    try:
+        is_sm75 = torch.cuda.get_device_capability(device) == (7, 5)
+    except (AssertionError, RuntimeError, ValueError):
+        return False
+    if device.index is not None:
+        _SM75_FA2_BY_DEVICE[device] = is_sm75
+    return is_sm75
+
+
 def _mem_efficient_sdpa(q, k, v, mask, drop_rate, scale):
     # Keep the traceable public context local to SDPA. Never retry with MATH.
     try:
@@ -726,11 +740,14 @@ def dispatch_attention(  # guard-ok: keep existing backend layout handling toget
     if attn_params is None:
         attn_params = AttentionParams.create_attention_params("torch")
 
-    # Anima passes BSHD here. Check before mask trimming or the SDPA transpose.
+    # Anima passes BSHD here. Probe before trimming, transposing or requiring external Flash.
     if (
         q.is_cuda and not torch.compiler.is_compiling() and attn_params._anima_self_attn
-        and attn_params.attn_mode in ("torch", "mem_efficient")
+        and attn_params.attn_mode in _SM75_FA2_MODES
         and attn_params.seqlens is None and attn_params.cu_seqlens is None
+        and q.dtype == torch.float16 and attn_params.attention_mask is None
+        and isinstance(drop_rate, (float, int)) and drop_rate == 0
+        and _is_sm75_fa2_device(q.device)
     ):
         from library.ops.sm75_fa2 import can_use_sm75_fa2_bshd, sm75_fa2_attention
 
