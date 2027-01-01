@@ -41,7 +41,7 @@
 | --- | --- | --- | --- | --- |
 | **Anima** | 已就绪（5.24 GiB） | 完成 | **真权重千步训练 + `--resume` + 双种子出图 + Kineto 剖析** | `suite_v2` 16/16、Phase 2 A/B、`mlpckpt+bs=2` 中位 `867.74 ms`（`2.305 img/s`） |
 | **MOSS-Image** | 已就绪（25.36 GiB） | 完成 | **真权重千步训练 + `--resume` + 双种子 `1024×1024` 出图 + Kineto 剖析** | `fusion=all` `bs=1` `1540.38 ms`（**+30.4%**）、`bs=2` `2772.67 ms`（**+44.8%** vs M0 / **3.00×** vs `torch`） |
-| **Krea-2** | 已落盘 `/tmp/models/krea2/`（`35.16 GB` + VAE 软链） | Wave 3 + P1/P4 + ROI3/4 完成 | **P2 LoRA 最快 `1.63 s/step`**（`B2_nogckpt WT=1`, `7.87 B·img/s`, `56.0/57.5 GiB`）；TE 冷启 **`21.74 s`（`12.88×`）**；P4 全参 `1024` 桶 `0→3→5` + 冷启全绿 | [three_family_bw_validation.md](three_family_bw_validation.md)；`txtfusion` 未纳入 `main_blocks`（`2.11 TFLOPs` 待评估 `--jetfire_scope all`） |
+| **Krea-2** | 已落盘 `/tmp/models/krea2/`（`35.16 GB` + VAE 软链） | Wave 3 + P1/P4 + ROI3/4 完成 | **P2 LoRA 最快 `1.40 s/step`**（`scope=all WT=0`, **`9.16 B·img/s`**, `44.1/45.7 GiB`；极限 `WT=1`: `1.36 s`）；TE 冷启 **`21.74 s`（`12.88×`）**；P4 全参 `1024` 桶 `0→3→5` + 冷启全绿 | [three_family_bw_validation.md](three_family_bw_validation.md)；`--jetfire_scope all` 量化 `txtfusion` 等 39 个冻结大层，净省 `-310 ms` |
 | **Z-Image** | 已落盘 `/tmp/models/z_image/`（`20.55 GB`） | Wave 3 + P1/P4 + ROI3/4 完成 | **P2 LoRA 最快 `0.71–0.72 s/step`**（`B2_flash_nogckpt`, `8.54–8.66 B·img/s`）；P4 全参 `0→5→10` / `50` 步（`lr=2e-6`）+ GPU-TE 冷启全绿 | [three_family_bw_validation.md](three_family_bw_validation.md)；已绕开 `diffusers 0.38.0` 缺失 `_wrapped_flash_attn_backward` 改走本仓 `attention_dispatch` |
 | **Qwen Image 2.1** | 已落盘 `/tmp/models/qwen_image_2_1/`（`33.14 GB`） | Wave 3 + P1/P4 + ROI3/4 完成 | **P2 LoRA 最快 `0.80 s/step`**（`B2_nogckpt` + `norm,act,rope`, **`8.89 B·img/s`**, `31.1/31.4 GiB`）；P4 全参 `0→5→10` + 双 CFG 冷启全绿 | [three_family_bw_validation.md](three_family_bw_validation.md)；已解除遗留 ROCm 融合封锁（`Copy_Elem` `-69.2%`），依赖 `/tmp/py_qwen21`（`diffusers 0.41.0.dev0`） |
 
@@ -71,6 +71,6 @@
 
 - **明确不支持**：`bitsandbytes`（NF4 / 8-bit 优化器，无 DTK 26.04 官方包）、FP8 `_scaled_mm`、`triton 3.5.1`、`torch._inductor` 依赖 `nuw` LLVM IR 的特性、单卡/未验 RCCL 下的双卡 PP v0（显式 fail-closed）。
 - **可选后续专项**：`qwen_image_2_1` RGBA `.png` 原始 Alpha 通道出图验收、`krea2_raw` `strategy.py:309` 文本编码器 `meta + assign=True` 加速、`z_image` `flash_varlen` 兼容性评估、三族单步 Kineto `Core%` 与千步收敛对比；双卡 RCCL/PP 未在多卡拓扑实测（详见 [three_family_bw_validation.md](three_family_bw_validation.md)）。
-- **本地分支状态**：P0/P1/P2/P4 基线已通过 `5e896703` 合入 `origin/dev`；ROI3/ROI4 优化（`z_image flash_varlen`、`krea2 TE meta+assign`、`qwen21 ROCm 融合`）与本轮文档整理位于隔离分支 `codex/bw-roi3-opt`，尚未合入 `dev` 或推送。
+- **本地分支状态**：P0/P1/P2/P4 基线（`5e896703`）与 ROI3/ROI4 优化及 `gfx936` 开发手册（`codex/bw-roi3-opt`）均已合入 `dev` 并推送 `origin/dev`。
 - **ComfyUI `_vendor/`**：已执行 `python tasks.py vendor-sync --check`，返回 `vendor trees fresh.`（无漂移）。
 - **本地备份**：轻量归档位于 `/mnt/ssd/hygon_bw_backups/20261231_10h/`（约 `325 MiB`，不含底模与优化器 `-state` 目录）。

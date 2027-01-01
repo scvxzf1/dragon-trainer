@@ -77,7 +77,7 @@ MODE=safe DIT='<PATH_TO_MOSS_DIT>' CACHE_DIR='<PATH_TO_MOSS_CACHE>' \
 | :--- | :--- | :--- | ---: | ---: | ---: | :--- |
 | **`qwen_image_2_1`** (`7.11B`) | `run_qwen21_bw_opt.sh` | `MODE=int8`、`GCKPT=0`、`CACHE_WT=0`、`dit_triton_fusion=norm,act,rope`、`DRAGON_BW_HIP_FUSE_ROPE=1` | **`0.80 s`** | **`8.89`** | **`31.1 / 31.4`** | 依赖 `/tmp/py_qwen21`（`diffusers 0.41.0.dev0`）；`--qwen3` 须与 `cache_identity` 一致（传根目录） |
 | **`z_image`** (`6.15B`) | `run_z_image_bw_opt.sh` | `MODE=int8`、`ATTN_MODE=flash`、`GCKPT=0`、`CACHE_WT=0`（或 `1`） | **`0.71–0.72 s`** | **`8.54–8.66`** | `27.0–31.9 / 36.1–41.1` | 已在 `codex/bw-roi3-opt` 绕开 `diffusers 0.38.0` 缺失 `_wrapped_flash_attn_backward`；`--vae` 须与 `cache_identity` 一致 |
-| **`krea2_raw`** (`12.82B`) | `run_krea2_bw_opt.sh` | `MODE=int8`、`GCKPT=0`、`CACHE_WT=1` | **`1.63 s`** | **`7.87`** | `56.0 / 57.5` | 显存余量较紧（低显存改 `GCKPT=1` 或 `CACHE_WT=0`，`1.71 s` / `46.1 GiB`）；`txtfusion` 未纳入 `main_blocks` |
+| **`krea2_raw`** (`12.82B`) | `run_krea2_bw_opt.sh` | `MODE=int8`、`GCKPT=0`、`CACHE_WT=0`、**`--jetfire_scope all`** | **`1.40 s`** *(极限 `WT=1`: `1.36 s`)* | **`9.16`** | **`44.1 / 45.7`** | `scope=all` 多量化 39 个冻结层（含 `txtfusion`），省 `-310 ms` 且 `loss` 不变；`WT=1` 升至 `57.6 GiB` |
 
 ```bash
 # 查看三族干跑命令（不启动训练）
