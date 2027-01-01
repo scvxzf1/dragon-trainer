@@ -1,0 +1,225 @@
+"""Frozen base autograd and backend dispatch, with optional rowwise LoRA epilogues."""
+from __future__ import annotations
+
+from contextvars import ContextVar
+from dataclasses import dataclass
+from types import MethodType
+from typing import Callable
+
+import torch
+from torch import Tensor, nn
+from torch.autograd.function import once_differentiable
+
+from . import _reference as ref
+from .quant import Packed, quant_block32, quant_groupwise, quant_rows
+
+BACKENDS = ("int_mm", "triton_rowwise", "triton_groupwise", "tilelang_rowwise", "tilelang_k32")
+# No module-global activation cache. Scope one producer to its consumers (including replay).
+_prequant: ContextVar[tuple[Tensor, Packed] | None] = ContextVar("composable_int8_input", default=None)
+
+
+@dataclass(frozen=True)
+class Options:
+    backend: str
+    wt_mode: str
+    stochastic_dy: bool
+    group_size: int
+    hadamard_group: int
+    cache: str | None
+    fuse_lora: bool = False
+    sr_mode: str = "fast_hash"
+
+    @property
+    def group(self) -> int:
+        return self.group_size if self.backend == "triton_groupwise" else 0
+
+    @property
+    def square(self) -> bool:
+        return self.backend == "tilelang_k32"
+
+    def pack(self, x: Tensor) -> Packed:
+        if self.square:
+            return quant_block32(x, pow2=True)
+        if self.group:
+            return quant_groupwise(x, group_size=self.group)
+        return quant_rows(x, hadamard_group=self.hadamard_group)
+
+
+def _forward(q: Tensor, sx: Tensor, w: Tensor, sw: Tensor, bias: Tensor | None, opt: Options) -> Tensor:
+    if q.device.type == "cpu":
+        y = ref.dequantize(q, sx, opt.square) @ ref.dequantize(w, sw, opt.square).T
+        return y if bias is None else y + bias.float()
+    if opt.backend == "int_mm":
+        from .vendor_gemm import int_mm_fwd
+        return int_mm_fwd(q, w, sx, sw, bias)
+    if opt.group:
+        from .triton_gemm import triton_groupwise_fwd
+        return triton_groupwise_fwd(q, w, sx, sw, bias, group_size=opt.group, tuner_cache_dir=opt.cache)
+    if opt.backend == "triton_rowwise":
+        from .triton_gemm import triton_rowwise_fwd as run
+    elif opt.square:
+        from .tilelang_gemm import tilelang_k32_fwd as run
+    else:
+        from .tilelang_gemm import tilelang_rowwise_fwd as run
+    return run(q, w, sx, sw, bias, tuner_cache_dir=opt.cache)
+
+
+def _backward(dy: Tensor, w: Tensor, sw: Tensor, opt: Options,
+              lora: tuple[Tensor, Tensor] | None = None) -> Tensor:
+    sr, mode, h = opt.stochastic_dy, opt.wt_mode, opt.hadamard_group
+    low = -(2**31) if opt.sr_mode == "fast_hash" else 0
+    seed = int(torch.randint(low, 2**31, (), device="cpu")) if sr else 0
+    cpu = dy.device.type == "cpu"
+    original = w.t() if mode == "prepacked" else w
+    if opt.group:
+        if cpu:
+            return ref.grouped_dx(dy, original, sw, opt.group, sr, seed, opt.sr_mode)
+        from .triton_gemm import triton_groupwise_dgrad
+        return triton_groupwise_dgrad(dy.contiguous(), w, sw, group_size=opt.group, wt_mode=mode,
+                                       stochastic=sr, seed=seed, quantize_dy=True, tuner_cache_dir=opt.cache,
+                                       sr_mode=opt.sr_mode)
+    if opt.square:
+        q, s = quant_block32(dy, stochastic=sr, seed=seed, sr_mode=opt.sr_mode)
+        if cpu:
+            return ref.dequantize(q, s, True) @ ref.dequantize(original, sw, True)
+        from .tilelang_gemm import tilelang_k32_dgrad
+        return tilelang_k32_dgrad(q, w, s, sw, wt_mode=mode, tuner_cache_dir=opt.cache)
+
+    # sw indexes the contraction axis. Multiplying the GEMM output by sw is incorrect.
+    q, s = quant_rows(dy, col_scale=sw, stochastic=sr, seed=seed, sr_mode=opt.sr_mode)
+    if cpu:
+        dx = ref.hadamard((q.float() @ original.float()) * s[:, None], h)
+        return dx if lora is None else dx + lora[0].float() @ lora[1].float()
+    if lora is not None:
+        from .triton_gemm import triton_rowwise_dgrad_lora
+        return triton_rowwise_dgrad_lora(q, w, s, *lora, wt_mode=mode, hadamard_group=h,
+                                        tuner_cache_dir=opt.cache)
+    if opt.backend == "int_mm":
+        from .vendor_gemm import int_mm_dgrad
+        return int_mm_dgrad(q, w, s, wt_mode=mode, hadamard_group=h)
+    if opt.backend == "tilelang_rowwise":
+        from .tilelang_gemm import tilelang_rowwise_dgrad
+        return tilelang_rowwise_dgrad(q, w, s, wt_mode=mode, tuner_cache_dir=opt.cache)
+    from .triton_gemm import triton_rowwise_dgrad
+    return triton_rowwise_dgrad(q, w, s, wt_mode=mode, hadamard_group=h, tuner_cache_dir=opt.cache)
+
+
+class _FrozenLinear(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x: Tensor, layer: nn.Linear, opt: Options, packed: Packed | None) -> Tensor:
+        ctx.layer, ctx.opt, ctx.dtype = layer, opt, x.dtype
+        q, sx = packed if packed is not None else opt.pack(x.reshape(-1, x.size(-1)))
+        sw = layer._ci8_scale_bits.view(torch.float32)
+        y = _forward(q, sx, layer._ci8_w, sw, layer.bias, opt)
+        return y.view(*x.shape[:-1], layer.out_features).to(x.dtype)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, dy: Tensor):
+        layer = ctx.layer
+        w = layer._ci8_wt if ctx.opt.wt_mode == "prepacked" else layer._ci8_w
+        sw = layer._ci8_scale_bits.view(torch.float32)
+        dx = _backward(dy.reshape(-1, dy.size(-1)), w, sw, ctx.opt)
+        return dx.view(*dy.shape[:-1], layer.in_features).to(ctx.dtype), None, None, None
+
+
+class _FrozenLinearLoRA(torch.autograd.Function):
+    """Only the small rank projection crosses the GEMM boundary in either direction."""
+
+    @staticmethod
+    def forward(ctx, x, d, u, scale, layer, opt, packed, mask):
+        rows = x.reshape(-1, layer.in_features)
+        q, sx = packed if packed is not None else opt.pack(rows)
+        sw = layer._ci8_scale_bits.view(torch.float32)
+        h = rows @ d.T
+        if mask is not None:
+            h = (h.view(*x.shape[:-1], h.size(1)) * mask).to(h.dtype).reshape_as(h)
+        need_x, need_d, need_u = ctx.needs_input_grad[:3]
+        ctx.layer, ctx.opt, ctx.scale = layer, opt, scale
+        ctx.save_for_backward(rows if need_d else None, d if need_x else None,
+                              u if need_x or need_d else None, h if need_u else None, mask)
+        if x.device.type == "cpu":
+            y = _forward(q, sx, layer._ci8_w, sw, layer.bias, opt) + scale * (h.float() @ u.float().T)
+        else:
+            from .triton_gemm import triton_rowwise_fwd_lora
+            y = triton_rowwise_fwd_lora(q, layer._ci8_w, sx, sw, layer.bias, h, u, scale,
+                                        tuner_cache_dir=opt.cache)
+        return y.view(*x.shape[:-1], layer.out_features).to(x.dtype)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, dy):
+        x, d, u, h, mask = ctx.saved_tensors
+        need_x, need_d, need_u = ctx.needs_input_grad[:3]
+        layer, opt, scale = ctx.layer, ctx.opt, ctx.scale
+        rows = dy.reshape(-1, layer.out_features)
+        dx = dd = du = None
+        if need_u:
+            du = rows.T @ h
+            if scale != 1.:
+                du.mul_(scale)
+        if need_d or need_x:
+            dh = rows @ u
+            if scale != 1.:
+                dh.mul_(scale)
+            if mask is not None:
+                dh = (dh.view(*dy.shape[:-1], dh.size(1)) * mask).to(dh.dtype).reshape_as(dh)
+            if need_d:
+                dd = dh.T @ x
+            if need_x:
+                w = layer._ci8_wt if opt.wt_mode == "prepacked" else layer._ci8_w
+                sw = layer._ci8_scale_bits.view(torch.float32)
+                dx = _backward(rows, w, sw, opt, (dh, d)).view(*dy.shape[:-1], layer.in_features).to(dy.dtype)
+        return dx, dd, du, None, None, None, None, None
+
+
+def _input(layer: nn.Linear, x: Tensor) -> tuple[Tensor, Packed | None]:
+    if x.shape[-1] != layer.in_features or x.device != layer._ci8_w.device:
+        raise ValueError("INT8 base and input must have compatible widths and devices")
+    # Check the producer's carrier identity before any cast or reshape.
+    shared = _prequant.get()
+    packed = shared[1] if shared is not None and shared[0] is x else None
+    if x.is_cuda and torch.is_autocast_enabled("cuda"):
+        x = x.to(torch.get_autocast_dtype("cuda"))
+    return x, packed
+
+
+def make_base(layer: nn.Linear, opt: Options) -> Callable[[Tensor], Tensor]:
+    def forward(x: Tensor) -> Tensor:
+        x, packed = _input(layer, x)
+        return _FrozenLinear.apply(x, layer, opt, packed)
+
+    return forward
+
+
+def bind_lora(layer: nn.Linear, adapter: nn.Module, opt: Options) -> None:
+    from networks.lora_modules.base import _has_lora_hooks, _lora_weight
+    from networks.lora_modules.lora import LoRAModule
+
+    if (type(adapter) is not LoRAModule or getattr(layer.forward, "__func__", None) is not LoRAModule.forward
+            or not 1 <= adapter.lora_dim <= 64 or adapter.dropout or adapter.rank_dropout or adapter.module_dropout):
+        return
+    original, base = adapter.forward, adapter.org_forward
+
+    def forward(self, x):
+        down, up = self.lora_down, self.lora_up
+        if (not self.enabled or self._fused or self.org_forward is not base or self._has_channel_scale
+                or self.dropout or self.rank_dropout or self.module_dropout or x.ndim < 2
+                or isinstance(self.multiplier, Tensor) or isinstance(self.scale, Tensor)
+                or any(type(m) is not nn.Linear or m.bias is not None or _has_lora_hooks(m) for m in (down, up))):
+            return original(x)
+        value, packed = _input(layer, x)
+        if value.device.type == "cpu" and torch.is_autocast_enabled("cpu"):
+            return original(x)
+        if value.dtype != torch.bfloat16 and not (value.device.type == "cpu" and value.dtype == torch.float32):
+            return original(x)
+        mask = self._timestep_mask if self.training and self._timestep_mask_active else None
+        if mask is not None and mask.requires_grad:
+            return original(x)
+        # Outside Function.forward so batch casts retain the gradient edges to FP32 masters.
+        d = _lora_weight(down.weight, value.dtype).contiguous()
+        u = _lora_weight(up.weight, value.dtype).contiguous()
+        return _FrozenLinearLoRA.apply(value, d, u, float(self.multiplier * self.scale), layer, opt, packed, mask)
+
+    # apply_to copied a bound method. Keep both entry points and batch-cast discovery in sync.
+    adapter.forward = layer.forward = MethodType(forward, adapter)

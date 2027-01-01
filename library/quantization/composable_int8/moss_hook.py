@@ -1,0 +1,140 @@
+"""Install frozen INT8 base projections after MOSS LoRA apply_to and before training."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from time import perf_counter
+
+import torch
+from torch import nn
+
+from library.runtime.convrot.checks import is_dora_module, raise_if_compiled
+from ..frozen_linear_wiring import (
+    collect_loras_by_linear,
+    install_lora_base_forward,
+    is_frozen_packable_linear,
+    is_in_quant_scope,
+    iter_unique_linear_aliases,
+)
+from ._linear import BACKENDS, Options, bind_lora, make_base
+from .quant import GROUPS, _sr_code
+
+
+@dataclass(frozen=True)
+class ComposableSummary:
+    layer_count: int
+    weight_bytes: int
+    wt_bytes: int
+    scale_bytes: int
+    pack_ms: float
+    backend: str
+    wt_mode: str
+    producers_fused: int
+    producers_skipped: int = 0
+    producer_skip_reasons: tuple[str, ...] = ()
+
+
+def _adapters(layer: nn.Linear, attached: list[nn.Module], name: str) -> list[nn.Module]:
+    """Walk the actual bound chain, including predecessors owned by another network."""
+    chain = []
+    current = layer.forward
+    while getattr(current, "__self__", None) is not layer:
+        owner = getattr(current, "__self__", None)
+        if (not isinstance(owner, nn.Module) or owner in chain or is_dora_module(owner)
+                or not callable(getattr(owner, "org_forward", None))):
+            raise ValueError(f"{name}: unsupported custom forward or adapter")
+        chain.append(owner)
+        current = owner.org_forward
+    if getattr(current, "__func__", None) is not nn.Linear.forward or not set(attached).issubset(chain):
+        raise ValueError(f"{name}: apply LoRA before installing INT8 on a plain Linear")
+    return chain
+
+
+def _targets(model: nn.Module, network: nn.Module, opt: Options) -> list[tuple[nn.Linear, list[nn.Module]]]:
+    by_base = collect_loras_by_linear(network, method_name="Composable INT8")
+    targets = []
+    for paths in iter_unique_linear_aliases(model):
+        if not all(is_in_quant_scope(p, "main_blocks") for p in paths):
+            continue
+        layer = model.get_submodule(paths[0])
+        if hasattr(layer, "_ci8_w"):
+            raise ValueError(f"{paths[0]} is already packed")
+        if not is_frozen_packable_linear(layer, min_features=32):
+            continue
+        n, k = layer.weight.shape
+        if not layer.weight.is_floating_point() or k % (opt.group or opt.hadamard_group or 1):
+            raise ValueError(f"{paths[0]}: incompatible weight dtype or grouping")
+        if opt.square and (n % 32 or k % 32):
+            raise ValueError(f"{paths[0]}: K32 projections must be aligned on both axes")
+        if opt.backend == "int_mm" and (n % 8 or k % 8):
+            raise ValueError(f"{paths[0]}: int_mm requires both dimensions aligned to 8")
+        targets.append((layer, _adapters(layer, by_base.get(id(layer), []), paths[0])))
+    if not targets:
+        raise ValueError("No frozen MOSS main-block projections found")
+    return targets
+
+
+def _install(layer: nn.Linear, adapters: list[nn.Module], opt: Options,
+             device: torch.device) -> tuple[int, int, int]:
+    home = layer.weight.device
+    w, sw = opt.pack(layer.weight.detach().to(device))
+    wt = w.t().contiguous().to(home) if opt.wt_mode == "prepacked" else None
+    layer.register_buffer("_ci8_w", w.to(home), persistent=False)
+    layer.register_buffer("_ci8_wt", wt, persistent=False)
+    # Preserve the bit pattern across model.to(dtype=...).
+    layer.register_buffer("_ci8_scale_bits", sw.view(torch.int32).to(home), persistent=False)
+    base = make_base(layer, opt)
+    if not adapters:
+        layer.forward = base
+    install_lora_base_forward(layer, adapters, base)
+    if opt.fuse_lora and opt.backend == "triton_rowwise" and len(adapters) == 1:
+        bind_lora(layer, adapters[0], opt)
+    return w.nbytes, wt.nbytes if wt is not None else 0, sw.nbytes
+
+
+@torch.no_grad()
+def apply_composable_int8_to_moss(
+    model: nn.Module, network: nn.Module, *, backend: str = "triton_rowwise",
+    wt_mode: str = "prepacked", stochastic_dy: bool = False, group_size: int = 128,
+    hadamard_group: int = 0, fuse_producers: bool = False, tuner_cache_dir: str | None = None,
+    pack_device: str | torch.device = "cuda:0", fuse_lora: bool = False, sr_mode: str = "fast_hash",
+) -> ComposableSummary:
+    """Pack each frozen Linear once. Optionally fuse plain rank <=64 LoRA on triton_rowwise."""
+    _sr_code(stochastic_dy, sr_mode)
+    if backend not in BACKENDS or wt_mode not in ("none", "prepacked"):
+        raise ValueError(f"Unsupported backend or wt_mode: {backend!r}, {wt_mode!r}")
+    if group_size not in GROUPS or hadamard_group not in (0, 32, 64):
+        raise ValueError("invalid group_size or hadamard_group")
+    if hadamard_group and backend not in ("triton_rowwise", "int_mm"):
+        raise ValueError("Hadamard rotation requires triton_rowwise or int_mm")
+    if getattr(model, "blocks_to_swap", 0):
+        raise ValueError("Composable INT8 requires resident MOSS blocks")
+    for root in (model, network):
+        raise_if_compiled(root, context="Composable INT8")
+    device = torch.device(pack_device)
+    opt = Options(backend, wt_mode, stochastic_dy, group_size, hadamard_group, tuner_cache_dir,
+                  fuse_lora=fuse_lora, sr_mode=sr_mode)
+    targets = _targets(model, network, opt)
+    if backend.startswith("tilelang") and device.type == "cuda":
+        from .tilelang_gemm import _tilelang
+        _tilelang()
+    blocks = getattr(model, "layers", getattr(model, "blocks", ()))
+    started = perf_counter()
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+        started = perf_counter()
+    for block in blocks:
+        if hasattr(block, "_qkv_cache"):
+            block._qkv_cache = None
+            block._allow_qkv_pack = False
+    # Release the original storage layer by layer to bound packing peak memory.
+    sizes = [_install(layer, adapters, opt, device) for layer, adapters in targets]
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+    ms = (perf_counter() - started) * 1000
+    fused, skipped, reasons = 0, 0, ()
+    if fuse_producers:
+        from ._producers import bind_producers
+        fused, skipped, reasons = bind_producers(blocks, opt)
+    weights, transposes, scales = map(sum, zip(*sizes))
+    return ComposableSummary(len(sizes), weights, transposes, scales, ms, backend, wt_mode,
+                             fused, skipped, reasons)
