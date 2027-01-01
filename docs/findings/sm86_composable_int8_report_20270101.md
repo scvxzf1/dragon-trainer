@@ -152,13 +152,50 @@
 
 ---
 
-## 7. 推荐候选与待补项
+## 7. 第 4 轮（W4）：4 大模型族全面反超 + 100.3% Roof 转置核 + Anima 112 处 producer 融合
 
-- **SM86 最优默认候选（MOSS 42L）**：`backend="triton_rowwise"`, `wt_mode="scratch"`, `fuse_producers=True`, `fuse_lora=True`, `hadamard_group=32`, `stochastic_dy=True`, `sr_mode="fast_hash"`（`retain_attention` `1397.3 ms / 8.32 GiB`；`block` `1498.6 ms / 7.24 GiB`）。
+### 7.1 Triton INT8 转置核带宽压榨（GA102 252 次 MOSS 权重转置）
+
+| 配置 `(BN, BK, warps, stages)` | MOSS 42L 总耗时 | 等效带宽 | 相对 `d.copy_` 天花板 (`14.77 ms / 643.9 GB/s`) |
+| --- | ---: | ---: | ---: |
+| 旧 `(64, 64, 4, 2)` | 18.58 ms | 512.1 GB/s | 79.5% |
+| `(64, 128, 4, 2)` | 15.00 ms | 634.2 GB/s | 98.5% |
+| **`(32, 256, 4, 2)`（已合入 `_transpose.py`）** | **14.73 ms** | **645.7 GB/s** | **100.3%** |
+
+- 合入 MOSS 42L 端到端：`w4_moss_scratch_h32sr` `_transpose_kernel` **`17.57 ms → 14.29 ms`**（甚至快于手写 CUDA `jf_tr_128x64_u8` 的 `14.59 ms`），`total_gpu` **`1385.3 ms → 1380.0 ms`**，壁钟中位数 **`1392.46 ms`（CV `0.26%`）**，`alloc=8.319 GiB / res=9.555 GiB`（vs `k32_cuda` `1546.37 ms / 9.625 GiB`，**-153.9 ms / -10.0%**）。
+
+### 7.2 Anima 28L 补齐 112 处 Triton producer 融合（`_anima_block.py` + `66 passed`）
+
+不修改 `library/anima/models.py`，通过 `bind_anima_producers` 融合 28×`qkv` + 28×`cross_q` + 28×`mlp_norm` + 28×`mlp_gelu`（112 处，`LayerNorm+Mod` 与 `GELU` 精确匹配 `models.py`），并消除 `_linear.py` fallback 路径的重复 cast。
+
+| Anima 28L (196 LoRA, Rank 32/32, `flash`) | `producers` | `total_gpu` | 壁钟中位数 (min) | allocated / reserved | vs `k32_cuda` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `bf16` | 0 | 1121.3 ms | 1142.11 (1138.61) ms | 5.557 / 5.883 GiB | +33.1% |
+| `k32_cuda` | 112 | **842.7 ms** | 1001.14 (918.07) ms | 3.852 / 4.105 GiB | 基准 |
+| `scratch_h32sr`（无 producer） | 0 | 877.6 ms | 1170.25 (974.12) ms | 3.869 / 4.160 GiB | +4.1% |
+| **`w4_anima_scratch_h32sr_fp`** | **112** | **751.0 ms** | **871.53 (816.52) ms** | **3.797 / 4.037 GiB** | **-10.9% GPU / -12.9% 壁钟 / 双省显存** |
+| `wt_h32sr_fp` (`prepacked 1,680 MiB`) | 112 | **750.7 ms** | — | — | -10.9% GPU（与 `scratch` 仅差 `0.3 ms`） |
+
+### 7.3 四大模型族总战绩（全部同会话 GA102，零手写 CUDA/C++）
+
+| 模型族 | 层数 / LoRA | `producers` (tri / k32) | `bf16` `total_gpu` | `k32_cuda` `total_gpu` | **`composable scratch_h32sr` `total_gpu`** | **INT8 GEMM 对比** | **整步对比 `k32_cuda`** |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| **MOSS-Image** | 42L / 252 | 126 / 126 | 2057.4 ms* | 1533.7 ms | **1380.0 ms** (`1392.5 ms` 壁钟) | **571.5 vs 699.2 ms (-18.3%)** | **-10.0% (`res` 更低)** |
+| **Anima** | 28L / 196 | 112 / 112 | 1121.3 ms | 842.7 ms | **751.0 ms** (`871.5 ms` 壁钟) | **183.9 vs 221.9 ms (-17.1%)** | **-10.9% (双省显存)** |
+| **Z-Image** | 30L / 210 | **0** / 90 | 3002.6 ms | 2253.4 ms | **2229.7 ms** (`2238.7 ms` 壁钟) | **598.8 vs 742.3 ms (-19.3%)** | **-1.1% (0 producer 已反超)** |
+| **Qwen Image 2.1** | 32L / 224 | **0** / 96 | 5209.0 ms | 4381.5 ms | **4351.6 ms** (`4382.2 ms` 壁钟) | **772.1 vs 1002.3 ms (-23.0%)** | **-0.7% (0 producer 已反超)** |
+
+*\*MOSS `bf16` 为 `retain_attention/torch` 稳态壁钟中位数。注：Qwen Image 2.1 中 `fmha_cutlassB` 占 `2,193.8 ms (50.4%)`，属独立于量化的 attention 瓶颈。*
+
+---
+
+## 8. 推荐候选与待补项
+
+- **SM86 最优默认候选（MOSS / Anima）**：`backend="triton_rowwise"`, `wt_mode="scratch"`, `fuse_producers=True`, `fuse_lora=True`, `hadamard_group=32`, `stochastic_dy=True`, `sr_mode="fast_hash"`（MOSS `1392.5 ms / 8.32 GiB`；Anima `751.0 ms GPU / 3.80 GiB`）。
 - **待补项**：
-  1. 为 **Anima 28L** 接入 112 个 Triton producer 融合（预计再砍 ~70 ms，使 Anima 同步反超 `k32_cuda`）；
-  2. 扩展验证到 **Krea-2 / Z-Image / Qwen Image 2.1**；
+  1. 为 **Z-Image（90 处）** 和 **Qwen Image 2.1（96 处）** 接入 Triton producer 融合（预计各自再砍 ~100 ms）；
+  2. 为 `composable_int8` 增加 `blocks_to_swap` 兼容性以覆盖 **Krea-2**（第 5 模型族，26 GB）；
   3. **1000+ 步出图视觉质量** 与极端离群值压测；
-  4. **SM75 / 海光 gfx936** 跨架构复用度验证（按原定阶段二/三推进）；
+  4. 进入原定阶段二/三：用同一套 `composable_int8` 测 **SM75** 与 **海光 gfx936**，量化最小必要原生算子补充量；
   5. TileLang 0.1.16 的 `upgate_dx` ABI 修正与 warp-specialized 配置（低优先级）。
 - 未合入 `dev`、未改动现有 Jetfire CUDA 生产路径与那 4 个既有未提交文件；所有产物均隔离在 `.worktrees/sm86-composable-int8` 与 `/mnt/nvme512-nv2/sm86_composable_int8_20270101/`。

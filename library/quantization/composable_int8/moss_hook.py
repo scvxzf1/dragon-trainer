@@ -99,7 +99,7 @@ def apply_composable_int8_to_model(
     hadamard_group: int = 0, fuse_producers: bool = False, tuner_cache_dir: str | None = None,
     pack_device: str | torch.device = "cuda:0", fuse_lora: bool = False, sr_mode: str = "fast_hash",
 ) -> ComposableSummary:
-    """Pack resident main-block Linears, including Anima. Producer fusion is MOSS-only.
+    """Pack resident main-block Linears with optional MOSS or Anima producers.
 
     With wt_mode="scratch", dX reuses one lazy INT8 transpose per device and stream.
     Plain rank <=64 LoRA fusion is optional on triton_rowwise.
@@ -111,7 +111,8 @@ def apply_composable_int8_to_model(
         raise ValueError("invalid group_size or hadamard_group")
     if hadamard_group and backend not in ("triton_rowwise", "int_mm"):
         raise ValueError("Hadamard rotation requires triton_rowwise or int_mm")
-    if getattr(model, "blocks_to_swap", 0):
+    stack = model if hasattr(model, "blocks") else getattr(model, "net", model)
+    if getattr(model, "blocks_to_swap", 0) or getattr(stack, "blocks_to_swap", 0):
         raise ValueError("Composable INT8 requires resident blocks")
     for root in (model, network):
         raise_if_compiled(root, context="Composable INT8")
@@ -122,7 +123,11 @@ def apply_composable_int8_to_model(
     if backend.startswith("tilelang") and device.type == "cuda":
         from .tilelang_gemm import _tilelang
         _tilelang()
-    blocks = getattr(model, "layers", getattr(model, "blocks", ()))
+    blocks = getattr(model, "layers", getattr(stack, "blocks", ()))
+    anima = False
+    if fuse_producers and hasattr(stack, "blocks"):
+        from library.anima.models import Block
+        anima = any(isinstance(b, Block) for b in stack.blocks)
     started = perf_counter()
     if device.type == "cuda":
         torch.cuda.synchronize(device)
@@ -138,8 +143,12 @@ def apply_composable_int8_to_model(
     ms = (perf_counter() - started) * 1000
     fused, skipped, reasons = 0, 0, ()
     if fuse_producers:
-        from ._producers import bind_producers
-        fused, skipped, reasons = bind_producers(blocks, opt)
+        if anima:
+            from ._anima_block import bind_anima_producers
+            fused, skipped, reasons = bind_anima_producers(model, opt)
+        else:
+            from ._producers import bind_producers
+            fused, skipped, reasons = bind_producers(blocks, opt)
     weights, transposes, scales = map(sum, zip(*sizes))
     scratch = max(size[0] for size in sizes) if wt_mode == "scratch" else 0
     return ComposableSummary(len(sizes), weights, transposes, scales, ms, backend, wt_mode,

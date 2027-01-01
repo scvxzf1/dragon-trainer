@@ -54,7 +54,8 @@ def _round(z, offsets, seed, SR: tl.constexpr):
 @triton.jit
 def _rows(X, UP, W, CS, MOD, SHIFT, IDS, STATS, Y, Q, S, seed, eps,
           K: tl.constexpr, BLOCK: tl.constexpr, SX: tl.constexpr, SU: tl.constexpr,
-          TOKENS: tl.constexpr, H: tl.constexpr, G: tl.constexpr, SR: tl.constexpr):
+          TOKENS: tl.constexpr, H: tl.constexpr, G: tl.constexpr, SR: tl.constexpr,
+          GELU: tl.constexpr, SM: tl.constexpr, SS: tl.constexpr):
     row = tl.program_id(0)
     c = tl.arange(0, BLOCK)
     off = row * K + c
@@ -65,11 +66,21 @@ def _rows(X, UP, W, CS, MOD, SHIFT, IDS, STATS, Y, Q, S, seed, eps,
         if STATS is not None:
             tl.store(STATS + row, inv)
         v = v * inv * tl.load(W + c, mask, 0).to(tl.float32)
-        if MOD is not None:
-            sample = tl.load(IDS + row) if IDS is not None else row // TOKENS
-            j = sample * K + c
-            v = v * (1.0 + tl.load(MOD + j, mask, 0).to(tl.float32))
-            v += tl.load(SHIFT + j, mask, 0).to(tl.float32)
+    elif MOD is not None:
+        # Non-affine Anima LayerNorm. Keep padding zero through the rotation.
+        mean = tl.sum(v, 0) / K
+        v = tl.where(mask, v - mean, 0.0)
+        inv = tl.rsqrt(tl.sum(v * v, 0) / K + eps)
+        if STATS is not None:
+            tl.store(STATS + row * 2, inv)
+            tl.store(STATS + row * 2 + 1, mean)
+        v *= inv
+    if MOD is not None:
+        sample = tl.load(IDS + row) if IDS is not None else row // TOKENS
+        v *= 1.0 + tl.load(MOD + sample * SM + c, mask, 0).to(tl.float32)
+        v += tl.load(SHIFT + sample * SS + c, mask, 0).to(tl.float32)
+    if GELU:
+        v = 0.5 * v * (1.0 + tl.erf(v * 0.7071067811865475))
     if UP is not None:
         u = tl.load(UP + row * SU + c, mask, 0).to(tl.float32)
         v = (4.0 * libdevice.tanh(v * 0.25) * tl.sigmoid(v)) * (25.0 * libdevice.tanh(u / 25.0))
@@ -163,20 +174,22 @@ def _launch_rows(x: Tensor, *, up: Tensor | None = None, weight: Tensor | None =
                  eps: float = 1e-6, col_scale: Tensor | None = None, sr: int = 0,
                  seed: int = 0, hadamard_group: int = 0, group: int = 0,
                  mod: Tensor | None = None, shift: Tensor | None = None, tokens: int = 1,
-                 ids: Tensor | None = None, stats: Tensor | None = None, carrier: Tensor | None = None) -> Packed:
+                 ids: Tensor | None = None, stats: Tensor | None = None, carrier: Tensor | None = None,
+                 gelu: bool = False) -> Packed:
     r, k = x.shape
     q = torch.empty((r, k), dtype=torch.int8, device=x.device)
     s = torch.empty((r, k // group) if group else (r,), dtype=torch.float32, device=x.device)
     if r:
         block = triton.next_power_of_2(k)
         with torch.cuda.device(x.device):
-            if block > 16384 and weight is None and up is None and not group:
+            if block > 16384 and weight is None and up is None and mod is None and not gelu and not group:
                 _wide[(r,)](x, col_scale, q, s, seed, k, x.stride(0), hadamard_group, sr,
                             2048, num_warps=4)
             else:
                 _rows[(r,)](x, up, weight, col_scale, mod, shift, ids, stats, carrier, q, s, seed, eps,
                             k, block, x.stride(0), up.stride(0) if up is not None else 0, tokens,
-                            hadamard_group, group, sr, num_warps=min(16, max(4, block // 1024)))
+                            hadamard_group, group, sr, gelu, mod.stride(0) if mod is not None else 0,
+                            shift.stride(0) if shift is not None else 0, num_warps=min(16, max(4, block // 1024)))
     return q, s
 
 
@@ -239,6 +252,66 @@ def quant_weight_per_channel(w: Tensor) -> Packed:
 
 def quant_weight_groupwise(w: Tensor, group_size: int = 128) -> Packed:
     return quant_groupwise(w, group_size=group_size)
+
+
+def _producer_input(x: Tensor, carrier: Tensor | None, h: int, group: int) -> Tensor:
+    x = _matrix(x)
+    if h not in (0, 32, 64) or x.size(1) % (h or 1):
+        raise ValueError("hadamard_group must be 0, 32 or 64 and divide K when enabled")
+    if group and (group not in GROUPS or x.size(1) % group or h):
+        raise ValueError("group must divide K and cannot be combined with Hadamard")
+    if carrier is not None and (carrier.shape != x.shape or carrier.device != x.device
+                                or not carrier.is_contiguous() or not carrier.is_floating_point()):
+        raise ValueError("carrier must be a contiguous floating output matching x")
+    return x
+
+
+def _pack_cpu(y, carrier, h, group, stochastic, seed, sr_mode):
+    if carrier is not None:
+        y = carrier.copy_(y)
+    return _reference.quantize(_reference.hadamard(y.detach().float(), h), stochastic, seed, group,
+                               sr_mode=sr_mode)
+
+
+def fused_layernorm_mod_quant_rows(x: Tensor, scale: Tensor, shift: Tensor, eps: float, *,
+                                   hadamard_group: int = 0, carrier: Tensor | None = None,
+                                   stats: Tensor | None = None, stochastic: bool = False, seed: int = 0,
+                                   sr_mode: str = "fast_hash", group: int = 0) -> Packed:
+    """Pack [R,K] AdaLN with one modulation per contiguous span of rows. Stats are [inv, mean]."""
+    x = _producer_input(x, carrier, hadamard_group, group)
+    sr = _sr_code(stochastic, sr_mode)
+    r, k = x.shape
+    if (scale.shape != shift.shape or not scale.ndim or scale.size(-1) != k
+            or any(t.device != x.device or not t.is_floating_point() for t in (scale, shift))):
+        raise ValueError("scale and shift must match and have width K on the input device")
+    scale, shift = (_matrix(t.reshape(-1, k)) for t in (scale, shift))
+    if not scale.size(0) or r % scale.size(0):
+        raise ValueError("modulation count must divide the row count")
+    if stats is not None and (stats.shape != (r, 2) or stats.device != x.device
+                              or stats.dtype != torch.float32 or not stats.is_contiguous()):
+        raise ValueError("stats must be contiguous FP32 [R,2] on the input device")
+    tokens = r // scale.size(0)
+    if x.device.type == "cpu":
+        z, mean, inv = torch.native_layer_norm(x.float(), (k,), None, None, eps)
+        if stats is not None:
+            stats.copy_(torch.cat((inv, mean), dim=1))
+        y = z.view(scale.size(0), tokens, k) * (1 + scale.float()[:, None]) + shift.float()[:, None]
+        return _pack_cpu(y.view(r, k), carrier, hadamard_group, group, stochastic, seed, sr_mode)
+    return _launch_rows(x, eps=eps, mod=scale, shift=shift, tokens=tokens, stats=stats, carrier=carrier,
+                        hadamard_group=hadamard_group, group=group, sr=sr, seed=seed)
+
+
+def fused_gelu_quant_rows(x: Tensor, *, hadamard_group: int = 0, carrier: Tensor | None = None,
+                          stochastic: bool = False, seed: int = 0, sr_mode: str = "fast_hash",
+                          group: int = 0) -> Packed:
+    """Pack Anima's exact erf GELU. The LoRA carrier precedes the optional rotation."""
+    x = _producer_input(x, carrier, hadamard_group, group)
+    sr = _sr_code(stochastic, sr_mode)
+    if x.device.type == "cpu":
+        y = torch.nn.functional.gelu(x.float(), approximate="none")
+        return _pack_cpu(y, carrier, hadamard_group, group, stochastic, seed, sr_mode)
+    return _launch_rows(x, gelu=True, carrier=carrier, hadamard_group=hadamard_group,
+                        group=group, sr=sr, seed=seed)
 
 
 def fused_rmsnorm_quant_rows(x: Tensor, weight: Tensor, eps: float, *,

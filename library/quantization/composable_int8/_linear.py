@@ -188,15 +188,20 @@ class _FrozenLinearLoRA(torch.autograd.Function):
         return dx, dd, du, None, None, None, None, None
 
 
-def _input(layer: nn.Linear, x: Tensor) -> tuple[Tensor, Packed | None]:
+def _projection_dtype(x: Tensor) -> torch.dtype:
+    if x.is_cuda and torch.is_autocast_enabled("cuda"):
+        return torch.get_autocast_dtype("cuda")
+    return x.dtype
+
+
+def _input(layer: nn.Linear, x: Tensor, dtype: torch.dtype | None = None) -> tuple[Tensor, Packed | None]:
     if x.shape[-1] != layer.in_features or x.device != layer._ci8_w.device:
         raise ValueError("INT8 base and input must have compatible widths and devices")
     # Check the producer's carrier identity before any cast or reshape.
     shared = _prequant.get()
     packed = shared[1] if shared is not None and shared[0] is x else None
-    if x.is_cuda and torch.is_autocast_enabled("cuda"):
-        x = x.to(torch.get_autocast_dtype("cuda"))
-    return x, packed
+    dtype = dtype or _projection_dtype(x)
+    return (x if x.dtype == dtype else x.to(dtype)), packed
 
 
 def make_base(layer: nn.Linear, opt: Options) -> Callable[[Tensor], Tensor]:
@@ -223,14 +228,16 @@ def bind_lora(layer: nn.Linear, adapter: nn.Module, opt: Options) -> None:
                 or isinstance(self.multiplier, Tensor) or isinstance(self.scale, Tensor)
                 or any(type(m) is not nn.Linear or m.bias is not None or _has_lora_hooks(m) for m in (down, up))):
             return original(x)
-        value, packed = _input(layer, x)
-        if value.device.type == "cpu" and torch.is_autocast_enabled("cpu"):
+        # A fallback calls the base's _input itself. Check before casting the full activation.
+        if x.device.type == "cpu" and torch.is_autocast_enabled("cpu"):
             return original(x)
-        if value.dtype != torch.bfloat16 and not (value.device.type == "cpu" and value.dtype == torch.float32):
+        dtype = _projection_dtype(x)
+        if dtype != torch.bfloat16 and not (x.device.type == "cpu" and dtype == torch.float32):
             return original(x)
         mask = self._timestep_mask if self.training and self._timestep_mask_active else None
         if mask is not None and mask.requires_grad:
             return original(x)
+        value, packed = _input(layer, x, dtype)
         # Outside Function.forward so batch casts retain the gradient edges to FP32 masters.
         d = _lora_weight(down.weight, value.dtype).contiguous()
         u = _lora_weight(up.weight, value.dtype).contiguous()

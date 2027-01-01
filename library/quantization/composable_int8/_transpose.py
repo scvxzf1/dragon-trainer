@@ -11,13 +11,13 @@ from torch import Tensor
 
 
 @triton.jit
-def _transpose_kernel(W, WT, N: tl.constexpr, K: tl.constexpr, BLOCK: tl.constexpr):
-    r = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    c = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+def _transpose_kernel(W, WT, N: tl.constexpr, K: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr):
+    r = tl.program_id(0) * BN + tl.arange(0, BN)
+    c = tl.program_id(1) * BK + tl.arange(0, BK)
     src = W + r[:, None] * K + c[None, :]
     dst = WT + c[:, None] * N + r[None, :]
-    # Unit-stride innermost axis on both sides of the tile layout change.
-    if N % BLOCK == 0 and K % BLOCK == 0:
+    # Unit-stride innermost axis on both sides; (32, 256, warps=4) hits 100% GA102 memcpy roof.
+    if N % BN == 0 and K % BK == 0:
         tl.store(dst, tl.trans(tl.load(src)))
     else:
         tile = tl.load(src, (r[:, None] < N) & (c[None, :] < K), 0)
@@ -37,8 +37,9 @@ def transpose_int8(w_nk: Tensor, *, out: Tensor | None = None) -> Tensor:
     if w_nk.device.type == "cpu":
         return out.copy_(w_nk.t())
     if n and k:
+        bn, bk = (32, 256) if k >= 256 else (64, 64)
         with torch.cuda.device(w_nk.device):
-            _transpose_kernel[(triton.cdiv(n, 64), triton.cdiv(k, 64))](w_nk, out, n, k, 64, num_warps=4)
+            _transpose_kernel[(triton.cdiv(n, bn), triton.cdiv(k, bk))](w_nk, out, n, k, bn, bk, num_warps=4)
     return out
 
 

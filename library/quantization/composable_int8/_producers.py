@@ -1,4 +1,4 @@
-"""MOSS producer autograd. One carrier for LoRA, codes and scales for the base."""
+"""Producer autograd. One carrier for LoRA, codes and scales for the base."""
 from __future__ import annotations
 
 from collections.abc import Iterable
@@ -7,24 +7,35 @@ from typing import Iterator
 
 import torch
 import triton
+import triton.language as tl
 from torch import Tensor, nn
 
 from ._linear import Options, _prequant
-from .quant import _launch_rows, _square
+from .quant import _launch_rows, _square, fused_gelu_quant_rows, fused_layernorm_mod_quant_rows
 
 
 class _Norm(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, weight, scale, shift, ids, dtype, opt):
-        x, weight = x.contiguous(), weight.contiguous()
-        scale, shift = scale.contiguous(), shift.contiguous()
-        ids = ids.contiguous() if ids is not None else None
+    def forward(ctx, x, weight, scale, shift, ids, dtype, opt, eps):
+        x = x.contiguous()
         rows = x.flatten(0, -2)
-        stats = torch.empty(rows.size(0), device=x.device, dtype=torch.float32)
         y = torch.empty_like(x, dtype=dtype)
-        q, s = _launch_rows(rows, weight=weight, mod=scale, shift=shift, tokens=x.size(1), ids=ids,
-                            carrier=y, stats=stats, hadamard_group=opt.hadamard_group, group=opt.group)
-        ctx.save_for_backward(x, weight, scale, shift, ids, stats)
+        if weight is None:  # Non-affine Anima LayerNorm, one modulation per (batch, frame).
+            stats = torch.empty((rows.size(0), 2), device=x.device, dtype=torch.float32)
+            q, s = fused_layernorm_mod_quant_rows(
+                rows, scale, shift, eps, carrier=y.view_as(rows), stats=stats,
+                hadamard_group=opt.hadamard_group, group=opt.group,
+            )
+            ctx.tokens = rows.size(0) // scale.size(0)
+        else:  # MOSS RMSNorm, optionally packed.
+            weight, scale, shift = weight.contiguous(), scale.contiguous(), shift.contiguous()
+            ids = ids.contiguous() if ids is not None else None
+            stats = torch.empty(rows.size(0), device=x.device, dtype=torch.float32)
+            ctx.tokens = x.size(1)
+            q, s = _launch_rows(rows, weight=weight, mod=scale, shift=shift, tokens=ctx.tokens, ids=ids, eps=eps,
+                                carrier=y, stats=stats, hadamard_group=opt.hadamard_group, group=opt.group)
+        ctx.shift_shape, ctx.shift_dtype = shift.shape, shift.dtype
+        ctx.save_for_backward(x, weight, scale, ids, stats)
         ctx.mark_non_differentiable(q, s)
         ctx.set_materialize_grads(False)
         return y, q, s
@@ -33,19 +44,62 @@ class _Norm(torch.autograd.Function):
     def backward(ctx, dy, _dq, _ds):
         from library.ops.norm_mod import _norm_mod_bwd_dx, _partial, _sum_mod, _sum_weight
 
-        x, w, scale, shift, ids, stats = ctx.saved_tensors
+        x, w, scale, ids, stats = ctx.saved_tensors
         rows, dim = x.flatten(0, -2).shape
         dy = dy.contiguous()
-        dx = torch.empty_like(x) if ctx.needs_input_grad[0] else None
-        dw = _partial(x, ctx.needs_input_grad[1])
-        ds = _partial(x, ctx.needs_input_grad[2])
+        if x.device.type == "cpu":  # Anima oracle for the same FP32 projection as _norm_mod_bwd_dx.
+            inv, mean = stats.split(1, dim=1)
+            z = (x.view(rows, dim).float() - mean) * inv
+            grad = dy.view(rows, dim).float()
+            ds = grad * z if ctx.needs_input_grad[2] else None
+            dx = dw = None
+            if ctx.needs_input_grad[0]:
+                g = (grad.view(-1, ctx.tokens, dim) * (1 + scale.float()[:, None])).view(rows, dim)
+                dx = inv * (g - g.mean(1, True) - z * (g * z).mean(1, True))
+                dx = dx.view_as(x).to(x.dtype)
+        else:
+            dx = torch.empty_like(x) if ctx.needs_input_grad[0] else None
+            dw = _partial(x, ctx.needs_input_grad[1])
+            ds = _partial(x, ctx.needs_input_grad[2])
+            with torch.cuda.device(x.device):
+                _norm_mod_bwd_dx[(rows,)](
+                    x, w, None, scale.contiguous(), ids, stats, dy, dx, dw, None, ds, None, None, None, None, None,
+                    dim, triton.next_power_of_2(dim), ctx.tokens, w is not None, 0.0, 1.0, False, False, num_warps=4,
+                )
+        dshift = _sum_mod(dy, ctx.shift_shape, ctx.shift_dtype, ids) if ctx.needs_input_grad[3] else None
+        return dx, _sum_weight(dw, w), _sum_mod(ds, scale.shape, scale.dtype, ids), dshift, None, None, None, None
+
+
+@triton.jit
+def _gelu_bwd(X, DY, DX, N, BLOCK: tl.constexpr):
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    x = tl.load(X + i, i < N, 0).to(tl.float32)
+    dy = tl.load(DY + i, i < N, 0).to(tl.float32)
+    cdf = 0.5 * (1.0 + tl.erf(x * 0.7071067811865475))
+    tl.store(DX + i, dy * (cdf + 0.3989422804014327 * x * tl.exp(-0.5 * x * x)), i < N)
+
+
+class _GELU(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, opt):
+        x = x.contiguous()
+        y = torch.empty_like(x)
+        q, s = fused_gelu_quant_rows(x.flatten(0, -2), carrier=y.flatten(0, -2),
+                                     hadamard_group=opt.hadamard_group, group=opt.group)
+        ctx.save_for_backward(x)
+        ctx.mark_non_differentiable(q, s)
+        ctx.set_materialize_grads(False)
+        return y, q, s
+
+    @staticmethod
+    def backward(ctx, dy, _dq, _ds):
+        (x,) = ctx.saved_tensors
+        if x.device.type == "cpu":
+            return torch.ops.aten.gelu_backward.default(dy, x, approximate="none"), None
+        dx = torch.empty_like(x)
         with torch.cuda.device(x.device):
-            _norm_mod_bwd_dx[(rows,)](
-                x, w, None, scale, ids, stats, dy, dx, dw, None, ds, None, None, None, None, None,
-                dim, triton.next_power_of_2(dim), x.size(1), True, 0.0, 1.0, False, False, num_warps=4,
-            )
-        dshift = _sum_mod(dy, shift.shape, shift.dtype, ids) if ctx.needs_input_grad[3] else None
-        return dx, _sum_weight(dw, w), _sum_mod(ds, scale.shape, scale.dtype, ids), dshift, None, None, None
+            _gelu_bwd[(triton.cdiv(x.numel(), 1024),)](x, dy.contiguous(), dx, x.numel(), 1024)
+        return dx, None
 
 
 class _SiTU(torch.autograd.Function):
@@ -85,7 +139,7 @@ def _consume(y: Tensor, q: Tensor, s: Tensor) -> Iterator[Tensor]:
 def norm(x: Tensor, module: nn.Module, scale: Tensor, shift: Tensor, ids: Tensor | None,
          dtype: torch.dtype, opt: Options) -> tuple[Tensor, Tensor, Tensor]:
     if x.is_cuda and not opt.square:
-        return _Norm.apply(x, module.weight, scale, shift, ids, dtype, opt)
+        return _Norm.apply(x, module.weight, scale, shift, ids, dtype, opt, 1e-6)
     # Square K32 reduces across 32 tokens. Keep real RMSNorm, then pack once for all QKV.
     y = module(x)
     if ids is None:

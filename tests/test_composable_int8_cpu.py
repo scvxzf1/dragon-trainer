@@ -13,11 +13,13 @@ from torch import nn
 
 from library.quantization.composable_int8 import BACKENDS, apply_composable_int8_to_model, apply_composable_int8_to_moss
 from library.quantization.composable_int8 import _reference as ref
-from library.quantization.composable_int8 import _tuning, quant, tilelang_gemm, triton_gemm
+from library.quantization.composable_int8 import _linear, _producers, _tuning, quant, tilelang_gemm, triton_gemm
 from library.quantization.composable_int8._linear import Options
 from library.quantization.composable_int8._producers import _consume, norm, situ
 from library.quantization.composable_int8._transpose import TransposeScratch, _transpose_kernel, transpose_int8
 from library.quantization.composable_int8.quant import (
+    fused_gelu_quant_rows,
+    fused_layernorm_mod_quant_rows,
     fused_rmsnorm_quant_rows,
     fused_swiglu_quant_rows,
     quant_block32,
@@ -185,6 +187,88 @@ def test_single_launch_producer_formulas_and_strides(rng):
     torch.testing.assert_close(fused_rmsnorm_quant_rows(up, w, 1e-6), quant_rows(y))
 
 
+@pytest.mark.parametrize("h", [0, 32, 64])
+def test_anima_adaln_and_exact_gelu_gradients(h, rng):
+    from library.anima.models import GPT2FeedForward
+
+    opt = Options("triton_rowwise", "scratch", True, 128, h, None)
+    x = torch.randn(2, 3, 64, generator=rng, requires_grad=True)
+    shift, scale, _ = torch.randn(2, 192, generator=rng, requires_grad=True).chunk(3, -1)
+    dy = torch.randn(x.shape, generator=rng)
+    ln = nn.LayerNorm(64, eps=1e-6, elementwise_affine=False)
+    y, q, s = _producers._Norm.apply(x, None, scale, shift, None, torch.float32, opt, ln.eps)
+    expected = ln(x) * (1 + scale[:, None]) + shift[:, None]
+    torch.testing.assert_close(y, expected)
+    assert not q.requires_grad and not s.requires_grad
+    torch.testing.assert_close((q, s), quant_rows(expected.flatten(0, 1), hadamard_group=h))
+    variables = (x, scale, shift)
+    torch.testing.assert_close(torch.autograd.grad(y, variables, dy), torch.autograd.grad(expected, variables, dy))
+
+    act = GPT2FeedForward(32, 64).activation
+    assert act.approximate == "none"
+    y, q, s = _producers._GELU.apply(x, opt)
+    expected = act(x)
+    torch.testing.assert_close(y, expected)
+    torch.testing.assert_close((q, s), quant_rows(expected.flatten(0, 1), hadamard_group=h))
+    torch.testing.assert_close(torch.autograd.grad(y, x, dy), torch.autograd.grad(expected, x, dy))
+
+    rows = x.detach().view(-1, 64)
+    out = torch.empty_like(rows, dtype=torch.bfloat16)
+    stats = torch.empty(6, 2)
+    kwargs = dict(carrier=out, hadamard_group=h, stochastic=True, seed=-73)
+    codes = fused_layernorm_mod_quant_rows(rows, scale.detach(), shift.detach(), ln.eps, stats=stats, **kwargs)
+    torch.testing.assert_close(out, (ln(x) * (1 + scale[:, None]) + shift[:, None]).view_as(out).bfloat16())
+    torch.testing.assert_close(stats[:, 0], (rows.var(1, unbiased=False) + ln.eps).rsqrt())
+    torch.testing.assert_close(stats[:, 1], rows.mean(1))
+    torch.testing.assert_close(codes, quant_rows(out, hadamard_group=h, stochastic=True, seed=-73))
+    codes = fused_gelu_quant_rows(rows, **kwargs)
+    torch.testing.assert_close(out, expected.view_as(out).bfloat16())
+    torch.testing.assert_close(codes, quant_rows(out, hadamard_group=h, stochastic=True, seed=-73))
+
+
+@pytest.mark.parametrize("gelu,h,k", [(False, 32, 96), (True, 64, 192)])
+def test_anima_producer_triton_cpu_interpreter(gelu, h, k, rng, monkeypatch):
+    from triton.runtime.interpreter import InterpretedFunction
+    from library.ops import norm_mod
+
+    # Run the actual row kernel, including masked lanes, strided AdaLN chunks and fast_hash.
+    for module, names in ((quant, ("_fwht", "_round")), (tl, ("sum", "max")),
+                          (norm_mod, ("_sample", "_norm_grad"))):
+        for name in names:
+            monkeypatch.setattr(module, name, InterpretedFunction(getattr(module, name).fn))
+    x = torch.randn(6, k, generator=rng, requires_grad=True)
+    dy = torch.randn(6, k, generator=rng)
+    y, dx = torch.empty_like(x), torch.empty_like(x)
+    q, s = torch.empty_like(x, dtype=torch.int8), torch.empty(6)
+    shift, scale, _ = torch.randn(2, 3 * k, generator=rng).chunk(3, -1)
+    stats = torch.empty(6, 2)
+    block = 1 << (k - 1).bit_length()
+    InterpretedFunction(quant._rows.fn)[(6,)](
+        x.detach(), None, None, None, None if gelu else scale, None if gelu else shift,
+        None, None if gelu else stats, y, q, s, -37, 1e-6, k, block, k, 0, 3, h, 0, 1, gelu, k * 3, k * 3,
+    )
+    if gelu:
+        expected = nn.GELU()(x)
+        InterpretedFunction(_producers._gelu_bwd.fn)[((x.numel() + 255) // 256,)](x.detach(), dy, dx, x.numel(), 256)
+        torch.testing.assert_close(dx, torch.autograd.grad(expected, x, dy)[0])
+    else:
+        scale.requires_grad_()
+        shift.requires_grad_()
+        z = nn.LayerNorm(k, eps=1e-6, elementwise_affine=False)(x)
+        expected = (z.view(2, 3, k) * (1 + scale[:, None]) + shift[:, None]).view_as(x)
+        torch.testing.assert_close(stats[:, 0], (x.var(1, unbiased=False) + 1e-6).rsqrt())
+        torch.testing.assert_close(stats[:, 1], x.mean(1))
+        ds = torch.empty_like(x)
+        InterpretedFunction(norm_mod._norm_mod_bwd_dx.fn)[(6,)](
+            x.detach(), None, None, scale.detach().contiguous(), None, stats, dy, dx, None, None, ds,
+            None, None, None, None, None, k, block, 3, False, 0., 1., False, False,
+        )
+        grads = dx, ds.view(2, 3, k).sum(1), dy.view(2, 3, k).sum(1)
+        torch.testing.assert_close(grads, torch.autograd.grad(expected, (x, scale, shift), dy))
+    torch.testing.assert_close(y, expected)
+    torch.testing.assert_close((q, s), quant_rows(y, hadamard_group=h, stochastic=True, seed=-37))
+
+
 def test_rounding_floor_validation_and_empty_rows():
     zeros = torch.zeros(2, 64)
     q, s = quant_rows(zeros)
@@ -248,8 +332,8 @@ def _model(layers):
     return model.requires_grad_(False)
 
 
-def _attach(module):
-    adapter = LoRAModule("test", module, lora_dim=4, alpha=4)
+def _attach(module, rank=4):
+    adapter = LoRAModule("test", module, lora_dim=rank, alpha=rank)
     adapter.apply_to()
     return adapter
 
@@ -273,15 +357,20 @@ def test_all_252_loras_and_scope():
         apply_composable_int8_to_moss(model, network, pack_device="cpu")
 
 
-def test_anima_28_blocks_without_moss_producers(rng):
+def _anima(context_dim=64):
     from library.anima.models import Anima
-    from networks.attention_dispatch import AttentionParams
 
-    model = Anima(
+    return Anima(
         max_img_h=4, max_img_w=4, max_frames=1, in_channels=4, out_channels=4,
         patch_spatial=2, patch_temporal=1, concat_padding_mask=False, model_channels=32,
-        num_heads=2, crossattn_emb_channels=64, adaln_lora_dim=32, use_llm_adapter=False,
+        num_heads=2, crossattn_emb_channels=context_dim, adaln_lora_dim=32, use_llm_adapter=False,
     ).requires_grad_(False)
+
+
+def test_anima_28_blocks_without_moss_producers(rng):
+    from networks.attention_dispatch import AttentionParams
+
+    model = _anima()
     block = model.blocks[0]
     adapters = [_attach(layer) for layer in (block.self_attn.qkv_proj, block.cross_attn.kv_proj, block.mlp.layer2)]
     report = apply_composable_int8_to_model(
@@ -300,6 +389,122 @@ def test_anima_28_blocks_without_moss_producers(rng):
     y.sum().backward()
     assert y.shape == x.shape and torch.isfinite(x.grad).all() and torch.isfinite(text.grad).all()
     assert all(a.lora_up.weight.grad is not None for a in adapters)
+
+
+@torch.random.fork_rng(devices=[])
+def test_anima_all_producers_checkpoint_replay_and_text_identity(monkeypatch, rng):
+    from torch.utils.checkpoint import DefaultDeviceType
+    from networks.attention_dispatch import AttentionParams
+    from networks.lora_modules import base
+
+    monkeypatch.setattr(DefaultDeviceType, "_default_device_type", "cpu")
+    monkeypatch.delenv("DRAGON_ANIMA_BATCH_CAST", raising=False)
+    torch.random.default_generator.manual_seed(42)
+    # Give text and image the same channel count. Q and KV must still use different codes.
+    model = _anima(context_dim=32).bfloat16()
+    model.enable_gradient_checkpointing()
+    model.enable_fp32_residual()
+    consumers, adapters = {}, []
+    for b in model.blocks:
+        sites = (b.self_attn.qkv_proj, b.self_attn.output_proj, b.cross_attn.q_proj, b.cross_attn.kv_proj,
+                 b.cross_attn.output_proj, b.mlp.layer1, b.mlp.layer2)
+        for layer, name in zip(sites, ("qkv", "self_out", "q", "kv", "cross_out", "mlp_norm", "gelu")):
+            consumers[layer] = name
+            adapter = _attach(layer, rank=32)
+            adapter._timestep_mask_active = False
+            adapter.lora_up.weight.detach().normal_(std=.02, generator=rng)
+            adapters.append(adapter)
+    report = apply_composable_int8_to_model(
+        model, SimpleNamespace(unet_loras=adapters), pack_device="cpu", wt_mode="scratch",
+        fuse_producers=True, fuse_lora=True, hadamard_group=32, stochastic_dy=True,
+    )
+    assert report.layer_count == len(adapters) == 196
+    assert report.producers_fused == 112 and report.producers_skipped == 0
+    x = torch.randn(1, 1, 2, 2, 32, generator=rng, requires_grad=True)
+    text = torch.randn(1, 512, 32, generator=rng, dtype=torch.bfloat16, requires_grad=True)
+    emb = torch.randn(1, 1, 32, generator=rng, dtype=torch.bfloat16, requires_grad=True)
+    mod = (torch.randn(1, 1, 96, generator=rng, dtype=torch.bfloat16) * .1).requires_grad_()
+    inputs, refs, read = [], [], _linear._input
+
+    def observe(layer, tensor, dtype=None):
+        value, packed = read(layer, tensor, dtype)
+        name = consumers[layer]
+        inputs.append(name)
+        assert value is tensor and value.dtype == dtype == torch.bfloat16
+        assert (packed is not None) == (name in {"qkv", "q", "mlp_norm", "gelu"})
+        assert base._LORA_BATCH_CAST.get() is not None
+        if name == "kv":
+            assert tensor is text and tensor.size(1) == 512
+            assert _linear._prequant.get()[0] is not tensor
+        if packed is not None:
+            assert _linear._prequant.get()[0] is tensor
+            refs.extend(map(weakref.ref, (tensor, *packed)))
+        return value, packed
+
+    monkeypatch.setattr(_linear, "_input", observe)
+    y = x
+    for block in model.blocks:
+        y = block(y, emb, text, AttentionParams("torch"), None, mod)
+        assert y.dtype == torch.float32 and _linear._prequant.get() is None
+    order = ["qkv", "self_out", "q", "kv", "cross_out", "mlp_norm", "gelu"]
+    assert inputs == order * 28
+    loss = y.square().mean()
+    loss.backward()
+    assert inputs == order * 56
+    assert _linear._prequant.get() is None and base._LORA_BATCH_CAST.get() is None
+    assert all(ref() is None for ref in refs)
+    for param in (x, text, emb, mod, *(p for a in adapters for p in a.parameters())):
+        assert param.grad is not None and torch.isfinite(param.grad).all()
+    assert text.grad[:, -1].abs().sum() > 0 and mod.grad.abs().sum() > 0
+
+
+@pytest.mark.parametrize("use_adaln_lora", [True, False])
+@torch.random.fork_rng(devices=[])
+def test_anima_wrapped_block_matches_native_autograd(use_adaln_lora, rng):
+    from library.anima.models import Block
+    from networks.attention_dispatch import AttentionParams
+
+    model = nn.Module()
+    model.net = nn.Module()
+    torch.random.default_generator.manual_seed(42)
+    block = Block(32, 64, 2, use_adaln_lora=use_adaln_lora, adaln_lora_dim=32).requires_grad_(False)
+    model.net.blocks = nn.ModuleList([block])
+    adapter = _attach(block.mlp.layer2)
+    adapter.lora_up.weight.detach().normal_(std=.02, generator=rng)
+    report = apply_composable_int8_to_model(model, SimpleNamespace(unet_loras=[adapter]), pack_device="cpu",
+                                            fuse_producers=True, fuse_lora=True, hadamard_group=32)
+    assert report.producers_fused == 4
+    x = torch.randn(2, 2, 2, 1, 32, generator=rng, requires_grad=True)
+    emb = torch.randn(2, 2, 32, generator=rng, requires_grad=True)
+    text = torch.randn(2, 5, 64, generator=rng, requires_grad=True)
+    mod = torch.randn(2, 2, 96, generator=rng, requires_grad=True) if use_adaln_lora else None
+    args = (x, emb, text, AttentionParams("torch"), None, mod)
+    actual = block(*args)
+    expected = Block._forward(block, *args)
+    torch.testing.assert_close(actual, expected)
+    dy = torch.randn(x.shape, generator=rng)
+    variables = (x, emb, text, *adapter.parameters()) + ((mod,) if mod is not None else ())
+    torch.testing.assert_close(torch.autograd.grad(actual, variables, dy), torch.autograd.grad(expected, variables, dy),
+                               rtol=2e-5, atol=2e-5)
+
+
+def test_anima_unsupported_producers_and_nested_swap_guard():
+    from library.anima.models import Block
+
+    model = nn.Module()
+    model.net = nn.Module()
+    model.net.blocks = nn.ModuleList([Block(32, 32, 2) for _ in range(3)]).requires_grad_(False)
+    model.net.blocks_to_swap = 1
+    with pytest.raises(ValueError, match="resident"):
+        apply_composable_int8_to_model(model, nn.Module(), pack_device="cpu", fuse_producers=True)
+    assert not model.net.blocks[0].mlp.layer1.weight.is_meta
+    model.net.blocks_to_swap = 0
+    model.net.blocks[0].mlp.activation = nn.GELU(approximate="tanh")
+    model.net.blocks[1].enable_mlp_layer1_checkpointing()
+    model.net.blocks[2].layer_norm_mlp.register_forward_hook(lambda *args: None)
+    report = apply_composable_int8_to_model(model, nn.Module(), pack_device="cpu", fuse_producers=True)
+    assert report.producers_fused == 0 and report.producers_skipped == 12
+    assert all("_forward" not in vars(b) for b in model.net.blocks)
 
 
 @pytest.mark.parametrize("backend", BACKENDS)
