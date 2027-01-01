@@ -487,3 +487,38 @@ W18 各组使用稳态步时中位数。末两列的百分比表示相对 FP16�
 - **已通过**：`tests/test_anima_w21_fp16_jetfire.py`（补丁后复跑 **`16 passed in 6.15s`**）、`tests/test_sm75_fa2_dispatch.py`（`27 passed in 4.45s`）、`tests/test_anima_w21_batch_cast_and_loss.py`（`12 passed in 9.36s`）；`ruff check --no-cache` 全绿、`git diff --check` 干净、密钥扫描零命中、`vendor trees fresh.`；5 个 W21 T10 臂全部 `RC=0`。
 - **已知备注**：`tests/test_sm75_fa2_fwd_static.py:364` 存在既有期望漂移（期望默认变体 `2`，代码为 `3`，本轮未改）；`family_registry.py` 中 MOSS 默认 `attn_mode` 仍为 `"torch"`（手写 SM75 FA2 PTX 需 `mem_efficient` 生效）；运行 `pytest` 时需避免设置 `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1`（本机环境会卡死无输出）。
 - **待验收项**：Anima / MOSS 100–200 步长步数收敛验证；GA102（SM86）回归；其余三族（`krea2_raw`、`z_image`、`qwen_image_2_1`）T10 短训烟测；以及 W22 候选方向（Anima 约 `~1.0 s` Host/launch 间隙与 `elem_copy_other 623.5 ms / 6,031×`、`cross_attn` CUTLASS `146.4 ms`、`self_attn` QKNorm+RoPE 融合）。
+
+## 15. T10（SM75）千步热训练 + 全 15 题盲评验收（MOSS W20b + Anima W21，2027-01-01）
+
+### 15.1 实验口径
+
+- **硬件与隔离目录**：GPU 0 `Tesla T10`（SM75，UUID `GPU-82301866-a770-fb04-0535-9a40fa990311`），运行目录 `output/runs/t10_sm75_w21_1000step_20270101/`（总占盘约 `463 MiB`）。基准代码 `dev @ 766aada8`（含 W20b + W21 `5f1d4624`）。
+- **数据集与共同超参**：`@yaungpeng` 50 张（MOSS 复用既有 `_moss_image.npz` + `_moss_image_te_nf4.safetensors`；Anima 于 T10 现生成 `anima_cache/`），`dim=alpha=32`、`attn_mlp`、`AdamW(betas=0.9,0.95, wd=0.01)`、`cosine`、`warmup=50`、`max_grad_norm=1.0`、`uniform`、`shift=1.0`、`weighting_scheme="none"`、`l2`、`bs=1`、`seed=42`、`max_train_steps=1000`、`fp16`、`w8a8_jetfire`、`bidirectional_int8`、`main_blocks`、`jetfire_backward_scale="fp32"`、`SR`、`fused_nonlinear`、`attn_mode="mem_efficient"`、`save_precision="fp16"`，中段不验证。
+  - **MOSS 42L（W20b）**：`lr=6e-5`、`gradient_checkpointing=false`、`selective_checkpoint="retain_attention"`、`moss_triton_fusion="all"`、`dit_triton_fusion="rope"`、`moss_te_quantization="nf4"`。
+  - **Anima 28L（W21）**：`lr=5e-5`、`gradient_checkpointing=true`、`selective_checkpoint="off"`、默认 `block_batch_cast` 开启。
+- **推理盲评**：全 15 条 `eval_prompts_v2.txt`；MOSS `1024×1024`、`euler` 24 步、`cfg=3.0`、`flow_shift=5.0`、`uncond_skip_layers=(22,)`、`seeds=42+i`（`30/30` PNG）；Anima `896×1200`、20 步、`cfg=4.5`、`seeds=42–56`（`30/30` PNG）。
+
+### 15.2 千步训练结果（双族均 `rc=0`，零 OOM / 零 NaN / 零回退）
+
+| 模型族 / 路径 | 总耗时 | 稳态步时（`s20–1000` `ts` 差分中位） | 峰值 Alloc / Res | Native 核命中 / 回退 | Loss（`first50 / mid / last200`） | 产物校验 |
+| --- | ---: | --- | ---: | --- | --- | --- |
+| **MOSS 42L（W20b）** | `1:13:13` | **`4.328 s/it`**（均值 `4.385`，`max=5.16`） | **`9.08 / 9.55 GiB`** | `711,000`（`sm75_t=249k`, `sm75_u3=462k`, `fb=0, rej=0`） | `0.7865 / 0.7544 /` **`0.7579`**（距历史 GA102 `0.75839±0.00270` 仅 `0.0005`） | `143M / 756 keys / nonfinite=0 / 252 非零 up`（`norm=0.4413`） |
+| **Anima 28L（W21）** | `57:29` | **`3.155 s/it`**（均值 `3.447`，见下述尖峰） | **`4.33 / 4.56 GiB`** | `560,000`（`sm75_t=168k`, `sm75_u3=392k`, `fb=0, rej=0`） | `0.1666 / 0.1855 / 0.2041`（50 图 × 20 轮略偏高） | `88M / 840 keys / nonfinite=0 / 280 非零 up`（`norm=0.2524`） |
+
+> 注：T10 全程稳态温度 `75°C`、时钟 `1320–1395 MHz`；两份汇总对照整图位于 `output/runs/t10_sm75_w21_1000step_20270101/eval/{moss_t10_w20b_1000step_sheet,anima_t10_w21_1000step_sheet}.png`。
+
+### 15.3 全 15 题盲评指标
+
+| 模型族 | PNG 校验 | `Base vs JF1000` | `T10 vs GA102 C_s42` | Laplacian 锐度均值 | 目视结论 |
+| --- | --- | --- | --- | --- | --- |
+| **MOSS 42L** | `30/30`（`1024×1024`, `bad=[]`） | `MAE=22.73 / PSNR=18.13 dB` | `MAE=14.667 / PSNR=21.51 dB` | `403.59 → 159.29` | 画风迁移忠实（柔彩而非模糊）；`P08`（`MAE 33.0`）与 `P13`（`MAE 31.9`）因跨卡 `FP16 vs BF16` 构图分叉，但两版自身均干净；`P11` `OPEN` 霓虹清晰。 |
+| **Anima 28L** | `30/30`（`896×1200`, `bad=[]`） | `MAE=29.655 / PSNR=15.38 dB` | 无同口径 GA102 基线 | `711.53 → 333.38` | `@yaungpeng` 风格鲜明，`P06` 拉面筷子与 `P11` `OPEN` 霓虹清晰；`P01` 右眼附近见轻度过亮光斑（与 `lr=5e-5` 末期 loss 上升一致，后续建议 `lr=3e-5–4e-5` 或减少 epoch）。 |
+
+### 15.4 本轮发现的问题与收口
+
+1. **已修复：`inference.py --model_family anima --runtime_dtype fp16` 缺 autocast**：`Anima.forward_mini_train_dit`（`library/anima/models.py:2734`）在输入为 FP16 时自动置 `use_fp32=True` 并将激活升为 FP32，推理期无 autocast 导致 `compute_qkv` 报 `RuntimeError: expected mat1 and mat2 to have the same dtype, but got: float != c10::Half`。已在 `library/inference/generation.py` 新增 `_anima_inference_autocast` 包裹 4 处 `anima(...)` 前向（仅 `cuda + float16` 且外部未开启 autocast 时生效），并补 CPU 单测 `tests/test_anima_inference_fp16_autocast.py`。
+2. **已修复：`tests/test_sm75_fa2_fwd_static.py:364` 期望漂移**：将未传参时默认 variant 断言由 `2` 更新为 `3`（对齐 W19 `library/models/moss_image/sm75_fa2_fwd.py` 的 `_DEFAULT_VARIANT = 3`）。
+3. **已知边界：SM75（CC `7.5`）MOSS 推理拒载 NF4 TE**：`library/models/moss_image/text_encoder_runtime.py:47` 硬拒绝非原生 BF16 GPU；本次由空闲 GA102 一次性预编码 `eval_moss_conds.pt`（DiT + VAE 100% 运行于 T10）。
+4. **配置提示：MOSS 默认 LoRA 配置漏掉 SM75 快路径**：`configs/methods/moss_image_lora.toml` 默认 `attn_mode="torch"`、`gradient_checkpointing=true`、`selective_checkpoint="off"`，直接沿用会落到 `~6.30 s/it`；SM75 需显式设 `attn_mode="mem_efficient"`、`gradient_checkpointing=false`、`selective_checkpoint="retain_attention"`。
+5. **待定位波动**：`anima_1000` 在 `s20–1000` 内出现 `52` 次 `>4.0 s` 步时尖峰（峰值 `19.10 s`，集中于 `s532/541/542/543/569` 等），均值被拉至 `3.447 s/it`（约多耗 `4.8 min`）；因未同步采集宿主 CPU/I/O/温控监控，成因暂未定位（已排除显存泄漏）。
+6. **其余待验收项**：Anima 同口径 GA102 千步基线、其余 3 族（`krea2_raw`、`z_image`、`qwen_image_2_1`）与 GA102（SM86）回归；磁盘 `/mnt/ssd` 已用 `94%`（剩 `32G`）。

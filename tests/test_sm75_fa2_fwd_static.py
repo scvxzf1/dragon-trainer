@@ -361,7 +361,7 @@ def test_device_guard_abi_and_backward_contract(monkeypatch, sm75_inputs):
         sm75_fa2_bwd._validate_sm75_fa2_bwd_inputs(q, k, v, out, lse, q)
         fn.assert_called_with(
             q.data_ptr(), k.data_ptr(), v.data_ptr(), out.data_ptr(), lse.data_ptr(),
-            2, 31, 1, args[0] if args else 2, 123,
+            2, 31, 1, args[0] if args else 3, 123,
         )
     fn.side_effect = None
     fn.return_value = 9

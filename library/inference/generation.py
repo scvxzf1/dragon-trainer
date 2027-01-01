@@ -1,6 +1,7 @@
 """Core generation logic for Anima inference: denoising loops and tiled diffusion."""
 
 import argparse
+import contextlib
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Optional, List, Any, Dict, Tuple, Union
@@ -38,6 +39,22 @@ from library.inference.generation_adapters import (
     _setup_easycontrol,
     _setup_ip_adapter,
 )
+
+
+def _anima_inference_autocast(device: torch.device, runtime_dtype: torch.dtype):
+    """Wrap Anima FP16 inference forwards in CUDA autocast.
+
+    ``Anima.forward_mini_train_dit`` promotes FP16 inputs to FP32 via
+    ``use_fp32`` while keeping model weights in FP16, so inference without
+    autocast fails in ``compute_qkv`` with ``float != c10::Half``.
+    """
+    if (
+        device.type == "cuda"
+        and runtime_dtype == torch.float16
+        and not torch.is_autocast_enabled("cuda")
+    ):
+        return torch.autocast(device_type="cuda", dtype=torch.float16)
+    return contextlib.nullcontext()
 
 
 def _anima_flow_shift(args) -> float:
@@ -325,7 +342,10 @@ def generate_body_tiled(
                         soft_tokens_net.append_postfix(
                             embed, soft_tokens_embed_seqlens, timesteps=t_expand
                         )
-                    with torch.no_grad():
+                    with (
+                        torch.no_grad(),
+                        _anima_inference_autocast(device, runtime_dtype),
+                    ):
                         tile_pred = anima(
                             tile_latent,
                             t_expand,
@@ -347,7 +367,10 @@ def generate_body_tiled(
                                 soft_tokens_neg_seqlens,
                                 timesteps=t_expand,
                             )
-                        with torch.no_grad():
+                        with (
+                            torch.no_grad(),
+                            _anima_inference_autocast(device, runtime_dtype),
+                        ):
                             uncond_tile_pred = anima(
                                 tile_latent,
                                 t_expand,
@@ -688,7 +711,10 @@ def generate_body(
                         soft_tokens_net.append_postfix(
                             embed, soft_tokens_embed_seqlens, timesteps=t_expand
                         )
-                    with torch.no_grad():
+                    with (
+                        torch.no_grad(),
+                        _anima_inference_autocast(device, runtime_dtype),
+                    ):
                         _pos_kw = (
                             {"pooled_text_override": _pooled_text_pos}
                             if _pooled_text_pos is not None
@@ -711,7 +737,10 @@ def generate_body(
                                 soft_tokens_neg_seqlens,
                                 timesteps=t_expand,
                             )
-                        with torch.no_grad():
+                        with (
+                            torch.no_grad(),
+                            _anima_inference_autocast(device, runtime_dtype),
+                        ):
                             _neg_kw = (
                                 {"pooled_text_override": _pooled_text_neg}
                                 if _pooled_text_neg is not None
