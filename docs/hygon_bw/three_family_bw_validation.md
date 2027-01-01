@@ -1,6 +1,6 @@
 # 海光 BW（`gfx936`）三模型族 LoRA 与全量微调实测总表
 
-状态：P0/P1/P2/P4 四族（`anima` / `z_image` / `qwen_image_2_1` / `krea2_raw`）真卡核心闭环全部通过（见 §3–§4）；未合并 `dev`、未推送。
+状态：P0/P1/P2/P4 四族闭环与 ROI-3/ROI-4、五族 `gckpt=1` / `every_other` 复测及 `krea2_raw` `every_other` 修复验证全部通过（见 §3–§8）；已合入 `dev` 并推送 `origin/dev`。
 
 测试硬件：单卡海光 **BW**（`gfx936` / 80 CU / 64 GiB HBM / DTK 26.04 / `torch 2.9.0+das.opt1.dtk2604` / `flash-attn 2.8.3`（重拉容器内报 `2.6.1`） / `triton 3.3.0` / 宿主机 `503 GiB` RAM，**容器 cgroup v2 硬上限 `59.0 GiB`**）。
 代码基线：`codex/hygon-dcu-dtk-merge-dev-20261231`（含 P1 `734dd54d`、P4 入口 `21018f45`、修复 `3987c470` / `d063651b` / `a36b7324` / `ed4222ac`）。数据集：`kayou_42`（离线缓存置于远端 `/tmp/caches/<family>/cache`）。
@@ -187,4 +187,36 @@ Kineto 实锤 `Copy_Elem` 净砍 **`244.13 ms (-69.2%)`**，`INT8_GEMM` 因 `CAC
 | **4** | **`moss_image`** | `5.08B` | `MODE=speed` (`bs=1`, INT8, `fused=252`) | **`0.68–0.72 s`** | `1.39–1.47` | **`7.06–7.47`** | `25.0 / 26.7` |
 | **5** | **`anima`** | `2.10B` | `W25` (`bs=2`, INT8, `chunk`, `fused=196`) | **`0.718–0.719 s`** | **`2.78`** | `5.83` | `27.7 / 34.5` |
 
-*状态说明：全部修复与文档已合入 `dev` 并推送至 `origin/dev`。*
+*状态说明：ROI-3/ROI-4 与文档已合入 `dev`（`4549e018`）并推送至 `origin/dev`。*
+
+---
+
+## 8. 五族省显存优选复测（`gckpt=1` 与 `every_other`，`20270101_gckpt_matrix`）与 `krea2_raw` 修复验证
+
+轻资产（零权重）归档于 ``/mnt/ssd/hygon_bw_backups/zone_a_runs/20270101_gckpt_matrix/``（`392K`，11 臂全绿 `rc=0, oom=false`）与 ``/mnt/ssd/hygon_bw_backups/zone_a_runs/20270101_krea2_every_other_fix/``（`24K`，`rc=0, oom=false`）。统一口径：25 步、`seed=936`、`rocBLAS INT8`、`attn_mode=flash`。
+
+### 8.1 全量 11 臂 + 修复复测对照表
+
+| Arm | 模型族 | 数据集 / `bs` | 关键配置 | `recent_s` | `img/s` | `B·img/s` | 峰值 `alloc / res` (GiB) | `avr_loss` | `fused / plain / skipped` | 结论 |
+| :--- | :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | :---: | :--- |
+| `k_main_gckpt` | `krea2_raw` | `kayou_42` / `1` | `scope=main_blocks`, `WT=0`, `gckpt=1` | `2.64 s` | `0.379` | `4.86` | `15.6 / 16.0` | `0.148` | `196 / 28 / 40` | 对照 |
+| **`k_all_gckpt`** | **`krea2_raw`** | `kayou_42` / `1` | **`scope=all`, `WT=0`, `gckpt=1`** | **`2.41 s`** | `0.415` | `5.32` | **`15.0 / 15.7`** | `0.148` | `196 / 67 / 1` | **推荐极低显存** |
+| `k_all_every_other` *(修复前)* | `krea2_raw` | `kayou_42` / `1` | `scope=all`, `WT=0`, `every_other` | `1.41 s` | `0.709` | `9.09` | `44.1 / 45.7` | `0.148` | `196 / 67 / 1` | **异常：等同 `nogckpt`** |
+| **`k_all_every_other_fixed`** *(修复后)* | **`krea2_raw`** | `kayou_42` / `1` | **`scope=all`, `WT=0`, `every_other`** | **`1.86 s`** | `0.538` | **`6.89`** | **`29.3 / 30.4`** | `0.148` | `196 / 67 / 1` | **推荐甜点**（居中） |
+| `q_pack_gckpt` | `qwen_image_2_1` | `kayou_42` / `1` | `pack`, `WT=0`, `gckpt=1` | `1.42 s` | `0.704` | `5.01` | `9.58 / 9.84` | `0.353` | `128 / 96 / 8` | 对照 |
+| **`q_fused_gckpt`** | **`qwen_image_2_1`** | `kayou_42` / `1` | **`norm,act,rope`, `WT=0`, `gckpt=1`** | **`1.08 s`** | `0.926` | `6.58` | **`9.12 / 9.33`** | `0.353` | `128 / 96 / 8` | **推荐（`1.31×` / `-340 ms`）** |
+| **`z_flash_gckpt_wt0`** | **`z_image`** | `kayou_42` / `1` | **`flash`, `WT=0`, `gckpt=1`** | **`0.96 s`** | `1.042` | `6.41` | **`8.89 / 10.2`** | `0.454` | `210 / 0 / 66` | **推荐极低显存** |
+| `z_flash_gckpt_wt1` | `z_image` | `kayou_42` / `1` | `flash`, `WT=1`, `gckpt=1` | `0.95 s` | `1.053` | `6.47` | `13.8 / 15.2` | `0.454` | `210 / 0 / 66` | 多占 `+5.0 GiB` 仅 `-10 ms` |
+| **`m_gckpt_wt0`** | **`moss_image`** | `luke_61` / `1` | **`situ_quant=1`, `WT=0`, `gckpt=1`** | **`0.94 s`** | `1.064` | `5.40` | **`7.28 / 8.41`** | `0.344` | `252 / 0 / 17` | **推荐极低显存** |
+| **`m_every_other_wt0`** | **`moss_image`** | `luke_61` / `1` | **`situ_quant=1`, `WT=0`, `every_other`** | **`0.79 s`** | `1.266` | **`6.43`** | **`15.9 / 17.3`** | `0.344` | `252 / 0 / 17` | **推荐甜点** |
+| **`a_bs2_gckpt_wt0`** | **`anima`** | `kayou_42` / `2` | **`WT=0`, `gckpt=1`** | **`0.95 s`** | **`2.105`** | `4.42` | **`4.75 / 5.31`** | `0.142` | `196 / 0 / 181` | **推荐极低显存** |
+| `a_bs2_gckpt_wt1` | `anima` | `kayou_42` / `2` | `WT=1`, `gckpt=1` | `0.95 s` | `2.105` | `4.42` | `6.39 / 6.94` | `0.142` | `196 / 0 / 181` | 多占 `+1.63 GiB` 零提速 |
+
+### 8.2 `krea2_raw` `every_other` 未生效根因与修复
+
+- **根因**：`library/training/bootstrap.py`（原第 989–993 行，由 `0ed25451` 引入）在 `args.gradient_checkpointing=False` 时仅对 `selective_checkpoint == "split_attention"` 保持 `unet.train()`，其余所有选择性重算模式均被调用 `unet.eval()`。而 `library/models/krea2_raw/dit.py` 的 `SingleStreamBlock.forward()`（第 680 行）和 `_forward()` 嵌套注意力重算（第 653 行）均检查 `self.training`，导致 14 个偶数块的重算被静默跳过（`moss_image/math.py` 未检查 `self.training`，因此未受影响；`anima/models.py` 多处同样检查 `self.training`，修复一并覆盖）。
+- **修复**：将 `bootstrap.py` 的判定放宽为 `selective_mode != "off"`（核查 `krea2_raw` 与 `moss_image` 无 `Dropout` / `BatchNorm`，`anima` 的 `output_dropout` 默认 `0.0` 即 `nn.Identity()`）；补充 `tests/test_krea2_selective_checkpoint.py` 单测（11 passed in 6.59s）。
+- **真卡复核**（`20270101_krea2_every_other_fix`）：`k_all_every_other_fixed` 落于 **`1.86 s` / `29.3 / 30.4 GiB`**（`avr_loss=0.148` 完全一致），较修复前 `1.41 s / 44.1 / 45.7 GiB` 精确节省 **`-14.8 GiB` alloc / `-15.3 GiB` res**，恰位于 `nogckpt`（`1.40 s / 45.7 GiB`）与 `gckpt=1`（`2.41 s / 15.7 GiB`）中点（理论均值为 `1.905 s / 30.7 GiB`）。
+- **低显存统一铁律**：五族在 `gckpt=1` 下均应设置 **`CACHE_WT=0`**（`anima` 省 `1.63 GiB`、`z_image` 省 `5.0 GiB`，步时损失 `0–10 ms`）。
+
+*状态说明：本修复与 §8 文档随 `codex/bw-krea2-every-other` 合入 `dev` 并推送 `origin/dev`。*
