@@ -91,3 +91,13 @@ Wave 1 合入的 [allocator.py](../../library/runtime/allocator.py)（`38ebc3fc`
 ## 6. MOSS-Image 文本缓存
 
 在 BW 上用原始 BF16 权重生成文本缓存时，预处理和训练配置都应显式设置 `moss_te_quantization="bf16"`。[LoRA 方法配置](../../configs/methods/moss_image_lora.toml)默认使用 `"nf4"`，依赖当前 DTK 栈缺少的 `bitsandbytes`，HIP 下已在 `moss_compat.py` 强制 fail-closed。切换量化方式或 `max_token_length` 后必须使用独立匹配的缓存目录，严禁混用 NF4 与 BF16 缓存。详见 [MOSS-Image 配置](../configuration/moss-image.md)。
+
+## 7. 容器 cgroup 约束、临时盘分层与官方头文件
+
+- **cgroup v2 内存硬上限（关键）**：宿主机 `free -h` 可能显示 `503 GiB`，但容器 `/sys/fs/cgroup/memory.max` 硬上限实测仅为 **`59.0 GiB`（`63,350,767,616` bytes）**。运行 `krea2_raw` 全量微调等高内存任务前必须先检查 `memory.max` 并使用 `state_only` 卸载（详见 [three_family_bw_validation.md §3](three_family_bw_validation.md)）。
+- **存储分层规范**：
+  - 持久资产（日志、指标、`STATUS.json`、对比图、小 LoRA）：`/root/private_data/dragon-dtk/runs/<run_name>/`（50G 配额）。
+  - 大权重与临时输出（不占 50G 配额，不自动回拉本地）：`/tmp/runs/<run_name>/`。
+  - 基座权重与隔离依赖：`/tmp/models/{krea2,z_image,qwen_image_2_1,moss_image}/` 与 `/tmp/py_qwen21/`（纯 Python `diffusers 0.41.0.dev0` overlay，保留系统 DTK `torch`）。
+  - 完成标记：写入 `STATUS.json`（`{"state":"done","rc":0}`）并 `touch .READY`。
+- **本机官方矩阵接口头文件**：`/opt/dtk/share/doc/` 仅含组件 `LICENSE`，无手册 PDF；指令级真相源以 `/opt/dtk/include/du_mma.hpp`、`/opt/dtk/include/du_mma.h` 与 `/opt/dtk/dcc/include/wmma.h` 为准（整理见 [gfx936_dev_manual.md](gfx936_dev_manual.md)）。
