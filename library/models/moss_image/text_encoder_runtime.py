@@ -34,6 +34,38 @@ def _uses_bitsandbytes(config: dict) -> bool:
     )
 
 
+def _sm75_nf4_fp16_compute(device: torch.device) -> bool:
+    """Return True only on non-ROCm Turing (SM75) CUDA GPUs lacking native BF16."""
+    if device.type != "cuda" or device_backend.is_rocm_backend():
+        return False
+    if device_backend.device_supports_native_bf16(device):
+        return False
+    try:
+        return torch.cuda.get_device_capability(device) == (7, 5)
+    except (AssertionError, RuntimeError, ValueError):
+        return False
+
+
+def _cast_nf4_module_to_fp16(model: torch.nn.Module) -> int:
+    """Switch loaded bitsandbytes NF4 Linear4bit layers and non-quantized BF16 tensors to FP16."""
+    converted = 0
+    for module in model.modules():
+        weight = getattr(module, "weight", None)
+        quant_state = getattr(weight, "quant_state", None) if weight is not None else None
+        if quant_state is not None:
+            quant_state.dtype = torch.float16
+            converted += 1
+        if hasattr(module, "compute_dtype"):
+            module.compute_dtype = torch.float16
+    for param in model.parameters():
+        if param.dtype == torch.bfloat16:
+            param.data = param.data.to(torch.float16)
+    for buf in model.buffers():
+        if buf.dtype == torch.bfloat16:
+            buf.data = buf.data.to(torch.float16)
+    return converted
+
+
 def _require_bitsandbytes(device: torch.device, *, requested: str = "nf4"):
     if device_backend.is_rocm_backend():
         raise RuntimeError(
@@ -43,7 +75,8 @@ def _require_bitsandbytes(device: torch.device, *, requested: str = "nf4"):
         )
     if device.type != "cuda":
         raise RuntimeError("MOSS NF4 text encoding requires CUDA placement; use quantization='bf16' explicitly for CPU")
-    if not device_backend.device_supports_native_bf16(device):
+    use_sm75_fp16 = _sm75_nf4_fp16_compute(device)
+    if not device_backend.device_supports_native_bf16(device) and not use_sm75_fp16:
         raise RuntimeError("MOSS NF4 requires a CUDA device supporting native BF16 compute")
     try:
         import bitsandbytes  # noqa: F401
@@ -54,7 +87,7 @@ def _require_bitsandbytes(device: torch.device, *, requested: str = "nf4"):
             "MOSS NF4 requires working bitsandbytes and accelerate. "
             "No precision fallback is applied. Use --moss_te_quantization bf16 with unquantized weights."
         ) from exc
-    return BitsAndBytesConfig
+    return BitsAndBytesConfig, (torch.float16 if use_sm75_fp16 else torch.bfloat16)
 
 
 class MossTextEncoderRuntime(torch.nn.Module):
@@ -234,13 +267,21 @@ class MossTextEncoderRuntime(torch.nn.Module):
                 "Use --moss_te_quantization bf16 for an unquantized single file."
             )
         online_nf4 = self.quantization == "nf4" and not quant_config
+        compute_dtype = torch.bfloat16
         if online_nf4 or native_bnb:
-            BitsAndBytesConfig = _require_bitsandbytes(self.device, requested=self.quantization)
+            BitsAndBytesConfig, compute_dtype = _require_bitsandbytes(self.device, requested=self.quantization)
         if quant_config:
-            logger.info("%s: using native quantization_config (%s) from %s",
-                        context, quant_config.get("quant_method", "unknown"), self.path)
+            if compute_dtype == torch.float16:
+                logger.info(
+                    "%s: SM75 lacks native BF16; using FP16 compute for prequantized %s from %s",
+                    context, quant_config.get("quant_method", "unknown"), self.path,
+                )
+            else:
+                logger.info("%s: using native quantization_config (%s) from %s",
+                            context, quant_config.get("quant_method", "unknown"), self.path)
         elif online_nf4:
-            logger.info("%s: loading NF4 via bitsandbytes with BF16 compute", context)
+            logger.info("%s: loading NF4 via bitsandbytes with %s compute",
+                        context, "FP16 (SM75)" if compute_dtype == torch.float16 else "BF16")
         else:
             # Keep the established 'auto' cache identity separate from explicit BF16.
             logger.info("%s: loading BF16 without bitsandbytes", context)
@@ -249,22 +290,26 @@ class MossTextEncoderRuntime(torch.nn.Module):
         cfg = read_hf_config(self.path) or {}
         model_cls = self._resolve_model_cls(cfg)
         if quant_config:
-            kwargs = {"local_files_only": True, "dtype": "auto"}
+            kwargs = {"local_files_only": True, "dtype": torch.float16 if compute_dtype == torch.float16 else "auto"}
             if self.device.type == "cuda":
                 kwargs["device_map"] = {"": str(self.device)}
             model = model_cls.from_pretrained(self.path, **kwargs)
             model = place_loaded_module(model, device=self.device, dtype=None)
+            if compute_dtype == torch.float16:
+                converted = _cast_nf4_module_to_fp16(model)
+                logger.info("%s: converted %d NF4 layers and BF16 weights to FP16 on SM75", context, converted)
         else:
-            kwargs = {"local_files_only": True, "dtype": torch.bfloat16}
+            kwargs = {"local_files_only": True, "dtype": compute_dtype}
             if online_nf4:
                 kwargs["quantization_config"] = BitsAndBytesConfig(
                     load_in_4bit=True, bnb_4bit_quant_type="nf4",
-                    bnb_4bit_compute_dtype=torch.bfloat16, bnb_4bit_use_double_quant=True,
+                    bnb_4bit_compute_dtype=compute_dtype, bnb_4bit_use_double_quant=True,
                 )
                 kwargs["device_map"] = {"": str(self.device)}
             model = model_cls.from_pretrained(self.path, **kwargs)
             if self.quantization in {"bf16", "auto"}:
                 model.to(device=self.device, dtype=torch.bfloat16)
+        self._compute_dtype = compute_dtype
         model.config.use_cache = False
         self._encoder = model.eval().requires_grad_(False)
         return self._encoder
@@ -277,7 +322,15 @@ class MossTextEncoderRuntime(torch.nn.Module):
         # scope the call so transformers' Qwen3.5 SDPA does not crash loading
         # flash_attn_2_cuda*.so (no-op nullcontext on NVIDIA CUDA).
         with sdpa_backend_context("torch"):
-            return self._load()(*args, **kwargs)
+            out = self._load()(*args, **kwargs)
+        # Preserve BF16 output contract when SM75 executes NF4 in FP16.
+        if getattr(self, "_compute_dtype", torch.bfloat16) == torch.float16:
+            hidden = getattr(out, "last_hidden_state", None)
+            if isinstance(hidden, torch.Tensor) and hidden.dtype == torch.float16:
+                out.last_hidden_state = hidden.to(torch.bfloat16)
+            elif isinstance(out, torch.Tensor) and out.dtype == torch.float16:
+                out = out.to(torch.bfloat16)
+        return out
 
 
 def load_moss_text_encoder(path, *, dtype, device="cpu", quantization="nf4"):
