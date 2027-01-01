@@ -71,14 +71,16 @@ def test_attn_mode_auto_uses_flash_on_gpu_and_torch_on_cpu(monkeypatch, tmp_path
     assert seen[-1] == ("torch", torch.bfloat16, "cpu")
 
 
-@pytest.mark.parametrize("offload", [False, True])
-def test_bf16_adamw_sr_step(offload):
-    args = ft._parser().parse_args(["--dry_run_cpu"] + (["--cpu_offload_optimizer"] if offload else []))
+@pytest.mark.parametrize("offload_flags", [[], ["--cpu_offload_optimizer", "--offload_mode", "state_only"],
+                                         ["--cpu_offload_optimizer", "--offload_mode", "replica"]])
+def test_bf16_adamw_sr_step(offload_flags):
+    replica = "replica" in offload_flags
+    args = ft._parser().parse_args(["--dry_run_cpu", *offload_flags])
     torch.random.default_generator.manual_seed(42)
     update = ft.Update(ft._model(args), args)
     assert isinstance(update.optimizer, ft.core.BF16AdamWSR)
     assert not update.masters
-    assert (update.target is not update.model) == offload
+    assert (update.target is not update.model) == replica
     assert all(block.gradient_checkpointing and block.attn.gradient_checkpointing for block in update.model.blocks)
     gate = update.model.blocks[-1].attn.gate.weight
     before = gate.detach().clone()
@@ -89,12 +91,80 @@ def test_bf16_adamw_sr_step(offload):
     for param, target in zip(update.model.parameters(), update.target.parameters(), strict=True):
         assert param.grad is target.grad is None
         assert torch.equal(param, target)
-        assert (param.data_ptr() != target.data_ptr()) == offload
+        assert (param.data_ptr() != target.data_ptr()) == replica
         state = update.optimizer.state[target]
         assert state["step"] == 1
         for key in ("exp_avg", "exp_avg_sq"):
             assert state[key].device.type == "cpu"
             assert state[key].dtype == torch.bfloat16
+
+
+def test_host_memory_preflight_blocks_59gib_container_oom(monkeypatch):
+    class FakeProps:
+        total_memory = 64 * 2**30
+
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _idx: FakeProps())
+    monkeypatch.setattr(ft, "_read_host_memory_limit_bytes", lambda: 63350767616)  # 59.0 GiB cgroup v2 cap
+
+    class FakeParam:
+        def __init__(self, n, d=2):
+            self._n = n
+            self._d = d
+
+        def numel(self):
+            return self._n
+
+        def element_size(self):
+            return 2
+
+        @property
+        def ndim(self):
+            return self._d
+
+    class FakeGroups:
+        muon_params = [("b.0.weight", FakeParam(12_155_092_992))]
+        adamw_decay_params = [("a.weight", FakeParam(663_486_476))]
+        adamw_nodecay_params = [("n.weight", FakeParam(1_493_568, 1))]
+        frozen_params = []
+        counts = {
+            "muon": 12_155_092_992,
+            "adamw_decay": 663_486_476,
+            "adamw_nodecay": 1_493_568,
+            "frozen": 0,
+            "trainable": 12_820_073_036,
+            "total": 12_820_073_036,
+        }
+
+    monkeypatch.setattr(ft, "_partition", lambda _model: FakeGroups())
+    model = object()
+
+    for bad_flags in (
+        ["--dit", "x.safetensors", "--optimizer", "bf16_adamw_sr", "--cpu_offload_optimizer", "--offload_mode", "replica"],
+        ["--dit", "x.safetensors", "--optimizer", "bf16_adamw_sr", "--cpu_offload_optimizer", "--offload_mode", "state_only"],
+        ["--dit", "x.safetensors", "--optimizer", "muon_adamw", "--cpu_offload_optimizer", "--offload_mode", "replica"],
+    ):
+        args = ft._parser().parse_args(bad_flags)
+        with pytest.raises(ValueError, match="container/host RAM"):
+            ft._check_memory(args, model)
+
+    good = ft._parser().parse_args(
+        ["--dit", "x.safetensors", "--optimizer", "muon_adamw", "--cpu_offload_optimizer"]
+    )
+    assert ft._check_memory(good, model) == "state_only"
+
+
+def test_state_only_muon_resume_matches_uninterrupted(tmp_path):
+    split, whole = tmp_path / "split", tmp_path / "whole"
+    args = ["--optimizer", "muon_adamw", "--cpu_offload_optimizer", "--offload_mode", "state_only",
+            "--grad_accum", "2", "--final_qk_norm_decay", "0.02"]
+    first = _run(split, "--save_state", *args)
+    saved = Path(first["resume"])
+    _run(split, "--resume", str(saved), "--max_train_steps", "2", *args)
+    _run(whole, "--max_train_steps", "2", *args)
+    actual, expected = load_file(split / ft.EXPORT_NAME), load_file(whole / ft.EXPORT_NAME)
+    assert actual.keys() == expected.keys()
+    for name in expected:
+        assert torch.equal(actual[name], expected[name]), name
 
 
 @pytest.mark.parametrize(("optimizer", "checkpoint", "flags"), [

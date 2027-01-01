@@ -59,7 +59,9 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--strict_buckets", action="store_true", help="Reject buckets outside the 512/1024 tiers")
     p.add_argument("--optimizer", choices=("bf16_adamw_sr", "muon_adamw", "adafactor_fp32"), default="bf16_adamw_sr")
     p.add_argument("--cpu_offload_optimizer", action="store_true",
-                   help="Update a CPU copy synchronously. Required for BF16 AdamW on 64 GiB.")
+                   help="Offload optimizer state to CPU. Required on 64 GiB HBM.")
+    p.add_argument("--offload_mode", choices=("auto", "state_only", "replica"), default="auto",
+                   help="auto uses state_only for muon_adamw/bf16_adamw_sr (no CPU model copy) and replica for adafactor_fp32")
     p.add_argument("--gradient_checkpointing", choices=("full", "every_other", "off"), default="full")
     p.add_argument("--attn_mode", choices=("auto", "flash", "torch"), default="auto",
                    help="auto picks torch for --dry_run_cpu and flash on GPU")
@@ -164,34 +166,165 @@ def _partition(model: SingleStreamDiT) -> core.FullFtParamGroups:
     return core.partition_full_ft_params(model, **core.full_ft_policy(FAMILY))
 
 
-def _check_memory(args: argparse.Namespace, model: SingleStreamDiT) -> None:
+def _resolve_offload_mode(args: argparse.Namespace) -> str:
+    if not args.cpu_offload_optimizer:
+        return "none"
+    if args.offload_mode != "auto":
+        if args.offload_mode == "state_only" and args.optimizer == "adafactor_fp32":
+            raise ValueError("--offload_mode state_only supports muon_adamw and bf16_adamw_sr only; use replica for adafactor_fp32")
+        return args.offload_mode
+    return "replica" if args.optimizer == "adafactor_fp32" else "state_only"
+
+
+def _read_cgroup_int(path: Path) -> int | None:
+    try:
+        raw = path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    if not raw or raw == "max":
+        return None
+    try:
+        value = int(raw)
+    except ValueError:
+        return None
+    return value if 0 < value < (1 << 60) else None
+
+
+def _read_host_memory_limit_bytes() -> int | None:
+    """Return effective container/host RAM limit (cgroup v2, cgroup v1, or /proc/meminfo)."""
+    limits: list[int] = []
+    for path in (
+        Path("/sys/fs/cgroup/memory.max"),
+        Path("/sys/fs/cgroup/memory/memory.limit_in_bytes"),
+    ):
+        value = _read_cgroup_int(path)
+        if value is not None:
+            limits.append(value)
+    try:
+        for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+            if line.startswith("MemTotal:"):
+                kb = int(line.split()[1])
+                if kb > 0:
+                    limits.append(kb * 1024)
+                break
+    except (OSError, ValueError, IndexError):
+        pass
+    return min(limits) if limits else None
+
+
+def _check_memory(args: argparse.Namespace, model: SingleStreamDiT) -> str:
+    offload_mode = _resolve_offload_mode(args)
     groups = _partition(model)
     count = groups.counts["trainable"]
+    weight_bytes = 2 * count
     if args.optimizer == "adafactor_fp32":
         state = count * 4  # FP32 masters alone, before factored statistics.
     else:
         state = core.estimate_param_group_bytes(groups, optim_mode=args.optimizer, ema_mode="off")["optim_state_bytes"]
-    required = 4 * count + (0 if args.cpu_offload_optimizer else state)
-    print(f"Krea full FT: params={count} optimizer={args.optimizer} cpu_offload={args.cpu_offload_optimizer} "
-          f"device_min_gib={required / 2**30:.2f} (excludes activations and workspaces)", flush=True)
-    if not args.dry_run_cpu and required > torch.cuda.get_device_properties(0).total_memory:
+    device_required = 4 * count + (0 if offload_mode != "none" else state)
+    if offload_mode == "replica":
+        host_train = 2 * weight_bytes + state  # deepcopy weights + full host.grad + optimizer state
+        host_export = host_train + weight_bytes
+    elif offload_mode == "state_only":
+        host_train = state
+        host_export = state + weight_bytes
+    else:
+        host_train = 0
+        host_export = weight_bytes
+    host_limit = _read_host_memory_limit_bytes()
+    limit_str = f"{host_limit / 2**30:.2f}" if host_limit is not None else "unknown"
+    print(
+        f"Krea full FT: params={count} optimizer={args.optimizer} cpu_offload={args.cpu_offload_optimizer} "
+        f"offload_mode={offload_mode} device_min_gib={device_required / 2**30:.2f} "
+        f"host_train_gib={host_train / 2**30:.2f} host_export_gib={host_export / 2**30:.2f} "
+        f"host_limit_gib={limit_str} (excludes activations and workspaces)",
+        flush=True,
+    )
+    if not args.dry_run_cpu and device_required > torch.cuda.get_device_properties(0).total_memory:
         raise ValueError("Insufficient device memory for weights, gradients and state. Use --cpu_offload_optimizer")
+    if not args.dry_run_cpu and host_limit is not None and max(host_train, host_export) > host_limit:
+        raise ValueError(
+            f"Insufficient container/host RAM for {args.optimizer} ({offload_mode}): "
+            f"need train={host_train / 2**30:.2f} GiB export={host_export / 2**30:.2f} GiB "
+            f"but limit={host_limit / 2**30:.2f} GiB. Use --optimizer muon_adamw --cpu_offload_optimizer "
+            f"--offload_mode state_only or raise container memory limit."
+        )
+    return offload_mode
 
 
 class Update:
-    """One synchronous optimizer step. The CPU replica is created before any device transfer."""
+    """One synchronous optimizer step with optional state-only or replica CPU offload."""
 
     def __init__(self, model: SingleStreamDiT, args: argparse.Namespace):
-        _check_memory(args, model)
+        self.offload_mode = _check_memory(args, model)
         self.args = args
-        self.target = copy.deepcopy(model) if args.cpu_offload_optimizer else model
-        self.model = model.to("cpu" if args.dry_run_cpu else "cuda")
+        if self.offload_mode == "replica":
+            self.target = copy.deepcopy(model)
+            self.model = model.to("cpu" if args.dry_run_cpu else "cuda")
+        else:
+            self.model = model.to("cpu" if args.dry_run_cpu else "cuda")
+            self.target = self.model
         self.optimizer, self.masters = core.build_full_ft_optimizer(
             self.target, _partition(self.target), optimizer=args.optimizer, lr=args.lr, weight_decay=args.weight_decay,
         )
 
     @torch.no_grad()
+    def _step_state_only(self) -> float:
+        import math
+        from library.training.full_ft_core import optim as core_optim
+
+        trainable = [(n, p) for n, p in self.model.named_parameters() if p.requires_grad]
+        norms = []
+        for name, p in trainable:
+            if p.grad is None:
+                raise FloatingPointError(f"Missing gradient: {name}")
+            norms.append(torch.linalg.vector_norm(p.grad, dtype=torch.float32))
+        norm = torch.linalg.vector_norm(torch.stack(norms))
+        if not torch.isfinite(norm):
+            raise FloatingPointError("Non-finite gradient or total gradient norm")
+        scale = (self.args.max_grad_norm / (norm + 1e-6)).clamp(max=1) if self.args.max_grad_norm > 0 else None
+        stochastic = isinstance(self.optimizer, core.BF16AdamWSR)
+        for group in self.optimizer.param_groups:
+            dtype = torch.bfloat16 if group["state_dtype"] == "bf16" else torch.float32
+            limit = torch.finfo(dtype).max
+            if group["kind"] == "adamw":
+                limit = math.sqrt(limit)
+            for p in group["params"]:
+                if p.grad is None:
+                    continue
+                if scale is not None:
+                    p.grad.mul_(scale)
+                if not bool(torch.isfinite(torch.linalg.vector_norm(p, ord=math.inf)).item()) or not bool(
+                    (torch.linalg.vector_norm(p.grad, ord=math.inf).float() <= limit).item()
+                ):
+                    raise FloatingPointError("Non-finite or out-of-range gradient or parameter.")
+                host_state = self.optimizer.state[p]
+                dev_state = {
+                    k: (v.to(device=p.device, dtype=dtype, non_blocking=False) if isinstance(v, Tensor) else v)
+                    for k, v in host_state.items()
+                }
+                if group["kind"] == "muon":
+                    core_optim._muon_update(p, p.grad, dev_state, group)
+                else:
+                    core_optim._adamw_update(p, p.grad, dev_state, group, stochastic)
+                for k, v in dev_state.items():
+                    if isinstance(v, Tensor):
+                        if k in host_state and host_state[k].device.type == "cpu":
+                            host_state[k].copy_(v)
+                        else:
+                            host_state[k] = v.to(device="cpu", copy=True)
+                    else:
+                        host_state[k] = v
+                del dev_state
+                p.grad = None
+        if self.args.final_qk_norm_decay:
+            _decay_qk(self.model, self.masters, self.args.final_qk_norm_decay)
+        return norm.item()
+
+    @torch.no_grad()
     def step(self) -> float:
+        if self.offload_mode == "state_only":
+            return self._step_state_only()
         if self.target is not self.model:
             for p, host in zip(self.model.parameters(), self.target.parameters(), strict=True):
                 host.grad = None if p.grad is None else p.grad.detach().to("cpu", copy=True)
@@ -306,7 +439,7 @@ def _tracker(model: SingleStreamDiT) -> core.WeightDeltaTracker:
 
 
 def _config(args: argparse.Namespace, data: OfflineCache | None) -> dict:
-    mutable = {"dit", "resume", "export_dir", "max_train_steps", "save_state", "save_every", "strict_buckets"}
+    mutable = {"dit", "resume", "export_dir", "max_train_steps", "save_state", "save_every", "strict_buckets", "offload_mode"}
     config = {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items() if k not in mutable}
     return dict(config, family=FAMILY, manifest=data.manifest if data else None)
 
@@ -348,7 +481,7 @@ def _save(args: argparse.Namespace, config: dict, update: Update, tracker: core.
     with tempfile.TemporaryDirectory(dir=root, suffix=".tmp") as tmp:
         staged = Path(tmp)
         export = core.save_full_ft_safetensors(
-            update.target, staged / path.name, metadata=tags, verify=True, readback_finite=False, compute_sha256=False,
+            model, staged / path.name, metadata=tags, verify=True, readback_finite=False, compute_sha256=False,
         )
         export["path"] = export["verify_report"]["path"] = str(path)
         if args.save_state:
@@ -389,6 +522,11 @@ def _run(args: argparse.Namespace) -> None:
         tracker.capture(update.model)
     else:
         core.load_full_ft_state_dict(state, update.model, update.optimizer, update.masters)
+        if update.offload_mode == "state_only":
+            for entry in update.optimizer.state.values():
+                for key, value in entry.items():
+                    if isinstance(value, Tensor) and value.device.type != "cpu":
+                        entry[key] = value.cpu()
         tracker._snapshot = state["delta_snapshot"]
         tracker.report(update.model)
         step, cursor = state["step"], state["data_cursor"]
