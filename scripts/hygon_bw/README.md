@@ -86,4 +86,20 @@ MODE=int8 GCKPT=0 ATTN_MODE=flash bash scripts/hygon_bw/run_z_image_bw_opt.sh --
 MODE=int8 GCKPT=0 CACHE_WT=1 bash scripts/hygon_bw/run_krea2_bw_opt.sh --dry-run
 ```
 
-> 提醒：如 `run_qwen21_bw_opt.sh` 内部仍默认传 `dit_triton_fusion=pack`，在 `codex/bw-roi3-opt` 合并后可改传 `norm,act,rope` 获取 `-230 ms` 与 `-8.5 GiB` 收益。
+> 提醒：如 `run_qwen21_bw_opt.sh` 内部仍默认传 `dit_triton_fusion=pack`，可改传 `norm,act,rope` 获取 `-230 ms` 与 `-8.5 GiB` 收益（`gckpt=1` 下 `-340 ms`、`1.31×`）。
+
+## 五族省显存优选档（`gckpt=1` 与 `every_other`）
+
+基于 25 步同窗复测（`seed=936`、`rocBLAS INT8`、`attn_mode=flash`），明细与 `krea2_raw` `every_other` 修复验证见 [three_family_bw_validation.md §8](../../docs/hygon_bw/three_family_bw_validation.md)。**通用铁律**：`gckpt=1` 下统一设 **`CACHE_WT=0`**（`anima` 省 `1.63 GiB`、`z_image` 省 `5.0 GiB`，步时损失 `0–10 ms`）。
+
+| 模型族 | 档位 | `BS` | 推荐关键开关 | 稳态 `s/step` | `img/s` | `B·img/s` | 峰值 `alloc / res` (GiB) | `avr_loss` |
+| :--- | :--- | :---: | :--- | ---: | ---: | ---: | ---: | ---: |
+| **`krea2_raw`** (`12.82B`) | 极低显存 | `1` | `--jetfire_scope all`、`WT=0`、`gckpt=1` | **`2.41 s`** | `0.415` | `5.32` | **`15.0 / 15.7`** | `0.148` |
+| **`krea2_raw`** (`12.82B`) | **甜点** *(修复后)* | `1` | `--jetfire_scope all`、`WT=0`、`--selective_checkpoint every_other` | **`1.86 s`** | `0.538` | **`6.89`** | **`29.3 / 30.4`** | `0.148` |
+| **`qwen_image_2_1`** (`7.11B`) | 极低显存 | `1` | `dit_triton_fusion=norm,act,rope`、`WT=0`、`gckpt=1` | **`1.08 s`** | `0.926` | `6.58` | **`9.12 / 9.33`** | `0.353` |
+| **`z_image`** (`6.15B`) | 极低显存 | `1` | `attn_mode=flash`、`WT=0`、`gckpt=1` | **`0.96 s`** | `1.042` | `6.41` | **`8.89 / 10.2`** | `0.454` |
+| **`moss_image`** (`5.08B`) | 极低显存 | `1` | `luke_61`、`situ_quant=1`、`WT=0`、`gckpt=1` | **`0.94 s`** | `1.064` | `5.40` | **`7.28 / 8.41`** | `0.344` |
+| **`moss_image`** (`5.08B`) | **甜点** | `1` | `luke_61`、`situ_quant=1`、`WT=0`、`--selective_checkpoint every_other` | **`0.79 s`** | `1.266` | **`6.43`** | **`15.9 / 17.3`** | `0.344` |
+| **`anima`** (`2.10B`) | 极低显存 | `2` | `WT=0`、`gckpt=1` | **`0.95 s`** | **`2.105`** | `4.42` | **`4.75 / 5.31`** | `0.142` |
+
+> 注：`selective_checkpoint` 支持边界为 `anima`（多模式）、`krea2_raw`（`off` / `every_other`）、`moss_image`（`off` / `every_other` / `retain_attention`）；`z_image` 与 `qwen_image_2_1` 仅支持 `off`。此前 `bootstrap.py:989-993` 仅对 `split_attention` 保持 `unet.train()`，导致 `krea2_raw` 等 `every_other` 被 `unet.eval()` 静默关闭；已修复并放宽为 `selective_mode != "off"`。
