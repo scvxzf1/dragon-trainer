@@ -35,28 +35,44 @@ def _epilogue(A, SX, SW, Bias, Y, N: tl.constexpr, H: tl.constexpr, B: tl.conste
 def _epi_2d_lora(
     A, SX, SW, B, Y, M, N: tl.constexpr, H: tl.constexpr,
     LH, LU, scale, HAS_LORA: tl.constexpr, LORA_R: tl.constexpr, BLOCK_R: tl.constexpr,
-    BM: tl.constexpr, BN: tl.constexpr, DX: tl.constexpr,
+    BM: tl.constexpr, BN: tl.constexpr, USE_DOT: tl.constexpr,
 ):
     rm = tl.program_id(0) * BM + tl.arange(0, BM)
     cn = tl.program_id(1) * BN + tl.arange(0, BN)
-    mask = (rm[:, None] < M) & (cn[None, :] < N)
-    y = tl.load(A + rm[:, None] * N + cn[None, :], mask, 0).to(tl.float32) * tl.load(SX + rm, rm < M, 0)[:, None]
+    rm_ok = rm < M
+    cn_ok = cn < N
+    mask = rm_ok[:, None] & cn_ok[None, :]
+    # Stream INT32 accumulator through L2 once so small LoRA factors stay L2-resident.
+    y = tl.load(A + rm[:, None] * N + cn[None, :], mask, 0, eviction_policy="evict_first").to(tl.float32)
+    y *= tl.load(SX + rm, rm_ok, 0)[:, None]
     if SW is not None:
-        y *= tl.load(SW + cn, cn < N, 0)[None, :]
+        y *= tl.load(SW + cn, cn_ok, 0)[None, :]
     y = _fwht_rows(y, BM, BN, H)
     if HAS_LORA:
-        rr = tl.arange(0, BLOCK_R)
-        h = tl.load(LH + rm[:, None] * LORA_R + rr[None, :],
-                    (rm[:, None] < M) & (rr[None, :] < LORA_R), 0).to(Y.dtype.element_ty)
-        addr = (rr[:, None] * N + cn[None, :]) if DX else (cn[None, :] * LORA_R + rr[:, None])
-        u = tl.load(LU + addr, (rr[:, None] < LORA_R) & (cn[None, :] < N), 0).to(Y.dtype.element_ty)
-        if scale is None:
-            y = tl.dot(h, u, y, out_dtype=tl.float32)
+        # Caller supplies LU in unit-stride [R, N] layout for both fwd and dX.
+        if USE_DOT:
+            rr = tl.arange(0, BLOCK_R)
+            h = tl.load(LH + rm[:, None] * LORA_R + rr[None, :],
+                        rm_ok[:, None] & (rr[None, :] < LORA_R), 0, eviction_policy="evict_last").to(Y.dtype.element_ty)
+            u = tl.load(LU + rr[:, None] * N + cn[None, :],
+                        (rr[:, None] < LORA_R) & cn_ok[None, :], 0, eviction_policy="evict_last").to(Y.dtype.element_ty)
+            if scale is None:
+                y = tl.dot(h, u, y, out_dtype=tl.float32)
+            else:
+                y += scale * tl.dot(h, u, out_dtype=tl.float32)
         else:
-            y += scale * tl.dot(h, u, out_dtype=tl.float32)
+            acc_l = tl.zeros((BM, BN), dtype=tl.float32)
+            for r in tl.static_range(0, LORA_R):
+                hv = tl.load(LH + rm * LORA_R + r, rm_ok, 0, eviction_policy="evict_last").to(tl.float32)
+                uv = tl.load(LU + r * N + cn, cn_ok, 0, eviction_policy="evict_last").to(tl.float32)
+                acc_l += hv[:, None] * uv[None, :]
+            if scale is None:
+                y += acc_l
+            else:
+                y += scale * acc_l
     if B is not None:
-        y += tl.load(B + cn, cn < N, 0).to(tl.float32)[None, :]
-    tl.store(Y + rm[:, None] * N + cn[None, :], y.to(Y.dtype.element_ty), mask)
+        y += tl.load(B + cn, cn_ok, 0).to(tl.float32)[None, :]
+    tl.store(Y + rm[:, None] * N + cn[None, :], y.to(Y.dtype.element_ty), mask, eviction_policy="evict_first")
 
 
 def _run(x: Tensor, w: Tensor, sx: Tensor, sw: Tensor | None, bias: Tensor | None,
@@ -92,10 +108,14 @@ def _run(x: Tensor, w: Tensor, sx: Tensor, sw: Tensor | None, bias: Tensor | Non
                 acc = torch._int_mm(a, b)
             if lora is not None:
                 block_r = max(16, triton.next_power_of_2(rank))
-                grid = (triton.cdiv(m, 32), triton.cdiv(n, 128))
+                # Pre-transpose small fwd [N, R] -> [R, N] for unit-stride coalesced epilogue loads.
+                lu_rn = lu if dx else lu.t().contiguous()
+                use_dot = rank <= 16
+                bm, bn, warps = (16, 128, 4) if use_dot else (64, 128, 8)
+                grid = (triton.cdiv(m, bm), triton.cdiv(n, bn))
                 _epi_2d_lora[grid](
-                    acc, sx, sw, bias, y, m, n, h, lh, lu, None if scale == 1. else float(scale),
-                    True, rank, block_r, 32, 128, dx, num_warps=4,
+                    acc, sx, sw, bias, y, m, n, h, lh, lu_rn, None if scale == 1. else float(scale),
+                    True, rank, block_r, bm, bn, use_dot, num_warps=warps,
                 )
             else:
                 _epilogue[(m, triton.cdiv(n, 1024))](acc, sx, sw, bias, y, n, h, 1024)
