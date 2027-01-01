@@ -1,6 +1,6 @@
 # 海光 BW（`gfx936`）Wave 3 理论拟合与精度对照报告
 
-状态：已完成真卡采集（`52` 臂：`OK=51`、`OOM=0`、`timeout=1` 已回收稳态指标）；本地轻量归档完成（`1.9 MB`，零权重），已合并本地 `dev`，未推送 `origin/dev`。
+状态：已完成真卡全量采集（`52` 臂全闭环：`OK=51`、`OOM=0`，`krea2 px1536_full` 补跑 `12/12` `rc=0` 完成，`anima int8` 首步偏移已完成同张量前/反向核验证）；本地轻量归档完成（`1.9 MB` + 补测 `200 KB`，零权重），已推送 `origin/dev`。
 
 测试硬件：单卡海光 **BW**（`gfx936` / 80 CU / 64 GiB HBM / DTK 26.04 / `torch 2.9.0+das.opt1.dtk2604` / `flash-attn 2.6.1` / `triton 3.3.0` / **容器 cgroup v2 硬上限 `59.0 GiB`**）。
 开跑前遥测快照：`Average Graphics Package Power 897.0 W` / `GFX Core 680.0 W` / `Memory 54.0 W` / `sclk 1500 MHz` / `mclk 1800 MHz` / `fclk 1390 MHz` / `PCIe 32.0 GT/s x16`。
@@ -28,7 +28,7 @@
 2. **小分辨率受发射/Tile 拐点支配（导致 `c1 < 0`）**：
    - `anima full` 在 `512 / 768 / 1024` 平台位于 `0.60 / 0.59 / 0.58 s`（CPU/核发射底噪），超过 `1024²` 后二次项接管（`1216²: 0.78 s`, `1536²: 1.33 s`）。
    - `moss_image full` 出现非单调拐点：`512²: 1.11 s`、`768²: 1.13 s` > `1024²: 0.91 s`；`moss_image off`：`512²: 0.68 s` > `768²: 0.63 s`（疑似小 `M` 触发 `rocBLAS` / Tensile 低效 tile）。
-3. **`krea2_raw` 补充实测点**（未凑满 5 点故未做二次拟合）：`full`: `512² = 2.28 s / 15.9G (act=1.70G)`、`768² = 2.28 s / 16.0G (act=1.70G)`、`1536² = 5.45 s / 18.9G (act=4.70G)`（`9/12` 步后命中 `timeout 240`，`rc=124`，已回收稳态 `CV=0%` 数据）；`off`: `512² = 0.98 s / 23.1G (act=9.90G)`、`768² = 0.99 s / 31.6G (act=18.40G)`。
+3. **`krea2_raw` 补充实测点**（未凑满 5 点故未做二次拟合）：`full`: `512² = 2.28 s / 15.9G (act=1.70G)`、`768² = 2.28 s / 16.0G (act=1.70G)`、`1536² = 5.46 s / 18.9G (act=4.70G)`（补跑 `20270101_wave3_followup/krea2_px1536_full_r2` 已完整跑满 `12/12` 步，`rc=0`，`avr_loss=0.0849`，与此前 `9/12` 稳态点 `5.45 s` 一致）；`off`: `512² = 0.98 s / 23.1G (act=9.90G)`、`768² = 0.99 s / 31.6G (act=18.40G)`。
 
 ---
 
@@ -64,5 +64,8 @@
 | `krea2_raw` | `bf16_triton` | `3.600 s` | `1.00×` | `26.60 / 27.10` | `0.122` | `0.0000` | `0.0000` |
 | `krea2_raw` | **`int8`** | **`2.410 s`** | **`1.50×`** | **`14.80 / 15.70`** (`-42%`) | **`0.122`** | **`0.0010`** | **`0.0004`** |
 
-> **注（`anima int8` 曲线首步偏移）**：`anima bf16_eager` 与 `bf16_triton` 曲线逐位一致（`0.0835 → 0.127`），而 `anima int8` 起始步为 `0.131 → 0.179 → 0.128`（末步仅差 `0.001`，但第 1–3 步 `max |Δloss| = 0.0803`）。已核对日志中 `seed=936`、`timestep_sampling=sigmoid`、`sigmoid_scale=1.0`、`sigmoid_bias=0.0` 一致；其余四族（`moss_image` / `z_image` / `qwen_image_2_1` / `krea2_raw`）前 12 步全程 `mean |Δloss| = 0.0004–0.0030`，数值高度一致。`anima` 首步偏移原因（是否与 INT8 打包期 RNG 状态消耗或首步量化敏感性有关）列为待复核项。
-> 另注：`moss_image` 在 `bf16_triton`（`full`）下实测 `1.80 s` 反慢于 `bf16_eager`（`1.47 s`），而 `int8` 路径达 `0.94 s`（`1.56×`）；实际训练统一走 `int8` 档。
+> **注（`anima int8` 首步偏移定位结论，`20270101_wave3_followup`）**：
+> - **核精度已验证无误**：在同一 `(noisy, t, ctx)` 张量与相同 LoRA 初始化种子下，真实 `bw_rocblas_rowwise` 前向与 `BF16` 高度一致（`0.099874` vs `0.099659`，**`Δloss = +0.000215`, `cos = 0.999889`**）；第 1–2 步反向同样对齐（`grad_norm`: step 1 `0.0226` vs `0.0216`，step 2 `0.0176` vs `0.0197`，Top-5 梯度范数一致为 `0.006/0.004/0.004/0.004/0.004`；理想全块 `W8A8-rowwise` 模拟为 `Δ=+0.000181, cos=0.999862`）。注：`blocks.12..20` 因 Anima 原生高幅残差通道导致绝对差达 `40448`，但余弦仍保持 `0.9963–0.9969`。
+> - **隔离排除环境变量**：`anima_int8_plain`、`anima_int8_noshare`、`anima_int8_noln`、`anima_int8_nogelu` 四组隔离臂在 `train.py` 下**完全逐位复现** `[0.131, 0.132, 0.179, ..., 0.128]`（排除 `DRAGON_BW_ANIMA_{SHARE_CONTEXT,LN_QUANT,GELU_QUANT}`）。
+> - **推论（待单独验证）**：`train.py` 下 `anima` 的 `0.0835 vs 0.131` 首步差异（第 12 步已收敛至 `0.127 vs 0.128`）属 `bf16` 与 `w8a8_jetfire` 在 `loading_device`（`cuda` vs `cpu`，`requires_post_apply_packing`）或打包路径差异导致的确定性轨迹/随机流偏移，而非 `bw_rocblas_rowwise` 算子数值崩坏。
+> - 另注：`moss_image` 在 `bf16_triton`（`full`）下实测 `1.80 s` 反慢于 `bf16_eager`（`1.47 s`），而 `int8` 路径达 `0.94 s`（`1.56×`）；实际训练统一走 `int8` 档。
