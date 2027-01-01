@@ -50,6 +50,7 @@
 | 文档 | 内容 |
 | --- | --- |
 | **[gfx936_dev_manual.md](gfx936_dev_manual.md)** | **一页式指令规范与内核开发手册**（`du_mma.hpp` `gfx936` vs `gfx938` 对照、屋顶线、10 条编码铁律、`CACHE_WT` 权衡、淘汰路线与验收清单） |
+| **[pareto_16_64gb_gfx936.md](pareto_16_64gb_gfx936.md)** | **五族 `16–64 GiB`（8 GiB 步进）LoRA 与全量微调 Pareto 总表**（`161` 实测点、`1MP`/`1.5MP`、`≤50%` swap 止血、动态激活斜率与估算 MFU 汇总） |
 | [environment.md](environment.md) | 软件栈锁定（含 `diffusers 0.38.0` / `transformers 5.27.1` / `59 GiB` cgroup 约束 / `/tmp` 存储分层 / `du_mma.hpp` 位置） |
 | [pitfalls.md](pitfalls.md) | 架构误判、SDPA（含 `Qwen3_5Model`）、Triton `hip.libdevice`、依赖兼容、MOSS CLI 与推理参数踩坑清单 |
 | [anima_validation.md](anima_validation.md) | Anima 首轮 S1/S2/S3、Kineto 剖析、`suite_v2`、Phase 2 集成 A/B、`223 passed` 回归与千步训练+出图验收 |
