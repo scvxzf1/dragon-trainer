@@ -16,12 +16,24 @@ from .packed_qkv import PackedQwenImage21AttnProcessor, _check_install_timing, p
 
 
 def _triton_ops():
-    # Shared kernels assume CUDA warp sizes and import CUDA libdevice. Keep
-    # explicit torch-only projection packing available on wave64 DTK builds.
     if is_rocm_backend():
-        return None
-    from library import ops
+        from importlib import import_module
 
+        try:
+            import_module("triton.language.extra.hip.libdevice")
+        except (ImportError, OSError):
+            return None
+    try:
+        from library import ops
+    except ImportError as exc:
+        if isinstance(exc, ModuleNotFoundError) and exc.name == "triton":
+            return None
+        if is_rocm_backend() and exc.name in {
+            "triton.language.extra.cuda",
+            "triton.language.extra.cuda.libdevice",
+        }:
+            return None
+        raise
     return ops
 
 

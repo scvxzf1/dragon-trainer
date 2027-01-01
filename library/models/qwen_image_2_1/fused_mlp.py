@@ -23,7 +23,7 @@ class FrozenQwenImage21SwiGLU(nn.Module):
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         if (
-            not torch.compiler.is_compiling() and not is_rocm_backend()
+            not torch.compiler.is_compiling()
             and not getattr(self, "_disable_eager_fusion", False)
         ):
             from library.ops import act_fusion_enabled, fused_swiglu_packed

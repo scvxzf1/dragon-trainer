@@ -308,7 +308,12 @@ def load_krea2_text_encoder(
     config = transformers.Qwen3VLConfig.from_pretrained(
         KREA2_TE_BUNDLED_CONFIG_DIR, local_files_only=True
     )
-    model = transformers.Qwen3VLForConditionalGeneration(config)
+    from accelerate import init_empty_weights
+
+    # Avoid materializing ~17.75 GiB of random FP32 weights on CPU before
+    # overwriting them with the BF16 checkpoint.
+    with init_empty_weights(include_buffers=False):
+        model = transformers.Qwen3VLForConditionalGeneration(config)
 
     state_dict = load_state_dict_from_path(te_path, device="cpu")
     # 单文件权重 key 形如 "model.language_model.*", "model.visual.*";
@@ -331,7 +336,7 @@ def load_krea2_text_encoder(
         )
 
     validate_loaded_state_dict(model, new_sd, None, component="Krea-2 text encoder", path=te_path)
-    info = model.load_state_dict(new_sd, strict=False)
+    info = model.load_state_dict(new_sd, strict=False, assign=True)
     validate_loaded_state_dict(
         model, new_sd, info, component="Krea-2 text encoder", path=te_path,
         allowed_missing_fn=lambda key: key.startswith("model.visual.") or key.endswith((
@@ -343,6 +348,29 @@ def load_krea2_text_encoder(
             or is_quant_aux_key(key)
         ),
     )
+
+    if hasattr(model, "tie_weights"):
+        model.tie_weights()
+    for name, param in list(model.named_parameters()):
+        if param.is_meta:
+            parent_name, _, attr = name.rpartition(".")
+            parent = model.get_submodule(parent_name) if parent_name else model
+            setattr(
+                parent,
+                attr,
+                torch.nn.Parameter(
+                    torch.zeros(param.shape, dtype=dtype, device=device),
+                    requires_grad=False,
+                ),
+            )
+    for name, buf in list(model.named_buffers()):
+        if buf.is_meta:
+            parent_name, _, attr = name.rpartition(".")
+            parent = model.get_submodule(parent_name) if parent_name else model
+            parent.register_buffer(
+                attr,
+                torch.zeros(buf.shape, dtype=buf.dtype, device=device),
+            )
 
     model.config.use_cache = False
     model = model.to(device, dtype=dtype).eval().requires_grad_(False)

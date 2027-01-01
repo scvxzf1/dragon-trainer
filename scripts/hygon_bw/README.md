@@ -68,3 +68,22 @@ MODE=safe DIT='<PATH_TO_MOSS_DIT>' CACHE_DIR='<PATH_TO_MOSS_CACHE>' \
 - 远端 NFS 逐微步读取缓存每 4 个样本额外耗时约 1.37–1.53 秒。可用 `STAGE_CACHE=1` 暂存到本地 `STAGE_DIR`（默认 `/tmp/moss_full_ft_cache`）。目录不存在或为空时优先用 `rsync -a`，缺少 rsync 时用 `cp -a`。非空目录直接复用，不核对来源。请按数据集指定独立目录，刷新时换新目录或手动清理。
 - **暂存与 TOML** 同用时，训练入口按最终的 `--cache_dir` 匹配唯一子集。若 TOML 写死原 `cache_dir`，请在临时副本中改为暂存路径、关闭 `STAGE_CACHE`，或仅提供 `--vae` 并省略 TOML。
 - `full_ft_io.py` 默认导出校验只检查 safetensors 头部与精确字节布局，避免从 NFS 全量回读约 10 GB 权重。需要落盘后 payload 有限性复查时调用 `readback_finite=True`；`NO_VERIFY_EXPORT=1` 可显式跳过校验。
+
+## 新三族 LoRA 启动器（`krea2_raw` / `z_image` / `qwen_image_2_1`）
+
+三套脚本与 `MOSS` / `Anima` 同样支持 `--dry-run`、`-h`/`--help` 与 `MODE=bf16|bf16-fuse|int8`。最新实测参数与收益见 [three_family_bw_validation.md §6–§7](../../docs/hygon_bw/three_family_bw_validation.md) 与 [gfx936_dev_manual.md](../../docs/hygon_bw/gfx936_dev_manual.md)。
+
+| 模型族 | 启动脚本 | 最新推荐配置 | 稳态 `s/step` | `B·img/s` | 峰值 `alloc / res` (GiB) | 关键注意 |
+| :--- | :--- | :--- | ---: | ---: | ---: | :--- |
+| **`qwen_image_2_1`** (`7.11B`) | `run_qwen21_bw_opt.sh` | `MODE=int8`、`GCKPT=0`、`CACHE_WT=0`、`dit_triton_fusion=norm,act,rope`、`DRAGON_BW_HIP_FUSE_ROPE=1` | **`0.80 s`** | **`8.89`** | **`31.1 / 31.4`** | 依赖 `/tmp/py_qwen21`（`diffusers 0.41.0.dev0`）；`--qwen3` 须与 `cache_identity` 一致（传根目录） |
+| **`z_image`** (`6.15B`) | `run_z_image_bw_opt.sh` | `MODE=int8`、`ATTN_MODE=flash`、`GCKPT=0`、`CACHE_WT=0`（或 `1`） | **`0.71–0.72 s`** | **`8.54–8.66`** | `27.0–31.9 / 36.1–41.1` | 已在 `codex/bw-roi3-opt` 绕开 `diffusers 0.38.0` 缺失 `_wrapped_flash_attn_backward`；`--vae` 须与 `cache_identity` 一致 |
+| **`krea2_raw`** (`12.82B`) | `run_krea2_bw_opt.sh` | `MODE=int8`、`GCKPT=0`、`CACHE_WT=0`、**`--jetfire_scope all`** | **`1.40 s`** *(极限 `WT=1`: `1.36 s`)* | **`9.16`** | **`44.1 / 45.7`** | `scope=all` 多量化 39 个冻结层（含 `txtfusion`），省 `-310 ms` 且 `loss` 不变；`WT=1` 升至 `57.6 GiB` |
+
+```bash
+# 查看三族干跑命令（不启动训练）
+MODE=int8 GCKPT=0 CACHE_WT=0 bash scripts/hygon_bw/run_qwen21_bw_opt.sh --dry-run
+MODE=int8 GCKPT=0 ATTN_MODE=flash bash scripts/hygon_bw/run_z_image_bw_opt.sh --dry-run
+MODE=int8 GCKPT=0 CACHE_WT=1 bash scripts/hygon_bw/run_krea2_bw_opt.sh --dry-run
+```
+
+> 提醒：如 `run_qwen21_bw_opt.sh` 内部仍默认传 `dit_triton_fusion=pack`，在 `codex/bw-roi3-opt` 合并后可改传 `norm,act,rope` 获取 `-230 ms` 与 `-8.5 GiB` 收益。
