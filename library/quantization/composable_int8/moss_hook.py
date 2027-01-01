@@ -66,8 +66,8 @@ def _targets(model: nn.Module, network: nn.Module, opt: Options) -> list[tuple[n
             raise ValueError(f"{paths[0]}: incompatible weight dtype or grouping")
         if opt.square and (n % 32 or k % 32):
             raise ValueError(f"{paths[0]}: K32 projections must be aligned on both axes")
-        if opt.backend == "int_mm" and (n % 8 or k % 8):
-            raise ValueError(f"{paths[0]}: int_mm requires both dimensions aligned to 8")
+        if opt.backend in ("int_mm", "cublaslt_int8") and (n % 8 or k % 8):
+            raise ValueError(f"{paths[0]}: {opt.backend} requires both dimensions aligned to 8")
         targets.append((layer, _adapters(layer, by_base.get(id(layer), []), paths[0])))
     if not targets:
         raise ValueError("No frozen main-block projections found")
@@ -87,7 +87,7 @@ def _install(layer: nn.Linear, adapters: list[nn.Module], opt: Options,
     if not adapters:
         layer.forward = base
     install_lora_base_forward(layer, adapters, base)
-    if opt.fuse_lora and opt.backend == "triton_rowwise" and len(adapters) == 1:
+    if opt.fuse_lora and opt.backend in ("triton_rowwise", "cublaslt_int8", "int_mm") and len(adapters) == 1:
         bind_lora(layer, adapters[0], opt)
     return w.nbytes, wt.nbytes if wt is not None else 0, sw.nbytes
 
@@ -109,8 +109,8 @@ def apply_composable_int8_to_model(
         raise ValueError(f"Unsupported backend or wt_mode: {backend!r}, {wt_mode!r}")
     if group_size not in GROUPS or hadamard_group not in (0, 32, 64):
         raise ValueError("invalid group_size or hadamard_group")
-    if hadamard_group and backend not in ("triton_rowwise", "int_mm"):
-        raise ValueError("Hadamard rotation requires triton_rowwise or int_mm")
+    if hadamard_group and backend not in ("triton_rowwise", "int_mm", "cublaslt_int8"):
+        raise ValueError("Hadamard rotation requires triton_rowwise, int_mm or cublaslt_int8")
     stack = model if hasattr(model, "blocks") else getattr(model, "net", model)
     if getattr(model, "blocks_to_swap", 0) or getattr(stack, "blocks_to_swap", 0):
         raise ValueError("Composable INT8 requires resident blocks")

@@ -81,7 +81,12 @@ def _make_forward(block, opt):
         # dtype directly, avoiding a full FP32 AdaLN output and its cast edge.
         dtype = _projection_dtype(x)
         if block.fp32_residual and dtype == torch.float32:
-            dtype = torch.bfloat16 if x.is_cuda else emb_B_T_D.dtype
+            if emb_B_T_D.dtype in (torch.float16, torch.bfloat16):
+                dtype = emb_B_T_D.dtype
+            elif x.is_cuda:
+                dtype = torch.bfloat16 if torch.cuda.get_device_capability(x.device)[0] >= 8 else torch.float16
+            else:
+                dtype = emb_B_T_D.dtype
         scope = batch_cast_lora_weights(projections, dtype) if batch_cast else nullcontext()
         with scope:
             return _run(block, opt, dtype, x, emb_B_T_D, crossattn_emb, attn_params, rope_cos_sin, adaln_lora_B_T_3D)

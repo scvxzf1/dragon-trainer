@@ -14,7 +14,7 @@ from . import _reference as ref
 from ._transpose import TransposeScratch
 from .quant import Packed, quant_block32, quant_groupwise, quant_rows
 
-BACKENDS = ("int_mm", "triton_rowwise", "triton_groupwise", "tilelang_rowwise", "tilelang_k32")
+BACKENDS = ("int_mm", "cublaslt_int8", "triton_rowwise", "triton_groupwise", "tilelang_rowwise", "tilelang_k32")
 # No module-global activation cache. Scope one producer to its consumers (including replay).
 _prequant: ContextVar[tuple[Tensor, Packed] | None] = ContextVar("composable_int8_input", default=None)
 
@@ -47,27 +47,37 @@ class Options:
         return quant_rows(x, hadamard_group=self.hadamard_group)
 
 
-def _forward(q: Tensor, sx: Tensor, w: Tensor, sw: Tensor, bias: Tensor | None, opt: Options) -> Tensor:
+def _out_dtype(dtype: torch.dtype) -> torch.dtype:
+    return dtype if dtype in (torch.bfloat16, torch.float16) else torch.bfloat16
+
+
+def _forward(q: Tensor, sx: Tensor, w: Tensor, sw: Tensor, bias: Tensor | None, opt: Options,
+             out_dtype: torch.dtype = torch.bfloat16) -> Tensor:
     if q.device.type == "cpu":
         y = ref.dequantize(q, sx, opt.square) @ ref.dequantize(w, sw, opt.square).T
         return y if bias is None else y + bias.float()
     if opt.backend == "int_mm":
         from .vendor_gemm import int_mm_fwd
-        return int_mm_fwd(q, w, sx, sw, bias)
+        return int_mm_fwd(q, w, sx, sw, bias, out_dtype=out_dtype)
+    if opt.backend == "cublaslt_int8":
+        from .vendor_gemm import cublaslt_int8_fwd
+        return cublaslt_int8_fwd(q, w, sx, sw, bias, out_dtype=out_dtype)
     if opt.group:
         from .triton_gemm import triton_groupwise_fwd
-        return triton_groupwise_fwd(q, w, sx, sw, bias, group_size=opt.group, tuner_cache_dir=opt.cache)
+        return triton_groupwise_fwd(q, w, sx, sw, bias, group_size=opt.group, tuner_cache_dir=opt.cache,
+                                    out_dtype=out_dtype)
     if opt.backend == "triton_rowwise":
         from .triton_gemm import triton_rowwise_fwd as run
     elif opt.square:
         from .tilelang_gemm import tilelang_k32_fwd as run
     else:
         from .tilelang_gemm import tilelang_rowwise_fwd as run
-    return run(q, w, sx, sw, bias, tuner_cache_dir=opt.cache)
+    return run(q, w, sx, sw, bias, tuner_cache_dir=opt.cache, out_dtype=out_dtype)
 
 
 def _backward(dy: Tensor, w: Tensor, sw: Tensor, opt: Options,
-              lora: tuple[Tensor, Tensor] | None = None) -> Tensor:
+              lora: tuple[Tensor, Tensor] | None = None,
+              out_dtype: torch.dtype = torch.bfloat16) -> Tensor:
     sr = opt.stochastic_dy
     low = -(2**31) if opt.sr_mode == "fast_hash" else 0
     seed = int(torch.randint(low, 2**31, (), device="cpu")) if sr else 0
@@ -82,12 +92,13 @@ def _backward(dy: Tensor, w: Tensor, sw: Tensor, opt: Options,
     if opt.wt_mode == "scratch":
         # Only the codes change layout. All backends (and their tuners) see W_T.
         with opt.scratch.transpose(w) as wt:
-            return _dgrad(q, wt, s, sw, opt, "prepacked", seed, lora)
-    return _dgrad(q, w, s, sw, opt, opt.wt_mode, seed, lora)
+            return _dgrad(q, wt, s, sw, opt, "prepacked", seed, lora, out_dtype=out_dtype)
+    return _dgrad(q, w, s, sw, opt, opt.wt_mode, seed, lora, out_dtype=out_dtype)
 
 
 def _dgrad(q: Tensor, w: Tensor, s: Tensor | None, sw: Tensor, opt: Options,
-           mode: str, seed: int, lora: tuple[Tensor, Tensor] | None) -> Tensor:
+           mode: str, seed: int, lora: tuple[Tensor, Tensor] | None,
+           out_dtype: torch.dtype = torch.bfloat16) -> Tensor:
     sr, h = opt.stochastic_dy, opt.hadamard_group
     if q.device.type == "cpu":
         original = w.t() if mode == "prepacked" else w
@@ -101,22 +112,32 @@ def _dgrad(q: Tensor, w: Tensor, s: Tensor | None, sw: Tensor, opt: Options,
         from .triton_gemm import triton_groupwise_dgrad
         return triton_groupwise_dgrad(q.contiguous(), w, sw, group_size=opt.group, wt_mode=mode,
                                        stochastic=sr, seed=seed, quantize_dy=True, tuner_cache_dir=opt.cache,
-                                       sr_mode=opt.sr_mode)
+                                       sr_mode=opt.sr_mode, out_dtype=out_dtype)
     if opt.square:
         from .tilelang_gemm import tilelang_k32_dgrad
-        return tilelang_k32_dgrad(q, w, s, sw, wt_mode=mode, tuner_cache_dir=opt.cache)
+        return tilelang_k32_dgrad(q, w, s, sw, wt_mode=mode, tuner_cache_dir=opt.cache, out_dtype=out_dtype)
     if lora is not None:
-        from .triton_gemm import triton_rowwise_dgrad_lora
-        return triton_rowwise_dgrad_lora(q, w, s, *lora, wt_mode=mode, hadamard_group=h,
-                                        tuner_cache_dir=opt.cache)
+        if opt.backend == "cublaslt_int8":
+            from .vendor_gemm import cublaslt_int8_dgrad_lora as run_dx_lora
+        elif opt.backend == "int_mm":
+            from .vendor_gemm import int_mm_dgrad_lora as run_dx_lora
+        else:
+            from .triton_gemm import triton_rowwise_dgrad_lora as run_dx_lora
+        return run_dx_lora(q, w, s, *lora, wt_mode=mode, hadamard_group=h,
+                           **({} if opt.backend in ("cublaslt_int8", "int_mm") else {"tuner_cache_dir": opt.cache}),
+                           out_dtype=out_dtype)
     if opt.backend == "int_mm":
         from .vendor_gemm import int_mm_dgrad
-        return int_mm_dgrad(q, w, s, wt_mode=mode, hadamard_group=h)
+        return int_mm_dgrad(q, w, s, wt_mode=mode, hadamard_group=h, out_dtype=out_dtype)
+    if opt.backend == "cublaslt_int8":
+        from .vendor_gemm import cublaslt_int8_dgrad
+        return cublaslt_int8_dgrad(q, w, s, wt_mode=mode, hadamard_group=h, out_dtype=out_dtype)
     if opt.backend == "tilelang_rowwise":
         from .tilelang_gemm import tilelang_rowwise_dgrad
-        return tilelang_rowwise_dgrad(q, w, s, wt_mode=mode, tuner_cache_dir=opt.cache)
+        return tilelang_rowwise_dgrad(q, w, s, wt_mode=mode, tuner_cache_dir=opt.cache, out_dtype=out_dtype)
     from .triton_gemm import triton_rowwise_dgrad
-    return triton_rowwise_dgrad(q, w, s, wt_mode=mode, hadamard_group=h, tuner_cache_dir=opt.cache)
+    return triton_rowwise_dgrad(q, w, s, wt_mode=mode, hadamard_group=h, tuner_cache_dir=opt.cache,
+                                out_dtype=out_dtype)
 
 
 class _FrozenLinear(torch.autograd.Function):
@@ -125,7 +146,7 @@ class _FrozenLinear(torch.autograd.Function):
         ctx.layer, ctx.opt, ctx.dtype = layer, opt, x.dtype
         q, sx = packed if packed is not None else opt.pack(x.reshape(-1, x.size(-1)))
         sw = layer._ci8_scale_bits.view(torch.float32)
-        y = _forward(q, sx, layer._ci8_w, sw, layer.bias, opt)
+        y = _forward(q, sx, layer._ci8_w, sw, layer.bias, opt, out_dtype=_out_dtype(x.dtype))
         return y.view(*x.shape[:-1], layer.out_features).to(x.dtype)
 
     @staticmethod
@@ -134,7 +155,7 @@ class _FrozenLinear(torch.autograd.Function):
         layer = ctx.layer
         w = layer._ci8_wt if ctx.opt.wt_mode == "prepacked" else layer._ci8_w
         sw = layer._ci8_scale_bits.view(torch.float32)
-        dx = _backward(dy.reshape(-1, dy.size(-1)), w, sw, ctx.opt)
+        dx = _backward(dy.reshape(-1, dy.size(-1)), w, sw, ctx.opt, out_dtype=_out_dtype(ctx.dtype))
         return dx.view(*dy.shape[:-1], layer.in_features).to(ctx.dtype), None, None, None
 
 
@@ -156,9 +177,15 @@ class _FrozenLinearLoRA(torch.autograd.Function):
         if x.device.type == "cpu":
             y = _forward(q, sx, layer._ci8_w, sw, layer.bias, opt) + scale * (h.float() @ u.float().T)
         else:
-            from .triton_gemm import triton_rowwise_fwd_lora
-            y = triton_rowwise_fwd_lora(q, layer._ci8_w, sx, sw, layer.bias, h, u, scale,
-                                        tuner_cache_dir=opt.cache)
+            if opt.backend == "cublaslt_int8":
+                from .vendor_gemm import cublaslt_int8_fwd_lora as run_fwd_lora
+            elif opt.backend == "int_mm":
+                from .vendor_gemm import int_mm_fwd_lora as run_fwd_lora
+            else:
+                from .triton_gemm import triton_rowwise_fwd_lora as run_fwd_lora
+            y = run_fwd_lora(q, layer._ci8_w, sx, sw, layer.bias, h, u, scale,
+                             **({} if opt.backend in ("cublaslt_int8", "int_mm") else {"tuner_cache_dir": opt.cache}),
+                             out_dtype=_out_dtype(x.dtype))
         return y.view(*x.shape[:-1], layer.out_features).to(x.dtype)
 
     @staticmethod
@@ -184,7 +211,8 @@ class _FrozenLinearLoRA(torch.autograd.Function):
             if need_x:
                 w = layer._ci8_wt if opt.wt_mode == "prepacked" else layer._ci8_w
                 sw = layer._ci8_scale_bits.view(torch.float32)
-                dx = _backward(rows, w, sw, opt, (dh, d)).view(*dy.shape[:-1], layer.in_features).to(dy.dtype)
+                dx = _backward(rows, w, sw, opt, (dh, d), out_dtype=_out_dtype(dy.dtype))
+                dx = dx.view(*dy.shape[:-1], layer.in_features).to(dy.dtype)
         return dx, dd, du, None, None, None, None, None
 
 
@@ -232,7 +260,7 @@ def bind_lora(layer: nn.Linear, adapter: nn.Module, opt: Options) -> None:
         if x.device.type == "cpu" and torch.is_autocast_enabled("cpu"):
             return original(x)
         dtype = _projection_dtype(x)
-        if dtype != torch.bfloat16 and not (x.device.type == "cpu" and dtype == torch.float32):
+        if dtype not in (torch.bfloat16, torch.float16) and not (x.device.type == "cpu" and dtype == torch.float32):
             return original(x)
         mask = self._timestep_mask if self.training and self._timestep_mask_active else None
         if mask is not None and mask.requires_grad:

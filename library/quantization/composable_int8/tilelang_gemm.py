@@ -21,7 +21,7 @@ def _tilelang() -> tuple[Any, Any]:
 
 @lru_cache(maxsize=512)
 def _compile(sm: int, n: int, k: int, dx: bool, trans: bool, square: bool,
-             bias: bool, cfg: Config) -> Any:
+             bias: bool, cfg: Config, dtype_name: str = "bfloat16") -> Any:
     tilelang, T = _tilelang()
     bm, bn, bk, stages, threads = cfg
     m = T.dynamic("m")
@@ -38,7 +38,7 @@ def _compile(sm: int, n: int, k: int, dx: bool, trans: bool, square: bool,
         sx: T.Tensor(xshape, "float32"),
         sw: T.Tensor(wscales, "float32"),
         b: T.Tensor((bsize,), "float32"),
-        y: T.Tensor((m, n), "bfloat16"),
+        y: T.Tensor((m, n), dtype_name),
     ):
         with T.Kernel(T.ceildiv(n, bn), T.ceildiv(m, bm), threads=threads) as (bx, by):
             ax = T.alloc_shared((bm, bk), "int8")
@@ -74,7 +74,7 @@ def _compile(sm: int, n: int, k: int, dx: bool, trans: bool, square: bool,
                             total[i, j] *= sw[c]
                     if bias:
                         total[i, j] += b[c]
-                    y[r, c] = T.cast(total[i, j], "bfloat16")
+                    y[r, c] = T.cast(total[i, j], dtype_name)
 
     return tilelang.compile(main, target={"kind": "cuda", "arch": f"sm_{sm}"},
                             pass_configs={"tl.disable_warp_specialized": True})
@@ -89,8 +89,11 @@ def _candidates(square: bool) -> list[Config]:
 
 
 def _run(x: Tensor, w: Tensor, sx: Tensor, sw: Tensor | None, bias: Tensor | None,
-         mode: str, dx: bool, square: bool, cache_dir: str | None) -> Tensor:
+         mode: str, dx: bool, square: bool, cache_dir: str | None,
+         out_dtype: torch.dtype = torch.bfloat16) -> Tensor:
     m, n, k = check_inputs(x, w, sx, sw, bias, wt_mode=mode, dgrad=dx)
+    if out_dtype not in (torch.bfloat16, torch.float16):
+        raise ValueError("out_dtype must be BF16 or FP16")
     if sx.dtype != torch.float32 or (sw is not None and sw.dtype != torch.float32):
         raise ValueError("TileLang requires FP32 scales")
     if square:
@@ -100,7 +103,9 @@ def _run(x: Tensor, w: Tensor, sx: Tensor, sw: Tensor | None, bias: Tensor | Non
             raise ValueError("invalid K32 shapes or scales")
     else:
         check_scales(sx, sw, bias, m, n)
-    y = torch.empty((m, n), device=x.device, dtype=torch.bfloat16)
+    dtype_name = "bfloat16" if out_dtype == torch.bfloat16 else "float16"
+    dtype_tag = "bf16" if out_dtype == torch.bfloat16 else "fp16"
+    y = torch.empty((m, n), device=x.device, dtype=out_dtype)
     if m == 0:
         return y
     with torch.cuda.device(x.device):
@@ -110,34 +115,39 @@ def _run(x: Tensor, w: Tensor, sx: Tensor, sw: Tensor | None, bias: Tensor | Non
 
         def launch(cfg: Config) -> None:
             try:
-                kernel = _compile(arch, n, k, dx, not dx or mode == "prepacked", square, bias is not None, cfg)
+                kernel = _compile(arch, n, k, dx, not dx or mode == "prepacked", square, bias is not None, cfg,
+                                  dtype_name)
             except Exception as exc:
                 # TVM and the optional runtime use several non-RuntimeError exception classes.
                 raise RuntimeError(f"TileLang failed to lower tile {cfg}: {exc}") from exc
             kernel(*args)
 
         key = ("tilelang", tilelang.__version__, "dx" if dx else "fwd", m, n, k, mode, square, bias is not None)
-        tune(x, key, _candidates(square), launch, cache_dir)
+        tune(x, key, _candidates(square), launch, cache_dir, out_dtype=dtype_tag)
     return y
 
 
 def tilelang_rowwise_fwd(xq: Tensor, w: Tensor, sx: Tensor, sw: Tensor, bias: Tensor | None = None,
-                         *, tuner_cache_dir: str | None = None) -> Tensor:
-    return _run(xq, w, sx, sw, bias, "none", False, False, tuner_cache_dir)
+                         *, tuner_cache_dir: str | None = None,
+                         out_dtype: torch.dtype = torch.bfloat16) -> Tensor:
+    return _run(xq, w, sx, sw, bias, "none", False, False, tuner_cache_dir, out_dtype=out_dtype)
 
 
 def tilelang_rowwise_dgrad(dyq: Tensor, w: Tensor, sdy: Tensor, *, wt_mode: str = "none",
-                           tuner_cache_dir: str | None = None) -> Tensor:
+                           tuner_cache_dir: str | None = None,
+                           out_dtype: torch.dtype = torch.bfloat16) -> Tensor:
     """dY must have absorbed the weight scales before row quantization."""
-    return _run(dyq, w, sdy, None, None, wt_mode, True, False, tuner_cache_dir)
+    return _run(dyq, w, sdy, None, None, wt_mode, True, False, tuner_cache_dir, out_dtype=out_dtype)
 
 
 def tilelang_k32_fwd(xq: Tensor, w: Tensor, sx: Tensor, sw: Tensor, bias: Tensor | None = None,
-                     *, tuner_cache_dir: str | None = None) -> Tensor:
-    return _run(xq, w, sx, sw, bias, "none", False, True, tuner_cache_dir)
+                     *, tuner_cache_dir: str | None = None,
+                     out_dtype: torch.dtype = torch.bfloat16) -> Tensor:
+    return _run(xq, w, sx, sw, bias, "none", False, True, tuner_cache_dir, out_dtype=out_dtype)
 
 
 def tilelang_k32_dgrad(dyq: Tensor, w: Tensor, sdy: Tensor, sw: Tensor, *, wt_mode: str = "none",
-                       tuner_cache_dir: str | None = None) -> Tensor:
+                       tuner_cache_dir: str | None = None,
+                       out_dtype: torch.dtype = torch.bfloat16) -> Tensor:
     """Only codes are transposed for prepacked. Scales always index the original weight tiles."""
-    return _run(dyq, w, sdy, sw, None, wt_mode, True, True, tuner_cache_dir)
+    return _run(dyq, w, sdy, sw, None, wt_mode, True, True, tuner_cache_dir, out_dtype=out_dtype)
