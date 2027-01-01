@@ -1,4 +1,4 @@
-"""SM86 INT8 Tensor Core tiles. No global accumulator or transposed scratch."""
+"""SM86 INT8 Tensor Core tiles with register-resident accumulators."""
 from __future__ import annotations
 
 import torch
@@ -6,8 +6,8 @@ import triton
 import triton.language as tl
 from torch import Tensor
 
-from ._tuning import Config, _hardware, check_inputs, check_scales, tune
-from .quant import GROUPS, _fwht, _round, _sr_code
+from ._tuning import Config, _hardware, check_inputs, check_scales, tune, tuning_shape
+from .quant import GROUPS, _round, _sr_code
 
 
 def rowwise_tuner_candidates() -> list[Config]:
@@ -44,10 +44,22 @@ def _load_w(W, col, red, N: tl.constexpr, K: tl.constexpr, STRIDED: tl.constexpr
 
 
 @triton.jit
-def _store(Y, y, B, r, c, M, N: tl.constexpr, SIZE: tl.constexpr, H: tl.constexpr):
+def _fwht_rows(y, BM: tl.constexpr, BN: tl.constexpr, H: tl.constexpr):
+    # Every stage splits a column bit, preserving the accumulator's row axis.
+    if H:
+        for i in tl.static_range(0, 5 if H == 32 else 6):
+            v = tl.reshape(y, (BM, BN // (2 << i), 2, 1 << i))
+            a, b = tl.split(tl.permute(v, (0, 1, 3, 2)))
+            v = tl.permute(tl.join(a + b, a - b), (0, 1, 3, 2))
+            y = tl.reshape(v, (BM, BN))
+        y *= 0.1767766952966369 if H == 32 else 0.125
+    return y
+
+
+@triton.jit
+def _store(Y, y, B, r, c, M, N: tl.constexpr):
     if B is not None:
         y += tl.load(B + c, c < N, 0).to(tl.float32)[None, :]
-    y = _fwht(y, SIZE, H)
     tl.store(Y + r[:, None] * N + c[None, :], y.to(tl.bfloat16), (r[:, None] < M) & (c[None, :] < N))
 
 
@@ -70,7 +82,7 @@ def _row_tile(pid, A, W, SX, SW, B, Y, M, N: tl.constexpr, K: tl.constexpr, STRI
     if SW is not None:
         y *= tl.load(SW + c, c < N, 0)[None, :]
     # The inverse rotation belongs to the frozen dX only.
-    y = _fwht(y, BM * BN, H)
+    y = _fwht_rows(y, BM, BN, H)
     if HAS_LORA:
         rr = tl.arange(0, BLOCK_R)
         h = tl.load(LH + r[:, None] * LORA_R + rr[None, :],
@@ -85,7 +97,7 @@ def _row_tile(pid, A, W, SX, SW, B, Y, M, N: tl.constexpr, K: tl.constexpr, STRI
             y = tl.dot(h, u, y, out_dtype=tl.float32)
         else:
             y += scale * tl.dot(h, u, out_dtype=tl.float32)
-    _store(Y, y, B, r, c, M, N, BM * BN, 0)
+    _store(Y, y, B, r, c, M, N)
 
 
 @triton.jit
@@ -129,8 +141,9 @@ def _row(x: Tensor, w: Tensor, sx: Tensor, sw: Tensor | None, bias: Tensor | Non
                                   bm, bn, bk, gm, persistent, lh, lu, None if scale == 1. else float(scale),
                                   rank > 0, rank, block_r, num_warps=warps, num_stages=stages)
 
-        # Share the base winner (including the on-disk signature) across ranks.
-        key = ("triton_rowwise", "dx" if dx else "fwd", m, n, k, mode, h, str(sx.dtype),
+        # Only the tuner sees the bucket. Grid, masks and epilogue use the real M and H.
+        tune_m, tune_h = tuning_shape(m, h)
+        key = ("triton_rowwise", "dx" if dx else "fwd", tune_m, n, k, mode, tune_h, str(sx.dtype),
                str(bias.dtype) if bias is not None else None)
         with torch.cuda.device(x.device):
             tune(x, key, rowwise_tuner_candidates(), launch, cache_dir)
@@ -176,7 +189,7 @@ def _group_fwd(A, W, SX, SW, B, Y, M, N: tl.constexpr, K: tl.constexpr, G: tl.co
         sx = tl.load(SX + r * (K // G) + t, r < M, 0)
         sw = tl.load(SW + c * (K // G) + t, c < N, 0)
         y += part.to(tl.float32) * (sx[:, None] * sw[None, :])
-    _store(Y, y, B, r, c, M, N, BM * BN, 0)
+    _store(Y, y, B, r, c, M, N)
 
 
 @triton.jit
@@ -202,7 +215,7 @@ def _group_dx(DY, W, SW, Y, seed, M, N: tl.constexpr, K: tl.constexpr, G: tl.con
             y += tl.dot(q, w, out_dtype=tl.int32).to(tl.float32) * sd[:, None]
         else:
             y = tl.dot(scaled, w.to(tl.float32), y, input_precision="ieee")
-    _store(Y, y, None, r, c, M, N, BM * BN, H)
+    _store(Y, _fwht_rows(y, BM, BN, H), None, r, c, M, N)
 
 
 def _group_tiles(g: int, dx: bool, h: int) -> list[Config]:
@@ -229,7 +242,7 @@ def triton_groupwise_fwd(xq: Tensor, w: Tensor, sx: Tensor, sw: Tensor, bias: Te
                             num_warps=warps, num_stages=stages)
 
     if m:
-        key = ("triton_groupwise", "fwd", m, n, k, "none", g, bias is not None)
+        key = ("triton_groupwise", "fwd", tuning_shape(m)[0], n, k, "none", g, bias is not None)
         with torch.cuda.device(xq.device):
             tune(xq, key, _group_tiles(g, False, 0), launch, tuner_cache_dir)
     return y
@@ -256,7 +269,8 @@ def triton_groupwise_dgrad(dy: Tensor, w: Tensor, sw: Tensor, *, group_size: int
                            h, bm, bn, gm, num_warps=warps, num_stages=stages)
 
     if m:
-        key = ("triton_groupwise", "dx", m, n, k, wt_mode, g, quantize_dy, stochastic, h)
+        # Unlike rowwise, H constrains the legal groupwise BN candidates.
+        key = ("triton_groupwise", "dx", tuning_shape(m)[0], n, k, wt_mode, g, quantize_dy, stochastic, h)
         with torch.cuda.device(dy.device):
             tune(dy, key, _group_tiles(g, True, h), launch, tuner_cache_dir)
     return y

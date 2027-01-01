@@ -1,4 +1,4 @@
-"""Install frozen INT8 base projections after MOSS LoRA apply_to and before training."""
+"""Install frozen INT8 base projections after LoRA apply_to and before training."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -31,6 +31,7 @@ class ComposableSummary:
     producers_fused: int
     producers_skipped: int = 0
     producer_skip_reasons: tuple[str, ...] = ()
+    scratch_bytes: int = 0  # Largest lazy transpose workspace for a single stream.
 
 
 def _adapters(layer: nn.Linear, attached: list[nn.Module], name: str) -> list[nn.Module]:
@@ -69,7 +70,7 @@ def _targets(model: nn.Module, network: nn.Module, opt: Options) -> list[tuple[n
             raise ValueError(f"{paths[0]}: int_mm requires both dimensions aligned to 8")
         targets.append((layer, _adapters(layer, by_base.get(id(layer), []), paths[0])))
     if not targets:
-        raise ValueError("No frozen MOSS main-block projections found")
+        raise ValueError("No frozen main-block projections found")
     return targets
 
 
@@ -92,22 +93,26 @@ def _install(layer: nn.Linear, adapters: list[nn.Module], opt: Options,
 
 
 @torch.no_grad()
-def apply_composable_int8_to_moss(
+def apply_composable_int8_to_model(
     model: nn.Module, network: nn.Module, *, backend: str = "triton_rowwise",
     wt_mode: str = "prepacked", stochastic_dy: bool = False, group_size: int = 128,
     hadamard_group: int = 0, fuse_producers: bool = False, tuner_cache_dir: str | None = None,
     pack_device: str | torch.device = "cuda:0", fuse_lora: bool = False, sr_mode: str = "fast_hash",
 ) -> ComposableSummary:
-    """Pack each frozen Linear once. Optionally fuse plain rank <=64 LoRA on triton_rowwise."""
+    """Pack resident main-block Linears, including Anima. Producer fusion is MOSS-only.
+
+    With wt_mode="scratch", dX reuses one lazy INT8 transpose per device and stream.
+    Plain rank <=64 LoRA fusion is optional on triton_rowwise.
+    """
     _sr_code(stochastic_dy, sr_mode)
-    if backend not in BACKENDS or wt_mode not in ("none", "prepacked"):
+    if backend not in BACKENDS or wt_mode not in ("none", "prepacked", "scratch"):
         raise ValueError(f"Unsupported backend or wt_mode: {backend!r}, {wt_mode!r}")
     if group_size not in GROUPS or hadamard_group not in (0, 32, 64):
         raise ValueError("invalid group_size or hadamard_group")
     if hadamard_group and backend not in ("triton_rowwise", "int_mm"):
         raise ValueError("Hadamard rotation requires triton_rowwise or int_mm")
     if getattr(model, "blocks_to_swap", 0):
-        raise ValueError("Composable INT8 requires resident MOSS blocks")
+        raise ValueError("Composable INT8 requires resident blocks")
     for root in (model, network):
         raise_if_compiled(root, context="Composable INT8")
     device = torch.device(pack_device)
@@ -136,5 +141,9 @@ def apply_composable_int8_to_moss(
         from ._producers import bind_producers
         fused, skipped, reasons = bind_producers(blocks, opt)
     weights, transposes, scales = map(sum, zip(*sizes))
+    scratch = max(size[0] for size in sizes) if wt_mode == "scratch" else 0
     return ComposableSummary(len(sizes), weights, transposes, scales, ms, backend, wt_mode,
-                             fused, skipped, reasons)
+                             fused, skipped, reasons, scratch)
+
+
+apply_composable_int8_to_moss = apply_composable_int8_to_model

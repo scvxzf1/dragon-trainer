@@ -21,6 +21,29 @@ Config = tuple[int, ...]
 _WINNERS: dict[tuple, Config] = {}
 
 
+def bucket_m(m: int) -> int:
+    """Cache granularity only. Never round the launch grid or tensor dimensions."""
+    if m <= 1024:
+        return max(64, triton.next_power_of_2(m))
+    return ((m + 511) // 512) * 512
+
+
+def tuning_shape(m: int, h: int = 0) -> tuple[int, int | None]:
+    """Share rowwise tiles across rotations, keeping exact signatures opt-in."""
+    if os.environ.get("SM86_COMP_TUNE_EXACT") == "1":
+        return m, h
+    return bucket_m(m), None
+
+
+def _fits_sm86(key: tuple, cfg: Config) -> bool:
+    """Lower bound for the staged INT8 operands, before compiler layout overhead."""
+    bm, bn, bk = cfg[:3]
+    stages = cfg[3] if key[0] == "tilelang" else cfg[4]
+    if key[:2] == ("triton_groupwise", "dx"):
+        bk = 64  # _group_dx uses a fixed reduction tile regardless of group size.
+    return (bm + bn) * bk * stages <= 100 * 1024
+
+
 @lru_cache
 def _hardware(device: torch.device) -> tuple[str, int, int]:
     props = torch.cuda.get_device_properties(device)
@@ -60,14 +83,23 @@ def tune(x: Tensor, key: tuple, candidates: Sequence[Config], launch: Callable[[
          cache_dir: str | None) -> None:
     """Time into a caller-owned output. Always replay the winner on the current stream."""
     root = cache_dir or os.environ.get("SM86_COMP_CACHE_DIR", _DEFAULT)
-    signature = (2, _hardware(x.device), triton.__version__, torch.__version__, str(x.dtype), "bf16", *key)
+    hardware = _hardware(x.device)
+    signature = (2, hardware, triton.__version__, torch.__version__, str(x.dtype), "bf16", *key)
     locator = (root, signature)
-    if locator in _WINNERS:
-        launch(_WINNERS[locator])
-        return
+    winner = _WINNERS.get(locator)
+    if winner is not None:
+        try:
+            launch(winner)
+            return
+        except triton.OutOfResources as exc:
+            # A different epilogue can exhaust resources even with the same K loop.
+            _WINNERS.pop(locator, None)
+            _LOG.warning("INT8 shared tile failed, retuning %s: %s", winner, exc)
+    if hardware[1] == 86:
+        candidates = [cfg for cfg in candidates if _fits_sm86(key, cfg)]
     digest = hashlib.sha256(json.dumps(signature).encode()).hexdigest()[:24]
     path = Path(root) / f"composable-{digest}.json"
-    cached = _read(path)
+    cached = _read(path) if winner is None else ()
     if cached in candidates:
         try:
             launch(cached)

@@ -11,11 +11,12 @@ import torch
 import triton.language as tl
 from torch import nn
 
-from library.quantization.composable_int8 import BACKENDS, apply_composable_int8_to_moss
+from library.quantization.composable_int8 import BACKENDS, apply_composable_int8_to_model, apply_composable_int8_to_moss
 from library.quantization.composable_int8 import _reference as ref
-from library.quantization.composable_int8 import quant, tilelang_gemm
+from library.quantization.composable_int8 import _tuning, quant, tilelang_gemm, triton_gemm
 from library.quantization.composable_int8._linear import Options
 from library.quantization.composable_int8._producers import _consume, norm, situ
+from library.quantization.composable_int8._transpose import TransposeScratch, _transpose_kernel, transpose_int8
 from library.quantization.composable_int8.quant import (
     fused_rmsnorm_quant_rows,
     fused_swiglu_quant_rows,
@@ -94,6 +95,62 @@ def test_sylvester_rotation_is_orthogonal_and_self_inverse(group, rng):
     torch.testing.assert_close(ref.hadamard(rotated, group), x)
     torch.testing.assert_close(rotated @ ref.hadamard(w, group).T, x @ w.T, atol=1e-5, rtol=1e-5)
     torch.testing.assert_close(quant_rows(x, hadamard_group=group), quant_rows(rotated))
+
+
+def _fwht_on_host(X, Y, Old, H: tl.constexpr):
+    idx = tl.arange(0, 4)[:, None] * 128 + tl.arange(0, 128)[None, :]
+    x = tl.load(X + idx)
+    tl.store(Y + idx, triton_gemm._fwht_rows.fn(x, 4, 128, H))
+    tl.store(Old + idx, quant._fwht.fn(x, 4 * 128, H))
+
+
+@pytest.mark.parametrize("group", [0, 32, 64])
+def test_fwht_rows_triton_cpu_interpreter(group, rng):
+    from triton.runtime.interpreter import InterpretedFunction
+
+    x = torch.randn(4, 128, generator=rng)
+    x[0].zero_()
+    x[0, 31::32] = torch.tensor([1., -2., 4., -8.])
+    y, old = torch.empty_like(x), torch.empty_like(x)
+    InterpretedFunction(_fwht_on_host)[(1,)](x, y, old, group)
+    assert torch.equal(y, old)
+    # Reference divides by sqrt(H), while both kernels multiply by its reciprocal.
+    expected = ref.hadamard(x, group)
+    assert torch.equal(y[0], expected[0])
+    assert torch.equal(y.bfloat16(), expected.bfloat16())
+    torch.testing.assert_close(y, expected, rtol=torch.finfo(torch.float32).eps if group == 32 else 0, atol=0)
+
+
+@pytest.mark.parametrize("n,k", [(128, 64), (71, 133), (1, 17)])
+def test_transpose_int8_cpu_and_triton_interpreter(n, k, rng):
+    from triton.runtime.interpreter import InterpretedFunction
+
+    w = torch.randint(-128, 128, (n, k), dtype=torch.int8, generator=rng)
+    expected = w.t().contiguous()
+    actual = transpose_int8(w)
+    assert actual.data_ptr() != w.data_ptr() and torch.equal(actual, expected)
+    out = torch.empty_like(expected)
+    assert transpose_int8(w, out=out) is out and torch.equal(out, expected)
+    out.zero_()
+    InterpretedFunction(_transpose_kernel.fn)[((n + 63) // 64, (k + 63) // 64)](w, out, n, k, 64)
+    assert torch.equal(out, expected)
+    with pytest.raises(ValueError, match="separate"):
+        transpose_int8(w, out=w.view(k, n))
+
+
+def test_transpose_scratch_reuse_and_exclusive_checkout(rng):
+    pool = TransposeScratch()
+    w = torch.randint(-128, 128, (71, 133), dtype=torch.int8, generator=rng)
+    with pool.transpose(w[:1]) as first:
+        assert torch.equal(first, w[:1].T)
+    with pool.transpose(w) as wt:
+        assert torch.equal(wt, w.T)
+        ptr = wt.data_ptr()
+    with pool.transpose(w[:32]) as small:
+        assert small.data_ptr() == ptr and torch.equal(small, w[:32].T)
+        with pool.transpose(-w) as other:
+            assert other.data_ptr() != ptr and torch.equal(other, (-w).T)
+        assert torch.equal(small, w[:32].T)
 
 
 @pytest.mark.parametrize("pow2", [True, False])
@@ -216,8 +273,37 @@ def test_all_252_loras_and_scope():
         apply_composable_int8_to_moss(model, network, pack_device="cpu")
 
 
+def test_anima_28_blocks_without_moss_producers(rng):
+    from library.anima.models import Anima
+    from networks.attention_dispatch import AttentionParams
+
+    model = Anima(
+        max_img_h=4, max_img_w=4, max_frames=1, in_channels=4, out_channels=4,
+        patch_spatial=2, patch_temporal=1, concat_padding_mask=False, model_channels=32,
+        num_heads=2, crossattn_emb_channels=64, adaln_lora_dim=32, use_llm_adapter=False,
+    ).requires_grad_(False)
+    block = model.blocks[0]
+    adapters = [_attach(layer) for layer in (block.self_attn.qkv_proj, block.cross_attn.kv_proj, block.mlp.layer2)]
+    report = apply_composable_int8_to_model(
+        model, SimpleNamespace(unet_loras=adapters), pack_device="cpu", wt_mode="scratch",
+        fuse_producers=False, fuse_lora=True, hadamard_group=32,
+    )
+    assert apply_composable_int8_to_model is apply_composable_int8_to_moss
+    assert report.layer_count == 28 * 7 and report.scratch_bytes == 32 * 128
+    assert report.wt_bytes == report.producers_fused == report.producers_skipped == 0
+    assert not block.adaln_up_mlp.weight.is_meta and not model.final_layer.linear.weight.is_meta
+    x = torch.randn(1, 1, 3, 1, 32, generator=rng, requires_grad=True)
+    text = torch.randn(1, 5, 64, generator=rng, requires_grad=True)
+    emb = torch.randn(1, 1, 32, generator=rng)
+    modulation = torch.randn(1, 1, 96, generator=rng)
+    y = block(x, emb, text, AttentionParams("torch"), None, modulation)
+    y.sum().backward()
+    assert y.shape == x.shape and torch.isfinite(x.grad).all() and torch.isfinite(text.grad).all()
+    assert all(a.lora_up.weight.grad is not None for a in adapters)
+
+
 @pytest.mark.parametrize("backend", BACKENDS)
-@pytest.mark.parametrize("mode", ["none", "prepacked"])
+@pytest.mark.parametrize("mode", ["none", "prepacked", "scratch"])
 def test_backend_dispatch_lora_and_dx(backend, mode, rng):
     layer = nn.Linear(128, 64, bias=True)
     model = _model([layer])
@@ -228,8 +314,11 @@ def test_backend_dispatch_lora_and_dx(backend, mode, rng):
                                            wt_mode=mode, group_size=64, pack_device="cpu")
     assert (report.backend, report.wt_mode) == (backend, mode)
     assert report.wt_bytes == (orig.numel() if mode == "prepacked" else 0)
+    assert report.scratch_bytes == (orig.numel() if mode == "scratch" else 0)
     if mode == "prepacked":
         assert layer._ci8_wt.is_contiguous() and torch.equal(layer._ci8_wt, layer._ci8_w.T)
+    else:
+        assert layer._ci8_wt is None
     x = torch.randn(2, 7, 128, generator=rng, requires_grad=True)
     dy = torch.randn(2, 7, 64, generator=rng)
     y = layer(x)
@@ -247,7 +336,8 @@ def test_backend_dispatch_lora_and_dx(backend, mode, rng):
 
 
 @pytest.mark.parametrize("rank,mode,rotation", [(1, "none", 0), (7, "prepacked", 32),
-                                                (37, "none", 64), (64, "prepacked", 0)])
+                                                (37, "none", 64), (64, "prepacked", 0),
+                                                (7, "scratch", 32), (37, "scratch", 64)])
 def test_fused_lora_matches_eager_lora_and_base(rank, mode, rotation, rng):
     layer = nn.Linear(64, 45)
     model = _model([layer])
@@ -366,6 +456,25 @@ def test_candidate_coverage_and_cpu_probe():
     q, s = quant_rows(torch.ones(32, 64))
     result = cublaslt_probe_and_bench(q, q, s, s)
     assert not result["supported"] and "requires CUDA" in result["reason"]
+
+
+def test_tuner_buckets_and_exact_override(monkeypatch):
+    monkeypatch.delenv("SM86_COMP_TUNE_EXACT", raising=False)
+    assert list(map(_tuning.bucket_m, (0, 1, 64, 65, 513, 1024, 1025, 4608, 4609))) == [
+        64, 64, 64, 128, 1024, 1024, 1536, 4608, 5120,
+    ]
+    shapes = [(4200, 0), (4539, 32), (4547, 64), (4600, 32)]
+    assert len({_tuning.tuning_shape(*s) for s in shapes}) == 1
+    monkeypatch.setenv("SM86_COMP_TUNE_EXACT", "1")
+    assert [_tuning.tuning_shape(*s) for s in shapes] == shapes
+
+
+def test_sm86_candidate_filter_respects_backend_layout():
+    key = ("triton_rowwise", "dx")
+    assert _tuning._fits_sm86(key, (128, 192, 64, 8, 5, 4, 0))
+    assert not _tuning._fits_sm86(key, (128, 256, 64, 8, 5, 4, 0))
+    assert _tuning._fits_sm86(("triton_groupwise", "dx"), (128, 128, 128, 8, 4, 4))
+    assert all(_tuning._fits_sm86(("tilelang",), cfg) for cfg in tilelang_gemm._candidates(False))
 
 
 def test_retained_cache_lifetime_and_producer_sharing_on_replay(monkeypatch, rng):

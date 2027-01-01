@@ -37,7 +37,15 @@
 
 **cuBLASLt 13.01.01 探测**：三形状 `int32_supported=True`（`qkvo_fwd 0.4434 ms`、`upgate_fwd 2.1668 ms`、`down_fwd 1.0342 ms`），但所有缩放 BF16 epilogue 组合均返回 `cublasStatus=15`（不支持），且裸 INT32 `upgate_fwd` 仍慢于融合 Triton BF16（`2.0966 ms`）。
 
-**TileLang 0.1.16 注记**：本机默认无 `CUDA_HOME` 且系统 GCC 为 16（不支持 CUDA 12.8 nvcc）；指定 `CUDA_HOME=/opt/conda-envs/cuda128` + `x86_64-conda-linux-gnu-g++` 后可正常编译（已编出 19 个候选），因逐 tile 编译耗时较长且 Triton 3.7 已达 215–220 TOPS，未完成全量 TileLang 扫参，列为待补项。
+**TileLang 0.1.16 精简 3-tile 实测**（`CUDA_HOME=/opt/conda-envs/cuda128` + `x86_64-conda-linux-gnu-g++`，测试 `(128,128,64,3,256)` / `(128,128,64,4,256)` / `(128,128,128,2,256)` 与 K32 `(128,128,32,3/4,256)`）：
+
+| 形状 | `triton_rowwise` (3.7.0) | `tilelang_rowwise` (0.1.16) | 差距 | `dragon_k32_cuda` | `tilelang_k32` (0.1.16) | 差距 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `qkvo_fwd` | **0.3990 ms** (214.7 TOPS) | 0.4840 ms (177.0) | **+21.3%** | **0.4626 ms** (185.2) | 1.2947 ms (66.2, CV 14.9%) | **2.80×** |
+| `upgate_fwd` | **2.0966 ms** (217.9 TOPS) | 2.8712 ms (159.1) | **+36.9%** | **2.5932 ms** | `float32x32/16` 编译失败 | — |
+| `down_fwd` | **1.0402 ms** (219.6 TOPS) | 1.1856 ms (192.7) | **+14.0%** | **1.2972 ms** (176.1) | 3.0658 ms (74.5, CV 17.3%) | **2.36×** |
+
+结论：等算法 K32 语义下，手写 CUDA 依然显著领先编译器（TileLang K32 慢 2.36×–2.80×）；实际训练切换到 Triton 3.7 逐行 + H32 + `fast_hash` SR + 融合 LoRA epilogue 后全面胜出。（`upgate_dx` 因 TileLang ABI 约束校验 `shape[0]` 报错未测得；`tl.disable_warp_specialized=True` 为当前 0.1.16 模板。）
 
 ---
 
@@ -101,10 +109,56 @@
 
 ---
 
-## 5. 待补项与客观边界
+## 5. 第 3 轮调优（W3：`wt_mode="scratch"` + 2D `_fwht_rows` + 分桶调优）
 
-1. 尚未在 **Anima / Krea-2 / Z-Image / Qwen Image 2.1** 上验证 `composable_int8`（本轮仅完成 MOSS-Image 42L）。
-2. 尚未测试 **1000+ 步长训出图视觉质量** 与极端离群值样本压测（但 `triton_rowwise_h32` 的 200 步误差已比 `k32_cuda` 低约 4×，强烈建议后续默认开启 `Hadamard-32`）。
-3. **TileLang 0.1.16** 已打通编译（conda CUDA 12.8 + GCC ≤14），但尚未跑完精简扫参；若后续需跨厂商评估可单独补测。
-4. **`triton_rowwise_rtn` 存在一次 `max |Δloss|=0.01563`**，开启 `fast_hash` SR 仅多 ~8 ms 即压到 `0.00597`（优于 K32 的 `0.00645`），开启 `H32 + SR` 压到 **`0.00390`**，因此生产候选推荐 **`triton_rowwise` + `fuse_producers` + `fuse_lora` + `hadamard_group=32` + `sr_mode="fast_hash"`**（显存紧张选 `wt_mode="none"`，充裕选 `wt_mode="prepacked"`）。
-5. 未合入 `dev`、未改动现有 Jetfire CUDA 生产路径与那 4 个既有未提交文件；所有产物均隔离在 `.worktrees/sm86-composable-int8` 与 `/mnt/nvme512-nv2/sm86_composable_int8_20270101/`。
+基于 W2 1-step profiler 发现的三项明确瓶颈（`wt=none` 跨步读 `W` `+41.5 ms`、1D `_fwht` `+13.8 ms`、`m`/`h` 精确 key 导致冷启动 `237.8 s`），W3 落地三项纯 Python/Triton 升级（`57 passed`）：
+- **`wt_mode="scratch"`**：64×64 Triton 分块转置核，按设备/流复用单个 **48 MiB** 工作区（vs `prepacked` 4,536 MiB，省 **99%** `W_T` 显存），共用 `prepacked` autotune 结果。
+- **2D `_fwht_rows`**：保留行维度做蝶形变换，消除 1D flatten reshape 开销。
+- **`_tuning.py` 分桶 + 跨 `H` 复用**：`m <= 1024 -> pow2`、`m > 1024 -> 512 对齐`，rowwise 忽略 `H`（保留 `SM86_COMP_TUNE_EXACT=1` 回退）。
+
+### MOSS 42L 同会话 W3 实测（`fuse_producers=True, fuse_lora=True`）
+
+| 臂 | `W_T` / scratch | 中位步时 | CV | `total_gpu` (1-step) | allocated / reserved | vs `k32_cuda` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `w3_ref_k32_retain_flash` | — | **1546.37 ms** | 0.29% | 1533.7 ms | 8.264 / 9.625 GiB | 基准 |
+| **`w3_tri_scratch_retain_flash_h32sr`** | **48 MiB** | **1397.33 ms** | 1.54% | **1385.3 ms** | **8.319 / 9.555 GiB** | **-149.0 ms (-9.6%)，`res` 更低** |
+| **`w3_tri_scratch_retain_flash_h0`** | **48 MiB** | **1397.49 ms** | 0.61% | — | **8.319 / 9.555 GiB** | **-148.9 ms (-9.6%)** |
+| `w3_tri_wt_retain_flash_h32sr` | 4,536 MiB | **1394.27 ms** | 0.25% | **1364.8 ms** | 12.702 / 14.148 GiB | -152.1 ms (-9.8%) |
+| `w3_tri_none_retain_flash_h32sr` | 0 | 1434.77 ms | 5.66% | 1423.3 ms | 8.273 / 9.555 GiB | -111.6 ms (-7.2%) |
+| **`w3_tri_scratch_block_flash_h32sr`** | **48 MiB** | **1498.58 ms** | 0.22% | — | **7.238 / 8.074 GiB** | **-213.6 ms (-12.5%) vs `k32_block_flash`** |
+| `w3_tri_scratch_block_flash_h0` | 48 MiB | 1500.41 ms | 0.57% | — | 7.238 / 8.074 GiB | -211.8 ms (-12.4%) |
+
+- **`_transpose_kernel` 实测仅 `17.57 ms` (1.3%, 249 次)**，用 48 MiB 换回 4.38 GiB 持久显存，**`wt_mode="scratch"` 成为最优默认候选**。
+- **2D `_fwht_rows`** 几乎彻底抹平了 H32+SR 的额外耗时（`1397.33 vs 1397.49 ms`、`1498.58 vs 1500.41 ms`）。
+- 首次填充 `4608` 桶缓存需一次性编译（`384.6 s`），此后全部 5 臂（含不同 `H` / `wt_mode` / `ckpt`）首步均 `~1.8 s` 秒启。
+
+---
+
+## 6. 跨模型族验证：Anima 28L（196 LoRA, Rank 32/32, `flash`）
+
+使用新增通用入口 `apply_composable_int8_to_model(..., fuse_producers=False, fuse_lora=True)` 命中全部 196 个 Linear（`scratch` 仅 **16 MiB**）。因测试期间主机另有后台 Blender 渲染（162% CPU）与 headless Chrome（879% CPU）干扰壁钟（CV 3%–12%），下表以 **`torch.profiler` 纯 GPU 时间 `total_gpu`** 为主裁定，并附壁钟参考：
+
+| 臂 | `producers_fused` | `total_gpu` | INT8 GEMM 本体 | `CUDAFunctor_add` | `bfloat16_copy` + `direct_copy` | 壁钟中位数 (min) | allocated / reserved |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `bf16` | 0 | **1121.3 ms** | — | 90.6 ms | 53.9 ms | 1142.1 (1138.6) ms | 5.557 / 5.883 GiB |
+| `k32_cuda` | **112** | **836.7 ms** | `153.6+66.4=` **220.0 ms** | 49.4 ms | `21.9+12.6=` **34.5 ms** | 1001.1 (918.1) ms | 3.852 / 4.105 GiB |
+| `wt_h32sr` | 0 | **869.9 ms** | **`183.6 ms` (-36.4 ms)** | **30.2 ms** | `41.3+32.0=` **73.3 ms** | 994.5 (949.9) ms | 5.477 / 5.867 GiB |
+| `scratch_h32sr` | 0 | **877.6 ms** | **`184.4 ms` (-35.6 ms)** | **30.2 ms** | `41.3+32.0=` **73.3 ms** | 1170.3 (974.1) ms | 3.869 / 4.160 GiB |
+| `none_h32sr` | 0 | **886.6 ms** | `200.7 ms` (-19.3 ms) | **30.2 ms** | `41.3+32.0=` **73.2 ms** | 971.7 (947.9) ms | 3.854 / 4.160 GiB |
+
+关键发现：
+1. **跨族复现**：在 Anima 28L 上，纯 Triton `_row_kernel` 同样以 **`183.6–184.4 ms` vs `220.0 ms`（-16.2%～-16.5%）** 碾压手写 SM86 K32 CUDA，`CUDAFunctor_add` 也净赢 **`-19.2 ms`**。
+2. **明确短板**：Anima 暂缺 `112` 个 producer 融合（56 个 `norm_mod_q` + 56 个 `gelu_q`），多出 `bfloat16_copy + direct_copy` **`+38.8 ms`** 与独立量化/LayerNorm **`+36.4 ms`**，导致整网 `total_gpu` 暂落后 `k32_cuda` **`+40.9 ms`**（仍快于 `bf16` **`-21.7%`**）。接入 Anima producer 融合后预计可降至 `~800 ms` 区间。
+
+---
+
+## 7. 推荐候选与待补项
+
+- **SM86 最优默认候选（MOSS 42L）**：`backend="triton_rowwise"`, `wt_mode="scratch"`, `fuse_producers=True`, `fuse_lora=True`, `hadamard_group=32`, `stochastic_dy=True`, `sr_mode="fast_hash"`（`retain_attention` `1397.3 ms / 8.32 GiB`；`block` `1498.6 ms / 7.24 GiB`）。
+- **待补项**：
+  1. 为 **Anima 28L** 接入 112 个 Triton producer 融合（预计再砍 ~70 ms，使 Anima 同步反超 `k32_cuda`）；
+  2. 扩展验证到 **Krea-2 / Z-Image / Qwen Image 2.1**；
+  3. **1000+ 步出图视觉质量** 与极端离群值压测；
+  4. **SM75 / 海光 gfx936** 跨架构复用度验证（按原定阶段二/三推进）；
+  5. TileLang 0.1.16 的 `upgate_dx` ABI 修正与 warp-specialized 配置（低优先级）。
+- 未合入 `dev`、未改动现有 Jetfire CUDA 生产路径与那 4 个既有未提交文件；所有产物均隔离在 `.worktrees/sm86-composable-int8` 与 `/mnt/nvme512-nv2/sm86_composable_int8_20270101/`。

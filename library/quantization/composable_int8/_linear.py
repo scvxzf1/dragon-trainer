@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from types import MethodType
 from typing import Callable
 
@@ -11,6 +11,7 @@ from torch import Tensor, nn
 from torch.autograd.function import once_differentiable
 
 from . import _reference as ref
+from ._transpose import TransposeScratch
 from .quant import Packed, quant_block32, quant_groupwise, quant_rows
 
 BACKENDS = ("int_mm", "triton_rowwise", "triton_groupwise", "tilelang_rowwise", "tilelang_k32")
@@ -28,6 +29,7 @@ class Options:
     cache: str | None
     fuse_lora: bool = False
     sr_mode: str = "fast_hash"
+    scratch: TransposeScratch = field(default_factory=TransposeScratch, init=False, compare=False, repr=False)
 
     @property
     def group(self) -> int:
@@ -66,30 +68,43 @@ def _forward(q: Tensor, sx: Tensor, w: Tensor, sw: Tensor, bias: Tensor | None, 
 
 def _backward(dy: Tensor, w: Tensor, sw: Tensor, opt: Options,
               lora: tuple[Tensor, Tensor] | None = None) -> Tensor:
-    sr, mode, h = opt.stochastic_dy, opt.wt_mode, opt.hadamard_group
+    sr = opt.stochastic_dy
     low = -(2**31) if opt.sr_mode == "fast_hash" else 0
     seed = int(torch.randint(low, 2**31, (), device="cpu")) if sr else 0
-    cpu = dy.device.type == "cpu"
-    original = w.t() if mode == "prepacked" else w
     if opt.group:
-        if cpu:
-            return ref.grouped_dx(dy, original, sw, opt.group, sr, seed, opt.sr_mode)
+        # Groupwise dX quantizes dY on chip.
+        q, s = dy, None
+    elif opt.square:
+        q, s = quant_block32(dy, stochastic=sr, seed=seed, sr_mode=opt.sr_mode)
+    else:
+        # sw indexes the contraction axis. Multiplying the GEMM output by sw is incorrect.
+        q, s = quant_rows(dy, col_scale=sw, stochastic=sr, seed=seed, sr_mode=opt.sr_mode)
+    if opt.wt_mode == "scratch":
+        # Only the codes change layout. All backends (and their tuners) see W_T.
+        with opt.scratch.transpose(w) as wt:
+            return _dgrad(q, wt, s, sw, opt, "prepacked", seed, lora)
+    return _dgrad(q, w, s, sw, opt, opt.wt_mode, seed, lora)
+
+
+def _dgrad(q: Tensor, w: Tensor, s: Tensor | None, sw: Tensor, opt: Options,
+           mode: str, seed: int, lora: tuple[Tensor, Tensor] | None) -> Tensor:
+    sr, h = opt.stochastic_dy, opt.hadamard_group
+    if q.device.type == "cpu":
+        original = w.t() if mode == "prepacked" else w
+        if opt.group:
+            return ref.grouped_dx(q, original, sw, opt.group, sr, seed, opt.sr_mode)
+        if opt.square:
+            return ref.dequantize(q, s, True) @ ref.dequantize(original, sw, True)
+        dx = ref.hadamard((q.float() @ original.float()) * s[:, None], h)
+        return dx if lora is None else dx + lora[0].float() @ lora[1].float()
+    if opt.group:
         from .triton_gemm import triton_groupwise_dgrad
-        return triton_groupwise_dgrad(dy.contiguous(), w, sw, group_size=opt.group, wt_mode=mode,
+        return triton_groupwise_dgrad(q.contiguous(), w, sw, group_size=opt.group, wt_mode=mode,
                                        stochastic=sr, seed=seed, quantize_dy=True, tuner_cache_dir=opt.cache,
                                        sr_mode=opt.sr_mode)
     if opt.square:
-        q, s = quant_block32(dy, stochastic=sr, seed=seed, sr_mode=opt.sr_mode)
-        if cpu:
-            return ref.dequantize(q, s, True) @ ref.dequantize(original, sw, True)
         from .tilelang_gemm import tilelang_k32_dgrad
         return tilelang_k32_dgrad(q, w, s, sw, wt_mode=mode, tuner_cache_dir=opt.cache)
-
-    # sw indexes the contraction axis. Multiplying the GEMM output by sw is incorrect.
-    q, s = quant_rows(dy, col_scale=sw, stochastic=sr, seed=seed, sr_mode=opt.sr_mode)
-    if cpu:
-        dx = ref.hadamard((q.float() @ original.float()) * s[:, None], h)
-        return dx if lora is None else dx + lora[0].float() @ lora[1].float()
     if lora is not None:
         from .triton_gemm import triton_rowwise_dgrad_lora
         return triton_rowwise_dgrad_lora(q, w, s, *lora, wt_mode=mode, hadamard_group=h,
