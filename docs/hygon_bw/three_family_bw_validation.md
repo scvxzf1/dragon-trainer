@@ -72,4 +72,20 @@
   3. `z_image` 评估解锁 `flash_varlen`（`diffusers 0.38.0` 缺 `_wrapped_flash_attn_backward`）；
   4. 三族单步 Kineto `Core%` 归因与千步收敛/双种子画质对比；
   5. 若继续运行 `krea2_raw` 全量微调，建议平台将容器内存上限从 `59 GiB` 提至 `≥ 128 GiB`。
-- **本地待用户确认项**：更新本地自动同步器凭据并修复 `/mnt/ssd/hygon_bw_backups/_sync/hygon_bw_sync.py` 排除规则（清理此前误拉回约 `101.7G` `_tmp_outputs/` 重文件）；全部代码与文档暂留 `codex/hygon-dcu-dtk-merge-dev-20261231`，未合并 `dev`、未 `git push`。
+- **本地与主线状态**：核心代码与修复（含 `a36b7324` / `ed4222ac`）已通过 `--no-ff` 合入 `dev` 并推送至 `origin/dev`（`5e896703`）；本地自动同步器凭据（`SSH_USER` + `SSHPASS`）与 `hygon_bw_sync.py` 排除规则均已校验通过。
+
+---
+
+## 5. 五族 5×2（10/10）视觉对比矩阵补齐与 `luke` MOSS 1000 步实测
+
+在完成主线合并后，利用剩余卡时补齐了全部缺失的 LoRA / Full FT 视觉对比格，并完成 `luke.zip`（61 张图、0 重复、64px/`CONSTANT_TOKEN_BUCKETS` 对齐）的 MOSS-Image BW INT8 1000 步加练。
+
+| 运行目录 | 族 / 类型 / 配方 | 训练指标 | 冷启对比出图（`finite=true`） |
+| :--- | :--- | :--- | :--- |
+| `20270101_krea2_lora_eval` | `krea2_raw` LoRA `200 步`（`B2_nogckpt`） | `6m27s`（`recent=1.68 s/step`），`44.7/46.1 GiB`，`avr_loss=0.137`，`92M` | `1024×1024` / 28 步 / `CFG=3.5`：**`MAE=26.184, PSNR=15.99 dB, corr=0.8507`**, `clip_hi=4.054%→3.546%` |
+| `20270101_z_image_ft50_eval` | `z_image` Full FT `50 步`（`muon_adamw lr=2e-6`）<br>*(对照：`lr=1e-5` 在 `step 38–50` `grad_norm` 飙至 `5.19e7`)* | `lr=2e-6` `grad_norm=84.8`（稳定），`loss=1.19` | `1024×1024` / 20 步 / `CFG=4.0`（GPU-TE `111s`）：**`MAE=91.252, PSNR=7.53 dB, corr=0.3729`**, `clip_hi=3.188%` |
+| `20270101_z_image_lora_eval` | `z_image` LoRA `200 步`（`B2` INT8, `attn_mode=torch`） | `9m26s`（`2.83 s/it`），`16.4/31.0 GiB`，`avr_loss=0.489`，`76M` | `1024×1024` / 20 步 / `CFG=4.0`（`115s`）：**`MAE=50.333, PSNR=11.54 dB, corr=0.5568`**, `clip_hi=0.554%` |
+| `20270101_qwen21_lora_eval` | `qwen_image_2_1` LoRA `200 步`（`B2_nogckpt`） | `3m53s`（`recent=1.08 s/step`），`44.9/51.6 GiB`，`avr_loss=0.323`，`81M` | `1024×1024` / 28 步 / `CFG=1.0`：**`MAE=40.049, PSNR=13.85 dB, corr=0.7677`**, `clip_hi=0.479%→0.096%` |
+| **`20270101_luke_moss_bw_1000`** | **`moss_image` INT8 LoRA `1000 步`**（`MODE=speed`, `luke_61`, `lr=5e-5 cosine`, `SAVE_EVERY=500`） | **`12m32s`**（`1.33 it/s`，尾段 **`0.68 s/step`**），`25.0/26.7 GiB`，`avr_loss=0.306`，`fused_r16=252`，`500/1000` 各 `142M` | 官方 `50 步 / CFG=3.0 / shift=5.0` 双提示词 6 图 + 2 张三联拼图：<br>`p1`：`s500 MAE=4.989 (PSNR 20.31, clip 0.469%)` → `s1000 MAE=7.090 (PSNR 18.20, clip 1.225%)`<br>`p2`：`s500 MAE=20.039 (PSNR 13.96, clip 5.988%)` → `s1000 MAE=27.648 (PSNR 12.31, clip 4.906%)` |
+
+**5×2 结论**：至此 `anima`、`moss_image`、`krea2_raw`、`z_image`、`qwen_image_2_1` **全部 10 格（LoRA + Full FT）均具备 Base vs 微调/LoRA 同提示词同种子冷启对比图、`stats.json` 与拼接图，并已全部拉回本地 `/mnt/ssd/hygon_bw_backups/`**。
