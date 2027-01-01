@@ -36,10 +36,46 @@ from library.models.moss_image.math import (
 
 
 def _flash_backend():
-    """Return ``(fwd, bwd)`` from ``flash_attn`` if available."""
+    """Return ``(fwd, bwd)`` from ``flash_attn`` if available.
+
+    Supports both ``flash_attn >= 2.7`` (``_wrapped_flash_attn_*``) and
+    ``flash_attn 2.6.x`` on ROCm/DTK (``_flash_attn_*`` returning 8 values and
+    taking a 2-tuple ``window_size``).
+    """
     from flash_attn import flash_attn_interface as fai
 
-    return fai._wrapped_flash_attn_forward, fai._wrapped_flash_attn_backward
+    if hasattr(fai, "_wrapped_flash_attn_forward") and hasattr(fai, "_wrapped_flash_attn_backward"):
+        return fai._wrapped_flash_attn_forward, fai._wrapped_flash_attn_backward
+
+    raw_fwd = fai._flash_attn_forward
+    raw_bwd = fai._flash_attn_backward
+
+    def _fwd_compat(
+        q, k, v, dropout_p, softmax_scale,
+        causal=False, window_size_left=-1, window_size_right=-1,
+        softcap=0.0, alibi_slopes=None, return_softmax=False,
+    ):
+        out, _q, _k, _v, _out_pad, softmax_lse, s_dmask, rng_state = raw_fwd(
+            q, k, v, dropout_p, softmax_scale,
+            causal, (window_size_left, window_size_right),
+            softcap, alibi_slopes, return_softmax,
+        )
+        return out, softmax_lse, s_dmask, rng_state
+
+    def _bwd_compat(
+        dout, q, k, v, out, softmax_lse, dq, dk, dv,
+        dropout_p, softmax_scale, causal=False,
+        window_size_left=-1, window_size_right=-1,
+        softcap=0.0, alibi_slopes=None, deterministic=False, rng_state=None,
+    ):
+        return raw_bwd(
+            dout, q, k, v, out, softmax_lse, dq, dk, dv,
+            dropout_p, softmax_scale, causal,
+            (window_size_left, window_size_right),
+            softcap, alibi_slopes, deterministic, rng_state=rng_state,
+        )
+
+    return _fwd_compat, _bwd_compat
 
 
 def _qtip_base(module: nn.Module) -> nn.Module | None:

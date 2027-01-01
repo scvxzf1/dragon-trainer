@@ -29,6 +29,48 @@ def test_moss_selective_checkpoint_accepts_retain_attention_and_clears():
     assert all(not b.gradient_checkpointing and not b.retain_attention for b in model.layers)
 
 
+def test_flash_backend_compat_for_fa261(monkeypatch):
+    """FA 2.6.1 exposes _flash_attn_* (8-tuple fwd + tuple window_size) without _wrapped_*."""
+    import sys
+    import types
+
+    calls: dict[str, tuple] = {}
+    out_t = torch.randn(1, 4, 2, 8)
+    lse_t = torch.randn(1, 2, 4)
+    rng_t = torch.zeros(2, dtype=torch.int64)
+
+    def raw_fwd(q, k, v, dropout_p, softmax_scale, causal, window_size, softcap, alibi_slopes, return_softmax):
+        calls["fwd"] = (dropout_p, softmax_scale, causal, window_size, softcap, alibi_slopes, return_softmax)
+        return out_t, q, k, v, out_t, lse_t, None, rng_t
+
+    def raw_bwd(dout, q, k, v, out, softmax_lse, dq, dk, dv, dropout_p, softmax_scale, causal, window_size, softcap, alibi_slopes, deterministic, rng_state=None):
+        calls["bwd"] = (dropout_p, softmax_scale, causal, window_size, softcap, alibi_slopes, deterministic, rng_state)
+        dq.zero_()
+        dk.zero_()
+        dv.zero_()
+        return dq, dk, dv, None
+
+    fake_fai = types.SimpleNamespace(_flash_attn_forward=raw_fwd, _flash_attn_backward=raw_bwd)
+    fake_pkg = types.ModuleType("flash_attn")
+    fake_pkg.flash_attn_interface = fake_fai
+    monkeypatch.setitem(sys.modules, "flash_attn", fake_pkg)
+    monkeypatch.setitem(sys.modules, "flash_attn.flash_attn_interface", fake_fai)
+
+    fwd, bwd = retain._flash_backend()
+    q = torch.randn(1, 4, 2, 8)
+    o, lse, s_dmask, rng = fwd(
+        q, q, q, 0.0, 0.5,
+        causal=False, window_size_left=-1, window_size_right=-1,
+        softcap=0.0, alibi_slopes=None, return_softmax=False,
+    )
+    assert o is out_t and lse is lse_t and s_dmask is None and rng is rng_t
+    assert calls["fwd"] == (0.0, 0.5, False, (-1, -1), 0.0, None, False)
+
+    dq, dk, dv = torch.empty_like(q), torch.empty_like(q), torch.empty_like(q)
+    bwd(o, q, q, q, o, lse, dq, dk, dv, 0.0, 0.5, False, -1, -1, 0.0, None, False, rng_state=rng)
+    assert calls["bwd"] == (0.0, 0.5, False, (-1, -1), 0.0, None, False, rng)
+
+
 @pytest.fixture
 def cpu_attention(monkeypatch):
     """Use real ATen CPU Flash forward, LSE and backward under the retained block."""
