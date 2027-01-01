@@ -60,7 +60,7 @@ def _fwht_rows(y, BM: tl.constexpr, BN: tl.constexpr, H: tl.constexpr):
 def _store(Y, y, B, r, c, M, N: tl.constexpr):
     if B is not None:
         y += tl.load(B + c, c < N, 0).to(tl.float32)[None, :]
-    tl.store(Y + r[:, None] * N + c[None, :], y.to(tl.bfloat16), (r[:, None] < M) & (c[None, :] < N))
+    tl.store(Y + r[:, None] * N + c[None, :], y.to(Y.dtype.element_ty), (r[:, None] < M) & (c[None, :] < N))
 
 
 @triton.jit
@@ -86,13 +86,13 @@ def _row_tile(pid, A, W, SX, SW, B, Y, M, N: tl.constexpr, K: tl.constexpr, STRI
     if HAS_LORA:
         rr = tl.arange(0, BLOCK_R)
         h = tl.load(LH + r[:, None] * LORA_R + rr[None, :],
-                    (r[:, None] < M) & (rr[None, :] < LORA_R), 0).to(tl.bfloat16)
+                    (r[:, None] < M) & (rr[None, :] < LORA_R), 0).to(Y.dtype.element_ty)
         if SW is None:
             # dX uses down[R, N] directly, independently of the base W layout.
             addr = rr[:, None] * N + c[None, :]
         else:
             addr = c[None, :] * LORA_R + rr[:, None]
-        u = tl.load(LU + addr, (rr[:, None] < LORA_R) & (c[None, :] < N), 0).to(tl.bfloat16)
+        u = tl.load(LU + addr, (rr[:, None] < LORA_R) & (c[None, :] < N), 0).to(Y.dtype.element_ty)
         if scale is None:
             y = tl.dot(h, u, y, out_dtype=tl.float32)
         else:
@@ -116,22 +116,26 @@ def _row_kernel(A, W, SX, SW, B, Y, M, N: tl.constexpr, K: tl.constexpr, STRIDED
 
 
 def _row(x: Tensor, w: Tensor, sx: Tensor, sw: Tensor | None, bias: Tensor | None,
-         mode: str, h: int, cache_dir: str | None, lora: tuple[Tensor, Tensor, float] | None = None) -> Tensor:
+         mode: str, h: int, cache_dir: str | None, lora: tuple[Tensor, Tensor, float] | None = None,
+         out_dtype: torch.dtype = torch.bfloat16) -> Tensor:
     dx = sw is None
     lh, lu, scale = lora if lora is not None else (None, None, 1.)
     m, n, k = check_inputs(x, w, sx, sw, bias, lh, lu, wt_mode=mode, dgrad=dx)
     check_scales(sx, sw, bias, m, n)
+    if out_dtype not in (torch.bfloat16, torch.float16):
+        raise ValueError("out_dtype must be BF16 or FP16")
     if h not in (0, 32, 64) or n % (h or 1):
         raise ValueError("invalid output rotation")
     rank = 0
     if lora is not None:
-        if any(t.ndim != 2 or t.dtype not in (torch.bfloat16, torch.float32) for t in (lh, lu)):
-            raise ValueError("expected BF16 or FP32 LoRA matrices")
+        if any(t.ndim != 2 or t.dtype not in (torch.bfloat16, torch.float16, torch.float32) for t in (lh, lu)):
+            raise ValueError("expected BF16, FP16 or FP32 LoRA matrices")
         rank = lh.size(1)
         if lh.size(0) != m or not 1 <= rank <= 64 or lu.shape != ((rank, n) if dx else (n, rank)):
             raise ValueError("invalid LoRA rank or matrix dimensions")
     block_r = max(16, triton.next_power_of_2(rank)) if rank else 0
-    out = torch.empty((m, n), device=x.device, dtype=torch.bfloat16)
+    out = torch.empty((m, n), device=x.device, dtype=out_dtype)
+    dtype_tag = "bf16" if out_dtype == torch.bfloat16 else "fp16"
     if m:
         def launch(cfg: Config) -> None:
             bm, bn, bk, warps, stages, gm, persistent = cfg
@@ -146,32 +150,37 @@ def _row(x: Tensor, w: Tensor, sx: Tensor, sw: Tensor | None, bias: Tensor | Non
         key = ("triton_rowwise", "dx" if dx else "fwd", tune_m, n, k, mode, tune_h, str(sx.dtype),
                str(bias.dtype) if bias is not None else None)
         with torch.cuda.device(x.device):
-            tune(x, key, rowwise_tuner_candidates(), launch, cache_dir)
+            tune(x, key, rowwise_tuner_candidates(), launch, cache_dir, out_dtype=dtype_tag)
     return out
 
 
 def triton_rowwise_fwd(xq: Tensor, w: Tensor, sx: Tensor, sw: Tensor, bias: Tensor | None = None,
-                       *, tuner_cache_dir: str | None = None) -> Tensor:
-    return _row(xq, w, sx, sw, bias, "none", 0, tuner_cache_dir)
+                       *, tuner_cache_dir: str | None = None,
+                       out_dtype: torch.dtype = torch.bfloat16) -> Tensor:
+    return _row(xq, w, sx, sw, bias, "none", 0, tuner_cache_dir, out_dtype=out_dtype)
 
 
 def triton_rowwise_dgrad(dyq: Tensor, w: Tensor, sdy: Tensor, *, wt_mode: str = "none",
-                         hadamard_group: int = 0, tuner_cache_dir: str | None = None) -> Tensor:
+                         hadamard_group: int = 0, tuner_cache_dir: str | None = None,
+                         out_dtype: torch.dtype = torch.bfloat16) -> Tensor:
     """Quantize dY with col_scale=sw first. Pass [N,K] W or contiguous [K,N] W_T."""
-    return _row(dyq, w, sdy, None, None, wt_mode, hadamard_group, tuner_cache_dir)
+    return _row(dyq, w, sdy, None, None, wt_mode, hadamard_group, tuner_cache_dir, out_dtype=out_dtype)
 
 
 def triton_rowwise_fwd_lora(xq: Tensor, w: Tensor, sx: Tensor, sw: Tensor, bias: Tensor | None,
-                            h: Tensor, u: Tensor, scale: float, *, tuner_cache_dir: str | None = None) -> Tensor:
+                            h: Tensor, u: Tensor, scale: float, *, tuner_cache_dir: str | None = None,
+                            out_dtype: torch.dtype = torch.bfloat16) -> Tensor:
     """Add scale * H @ up.T in the output registers."""
-    return _row(xq, w, sx, sw, bias, "none", 0, tuner_cache_dir, (h, u, scale))
+    return _row(xq, w, sx, sw, bias, "none", 0, tuner_cache_dir, (h, u, scale), out_dtype=out_dtype)
 
 
 def triton_rowwise_dgrad_lora(dyq: Tensor, w: Tensor, sdy: Tensor, dh: Tensor, d: Tensor,
                               scale: float = 1., *, wt_mode: str = "none", hadamard_group: int = 0,
-                              tuner_cache_dir: str | None = None) -> Tensor:
+                              tuner_cache_dir: str | None = None,
+                              out_dtype: torch.dtype = torch.bfloat16) -> Tensor:
     """Add scale * dH @ down after the optional inverse rotation."""
-    return _row(dyq, w, sdy, None, None, wt_mode, hadamard_group, tuner_cache_dir, (dh, d, scale))
+    return _row(dyq, w, sdy, None, None, wt_mode, hadamard_group, tuner_cache_dir, (dh, d, scale),
+                out_dtype=out_dtype)
 
 
 @triton.jit
@@ -226,14 +235,18 @@ def _group_tiles(g: int, dx: bool, h: int) -> list[Config]:
 
 
 def triton_groupwise_fwd(xq: Tensor, w: Tensor, sx: Tensor, sw: Tensor, bias: Tensor | None = None,
-                         *, group_size: int = 128, tuner_cache_dir: str | None = None) -> Tensor:
+                         *, group_size: int = 128, tuner_cache_dir: str | None = None,
+                         out_dtype: torch.dtype = torch.bfloat16) -> Tensor:
     m, n, k = check_inputs(xq, w, sx, sw, bias, wt_mode="none", dgrad=False)
     g = group_size
+    if out_dtype not in (torch.bfloat16, torch.float16):
+        raise ValueError("out_dtype must be BF16 or FP16")
     if g not in GROUPS or k % g or sx.shape != (m, k // g) or sw.shape != (n, k // g):
         raise ValueError("invalid per-row group scales")
     if bias is not None and bias.shape != (n,):
         raise ValueError("bias must have length N")
-    y = torch.empty((m, n), device=xq.device, dtype=torch.bfloat16)
+    y = torch.empty((m, n), device=xq.device, dtype=out_dtype)
+    dtype_tag = "bf16" if out_dtype == torch.bfloat16 else "fp16"
 
     def launch(cfg: Config) -> None:
         bm, bn, bk, warps, stages, gm = cfg
@@ -244,23 +257,27 @@ def triton_groupwise_fwd(xq: Tensor, w: Tensor, sx: Tensor, sw: Tensor, bias: Te
     if m:
         key = ("triton_groupwise", "fwd", tuning_shape(m)[0], n, k, "none", g, bias is not None)
         with torch.cuda.device(xq.device):
-            tune(xq, key, _group_tiles(g, False, 0), launch, tuner_cache_dir)
+            tune(xq, key, _group_tiles(g, False, 0), launch, tuner_cache_dir, out_dtype=dtype_tag)
     return y
 
 
 def triton_groupwise_dgrad(dy: Tensor, w: Tensor, sw: Tensor, *, group_size: int = 128,
                            wt_mode: str = "none", stochastic: bool = False, seed: int = 0,
                            quantize_dy: bool = False, hadamard_group: int = 0,
-                           tuner_cache_dir: str | None = None, sr_mode: str = "fast_hash") -> Tensor:
+                           tuner_cache_dir: str | None = None, sr_mode: str = "fast_hash",
+                           out_dtype: torch.dtype = torch.bfloat16) -> Tensor:
     """Exact FP32 reduction by default. Training selects on-chip INT8 rounding of dY * sw per 64 lanes."""
     m, n, k = check_inputs(dy, w, sw, wt_mode=wt_mode, dgrad=True, dense=True)
     g, h = group_size, hadamard_group
+    if out_dtype not in (torch.bfloat16, torch.float16):
+        raise ValueError("out_dtype must be BF16 or FP16")
     if g not in GROUPS or n % g or sw.shape != (k, n // g) or h not in (0, 32, 64) or h > g:
         raise ValueError("invalid weight groups or rotation")
     if stochastic and not quantize_dy:
         raise ValueError("stochastic rounding requires quantize_dy=True")
     sr = _sr_code(stochastic, sr_mode)
-    y = torch.empty((m, n), device=dy.device, dtype=torch.bfloat16)
+    y = torch.empty((m, n), device=dy.device, dtype=out_dtype)
+    dtype_tag = "bf16" if out_dtype == torch.bfloat16 else "fp16"
 
     def launch(cfg: Config) -> None:
         bm, bn, _, warps, stages, gm = cfg
@@ -272,5 +289,5 @@ def triton_groupwise_dgrad(dy: Tensor, w: Tensor, sw: Tensor, *, group_size: int
         # Unlike rowwise, H constrains the legal groupwise BN candidates.
         key = ("triton_groupwise", "dx", tuning_shape(m)[0], n, k, wt_mode, g, quantize_dy, stochastic, h)
         with torch.cuda.device(dy.device):
-            tune(dy, key, _group_tiles(g, True, h), launch, tuner_cache_dir)
+            tune(dy, key, _group_tiles(g, True, h), launch, tuner_cache_dir, out_dtype=dtype_tag)
     return y

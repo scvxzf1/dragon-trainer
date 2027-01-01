@@ -36,12 +36,17 @@ def tuning_shape(m: int, h: int = 0) -> tuple[int, int | None]:
 
 
 def _fits_sm86(key: tuple, cfg: Config) -> bool:
+    return _fits_sm(86, key, cfg)
+
+
+def _fits_sm(sm: int, key: tuple, cfg: Config) -> bool:
     """Lower bound for the staged INT8 operands, before compiler layout overhead."""
     bm, bn, bk = cfg[:3]
     stages = cfg[3] if key[0] == "tilelang" else cfg[4]
     if key[:2] == ("triton_groupwise", "dx"):
         bk = 64  # _group_dx uses a fixed reduction tile regardless of group size.
-    return (bm + bn) * bk * stages <= 100 * 1024
+    limit = 64 * 1024 if sm == 75 else 100 * 1024
+    return (bm + bn) * bk * stages <= limit
 
 
 @lru_cache
@@ -80,11 +85,11 @@ def _time(launch: Callable[[], None]) -> float:
 
 
 def tune(x: Tensor, key: tuple, candidates: Sequence[Config], launch: Callable[[Config], None],
-         cache_dir: str | None) -> None:
+         cache_dir: str | None, *, out_dtype: str = "bf16") -> None:
     """Time into a caller-owned output. Always replay the winner on the current stream."""
     root = cache_dir or os.environ.get("SM86_COMP_CACHE_DIR", _DEFAULT)
     hardware = _hardware(x.device)
-    signature = (2, hardware, triton.__version__, torch.__version__, str(x.dtype), "bf16", *key)
+    signature = (2, hardware, triton.__version__, torch.__version__, str(x.dtype), out_dtype, *key)
     locator = (root, signature)
     winner = _WINNERS.get(locator)
     if winner is not None:
@@ -95,8 +100,8 @@ def tune(x: Tensor, key: tuple, candidates: Sequence[Config], launch: Callable[[
             # A different epilogue can exhaust resources even with the same K loop.
             _WINNERS.pop(locator, None)
             _LOG.warning("INT8 shared tile failed, retuning %s: %s", winner, exc)
-    if hardware[1] == 86:
-        candidates = [cfg for cfg in candidates if _fits_sm86(key, cfg)]
+    if hardware[1] in (75, 86):
+        candidates = [cfg for cfg in candidates if _fits_sm(hardware[1], key, cfg)]
     digest = hashlib.sha256(json.dumps(signature).encode()).hexdigest()[:24]
     path = Path(root) / f"composable-{digest}.json"
     cached = _read(path) if winner is None else ()

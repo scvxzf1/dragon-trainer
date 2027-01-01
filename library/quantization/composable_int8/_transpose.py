@@ -37,7 +37,11 @@ def transpose_int8(w_nk: Tensor, *, out: Tensor | None = None) -> Tensor:
     if w_nk.device.type == "cpu":
         return out.copy_(w_nk.t())
     if n and k:
-        bn, bk = (32, 256) if k >= 256 else (64, 64)
+        cc = torch.cuda.get_device_capability(w_nk.device)[0]
+        if k >= 256:
+            bn, bk = (32, 128) if cc < 8 else (32, 256)
+        else:
+            bn, bk = (64, 64)
         with torch.cuda.device(w_nk.device):
             _transpose_kernel[(triton.cdiv(n, bn), triton.cdiv(k, bk))](w_nk, out, n, k, bn, bk, num_warps=4)
     return out

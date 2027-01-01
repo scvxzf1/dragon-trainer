@@ -134,7 +134,7 @@ def test_transpose_int8_cpu_and_triton_interpreter(n, k, rng):
     out = torch.empty_like(expected)
     assert transpose_int8(w, out=out) is out and torch.equal(out, expected)
     out.zero_()
-    InterpretedFunction(_transpose_kernel.fn)[((n + 63) // 64, (k + 63) // 64)](w, out, n, k, 64)
+    InterpretedFunction(_transpose_kernel.fn)[((n + 63) // 64, (k + 63) // 64)](w, out, n, k, 64, 64)
     assert torch.equal(out, expected)
     with pytest.raises(ValueError, match="separate"):
         transpose_int8(w, out=w.view(k, n))
@@ -608,8 +608,9 @@ def test_fused_lora_fallback(skip, rng):
     model = _model([layer])
     adapter = LoRAModule("test", layer, lora_dim=65 if skip == "rank" else 4)
     adapter.apply_to()
-    backend = "int_mm" if skip == "backend" else "triton_rowwise"
+    backend = "triton_groupwise" if skip == "backend" else "triton_rowwise"
     apply_composable_int8_to_moss(model, SimpleNamespace(unet_loras=[adapter]), backend=backend,
+                                  group_size=32 if skip == "backend" else 128,
                                   pack_device="cpu", fuse_lora=True)
     if "dropout" in skip:
         setattr(adapter, skip, .5)
