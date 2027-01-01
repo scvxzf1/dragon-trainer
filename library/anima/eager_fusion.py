@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import torch
 
+from library.anima import bw_fusion
 from library.ops import (
     fused_layernorm_mod,
     fused_qknorm_rope_cos_sin,
@@ -51,6 +52,12 @@ def residual_gate_norm_mod(block, x, gate, branch, norm, scale, shift, *, group,
         or branch.shape != x.shape or branch.dtype != x.dtype
     ):
         return block._gated_residual_add(x, gate, branch), None
+    if not torch.compiler.is_compiling() and bw_fusion.plan_allows(block, "ln"):
+        pair = bw_fusion.try_ln_rows(
+            block, group, x, norm, scale[:, 0], shift[:, 0], branch=branch, gate=gate[:, 0, 0, 0],
+        )
+        if pair is not None:
+            return pair
     x_next, normalized = fused_residual_gate_norm_mod(
         x.contiguous(), branch.contiguous(), gate[:, 0, 0, 0].contiguous(),
         None, scale.contiguous(), shift.contiguous(), eps=norm.eps, is_rms=False,

@@ -1,0 +1,75 @@
+# 海光 BW（`gfx936`）三模型族 LoRA 与全量微调实测总表
+
+状态：P0/P1/P2/P4 四族（`anima` / `z_image` / `qwen_image_2_1` / `krea2_raw`）真卡核心闭环全部通过（见 §3–§4）；未合并 `dev`、未推送。
+
+测试硬件：单卡海光 **BW**（`gfx936` / 80 CU / 64 GiB HBM / DTK 26.04 / `torch 2.9.0+das.opt1.dtk2604` / `flash-attn 2.8.3`（重拉容器内报 `2.6.1`） / `triton 3.3.0` / 宿主机 `503 GiB` RAM，**容器 cgroup v2 硬上限 `59.0 GiB`**）。
+代码基线：`codex/hygon-dcu-dtk-merge-dev-20261231`（含 P1 `734dd54d`、P4 入口 `21018f45`、修复 `3987c470` / `d063651b` / `a36b7324` / `ed4222ac`）。数据集：`kayou_42`（离线缓存置于远端 `/tmp/caches/<family>/cache`）。
+
+相关静态审计与代码：
+- [krea2_bw_static_audit.md](krea2_bw_static_audit.md)、[z_image_bw_static_audit.md](z_image_bw_static_audit.md)、[qwen21_bw_static_audit.md](qwen21_bw_static_audit.md)
+- `library/training/full_ft_core/{__init__,optim,io}.py`、`scripts/{anima,z_image,qwen_image_2_1,krea2}/train_full_ft.py`
+- `scripts/hygon_bw/run_{krea2,z_image,qwen21}_bw_opt.sh`
+
+---
+
+## 1. P0 环境与前置修复
+
+| 模型族 | `/tmp/models/` 落盘 | 离线缓存（`/tmp/caches/`） | 实测解决的关键依赖/缓存问题 |
+| :--- | :--- | :--- | :--- |
+| **`krea2_raw`** | `2` 文件 + VAE 软链（`35.16 GB`） | `42 _anima.npz` + `42 _krea2_te.safetensors` | 删旧 `family=anima` 软链，按 `family=krea2_raw` 重建 latent `cache_identity` |
+| **`z_image`** | `19` 文件（`20.55 GB`） | `42 _z_image.npz` + `42 _z_image_te.safetensors` | `diffusers 0.38.0` 报 `_wrapped_flash_attn_backward` 缺失，P2 先走 HIP 护卫 `attn_mode=torch` |
+| **`qwen_image_2_1`** | `27` 文件（`33.13 GB`） | `42 _qwen_image_2_1.npz` + `42 _qwen_image_2_1_te.safetensors` | 远端 `diffusers 0.38.0` 缺 `AutoencoderKLQwenImage21` → 隔离纯 Python `diffusers 0.41.0.dev0`（`e0118ade`）overlay `/tmp/py_qwen21`（`36M`）；补 `processor→tokenizer` 软链；3 张非 32px 对齐图重缩放至独立目录 |
+
+注：远端 `repo/models/` 中已无 `MOSS-Image` 权重，按 24h 计划跳过 MOSS 补账。
+
+---
+
+## 2. P2 三族 LoRA `B0 / B1 / B2` 真卡实测（`bs=1`、25 步、`seed=936`）
+
+全部使用 `network_dim=16`、`lora_target_preset=attn_mlp`、`mixed_precision=bf16`、`blocks_to_swap=0`、`torch_compile=false`、`DRAGON_BW_INT8_FUSE_LORA=1` / `LORA_BWD=1` / `v4_lds16`。
+
+| 模型族（注意力） | Arm | `recent_s_per_step` | `end s/it` | 峰值 `alloc / res` (GiB) | `avr_loss` | `fused_r16` | 相对 `B0` | 裁决 |
+| :--- | :--- | ---: | ---: | ---: | ---: | :---: | :--- | :---: |
+| **`krea2_raw`** (12.9B, `flash`) | `B0` (`BF16 eager`, `gckpt=1`) | `5.08 s` | `5.76 s/it` | `26.9 / 27.3` | `0.148` | — | `1.00×` | 基线 |
+| **`krea2_raw`** (12.9B, `flash`) | `B1` (`BF16 + Triton`, `gckpt=1`) | `3.74 s` | `4.81 s/it` | `26.8 / 27.2` | `0.148` | — | `1.36×` | `GO` |
+| **`krea2_raw`** (12.9B, `flash`) | **`B2` (`rocblas INT8`, `gckpt=1`)** | **`2.71 s`** | **`3.48 s/it`** | **`16.6 / 17.1`** | **`0.148`** | **`196/196`** | **`1.87×` + `-10.3 GiB`** | **`GO`** |
+| **`krea2_raw`** (12.9B, `flash`) | **`B2_nogckpt` (`gckpt=0`)** | **`1.71 s`** | **`2.69 s/it`** | **`45.8 / 47.1`** | **`0.148`** | **`196/196`** | **`2.97×`** | **`GO`（推荐高吞吐档）** |
+| **`z_image`** (6.15B, `torch`) | `B0` (`BF16 eager`, `gckpt=1`) | `3.66 s` | `4.04 s/it` | `21.6 / 36.2` | `0.451` | — | `1.00×` | 基线 |
+| **`z_image`** (6.15B, `torch`) | `B1` (`BF16 + Triton`, `gckpt=1`) | `3.04 s` | `3.93 s/it` | `21.5 / 36.2` | `0.451` | — | `1.20×` | `GO` |
+| **`z_image`** (6.15B, `torch`) | **`B2` (`rocblas INT8`, `gckpt=1`)** | **`2.89 s`** | **`3.22 s/it`** | **`16.4 / 31.0`** | **`0.455`** | **`210/210`** | **`1.27×` + `-5.2 GiB`** | **`GO`（推荐）** |
+| **`z_image`** (6.15B, `torch`) | `B2_nogckpt` (`gckpt=0`) | OOM | — | `61.89 / 63.98` | — | `210/210` | `torch` SDPA 禁 `nogckpt` | `ARCHIVE` |
+| **`qwen_image_2_1`** (7B, `flash`) | `B0` (`BF16 eager`, `gckpt=1`) | `1.69 s` | `2.26 s/it` | `16.4 / 17.3` | `0.364` | — | `1.00×` | 基线 |
+| **`qwen_image_2_1`** (7B, `flash`) | `B1` (`BF16 + Triton`, `gckpt=1`) | `1.69 s` | `2.33 s/it` | `16.4 / 17.3` | `0.364` | — | `1.00×` | `FREEZE` |
+| **`qwen_image_2_1`** (7B, `flash`) | **`B2` (`rocblas INT8`, `gckpt=1`)** | **`1.49 s`** | **`1.95 s/it`** | **`9.93 / 10.8`** | **`0.36`** | **`224/224`** | **`1.13×` + `-6.5 GiB`** | **`GO`（低显存档）** |
+| **`qwen_image_2_1`** (7B, `flash`) | **`B2_nogckpt` (`gckpt=0`)** | **`1.06 s`** | **`1.83 s/it`** | **`44.9 / 51.6`** | **`0.36`** | **`224/224`** | **`1.59×`** | **`GO`（推荐高吞吐档）** |
+
+**本阶段修复的真实 Bug（`3987c470`）**：`qwen_image_2_1 B2` 首次报 `Flash varlen does not support dtype=torch.float32`，根因是 `library/quantization/_jetfire_hip_ops.py` 在 AMP `autocast` 下将 `fp32` LayerNorm 输出算完后再 `.to(x.dtype)` 转回 `fp32`。新增 `_bw_output_dtype(x)` 对齐 `F.linear` autocast 输出 dtype 后立即解锁 `224/224`。
+
+---
+
+## 3. P4 四族全量微调冒烟、`--resume` 与冷启出图实测
+
+| 模型族 | 配方（`full gckpt`, `grad_accum=2`） | 训练 & `--resume` | 关键校验与冷启 `inference.py`（`stats.json`） | 状态 |
+| :--- | :--- | :--- | :--- | :---: |
+| **`anima`** (2B) | `bf16_adamw_sr`, `lr=5e-6`, `llm_adapter` 冻结 | **`0→5` + `5→10` 通过**（`4.84–5.26 s/step`） | **`llm_adapter_changed=0`**（5 与 10 步均零变动）；`er_sde`/24 步/CFG 4.5：`finite=true`, `clip_hi=0.018%`, **`MAE=67.494, PSNR=10.13 dB, corr=0.3855`** | **全绿 ✅** |
+| **`z_image`** (6.15B) | `muon_adamw`, `lr=1e-5`, `flow_shift=6.0` | **`0→5` + `5→10` 通过** | `changed_count=7`, `zero_delta_names=[]`, `max_abs_delta=0.25`, `header-only` 校验通过；修复 `a36b7324`（TE 默认 GPU）后重测冷启 `inference.py`（`1024×1024`, 20 步, `CFG=4.0`）：**`rc=0`，耗时 `127s`**（修复前 CPU TE 超 `300s`），`finite=true`, `mean=131.45`, `std=63.24`, `clip_hi=0.029%` | **全绿 ✅** |
+| **`qwen_image_2_1`** (7.11B) | `muon_adamw`, `lr=2e-6`, **`cfg_dropout=0.0`**<br>*(对照：`bf16_adamw_sr` OOM `58.50+4.34 GiB`)* | **`0→5`（3m51s）+ `5→10` 通过**<br>(`loss 0.342→0.284 / 0.241→0.354`) | **双 CFG 冷启均通过**：<br>`CFG=1.0`：`finite=true`, `clip_hi=0.007%`, **`MAE=2.34, PSNR=31.57 dB, corr=0.9921`**（原生蒸馏保住）；<br>`CFG=3.0`（对照 `base CFG=1.0`）：`finite=true`, `clip_hi=0.148%`, **`MAE=17.045, PSNR=20.31 dB, corr=0.9229`** | **全绿 ✅** |
+| **`krea2_raw`** (12.82B) | **`muon_adamw` + `--cpu_offload_optimizer --offload_mode state_only` + `--attn_mode auto`（`flash`）+ `full gckpt`**（1024 桶）<br>*(对照：旧 `bf16_adamw_sr + replica` 需 `95.52/119.40 GiB` 打爆 `59.0 GiB` cgroup → `ed4222ac` 预检以 `rc=2` fail-closed 拦住)* | **`0→3` + `--resume 3→5` 全通过**<br>(`loss 0.151→0.140→0.252 / 0.114→0.162`, **`oom 0 / oom_kill 0`**) | 预检 `device_min=47.76 GiB, host_train=25.12 GiB, host_export=49.00 GiB, host_limit=59.00 GiB`；`weight_delta.json`：`changed_count=3`, `max_abs_delta=3.8147e-05`；冷启 `inference.py`（`1024×1024`, 28 步, `CFG=3.5`, `flash`, `timeout 720s`）：`base rc=0 (421s)`、`ft rc=0 (414s)`，`finite=true`, `clip_hi=4.054%→3.998%`, **`MAE=1.842, PSNR=32.42 dB, corr=0.9965`** | **全绿 ✅** |
+
+**本阶段修复的真实 Bug**：
+- **`d063651b`**：`library/training/full_ft_core/io.py` 原先先将 7B–13B 参数 `.cpu()` 再按 `1M` 分块执行 CPU `torch.isfinite().all().item()`，在 12 核容器上引发 7,000 次 OpenMP 屏障耗时 12+ 分钟。改为在 GPU 上做 post-cast `isfinite`（毫秒级）后再拷回 CPU，`qwen_image_2_1` 导出与续训总耗时压至 `3m51s`。
+- **`a36b7324`**：① `scripts/krea2/train_full_ft.py` 改为 `--attn_mode auto`（GPU 默认 `flash`），解决硬编码 `torch` 回落稠密 SDPA 导致的 `56.83+4.40 GiB` OOM；② `library/models/z_image/inference_runner.py` 取消硬编码 `device="cpu"`，默认用推理 `device` 跑 8 GB Qwen3 TE，冷启从超时 `300s` 降至 **`127s`**。
+- **`ed4222ac`**：远端容器 `free -h` 显示宿主机 `503 GiB`，实际 `/sys/fs/cgroup/memory.max` 硬上限仅 **`59.0 GiB`**，旧版 `copy.deepcopy(model)` + 全量 `host.grad` + CPU `bf16_adamw_sr`（`95.52 GiB`）直接触发容器 OOM-kill（`RC: 137`）。新增 cgroup v2/v1 内存预检与 `--offload_mode state_only`（逐参搬运单参最大 `432 MiB` 上 GPU 更新），将 `muon_adamw` 训练/导出 Host RAM 压至 **`25.12 / 49.00 GiB`** 并跑通 `krea2_raw` 1024 桶 `0→3→5` + 冷启。
+
+---
+
+## 4. 后续优化线索与收口边界
+
+- **本地轻资产归档**：新增 `20270101_krea2_full_ft_retest`（`2.0M`）与 `20270101_z_image_gpu_te_retest`（`1.4M`）轻资产已拉回 `/mnt/ssd/hygon_bw_backups/zone_a_runs/`（仅含日志、`STATUS.json`、`weight_delta.json` 与 `eval_infer/` PNG/`stats.json`，零权重/零 state）；远端 `/tmp/runs/` 临时大权重已清理。
+- **高 ROI 后续改进线索（不阻塞本轮收口）**：
+  1. `library/models/krea2_raw/strategy.py:309` 在 CPU 上先随机初始化 FP32 `Qwen3VLForConditionalGeneration`（`17.75 GiB`）再 `load_state_dict` 无 `assign=True` 逐张量拷贝，单次冷启加载文本编码器耗时 **`286s`**（26 GB DiT 仅 `6s`）；改为 `meta` 初始化 + `assign=True` 可显著提速并降低容器峰值内存；
+  2. `qwen_image_2_1` RGBA `.png` 原始 Alpha 通道出图验收（避开 `preview_decode.py:27`）；
+  3. `z_image` 评估解锁 `flash_varlen`（`diffusers 0.38.0` 缺 `_wrapped_flash_attn_backward`）；
+  4. 三族单步 Kineto `Core%` 归因与千步收敛/双种子画质对比；
+  5. 若继续运行 `krea2_raw` 全量微调，建议平台将容器内存上限从 `59 GiB` 提至 `≥ 128 GiB`。
+- **本地待用户确认项**：更新本地自动同步器凭据并修复 `/mnt/ssd/hygon_bw_backups/_sync/hygon_bw_sync.py` 排除规则（清理此前误拉回约 `101.7G` `_tmp_outputs/` 重文件）；全部代码与文档暂留 `codex/hygon-dcu-dtk-merge-dev-20261231`，未合并 `dev`、未 `git push`。

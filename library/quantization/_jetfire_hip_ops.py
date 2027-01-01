@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import weakref
 from contextlib import contextmanager, nullcontext
 from functools import cache, partial
 from pathlib import Path
@@ -345,6 +346,13 @@ def _bw_bwd_2d(
     return dx
 
 
+def _bw_output_dtype(x: torch.Tensor) -> torch.dtype:
+    """Match F.linear output dtype under AMP autocast (e.g. Qwen 2.1 fp32 LayerNorm->bf16 linear)."""
+    if x.is_cuda and torch.is_autocast_enabled(x.device.type):
+        return torch.get_autocast_dtype(x.device.type)
+    return x.dtype
+
+
 class _BWRowwiseLinearFn(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, w_packed, w_scale, bias, backend, lib, w_packed_t=None):
@@ -353,9 +361,10 @@ class _BWRowwiseLinearFn(torch.autograd.Function):
         ctx.lib = lib
         ctx.orig_dtype = x.dtype
         ctx.orig_shape = x.shape
+        out_dtype = _bw_output_dtype(x)
         x_2d = x.reshape(-1, x.shape[-1])
         out = _bw_fwd_2d(x_2d, w_packed, w_scale, bias, backend, lib, _shared_prequant_for(x))
-        return out.reshape(*x.shape[:-1], out.shape[-1]).to(x.dtype)
+        return out.reshape(*x.shape[:-1], out.shape[-1]).to(out_dtype)
 
     @staticmethod
     @once_differentiable
@@ -471,11 +480,12 @@ class _BWRowwiseLoRA16Fn(torch.autograd.Function):
         ctx.up_dtype = up_w.dtype
         prequant = _shared_prequant_for(x)
 
+        out_dtype = _bw_output_dtype(x)
         if m < 17 or (k & 7) != 0 or (n & 7) != 0 or (n & 3) != 0 or uw.shape != (n, 16):
             ctx.skip_lora_bwd_fuse = True
             y = _bw_fwd_2d(x_2d, w_packed, w_scale, bias, backend, lib, prequant)
             y = y + F.linear(lx, uw) * float(lora_scale)
-            return y.reshape(*x.shape[:-1], n).to(x.dtype)
+            return y.reshape(*x.shape[:-1], n).to(out_dtype)
 
         if bias is not None and (bias.dtype != torch.bfloat16 or not bias.is_contiguous()):
             bias = bias.to(torch.bfloat16).contiguous()
@@ -487,7 +497,7 @@ class _BWRowwiseLoRA16Fn(torch.autograd.Function):
             epilogue = _bw_lora16_epilogue(x.device, variant, backward=False)
             if epilogue is not None:
                 y = epilogue(c_i32, s_x, w_scale, bias, lx, uw, ctx.lora_scale)
-                return y.reshape(*x.shape[:-1], n).to(x.dtype)
+                return y.reshape(*x.shape[:-1], n).to(out_dtype)
         b_ptr = ctypes.c_void_p(bias.data_ptr()) if bias is not None else ctypes.c_void_p(0)
         y = torch.empty((m, n), dtype=torch.bfloat16, device=x_2d.device)
         rc = lib.bw_epilogue_i32_bf16_lora16(
@@ -499,7 +509,7 @@ class _BWRowwiseLoRA16Fn(torch.autograd.Function):
         )
         if rc != 0:
             raise RuntimeError(f"bw_epilogue_i32_bf16_lora16 failed with HIP error {rc}")
-        return y.reshape(*x.shape[:-1], n).to(x.dtype)
+        return y.reshape(*x.shape[:-1], n).to(out_dtype)
 
     @staticmethod
     @once_differentiable
@@ -567,7 +577,9 @@ def _is_fusable_lora16(lora: nn.Module, *, use_timestep_mask: bool = False) -> b
     )
 
 
-def _install_fused_lora16(layer: nn.Linear, lora: nn.Module, base_forward, *, backend: str, lib) -> int:
+def _install_fused_lora16(
+    layer: nn.Linear, lora: nn.Module, base_forward, *, backend: str, lib, record_binding: bool = True,
+) -> int:
     """Bind both entry points to this layer and keep the original adapter for eval."""
     from library.runtime.convrot.free_base import free_linear_weight_storage
 
@@ -606,7 +618,24 @@ def _install_fused_lora16(layer: nn.Linear, lora: nn.Module, base_forward, *, ba
     lora.forward = _bypass
     freed = free_linear_weight_storage(layer)
     layer.weight.untyped_storage().resize_(0)
+    # Only the single-adapter installer has verified the static rank/mask contract.
+    if record_binding:
+        layer._bw_r16_lora_ref = weakref.ref(lora)
+        layer._bw_r16_forward = _fused_forward
     return freed
+
+
+def _is_bw_r16_layer_eligible(layer: nn.Module) -> bool:
+    """Check the live binding without re-reading the device mask checked at pack time."""
+    ref = getattr(layer, "_bw_r16_lora_ref", None)
+    lora = ref() if ref is not None else None
+    return (
+        lora is not None and layer.forward is getattr(layer, "_bw_r16_forward", None)
+        and hasattr(layer, "_bw_i8_weight") and getattr(layer, "_bw_i8_backend", None) == "rocblas"
+        and lora.training and getattr(lora, "enabled", True)
+        and not getattr(lora, "_fused", False) and not getattr(lora, "merged", False)
+        and not getattr(lora, "use_timestep_mask", False)
+    )
 
 
 def _skip_suffixes() -> tuple[str, ...]:
@@ -644,6 +673,11 @@ def apply_bw_rowwise_to_training_model(
         )
     lora_patched = module_replaced = patched_bases = fused_loras = freed_bytes = packed_bytes = 0
     skip_suffixes = _skip_suffixes()
+    record_binding = False
+    if type(unet).__name__ == "Anima" and backend == "rocblas" and scope == "main_blocks":
+        from library.anima.bw_fusion import requested_features
+
+        record_binding = any(requested_features())
     if use_timestep_mask and loras_by_linear and _lora16_fusion_enabled():
         logger.info(
             "T-LoRA dynamic timestep mask disables LoRA16 fusion. "
@@ -663,7 +697,9 @@ def apply_bw_rowwise_to_training_model(
             if len(loras) == 1 and _is_fusable_lora16(  # guard-ok: Once per 1x16 mask at pack time only.
                 loras[0], use_timestep_mask=use_timestep_mask,
             ):
-                freed = _install_fused_lora16(layer, loras[0], forward, backend=backend, lib=lib)
+                freed = _install_fused_lora16(
+                    layer, loras[0], forward, backend=backend, lib=lib, record_binding=record_binding,
+                )
                 fused_loras += 1
             else:
                 freed = install_lora_fn(layer, loras, forward)

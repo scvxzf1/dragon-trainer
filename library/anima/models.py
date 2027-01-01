@@ -21,6 +21,7 @@ from torch.utils.checkpoint import (
 
 from library.runtime import offloading as custom_offloading_utils
 from library.runtime.block_swap_controller import ExplicitBlockSwapMixin
+from library.anima import bw_fusion
 from library.anima.finite_checks import (
     assert_finite_tensor as _assert_finite_tensor,
     finite_checks_enabled as _finite_checks_enabled,
@@ -615,6 +616,9 @@ class GPT2FeedForward(nn.Module):
         if fuse and (getattr(self, "_jetfire_fused_enabled", False) or isinstance(x, tuple)):
             from library.quantization.jetfire_fused_wiring import anima_mlp
             return anima_mlp(self, x)
+        if (not torch.compiler.is_compiling() and fuse and not self.layer1_checkpointing
+                and (isinstance(x, bw_fusion.BWRows) or bw_fusion.plan_allows(self, "gelu"))):
+            return bw_fusion.bw_mlp(self, x)
         if self.training and self.layer1_checkpointing:
             x = torch_checkpoint(
                 self._layer1_activation,
@@ -730,17 +734,21 @@ class Attention(nn.Module):
         context: torch.Tensor,
         rope_cos_sin: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
     ) -> tuple:
-        if isinstance(x, tuple):
+        if not torch.compiler.is_compiling() and isinstance(x, bw_fusion.BWRows):
+            projected = bw_fusion.project_rows(self.qkv_proj if self.is_selfattn else self.q_proj, x)
+        elif isinstance(x, tuple):
             from library.quantization.jetfire_fused_wiring import project
             projected = project(self.qkv_proj if self.is_selfattn else self.q_proj, x)
         else:
             projected = self.qkv_proj(x) if self.is_selfattn else self.q_proj(x)
         if self.is_selfattn:
-            q, k, v = projected.unflatten(-1, (3, self.n_heads, self.head_dim)).unbind(dim=-3)
+            q, k, v = tuple(
+                p.squeeze(-3) for p in projected.unflatten(-1, (3, self.n_heads, self.head_dim)).chunk(3, dim=-3)
+            )
         else:
             q = projected.unflatten(-1, (self.n_heads, self.head_dim))
             kv = self.kv_proj(context)
-            k, v = kv.unflatten(-1, (2, self.n_heads, self.head_dim)).unbind(dim=-3)
+            k, v = tuple(p.squeeze(-3) for p in kv.unflatten(-1, (2, self.n_heads, self.head_dim)).chunk(2, dim=-3))
 
         from library.anima.eager_fusion import qknorm_rope
 
@@ -1662,6 +1670,12 @@ class Block(nn.Module):
             if fuse and getattr(self, f"_jetfire_{group}_ok", False):
                 from library.quantization.jetfire_fused_wiring import anima_norm
                 return anima_norm(self, _x, _norm_layer, _scale, _shift, group)
+            if not bypass and not torch.compiler.is_compiling() and bw_fusion.plan_allows(self, "ln"):
+                rows = bw_fusion.try_ln_rows(
+                    self, group, _x, _norm_layer, _scale[:, 0, 0, 0], _shift[:, 0, 0, 0],
+                )
+                if rows is not None:
+                    return rows
             from library.anima.eager_fusion import layernorm_mod
 
             result = layernorm_mod(self, _x, _norm_layer, _scale, _shift, flatten=group != "mlp")
@@ -2818,7 +2832,12 @@ class Anima(ExplicitBlockSwapMixin, nn.Module):
                 # Older builds may not expose scoped SDPA selection. Preserve
                 # the historical dispatcher there rather than failing startup.
                 sdpa_scope = nullcontext()
-        with sdpa_scope:
+        text_scope = nullcontext()
+        if (not torch.compiler.is_compiling() and not use_fp32 and bw_fusion.plan_allows(self, "context")
+                and bw_fusion.eligible_context(self, crossattn_emb)):
+            from library.quantization._jetfire_hip_ops import bw_qkv_prequant
+            text_scope = bw_qkv_prequant(crossattn_emb)
+        with sdpa_scope, text_scope:
             x_B_T_H_W_D = self._run_blocks(
                 x_B_T_H_W_D,
                 t_embedding_B_T_D,
