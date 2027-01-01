@@ -140,3 +140,49 @@
 3. **`z_image`**：`B2_flash_nogckpt` 已有 `18.88%` 主机发射空泡，且 `INT8` 反向 `Alik` 占 **`67.28 ms (9.44%)`**（`CACHE_WT=1` 有现成收益）。
 
 *状态说明：以上 3 个代码修复当前位于隔离工作树分支 `codex/bw-roi3-opt`，尚未合入 `dev` 或推送。*
+
+---
+
+## 7. 第四轮优化：`qwen_image_2_1` 融合解锁、`CACHE_WT=1` 与 `krea2_raw` `BBH ×38` 定位（`20270101_roi4_opt`）
+
+轻资产（`500K`，零权重）已归档于 ``/mnt/ssd/hygon_bw_backups/zone_a_runs/20270101_roi4_opt/``。
+
+### 7.1 `qwen_image_2_1` 解除遗留 ROCm 融合封锁
+
+将 `library/models/qwen_image_2_1/{eager_fusion,packed_qkv,fused_mlp}.py` 中旧的 `is_rocm_backend()` 硬拦截替换为安全的 `triton.language.extra.hip.libdevice` 探测；本地 `tests/test_qwen21_eager_fusion.py` **`34 passed in 53.03s`**。真卡 25 步同窗 A/B（`kayou_42`, `bs=1`, `B2_nogckpt`）：
+
+| `qwen21` Arm | `recent_s_per_step` | `img/s` | `B·img/s` | 峰值 `alloc / res` (GiB) | `avr_loss` | Kineto `total_k` / `Copy_Elem` |
+| :--- | ---: | ---: | ---: | ---: | ---: | :--- |
+| `Q0`（`pack` 对照） | `1.03 s` | `0.97` | `6.90` | `39.5 / 39.9` | `0.353` | `969.04 ms` / **`352.76 ms (36.40%)`** |
+| **`Q1`（`norm,act,rope` Triton）** | **`0.81 s`** (`1.27×`) | `1.23` | `8.78` | **`31.1 / 31.4`** (`-8.5 GiB`) | `0.353` | — |
+| **`Q2`（`+ HIP rope_v3` 推荐）** | **`0.80 s`** (**`1.29×`**) | **`1.25`** | **`8.89`** | **`31.1 / 31.4`** | `0.353` | — |
+| `Q3`（`+ CACHE_WT=1`） | `0.80 s` | `1.25` | `8.89` | `37.6 / 38.1` (`+6.5 GiB`) | `0.353` | **`741.42 ms`** / **`108.63 ms (-69.2%)`** |
+
+Kineto 实锤 `Copy_Elem` 净砍 **`244.13 ms (-69.2%)`**，`INT8_GEMM` 因 `CACHE_WT=1` 由 `198.41 → 191.38 ms`（仅省 `7 ms`，故默认推荐 `Q2`）；`Norm_Act_RoPE` 中 `_rope_kernel`（`×128`, `24.82 ms`）仍走 Triton。
+
+### 7.2 `z_image` 与 `krea2_raw` `CACHE_WT=1` 实测与 `BBH ×38` 真身
+
+| 模型族 / Arm | `recent_s_per_step` | 25 步耗时 | `B·img/s` | 峰值 `alloc / res` (GiB) | `avr_loss` | 结论 |
+| :--- | ---: | ---: | ---: | ---: | ---: | :--- |
+| `z_image` `B2_flash_nogckpt` `WT=0` | `0.72 s` | `24s` | `8.54` | `27.0 / 36.1` | `0.454` | 显存更宽裕 |
+| `z_image` `B2_flash_nogckpt` `WT=1` | **`0.71 s`** | `23s` | `8.66` | `31.9 / 41.1` | `0.454` | `+1.4%`，多占 `+5.0 GiB` |
+| `krea2_raw` `B2_flash_nogckpt` `WT=0` | `1.71 s` | — | `7.50` | `44.7 / 46.1` | `0.148` | 对照 |
+| **`krea2_raw` `B2_flash_nogckpt` `WT=1`** | **`1.63 s`** (`-80 ms`, **`+4.9%`**) | `45s` | **`7.87`** | **`56.0 / 57.5`** | `0.148` | **装入 64 GiB，推荐高吞吐档** |
+
+- **`krea2_raw` `BBH ×38`（`289.25 ms / 17.50%`）审计真身**（`krea2_bf16_mm_audit.json`）：
+  1. `linear | (512, 2, 2560) | (6912, 2560)` `×24`（`0.870 TFLOPs`）
+  2. `linear | (512, 12, 2560) | (2560, 2560)` `×10`（`0.805 TFLOPs`）
+  3. `linear | (512, 2, 6912) | (2560, 6912)` `×12`（`0.435 TFLOPs`）
+  三项合计 **`2.11 TFLOPs`**，全部来自未纳入 `scope="main_blocks"` 的 **`dit.txtfusion.{layerwise,refiner}_blocks`**（32 个冻结大线性层，权重合计约 `0.7 GiB` BF16）。下一轮可试 `--jetfire_scope all`（并校验数值精度）进一步压缩 `krea2_raw` 步时。
+
+### 7.3 最新五族 LoRA 效率总榜（海光 BW 64 GiB）
+
+| 排名 | 模型族 | 参数量 | 主推配置 | 稳态 `s/step` | 单图 `img/s` | **`B·img/s`** | 峰值 `alloc / res` (GiB) |
+| :---: | :--- | ---: | :--- | ---: | ---: | ---: | ---: |
+| **1** | **`qwen_image_2_1`** | `7.11B` | `Q2` (`B2_nogckpt` + `norm,act,rope`) | **`0.80 s`** | `1.25` | **`8.89`** | **`31.1 / 31.4`** |
+| **2** | **`z_image`** | `6.15B` | `B2_flash_nogckpt` (`WT=1` / `WT=0`) | **`0.71–0.72 s`** | `1.39–1.41` | **`8.54–8.66`** | `27.0–31.9 / 36.1–41.1` |
+| **3** | **`krea2_raw`** | `12.82B` | `B2_flash_nogckpt` (`WT=1`) | **`1.63 s`** | `0.61` | **`7.87`** | `56.0 / 57.5` |
+| **4** | **`moss_image`** | `5.08B` | `MODE=speed` (`bs=1`, INT8, `fused=252`) | **`0.68–0.72 s`** | `1.39–1.47` | **`7.06–7.47`** | `25.0 / 26.7` |
+| **5** | **`anima`** | `2.10B` | `W25` (`bs=2`, INT8, `chunk`, `fused=196`) | **`0.718–0.719 s`** | **`2.78`** | `5.83` | `27.7 / 34.5` |
+
+*状态说明：两轮修复位于隔离分支 `codex/bw-roi3-opt`，尚未合入 `dev` 或推送。*

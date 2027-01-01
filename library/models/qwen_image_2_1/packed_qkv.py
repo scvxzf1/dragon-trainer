@@ -70,7 +70,7 @@ def prepare_projected_qkv(
     fused = None
     if (
         rotary_emb is not None and not torch.compiler.is_compiling()
-        and not is_rocm_backend() and not getattr(attn, "_disable_eager_fusion", False)
+        and not getattr(attn, "_disable_eager_fusion", False)
     ):
         from .eager_fusion import try_fused_qk_rope
 
