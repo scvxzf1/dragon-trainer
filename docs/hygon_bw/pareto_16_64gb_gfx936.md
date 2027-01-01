@@ -1,6 +1,6 @@
 # 海光 BW（`gfx936`）五模型族 `16–64 GiB`（8 GiB 步进）LoRA 与全量微调 Pareto 总表
 
-状态：已完成真卡全量采集（`161` 个唯一实测点：`LoRA 81` + `FFT 80`；含 `113` 条有效运行、`39` 条 OOM 边界、`7` 条 cgroup/显存预检拒绝、`2` 条修复前 `retain_attention` 失败对照）；待按需补充 Wave 3（分辨率缩放曲线 / rank 斜率 / BF16 vs INT8 数值差）。
+状态：已完成真卡全量采集（`161` 个唯一实测点：`LoRA 81` + `FFT 80`；含 `113` 条有效运行、`39` 条 OOM 边界、`7` 条 cgroup/显存预检拒绝、`2` 条修复前 `retain_attention` 失败对照）；配套 Wave 3 理论拟合与精度对照（`52` 臂）见 [wave3_theory_gfx936.md](wave3_theory_gfx936.md)。
 
 测试硬件：单卡海光 **BW**（`gfx936` / 80 CU / 64 GiB HBM / DTK 26.04 / `torch 2.9.0+das.opt1.dtk2604` / `flash-attn 2.6.1` / `triton 3.3.0` / **容器 cgroup v2 硬上限 `59.0 GiB`**）。
 代码基线：`c4fda3b5`（含 Bug #1 `selective_checkpoint` `unet.train()` 修复）与 `5e7b4a81`（含 Bug #2 `moss_image retain_attention` `flash_attn 2.6.1` 兼容修复）。
