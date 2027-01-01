@@ -4,7 +4,7 @@ import logging
 
 import torch
 
-from library.config.normalize import requires_post_apply_packing
+from library.config.normalize import is_flag_enabled, normalize_base_compute, requires_post_apply_packing
 from library.ops.fusion_config import configure_dit_triton_fusion
 from .triton_ops import configure_moss_triton_fusion
 
@@ -30,6 +30,7 @@ def load_vae(args, weight_dtype):
 def load_dit(trainer, args, weight_dtype, accelerator, text_encoders):
     from library.runtime.block_swap_controller import BlockSwapConfig
     from library.training.pp.gate import pipeline_parallel_enabled
+    from networks.attention_dispatch import resolve_sm75_sdpa_mode
     from .block_swap import enable_moss_block_swap
     from .weights import load_moss_transformer
 
@@ -41,17 +42,25 @@ def load_dit(trainer, args, weight_dtype, accelerator, text_encoders):
     effective_fusion = configure_moss_triton_fusion(configured_fusion)
     if effective_fusion != "off":
         logger.info("[moss] triton_fusion=%s (config=%s)", effective_fusion, configured_fusion)
-    post_apply_packing = requires_post_apply_packing(getattr(args, "base_compute", "bf16"))
-    loading_device = (
-        "cpu"
-        if swap or pipeline_parallel_enabled(args) or post_apply_packing
-        else accelerator.device
-    )
+    base_compute = getattr(args, "base_compute", "bf16")
+    post_apply_packing = requires_post_apply_packing(base_compute)
+    swap_or_pp = trainer.is_swapping_blocks or pipeline_parallel_enabled(args)
+    loading_device = "cpu" if swap_or_pp or post_apply_packing else accelerator.device
     model = load_moss_transformer(
         args.pretrained_model_name_or_path, dtype=weight_dtype,
         device=loading_device,
     )
-    model.set_attn_mode(getattr(args, "attn_mode", "torch"))
+    raw_attn_mode = getattr(args, "attn_mode", None)
+    if raw_attn_mode is None:  # The CLI uses None for the default torch backend.
+        raw_attn_mode = "torch"
+    attn_mode = raw_attn_mode
+    if not swap_or_pp and not is_flag_enabled(getattr(args, "auto_block_swap", False)):
+        # Jetfire stages the weights on CPU even when attention runs on CUDA.
+        attn_mode = resolve_sm75_sdpa_mode(raw_attn_mode, device=torch.device(accelerator.device))
+    promoted = attn_mode != raw_attn_mode
+    if promoted:
+        logger.info("[moss] SM75 detected: promoting attn_mode=%s -> %s", raw_attn_mode, attn_mode)
+    model.set_attn_mode(attn_mode)
     if swap or post_apply_packing or getattr(model, "_qtip_family", None):
         for block in model.layers:
             block._allow_qkv_pack = False
@@ -62,6 +71,17 @@ def load_dit(trainer, args, weight_dtype, accelerator, text_encoders):
         model.enable_selective_checkpointing(
             selective,
             blocks=getattr(args, "selective_checkpoint_blocks", ""),
+        )
+    elif (
+        promoted
+        and normalize_base_compute(base_compute) == "w8a8_jetfire"
+        and is_flag_enabled(getattr(args, "jetfire_fused_nonlinear", False))
+        and not is_flag_enabled(getattr(args, "qtip_jetfire", False))
+    ):
+        # The merged args do not distinguish explicit checkpoint settings from defaults.
+        logger.info(
+            "[moss] For SM75 FP16 FA2, consider gradient_checkpointing=false, "
+            'selective_checkpoint="retain_attention" if VRAM permits.'
         )
     if swap:
         enable_moss_block_swap(
