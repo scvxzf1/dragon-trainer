@@ -118,15 +118,18 @@ def _feed_forward(self, x):
 class _EagerProcessor(ZSingleStreamAttnProcessor):
     pack = False
     rope = False
+    use_dragon_flash = False
 
     def __call__(self, attn, hidden_states, encoder_hidden_states=None, attention_mask=None, freqs_cis=None):
         projections = (attn.to_q, attn.to_k, attn.to_v)
         packed = _packed_projection(projections, self._z_model_ref) if self.pack else None
         hip_native = is_rocm_backend() and self._attention_backend in (None, AttentionBackendName.NATIVE)
+        dragon_flash = self.use_dragon_flash and self._parallel_config is None
         # Diffusers supplies None for equal lengths. Avoid varlen's per-row
         # CUDA length reads and K/V concatenations without changing global state.
         dense_flash = (
-            not hip_native and self._attention_backend == AttentionBackendName.FLASH_VARLEN
+            not hip_native and not dragon_flash
+            and self._attention_backend == AttentionBackendName.FLASH_VARLEN
             and attention_mask is None and self._parallel_config is None
         )
         if packed is not None:
@@ -135,7 +138,7 @@ class _EagerProcessor(ZSingleStreamAttnProcessor):
             from library.quantization.jetfire_fused_wiring import project_shared_input
 
             outputs = project_shared_input(projections, hidden_states)
-        elif not hip_native and not dense_flash and (not self.rope or freqs_cis is None):
+        elif not hip_native and not dense_flash and not dragon_flash and (not self.rope or freqs_cis is None):
             return super().__call__(attn, hidden_states, encoder_hidden_states, attention_mask, freqs_cis)
         else:
             outputs = tuple(layer(hidden_states) for layer in projections)
@@ -162,22 +165,42 @@ class _EagerProcessor(ZSingleStreamAttnProcessor):
                 with torch.amp.autocast("cuda", enabled=False):
                     query = apply_rotary_emb(query, freqs_cis, use_real=False)
                     key = apply_rotary_emb(key, freqs_cis, use_real=False)
-        if attention_mask is not None and attention_mask.ndim == 2:
-            attention_mask = attention_mask[:, None, None, :]
-        backend = AttentionBackendName.FLASH if dense_flash else self._attention_backend
-        context = nullcontext()
-        if hip_native:
-            from networks.attention_dispatch import sdpa_backend_context
-
-            # None would inherit Diffusers' global backend, bypassing the SDPA guard.
-            backend = AttentionBackendName.NATIVE
-            context = sdpa_backend_context("torch")
-        with context:
-            attended = dispatch_attention_fn(
-                query, key.to(query.dtype), value, attn_mask=attention_mask,
-                dropout_p=0.0, is_causal=False, backend=backend,
-                parallel_config=self._parallel_config,
+        if dragon_flash and (
+            attention_mask is None
+            or (
+                isinstance(attention_mask, torch.Tensor)
+                and attention_mask.dtype == torch.bool
+                and attention_mask.ndim in (1, 2, 4)
             )
+        ):
+            from networks import attention_dispatch
+
+            key_cast = key.to(query.dtype)
+            if attention_mask is None:
+                attended = attention_dispatch.flash_attn_func(
+                    query, key_cast, value, 0.0, softmax_scale=None,
+                )
+            else:
+                attended = attention_dispatch.flash_varlen_with_bool_mask(
+                    query, key_cast, value, mask=attention_mask,
+                )
+        else:
+            if attention_mask is not None and attention_mask.ndim == 2:
+                attention_mask = attention_mask[:, None, None, :]
+            backend = AttentionBackendName.FLASH if dense_flash else self._attention_backend
+            context = nullcontext()
+            if hip_native or dragon_flash:
+                from networks.attention_dispatch import sdpa_backend_context
+
+                # None would inherit Diffusers' global backend, bypassing the SDPA guard.
+                backend = AttentionBackendName.NATIVE
+                context = sdpa_backend_context("torch")
+            with context:
+                attended = dispatch_attention_fn(
+                    query, key.to(query.dtype), value, attn_mask=attention_mask,
+                    dropout_p=0.0, is_causal=False, backend=backend,
+                    parallel_config=self._parallel_config,
+                )
         output = attn.to_out[0](attended.flatten(2, 3).to(query.dtype))
         return attn.to_out[1](output) if len(attn.to_out) > 1 else output
 
@@ -200,10 +223,12 @@ def install_z_image_hip_sdpa(attention):
     processor._attention_backend = AttentionBackendName.NATIVE
 
 
-def install_z_image_flash_processors(dit):
+def install_z_image_flash_processors(dit, *, use_dragon_flash: bool = False):
     for block in dit.modules():
         if isinstance(block, ZImageTransformerBlock):
-            _install_processor(block.attention)
+            processor = _install_processor(block.attention)
+            if isinstance(processor, _EagerProcessor):
+                processor.use_dragon_flash = bool(use_dragon_flash)
 
 
 def _modulate(hidden, norm, scale):

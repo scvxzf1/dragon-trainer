@@ -89,3 +89,54 @@
 | **`20270101_luke_moss_bw_1000`** | **`moss_image` INT8 LoRA `1000 步`**（`MODE=speed`, `luke_61`, `lr=5e-5 cosine`, `SAVE_EVERY=500`） | **`12m32s`**（`1.33 it/s`，尾段 **`0.68 s/step`**），`25.0/26.7 GiB`，`avr_loss=0.306`，`fused_r16=252`，`500/1000` 各 `142M` | 官方 `50 步 / CFG=3.0 / shift=5.0` 双提示词 6 图 + 2 张三联拼图：<br>`p1`：`s500 MAE=4.989 (PSNR 20.31, clip 0.469%)` → `s1000 MAE=7.090 (PSNR 18.20, clip 1.225%)`<br>`p2`：`s500 MAE=20.039 (PSNR 13.96, clip 5.988%)` → `s1000 MAE=27.648 (PSNR 12.31, clip 4.906%)` |
 
 **5×2 结论**：至此 `anima`、`moss_image`、`krea2_raw`、`z_image`、`qwen_image_2_1` **全部 10 格（LoRA + Full FT）均具备 Base vs 微调/LoRA 同提示词同种子冷启对比图、`stats.json` 与拼接图，并已全部拉回本地 `/mnt/ssd/hygon_bw_backups/`**。
+
+---
+
+## 6. 三项高 ROI 优化与三族 Kineto 核级归因（`20270101_roi3_opt`）
+
+在隔离分支 `codex/bw-roi3-opt`（基于 `1093b7be`）完成两处修复并通过 `67 passed` CPU 单测，随后在海光 BW 完成全套真卡 A/B 与三族单步 Kineto（`warmup=2, active=1`）剖析；轻资产（`540K`，零权重）已归档于 ``/mnt/ssd/hygon_bw_backups/zone_a_runs/20270101_roi3_opt/``。
+
+### 6.1 `krea2_raw` 文本编码器冷启加速（`init_empty_weights + assign=True`）
+
+修复 `library/models/krea2_raw/strategy.py::load_krea2_text_encoder`，以 `init_empty_weights(include_buffers=False)` + `load_state_dict(..., strict=False, assign=True)` + `tie_weights()` 替代 CPU 上约 `17.75 GiB` FP32 随机初始化与逐张量拷贝。远端探针确认 `qwen3vl_4b_bf16.safetensors` 共 `713` 个全 BF16 键（`language_model=398`, `visual=315`, `lm_head=False`, `inv_freq=False`）。
+
+| 同窗对照臂 | `load_s` | `fwd_s` | `max_rss_gib` | `meta_params / bufs` | `max_abs_diff` | `bitwise_equal` |
+| :--- | ---: | ---: | ---: | :---: | ---: | :---: |
+| `before_cpu_fp32`（`5e896703`） | `279.956 s` | `5.192 s` | `19.905 GiB` | `0 / 0` | — | — |
+| **`after_meta_assign`** | **`21.741 s`** (**`12.88×`**) | **`4.082 s`** | **`10.938 GiB`** (**`-8.97 GiB`**) | `0 / 0` | **`0.0`** | **`true`** |
+
+### 6.2 `z_image` 解锁本仓 `flash` / `flash_varlen`
+
+远端 `flash_attn 2.6.1` 实际提供 `flash_attn_func` 与 `flash_attn_varlen_func`，仅缺 Diffusers `0.38.0` 检查所需的 `_wrapped_flash_attn_backward`。在 `library/models/z_image/attention_backend.py` 与 `eager_fusion.py` 增加 ROCm fallback：检查失败时直接路由至 `networks.attention_dispatch`（无 mask 走 `flash_attn_func`，bool padding mask 走 `flash_varlen_with_bool_mask`）。
+
+- **单块真卡校验**（`ZImageTransformerBlock`, `dim=3840, heads=30, L=4096, BF16`）：
+  - 无 mask：`73.33 → 37.40 ms`（**`1.96×`**），峰值显存 `9.253 → 2.462 GiB`（**`-73.4%`**）；
+  - 含 padding mask：`80.83 → 38.46 ms`（**`2.10×`**），峰值显存 `9.356 → 2.562 GiB`（**`-72.6%`**）；
+  - 精度对齐：`y cos=0.999993`、`dx cos=0.999983`、`dcond cos=0.999976`、`dq_w cos=0.999976`，`finite=true`，命中 FA2。
+- **真实 30L `train.py` 25 步**（`kayou_42`, `bs=1`, `seed=936`）：
+
+| `z_image` Arm | `recent_s_per_step` | 25 步耗时 | `img/s` | `B·img/s` | 峰值 `alloc / res` (GiB) | `avr_loss` | `fused_r16` | 相对 `B0_torch` |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :---: | :--- |
+| 旧 `B0_torch` (`gckpt=1`) | `3.66 s` | — | `0.27` | `1.68` | `21.6 / 36.2` | `0.451` | — | `1.00×` |
+| 旧 `B2_torch` (`gckpt=1`) | `2.89 s` | — | `0.35` | `2.13` | `16.4 / 31.0` | `0.455` | `210` | `1.27×` |
+| 旧 `B2_torch_nogckpt` | OOM | — | — | — | `61.89 / 63.98` | — | `210` | 不可用 |
+| **`B0_flash` (`gckpt=1`)** | **`1.71 s`** | `47s` | `0.58` | `3.60` | **`14.4 / 16.0`** | `0.451` | — | **`2.14×`** (`-20.2 GiB`) |
+| **`B2_flash` (`gckpt=1`)** | **`0.96 s`** | `29s` | `1.04` | `6.41` | **`8.89 / 10.2`** | `0.454` | `210/210` | **`3.81×`** (`-26.0 GiB`) |
+| **`B2_flash_nogckpt` (`gckpt=0`)** | **`0.72 s`** | **`23s`** | **`1.39`** | **`8.54`** | **`27.0 / 36.1`** | `0.454` | `210/210` | **`5.08×`（vs `B2_torch` `4.01×`）** |
+
+### 6.3 三族单步 Kineto `Active%` 与算子占比归因
+
+| 配置 | `wall_ms` | `active_ms` | `total_k` (ms) | `Active%` | `Bubble%` | Top 3 类别（耗时 / 占比） | 峰值 `alloc / res` (GiB) |
+| :--- | ---: | ---: | ---: | ---: | ---: | :--- | ---: |
+| `z_image` `B2_torch` (`gckpt=1`) | `2943.36` | `2868.99` | `2870.51` | `97.63%` | `2.37%` | `BF16_GEMM` `1043.36 (36.35%)` · `Copy_Elem` `776.52 (27.05%)` · `SDPA_Softmax` `533.79 (18.60%)` | `16.43 / 31.03` |
+| `z_image` `B2_flash` (`gckpt=1`) | `1089.17` | `932.77` | `934.28` | `86.01%` | `13.99%` | `FA2` `323.05 (34.58%)` · `INT8_GEMM` `252.58 (27.03%)` · `BF16_GEMM` `89.73 (9.60%)` | `8.89 / 10.21` |
+| `z_image` `B2_flash_nogckpt` | `881.60` | `711.42` | `712.94` | `81.12%` | **`18.88%`** | `FA2` `271.72 (38.11%)` · `INT8_GEMM` `170.10 (23.86%)` · `BF16_GEMM` `66.59 (9.34%)` | `26.95 / 36.14` |
+| `qwen21` `B2_flash_nogckpt` | `1005.04` | `968.23` | `969.04` | `96.81%` | `3.19%` | **`Copy_Elem` `352.76 (36.40%)`** · `FA2` `257.48 (26.57%)` · `INT8_GEMM` `198.41 (20.48%)` | `39.55 / 39.87` |
+| `krea2_raw` `B2_flash_nogckpt` | `1817.35` | `1650.76` | `1652.84` | `91.16%` | `8.84%` | `INT8_GEMM` `496.00 (30.01%)` · **`BF16_GEMM` `376.72 (22.79%)`** · `FA2` `371.69 (22.49%)` | `44.67 / 46.13` |
+
+**下一轮高价值线索（源自本轮 Kineto 实锤）**：
+1. **`qwen_image_2_1`（最高收益）**：`B2_nogckpt` 当前仅开 `dit_triton_fusion=pack`，`Copy_Elem` 高达 **`352.76 ms (36.40%)`**（`direct_copy` `72.10`、`bf16_copy` `43.37`、`mul` `56.98`、`add` `22.35`），另 `layer_norm_grad_input` `19.74 ms`；接入 `norm/act/rope` 融合与 `CACHE_WT=1`（`Alik` 反向 `101.52 ms`）具备显著提速空间。
+2. **`krea2_raw`**：`Cijk_Alik_Bljk_BBH` (`×38`) 独占 **`289.25 ms (17.50%)`**（疑似未量化大投影或反向 `dW`），另 `INT8` 反向 `Alik` 占 **`260.17 ms (15.74%)`**、Triton `_rope_kernel` 占 `26.27 ms`（可评估切 HIP `rope_v3` 与 `CACHE_WT=1`）。
+3. **`z_image`**：`B2_flash_nogckpt` 已有 `18.88%` 主机发射空泡，且 `INT8` 反向 `Alik` 占 **`67.28 ms (9.44%)`**（`CACHE_WT=1` 有现成收益）。
+
+*状态说明：以上 3 个代码修复当前位于隔离工作树分支 `codex/bw-roi3-opt`，尚未合入 `dev` 或推送。*
