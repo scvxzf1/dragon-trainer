@@ -112,7 +112,7 @@ def _row_tile(pid, A, W, SX, SW, B, Y, M, N: tl.constexpr, K: tl.constexpr, STRI
     _store(Y, y, B, r, c, M, N)
 
 
-@triton.jit
+@triton.jit(do_not_specialize_on_alignment=["M"])
 def _row_kernel(A, W, SX, SW, B, Y, M, N: tl.constexpr, K: tl.constexpr, STRIDED: tl.constexpr,
                 H: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
                 GM: tl.constexpr, PERSIST: tl.constexpr, LH, LU, scale,

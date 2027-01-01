@@ -51,7 +51,7 @@ def _round(z, offsets, seed, SR: tl.constexpr):
     return tl.clamp(z, -127.0, 127.0).to(tl.int8)
 
 
-@triton.jit
+@triton.jit(do_not_specialize_on_alignment=["TOKENS", "seed"])
 def _rows(X, UP, W, CS, MOD, SHIFT, IDS, STATS, Y, Q, S, seed, eps,
           K: tl.constexpr, BLOCK: tl.constexpr, SX: tl.constexpr, SU: tl.constexpr,
           TOKENS, H: tl.constexpr, G: tl.constexpr, SR: tl.constexpr,

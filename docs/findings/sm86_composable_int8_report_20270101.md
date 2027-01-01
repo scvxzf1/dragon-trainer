@@ -240,3 +240,36 @@
 
 - 结论：**P0-1（冷启动）与 P0-2（`scratch + H32 + SR` 低显存数值/速度/显存三合一闭环）均已一次性通过**；下一步可进入 **P0-3（MOSS 1000 步训练 + 断点续训 + 15 prompt 出图质量对照）**。
 - 证据文件：`/mnt/nvme512-nv2/sm86_composable_int8_20270101/p0_runs/p0_v2_{cold_prior_scratch_h32sr_200,warm_prior_scratch_h32sr_15,cold_fast_scratch_h32sr_15}.json` 与 `lora200_p0_v2_scratch_h32sr.pt`。
+
+---
+
+## 10. 冷启动专项：去对齐特化 + 异步 Triton `warmup()`（隔离分支 `codex/sm86-coldstart`）
+
+基于 `accf0758` 独立隔离工作树 `.worktrees/sm86-coldstart`，在不触碰 `sm86-composable-p0` 与 `sm86-composable-int8` 的前提下落地两刀 P0 优化：
+
+1. **消除 `M`、`TOKENS`、`seed` 对齐特化**（`triton_gemm.py`、`quant.py`）：
+   - `@triton.jit(do_not_specialize_on_alignment=["M"])` on `_row_kernel`（`_row_kernel` cubin **12 → 6**，彻底消除第 38 步 `M=4608` 整除 16 导致的 `+6.64 s` 秒级重编译）；
+   - `@triton.jit(do_not_specialize_on_alignment=["TOKENS", "seed"])` on `_rows`（`_rows` cubin **9 → 6**）；
+   - 总 cubin 数由 **120 → 28 → 19**。
+   - GA102 `M=4608` 对齐性能配对 A/B（零退化）：`qkvo_fwd` `0.3891 → 0.3892 ms` (`+0.03%`)、`upgate_fwd` `2.0809 → 2.0726 ms` (`-0.40%`)、`down_fwd` `0.9902 → 0.9903 ms` (`+0.01%`)、`upgate_dx` `2.1504 → 2.1668 ms` (`+0.76%`)，全部落在 1% 预算内。
+
+2. **模型加载期间异步预编译**（新增 `_precompile.py`）：
+   - 以 `_DummyPtr`（零 GPU 显存分配）+ Triton 3.7 `kernel.warmup()` 在 `ThreadPoolExecutor(max_workers=2)` 中与读盘 / `pack` 并行预编译全部 14 个核心内核（3×`_transpose_kernel` + 5×`_rows` + 6×`_row_kernel`，精准匹配真实签名 `tokens=1` 与 `mod_stride=6*3072`）；
+   - 对比初版 `max_workers=3` + 5 个错配 stub（触发 GIL 争用导致 `pack=82.50 s`、`cubins=24`），修正为 `max_workers=2` + 精确签名后 **`pack=6.91 s`、`wait=0.00 s`、`cubins=19`**（零多余变体、100% 隐藏）。
+
+### GA102 实测对比（MOSS 42L，`retain_attention/flash`，50 样本多分辨率）
+
+| 指标 | P0 v2（空缓存） | 去特化 `async=0`（空缓存） | **去特化 + `async=2`（空缓存）** | **复用缓存热启（15 步）** | 工程目标 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| 总 cubin 数 | 28 | **19** | **19** | **19** | ≤19 ✅ |
+| `load_s` / `pack_s` | — / 11.46 s | 1.81 s / 7.78 s | 1.90 s / **6.91 s** | 1.79 s / **6.12 s** | — |
+| `precompile_wait_s` | — | 0.00 s | **0.00 s**（完全隐藏） | 0.00 s | — |
+| 进程启动 → 首步完成 | ~26 s | 23.11 s | **14.00 s** | **12.42 s** | 仅 +1.58 s ✅ |
+| **第 1 步** | 11,612.4 ms | 10,727.2 ms | **2,266.3 ms（-80.5%）** | **1,735.8 ms** | 空 ≤3 s / 热 ≤2 s ✅ |
+| **第 38 步 (`M=4608`)** | 8,077.4 ms | **1,424.4 ms** | **1,435.4 ms（-6.64 s）** | — | 零重编译停顿 ✅ |
+| **前 50 步累计** | 90.91 s | 81.57 s | **73.60 s（vs 热 `k32` `82.78 s`）** | 15 步 **22.34 s**（vs `k32` `26.64 s`） | 从第 1 步反超 ✅ |
+| 50 步进程总墙钟 | — | 94.27 s | **85.67 s** | 15 步 33.12 s | — |
+| 峰值 `alloc / res` | 8.746 / 10.748 GiB | 8.746 / 10.748 GiB | **8.746 / 10.748 GiB** | 8.746 / 10.748 GiB | 零增显存 ✅ |
+
+- CPU 单测：`tests/test_composable_int8_cpu.py` **67 passed in 6.31s**。
+- 证据文件：`/mnt/nvme512-nv2/sm86_composable_int8_20270101/coldstart_runs/cs_{dedup_50,async2_50,final_cold_50,final_warm_15}.json`。
