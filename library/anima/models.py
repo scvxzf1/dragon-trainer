@@ -2640,8 +2640,13 @@ class Anima(ExplicitBlockSwapMixin, nn.Module):
             # requests (including pipeline stages) retain the fusion bypass.
             block_use_fp32 = use_fp32 or fp16_patch
             if (
-                fp16_patch and getattr(block, "_jetfire_fused_enabled", False)
-                and block.fp32_residual and not getattr(block._peak_probe, "record_block_ops", False)
+                fp16_patch
+                and (
+                    getattr(block, "_jetfire_fused_enabled", False)
+                    or getattr(block, "_composable_int8_fused_enabled", False)
+                )
+                and block.fp32_residual
+                and not getattr(block._peak_probe, "record_block_ops", False)
             ):
                 x = x.float()
                 t_emb_block = t_emb_block.float()

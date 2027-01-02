@@ -11,7 +11,9 @@ import {
 import { normalizeBooleanConfigValue } from './config-field-types.js';
 import { parseBooleanNetworkArg, networkArgOptions } from './network-args.js';
 import {
+    composableInt8RequiredValue,
     fp8RequiredValue,
+    isComposableInt8BaseCompute,
     isFp8BaseCompute,
     isJetfireBaseCompute,
     modelFamilyCapability,
@@ -251,6 +253,46 @@ export function fp8FieldAvailability(key, context) {
     return { enabled: current !== required, reason, code: `fp8-${key.replaceAll('_', '-')}` };
 }
 
+export function composableInt8FieldAvailability(key, context) {
+    const baseCompute = context.baseCompute || contextValue(context, 'base_compute');
+    if (!isComposableInt8BaseCompute(baseCompute)) return null;
+    if (key === 'base_compute') {
+        const conflicts = ['full_fp16', 'train_base', 'unfreeze_base', 'unfrozen', 'dora', 'use_dora']
+            .filter((flag) => toggleEnabled(context, flag));
+        for (const path of ['nf4_prequantized_path', 'convrot_prequant_path']) {
+            if (contextValue(context, path)) conflicts.push(path);
+        }
+        if (contextValue(context, 'convrot_weight_source') === 'prequant_checkpoint') {
+            conflicts.push('convrot_weight_source');
+        }
+        conflicts.push(...fp8NetworkConflicts(contextValue(context, 'network_args')));
+        if (!conflicts.length) return null;
+        return {
+            enabled: true, code: 'composable-int8-config-conflict',
+            reason: `Composable INT8 与 ${conflicts.join('、')} 冲突，请修改原始配置或切换底模计算路径。`,
+        };
+    }
+    if (key === 'mixed_precision') {
+        const current = String(contextValue(context, key, 'bf16')).trim().toLowerCase();
+        if (current === 'no') {
+            return {
+                enabled: true, code: 'composable-int8-mixed-precision',
+                reason: 'Composable INT8 仅支持 mixed_precision=bf16 或 fp16（不支持全精度 no / fp32）。',
+            };
+        }
+        return null;
+    }
+    const required = composableInt8RequiredValue(key);
+    if (required === undefined) return null;
+    const current = typeof required === 'boolean'
+        ? toggleEnabled(context, key) || (key === 'pipeline_parallel' && context.pipelineParallel === true)
+        : Number(contextValue(context, key, required));
+    const reason = key === 'pipeline_parallel'
+        ? 'Composable INT8 与流水线并行互斥，请关闭流水线并行或切换底模计算路径。'
+        : `Composable INT8 仅支持常驻块的 eager 训练，要求 ${key}=${required}。`;
+    return { enabled: current !== required, reason, code: `composable-int8-${key.replaceAll('_', '-')}` };
+}
+
 export function jetfireFieldModeSupported(key, values) {
     return !JETFIRE_BACKWARD_FIELD_KEYS.has(key)
         || (values?.jetfire_mode ?? FORM_UI_DEFAULTS.jetfire_mode) === 'bidirectional_int8';
@@ -329,6 +371,8 @@ export function configFieldAvailability(key, context = {}) {
         const fp8 = fp8FieldAvailability(key, context);
         if (fp8) return fp8;
     }
+    const ci8 = composableInt8FieldAvailability(key, context);
+    if (ci8) return ci8;
 
     if (key === 'dit_triton_fusion' && !choiceEnabled(contextValue(context, key, 'off'))) {
         if (pipelineParallel) {

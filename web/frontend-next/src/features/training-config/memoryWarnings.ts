@@ -1,5 +1,6 @@
 import { normalizeBooleanConfigValue } from "./domain/config-field-types.js";
 import {
+  isComposableInt8BaseCompute,
   isFp8BaseCompute,
   isJetfireBaseCompute,
   modelFamilyCapability,
@@ -32,6 +33,7 @@ export function memoryWarningDetails(draft: TrainingDraft): MemoryWarningItem[] 
   const offload = cpuOffload || unslothOffload;
   const selective = (draft.selective_checkpoint || "off") !== "off";
   const jetfire = isJetfireBaseCompute(compute);
+  const composableInt8 = isComposableInt8BaseCompute(compute);
   const fp8 = isFp8BaseCompute(compute);
   const int8 = ["int8", "i8", "int8_linear"].includes(transfer);
   const warnings: MemoryWarningItem[] = [];
@@ -122,6 +124,20 @@ export function memoryWarningDetails(draft: TrainingDraft): MemoryWarningItem[] 
     warnings.push({
       key: "torch_compile",
       message: "FP8 / MXFP8 底模要求关闭 torch.compile。",
+      fix: { label: "关闭 torch.compile", patch: { torch_compile: false } },
+    });
+  }
+  if (composableInt8 && swap) {
+    warnings.push({
+      key: auto ? "auto_block_swap" : "blocks_to_swap",
+      message: "Composable INT8 要求全部主干块常驻显存，须关闭块交换。",
+      fix: { label: "关闭块交换", patch: { auto_block_swap: false, blocks_to_swap: 0 } },
+    });
+  }
+  if (composableInt8 && enabled("torch_compile")) {
+    warnings.push({
+      key: "torch_compile",
+      message: "Composable INT8 底模要求关闭 torch.compile。",
       fix: { label: "关闭 torch.compile", patch: { torch_compile: false } },
     });
   }

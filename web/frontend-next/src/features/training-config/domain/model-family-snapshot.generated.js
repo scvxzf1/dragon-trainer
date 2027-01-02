@@ -67,6 +67,7 @@ export const FALLBACK_MODEL_FAMILIES = Object.freeze([
       "allows_cudagraphs": true,
       "runtime_base_compute": [
         "bf16",
+        "composable_int8",
         "w8a16_convrot",
         "w8a8_convrot",
         "w8a8_fp8",
@@ -202,6 +203,7 @@ export const FALLBACK_MODEL_FAMILIES = Object.freeze([
       "allows_cudagraphs": false,
       "runtime_base_compute": [
         "bf16",
+        "composable_int8",
         "nf4",
         "w8a16_convrot",
         "w8a8_convrot",
@@ -322,6 +324,7 @@ export const FALLBACK_MODEL_FAMILIES = Object.freeze([
       "allows_cudagraphs": false,
       "runtime_base_compute": [
         "bf16",
+        "composable_int8",
         "w8a8_fp8",
         "w8a8_jetfire",
         "w8a8_mxfp8"
@@ -448,6 +451,7 @@ export const FALLBACK_MODEL_FAMILIES = Object.freeze([
       "allows_cudagraphs": false,
       "runtime_base_compute": [
         "bf16",
+        "composable_int8",
         "w8a8_fp8",
         "w8a8_jetfire",
         "w8a8_mxfp8"
@@ -548,6 +552,7 @@ export const FALLBACK_MODEL_FAMILIES = Object.freeze([
       "allows_cudagraphs": false,
       "runtime_base_compute": [
         "bf16",
+        "composable_int8",
         "w8a8_fp8",
         "w8a8_jetfire",
         "w8a8_mxfp8"

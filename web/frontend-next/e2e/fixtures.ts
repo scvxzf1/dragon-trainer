@@ -108,7 +108,7 @@ const baseUiConstraints = {
   compile_seq_bands: false,
   compile_inductor_modes: [],
   allows_cudagraphs: false,
-  runtime_base_compute: ["bf16", "w8a8_fp8", "w8a8_jetfire", "w8a8_mxfp8"],
+  runtime_base_compute: ["bf16", "composable_int8", "w8a8_fp8", "w8a8_jetfire", "w8a8_mxfp8"],
   mixed_precisions: ["bf16", "fp16", "no"],
   block_swap_transfer_dtypes: ["bf16", "fp8_e4m3", "int8"],
   selective_checkpoint_modes: ["off"],
@@ -163,6 +163,7 @@ const modelFamilyCapabilities = [
       allows_cudagraphs: true,
       runtime_base_compute: [
         "bf16",
+        "composable_int8",
         "w8a16_convrot",
         "w8a8_convrot",
         "w8a8_fp8",
@@ -218,6 +219,7 @@ const modelFamilyCapabilities = [
       compile_inductor_modes: ["default"],
       runtime_base_compute: [
         "bf16",
+        "composable_int8",
         "nf4",
         "w8a16_convrot",
         "w8a8_convrot",

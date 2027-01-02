@@ -385,7 +385,7 @@ export const FIELD_OPTIONS = {
     // buffer (lowest footprint, makes swap 6/7 fit); 2 = two-buffer ring.
     block_swap_int8_staging_ring: [0, 1, 2],
     block_swap_disk_ring_size: [2, 3, 4],
-    base_compute: ['bf16', 'w8a16_convrot', 'w8a8_convrot', 'nf4', 'w8a8_jetfire', 'w8a8_fp8', 'w8a8_mxfp8'],
+    base_compute: ['bf16', 'w8a16_convrot', 'w8a8_convrot', 'nf4', 'w8a8_jetfire', 'composable_int8', 'w8a8_fp8', 'w8a8_mxfp8'],
     jetfire_mode: ['bidirectional_int8', 'forward_int8_backward_bf16'],
     jetfire_scope: ['main_blocks', 'mlp', 'all'],
     jetfire_backward_scale: ['fp32', 'e8m0'],
@@ -542,6 +542,7 @@ export const FIELD_OPTION_LABELS = {
         w8a16_convrot: 'W8A16 ConvRot 量化',
         w8a8_convrot: 'W8A8 ConvRot 量化',
         w8a8_jetfire: 'Block INT8（Jetfire，默认原生 CUDA，自动回退 Triton）',
+        composable_int8: 'Composable INT8（Rowwise H32 + Triton / cuBLASLt 组合路径）',
         w8a8_fp8: 'W8A8 FP8 RowWise（实验）',
         w8a8_mxfp8: 'W8A8 MXFP8 32×32（Blackwell 实验）',
     },

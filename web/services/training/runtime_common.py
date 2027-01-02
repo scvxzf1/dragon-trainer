@@ -9,7 +9,7 @@ from typing import Any
 
 import toml
 
-from library.config.normalize import normalize_block_int8_alias
+from library.config.normalize import normalize_base_compute_input
 from library.env import expand_env_vars_in_obj
 from web.services import config_service
 
@@ -98,7 +98,7 @@ def read_config_file_config(config_file: str) -> dict[str, Any] | None:
         return None
     expanded = expand_env_vars_in_obj(parsed)
     if isinstance(expanded, dict) and isinstance(expanded.get("base_compute"), str):
-        expanded["base_compute"] = normalize_block_int8_alias(expanded["base_compute"])
+        expanded["base_compute"] = normalize_base_compute_input(expanded["base_compute"])
     return expanded if isinstance(expanded, dict) else None
 
 

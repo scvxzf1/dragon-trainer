@@ -21,6 +21,7 @@ __all__ = [
     'BF16AutocastLinear4bit',
     'BlockInt8Bytes',
     'BlockInt8Tensor',
+    'ComposableSummary',
     'Fp8ApplySummary',
     'Fp8Linear',
     'HiggsConfig',
@@ -41,6 +42,7 @@ __all__ = [
     'QtipReferenceLinear',
     'QtipTrellisTensor',
     'QtipTritonLinear',
+    'apply_composable_int8_to_model',
     'apply_fp8_to_training_model',
     'apply_jetfire_to_training_model',
     'apply_jetfire_fused_nonlinear',
@@ -96,6 +98,8 @@ __all__ = [
 
 
 def __getattr__(name):
+    if name in {'ComposableSummary', 'apply_composable_int8_to_model'}:
+        return getattr(import_module('.composable_int8', __name__), name)
     if name in {'Fp8ApplySummary', 'apply_fp8_to_training_model'}:
         return getattr(import_module('.fp8_wiring', __name__), name)
     if name in {'Fp8Linear', 'pack_fp8_weight', 'probe_fp8_hardware_support', 'require_fp8_hardware_support'}:

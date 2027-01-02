@@ -24,6 +24,7 @@ from typing import Any, Optional
 
 from library.config.normalize import (
     JETFIRE_DX_CACHE_DEFAULTS,
+    normalize_base_compute_input,
     normalize_block_int8_alias,
     normalize_jetfire_dx_cache_option,
 )
@@ -68,7 +69,7 @@ def _action_type_str(action: argparse.Action) -> str:
         return "int"
     if t is float:
         return "float"
-    if t is str or t is normalize_block_int8_alias:
+    if t in (str, normalize_block_int8_alias, normalize_base_compute_input):
         return "str"
     name = getattr(t, "__name__", str(t))
     if name in ("Path", "PosixPath", "WindowsPath"):
@@ -401,7 +402,7 @@ def _coerce_value(spec: ConfigKey, value: Any) -> Any:
     if spec.name in JETFIRE_DX_CACHE_DEFAULTS:
         return normalize_jetfire_dx_cache_option(spec.name, value)
     if spec.name == "base_compute" and isinstance(value, str):
-        return normalize_block_int8_alias(value)
+        return normalize_base_compute_input(value)
     if spec.name == "seed":
         if value is None:
             return None

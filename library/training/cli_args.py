@@ -15,8 +15,14 @@ import logging
 import os  # noqa: F401 - used by cli_args_verification via this module
 
 from library.config.normalize import (
+    COMPOSABLE_INT8_BACKENDS,
+    COMPOSABLE_INT8_DEFAULTS,
+    COMPOSABLE_INT8_GROUP_SIZES,
+    COMPOSABLE_INT8_HADAMARD_GROUPS,
+    COMPOSABLE_INT8_SR_MODES,
+    COMPOSABLE_INT8_WT_MODES,
     JETFIRE_DX_CACHE_DEFAULTS,
-    normalize_block_int8_alias,
+    normalize_base_compute_input,
     normalize_jetfire_dx_cache_option,
 )
 from library.datasets import base as _datasets_base  # noqa: F401 - high VRAM patch point
@@ -1077,6 +1083,73 @@ class _NonNegativeIntAction(argparse.Action):
         setattr(namespace, self.dest, values)
 
 
+def _add_composable_int8_training_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--composable_int8_backend",
+        choices=list(COMPOSABLE_INT8_BACKENDS),
+        default=COMPOSABLE_INT8_DEFAULTS["composable_int8_backend"],
+        help="[EXPERIMENTAL] Kernel backend for --base_compute composable_int8 "
+        "(auto selects triton_rowwise on SM80+ and cublaslt_int8/int_mm on SM75).",
+    )
+    parser.add_argument(
+        "--composable_int8_wt_mode",
+        choices=list(COMPOSABLE_INT8_WT_MODES),
+        default=COMPOSABLE_INT8_DEFAULTS["composable_int8_wt_mode"],
+        help="[EXPERIMENTAL] Weight-transpose layout for dX under composable_int8: "
+        "scratch (default, zero per-layer W_T VRAM), prepacked, or none.",
+    )
+    parser.add_argument(
+        "--composable_int8_hadamard_group",
+        type=int,
+        choices=list(COMPOSABLE_INT8_HADAMARD_GROUPS),
+        default=COMPOSABLE_INT8_DEFAULTS["composable_int8_hadamard_group"],
+        help="[EXPERIMENTAL] Hadamard rotation block size for composable_int8 (0, 32, or 64).",
+    )
+    parser.add_argument(
+        "--composable_int8_group_size",
+        type=int,
+        choices=list(COMPOSABLE_INT8_GROUP_SIZES),
+        default=COMPOSABLE_INT8_DEFAULTS["composable_int8_group_size"],
+        help="[EXPERIMENTAL] Group size for triton_groupwise composable_int8 backend.",
+    )
+    parser.add_argument(
+        "--composable_int8_stochastic_dy",
+        action=argparse.BooleanOptionalAction,
+        default=COMPOSABLE_INT8_DEFAULTS["composable_int8_stochastic_dy"],
+        help="[EXPERIMENTAL] Stochastic rounding for dY quantization under composable_int8 (default: enabled).",
+    )
+    parser.add_argument(
+        "--composable_int8_sr_mode",
+        choices=list(COMPOSABLE_INT8_SR_MODES),
+        default=COMPOSABLE_INT8_DEFAULTS["composable_int8_sr_mode"],
+        help="[EXPERIMENTAL] Stochastic rounding RNG mode for composable_int8 (fast_hash or philox).",
+    )
+    parser.add_argument(
+        "--composable_int8_fuse_producers",
+        action=argparse.BooleanOptionalAction,
+        default=COMPOSABLE_INT8_DEFAULTS["composable_int8_fuse_producers"],
+        help="[EXPERIMENTAL] Fuse norm/activation producers into INT8 quantization on MOSS/Anima.",
+    )
+    parser.add_argument(
+        "--composable_int8_fuse_lora",
+        action=argparse.BooleanOptionalAction,
+        default=COMPOSABLE_INT8_DEFAULTS["composable_int8_fuse_lora"],
+        help="[EXPERIMENTAL] Fuse LoRA forward/backward rank epilogues into rowwise INT8 GEMMs.",
+    )
+    parser.add_argument(
+        "--composable_int8_weight_cache_dir",
+        type=str,
+        default=COMPOSABLE_INT8_DEFAULTS["composable_int8_weight_cache_dir"],
+        help="[EXPERIMENTAL] Optional directory to persist frozen pre-quantized INT8 weights/scales.",
+    )
+    parser.add_argument(
+        "--composable_int8_async_precompile",
+        action=argparse.BooleanOptionalAction,
+        default=COMPOSABLE_INT8_DEFAULTS["composable_int8_async_precompile"],
+        help="[EXPERIMENTAL] Asynchronously warm up Triton kernels during DiT model loading.",
+    )
+
+
 def _add_qtip_jetfire_training_arguments(parser: argparse.ArgumentParser) -> None:
     from library.quantization.training import QTIP_JETFIRE_BACKWARD_SCALES, QTIP_JETFIRE_SCALES
 
@@ -1280,9 +1353,9 @@ def add_dit_training_arguments(parser: argparse.ArgumentParser):
     )
     parser.add_argument(
         "--base_compute",
-        type=normalize_block_int8_alias,
+        type=normalize_base_compute_input,
         default="bf16",
-        choices=["bf16", "w8a16_convrot", "w8a8_convrot", "nf4", "w8a8_jetfire", "w8a8_fp8", "w8a8_mxfp8"],
+        choices=["bf16", "w8a16_convrot", "w8a8_convrot", "nf4", "w8a8_jetfire", "composable_int8", "w8a8_fp8", "w8a8_mxfp8"],
         help=(
             "[EXPERIMENTAL] Frozen DiT base Linear compute path. "
             "The default is bf16. Select blockint8 to use Jetfire. "
@@ -1300,11 +1373,15 @@ def add_dit_training_arguments(parser: argparse.ArgumentParser):
             "On SM75 the VRAM planner recommends --jetfire_mode bidirectional_int8 "
             "and --mixed_precision fp16 for Anima and Krea-2. Dense BF16 backward requires SM80+. "
             "See --jetfire_scope for target selection. "
+            "composable_int8 (aliases: w8a8_composable, composableint8) uses rowwise INT8 "
+            "with Triton (SM80+) or cuBLASLt/int_mm (SM75) for eager resident-block training "
+            "(no block swap, torch_compile, PP v0, or DoRA). "
             "w8a8_fp8 (rowwise) and w8a8_mxfp8 (2D MXFP8) require bf16 eager training "
             "and hardware support for both forward and backward scaled_mm."
         ),
     )
     _add_jetfire_training_arguments(parser)
+    _add_composable_int8_training_arguments(parser)
     _add_qtip_jetfire_training_arguments(parser)
     parser.add_argument(
         "--nf4_prequantized_path",

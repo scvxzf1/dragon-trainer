@@ -24,7 +24,7 @@ from library.models.latent_space import (
 
 
 T = TypeVar("T")
-_SHARED_BASE_COMPUTE = frozenset({"bf16", "w8a8_jetfire", *FP8_BASE_RECIPES})
+_SHARED_BASE_COMPUTE = frozenset({"bf16", "w8a8_jetfire", "composable_int8", *FP8_BASE_RECIPES})
 
 #: Identifier of the only stage-local PP runtime that exists (PP v0).  A family
 #: may only publish it once ``library/training/pp`` can really place, schedule and

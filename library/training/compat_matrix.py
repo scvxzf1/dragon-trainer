@@ -77,6 +77,7 @@ from library.training.compat.policy import (  # noqa: F401 - compatibility re-ex
 )
 from library.training.compat.quant_checks import (  # noqa: F401 - compatibility re-exports
     _check_block_swap_disk_slab_compat,
+    _check_composable_int8_compat,
     _check_energy_eq,
     _check_family_base_compute,
     _check_fp8_compat,
@@ -713,6 +714,13 @@ def check_training_compat(  # guard-ok: preserve established validation ordering
         device_capability=None if is_hip else device_capability,
         selected_device_capabilities=None if is_hip else selected_device_capabilities,
     )
+    _check_composable_int8_compat(
+        out, config, family_spec, active=base_compute == "composable_int8",
+        block_swap_enabled=block_swap_enabled, torch_compile=torch_compile,
+        pipeline_parallel=pipeline_parallel, is_hip=is_hip,
+        device_capability=None if is_hip else device_capability,
+        selected_device_capabilities=None if is_hip else selected_device_capabilities,
+    )
     _check_block_swap_disk_slab_compat(
         out,
         config,
@@ -787,7 +795,8 @@ def check_training_compat(  # guard-ok: preserve established validation ordering
             "base_compute",
             f"unknown base_compute={unknown_base_compute!r}; expected bf16 | fp16 | "
             "none | off | w8a16_convrot | w8a8_convrot | w8a16 | w8a8 | nf4 | w8a8_jetfire | jetfire | "
-            "blockint8 | block_int8 | w8a8_fp8 | fp8 | w8a8_mxfp8 | mxfp8",
+            "blockint8 | block_int8 | composable_int8 | w8a8_composable | composableint8 | "
+            "w8a8_fp8 | fp8 | w8a8_mxfp8 | mxfp8",
         )
 
     # ConvRot on attention linears + flash + torch.compile can materialize

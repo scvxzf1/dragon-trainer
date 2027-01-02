@@ -147,6 +147,18 @@ export function isJetfireBaseCompute(value) {
     return ['w8a8_jetfire', 'jetfire', 'blockint8', 'block_int8'].includes(String(value).trim().toLowerCase());
 }
 
+export function isComposableInt8BaseCompute(value) {
+    return ['composable_int8', 'w8a8_composable', 'composableint8', 'composable-int8'].includes(
+        String(value).trim().toLowerCase(),
+    );
+}
+
+export function composableInt8RequiredValue(key) {
+    if (['torch_compile', 'pipeline_parallel', 'nf4_dir1', 'dora_wd', 'auto_block_swap'].includes(key)) return false;
+    if (key === 'blocks_to_swap') return 0;
+    return undefined;
+}
+
 export function isFp8BaseCompute(value) {
     return ['w8a8_fp8', 'w8a8_mxfp8', 'fp8', 'mxfp8'].includes(String(value).trim().toLowerCase());
 }
@@ -175,6 +187,12 @@ export function modelFamilyOptionSupported(fieldKey, family, option, context) {
     if (isFp8BaseCompute(context?.values?.base_compute)) {
         const required = fp8RequiredValue(fieldKey, context.values);
         if (required !== undefined && lower !== String(required)) return false;
+    }
+    if (isComposableInt8BaseCompute(context?.values?.base_compute)) {
+        const required = composableInt8RequiredValue(fieldKey);
+        if (required !== undefined && lower !== String(required)) return false;
+        if (fieldKey === 'mixed_precision' && lower === 'no') return false;
+        if (fieldKey === 'precision_preference' && lower === 'fp32') return false;
     }
     if (fieldKey === 'base_compute') {
         if (lower === 'nf4' && pipelineParallelEnabled(context)) return false;

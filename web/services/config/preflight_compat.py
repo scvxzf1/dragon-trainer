@@ -116,7 +116,7 @@ def _fp16_inner_path_requires_probe(cfg: dict[str, Any]) -> bool:
     if any(_flag_enabled(cfg, flag) for flag in FP16_INNER_PATH_FLAGS):
         return True
     try:
-        return normalize_base_compute(cfg.get("base_compute")) == "w8a8_jetfire"
+        return normalize_base_compute(cfg.get("base_compute")) in {"w8a8_jetfire", "composable_int8"}
     except ValueError:
         # Leave invalid_base_compute reporting to check_training_compat.
         return False

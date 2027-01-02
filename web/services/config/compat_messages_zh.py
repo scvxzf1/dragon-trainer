@@ -19,7 +19,78 @@ STATIC_COMPAT_MESSAGES_ZH: dict[str, str] = {
     "invalid_base_compute": (
         "base_compute 取值不受支持；允许取值：bf16、fp16、none、off、"
         "w8a16_convrot、w8a8_convrot、w8a16、w8a8、nf4、w8a8_jetfire、jetfire、"
-        "blockint8、block_int8、w8a8_fp8、fp8、w8a8_mxfp8、mxfp8。"
+        "blockint8、block_int8、composable_int8、w8a8_composable、composableint8、"
+        "w8a8_fp8、fp8、w8a8_mxfp8、mxfp8。"
+    ),
+    "hip_composable_int8": (
+        "ROCm/HIP 暂未验证 base_compute=composable_int8，请改用 bf16 或 w8a8_jetfire。"
+    ),
+    "invalid_composable_int8_backend": (
+        "composable_int8_backend 仅支持 auto、triton_rowwise、cublaslt_int8、int_mm、"
+        "triton_groupwise、tilelang_rowwise 或 tilelang_k32。"
+    ),
+    "invalid_composable_int8_wt_mode": (
+        "composable_int8_wt_mode 仅支持 scratch、prepacked 或 none。"
+    ),
+    "invalid_composable_int8_hadamard_group": (
+        "composable_int8_hadamard_group 仅支持整数 0、32 或 64。"
+    ),
+    "invalid_composable_int8_group_size": (
+        "composable_int8_group_size 仅支持整数 32、64、128 或 256。"
+    ),
+    "invalid_composable_int8_sr_mode": (
+        "composable_int8_sr_mode 仅支持 fast_hash 或 philox。"
+    ),
+    "invalid_composable_int8_stochastic_dy": (
+        "composable_int8_stochastic_dy 仅支持布尔值（true / false）。"
+    ),
+    "invalid_composable_int8_fuse_producers": (
+        "composable_int8_fuse_producers 仅支持布尔值（true / false）。"
+    ),
+    "invalid_composable_int8_fuse_lora": (
+        "composable_int8_fuse_lora 仅支持布尔值（true / false）。"
+    ),
+    "invalid_composable_int8_async_precompile": (
+        "composable_int8_async_precompile 仅支持布尔值（true / false）。"
+    ),
+    "invalid_composable_int8_weight_cache_dir": (
+        "composable_int8_weight_cache_dir 必须是合法目录字符串（禁止包含 '..' 上级目录段）。"
+    ),
+    "composable_int8_mixed_precision": (
+        "Composable INT8 仅支持 mixed_precision=bf16 或 fp16（不支持全精度 no / fp32）。"
+    ),
+    "composable_int8_torch_compile": (
+        "Composable INT8 暂不支持 torch_compile=true，请保持 eager 模式。"
+    ),
+    "composable_int8_pipeline_parallel": (
+        "Composable INT8 与流水线并行（PP v0）互斥，请关闭 pipeline_parallel。"
+    ),
+    "composable_int8_blocks_to_swap": (
+        "Composable INT8 要求全部主干块常驻显存，请设置 blocks_to_swap=0 并关闭 auto_block_swap（Qwen 预览换块亦须为 0）。"
+    ),
+    "composable_int8_nf4": (
+        "Composable INT8 不能与 nf4_prequantized_path 或 nf4_dir1 同时使用。"
+    ),
+    "composable_int8_convrot": (
+        "Composable INT8 不能与 ConvRot 预量化权重同时使用。"
+    ),
+    "composable_int8_dora": (
+        "Composable INT8 不支持 DoRA 适配器，请关闭 dora_wd / use_dora。"
+    ),
+    "composable_int8_train_base": (
+        "Composable INT8 要求底模权重保持冻结，不能与解冻底模选项同用。"
+    ),
+    "composable_int8_hadamard_backend": (
+        "启用 Hadamard 旋转时，composable_int8_backend 仅支持 auto、triton_rowwise、cublaslt_int8 或 int_mm。"
+    ),
+    "composable_int8_cublaslt_wt_mode": (
+        "cuBLASLt INT8 后端（SM75 auto 或显式 cublaslt_int8）不支持 wt_mode=none，请改用 scratch 或 prepacked。"
+    ),
+    "composable_int8_requires_sm75": (
+        "Composable INT8 需要 SM75 及以上 CUDA 显卡。"
+    ),
+    "composable_int8_triton_gemm_requires_sm80": (
+        "Triton INT8 GEMM 后端（triton_rowwise / triton_groupwise）需要 SM80 及以上显卡；SM75 请使用 auto、cublaslt_int8 或 int_mm。"
     ),
     "invalid_jetfire_mode": (
         "jetfire_mode 仅支持 bidirectional_int8 或 forward_int8_backward_bf16。"
@@ -161,7 +232,7 @@ STATIC_COMPAT_MESSAGES_ZH: dict[str, str] = {
         "直接报错，compat_unverified_policy 任何档位都不会放行。"
     ),
     "qwen_image_2_1_base_compute": (
-        "Qwen Image 2.1 的底模计算支持 bf16、w8a8_jetfire、w8a8_fp8 和 w8a8_mxfp8，不支持运行期 NF4 或 ConvRot。"
+        "Qwen Image 2.1 的底模计算支持 bf16、w8a8_jetfire、composable_int8、w8a8_fp8 和 w8a8_mxfp8，不支持运行期 NF4 或 ConvRot。"
         "预量化 mixed-NF4 权重必须使用 base_compute=bf16。"
     ),
     "qwen_image_2_1_mixed_nf4_base_compute": (
@@ -275,7 +346,7 @@ STATIC_COMPAT_MESSAGES_ZH: dict[str, str] = {
         "Z-Image 默认要求 mixed_precision=bf16；自适应 FP16/FP32 或纯 FP32 路径需配合 torch/sdpa 注意力。"
     ),
     "z_image_base_compute": (
-        "Z-Image 的底模计算支持 bf16、w8a8_jetfire、w8a8_fp8 和 w8a8_mxfp8，不支持运行期 NF4 或 ConvRot。"
+        "Z-Image 的底模计算支持 bf16、w8a8_jetfire、composable_int8、w8a8_fp8 和 w8a8_mxfp8，不支持运行期 NF4 或 ConvRot。"
         "预量化 mixed-NF4 权重必须使用 base_compute=bf16。"
     ),
     "z_image_mixed_nf4_base_compute": (
@@ -312,7 +383,7 @@ STATIC_COMPAT_MESSAGES_ZH: dict[str, str] = {
         "以便为每种标签组合预编码文本缓存。"
     ),
     "moss_image_base_compute": (
-        "MOSS-Image 的底模计算支持 bf16、w8a8_jetfire、w8a8_fp8 和 w8a8_mxfp8，不支持运行期 DiT NF4 或 ConvRot。"
+        "MOSS-Image 的底模计算支持 bf16、w8a8_jetfire、composable_int8、w8a8_fp8 和 w8a8_mxfp8，不支持运行期 DiT NF4 或 ConvRot。"
         "文本编码器量化由 moss_te_quantization 单独控制。"
     ),
     "moss_image_int8_experimental": (

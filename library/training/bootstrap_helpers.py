@@ -454,6 +454,16 @@ def maybe_apply_jetfire_base(args, network, *, unet=None, accelerator=None) -> b
     return True
 
 
+def maybe_apply_composable_int8_base(args, network, *, unet=None, accelerator=None) -> bool:
+    if normalize_base_compute(getattr(args, "base_compute", "bf16")) != "composable_int8":
+        return False
+    from library.quantization.composable_int8.training_wiring import (
+        maybe_apply_composable_int8_base as _apply,
+    )
+
+    return _apply(args, network, unet=unet, accelerator=accelerator)
+
+
 def maybe_apply_fp8_base(args, network, *, unet=None, accelerator=None) -> bool:
     base_compute = normalize_base_compute(getattr(args, "base_compute", "bf16"))
     recipe = FP8_BASE_RECIPES.get(base_compute)
@@ -531,6 +541,7 @@ __all__ = [
     "maybe_enable_krea2_attn_fp16",
     "maybe_apply_convrot_base",
     "maybe_apply_jetfire_base",
+    "maybe_apply_composable_int8_base",
     "maybe_apply_fp8_base",
     "should_auto_enable_lora_fp32_compute",
 ]
