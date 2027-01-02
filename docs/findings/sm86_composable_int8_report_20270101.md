@@ -273,3 +273,31 @@
 
 - CPU 单测：`tests/test_composable_int8_cpu.py` **67 passed in 6.31s**。
 - 证据文件：`/mnt/nvme512-nv2/sm86_composable_int8_20270101/coldstart_runs/cs_{dedup_50,async2_50,final_cold_50,final_warm_15}.json`。
+
+---
+
+## 11. 统一分支：SM86 + SM75 合流、`backend="auto"` 与持久化预量化权重缓存（`codex/composable-int8-unified`）
+
+将 SM86 冷启动分支（`fc774a07`）与 SM75 分支（`08480212`）合并为统一隔离分支 `codex/composable-int8-unified`（合并提交 `9d5ed269`，仅 3 处小冲突），并新增两项能力：
+
+1. **`resolve_backend("auto", device)`**（`moss_hook.py` / `__init__.py`）：
+   - `SM80+` → `triton_rowwise`；
+   - `SM75` → `cublaslt_int8`（若 `libcublasLt.so.13` 不可用则回退 `int_mm`）；
+   - `SM<75` → 显式报错 fail-closed。
+2. **冻结底模持久化预量化权重缓存**（新增 `_weight_cache.py`）：
+   - 通过 `weight_cache_dir` 原子写入 `weights_int8.safetensors` + `scales_fp32.safetensors` + `manifest.json`（含 schema、采样内容与 `w.dtype` 指纹、量化契约与层形状表）；
+   - 权重变更、量化参数变更（如 `H=32 → 0`）或 manifest 损坏均安全回退为 miss。
+   - 注意：指纹包含 `w.dtype`，因此 BF16（SM86）与 FP16（SM75）应使用各自独立目录以免互相覆盖。
+
+### 双卡真机验收（MOSS 42L，`retain_attention`，`backend="auto"`，`wt_mode="scratch"`，`H32+SR`，126 producers，fused LoRA）
+
+| 运行 | 卡 / 自动后端 / 缓存 | `load_s` | `pack_s` | `first_upd_s` | `s1` ms | 稳态中位 ms (CV) | `alloc / res` GiB | `lossN / gnN` |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `ga102_miss2` | GA102 / `triton_rowwise` / miss（含写 4.5G） | 1.87 s | 8.19 s | 14.61 s | 1740.1 | 1386.29 (0.21%) | 8.319 / 9.555 | 0.46354 / 0.01891 |
+| **`ga102_hit2`** | GA102 / `triton_rowwise` / **hit** | 1.80 s | **0.07 s** | **7.71 s (-47.2%)** | 3374.1 | **1392.40 (0.17%)** | 8.320 / 9.545 | 0.46383 / 0.02247 |
+| `t10_hit` | T10 / `cublaslt_int8` / miss（跨 dtype 未命中） | 5.76 s | 10.82 s | 28.17 s | 9009.9 | **3633.42 (0.49%)** | 8.464 / 9.062 | 0.45384 / 0.01890 |
+| **`t10_hit2`** | T10 / `cublaslt_int8` / **hit** | 5.75 s | **0.10 s** | **14.02 s (-50.2%)** | 5497.4 | **3682.94 (0.44%)** | 8.465 / 9.053 | 0.45384 / 0.01890 |
+
+- CPU 单测：`tests/test_composable_int8_cpu.py` **72 passed in 5.69s**（新增 `resolve_backend`、权重缓存命中/字节一致/变更失效/损坏回退与 SM75 64 KiB candidate 过滤测试）。
+- 说明：首次 `ga102_miss`（`pack=88.68 s`）受服务重启后冷页缓存/写回影响，紧随的干净目录复测 `ga102_miss2` 正常为 `8.19 s`。
+- 证据文件：`/mnt/nvme512-nv2/sm86_composable_int8_20270101/unified_runs/{ga102_miss,ga102_hit,t10_hit,t10_hit2,ga102_miss2,ga102_hit2}.json`（未入库）。

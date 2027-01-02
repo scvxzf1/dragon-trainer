@@ -32,6 +32,29 @@ class ComposableSummary:
     producers_skipped: int = 0
     producer_skip_reasons: tuple[str, ...] = ()
     scratch_bytes: int = 0  # Largest lazy transpose workspace for a single stream.
+    weight_cache_hit: bool = False
+
+
+def resolve_backend(backend: str, device: str | torch.device = "cuda:0") -> str:
+    """Resolve 'auto' to the verified architecture-optimal backend (fail-closed on sm<75)."""
+    if backend != "auto":
+        if backend not in BACKENDS:
+            raise ValueError(f"Unsupported backend: {backend!r}")
+        return backend
+    dev = torch.device(device)
+    if dev.type != "cuda":
+        return "triton_rowwise"
+    major, minor = torch.cuda.get_device_capability(dev)
+    if (major, minor) >= (8, 0):
+        return "triton_rowwise"
+    if (major, minor) == (7, 5):
+        try:
+            from ._cublaslt import _load
+            _load()
+            return "cublaslt_int8"
+        except (OSError, RuntimeError):
+            return "int_mm"
+    raise ValueError(f"Composable INT8 'auto' requires SM75+ CUDA (got SM{major}{minor})")
 
 
 def _adapters(layer: nn.Linear, attached: list[nn.Module], name: str) -> list[nn.Module]:
@@ -50,7 +73,7 @@ def _adapters(layer: nn.Linear, attached: list[nn.Module], name: str) -> list[nn
     return chain
 
 
-def _targets(model: nn.Module, network: nn.Module, opt: Options) -> list[tuple[nn.Linear, list[nn.Module]]]:
+def _targets(model: nn.Module, network: nn.Module, opt: Options) -> list[tuple[str, nn.Linear, list[nn.Module]]]:
     by_base = collect_loras_by_linear(network, method_name="Composable INT8")
     targets = []
     for paths in iter_unique_linear_aliases(model):
@@ -68,28 +91,42 @@ def _targets(model: nn.Module, network: nn.Module, opt: Options) -> list[tuple[n
             raise ValueError(f"{paths[0]}: K32 projections must be aligned on both axes")
         if opt.backend in ("int_mm", "cublaslt_int8") and (n % 8 or k % 8):
             raise ValueError(f"{paths[0]}: {opt.backend} requires both dimensions aligned to 8")
-        targets.append((layer, _adapters(layer, by_base.get(id(layer), []), paths[0])))
+        targets.append((paths[0], layer, _adapters(layer, by_base.get(id(layer), []), paths[0])))
     if not targets:
         raise ValueError("No frozen main-block projections found")
     return targets
 
 
-def _install(layer: nn.Linear, adapters: list[nn.Module], opt: Options,
-             device: torch.device) -> tuple[int, int, int]:
+def _install(
+    layer: nn.Linear,
+    adapters: list[nn.Module],
+    opt: Options,
+    device: torch.device,
+    *,
+    cached: tuple[torch.Tensor, torch.Tensor] | None = None,
+) -> tuple[int, int, int, torch.Tensor, torch.Tensor]:
     home = layer.weight.device
-    w, sw = opt.pack(layer.weight.detach().to(device))
-    wt = w.t().contiguous().to(home) if opt.wt_mode == "prepacked" else None
-    layer.register_buffer("_ci8_w", w.to(home), persistent=False)
+    if cached is not None:
+        w_cpu, sw_cpu = cached
+        w_home = w_cpu.to(home)
+        sw_home = sw_cpu.to(home)
+        wt = w_home.t().contiguous() if opt.wt_mode == "prepacked" else None
+    else:
+        w, sw = opt.pack(layer.weight.detach().to(device))
+        wt = w.t().contiguous().to(home) if opt.wt_mode == "prepacked" else None
+        w_home = w.to(home)
+        sw_home = sw.to(home)
+    layer.register_buffer("_ci8_w", w_home, persistent=False)
     layer.register_buffer("_ci8_wt", wt, persistent=False)
     # Preserve the bit pattern across model.to(dtype=...).
-    layer.register_buffer("_ci8_scale_bits", sw.view(torch.int32).to(home), persistent=False)
+    layer.register_buffer("_ci8_scale_bits", sw_home.view(torch.int32), persistent=False)
     base = make_base(layer, opt)
     if not adapters:
         layer.forward = base
     install_lora_base_forward(layer, adapters, base)
     if opt.fuse_lora and opt.backend in ("triton_rowwise", "cublaslt_int8", "int_mm") and len(adapters) == 1:
         bind_lora(layer, adapters[0], opt)
-    return w.nbytes, wt.nbytes if wt is not None else 0, sw.nbytes
+    return w_home.nbytes, wt.nbytes if wt is not None else 0, sw_home.nbytes, w_home, sw_home
 
 
 @torch.no_grad()
@@ -98,13 +135,17 @@ def apply_composable_int8_to_model(
     wt_mode: str = "prepacked", stochastic_dy: bool = False, group_size: int = 128,
     hadamard_group: int = 0, fuse_producers: bool = False, tuner_cache_dir: str | None = None,
     pack_device: str | torch.device = "cuda:0", fuse_lora: bool = False, sr_mode: str = "fast_hash",
+    weight_cache_dir: str | None = None,
 ) -> ComposableSummary:
     """Pack resident main-block Linears with optional MOSS or Anima producers.
 
     With wt_mode="scratch", dX reuses one lazy INT8 transpose per device and stream.
-    Plain rank <=64 LoRA fusion is optional on triton_rowwise.
+    backend="auto" selects triton_rowwise on SM80+ and cublaslt_int8 (or int_mm) on SM75.
+    weight_cache_dir persists frozen INT8 weights/scales to skip repeated packing.
     """
     _sr_code(stochastic_dy, sr_mode)
+    device = torch.device(pack_device)
+    backend = resolve_backend(backend, device)
     if backend not in BACKENDS or wt_mode not in ("none", "prepacked", "scratch"):
         raise ValueError(f"Unsupported backend or wt_mode: {backend!r}, {wt_mode!r}")
     if group_size not in GROUPS or hadamard_group not in (0, 32, 64):
@@ -116,7 +157,6 @@ def apply_composable_int8_to_model(
         raise ValueError("Composable INT8 requires resident blocks")
     for root in (model, network):
         raise_if_compiled(root, context="Composable INT8")
-    device = torch.device(pack_device)
     opt = Options(backend, wt_mode, stochastic_dy, group_size, hadamard_group, tuner_cache_dir,
                   fuse_lora=fuse_lora, sr_mode=sr_mode)
     targets = _targets(model, network, opt)
@@ -136,8 +176,34 @@ def apply_composable_int8_to_model(
         if hasattr(block, "_qkv_cache"):
             block._qkv_cache = None
             block._allow_qkv_pack = False
+
+    cached_map = None
+    fingerprint = ""
+    path_layers = [(p, layer) for p, layer, _ in targets]
+    layer_shapes = [[p, list(layer.weight.shape)] for p, layer in path_layers]
+    if weight_cache_dir is not None:
+        from ._weight_cache import compute_weight_fingerprint, load_cached_weights, save_cached_weights
+        fingerprint = compute_weight_fingerprint(
+            path_layers, hadamard_group=opt.hadamard_group, group=opt.group, square=opt.square,
+        )
+        cached_map = load_cached_weights(weight_cache_dir, path_layers, fingerprint)
+    cache_hit = cached_map is not None
+
     # Release the original storage layer by layer to bound packing peak memory.
-    sizes = [_install(layer, adapters, opt, device) for layer, adapters in targets]
+    sizes = []
+    to_save: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+    for path, layer, adapters in targets:
+        w_nbytes, wt_nbytes, s_nbytes, w_home, sw_home = _install(
+            layer, adapters, opt, device, cached=cached_map[path] if cached_map is not None else None,
+        )
+        sizes.append((w_nbytes, wt_nbytes, s_nbytes))
+        if weight_cache_dir is not None and not cache_hit:
+            to_save[path] = (w_home, sw_home)
+    if weight_cache_dir is not None and not cache_hit:
+        save_cached_weights(
+            weight_cache_dir, layer_shapes, to_save, fingerprint,
+            hadamard_group=opt.hadamard_group, group=opt.group, square=opt.square,
+        )
     if device.type == "cuda":
         torch.cuda.synchronize(device)
     ms = (perf_counter() - started) * 1000
@@ -152,7 +218,7 @@ def apply_composable_int8_to_model(
     weights, transposes, scales = map(sum, zip(*sizes))
     scratch = max(size[0] for size in sizes) if wt_mode == "scratch" else 0
     return ComposableSummary(len(sizes), weights, transposes, scales, ms, backend, wt_mode,
-                             fused, skipped, reasons, scratch)
+                             fused, skipped, reasons, scratch, weight_cache_hit=cache_hit)
 
 
 apply_composable_int8_to_moss = apply_composable_int8_to_model

@@ -748,11 +748,19 @@ def test_sm86_rowwise_prior_and_tune_modes(monkeypatch, tmp_path):
 
     # Non-SM86 hardware has no SM86 prior and falls back to fast_candidates cleanly.
     monkeypatch.setattr(_tuning, "_WINNERS", {})
-    monkeypatch.setattr(_tuning, "_hardware", lambda _dev: ("Tesla T10", 75, 40))
+    monkeypatch.setattr(_tuning, "_hardware", lambda _dev: ("RTX 4090", 89, 128))
     timed.clear()
     monkeypatch.setattr(_tuning, "_time", fake_time)
     _tuning.tune(x, key, full, launched.append, str(tmp_path), fast_candidates=fast)
     assert set(timed) == set(fast) and launched[-1] == preferred
+
+    # SM75 filters out tiles exceeding its 64 KiB opt-in shared memory budget.
+    monkeypatch.setattr(_tuning, "_WINNERS", {})
+    monkeypatch.setattr(_tuning, "_hardware", lambda _dev: ("Tesla T10", 75, 56))
+    timed.clear()
+    _tuning.tune(x, key, full, launched.append, str(tmp_path), fast_candidates=fast)
+    expected_sm75 = {c for c in fast if _tuning._fits_sm(75, key, c)}
+    assert set(timed) == expected_sm75 and len(expected_sm75) < len(fast) and launched[-1] == preferred
 
 
 def test_retained_cache_lifetime_and_producer_sharing_on_replay(monkeypatch, rng):
@@ -819,3 +827,87 @@ def test_retained_cache_lifetime_and_producer_sharing_on_replay(monkeypatch, rng
     assert all(a.lora_up.weight.grad is not None for a in adapters)
     # The caller still owns loss when starting the next forward.
     assert all(t() is None for t in cached)
+
+
+def test_resolve_backend_auto(monkeypatch):
+    from library.quantization.composable_int8 import _cublaslt, resolve_backend
+
+    assert resolve_backend("auto", "cpu") == "triton_rowwise"
+    assert resolve_backend("int_mm", "cpu") == "int_mm"
+    with pytest.raises(ValueError, match="Unsupported backend"):
+        resolve_backend("nonexistent", "cpu")
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (8, 6))
+    assert resolve_backend("auto", "cuda:0") == "triton_rowwise"
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (7, 5))
+    monkeypatch.setattr(_cublaslt, "_load", lambda: object())
+    assert resolve_backend("auto", "cuda:0") == "cublaslt_int8"
+    monkeypatch.setattr(_cublaslt, "_load", lambda: (_ for _ in ()).throw(OSError("missing")))
+    assert resolve_backend("auto", "cuda:0") == "int_mm"
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (7, 0))
+    with pytest.raises(ValueError, match="SM75\\+"):
+        resolve_backend("auto", "cuda:0")
+
+
+def test_persistent_weight_cache_hit_miss_and_invalidation(monkeypatch, tmp_path, rng):
+    def make_pair(seed_offset=0):
+        g = torch.Generator(device="cpu").manual_seed(1234 + seed_offset)
+        l1 = nn.Linear(64, 32, bias=False)
+        l2 = nn.Linear(32, 64, bias=False)
+        with torch.no_grad():
+            l1.weight.copy_(torch.randn(32, 64, generator=g))
+            l2.weight.copy_(torch.randn(64, 32, generator=g))
+        m = _model([l1, l2])
+        ads = [_attach(l1), _attach(l2)]
+        return m, ads, (l1, l2)
+
+    cache_dir = tmp_path / "wcache"
+    m1, ads1, (l1a, l2a) = make_pair(0)
+    s1 = apply_composable_int8_to_model(
+        m1, SimpleNamespace(unet_loras=ads1), backend="auto", wt_mode="scratch",
+        hadamard_group=32, pack_device="cpu", weight_cache_dir=str(cache_dir),
+    )
+    assert s1.backend == "triton_rowwise" and not s1.weight_cache_hit
+    assert (cache_dir / "manifest.json").is_file()
+    assert (cache_dir / "weights_int8.safetensors").is_file()
+    assert (cache_dir / "scales_fp32.safetensors").is_file()
+
+    # Exact hit: must not invoke Options.pack and must produce bit-identical buffers.
+    m2, ads2, (l1b, l2b) = make_pair(0)
+    orig_pack = Options.pack
+    monkeypatch.setattr(Options, "pack", lambda *_a, **_kw: pytest.fail("cache hit must skip pack"))
+    s2 = apply_composable_int8_to_model(
+        m2, SimpleNamespace(unet_loras=ads2), backend="auto", wt_mode="scratch",
+        hadamard_group=32, pack_device="cpu", weight_cache_dir=str(cache_dir),
+    )
+    assert s2.weight_cache_hit
+    assert torch.equal(l1a._ci8_w, l1b._ci8_w) and torch.equal(l1a._ci8_scale_bits, l1b._ci8_scale_bits)
+    assert torch.equal(l2a._ci8_w, l2b._ci8_w) and torch.equal(l2a._ci8_scale_bits, l2b._ci8_scale_bits)
+
+    # Weight mutation invalidates cache cleanly.
+    monkeypatch.setattr(Options, "pack", orig_pack)
+    m3, ads3, _ = make_pair(99)
+    s3 = apply_composable_int8_to_model(
+        m3, SimpleNamespace(unet_loras=ads3), backend="auto", wt_mode="scratch",
+        hadamard_group=32, pack_device="cpu", weight_cache_dir=str(cache_dir),
+    )
+    assert not s3.weight_cache_hit
+
+    # Quant contract change (H=0 vs H=32) invalidates cache cleanly.
+    m4, ads4, _ = make_pair(99)
+    s4 = apply_composable_int8_to_model(
+        m4, SimpleNamespace(unet_loras=ads4), backend="auto", wt_mode="scratch",
+        hadamard_group=0, pack_device="cpu", weight_cache_dir=str(cache_dir),
+    )
+    assert not s4.weight_cache_hit
+
+    # Corrupt manifest degrades cleanly to miss.
+    (cache_dir / "manifest.json").write_text("{corrupt")
+    m5, ads5, _ = make_pair(99)
+    s5 = apply_composable_int8_to_model(
+        m5, SimpleNamespace(unet_loras=ads5), backend="auto", wt_mode="scratch",
+        hadamard_group=0, pack_device="cpu", weight_cache_dir=str(cache_dir),
+    )
+    assert not s5.weight_cache_hit
