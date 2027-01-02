@@ -301,3 +301,40 @@
 - CPU 单测：`tests/test_composable_int8_cpu.py` **72 passed in 5.69s**（新增 `resolve_backend`、权重缓存命中/字节一致/变更失效/损坏回退与 SM75 64 KiB candidate 过滤测试）。
 - 说明：首次 `ga102_miss`（`pack=88.68 s`）受服务重启后冷页缓存/写回影响，紧随的干净目录复测 `ga102_miss2` 正常为 `8.19 s`。
 - 证据文件：`/mnt/nvme512-nv2/sm86_composable_int8_20270101/unified_runs/{ga102_miss,ga102_hit,t10_hit,t10_hit2,ga102_miss2,ga102_hit2}.json`（未入库）。
+
+---
+
+## 12. P0 收口：权重缓存 v2 加固、2×2 启动消融与 `train.py` CLI 冒烟（2027-01-02）
+
+### 12.1 权重缓存 v2（`_weight_cache.py`）与预编译暴露等待修正
+
+针对复核发现的三处正确性隐患，将 schema 升级至 `v2` 并补齐单测（`tests/test_composable_int8_cpu.py`）：
+1. **100% 全字节并行密码学指纹**：淘汰 192 元素稀疏采样，改为对所有目标权重字节（`memoryview`）执行 16 线程并行 `BLAKE2b-256`（≥32 MiB 启用并发）；复现评审用例（`3072×3072` BF16 仅修改 `flat[100]`）稳定触发指纹变更与 cache miss。
+2. **自动隔离目录结构**：`<cache_dir>/<model_id_32hex>/<scheme>-h<hadamard>-<dtype>-v2/`，同一根目录可安全并存 BF16（SM80+）与 FP16（SM75）及不同 H/scheme/schema。
+3. **原子暂存目录发布**：先写入 `.staging-<spec>-<pid>-<uuid>/` 并 `fsync`，再以 `os.rename(staging, slot)` 原子发布；并发命中有效 slot 直接丢弃 staging，发现损坏 slot 则移走至 `.corrupt-*` 并自愈。
+4. **严格 scale 与载荷完整性校验**：`manifest.json` 记录 `weights_bytes`、`scales_bytes`、`weights_digest`、`scales_digest`；加载时校验精确 key 集合、file size、`w.dtype==int8`、`s.dtype==float32`、精确 `expected_scale_shape`、有限性（无 NaN/Inf）、符号（rowwise/groupwise `> 0`、k32 `>= 0`）及全字节 `BLAKE2b-256` 摘要。
+5. **暴露等待计时修复**（`_precompile.py`）：`PrecompileHandle.wait()` 改为从进入 `wait()` 起计时，直接反映真实阻塞等待毫秒数。
+
+### 12.2 GA102 2×2 权重缓存 × Triton 编译缓存启动消融（MOSS 42L）
+
+配置：GA102 (`GPU-9bbe681a-4cef-322d-bac9-bc67f2dc0b8e`)，MOSS 42L，`896×1200`（`4539` tokens），BF16，LoRA 16/16（252 层），`moss_triton_fusion="all"` + `dit_triton_fusion="rope"`，`retain_attention/flash`，`backend="auto"`（`triton_rowwise`），`wt_mode="scratch"`，`H32+SR`，`steps=10 / warmup=3`。
+
+| 运行 | 权重缓存 | Triton 缓存 | `async_workers` | `hit` | `cubin` | `load_s` | `pack_s` | `to_gpu_s` | `wait_s` | `first_upd_s` | `s1` ms | `s2` ms | 稳态中位 ms (CV) | `alloc / res` GiB | `lossN` |
+| --- | --- | --- | ---: | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `arm1_w0_t0_async2` | 空 | 空 | 2 | False | 0→21 | 1.94 | 17.71 | 1.98 | 0.001 | 25.66 | 3135.5 | 1260.2 | 1268.03 (0.24%) | 8.319 / 9.572 | 0.45407 |
+| `arm2_w1_t0_async2` | 命中 | 空 | 2 | True | 0→21 | 2.01 | 2.43 | 2.23 | 1.872 | 12.59 | 3243.7 | 1270.0 | 1267.93 (0.28%) | 8.319 / 9.562 | 0.45403 |
+| `arm3_w0_t1_async2` | 空 | 命中 | 2 | False | 21→21 | 1.96 | 10.58 | 1.88 | 0.000 | 17.07 | **1599.2** | 1271.3 | 1271.92 (0.15%) | 8.319 / 9.572 | 0.45417 |
+| **`arm4_w1_t1_async2`** | **命中** | **命中** | **2** | **True** | 21→21 | 1.99 | **2.01** | 1.98 | **0.000** | **8.79** | **1746.1** | 1271.6 | 1279.00 (0.20%) | 8.319 / 9.562 | 0.45395 |
+| `arm5_w1_t1_async0` | 命中 | 命中 | 0 | True | 21→21 | 1.91 | 2.02 | 1.90 | 0.000 | 10.15 | **3330.4** | 1276.2 | 1280.26 (0.09%) | 8.319 / 9.562 | 0.45417 |
+
+- **§11 中 `1.74 s` vs `3.37 s` 首步差异精确归因**：`arm4`（`async=2`）与 `arm5`（`async=0`）在双缓存全命中（`21→21` cubin）下仅差后台预编译线程；`async=2` 在模型加载/打包期间将 cubin 预载入 CUDA 上下文，把首步由 `3330.4 ms` 压至 `1746.1 ms`（**-1.58 s**），`first_upd_s` 由 `10.15 s` 降至 **`8.79 s`**。
+- **叠加 `dit_triton_fusion="rope"`**：稳态中位由 §11 的 `1386–1392 ms` 进一步降至 **`1268–1280 ms`**（**-8%**）。
+- **双卡共享根目录真机验证**：`shared_wcache_v2/` 下并行写入/读取 `864431b681e989ec31fe789ff980617d/rowwise-h32-bf16-v2`（GA102, `4.5G`）与 `9bc6928ed156fdc65e9a6d387e5a5b1b/rowwise-h32-fp16-v2`（T10, `4.5G`），零冲突、零残留 staging。
+- **证据目录**：`/mnt/nvme512-nv2/sm86_composable_int8_20270101/p0_followup_20270102/cache_matrix/`（未入库）。
+
+### 12.3 主干 `train.py --base_compute composable_int8` 3 步端到端 CLI 冒烟（GA102）
+
+经提交 `36ee722e` 的主干 CLI 入口实跑 3 步多分辨率 MOSS 42L 训练（命中 `shared_wcache_v2`）：
+- 运行日志确认：`backend=triton_rowwise wt_mode=scratch h=32 sr=True(fast_hash) fuse_producers=True(126/0) fuse_lora=True layers=252 cache_hit=True pack_ms=2057.3 precompile_wait_ms=0.0`，`wt_bytes=0`，`scratch_bytes=50331648`（48 MiB）。
+- 导出权重元数据校验通过：`ss_base_compute=composable_int8`、`ss_composable_int8_backend=triton_rowwise`、`ss_composable_int8_weight_cache_hit=true`、`ss_composable_int8_packed_layers=252`、`ss_composable_int8_producers_fused=126`，共 `756` 个键（零 `_ci8_` 泄漏）。
+- 峰值 `alloc / res = 8.73 / 9.03 GiB`，第 2 步 `recent_s_per_step=1.40 s/it`，退出码 `0`（证据：`/mnt/nvme512-nv2/sm86_composable_int8_20270101/p0_followup_20270102/cli_smoke/train.log`）。

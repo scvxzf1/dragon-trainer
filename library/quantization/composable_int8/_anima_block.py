@@ -14,8 +14,12 @@ _SITES = ("qkv", "cross_q", "mlp_norm", "mlp_gelu")
 
 
 def _modulations(block, emb, adaln):
-    # Block._forward_to_mlp disables the outer autocast for these projections.
-    with torch.autocast(emb.device.type, enabled=False):
+    # Match Block._forward_to_mlp: keep AdaLN math in FP32 under fp32_residual
+    # while leaving BF16/FP32 paths un-autocast.
+    use_adaln_fp32 = bool(
+        getattr(block, "fp32_residual", False) and emb.dtype == torch.float32 and emb.device.type != "cpu"
+    )
+    with torch.autocast(device_type=emb.device.type, dtype=torch.float32, enabled=use_adaln_fp32):
         if block.use_adaln_lora:
             down = block.adaln_fused_down(emb)
             bias = adaln.to(down.dtype)
@@ -29,6 +33,8 @@ def _modulations(block, emb, adaln):
 
 
 def _run(block, opt, dtype, x, emb, text, params, rope, adaln):
+    if dtype == torch.float16 and text is not None and text.dtype == torch.float32:
+        text = text.half()
     self_mod, cross_mod, mlp_mod = _modulations(block, emb, adaln)
     grid = x.shape[1:4]
 
@@ -137,5 +143,6 @@ def bind_anima_producers(model: nn.Module, opt: Options) -> tuple[int, int, tupl
             reasons.extend(f"block {i} {site}: {reason}" for site in _SITES)
             continue
         block._forward = _make_forward(block, opt)
+        block._composable_int8_fused_enabled = True
         fused += len(_SITES)
     return fused, len(reasons), tuple(reasons)

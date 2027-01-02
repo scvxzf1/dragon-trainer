@@ -37,6 +37,7 @@ class PrecompileHandle:
     started: float
 
     def wait(self, *, ignore_errors: bool = True) -> float:
+        wait_started = perf_counter()
         failed = 0
         for fut in self.futures:
             try:
@@ -48,7 +49,7 @@ class PrecompileHandle:
                     raise
                 _LOG.warning("Composable INT8 async precompile task failed: %s", exc)
         self.executor.shutdown(wait=True)
-        elapsed_ms = (perf_counter() - self.started) * 1000.0
+        elapsed_ms = (perf_counter() - wait_started) * 1000.0
         if failed:
             _LOG.warning("Composable INT8 async precompile finished with %d/%d failures in %.1f ms",
                          failed, len(self.futures), elapsed_ms)

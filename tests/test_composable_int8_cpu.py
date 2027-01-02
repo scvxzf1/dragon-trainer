@@ -852,30 +852,33 @@ def test_resolve_backend_auto(monkeypatch):
 
 
 def test_persistent_weight_cache_hit_miss_and_invalidation(monkeypatch, tmp_path, rng):
-    def make_pair(seed_offset=0):
+    def make_pair(seed_offset=0, dtype=torch.bfloat16):
         g = torch.Generator(device="cpu").manual_seed(1234 + seed_offset)
-        l1 = nn.Linear(64, 32, bias=False)
-        l2 = nn.Linear(32, 64, bias=False)
+        l1 = nn.Linear(64, 32, bias=False).to(dtype)
+        l2 = nn.Linear(32, 64, bias=False).to(dtype)
         with torch.no_grad():
-            l1.weight.copy_(torch.randn(32, 64, generator=g))
-            l2.weight.copy_(torch.randn(64, 32, generator=g))
+            l1.weight.copy_(torch.randn(32, 64, generator=g).to(dtype))
+            l2.weight.copy_(torch.randn(64, 32, generator=g).to(dtype))
         m = _model([l1, l2])
         ads = [_attach(l1), _attach(l2)]
         return m, ads, (l1, l2)
 
     cache_dir = tmp_path / "wcache"
-    m1, ads1, (l1a, l2a) = make_pair(0)
+    m1, ads1, (l1a, l2a) = make_pair(0, dtype=torch.bfloat16)
     s1 = apply_composable_int8_to_model(
         m1, SimpleNamespace(unet_loras=ads1), backend="auto", wt_mode="scratch",
         hadamard_group=32, pack_device="cpu", weight_cache_dir=str(cache_dir),
     )
     assert s1.backend == "triton_rowwise" and not s1.weight_cache_hit
-    assert (cache_dir / "manifest.json").is_file()
-    assert (cache_dir / "weights_int8.safetensors").is_file()
-    assert (cache_dir / "scales_fp32.safetensors").is_file()
+    bf16_slots = list(cache_dir.glob("*/rowwise-h32-bf16-v2"))
+    assert len(bf16_slots) == 1
+    slot = bf16_slots[0]
+    assert (slot / "manifest.json").is_file()
+    assert (slot / "weights_int8.safetensors").is_file()
+    assert (slot / "scales_fp32.safetensors").is_file()
 
     # Exact hit: must not invoke Options.pack and must produce bit-identical buffers.
-    m2, ads2, (l1b, l2b) = make_pair(0)
+    m2, ads2, (l1b, l2b) = make_pair(0, dtype=torch.bfloat16)
     orig_pack = Options.pack
     monkeypatch.setattr(Options, "pack", lambda *_a, **_kw: pytest.fail("cache hit must skip pack"))
     s2 = apply_composable_int8_to_model(
@@ -888,7 +891,7 @@ def test_persistent_weight_cache_hit_miss_and_invalidation(monkeypatch, tmp_path
 
     # Weight mutation invalidates cache cleanly.
     monkeypatch.setattr(Options, "pack", orig_pack)
-    m3, ads3, _ = make_pair(99)
+    m3, ads3, _ = make_pair(99, dtype=torch.bfloat16)
     s3 = apply_composable_int8_to_model(
         m3, SimpleNamespace(unet_loras=ads3), backend="auto", wt_mode="scratch",
         hadamard_group=32, pack_device="cpu", weight_cache_dir=str(cache_dir),
@@ -896,18 +899,220 @@ def test_persistent_weight_cache_hit_miss_and_invalidation(monkeypatch, tmp_path
     assert not s3.weight_cache_hit
 
     # Quant contract change (H=0 vs H=32) invalidates cache cleanly.
-    m4, ads4, _ = make_pair(99)
+    m4, ads4, _ = make_pair(99, dtype=torch.bfloat16)
     s4 = apply_composable_int8_to_model(
         m4, SimpleNamespace(unet_loras=ads4), backend="auto", wt_mode="scratch",
         hadamard_group=0, pack_device="cpu", weight_cache_dir=str(cache_dir),
     )
     assert not s4.weight_cache_hit
 
-    # Corrupt manifest degrades cleanly to miss.
-    (cache_dir / "manifest.json").write_text("{corrupt")
-    m5, ads5, _ = make_pair(99)
+    # Corrupt manifest degrades cleanly to miss and self-heals.
+    h0_slot = next(cache_dir.glob("*/rowwise-h0-bf16-v2"))
+    (h0_slot / "manifest.json").write_text("{corrupt")
+    m5, ads5, _ = make_pair(99, dtype=torch.bfloat16)
     s5 = apply_composable_int8_to_model(
         m5, SimpleNamespace(unet_loras=ads5), backend="auto", wt_mode="scratch",
         hadamard_group=0, pack_device="cpu", weight_cache_dir=str(cache_dir),
     )
     assert not s5.weight_cache_hit
+    # Self-healed slot hits on the subsequent load.
+    m6, ads6, _ = make_pair(99, dtype=torch.bfloat16)
+    s6 = apply_composable_int8_to_model(
+        m6, SimpleNamespace(unet_loras=ads6), backend="auto", wt_mode="scratch",
+        hadamard_group=0, pack_device="cpu", weight_cache_dir=str(cache_dir),
+    )
+    assert s6.weight_cache_hit
+
+
+def test_weight_cache_v2_full_byte_fingerprint_and_interior_mutation(tmp_path):
+    from library.quantization.composable_int8._weight_cache import compute_weight_fingerprint
+
+    g = torch.Generator(device="cpu").manual_seed(9001)
+    layer = nn.Linear(3072, 3072, bias=False, dtype=torch.bfloat16)
+    with torch.no_grad():
+        layer.weight.copy_(torch.randn(3072, 3072, generator=g).to(torch.bfloat16))
+    key_base = compute_weight_fingerprint([("blocks.0.attn.q", layer)], hadamard_group=32, group=0, square=False)
+
+    # Exact reviewer reproduction: mutate only element flat[100] (outside head-64/mid-64/tail-64).
+    with torch.no_grad():
+        layer.weight.view(-1)[100] += 1.0
+    key_mut = compute_weight_fingerprint([("blocks.0.attn.q", layer)], hadamard_group=32, group=0, square=False)
+    assert key_mut.model_id != key_base.model_id
+    assert key_mut.full_digest != key_base.full_digest
+
+    # End-to-end cache miss on interior mutation.
+    cache_dir = tmp_path / "interior"
+    l1 = nn.Linear(3072, 64, bias=False, dtype=torch.bfloat16)
+    with torch.no_grad():
+        l1.weight.copy_(torch.randn(64, 3072, generator=torch.Generator().manual_seed(77)).to(torch.bfloat16))
+    snap = l1.weight.detach().clone()
+    m1 = _model([l1])
+    s1 = apply_composable_int8_to_model(
+        m1, SimpleNamespace(unet_loras=[_attach(l1)]), backend="auto", wt_mode="scratch",
+        hadamard_group=32, pack_device="cpu", weight_cache_dir=str(cache_dir),
+    )
+    assert not s1.weight_cache_hit
+
+    l2 = nn.Linear(3072, 64, bias=False, dtype=torch.bfloat16)
+    with torch.no_grad():
+        l2.weight.copy_(snap)
+        l2.weight.view(-1)[100] += 2.0
+    m2 = _model([l2])
+    s2 = apply_composable_int8_to_model(
+        m2, SimpleNamespace(unet_loras=[_attach(l2)]), backend="auto", wt_mode="scratch",
+        hadamard_group=32, pack_device="cpu", weight_cache_dir=str(cache_dir),
+    )
+    assert not s2.weight_cache_hit
+
+
+def test_weight_cache_v2_bf16_fp16_auto_isolation(tmp_path):
+    cache_dir = tmp_path / "shared_root"
+
+    def make_linear(dtype):
+        g = torch.Generator(device="cpu").manual_seed(555)
+        l = nn.Linear(64, 32, bias=False).to(dtype)
+        with torch.no_grad():
+            l.weight.copy_(torch.randn(32, 64, generator=g).to(dtype))
+        return l
+
+    for dtype in (torch.bfloat16, torch.float16):
+        l = make_linear(dtype)
+        s = apply_composable_int8_to_model(
+            _model([l]), SimpleNamespace(unet_loras=[_attach(l)]), backend="auto", wt_mode="scratch",
+            hadamard_group=32, pack_device="cpu", weight_cache_dir=str(cache_dir),
+        )
+        assert not s.weight_cache_hit
+
+    assert len(list(cache_dir.glob("*/rowwise-h32-bf16-v2"))) == 1
+    assert len(list(cache_dir.glob("*/rowwise-h32-fp16-v2"))) == 1
+
+    # Both dtypes independently hit inside the same shared root.
+    for dtype in (torch.bfloat16, torch.float16):
+        l = make_linear(dtype)
+        s = apply_composable_int8_to_model(
+            _model([l]), SimpleNamespace(unet_loras=[_attach(l)]), backend="auto", wt_mode="scratch",
+            hadamard_group=32, pack_device="cpu", weight_cache_dir=str(cache_dir),
+        )
+        assert s.weight_cache_hit
+
+
+def test_weight_cache_v2_scale_validation_and_concurrent_publish(tmp_path):
+    import json
+    from concurrent.futures import ThreadPoolExecutor
+    from safetensors.torch import load_file, save_file
+    from library.quantization.composable_int8._weight_cache import (
+        compute_weight_fingerprint,
+        load_cached_weights,
+        save_cached_weights,
+    )
+
+    cache_dir = tmp_path / "tamper"
+    l = nn.Linear(64, 32, bias=False, dtype=torch.bfloat16)
+    with torch.no_grad():
+        l.weight.copy_(torch.randn(32, 64, generator=torch.Generator().manual_seed(321)).to(torch.bfloat16))
+    targets = [("blocks.0.attn.q", l)]
+    key = compute_weight_fingerprint(targets, hadamard_group=32, group=0, square=False)
+    w_i8 = torch.ones((32, 64), dtype=torch.int8)
+    s_f32 = torch.full((32,), 0.01, dtype=torch.float32)
+
+    slot = save_cached_weights(
+        cache_dir, targets, {"blocks.0.attn.q": (w_i8, s_f32)}, key,
+        hadamard_group=32, group=0, square=False,
+    )
+    assert load_cached_weights(cache_dir, targets, key, hadamard_group=32, group=0, square=False) is not None
+
+    def tamper_scales(new_scales):
+        sp = slot / "scales_fp32.safetensors"
+        save_file({"blocks.0.attn.q": new_scales}, str(sp))
+        mp = slot / "manifest.json"
+        m = json.loads(mp.read_text())
+        m["scales_bytes"] = sp.stat().st_size
+        mp.write_text(json.dumps(m))
+
+    for bad_scale in (
+        torch.full((16,), 0.01, dtype=torch.float32),       # wrong shape
+        torch.full((32,), float("nan"), dtype=torch.float32),  # NaN
+        torch.full((32,), float("inf"), dtype=torch.float32),  # Inf
+        torch.zeros((32,), dtype=torch.float32),            # non-positive rowwise
+        torch.full((32,), -0.5, dtype=torch.float32),       # negative
+        torch.full((32,), 0.02, dtype=torch.float32),       # valid range but digest mismatch
+    ):
+        tamper_scales(bad_scale)
+        assert load_cached_weights(cache_dir, targets, key, hadamard_group=32, group=0, square=False) is None
+
+    # Concurrent publish onto a fresh slot succeeds with zero leftover staging dirs.
+    race_dir = tmp_path / "race"
+
+    def publish(_idx):
+        return save_cached_weights(
+            race_dir, targets, {"blocks.0.attn.q": (w_i8, s_f32)}, key,
+            hadamard_group=32, group=0, square=False,
+        )
+
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        slots = list(ex.map(publish, range(6)))
+    assert len(set(slots)) == 1
+    assert not list(race_dir.rglob(".staging-*"))
+    assert not list(race_dir.rglob(".corrupt-*"))
+    got = load_cached_weights(race_dir, targets, key, hadamard_group=32, group=0, square=False)
+    assert got is not None and torch.equal(got["blocks.0.attn.q"][0], w_i8)
+
+
+def test_precompile_wait_reports_exposed_blocking_time():
+    from concurrent.futures import ThreadPoolExecutor
+    import time
+    from library.quantization.composable_int8._precompile import PrecompileHandle
+
+    ex = ThreadPoolExecutor(max_workers=1)
+    fut = ex.submit(lambda: None)
+    fut.result()
+    # Pretend precompile started 5 seconds ago; exposed wait should be ~0 ms.
+    handle = PrecompileHandle(executor=ex, futures=(fut,), started=time.perf_counter() - 5.0)
+    wait_ms = handle.wait()
+    assert 0.0 <= wait_ms < 500.0
+
+
+def test_anima_fp16_fp32_residual_keeps_fused_producers():
+    from library.anima.models import Anima, Block
+    from networks.attention_dispatch import AttentionParams
+
+    model = Anima.__new__(Anima)
+    nn.Module.__init__(model)
+    block = Block(32, 32, 2, mlp_ratio=2.0).half()
+    # Keep AdaLN modulation weights in FP32 on CPU (CUDA uses autocast(float32) in _modulations).
+    for mod_name in ("adaln_modulation_self_attn", "adaln_modulation_cross_attn", "adaln_modulation_mlp"):
+        getattr(block, mod_name).float()
+    block.fp32_residual = True
+    block._peak_probe = None
+    model.blocks = nn.ModuleList([block])
+    model.blocks_to_swap = 0
+    model.register_buffer("_mod_guidance_schedule", torch.zeros(1))
+    model.register_buffer("_mod_guidance_delta", torch.zeros(1, 32))
+    model._peak_probe = None
+    model.requires_grad_(False)
+
+    # Pack all 7 projections so bind_anima_producers succeeds.
+    s = apply_composable_int8_to_model(
+        model, nn.Module(), backend="cublaslt_int8", wt_mode="scratch",
+        hadamard_group=32, fuse_producers=True, pack_device="cpu",
+    )
+    assert s.producers_fused == 4
+    assert getattr(block, "_composable_int8_fused_enabled", False) is True
+
+    captured = {}
+    orig_forward = block._forward
+
+    def spy_forward(*args, **kwargs):
+        captured["use_fp32"] = args[6] if len(args) > 6 else kwargs.get("use_fp32")
+        captured["x_dtype"] = args[0].dtype
+        captured["emb_dtype"] = args[1].dtype
+        return orig_forward(*args, **kwargs)
+
+    block._forward = spy_forward
+    x = torch.randn(1, 1, 2, 2, 32, dtype=torch.float16)
+    emb = torch.randn(1, 1, 32, dtype=torch.float16)
+    ctx = torch.randn(1, 4, 32, dtype=torch.float32)
+    out = model._run_blocks(x, emb, ctx, AttentionParams("torch"), use_fp32=True, fp16_patch=True)
+    assert captured["use_fp32"] is False
+    assert captured["x_dtype"] == torch.float32 and captured["emb_dtype"] == torch.float32
+    assert out.isfinite().all()

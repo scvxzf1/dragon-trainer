@@ -184,15 +184,17 @@ def apply_composable_int8_to_model(
             block._allow_qkv_pack = False
 
     cached_map = None
-    fingerprint = ""
+    cache_key = None
     path_layers = [(p, layer) for p, layer, _ in targets]
-    layer_shapes = [[p, list(layer.weight.shape)] for p, layer in path_layers]
     if weight_cache_dir is not None:
         from ._weight_cache import compute_weight_fingerprint, load_cached_weights, save_cached_weights
-        fingerprint = compute_weight_fingerprint(
+        cache_key = compute_weight_fingerprint(
             path_layers, hadamard_group=opt.hadamard_group, group=opt.group, square=opt.square,
         )
-        cached_map = load_cached_weights(weight_cache_dir, path_layers, fingerprint)
+        cached_map = load_cached_weights(
+            weight_cache_dir, path_layers, cache_key,
+            hadamard_group=opt.hadamard_group, group=opt.group, square=opt.square,
+        )
     cache_hit = cached_map is not None
 
     # Release the original storage layer by layer to bound packing peak memory.
@@ -205,9 +207,9 @@ def apply_composable_int8_to_model(
         sizes.append((w_nbytes, wt_nbytes, s_nbytes))
         if weight_cache_dir is not None and not cache_hit:
             to_save[path] = (w_home, sw_home)
-    if weight_cache_dir is not None and not cache_hit:
+    if weight_cache_dir is not None and not cache_hit and cache_key is not None:
         save_cached_weights(
-            weight_cache_dir, layer_shapes, to_save, fingerprint,
+            weight_cache_dir, path_layers, to_save, cache_key,
             hadamard_group=opt.hadamard_group, group=opt.group, square=opt.square,
         )
     if device.type == "cuda":

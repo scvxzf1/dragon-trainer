@@ -88,6 +88,9 @@ T10 INT8 转置微基准（`16384×3072`）：`d.copy_` 为 `0.2783 ms`（`361.7
 
 ## 4. Anima 28 层交叉验证（T10，FP16 + GradScaler 128）
 
+> [!WARNING]
+> **2027-01-02 勘误指针**：本节（及 §6.3）历史脚本 `run_anima_sm75.py` 漏接了 W21 生产的 `enable_fp32_residual()` + `install_anima_block_batch_cast()` + `dit_triton_fusion="all"` + `attn_mode="torch"`，导致 `anima_k32` 退化至 `3228.05 ms` 且未启用 `sm75_fa2`；同时 `library/anima/models.py::_run_blocks` 未识别 `_composable_int8_fused_enabled`，使 FP16 下 `_anima_block.py` 112 处融合生产者被旁路。本节原始行保留备查，**统一最优 W20b/W21 融合配置下的公平 ABBA 复测以 §7 为准**。
+
 配置：`anima-base-v1.0`，`896×1200`（`150×112` latent），LoRA rank 32/32（196 模块，112 producer 站点），`block` 检查点，`attn_mode=mem_efficient`，`steps=12 / warmup=3`。
 
 | 运行 | 中位 ms | CV | 分配 GiB | 预留 GiB | 首步 loss | 末步 loss | 有效步 |
@@ -172,3 +175,40 @@ Anima 28L 端到端中位步时（T10，12 步 / warmup 3，`init_scale=128`）�
 | **`anima_int_mm_flora_ut`** | **2227.52** | 0.87% | **4.378 / 4.766** | 0.04294 | **`-8.7%` (-213.29 ms)** | **`-31.0%` (-1000.53 ms)** |
 
 说明：`cuBLASLt` `AlgoGetIds` 已确认返回 11 个 ID（`[6,7,11,20,21,23,39,41,64,70,71]`），但 CUDA 13 下的 `AlgoConfigSetAttribute` 枚举脚本因属性枚举偏移未通过 `AlgoCheck`（`tested=0`），故本报告不宣称 `heur_0` 为最优 cuBLASLt tile。
+
+---
+
+## 7. 统一最优 W20b/W21 融合配置公平 ABBA 复测（2027-01-02）
+
+### 7.1 修复两处口径/源码缺口
+
+1. **修复 Anima FP16 `fp32_residual` 旁路**：`library/quantization/composable_int8/_anima_block.py` 的 `_modulations` 与 `Block._forward_to_mlp` 对齐（CUDA `fp32_residual` 下以 `autocast(float32)` 保持 AdaLN FP32）、`_run` 仅将 FP32 `text` 窄化为 FP16（不降 BF16），`bind_anima_producers` 写入 `block._composable_int8_fused_enabled = True`；`library/anima/models.py::_run_blocks` 同步识别 `_composable_int8_fused_enabled`。
+2. **对齐实验脚本生产配置**：MOSS 三臂统一启用 `moss_triton_fusion="all"` + `dit_triton_fusion="rope"` + `attn_mode="mem_efficient"` + `retain_attention` + `DRAGON_SM75_FA2_BWD=1` + `JETFIRE_SM75_FUSED_LORA=1` + `JETFIRE_SM75_FUSED_LORA_MAX_K=8192` + `JETFIRE_DX_TRANSPOSE_CACHE=1` + `init_scale=65536`；Anima 三臂统一启用 `dit_triton_fusion="all"` + `enable_fp32_residual()` + `install_anima_block_batch_cast()` + `attn_mode="torch"`（命中 `sm75_fa2`）+ `gradient_checkpointing=True` + `init_scale=65536`。
+
+### 7.2 MOSS-Image 42L ABBA（T10，4539 tokens，LoRA 16/16，steps=10 / warmup=3）
+
+| 臂 | `cache_hit` | 中位 ms | CV | 分配 / 预留 GiB | `loss1 → lossN` | `gnN` | Profiler GPU ms | 有效步 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `moss_fp16_opt` | — | 4354.25 | 0.51% | 12.636 / 13.256 | 0.47206 → 0.45312 | 0.01921 | — | 7/7 |
+| `moss_k32_opt_r1` | — | 3597.06 | 0.47% | **8.259** / 9.266 | 0.47521 → 0.45582 | 0.01987 | 3598.21 | 7/7 |
+| `moss_k32_opt_r2` | — | 3685.70 | 0.31% | **8.259** / 9.266 | 0.47521 → 0.45582 | 0.01987 | — | 7/7 |
+| **`moss_ci8_opt_r1`** | False | **3447.08** | 0.38% | 8.456 / **9.062** | 0.47298 → **0.45355** | 0.02115 | **3462.92** | 7/7 |
+| **`moss_ci8_opt_r2`** | **True** | **3507.08** | 0.40% | 8.456 / **9.053** | 0.47298 → **0.45355** | 0.02115 | — | 7/7 |
+
+- 均值对比：`composable_int8`（`3477.08 ms`）较 `k32_cuda`（`3641.38 ms`）快 **`-164.30 ms`（`-4.51%`）**、预留显存低 **`-0.21 GiB`**、`lossN` 距 FP16 仅 **`+0.00043`**（vs K32 `+0.00270`，接近 **6.3×**），较 FP16 快 **`-877.17 ms`（`-20.1%`）**、预留省 **`-4.20 GiB`**。
+- 共享缓存验证：`moss_ci8_opt_r1/r2` 与 GA102 共用根目录 `/mnt/nvme512-nv2/sm86_composable_int8_20270101/p0_followup_20270102/shared_wcache_v2/`，`r1` 写入 `rowwise-h32-fp16-v2`、`r2` 直接命中。
+
+### 7.3 Anima 28L ABBA（T10，4200 tokens，LoRA 32/32，W21 全开，steps=10 / warmup=3）
+
+| 臂 | 中位 ms | CV | 分配 / 预留 GiB | `loss1 → lossN` | `gnN` | Profiler GPU ms | 有效步 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `anima_fp16_w21` | 2044.59 | 0.22% | 5.904 / 6.178 | 0.05461 → 0.04431 | 0.02153 | — | 7/7 |
+| `anima_k32_w21_r1` | 1837.31 | 2.81% | **4.297 / 4.555** | 0.05480 → 0.04484 | 0.03377 | 1838.53 | 7/7 |
+| `anima_k32_w21_r2` | 1833.71 | 2.43% | **4.297 / 4.555** | 0.05480 → 0.04490 | 0.01968 | — | 7/7 |
+| **`anima_ci8_w21_r1`** | **1722.60** | 2.40% | 4.402 / 4.676 | 0.05457 → **0.04458** | 0.02279 | **1715.46** | 7/7 |
+| **`anima_ci8_w21_r2`** | **1724.23** | 3.77% | 4.402 / 4.676 | 0.05457 → **0.04449** | 0.02368 | — | 7/7 |
+
+- Profiler 核验：`anima_k32_w21_r1` 零 `jf_sm75_*_fp32` 泄漏（`jf_sm75_lora_u3` `413.58 ms` + `jf_sm75_fp_e8_fp16` `196.85 ms` + `_fused_norm_mod` `49.81 ms` + `_fused_gelu` `33.40 ms`）；`anima_ci8_w21_r1` 全部 112 处融合生产者正常执行（`cutlass_75_i8816` `430.82 ms` + `_epi_2d_lora` `145.98 ms` + `_rows` `88.47 ms`）。
+- 均值对比：在公平 W21 基线下，`composable_int8`（`1723.42 ms`）较洁净 `k32_cuda`（`1835.51 ms`）快 **`-112.09 ms`（`-6.11%`）**，`lossN` 距 FP16 仅 **`+0.00018 ~ +0.00027`**（vs K32 `+0.00053 ~ +0.00059`），较 FP16 快 **`-321.17 ms`（`-15.7%`）**、预留显存省 **`-1.50 GiB`**；代价仅 `+0.12 GiB` 峰值预留。
+- **综合裁决**：即使将 W20b/W21 融合与 `sm75_fa2` 完全拉齐到最优生产状态，SM75 上的 `cuBLASLt` INT8 + 2D Triton FP16 LoRA epilogue（零手写 INT8 CUDA GEMM）仍在 **MOSS 42L 与 Anima 28L 双族稳居速度与数值精度双第一**。
+- **证据目录**：`/mnt/nvme512-nv2/sm86_composable_int8_20270101/p0_followup_20270102/sm75_fair_ab/`（未入库）。
