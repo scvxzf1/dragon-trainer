@@ -22,14 +22,20 @@ Key properties:
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass
 import errno
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None
 import hashlib
 import json
 import logging
 import os
 from pathlib import Path
 import shutil
+from typing import Iterator
 import uuid
 
 import torch
@@ -124,6 +130,20 @@ def _fsync_file(path: Path) -> None:
         pass
 
 
+@contextmanager
+def _repair_lock(slot_parent: Path, spec_slug: str) -> Iterator[None]:
+    """Serialize corrupt-slot replacement across threads and processes."""
+    lock_path = slot_parent / f".repair-{spec_slug}.lock"
+    with lock_path.open("a+", encoding="utf-8") as fh:
+        if fcntl is not None:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            if fcntl is not None:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
 def compute_weight_fingerprint(
     targets: list[tuple[str, nn.Linear]],
     *,
@@ -186,6 +206,13 @@ def load_cached_weights(
         manifest = json.loads(manifest_p.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         _LOG.warning("Ignoring unreadable weight cache manifest at %s: %s", manifest_p, exc)
+        return None
+    if not isinstance(manifest, dict):
+        _LOG.warning(
+            "Ignoring non-object weight cache manifest at %s (got %s)",
+            manifest_p,
+            type(manifest).__name__,
+        )
         return None
     expected_layers = _layer_records(targets)
     if (
@@ -315,20 +342,31 @@ def save_cached_weights(
             )
             if existing is not None:
                 return slot
-            corrupt = slot_parent / f".corrupt-{key.spec_slug}-{os.getpid()}-{uuid.uuid4().hex[:8]}"
-            try:
-                os.rename(slot, corrupt)
-            except FileNotFoundError:
-                pass
-            try:
-                os.rename(staging, slot)
-            except OSError as exc2:
-                if exc2.errno in (errno.EEXIST, errno.ENOTEMPTY) and slot.exists():
+            with _repair_lock(slot_parent, key.spec_slug):
+                if slot.exists() and load_cached_weights(
+                    cache_dir,
+                    targets,
+                    key,
+                    hadamard_group=hadamard_group,
+                    group=group,
+                    square=square,
+                ) is not None:
                     return slot
-                raise
-            finally:
-                if corrupt.exists():
-                    shutil.rmtree(corrupt, ignore_errors=True)
+                corrupt = slot_parent / f".corrupt-{key.spec_slug}-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+                try:
+                    if slot.exists():
+                        os.rename(slot, corrupt)
+                except FileNotFoundError:
+                    pass
+                try:
+                    os.rename(staging, slot)
+                except OSError as exc2:
+                    if exc2.errno in (errno.EEXIST, errno.ENOTEMPTY) and slot.exists():
+                        return slot
+                    raise
+                finally:
+                    if corrupt.exists():
+                        shutil.rmtree(corrupt, ignore_errors=True)
         return slot
     finally:
         if staging.exists():
