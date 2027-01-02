@@ -378,3 +378,24 @@
 
 - **不将 `pack4` 合入主线**：尽管 `pack4` 相比 NF4/QTIP-4b 有优势，但相比复用既有 `ModelOffloader` + `BlockSwapManagedTensor` 的 **8-bit `Composable INT8` + `blocks_to_swap`**，后者以极小代码量在 **GA102 MOSS、GA102 Krea-2 13B 以及 PCIe Gen3 ×4 的 Tesla T10（见 SM75 报告 §8）三组对照中均同时实现更低步时税、更低显存下限与 100% 8-bit 无损精度**（Krea-2 13B `swap=18` 压进 `8.37 / 9.92 GiB` 且步时税仅 `+0.04%`）。
 - **主线落地**：已正式为 `base_compute=composable_int8` 放开 `blocks_to_swap` / `auto_block_swap` 支持（强制 `block_swap_transfer_dtype="bf16"` 原样搬运 INT8 权重与 scale 位模式），并清理隔离 `pack4` 原型分支。真实 `train.py` CLI 3 步冒烟（Krea-2 13B、`blocks_to_swap=16`、`composable_int8_weight_cache_dir`、`KREA2_PP_MLP_CKPT=0 CHUNKS=1`）在 GA102 上一次通过（`RC=0`，峰值 **`9.45 / 10.2 GiB`**，`recent_s_per_step=4.76 s/it`，落盘 `588` 键、`0` 个 `_ci8_` 泄漏、`ss_composable_int8_block_swap=true`，日志：`/mnt/nvme512-nv2/pack4_probe_20270102/cli_krea2_swap_smoke/train.log`）。
+
+---
+
+## 14. 零全量浮点加载持久化缓存快启动实测（2027-01-02）
+
+为消除热命中 `weight_cache_dir` v2 时仍需先加载并哈希全量 BF16/FP16 底模（MOSS `8.86 GiB` / Krea-2 `23.28 GiB`）的磁盘 I/O 与主机内存峰值，新增 `library/quantization/composable_int8/_fast_load.py`：
+- 冷启动或旧缓存命中时原子写入 `<cache_dir>/_source_index/<source_id>__<spec_slug>.json`，记录每个源 `.safetensors` 分片的 `(relpath, size, mtime_ns, ctime_ns, ino, header_blake2b)`（含 Diffusers 目录 `config.json` 摘要）。
+- 热启动先在 `< 2 ms` 内核验源索引并完整校验 v2 缓存（含全字节 payload 摘要与 scale 正定/有限性）；命中后以 `meta` 骨架构建 DiT，仅从源分片读取 ~5% 非缓存张量（norm/embed/mod/head/bias），跳过全部冻结主干 Linear 权重读盘，`apply_composable_int8_to_model` 直接挂载已校验的 INT8 缓存（源变更、缓存损坏或 `weight_svd` / `LoKr` / `LoHa` / `energy_eq` 等依赖稠密权重的初始化自动回退全量加载并自愈）。
+
+### 14.1 GA102 三档启动与主机峰值内存对照（热页缓存口径，原始数据：`/mnt/nvme512-nv2/pack4_probe_20270102/fast_load_bench/`）
+
+| 模型与配置 | 阶段 | `plan + load + pack` | 首次更新墙钟 | 主机峰值 RSS | `loss1`（确定性） |
+|---|---|---:|---:|---:|---:|
+| **MOSS 42L**（`kayou_moss_full_ft_a8`） | `cold`（首次构建） | `25.34 s` | `30.16 s` | `14.875 GiB` | `0.4715183` |
+| | `warm_full`（旧热缓存） | `4.03 s`（pack `2.06 s`） | `10.08 s` | `14.880 GiB` | `0.4715183` |
+| | **`fast_load`（零浮点直载）** | **`2.63 s`（pack `0.025 s`，`-34.7%`）** | **`8.43 s`（`-16.4%`）** | **`6.059 GiB`（`-8.82 GiB / -59.3%`）** | **`0.4715183`（逐位一致）** |
+| **Krea-2 13B**（`swap=16`，25 GB BF16） | `cold`（首次构建） | `55.13 s` | `79.48 s` | `37.319 GiB` | `6.7890072` |
+| | `warm_full`（旧热缓存） | `5.29 s`（pack `4.83 s`） | `27.81 s` | `37.327 GiB` | `6.7890072` |
+| | **`fast_load`（零浮点直载）** | **`2.11 s`（pack `0.027 s`，`-60.1%`）** | **`24.69 s`（`-11.2%`）** | **`29.535 GiB`（`-7.79 GiB / -20.9%`）** | **`6.7890072`（逐位一致）** |
+
+- 主机内存收益显著：MOSS 峰值 RSS 由 `14.88 GiB` 直降至 **`6.06 GiB`**（省去整份 `8.86 GiB` BF16 常驻）；Krea-2 13B + `swap=16` 峰值 RSS 由 `37.33 GiB` 压至 **`29.54 GiB`**（32 GB 内存主机不再触发 swap 抖动）；冷页缓存下跳过 `23.28 GiB` SSD 读盘收益更进一步放大。

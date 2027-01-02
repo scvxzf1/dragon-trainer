@@ -227,16 +227,37 @@ def _slot_dir(cache_dir: str | Path, key: WeightCacheKey) -> Path:
     return Path(cache_dir) / key.model_id / key.spec_slug
 
 
-def load_cached_weights(
+def _parse_manifest_layers(raw_layers: object) -> list[tuple[str, tuple[int, ...], str]] | None:
+    if not isinstance(raw_layers, list) or not raw_layers:
+        return None
+    parsed: list[tuple[str, tuple[int, ...], str]] = []
+    seen: set[str] = set()
+    for entry in raw_layers:
+        if not isinstance(entry, list) or len(entry) != 3:
+            return None
+        path, shape, dtype_tag = entry
+        if (
+            not isinstance(path, str) or not path or path in seen
+            or not isinstance(shape, list) or len(shape) != 2
+            or not all(isinstance(d, int) and not isinstance(d, bool) and d > 0 for d in shape)
+            or not isinstance(dtype_tag, str) or not dtype_tag
+        ):
+            return None
+        seen.add(path)
+        parsed.append((path, (int(shape[0]), int(shape[1])), dtype_tag))
+    return parsed
+
+
+def load_cached_slot_verified(
     cache_dir: str | Path,
-    targets: list[tuple[str, nn.Linear]],
     key: WeightCacheKey,
     *,
     hadamard_group: int,
     group: int,
     square: bool,
-) -> dict[str, tuple[Tensor, Tensor]] | None:
-    """Return ``{path: (w_int8_cpu, scale_fp32_cpu)}`` on strict v2 match, else ``None``."""
+    expected_layers: list[list] | None = None,
+) -> tuple[list[tuple[str, tuple[int, ...], str]], dict[str, tuple[Tensor, Tensor]]] | None:
+    """Strictly validate and load a v2 slot; returns ``(parsed_layers, weights_map)`` or ``None``."""
     slot = _slot_dir(cache_dir, key)
     manifest_p = slot / "manifest.json"
     weights_p = slot / "weights_int8.safetensors"
@@ -255,16 +276,17 @@ def load_cached_weights(
             type(manifest).__name__,
         )
         return None
-    expected_layers = _layer_records(targets)
+    parsed_layers = _parse_manifest_layers(manifest.get("layers"))
     if (
-        manifest.get("schema") != _SCHEMA_VERSION
+        parsed_layers is None
+        or manifest.get("schema") != _SCHEMA_VERSION
         or manifest.get("model_id") != key.model_id
         or manifest.get("spec_slug") != key.spec_slug
         or manifest.get("fingerprint") != key.full_digest
         or manifest.get("hadamard_group") != hadamard_group
         or manifest.get("group") != group
         or manifest.get("square") != square
-        or manifest.get("layers") != expected_layers
+        or (expected_layers is not None and manifest.get("layers") != expected_layers)
     ):
         return None
     try:
@@ -280,16 +302,15 @@ def load_cached_weights(
         _LOG.warning("Ignoring corrupt weight cache safetensors at %s: %s", slot, exc)
         return None
 
-    ordered_keys = [p for p, _ in targets]
+    ordered_keys = [p for p, _, _ in parsed_layers]
     expected_keys = set(ordered_keys)
     if set(weights.keys()) != expected_keys or set(scales.keys()) != expected_keys:
         _LOG.warning("Ignoring weight cache with mismatched tensor keys at %s", slot)
         return None
 
-    for path, layer in targets:
+    for path, w_shape, _dtype_label in parsed_layers:
         w = weights[path]
         s = scales[path]
-        w_shape = tuple(layer.weight.shape)
         s_shape = expected_scale_shape(w_shape, group=group, square=square)
         if w.dtype != torch.int8 or tuple(w.shape) != w_shape:
             _LOG.warning("Ignoring weight cache with invalid weight tensor %s at %s", path, slot)
@@ -315,7 +336,28 @@ def load_cached_weights(
         _LOG.warning("Ignoring weight cache with weight digest mismatch at %s", slot)
         return None
 
-    return {p: (weights[p].contiguous(), scales[p].contiguous()) for p in ordered_keys}
+    return parsed_layers, {p: (weights[p].contiguous(), scales[p].contiguous()) for p in ordered_keys}
+
+
+def load_cached_weights(
+    cache_dir: str | Path,
+    targets: list[tuple[str, nn.Linear]],
+    key: WeightCacheKey,
+    *,
+    hadamard_group: int,
+    group: int,
+    square: bool,
+) -> dict[str, tuple[Tensor, Tensor]] | None:
+    """Return ``{path: (w_int8_cpu, scale_fp32_cpu)}`` on strict v2 match, else ``None``."""
+    loaded = load_cached_slot_verified(
+        cache_dir,
+        key,
+        hadamard_group=hadamard_group,
+        group=group,
+        square=square,
+        expected_layers=_layer_records(targets),
+    )
+    return None if loaded is None else loaded[1]
 
 
 def save_cached_weights(

@@ -452,6 +452,15 @@ def _load_krea2_dit(trainer, args, weight_dtype, accelerator, text_encoders):
         f"{args.pretrained_model_name_or_path}..."
         + (" [NF4]" if nf4_active else "")
     )
+    fast_load_plan = None
+    if normalize_base_compute(base_compute) == "composable_int8":
+        from library.quantization.composable_int8.training_wiring import (
+            maybe_prepare_composable_int8_fast_load,
+        )
+
+        fast_load_plan = maybe_prepare_composable_int8_fast_load(
+            args, loading_dtype, accelerator, family="krea2_raw"
+        )
     model = load_krea2_dit(
         args.pretrained_model_name_or_path,
         device=loading_device,
@@ -459,6 +468,7 @@ def _load_krea2_dit(trainer, args, weight_dtype, accelerator, text_encoders):
         eval=False,
         nf4=nf4_active,
         nf4_path=nf4_path if nf4_active else None,
+        composable_int8_fast_load=fast_load_plan,
     )
     validate_mixed_nf4_training(model, args)
     validate_qtip_training(model, args)

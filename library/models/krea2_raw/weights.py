@@ -38,6 +38,7 @@ def load_krea2_dit(
     eval: bool = True,
     nf4: bool = False,
     nf4_path: Optional[Union[str, os.PathLike]] = None,
+    composable_int8_fast_load: Optional[object] = None,
 ) -> SingleStreamDiT:
     """加载 Krea-2-Raw BF16、NF4 overlay 或自包含 NF4 v2 权重。
 
@@ -179,31 +180,68 @@ def load_krea2_dit(
         return model
 
     # Krea-2 权重支持单文件或 HF/Diffusers 目录加载，容忍多余元数据/量化辅助键。
-    logger.info(f"Loading Krea-2 DiT from {dit_path}, dtype={dtype}, nf4={nf4}")
-    from library.models.component_loader_utils import load_state_dict_from_path
+    fast_plan = composable_int8_fast_load if (not nf4 and not resolved_nf4_path) else None
+    fast_loaded = False
+    if fast_plan is not None:
+        from library.quantization.composable_int8._fast_load import (
+            load_non_cached_state_dict,
+            mark_fast_loaded_linears,
+        )
 
-    raw_sd = load_state_dict_from_path(dit_path, component="transformer", device="cpu")
-    state_dict = {}
-    for k, v in raw_sd.items():
-        _reject_hip_fp8(getattr(v, "dtype", None), source=f"DiT tensor {k!r}")
-        for prefix in ("model.diffusion_model.", "transformer."):
-            if k.startswith(prefix):
-                k = k[len(prefix):]
-                break
-        state_dict[k] = v
+        non_cached = load_non_cached_state_dict(
+            fast_plan,
+            prefixes=("model.diffusion_model.", "transformer."),
+        )
+        if non_cached is not None:
+            for k, v in non_cached.items():
+                _reject_hip_fp8(getattr(v, "dtype", None), source=f"DiT tensor {k!r}")
+            if not (set(model.state_dict()) & set(non_cached)):
+                raise ValueError(f"Krea-2 DiT checkpoint matched 0 parameters: {dit_path}")
+            validate_loaded_state_dict(model, non_cached, None, component="Krea-2 DiT", path=dit_path)
+            info = model.load_state_dict(non_cached, strict=False, assign=True)
+            validate_loaded_state_dict(
+                model, non_cached, info, component="Krea-2 DiT", path=dit_path,
+                allowed_missing_fn=lambda key: (
+                    key in fast_plan.skip_weight_keys
+                    or key.endswith(("rope.bands", "inv_freq", "original_inv_freq"))
+                ),
+                allowed_unexpected_fn=is_quant_aux_key,
+            )
+            mark_fast_loaded_linears(model, fast_plan)
+            fast_loaded = True
+            logger.info(
+                "Fast-loaded Krea-2 DiT (%d non-cached keys, skipped %d cached weights) from %s",
+                len(non_cached),
+                len(fast_plan.skip_weight_keys),
+                dit_path,
+            )
 
-    if not (set(model.state_dict()) & set(state_dict)):
-        raise ValueError(f"Krea-2 DiT checkpoint matched 0 parameters: {dit_path}")
-    validate_loaded_state_dict(model, state_dict, None, component="Krea-2 DiT", path=dit_path)
-    info = model.load_state_dict(state_dict, strict=False, assign=True)
-    validate_loaded_state_dict(
-        model, state_dict, info, component="Krea-2 DiT", path=dit_path,
-        allowed_missing_fn=lambda key: key.endswith(("rope.bands", "inv_freq", "original_inv_freq")),
-        allowed_unexpected_fn=is_quant_aux_key,
-    )
-    logger.info(
-        f"Loaded Krea-2 DiT ({len(state_dict)} keys) from {dit_path}"
-    )
+    if not fast_loaded:
+        logger.info(f"Loading Krea-2 DiT from {dit_path}, dtype={dtype}, nf4={nf4}")
+        from library.models.component_loader_utils import load_state_dict_from_path
+
+        raw_sd = load_state_dict_from_path(dit_path, component="transformer", device="cpu")
+        state_dict = {}
+        for k, v in raw_sd.items():
+            _reject_hip_fp8(getattr(v, "dtype", None), source=f"DiT tensor {k!r}")
+            for prefix in ("model.diffusion_model.", "transformer."):
+                if k.startswith(prefix):
+                    k = k[len(prefix):]
+                    break
+            state_dict[k] = v
+
+        if not (set(model.state_dict()) & set(state_dict)):
+            raise ValueError(f"Krea-2 DiT checkpoint matched 0 parameters: {dit_path}")
+        validate_loaded_state_dict(model, state_dict, None, component="Krea-2 DiT", path=dit_path)
+        info = model.load_state_dict(state_dict, strict=False, assign=True)
+        validate_loaded_state_dict(
+            model, state_dict, info, component="Krea-2 DiT", path=dit_path,
+            allowed_missing_fn=lambda key: key.endswith(("rope.bands", "inv_freq", "original_inv_freq")),
+            allowed_unexpected_fn=is_quant_aux_key,
+        )
+        logger.info(
+            f"Loaded Krea-2 DiT ({len(state_dict)} keys) from {dit_path}"
+        )
 
     if dtype is not None:
         model = model.to(dtype)

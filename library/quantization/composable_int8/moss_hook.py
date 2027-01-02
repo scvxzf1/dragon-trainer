@@ -36,6 +36,7 @@ class ComposableSummary:
     scratch_bytes: int = 0  # Largest lazy transpose workspace for a single stream.
     weight_cache_hit: bool = False
     block_swap: bool = False
+    fast_load: bool = False
 
 
 def resolve_backend(backend: str, device: str | torch.device = "cuda:0") -> str:
@@ -76,7 +77,23 @@ def _adapters(layer: nn.Linear, attached: list[nn.Module], name: str) -> list[nn
     return chain
 
 
-def _targets(model: nn.Module, network: nn.Module, opt: Options) -> list[tuple[str, nn.Linear, list[nn.Module]]]:
+def _is_fast_load_packable_linear(layer: nn.Linear, expected_shape: tuple[int, ...]) -> bool:
+    weight = layer.weight
+    return (
+        min(layer.in_features, layer.out_features) >= 32
+        and weight is not None and not weight.requires_grad and weight.is_meta
+        and tuple(weight.shape) == expected_shape
+        and (layer.bias is None or not layer.bias.requires_grad)
+    )
+
+
+def _targets(
+    model: nn.Module,
+    network: nn.Module,
+    opt: Options,
+    *,
+    fast_plan=None,
+) -> list[tuple[str, nn.Linear, list[nn.Module]]]:
     by_base = collect_loras_by_linear(network, method_name="Composable INT8")
     targets = []
     for paths in iter_unique_linear_aliases(model):
@@ -85,7 +102,11 @@ def _targets(model: nn.Module, network: nn.Module, opt: Options) -> list[tuple[s
         layer = model.get_submodule(paths[0])
         if hasattr(layer, "_ci8_w"):
             raise ValueError(f"{paths[0]} is already packed")
-        if not is_frozen_packable_linear(layer, min_features=32):
+        if fast_plan is not None and paths[0] in fast_plan.layer_specs:
+            expected_shape = fast_plan.layer_specs[paths[0]][0]
+            if not _is_fast_load_packable_linear(layer, expected_shape):
+                raise ValueError(f"{paths[0]}: invalid meta weight for fast-load cache")
+        elif not is_frozen_packable_linear(layer, min_features=32):
             continue
         n, k = layer.weight.shape
         if not layer.weight.is_floating_point() or k % (opt.group or opt.hadamard_group or 1):
@@ -97,6 +118,8 @@ def _targets(model: nn.Module, network: nn.Module, opt: Options) -> list[tuple[s
         targets.append((paths[0], layer, _adapters(layer, by_base.get(id(layer), []), paths[0])))
     if not targets:
         raise ValueError("No frozen main-block projections found")
+    if fast_plan is not None and {p for p, _, _ in targets} != set(fast_plan.layer_specs.keys()):
+        raise ValueError("Fast-load cache layer set does not match model targets")
     return targets
 
 
@@ -109,7 +132,7 @@ def _install(
     cached: tuple[torch.Tensor, torch.Tensor] | None = None,
     block_swap: bool = False,
 ) -> tuple[int, int, int, torch.Tensor, torch.Tensor]:
-    home = layer.weight.device
+    home = torch.device("cpu") if layer.weight.is_meta else layer.weight.device
     if cached is not None:
         w_cpu, sw_cpu = cached
         w_home = w_cpu.to(home)
@@ -171,6 +194,7 @@ def apply_composable_int8_to_model(
     hadamard_group: int = 0, fuse_producers: bool = False, tuner_cache_dir: str | None = None,
     pack_device: str | torch.device = "cuda:0", fuse_lora: bool = False, sr_mode: str = "fast_hash",
     weight_cache_dir: str | None = None,
+    source_path: str | None = None,
 ) -> ComposableSummary:
     """Pack resident main-block Linears with optional MOSS or Anima producers.
 
@@ -195,7 +219,15 @@ def apply_composable_int8_to_model(
         raise_if_compiled(root, context="Composable INT8")
     opt = Options(backend, wt_mode, stochastic_dy, group_size, hadamard_group, tuner_cache_dir,
                   fuse_lora=fuse_lora, sr_mode=sr_mode)
-    targets = _targets(model, network, opt)
+    fast_plan = getattr(model, "_ci8_fast_load_plan", None)
+    if fast_plan is not None:
+        if (
+            fast_plan.hadamard_group != opt.hadamard_group
+            or fast_plan.group != opt.group
+            or fast_plan.square != opt.square
+        ):
+            raise ValueError("Fast-load cache specification does not match composable_int8 options")
+    targets = _targets(model, network, opt, fast_plan=fast_plan)
     if backend.startswith("tilelang") and device.type == "cuda":
         from .tilelang_gemm import _tilelang
         _tilelang()
@@ -215,35 +247,54 @@ def apply_composable_int8_to_model(
 
     cached_map = None
     cache_key = None
+    fast_load = False
     path_layers = [(p, layer) for p, layer, _ in targets]
-    if weight_cache_dir is not None:
-        from ._weight_cache import compute_weight_fingerprint, load_cached_weights, save_cached_weights
-        cache_key = compute_weight_fingerprint(
-            path_layers, hadamard_group=opt.hadamard_group, group=opt.group, square=opt.square,
-        )
-        cached_map = load_cached_weights(
-            weight_cache_dir, path_layers, cache_key,
-            hadamard_group=opt.hadamard_group, group=opt.group, square=opt.square,
-        )
-    cache_hit = cached_map is not None
+    try:
+        if fast_plan is not None:
+            cached_map = fast_plan.cached_weights
+            cache_key = fast_plan.key
+            fast_load = True
+        elif weight_cache_dir is not None:
+            from ._weight_cache import compute_weight_fingerprint, load_cached_weights, save_cached_weights
+            cache_key = compute_weight_fingerprint(
+                path_layers, hadamard_group=opt.hadamard_group, group=opt.group, square=opt.square,
+            )
+            cached_map = load_cached_weights(
+                weight_cache_dir, path_layers, cache_key,
+                hadamard_group=opt.hadamard_group, group=opt.group, square=opt.square,
+            )
+        cache_hit = cached_map is not None
 
-    # Release the original storage layer by layer to bound packing peak memory.
-    sizes = []
-    to_save: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
-    for path, layer, adapters in targets:
-        w_nbytes, wt_nbytes, s_nbytes, w_home, sw_home = _install(
-            layer, adapters, opt, device,
-            cached=cached_map[path] if cached_map is not None else None,
-            block_swap=block_swap,
-        )
-        sizes.append((w_nbytes, wt_nbytes, s_nbytes))
-        if weight_cache_dir is not None and not cache_hit:
-            to_save[path] = (w_home, sw_home)
-    if weight_cache_dir is not None and not cache_hit and cache_key is not None:
-        save_cached_weights(
-            weight_cache_dir, path_layers, to_save, cache_key,
-            hadamard_group=opt.hadamard_group, group=opt.group, square=opt.square,
-        )
+        # Release the original storage layer by layer to bound packing peak memory.
+        sizes = []
+        to_save: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+        for path, layer, adapters in targets:
+            w_nbytes, wt_nbytes, s_nbytes, w_home, sw_home = _install(
+                layer, adapters, opt, device,
+                cached=cached_map[path] if cached_map is not None else None,
+                block_swap=block_swap,
+            )
+            sizes.append((w_nbytes, wt_nbytes, s_nbytes))
+            if weight_cache_dir is not None and not cache_hit:
+                to_save[path] = (w_home, sw_home)
+        if weight_cache_dir is not None and not cache_hit and cache_key is not None:
+            save_cached_weights(
+                weight_cache_dir, path_layers, to_save, cache_key,
+                hadamard_group=opt.hadamard_group, group=opt.group, square=opt.square,
+            )
+        if not fast_load and weight_cache_dir is not None and source_path is not None and cache_key is not None:
+            from ._fast_load import save_source_index
+            save_source_index(
+                weight_cache_dir,
+                source_path,
+                cache_key,
+                hadamard_group=opt.hadamard_group,
+                group=opt.group,
+                square=opt.square,
+            )
+    finally:
+        if fast_plan is not None and hasattr(model, "_ci8_fast_load_plan"):
+            delattr(model, "_ci8_fast_load_plan")
     if device.type == "cuda":
         torch.cuda.synchronize(device)
     ms = (perf_counter() - started) * 1000
@@ -259,7 +310,7 @@ def apply_composable_int8_to_model(
     scratch = max(size[0] for size in sizes) if wt_mode == "scratch" else 0
     return ComposableSummary(len(sizes), weights, transposes, scales, ms, backend, wt_mode,
                              fused, skipped, reasons, scratch, weight_cache_hit=cache_hit,
-                             block_swap=block_swap)
+                             block_swap=block_swap, fast_load=fast_load)
 
 
 apply_composable_int8_to_moss = apply_composable_int8_to_model

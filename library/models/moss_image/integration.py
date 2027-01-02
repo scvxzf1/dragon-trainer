@@ -46,9 +46,19 @@ def load_dit(trainer, args, weight_dtype, accelerator, text_encoders):
     post_apply_packing = requires_post_apply_packing(base_compute)
     swap_or_pp = trainer.is_swapping_blocks or pipeline_parallel_enabled(args)
     loading_device = "cpu" if swap_or_pp or post_apply_packing else accelerator.device
+    fast_load_plan = None
+    if normalize_base_compute(base_compute) == "composable_int8":
+        from library.quantization.composable_int8.training_wiring import (
+            maybe_prepare_composable_int8_fast_load,
+        )
+
+        fast_load_plan = maybe_prepare_composable_int8_fast_load(
+            args, weight_dtype, accelerator, family="moss_image"
+        )
     model = load_moss_transformer(
         args.pretrained_model_name_or_path, dtype=weight_dtype,
         device=loading_device,
+        composable_int8_fast_load=fast_load_plan,
     )
     raw_attn_mode = getattr(args, "attn_mode", None)
     if raw_attn_mode is None:  # The CLI uses None for the default torch backend.

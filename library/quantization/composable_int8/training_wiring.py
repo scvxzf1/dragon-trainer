@@ -127,6 +127,92 @@ def maybe_start_composable_int8_precompile(
     return handle
 
 
+_FAST_LOAD_FAMILIES = frozenset({"krea2_raw", "moss_image"})
+_DENSE_INIT_NETWORK_ARG_KEYS = frozenset({"pissa", "corda", "energy_eq", "train_base", "unfreeze_base", "unfrozen"})
+
+
+def _uses_dense_weight_adapter_init(args: Any) -> bool:
+    if (
+        parse_bool(getattr(args, "use_lokr", False), False)
+        or parse_bool(getattr(args, "use_loha", False), False)
+        or parse_bool(getattr(args, "energy_eq_enabled", False), False)
+        or parse_bool(getattr(args, "train_base", False), False)
+    ):
+        return True
+    if str(getattr(args, "down_init", "") or "").strip().lower() == "weight_svd":
+        return True
+    net_args = getattr(args, "network_args", None) or ()
+    items = net_args.items() if isinstance(net_args, dict) else (
+        (str(item).partition("=")[0], str(item).partition("=")[2]) for item in net_args
+    )
+    for raw_k, raw_v in items:
+        k = str(raw_k).strip().lower()
+        v = str(raw_v).strip().lower()
+        if k == "down_init" and v == "weight_svd":
+            return True
+        if k in _DENSE_INIT_NETWORK_ARG_KEYS and parse_bool(v, False):
+            return True
+    return False
+
+
+def maybe_prepare_composable_int8_fast_load(
+    args: Any,
+    weight_dtype: torch.dtype,
+    accelerator: Any,
+    *,
+    family: str,
+):
+    """Prepare a verified zero-full-float-load plan on warm weight-cache hits."""
+    if normalize_base_compute(getattr(args, "base_compute", "bf16")) != "composable_int8":
+        return None
+    if family not in _FAST_LOAD_FAMILIES:
+        return None
+    if parse_bool(getattr(args, "torch_compile", False), False) or is_rocm_backend():
+        return None
+    if _uses_dense_weight_adapter_init(args):
+        return None
+    try:
+        cache_dir = resolve_composable_int8_weight_cache_dir(
+            getattr(args, "composable_int8_weight_cache_dir", "")
+        )
+    except ValueError:
+        return None
+    if not cache_dir:
+        return None
+    source_path = getattr(args, "pretrained_model_name_or_path", None)
+    if not source_path:
+        return None
+    raw_device = getattr(accelerator, "device", None)
+    device = torch.device(raw_device) if raw_device is not None else torch.device("cpu")
+    from . import resolve_backend
+    from ._fast_load import prepare_fast_load_plan
+
+    try:
+        backend = resolve_backend(_opt_str(args, "composable_int8_backend"), device)
+    except (ValueError, RuntimeError, OSError):
+        return None
+    group = _opt_int(args, "composable_int8_group_size") if backend == "triton_groupwise" else 0
+    square = backend == "tilelang_k32"
+    hadamard_group = _opt_int(args, "composable_int8_hadamard_group")
+    plan = prepare_fast_load_plan(
+        cache_dir,
+        source_path,
+        weight_dtype=weight_dtype,
+        hadamard_group=hadamard_group,
+        group=group,
+        square=square,
+    )
+    if plan is not None:
+        logger.info(
+            "[composable_int8] fast-load cache hit: family=%s slot=%s/%s skipped_layers=%d",
+            family,
+            plan.key.model_id[:12],
+            plan.key.spec_slug,
+            len(plan.layer_specs),
+        )
+    return plan
+
+
 def cleanup_composable_int8_precompile(args: Any) -> float:
     """Wait for and clear any attached async precompile handle."""
     handle = getattr(args, _PRECOMPILE_HANDLE_ATTR, None)
@@ -210,6 +296,7 @@ def maybe_apply_composable_int8_base(args: Any, network: Any, *, unet: Any = Non
             fuse_lora=fuse_lora,
             sr_mode=sr_mode,
             weight_cache_dir=weight_cache_dir,
+            source_path=getattr(args, "pretrained_model_name_or_path", None),
         )
     finally:
         wait_ms = cleanup_composable_int8_precompile(args)
@@ -229,10 +316,11 @@ def maybe_apply_composable_int8_base(args: Any, network: Any, *, unet: Any = Non
         "ss_composable_int8_weight_bytes": str(summary.weight_bytes),
         "ss_composable_int8_weight_cache_hit": str(summary.weight_cache_hit).lower(),
         "ss_composable_int8_block_swap": str(summary.block_swap).lower(),
+        "ss_composable_int8_fast_load": str(summary.fast_load).lower(),
     }
     logger.info(
         "[composable_int8] backend=%s wt_mode=%s h=%d group=%d sr=%s(%s) "
-        "fuse_producers=%s(%d/%d) fuse_lora=%s block_swap=%s layers=%d weight_bytes=%d "
+        "fuse_producers=%s(%d/%d) fuse_lora=%s block_swap=%s fast_load=%s layers=%d weight_bytes=%d "
         "wt_bytes=%d scratch_bytes=%d cache_hit=%s pack_ms=%.1f precompile_wait_ms=%.1f",
         summary.backend,
         summary.wt_mode,
@@ -245,6 +333,7 @@ def maybe_apply_composable_int8_base(args: Any, network: Any, *, unet: Any = Non
         summary.producers_skipped,
         fuse_lora,
         summary.block_swap,
+        summary.fast_load,
         summary.layer_count,
         summary.weight_bytes,
         summary.wt_bytes,

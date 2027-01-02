@@ -12,6 +12,7 @@ from library.models.component_loader_utils import (
     is_quant_aux_key,
     load_state_dict_from_path,
     place_loaded_module,
+    read_hf_config,
     validate_loaded_state_dict,
 )
 
@@ -67,7 +68,54 @@ def _load_component(cls, path, component, *, dtype, device):
     return place_loaded_module(model, device=device, dtype=dtype).eval()
 
 
-def load_moss_transformer(path, *, dtype, device="cpu", config=None):
+def _try_fast_load_moss_transformer(candidate: Path, *, dtype, device, config, fast_plan):
+    from .dit import MOSSImageTransformer
+    from library.quantization.composable_int8._fast_load import (
+        load_non_cached_state_dict,
+        mark_fast_loaded_linears,
+    )
+
+    if dtype not in (torch.bfloat16, torch.float16, torch.float32):
+        return None
+    if candidate.is_dir() and is_prequantized_hf_dir(candidate, component="transformer"):
+        return None
+    non_cached = load_non_cached_state_dict(fast_plan, prefixes=_DIT_PREFIXES)
+    if non_cached is None:
+        return None
+    with torch.device("meta"):
+        if config is not None:
+            model = MOSSImageTransformer(**config)
+        elif candidate.is_dir():
+            hf_cfg = read_hf_config(candidate, component="transformer", strict=False)
+            if not hf_cfg:
+                return None
+            model = MOSSImageTransformer.from_config(hf_cfg)
+        else:
+            model = MOSSImageTransformer()
+    expected_keys = set(model.state_dict())
+    if not (expected_keys & set(non_cached)):
+        return None
+    validate_loaded_state_dict(model, non_cached, None, component="MOSS transformer", path=candidate)
+    info = model.load_state_dict(non_cached, strict=False, assign=True)
+    validate_loaded_state_dict(
+        model, non_cached, info, component="MOSS transformer", path=candidate,
+        allowed_missing_fn=lambda key: key == "rope.bands" or key in fast_plan.skip_weight_keys,
+        allowed_unexpected_fn=is_quant_aux_key,
+    )
+    mark_fast_loaded_linears(model, fast_plan)
+    if hasattr(model, "rope") and getattr(model.rope, "bands", None) is not None:
+        if model.rope.bands.is_meta:
+            model.rope.bands = model.rope._default_bands(torch.device(device))
+    logger.info(
+        "Fast-loaded MOSS transformer (%d non-cached keys, skipped %d cached weights) from %s",
+        len(non_cached),
+        len(fast_plan.skip_weight_keys),
+        candidate,
+    )
+    return place_loaded_module(model, device=device, dtype=dtype).eval()
+
+
+def load_moss_transformer(path, *, dtype, device="cpu", config=None, composable_int8_fast_load=None):
     from .dit import MOSSImageTransformer
     from library.quantization.format import inspect_mixed_nf4
     from library.quantization.qtip_format import inspect_qtip_checkpoint
@@ -92,6 +140,12 @@ def load_moss_transformer(path, *, dtype, device="cpu", config=None):
             model = MOSSImageTransformer(**config) if config is not None else MOSSImageTransformer()
         load_mixed_nf4_into(model, candidate, family="moss_image", dtype=dtype, device=device)
         return model.eval()
+    if composable_int8_fast_load is not None:
+        fast_model = _try_fast_load_moss_transformer(
+            candidate, dtype=dtype, device=device, config=config, fast_plan=composable_int8_fast_load,
+        )
+        if fast_model is not None:
+            return fast_model
     if candidate.is_file():
         if dtype not in (torch.bfloat16, torch.float16, torch.float32):
             raise ValueError("MOSS components require BF16, FP16 or FP32")
