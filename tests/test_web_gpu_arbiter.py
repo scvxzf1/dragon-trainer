@@ -15,6 +15,7 @@ from web.services.base_quantize_service import BaseQuantizeService
 from web.services.gpu_arbiter import (
     GpuArbiter,
     GpuBusyError,
+    _pid_alive,
     _proc_starttime,
     get_gpu_arbiter,
     resolve_cuda_device_indices,
@@ -266,6 +267,23 @@ def test_arbiter_proc_starttime_comm_spaces_and_dead_pid_reap(tmp_path, monkeypa
         assert len(await arbiter.snapshot()) == 1
 
     asyncio.run(run())
+
+
+def test_arbiter_pid_alive_windows_probes_psutil_not_os_kill(monkeypatch):
+    # On Windows os.kill(pid, 0) is CTRL_C_EVENT (GenerateConsoleCtrlEvent),
+    # so the liveness probe must never reach os.kill there.
+    psutil = pytest.importorskip("psutil")
+    monkeypatch.setattr("web.services.gpu_arbiter.os.name", "nt")
+
+    def _forbidden_kill(_pid, _sig):
+        raise AssertionError("os.kill(pid, 0) must not be used on Windows")
+
+    monkeypatch.setattr("web.services.gpu_arbiter.os.kill", _forbidden_kill)
+    monkeypatch.setattr(psutil, "pid_exists", lambda _pid: True)
+    assert _pid_alive(4242, None) is True
+
+    monkeypatch.setattr(psutil, "pid_exists", lambda _pid: False)
+    assert _pid_alive(4242, None) is False
 
 
 def test_four_services_pairwise_conflict_cross_gpu_parallel_and_cpu_bypass(tmp_path, monkeypatch):
