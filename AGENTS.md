@@ -76,6 +76,7 @@
 - `web/`：aiohttp 后端（`routes/`、`services/`）与 `frontend-next/` React/Vite 工作台（构建发布至 `web/static/dragon-next/`）。
 - `web/services/config/preflight.py` 编排训练预检，调用 `web/services/config/component_preflight.py::run_model_component_preflight` 按族检查 DiT、文本编码器与 VAE；新增模型族须补齐 `MODEL_COMPONENT_PREFLIGHT_SPECS`。
 - `custom_nodes/`：ComfyUI 节点（`_vendor/` 由 `python tasks.py vendor-sync` 从 live 源码生成）。
+- `docs/hygon_bw/`、`scripts/hygon_bw/`、`bench/hygon_bw/`：海光 BW3000（`gfx936` / DTK 26.04）专项引导、五模型族启动脚本与算子微基准，主入口见 [`docs/hygon_bw/README.md`](docs/hygon_bw/README.md)。
 - `configs/`、`tests/`、`bench/`、`docs/`、`_archive/docs/`：配置、测试、基准实验、活跃文档树与历史归档。
 
 ## 配置与缓存约定

@@ -1,10 +1,10 @@
-# 海光 BW（`gfx936`）五模型族 `16–64 GiB`（8 GiB 步进）LoRA 与全量微调 Pareto 总表
+# 海光 BW3000（gfx936）五模型族 `16–64 GiB`（8 GiB 步进）LoRA 与全量微调 Pareto 总表
 
-状态：已完成真卡全量采集（`161` 个唯一实测点：`LoRA 81` + `FFT 80`；含 `113` 条有效运行、`39` 条 OOM 边界、`7` 条 cgroup/显存预检拒绝、`2` 条修复前 `retain_attention` 失败对照）；配套 Wave 3 理论拟合与精度对照（`52` 臂）见 [wave3_theory_gfx936.md](wave3_theory_gfx936.md)。
+> 状态：已完成真卡全量采集（`161` 个唯一实测点：`LoRA 81` + `FFT 80`；含 `113` 条有效运行、`39` 条 OOM 边界、`7` 条 cgroup/显存预检拒绝、`2` 条修复前 `retain_attention` 失败对照）；配套 Wave 3 理论拟合与精度对照（`52` 臂）已完成，见 [wave3_theory_gfx936.md](wave3_theory_gfx936.md)
+> 导航：返回 [海光 BW3000 专项引导](README.md) · 相关专题：[wave3_theory_gfx936.md](wave3_theory_gfx936.md) · [gfx936_dev_manual.md](gfx936_dev_manual.md) · [three_family_bw_validation.md](three_family_bw_validation.md) · [moss_full_ft_validation.md](moss_full_ft_validation.md) · [scripts/hygon_bw/README.md](../../scripts/hygon_bw/README.md)
 
-测试硬件：单卡海光 **BW**（`gfx936` / 80 CU / 64 GiB HBM / DTK 26.04 / `torch 2.9.0+das.opt1.dtk2604` / `flash-attn 2.6.1` / `triton 3.3.0` / **容器 cgroup v2 硬上限 `59.0 GiB`**）。
+测试硬件：单卡海光 **BW3000（设备名 BW / `gfx936` / 80 CU / 64 GiB HBM / DTK 26.04 / `torch 2.9.0+das.opt1.dtk2604` / `flash-attn 2.6.1` / `triton 3.3.0` / 容器 cgroup v2 硬上限 `59.0 GiB`）**。
 代码基线：`c4fda3b5`（含 Bug #1 `selective_checkpoint` `unet.train()` 修复）与 `5e7b4a81`（含 Bug #2 `moss_image retain_attention` `flash_attn 2.6.1` 兼容修复）。
-关联文档：[gfx936_dev_manual.md](gfx936_dev_manual.md)、[three_family_bw_validation.md](three_family_bw_validation.md)、[scripts/hygon_bw/README.md](../../scripts/hygon_bw/README.md)。
 
 ---
 
@@ -14,12 +14,12 @@
 - **止血规则**：仅保留 `blocks_to_swap <= 50% × total_blocks` 的配置（上限：`anima` `≤14`、`moss_image` `≤21`、`z_image` `≤15`、`qwen_image_2_1` `≤16`、`krea2_raw` `≤14`）；本轮所有有效 LoRA 臂均为 **`swap=0` + `rocBLAS INT8`**，避免跨回 BF16 swap 降速。
 - **固定桶缓存**：`1MP` = `1024×1024`（`1.05 MP`），`1.5MP` = `1216×1216`（`1.48 MP`），16 张/桶，`bucket_no_upscale=true`。**注意**：TE sidecar 软链复用原缓存，仅对缓存 latent 做双线性缩放至目标桶尺寸，**严格用于吞吐、显存与激活缩放基准测试，不代表画质或收敛结论**。
 - **步数窗口**：LoRA `12` 步（取稳态 `recent_s_per_step` 与全日志样本分布 `median/mean/std/p10/p90/CV%`）；FFT `5` 步（非侵入式包装器跳过 10–26 GB 落盘写，同步抓取每步耗时、稳态/峰值显存与参数组；剔除 step 1 warmup 取中位数）。
-- **轻资产归档（零权重，共 `4.9 MB`）**：
-  - ``/mnt/ssd/hygon_bw_backups/zone_a_runs/20270101_pareto_lora/``
-  - ``/mnt/ssd/hygon_bw_backups/zone_a_runs/20270101_pareto_lora_anima/``
-  - ``/mnt/ssd/hygon_bw_backups/zone_a_runs/20270101_moss_retain_fa261_fix/``
-  - ``/mnt/ssd/hygon_bw_backups/zone_a_runs/20270101_pareto_fft/``
-  - 合并富字段总表：``/mnt/ssd/hygon_bw_backups/zone_a_runs/20270101_pareto_merged/all_pareto_rich.jsonl``
+- **轻资产归档（逻辑 Run ID，零权重，共 `4.9 MB`）**：
+  - `20270101_pareto_lora`
+  - `20270101_pareto_lora_anima`
+  - `20270101_moss_retain_fa261_fix`
+  - `20270101_pareto_fft`
+  - 合并富字段总表：`20270101_pareto_merged`（`all_pareto_rich.jsonl`）
 - **复核说明**：4 条 `z_image` FFT 记录（`1MP` 的 `adafactor_fp32` / `bf16_adamw_sr` / `muon_adamw` 与 `1.5MP` 的 `muon_adamw`，均 `full`）已完成全部 `5/5` 训练步且 `finite=True`、指标与曲线完整；其原始 `rc=1` 仅因包装器 `_noop_save` 返回 `None` 导致循环外 `_finish` 报 `TypeError`，合并表中已标注 `note` 并纳入有效曲线。
 
 ---
@@ -100,4 +100,4 @@
    - Bug #2（`moss_image/retain_attention.py`, `5e7b4a81`）：适配 `flash_attn 2.6.1` 后 `bs=1` `2/2` 全绿（`loss` 精确一致），同时揭示 `bs=2 retain_attention`（`1.13 img/s @ 11.5G`）反超 `bs=2 full`（`0.707 img/s`）**`+59.8%`**，而 `bs=1` 反而慢于 `full`（`1.72` vs `1.42 s`）。
 2. **LoRA 全族 `off` 相对 `full` 激活膨胀规律高度一致**：五族在 `1MP` 下普遍位于 **`10.8×–13.3×`**，可直接作为单卡显存容量估算系数。
 3. **FFT `anima` / `krea2_raw` 仍有巨大优化空间**：`moss_image` FFT 接入 BF16 融合后估算 MFU 最高达 **`32.5%`**，而 `anima` FFT 仅 `8.3–12.0%`（主要受 `torch` SDPA 与 `ga=1` 每步优化器开销拖累；`moss` 实测 `ga=4` 可从 `0.302–0.418` 拉升至 `0.515–0.521 img/s`）。
-4. **可选 Wave 3（理论拟合增强）**：若剩余卡时允许，可补充 `512²..1536²` token 缩放曲线、LoRA `rank={8,16,32,64}` 斜率及同种子 `BF16 vs INT8` 精度差对照。
+4. **配套 Wave 3 理论拟合与精度对照（已完成）**：`512²..1536²` 分辨率/token 缩放回归（动态激活线性拟合 `R²_M=1.0000`）、LoRA `rank={8,16,32,64}` 融合低谷实测（`r=16` 独占 `v4_lds16`）及五族同种子 `BF16 vs INT8` 精度对照（含 `anima int8` 首步 CPU/CUDA RNG 分叉定位）已全部完成并收口于 [wave3_theory_gfx936.md](wave3_theory_gfx936.md)。

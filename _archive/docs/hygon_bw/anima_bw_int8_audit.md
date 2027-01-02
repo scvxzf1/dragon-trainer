@@ -1,6 +1,6 @@
 # Anima 28L 在海光 BW 上的 rocBLAS INT8 与 LoRA16 v4 审计
 
-状态：已完成初轮真卡实测（详见 [native_int8_gfx936.md §4.3](native_int8_gfx936.md)）
+状态：已归档（由 [native_int8_gfx936.md](../../../docs/hygon_bw/native_int8_gfx936.md)、[pareto_16_64gb_gfx936.md](../../../docs/hygon_bw/pareto_16_64gb_gfx936.md) 与 [pitfalls.md](../../../docs/hygon_bw/pitfalls.md) 吸收取代；原初轮真卡实测见 [native_int8_gfx936.md §4.3](../../../docs/hygon_bw/native_int8_gfx936.md)）
 
 代码基线 `9b44e48b`，证据等级 L0。目标为 Linux DTK、gfx936 Wave64、常驻 BF16 冻结基座、普通 LoRA 训练。本文只审计 28 层 f8/c16/p2，未对 40 层、DC-Gen 或预量化文件作验收。
 
@@ -16,11 +16,11 @@
 | `bw_norm_quant`、SiTU-GLU | 本轮禁用 | 主干需要居中的 LayerNorm 和 GELU。MOSS 的 RMSNorm 量化与 SiTU-GLU 均不等价 |
 | `torch_compile` / `compile_blocks` | 本轮禁用 | 训练预检只警告。HIP 裸指针调用有断图及编译失败风险，未获得目标栈编译证据 |
 
-[Anima 历史剖析第 4 节](anima_validation.md) 的 `824.7 ms/step`、峰值 allocated `32.03 GiB` 对应真实权重、4200 token、bs=2、FA2、已编译、无重算、含优化器。`40.5%` 的分母是三步累计 kernel 时间，范围包含其他 GEMM。[BW 原生 INT8 记录](native_int8_gfx936.md) 含 `Anima_4032` 单算子探针，`0.85 s/step` 来自 MOSS 42L 组合。两者都不能给出本文三臂的 Anima 加速比。
+[Anima 历史剖析第 4 节](anima_validation.md) 的 `824.7 ms/step`、峰值 allocated `32.03 GiB` 对应真实权重、4200 token、bs=2、FA2、已编译、无重算、含优化器。`40.5%` 的分母是三步累计 kernel 时间，范围包含其他 GEMM。[BW 原生 INT8 记录](../../../docs/hygon_bw/native_int8_gfx936.md) 含 `Anima_4032` 单算子探针，`0.85 s/step` 来自 MOSS 42L 组合。两者都不能给出本文三臂的 Anima 加速比。
 
 ## 一键基准
 
-在[已配置 DTK 的环境](environment.md)中核对 `hy-smi`，选定空闲且已分配的 BW，使其为当前可见设备。从仓库根目录执行，每条命令独立运行，结果按 JSON 行输出到 stdout。
+在[已配置 DTK 的环境](../../../docs/hygon_bw/environment.md)中核对 `hy-smi`，选定空闲且已分配的 BW，使其为当前可见设备。从仓库根目录执行，每条命令独立运行，结果按 JSON 行输出到 stdout。
 
 ```bash
 python bench/hygon_bw/bench_anima_bw_int8.py
@@ -38,7 +38,7 @@ python bench/hygon_bw/bench_anima_bw_int8.py --layers 28 --m 8400
 
 `M=B·H·W` 只合并 Linear 的行。4224 是独立合成网格，未给 4200 补 token。主干接收 `[B,1,H,W,2048]`，文本保持 `[B,512,1024]` 全长，无裁剪、无 `crossattn_seqlens` 掩码（`library/anima/models.py:2739–2751`）。
 
-- [基准脚本](../../bench/hygon_bw/bench_anima_bw_int8.py) 调用真实 `Block.forward`、`VideoRopePosition3DEmb`、`AttentionParams` 和 `LoRAModule.apply_to()`，再调生产 `apply_jetfire_to_training_model`。每臂同 seed 重建基座与适配器，每个 M 固定输入、条件与上游 dY。使用 BF16 基座、FP32 LoRA 主参数、BF16 矩阵乘、rank=alpha=16。`lora_up` 用标准差 0.01 的非零初始化，共享 AdaLN 调制用标准差 0.25 的合成张量，避免初始零门或零 B 让梯度校验失效。
+- [基准脚本](../../../bench/hygon_bw/bench_anima_bw_int8.py) 调用真实 `Block.forward`、`VideoRopePosition3DEmb`、`AttentionParams` 和 `LoRAModule.apply_to()`，再调生产 `apply_jetfire_to_training_model`。每臂同 seed 重建基座与适配器，每个 M 固定输入、条件与上游 dY。使用 BF16 基座、FP32 LoRA 主参数、BF16 矩阵乘、rank=alpha=16。`lora_up` 用标准差 0.01 的非零初始化，共享 AdaLN 调制用标准差 0.25 的合成张量，避免初始零门或零 B 让梯度校验失效。
 - 顺序为 `bf16_eager`、`bw_rocblas`（显式关 LoRA 融合）、`bw_rocblas+fuse_lora_v4_lds16`（双向 v4）。三臂都关闭额外 DiT 融合、RoPE HIP 加速和共享量化，保留标准 RoPE 数学。脚本覆盖相关环境变量，不运行优化器、VAE、文本编码器、LLM adapter、patch/final 或文件加载。
 - `accuracy` 以 BF16 为参考，用 CPU FP64 计算 `cos_y`、`cos_dx` 和全部 up/down 权重梯度的最小余弦 `min_lora_g`，记录最差参数名。融合臂额外给出 `vs_unfused_int8`。默认探索门槛为 y、dX ≥ 0.99，每个梯度 ≥ 0.95，可用 `--min-cos` 和 `--min-grad-cos` 预先指定。非有限、缺失或整张量全零均失败。这些门槛仅适用于合成探针，未校准长训质量。
 - 精度步后默认预热 3 次，计时 10 次。`timing` 输出设备 Event 前向、反向和整段的原值、中位数、总体标准差（ms），`speedup_vs_bf16` 为同 M 两臂整段中位数之比。`alloc_gib`、`reserved_gib` 为预热后重置峰值计数的 PyTorch 窗口峰值，含模型、输入与梯度，排除初始化、打包、CPU 参考和 profiler。整卡占用另查 `hy-smi`。
@@ -48,7 +48,7 @@ python bench/hygon_bw/bench_anima_bw_int8.py --layers 28 --m 8400
 
 ## 投影清单
 
-`library/anima/weights.py:175–180,218–237` 采用 16 通道、空间 patch 2、时间 patch 1，层数来自 checkpoint。下文 `models.py` 指 [library/anima/models.py](../../library/anima/models.py)。其 `1942–1957,2024–2056` 传入 2048、16 头、每头 128、文本宽 1024、AdaLN 瓶颈 256。`1419` 取 `int(2048 × 4.0) = 8192`，`586–593` 用 GELU。`Block` 单独构造时 `use_adaln_lora` 默认 false，基准按 `Anima` 显式设 true。
+`library/anima/weights.py:175–180,218–237` 采用 16 通道、空间 patch 2、时间 patch 1，层数来自 checkpoint。下文 `models.py` 指 [library/anima/models.py](../../../library/anima/models.py)。其 `1942–1957,2024–2056` 传入 2048、16 头、每头 128、文本宽 1024、AdaLN 瓶颈 256。`1419` 取 `int(2048 × 4.0) = 8192`，`586–593` 用 GELU。`Block` 单独构造时 `use_adaln_lora` 默认 false，基准按 `Anima` 显式设 true。
 
 `(K,N)` 表示输入和输出宽度，原权重为 `[N,K]`。表中“对齐”仅检查 `K%64==0 && N%128==0`。按冻结、无跳过后缀、`min_features=32` 列出，实际打包另受作用域与别名约束。
 
@@ -89,8 +89,8 @@ export DRAGON_BW_HIP_LORA_FWD_VARIANT=v4_lds16
 export DRAGON_BW_HIP_LORA_BWD_VARIANT=v4_lds16
 ```
 
-1. `library/training/bootstrap_helpers.py:369–435` 按模型族和 base_compute 调用 [jetfire_wiring.py](../../library/quantization/jetfire_wiring.py) `237–275`。ROCm、后端非 off、无 swap、无 nonlinear 融合、无 K128 选层、双向 INT8 才进入原生分支。否则按常规 Jetfire 处理或被其他检查拒绝。`_jetfire_cuda_ops.py:277–281` 在 ROCm 早退。原生模式固定行量化，不使用通用的 E8M0、随机舍入或 dX 转置缓存。日志须看 `mode=bw_rocblas_rowwise` 和 `fused_r16`，`bootstrap_helpers.py:423` 的 backend 二选一在 HIP 可能显示 triton。
-2. 下文 `HIP` 指 [_jetfire_hip_ops.py](../../library/quantization/_jetfire_hip_ops.py)。`HIP:109–154,571–575` 在原生库不可用时拒绝打包。`161–178,389–410` 将权重按输出通道量化，一份连续 INT8 `[K,N]` 加 FP32 尺度（int32 存位）。`253–340` 对前向 X、反向带列尺度的 dY 逐行量化，反向用转置视图。`jetfire_bw_kernels.hip:492–513` 显示表内主干宽度均走 256 线程单遍量化。
+1. `library/training/bootstrap_helpers.py:369–435` 按模型族和 base_compute 调用 [jetfire_wiring.py](../../../library/quantization/jetfire_wiring.py) `237–275`。ROCm、后端非 off、无 swap、无 nonlinear 融合、无 K128 选层、双向 INT8 才进入原生分支。否则按常规 Jetfire 处理或被其他检查拒绝。`_jetfire_cuda_ops.py:277–281` 在 ROCm 早退。原生模式固定行量化，不使用通用的 E8M0、随机舍入或 dX 转置缓存。日志须看 `mode=bw_rocblas_rowwise` 和 `fused_r16`，`bootstrap_helpers.py:423` 的 backend 二选一在 HIP 可能显示 triton。
+2. 下文 `HIP` 指 [_jetfire_hip_ops.py](../../../library/quantization/_jetfire_hip_ops.py)。`HIP:109–154,571–575` 在原生库不可用时拒绝打包。`161–178,389–410` 将权重按输出通道量化，一份连续 INT8 `[K,N]` 加 FP32 尺度（int32 存位）。`253–340` 对前向 X、反向带列尺度的 dY 逐行量化，反向用转置视图。`jetfire_bw_kernels.hip:492–513` 显示表内主干宽度均走 256 线程单遍量化。
 3. 本仓 rocBLAS 包装分支要求 `M≥17` 且 K、N 均为 8 的倍数。四个 M 和文本 KV 都满足。`K=68` 的 patch 和小 M 的时间、调制、池化投影即使被 `all` 打包，也会从 INT8 权重反量化再做 BF16 乘法，仍有权重量化误差。`N=64` 的 final 在常规 BF16 下可进 `_int_mm`。`models.py:1331–1333,1363–1369` 的 FP32 残差路径直读 final 权重，释放存储后不可依赖该回退。建议限定 main_blocks。底层 `_int_mm` 或 HIP 发射异常会抛错。
 4. `M%128==0 && N%128==0 && K%64==0` 仅控制手写 mmac 前向。图像四档中只有 4224 满足 M 对齐，KV 的 512/1024 也满足。mmac 非整块回到 `_int_mm`，dX 始终按上述小尺寸检查选择 `_int_mm` 或 BF16。rocblas 模式不要求 M 对齐到 128。
 5. `networks/lora_modules/lora.py:16–95` 定义真实 `LoRAModule`，`base.py:185–210,230–233` 设置 `scale=alpha/r` 并替换原 forward。`HIP:525–541,578–628` 在 `DRAGON_BW_INT8_FUSE_LORA` 启用（默认开）时只接受单适配器、类名精确匹配、模块实际 rank 16、无 bias 的线性 down/up、三种 dropout 均为 None（0.0 也不满足）、无通道缩放、无 `_has_gate` 和实例 `_forward` 覆盖。非 16、堆叠或不满足条件时保留适配器调用链，只替换冻结基座。DoRA 在 `frozen_linear_wiring.py:63–68` 被拒绝。逐层 rank 覆盖以 `networks/lora_anima/targeting.py:123–143` 为准。
@@ -101,7 +101,7 @@ export DRAGON_BW_HIP_LORA_BWD_VARIANT=v4_lds16
 
 ### 共享量化
 
-`models.py:727–743` 每层 self 只有一次 `qkv_proj(x)`，cross 用不同输入执行 `q_proj(x)` 与 `kv_proj(context)`。[MOSS 的三路调用](../../library/models/moss_image/math.py) 在 `349–361` 显式进入 `bw_qkv_prequant`。Anima 主干没有这段调用，给单个 fused QKV 加作用域也不会减少量化次数。
+`models.py:727–743` 每层 self 只有一次 `qkv_proj(x)`，cross 用不同输入执行 `q_proj(x)` 与 `kv_proj(context)`。[MOSS 的三路调用](../../../library/models/moss_image/math.py) 在 `349–361` 显式进入 `bw_qkv_prequant`。Anima 主干没有这段调用，给单个 fused QKV 加作用域也不会减少量化次数。
 
 `HIP:198–250,352,458` 只复用同设备、地址、形状、版本的连续 2D/3D BF16 输入，拒绝 inference tensor，要求连续 INT8 `[M,K]` 与 FP32 `[M]`。`bw_qkv_prequant` 另查 ROCm、`DRAGON_BW_HIP_SHARE_QKV_QUANT`（未设时随原生后端启用）、`K%8==0` 和 `M≥17`，已有作用域则复用。可选最小接线均未实施。
 

@@ -1,12 +1,12 @@
-# 海光 BW（`gfx936`）Wave 3 理论拟合与精度对照报告
+# 海光 BW3000（gfx936）Wave 3 理论拟合与精度对照报告
 
-状态：已完成真卡全量采集（`52` 臂全闭环：`OK=51`、`OOM=0`，`krea2 px1536_full` 补跑 `12/12` `rc=0` 完成，`anima int8` 首步偏移已完成同张量前/反向核验证）；本地轻量归档完成（`1.9 MB` + 补测 `200 KB`，零权重），已推送 `origin/dev`。
+> 状态：已完成真卡全量采集（`52` 臂全闭环：`OK=51`、`OOM=0`，`krea2 px1536_full` 补跑 `12/12` `rc=0` 完成，`anima int8` 首步偏移已完成同张量前/反向核验证）；轻资产归档完成（`1.9 MB` + 补测 `200 KB`，零权重），已推送 `origin/dev`
+> 导航：返回 [海光 BW3000 专项引导](README.md) · 相关专题：[pareto_16_64gb_gfx936.md](pareto_16_64gb_gfx936.md) · [native_int8_gfx936.md](native_int8_gfx936.md) · [gfx936_dev_manual.md](gfx936_dev_manual.md) · [scripts/hygon_bw/README.md](../../scripts/hygon_bw/README.md)
 
-测试硬件：单卡海光 **BW**（`gfx936` / 80 CU / 64 GiB HBM / DTK 26.04 / `torch 2.9.0+das.opt1.dtk2604` / `flash-attn 2.6.1` / `triton 3.3.0` / **容器 cgroup v2 硬上限 `59.0 GiB`**）。
+测试硬件：单卡海光 **BW3000（设备名 BW / `gfx936` / 80 CU / 64 GiB HBM / DTK 26.04 / `torch 2.9.0+das.opt1.dtk2604` / `flash-attn 2.6.1` / `triton 3.3.0` / 容器 cgroup v2 硬上限 `59.0 GiB`）**。
 开跑前遥测快照：`Average Graphics Package Power 897.0 W` / `GFX Core 680.0 W` / `Memory 54.0 W` / `sclk 1500 MHz` / `mclk 1800 MHz` / `fclk 1390 MHz` / `PCIe 32.0 GT/s x16`。
 代码基线：`5e7b4a81`（含 Bug #1 与 Bug #2 修复）。
-关联文档：[pareto_16_64gb_gfx936.md](pareto_16_64gb_gfx936.md)、[gfx936_dev_manual.md](gfx936_dev_manual.md)、[scripts/hygon_bw/README.md](../../scripts/hygon_bw/README.md)。
-轻资产归档（零权重）：``/mnt/ssd/hygon_bw_backups/zone_a_runs/20270101_pareto_wave3/``（含 `summary.jsonl`、`wave3_fits.md`、`gpu_snapshot.txt`、`logs/`）。
+轻资产归档（逻辑 Run ID，零权重）：`20270101_pareto_wave3`（含 `summary.jsonl`、`wave3_fits.md`、`gpu_snapshot.txt`、`logs/`）与补测 `20270101_wave3_followup`。
 
 > 说明：Axis A 额外构建的 `512 / 768 / 1536` 固定桶缓存（`/tmp/caches_wave3/`）与 Wave 1 一样仅对缓存 latent 做双线性缩放并软链复用 TE sidecar，**仅用于吞吐、显存与激活缩放理论拟合，不代表画质收敛结论**。
 

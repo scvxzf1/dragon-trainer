@@ -12,7 +12,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 LAUNCHER = ROOT / "scripts/hygon_bw/run_krea2_bw_opt.sh"
 BENCH = ROOT / "bench/hygon_bw/bench_krea2_bw_int8.py"
-AUDIT = ROOT / "docs/hygon_bw/krea2_bw_static_audit.md"
+AUDIT = ROOT / "_archive/docs/hygon_bw/krea2_bw_static_audit.md"
 
 
 def run(*args, **options):
@@ -54,7 +54,8 @@ def test_launcher_syntax():
 ])
 def test_baseline_plans(mode, arm, base, fusion):
     headers, cmd = plan("--dry-run", MODE=mode, STEPS="7", BS="2", DRAGON_BW_INT8_BACKEND="mmac",
-                        DRAGON_BW_HIP_FUSE_ROPE="1", DRAGON_DIT_TRITON_FUSION="all")
+                        DRAGON_BW_HIP_FUSE_ROPE="1", DRAGON_DIT_TRITON_FUSION="all",
+                        ANIMA_EXPANDABLE_SEGMENTS="1", DRAGON_HIP_FA2_CUSTOMOP="0")
     run_dir = "/root/private_data/dragon-dtk/runs/krea2-test"
     scratch = "/tmp/runs/krea2-test"
     assert headers["ARM"] == arm and headers["MODE"] == mode
@@ -62,6 +63,8 @@ def test_baseline_plans(mode, arm, base, fusion):
     assert headers["CACHE_DIR"] == "/tmp/caches/krea2"
     assert headers["torch_compile"] == "false"
     assert headers["gradient_checkpointing"] == "true" and "--gradient_checkpointing" in cmd
+    assert headers["ANIMA_EXPANDABLE_SEGMENTS"] == "0"
+    assert headers["DRAGON_HIP_FA2_CUSTOMOP"] == "1"
     assert headers["DRAGON_DIT_TRITON_FUSION"] == fusion
     assert headers["DRAGON_BW_HIP_FUSE_ROPE"] == "0"
     assert headers["DRAGON_BW_INT8_CACHE_WT"] == "0"
@@ -79,27 +82,66 @@ def test_baseline_plans(mode, arm, base, fusion):
     assert {"--network_train_unet_only", "--use_vae_cache", "--use_text_cache"} <= set(cmd)
     if arm == "B2":
         assert headers["DRAGON_BW_INT8_BACKEND"] == "rocblas"
-        assert headers["DRAGON_BW_INT8_SKIP"] == "attn.gate"
+        assert headers["DRAGON_BW_INT8_SKIP"] == ""
         assert headers["DRAGON_BW_INT8_FUSE_LORA"] == headers["DRAGON_BW_INT8_FUSE_LORA_BWD"] == "1"
         for direction in ("FWD", "BWD"):
             assert headers[f"DRAGON_BW_HIP_LORA_{direction}_VARIANT"] == "v4_lds16"
-        check_flags(cmd, {"--jetfire_mode": "bidirectional_int8", "--jetfire_scope": "main_blocks"})
+        check_flags(cmd, {"--jetfire_mode": "bidirectional_int8", "--jetfire_scope": "all"})
         assert "--no-jetfire_fused_nonlinear" in cmd
     else:
         assert headers["DRAGON_BW_INT8_BACKEND"] == "off"
+        assert headers["DRAGON_BW_INT8_SKIP"] == ""
         assert headers["DRAGON_BW_INT8_FUSE_LORA"] == headers["DRAGON_BW_INT8_FUSE_LORA_BWD"] == "0"
         assert "--jetfire_mode" not in cmd
 
 
 def test_env_dry_run_and_checkpoint_toggle():
-    headers, cmd = plan(DRY_RUN="1", MODE="int8", GCKPT="0", CACHE_WT="1", DATASET="/data/a b.toml")
+    headers, cmd = plan(
+        DRY_RUN="1", MODE="int8", GCKPT="0", CACHE_WT="1",
+        JETFIRE_SCOPE="main_blocks", DRAGON_BW_INT8_SKIP="attn.gate",
+        DATASET="/data/a b.toml",
+    )
     assert headers["gradient_checkpointing"] == "false" and "--gradient_checkpointing" not in cmd
     assert headers["DRAGON_BW_INT8_CACHE_WT"] == "1"
-    check_flags(cmd, {"--dataset_config": "/data/a b.toml", "--train_batch_size": "1"})
+    assert headers["DRAGON_BW_INT8_SKIP"] == "attn.gate"
+    check_flags(cmd, {
+        "--dataset_config": "/data/a b.toml", "--train_batch_size": "1",
+        "--jetfire_scope": "main_blocks",
+    })
+
+
+def test_cli_passthrough_and_help():
+    for flag in ("-h", "--help"):
+        help_res = run("bash", LAUNCHER, flag)
+        assert help_res.returncode == 0, help_res.stderr
+        assert "--dry-run" in help_res.stdout and "JETFIRE_SCOPE" in help_res.stdout
+
+    _, cmd = plan(
+        "--dry-run", "--selective_checkpoint", "every_other", "--max_train_steps", "12",
+        MODE="int8", GCKPT="0",
+    )
+    assert cmd[-4:] == ["--selective_checkpoint", "every_other", "--max_train_steps", "12"]
+
+    _, cmd_sep = plan(
+        "--dry-run", "--", "--jetfire_scope", "main_blocks", "--output_name", "krea space",
+        MODE="int8",
+    )
+    assert cmd_sep[-4:] == ["--jetfire_scope", "main_blocks", "--output_name", "krea space"]
+
+
+def test_emitted_flags_exist_in_cli_args():
+    from library.training.cli_args import setup_parser
+
+    known = {opt for action in setup_parser()._actions for opt in action.option_strings}
+    for mode in ("bf16", "bf16-fuse", "int8"):
+        _, cmd = plan("--dry-run", MODE=mode)
+        emitted = [tok.split("=", 1)[0] for tok in cmd[2:] if tok.startswith("--")]
+        assert emitted and set(emitted) <= known
 
 
 @pytest.mark.parametrize("bad", [
-    {"MODE": "unknown"}, {"RUN_NAME": "../old"}, {"STEPS": "0"}, {"BS": "-1"}, {"GCKPT": "yes"},
+    {"MODE": "unknown"}, {"RUN_NAME": "../old"}, {"STEPS": "0"}, {"BS": "-1"},
+    {"GCKPT": "yes"}, {"JETFIRE_SCOPE": "bad"},
 ])
 def test_invalid_plan_rejected(bad):
     assert run("bash", LAUNCHER, "--dry-run", **bad).returncode == 2

@@ -6,18 +6,26 @@ cd -- "$root" || exit 1
 
 die() { printf '%s\n' "$*" >&2; exit 2; }
 dry=${DRY_RUN:-0}
-for arg in "$@"; do
-    case $arg in
+EXTRA_TRAIN_ARGS=()
+while (( $# )); do
+    case "$1" in
         --dry-run) dry=1 ;;
         -h|--help)
             printf '%s\n' \
-                "用法  MODE=bf16|bf16-fuse|int8 ${0##*/} [--dry-run]" \
-                '默认 B0 bf16，STEPS=20 BS=1 GCKPT=1 CACHE_WT=0 ATTN_MODE=flash SEED=936。' \
-                'IMAGE_DIR 指向预处理对应的图像目录，可覆盖 MODEL_ROOT、CACHE_DIR、PY、RUN_NAME。' \
-                'RUN_NAME 必须为新目录名。DRY_RUN=1 只显示配置和命令。'
+                "用法  MODE=bf16|bf16-fuse|int8 ${0##*/} [--dry-run] [--] [train.py 额外参数...]" \
+                '默认 B0 bf16，STEPS=20 BS=1 GCKPT=1 CACHE_WT=0 ATTN_MODE=flash SEED=936（64 GiB 高吞吐可设 GCKPT=0）。' \
+                '固定启用 ANIMA_EXPANDABLE_SEGMENTS=0 与 DRAGON_HIP_FA2_CUSTOMOP=1。' \
+                'IMAGE_DIR 指向预处理对应的图像目录，可覆盖 MODEL_ROOT、CACHE_DIR、RUNS_ROOT、TMP_RUNS_ROOT、PY、RUN_NAME。' \
+                'RUN_NAME 必须为新目录名。DRY_RUN=1 或 --dry-run 只显示配置和命令，其余参数原样透传到 train.py 末尾。'
             exit 0 ;;
-        *) die "未知参数 $arg" ;;
+        --)
+            shift
+            EXTRA_TRAIN_ARGS+=("$@")
+            break ;;
+        *)
+            EXTRA_TRAIN_ARGS+=("$1") ;;
     esac
+    shift
 done
 
 MODE=${MODE:-bf16}
@@ -39,6 +47,7 @@ esac
 
 # Clear inherited Anima/MOSS overrides, including the split-half HIP RoPE path.
 source "$script_dir/hygon_bw_env.sh" off || exit $?
+export ANIMA_EXPANDABLE_SEGMENTS=0 DRAGON_HIP_FA2_CUSTOMOP=1
 export DRAGON_JETFIRE_K128_BLOCKS="" DRAGON_BW_INT8_SKIP=""
 base=bf16
 fusion=norm,act,rope
@@ -103,11 +112,16 @@ if [[ $gckpt == 1 ]]; then cmd+=(--gradient_checkpointing); fi
 if [[ $arm == B2 ]]; then
     cmd+=(--jetfire_mode bidirectional_int8 --jetfire_scope main_blocks --no-jetfire_fused_nonlinear)
 fi
+if (( ${#EXTRA_TRAIN_ARGS[@]} )); then
+    cmd+=("${EXTRA_TRAIN_ARGS[@]}")
+fi
 
 plan() {
     local arg
     printf '# %s MODE=%s STEPS=%s BS=%s GCKPT=%s torch_compile=false\n' "$arm" "$MODE" "$STEPS" "$BS" "$gckpt"
     printf '# RUN_DIR=%q OUT_DIR=%q CACHE_DIR=%q\n' "$run_dir" "$out_dir" "$cache"
+    printf '# ANIMA_EXPANDABLE_SEGMENTS=%s DRAGON_HIP_FA2_CUSTOMOP=%s\n' \
+        "$ANIMA_EXPANDABLE_SEGMENTS" "$DRAGON_HIP_FA2_CUSTOMOP"
     printf '# DRAGON_BW_INT8_BACKEND=%s DRAGON_BW_INT8_CACHE_WT=%s DRAGON_BW_INT8_FUSE_LORA=%s DRAGON_BW_INT8_FUSE_LORA_BWD=%s\n' \
         "$DRAGON_BW_INT8_BACKEND" "$DRAGON_BW_INT8_CACHE_WT" "$DRAGON_BW_INT8_FUSE_LORA" "$DRAGON_BW_INT8_FUSE_LORA_BWD"
     printf '# DRAGON_BW_HIP_LORA_FWD_VARIANT=%s DRAGON_BW_HIP_LORA_BWD_VARIANT=%s DRAGON_BW_HIP_FUSE_ROPE=%s\n' \
