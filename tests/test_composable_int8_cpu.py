@@ -491,16 +491,22 @@ def test_anima_wrapped_block_matches_native_autograd(use_adaln_lora, rng):
                                rtol=2e-5, atol=2e-5)
 
 
-def test_anima_unsupported_producers_and_nested_swap_guard():
+def test_anima_unsupported_producers_and_nested_swap_guards():
     from library.anima.models import Block
 
     model = nn.Module()
     model.net = nn.Module()
     model.net.blocks = nn.ModuleList([Block(32, 32, 2) for _ in range(3)]).requires_grad_(False)
     model.net.blocks_to_swap = 1
-    with pytest.raises(ValueError, match="resident"):
+    model.net.offloader = SimpleNamespace(transfer_dtype="int8", _cpu_weight_masters=None)
+    with pytest.raises(ValueError, match="block_swap_transfer_dtype=bf16"):
         apply_composable_int8_to_model(model, nn.Module(), pack_device="cpu", fuse_producers=True)
     assert not model.net.blocks[0].mlp.layer1.weight.is_meta
+    model.net.offloader = SimpleNamespace(transfer_dtype="bf16", _cpu_weight_masters={"prepared": True})
+    with pytest.raises(RuntimeError, match="before block swap prepares"):
+        apply_composable_int8_to_model(model, nn.Module(), pack_device="cpu", fuse_producers=True)
+    assert not model.net.blocks[0].mlp.layer1.weight.is_meta
+    model.net.offloader = None
     model.net.blocks_to_swap = 0
     model.net.blocks[0].mlp.activation = nn.GELU(approximate="tanh")
     model.net.blocks[1].enable_mlp_layer1_checkpointing()
@@ -508,6 +514,60 @@ def test_anima_unsupported_producers_and_nested_swap_guard():
     report = apply_composable_int8_to_model(model, nn.Module(), pack_device="cpu", fuse_producers=True)
     assert report.producers_fused == 0 and report.producers_skipped == 12
     assert all("_forward" not in vars(b) for b in model.net.blocks)
+
+
+def test_block_swap_managed_carriers_bias_and_weight_cache_parity(tmp_path, rng):
+    from library.runtime.block_swap_payload import BlockSwapManagedTensor, block_swap_payload_residency
+
+    layer_res = nn.Linear(64, 32, bias=True).requires_grad_(False)
+    layer_sw = nn.Linear(64, 32, bias=True).requires_grad_(False)
+    layer_sw.load_state_dict(layer_res.state_dict())
+
+    model_res = _model([layer_res])
+    model_sw = _model([layer_sw])
+    model_sw.blocks_to_swap = 1
+    model_sw.offloader = SimpleNamespace(transfer_dtype="bf16", _cpu_weight_masters=None)
+
+    lora_res = _attach(layer_res)
+    lora_sw = _attach(layer_sw)
+    lora_res.lora_up.weight.detach().normal_(generator=rng)
+    lora_sw.load_state_dict(lora_res.state_dict())
+
+    cache_dir = tmp_path / "wcache"
+    rep_res = apply_composable_int8_to_model(
+        model_res, SimpleNamespace(unet_loras=[lora_res]),
+        backend="triton_rowwise", wt_mode="scratch", hadamard_group=32,
+        fuse_lora=True, pack_device="cpu", weight_cache_dir=str(cache_dir),
+    )
+    rep_sw = apply_composable_int8_to_model(
+        model_sw, SimpleNamespace(unet_loras=[lora_sw]),
+        backend="triton_rowwise", wt_mode="scratch", hadamard_group=32,
+        fuse_lora=True, pack_device="cpu", weight_cache_dir=str(cache_dir),
+    )
+    assert rep_res.block_swap is False and rep_res.weight_cache_hit is False
+    assert rep_sw.block_swap is True and rep_sw.weight_cache_hit is True
+    assert hasattr(layer_sw, "_ci8_w") and layer_sw._ci8_w is None
+    assert layer_sw.bias is None
+    assert isinstance(layer_sw._modules["_ci8_w_payload"], BlockSwapManagedTensor)
+    assert isinstance(layer_sw._modules["_ci8_scale_bits_payload"], BlockSwapManagedTensor)
+    assert isinstance(layer_sw._modules["_ci8_bias_payload"], BlockSwapManagedTensor)
+    # Managed payloads must not leak into state_dict().
+    assert not any("_ci8_" in k for k in model_sw.state_dict().keys())
+    residency = block_swap_payload_residency(model_sw)
+    assert residency["total_tensors"] == 3
+    assert residency["total_bytes"] == rep_sw.weight_bytes + rep_sw.scale_bytes + 32 * 4
+
+    x1 = torch.randn((2, 8, 64), generator=rng, requires_grad=True)
+    x2 = x1.detach().clone().requires_grad_(True)
+    y1 = layer_res(x1)
+    y2 = layer_sw(x2)
+    torch.testing.assert_close(y1, y2, rtol=0.0, atol=0.0)
+    dy = torch.randn(y1.shape, generator=rng)
+    y1.backward(dy)
+    y2.backward(dy)
+    torch.testing.assert_close(x1.grad, x2.grad, rtol=0.0, atol=0.0)
+    torch.testing.assert_close(lora_res.lora_down.weight.grad, lora_sw.lora_down.weight.grad, rtol=0.0, atol=0.0)
+    torch.testing.assert_close(lora_res.lora_up.weight.grad, lora_sw.lora_up.weight.grad, rtol=0.0, atol=0.0)
 
 
 @pytest.mark.parametrize("backend", BACKENDS)

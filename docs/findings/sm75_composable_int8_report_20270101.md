@@ -212,3 +212,18 @@ Anima 28L 端到端中位步时（T10，12 步 / warmup 3，`init_scale=128`）�
 - 均值对比：在公平 W21 基线下，`composable_int8`（`1723.42 ms`）较洁净 `k32_cuda`（`1835.51 ms`）快 **`-112.09 ms`（`-6.11%`）**，`lossN` 距 FP16 仅 **`+0.00018 ~ +0.00027`**（vs K32 `+0.00053 ~ +0.00059`），较 FP16 快 **`-321.17 ms`（`-15.7%`）**、预留显存省 **`-1.50 GiB`**；代价仅 `+0.12 GiB` 峰值预留。
 - **综合裁决**：即使将 W20b/W21 融合与 `sm75_fa2` 完全拉齐到最优生产状态，SM75 上的 `cuBLASLt` INT8 + 2D Triton FP16 LoRA epilogue（零手写 INT8 CUDA GEMM）仍在 **MOSS 42L 与 Anima 28L 双族稳居速度与数值精度双第一**。
 - **证据目录**：`/mnt/nvme512-nv2/sm86_composable_int8_20270101/p0_followup_20270102/sm75_fair_ab/`（未入库）。
+
+---
+
+## 8. SM75 低显存对照：H32 `pack4` vs 8-bit `Composable INT8` + `blocks_to_swap`（2027-01-02）
+
+在 Tesla T10（PCIe Gen3 ×4 带宽劣势场景、`cublaslt_int8` FP16 + `DRAGON_SM75_FA2_BWD=1`、`kayou_moss_full_ft_a8` 42L、`retain_attention`、15 步）同口径对照 `pack4` 与 8-bit `blocks_to_swap`（证据：`/mnt/nvme512-nv2/pack4_probe_20270102/`）：
+
+| 方案 | 峰值 alloc / reserved | 稳态步时（中位） | 相对同轮 `swap=0` 税 | 精度 |
+|---|---:|---:|---:|---|
+| `ci8_8bit (swap=0)` | `8.901 / 10.254 GiB` | `3532.79 / 3599.06 ms` | `0.00%` | 8-bit 无损 |
+| `ci8_pack4_46 (swap=0)` | `7.046 / 8.250 GiB` | `3758.98 ms` | `+6.40%` | 有损 `22.8 dB` |
+| `ci8_pack4_50 (swap=0)` | `7.243 / 8.506 GiB` | `3808.29 ms` | `+7.80%` | 有损 `24.2 dB` |
+| **`ci8_8bit + swap=18`** | **`7.000 / 8.281 GiB`** | **`3741.99 ms`** | **`+3.97%`** | **逐位一致（`0.533052 → 1.001206`）** |
+
+结论：即便在 PCIe Gen3 ×4 上，8-bit `Composable INT8` + 块交换仍同时胜过 `pack4` 的速度、显存与精度，因此 SM75 与 SM86 统一采用 8-bit + `blocks_to_swap`（`block_swap_transfer_dtype="bf16"`），放弃 `pack4` 入主线（完整反证见 [SM86 报告 §13](sm86_composable_int8_report_20270101.md)）。

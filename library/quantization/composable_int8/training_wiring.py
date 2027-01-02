@@ -228,10 +228,11 @@ def maybe_apply_composable_int8_base(args: Any, network: Any, *, unet: Any = Non
         "ss_composable_int8_producers_fused": str(summary.producers_fused),
         "ss_composable_int8_weight_bytes": str(summary.weight_bytes),
         "ss_composable_int8_weight_cache_hit": str(summary.weight_cache_hit).lower(),
+        "ss_composable_int8_block_swap": str(summary.block_swap).lower(),
     }
     logger.info(
         "[composable_int8] backend=%s wt_mode=%s h=%d group=%d sr=%s(%s) "
-        "fuse_producers=%s(%d/%d) fuse_lora=%s layers=%d weight_bytes=%d "
+        "fuse_producers=%s(%d/%d) fuse_lora=%s block_swap=%s layers=%d weight_bytes=%d "
         "wt_bytes=%d scratch_bytes=%d cache_hit=%s pack_ms=%.1f precompile_wait_ms=%.1f",
         summary.backend,
         summary.wt_mode,
@@ -243,6 +244,7 @@ def maybe_apply_composable_int8_base(args: Any, network: Any, *, unet: Any = Non
         summary.producers_fused,
         summary.producers_skipped,
         fuse_lora,
+        summary.block_swap,
         summary.layer_count,
         summary.weight_bytes,
         summary.wt_bytes,

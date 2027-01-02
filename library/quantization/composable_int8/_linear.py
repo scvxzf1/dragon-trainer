@@ -51,6 +51,27 @@ def _out_dtype(dtype: torch.dtype) -> torch.dtype:
     return dtype if dtype in (torch.bfloat16, torch.float16) else torch.bfloat16
 
 
+def _layer_w(layer: nn.Linear) -> Tensor:
+    payload = layer._modules.get("_ci8_w_payload")
+    return payload.weight if payload is not None else layer._ci8_w
+
+
+def _layer_wt(layer: nn.Linear) -> Tensor | None:
+    payload = layer._modules.get("_ci8_wt_payload")
+    return payload.weight if payload is not None else layer._ci8_wt
+
+
+def _layer_scale(layer: nn.Linear) -> Tensor:
+    payload = layer._modules.get("_ci8_scale_bits_payload")
+    bits = payload.weight if payload is not None else layer._ci8_scale_bits
+    return bits.view(torch.float32)
+
+
+def _layer_bias(layer: nn.Linear) -> Tensor | None:
+    payload = layer._modules.get("_ci8_bias_payload")
+    return payload.weight if payload is not None else layer.bias
+
+
 def _forward(q: Tensor, sx: Tensor, w: Tensor, sw: Tensor, bias: Tensor | None, opt: Options,
              out_dtype: torch.dtype = torch.bfloat16) -> Tensor:
     if q.device.type == "cpu":
@@ -145,16 +166,16 @@ class _FrozenLinear(torch.autograd.Function):
     def forward(ctx, x: Tensor, layer: nn.Linear, opt: Options, packed: Packed | None) -> Tensor:
         ctx.layer, ctx.opt, ctx.dtype = layer, opt, x.dtype
         q, sx = packed if packed is not None else opt.pack(x.reshape(-1, x.size(-1)))
-        sw = layer._ci8_scale_bits.view(torch.float32)
-        y = _forward(q, sx, layer._ci8_w, sw, layer.bias, opt, out_dtype=_out_dtype(x.dtype))
+        sw = _layer_scale(layer)
+        y = _forward(q, sx, _layer_w(layer), sw, _layer_bias(layer), opt, out_dtype=_out_dtype(x.dtype))
         return y.view(*x.shape[:-1], layer.out_features).to(x.dtype)
 
     @staticmethod
     @once_differentiable
     def backward(ctx, dy: Tensor):
         layer = ctx.layer
-        w = layer._ci8_wt if ctx.opt.wt_mode == "prepacked" else layer._ci8_w
-        sw = layer._ci8_scale_bits.view(torch.float32)
+        w = _layer_wt(layer) if ctx.opt.wt_mode == "prepacked" else _layer_w(layer)
+        sw = _layer_scale(layer)
         dx = _backward(dy.reshape(-1, dy.size(-1)), w, sw, ctx.opt, out_dtype=_out_dtype(ctx.dtype))
         return dx.view(*dy.shape[:-1], layer.in_features).to(ctx.dtype), None, None, None
 
@@ -166,7 +187,9 @@ class _FrozenLinearLoRA(torch.autograd.Function):
     def forward(ctx, x, d, u, scale, layer, opt, packed, mask):
         rows = x.reshape(-1, layer.in_features)
         q, sx = packed if packed is not None else opt.pack(rows)
-        sw = layer._ci8_scale_bits.view(torch.float32)
+        w = _layer_w(layer)
+        sw = _layer_scale(layer)
+        bias = _layer_bias(layer)
         h = rows @ d.T
         if mask is not None:
             h = (h.view(*x.shape[:-1], h.size(1)) * mask).to(h.dtype).reshape_as(h)
@@ -175,7 +198,7 @@ class _FrozenLinearLoRA(torch.autograd.Function):
         ctx.save_for_backward(rows if need_d else None, d if need_x else None,
                               u if need_x or need_d else None, h if need_u else None, mask)
         if x.device.type == "cpu":
-            y = _forward(q, sx, layer._ci8_w, sw, layer.bias, opt) + scale * (h.float() @ u.float().T)
+            y = _forward(q, sx, w, sw, bias, opt) + scale * (h.float() @ u.float().T)
         else:
             if opt.backend == "cublaslt_int8":
                 from .vendor_gemm import cublaslt_int8_fwd_lora as run_fwd_lora
@@ -183,7 +206,7 @@ class _FrozenLinearLoRA(torch.autograd.Function):
                 from .vendor_gemm import int_mm_fwd_lora as run_fwd_lora
             else:
                 from .triton_gemm import triton_rowwise_fwd_lora as run_fwd_lora
-            y = run_fwd_lora(q, layer._ci8_w, sx, sw, layer.bias, h, u, scale,
+            y = run_fwd_lora(q, w, sx, sw, bias, h, u, scale,
                              **({} if opt.backend in ("cublaslt_int8", "int_mm") else {"tuner_cache_dir": opt.cache}),
                              out_dtype=_out_dtype(x.dtype))
         return y.view(*x.shape[:-1], layer.out_features).to(x.dtype)
@@ -209,8 +232,8 @@ class _FrozenLinearLoRA(torch.autograd.Function):
             if need_d:
                 dd = dh.T @ x
             if need_x:
-                w = layer._ci8_wt if opt.wt_mode == "prepacked" else layer._ci8_w
-                sw = layer._ci8_scale_bits.view(torch.float32)
+                w = _layer_wt(layer) if opt.wt_mode == "prepacked" else _layer_w(layer)
+                sw = _layer_scale(layer)
                 dx = _backward(rows, w, sw, opt, (dh, d), out_dtype=_out_dtype(dy.dtype))
                 dx = dx.view(*dy.shape[:-1], layer.in_features).to(dy.dtype)
         return dx, dd, du, None, None, None, None, None
@@ -223,7 +246,7 @@ def _projection_dtype(x: Tensor) -> torch.dtype:
 
 
 def _input(layer: nn.Linear, x: Tensor, dtype: torch.dtype | None = None) -> tuple[Tensor, Packed | None]:
-    if x.shape[-1] != layer.in_features or x.device != layer._ci8_w.device:
+    if x.shape[-1] != layer.in_features or x.device != _layer_w(layer).device:
         raise ValueError("INT8 base and input must have compatible widths and devices")
     # Check the producer's carrier identity before any cast or reshape.
     shared = _prequant.get()

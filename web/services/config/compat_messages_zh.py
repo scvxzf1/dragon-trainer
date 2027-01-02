@@ -65,8 +65,11 @@ STATIC_COMPAT_MESSAGES_ZH: dict[str, str] = {
     "composable_int8_pipeline_parallel": (
         "Composable INT8 与流水线并行（PP v0）互斥，请关闭 pipeline_parallel。"
     ),
-    "composable_int8_blocks_to_swap": (
-        "Composable INT8 要求全部主干块常驻显存，请设置 blocks_to_swap=0 并关闭 auto_block_swap（Qwen 预览换块亦须为 0）。"
+    "composable_int8_block_swap_int8_mutex": (
+        "base_compute=composable_int8 已经将主干权重量化为 INT8，与 block_swap_transfer_dtype=int8 互斥；请改为 block_swap_transfer_dtype=bf16 原样搬运。"
+    ),
+    "composable_int8_block_swap_fp8_mutex": (
+        "FP8 块交换传输会破坏 Composable INT8 的 INT8 权重与 scale 位模式；启用块交换时请使用 block_swap_transfer_dtype=bf16。"
     ),
     "composable_int8_nf4": (
         "Composable INT8 不能与 nf4_prequantized_path 或 nf4_dir1 同时使用。"

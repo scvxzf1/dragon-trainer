@@ -459,6 +459,7 @@ def _check_composable_int8_compat(
     *,
     active: bool,
     block_swap_enabled: bool,
+    transfer_dtype: str = "bf16",
     torch_compile: bool,
     pipeline_parallel: bool,
     is_hip: bool = False,
@@ -509,17 +510,31 @@ def _check_composable_int8_compat(
         reject("torch_compile", "requires torch_compile=false")
     if pipeline_parallel:
         reject("pipeline_parallel", "does not support pipeline_parallel")
-    if block_swap_enabled:
-        reject("blocks_to_swap", "requires resident blocks (blocks_to_swap=0 and auto_block_swap=false)")
+    qwen_custom_sample_swap = False
     if spec.name == "qwen_image_2_1":
         sample_swap_mode = str(_get(config, "qwen_sample_swap_mode", "inherit") or "inherit").strip().lower()
         sample_swap_blocks = _get(config, "qwen_sample_blocks_to_swap", 0)
-        if sample_swap_mode == "custom" and isinstance(sample_swap_blocks, int) and not isinstance(sample_swap_blocks, bool) and sample_swap_blocks > 0:
-            reject(
-                "blocks_to_swap",
-                "requires resident blocks (qwen_sample_blocks_to_swap=0 when qwen_sample_swap_mode=custom)",
-                field="qwen_sample_blocks_to_swap",
-            )
+        qwen_custom_sample_swap = (
+            sample_swap_mode == "custom"
+            and isinstance(sample_swap_blocks, int)
+            and not isinstance(sample_swap_blocks, bool)
+            and sample_swap_blocks > 0
+        )
+    swap_transfer_active = block_swap_enabled or qwen_custom_sample_swap
+    if transfer_dtype in {"int8", "int8_linear", "i8"}:
+        out.error(
+            "composable_int8_block_swap_int8_mutex",
+            "block_swap_transfer_dtype",
+            "base_compute=composable_int8 is incompatible with block_swap_transfer_dtype=int8. "
+            "Use block_swap_transfer_dtype=bf16 with Composable INT8.",
+        )
+    if swap_transfer_active and transfer_dtype in _FP8_TRANSFER_DTYPES:
+        out.error(
+            "composable_int8_block_swap_fp8_mutex",
+            "block_swap_transfer_dtype",
+            "FP8 block-swap transfer would alter Composable INT8 packed weights and scale bits. "
+            "Use block_swap_transfer_dtype=bf16 with Composable INT8.",
+        )
     if _get(config, "nf4_prequantized_path") or _bool_value(_get(config, "nf4_dir1")):
         reject("nf4", "cannot be combined with nf4_prequantized_path or nf4_dir1", field="base_compute")
     if _get(config, "convrot_prequant_path") or _get(config, "convrot_weight_source") == "prequant_checkpoint":

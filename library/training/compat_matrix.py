@@ -716,7 +716,8 @@ def check_training_compat(  # guard-ok: preserve established validation ordering
     )
     _check_composable_int8_compat(
         out, config, family_spec, active=base_compute == "composable_int8",
-        block_swap_enabled=block_swap_enabled, torch_compile=torch_compile,
+        block_swap_enabled=block_swap_enabled, transfer_dtype=block_swap_transfer_dtype,
+        torch_compile=torch_compile,
         pipeline_parallel=pipeline_parallel, is_hip=is_hip,
         device_capability=None if is_hip else device_capability,
         selected_device_capabilities=None if is_hip else selected_device_capabilities,

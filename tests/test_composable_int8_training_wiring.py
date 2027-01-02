@@ -150,11 +150,18 @@ def test_five_family_compat_positive_bf16_and_sm75_fp16(family):
 
 @pytest.mark.parametrize("policy", ["strict", "warn", "allow"])
 @pytest.mark.parametrize("overrides,expected_code", [
-    ({"blocks_to_swap": 2}, "composable_int8_blocks_to_swap"),
-    ({"auto_block_swap": True}, "composable_int8_blocks_to_swap"),
+    ({"blocks_to_swap": 2, "block_swap_transfer_dtype": "int8"}, "composable_int8_block_swap_int8_mutex"),
+    ({"block_swap_transfer_dtype": "int8"}, "composable_int8_block_swap_int8_mutex"),
+    ({"blocks_to_swap": 2, "block_swap_transfer_dtype": "fp8_e4m3"}, "composable_int8_block_swap_fp8_mutex"),
+    ({"auto_block_swap": True, "block_swap_transfer_dtype": "fp8_e4m3"}, "composable_int8_block_swap_fp8_mutex"),
     (
-        {"model_family": "qwen_image_2_1", "qwen_sample_swap_mode": "custom", "qwen_sample_blocks_to_swap": 4},
-        "composable_int8_blocks_to_swap",
+        {
+            "model_family": "qwen_image_2_1",
+            "qwen_sample_swap_mode": "custom",
+            "qwen_sample_blocks_to_swap": 4,
+            "block_swap_transfer_dtype": "fp8_e4m3",
+        },
+        "composable_int8_block_swap_fp8_mutex",
     ),
     ({"torch_compile": True}, "composable_int8_torch_compile"),
     ({"pipeline_parallel": True}, "composable_int8_pipeline_parallel"),
@@ -405,6 +412,30 @@ def test_async_precompile_start_and_cleanup_on_error(monkeypatch):
     handle2.wait.assert_called_once_with(ignore_errors=True)
 
 
+def test_block_swap_allowed_with_bf16_transfer_across_families():
+    for family in ("anima", "krea2_raw", "z_image", "qwen_image_2_1", "moss_image"):
+        cfg = {
+            "model_family": family,
+            "base_compute": "composable_int8",
+            "mixed_precision": "bf16",
+            "gradient_checkpointing": True,
+            "blocks_to_swap": 4,
+            "block_swap_transfer_dtype": "bf16",
+        }
+        res = check_training_compat(cfg, unverified_policy="strict", cuda_available=True, device_capability=(8, 6))
+        assert res.ok, f"{family}: {res.errors}"
+    qwen_preview_cfg = {
+        "model_family": "qwen_image_2_1",
+        "base_compute": "composable_int8",
+        "mixed_precision": "bf16",
+        "qwen_sample_swap_mode": "custom",
+        "qwen_sample_blocks_to_swap": 4,
+        "block_swap_transfer_dtype": "bf16",
+    }
+    res_qwen = check_training_compat(qwen_preview_cfg, unverified_policy="strict", cuda_available=True, device_capability=(8, 6))
+    assert res_qwen.ok, res_qwen.errors
+
+
 def test_webui_preflight_surfaces_composable_int8_zh_messages():
     entries: list[tuple[str, str, str]] = []
     _check_checkpointing_config(
@@ -412,13 +443,14 @@ def test_webui_preflight_surfaces_composable_int8_zh_messages():
             "model_family": "moss_image",
             "base_compute": "composable_int8",
             "blocks_to_swap": 2,
+            "block_swap_transfer_dtype": "int8",
             "torch_compile": True,
         },
         lambda level, key, message, *_args, **_kw: entries.append((level, key, message)),
     )
     errors = [(key, msg) for level, key, msg in entries if level == "error"]
     keys = {key for key, _ in errors}
-    assert "blocks_to_swap" in keys
+    assert "block_swap_transfer_dtype" in keys
     assert "torch_compile" in keys
     for _, msg in errors:
         assert any("\u4e00" <= ch <= "\u9fff" for ch in msg)

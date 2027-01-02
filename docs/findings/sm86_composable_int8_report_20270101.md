@@ -338,3 +338,43 @@
 - 运行日志确认：`backend=triton_rowwise wt_mode=scratch h=32 sr=True(fast_hash) fuse_producers=True(126/0) fuse_lora=True layers=252 cache_hit=True pack_ms=2057.3 precompile_wait_ms=0.0`，`wt_bytes=0`，`scratch_bytes=50331648`（48 MiB）。
 - 导出权重元数据校验通过：`ss_base_compute=composable_int8`、`ss_composable_int8_backend=triton_rowwise`、`ss_composable_int8_weight_cache_hit=true`、`ss_composable_int8_packed_layers=252`、`ss_composable_int8_producers_fused=126`，共 `756` 个键（零 `_ci8_` 泄漏）。
 - 峰值 `alloc / res = 8.73 / 9.03 GiB`，第 2 步 `recent_s_per_step=1.40 s/it`，退出码 `0`（证据：`/mnt/nvme512-nv2/sm86_composable_int8_20270101/p0_followup_20270102/cli_smoke/train.log`）。
+
+---
+
+## 13. 低显存路线反证：H32 在线 `pack4` 存储层 vs 8-bit `Composable INT8` + `blocks_to_swap`（2027-01-02）
+
+为验证在 8-bit `Composable INT8`（MOSS `8.75 GiB` / Krea-2 13B `15.65 GiB`）之上是否值得引入类似 4-bit 内联 + 离群值逃逸表的在线变长存储压缩层（干净室 `pack4`：`[-7..+7]` 4-bit nibble + 半块 `256/128` CSR 逃逸表，单层 INT8 scratch 原地解压与融合 `decode_transpose_pack4`，零 BF16 物化），在隔离分支完成了真实权重统计、GA102 MOSS 200 步四臂受控对照、GA102 Krea-2 13B 免 swap 实测，以及与「8-bit `Composable INT8` + `blocks_to_swap`」的正面决斗（原始证据：`/mnt/nvme512-nv2/pack4_probe_20270102/`）。
+
+### 13.1 真实权重静态分布与闭式步长（MOSS 42L `kayou_moss_full_ft_a8` / Krea-2 13B BF16）
+
+- H32 正交旋转将 MOSS / Krea-2 权重峭度分别从 `3.49 / 6.224` 降至 `3.083 / 3.181`，闭式高斯步长实现零截断（`clipped=0`）并精准命中目标 bpp（`±0.007`）：
+  - MOSS 42L（252 层，8-bit `4.430 GiB / 41.14 dB`，NF4 block64 模拟 `20.60 dB`）：`pack4 @ 4.601 bpp` 为 `2.548 GiB / 22.75 dB`，`@ 4.998 bpp` 为 `2.767 GiB / 24.18 dB`。
+  - Krea-2 13B（256 层，8-bit `11.640 GiB / 40.66 dB`，NF4 block64 模拟 `20.44 dB`）：`pack4 @ 4.601 bpp` 为 `6.694 GiB / 22.76 dB`，`@ 4.993 bpp` 为 `7.266 GiB / 24.19 dB`。
+
+### 13.2 GA102 MOSS-Image 42L 四臂 200 步反证 + 同口径 `blocks_to_swap` 决斗
+
+同模型（`kayou_moss_full_ft_a8.safetensors`）、同 `@yaungpeng` 50 样本、`retain_attention`、`moss_triton_fusion="all"` + `dit_triton_fusion="rope"`、rank=16、AdamW `lr=1e-4`：
+
+| 方案 | 实际 bpp | 峰值 alloc / reserved | 稳态步时 | 相对 `ci8_8bit` 税 | 200 步末 50 步 `ΔLoss` / `ΔW cos` / `\|\|ΔW\|\|`比 |
+|---|---:|---:|---:|---:|---|
+| `bf16`（200 步） | `16.000` | `13.061 / 15.188 GiB` | `1938.67 ms` | `+46.29%` | `0.00000` / `1.0000` / `1.000` |
+| `ci8_8bit (swap=0)`（200 步） | `8.009` | `8.745 / 10.768 GiB` | `1325.21 ms` | `0.00%` | `+0.00055` / `0.4003` / `0.970` |
+| `ci8_pack4_46 (swap=0)`（200 步） | `4.601` | `6.891 / 8.814 GiB` | `1390.14 ms` | `+4.90%` | `+0.01298` / `0.2205` / `1.061` |
+| `ci8_pack4_50 (swap=0)`（200 步） | `4.998` | `7.087 / 9.066 GiB` | `1390.65 ms` | `+4.94%` | `+0.00985` / `0.2252` / `1.013` |
+| **`ci8_8bit + swap=18`**（30 步决斗，同轮 `swap=0` `1309.55 ms`） | **`8.009`** | **`6.844 / 8.801 GiB`** | **`1358.55 ms`** | **`+3.74%`** | **等效 8-bit 无损**（`loss1=0.533650` 一致） |
+| **`ci8_8bit + swap=24`**（30 步决斗） | **`8.009`** | **`6.211 / 8.145 GiB`** | **`1346.55 ms`** | **`+2.83%`** | **等效 8-bit 无损**（`loss1=0.533650` 一致） |
+
+### 13.3 GA102 Krea-2 13B（1024² / 4352 tokens，`KREA2_PP_MLP_CKPT=0 CHUNKS=1`，共享 `tuner_cache_dir`）
+
+| 方案 | 峰值 alloc / reserved | 节省显存 vs `swap=0` | 稳态步时 | 相对 `swap=0` 税 | 权重精度 |
+|---|---:|---:|---:|---:|---|
+| `ci8_8bit (swap=0)` | `15.652 / 17.236 GiB` | — | `4608.29 ms` | `0.00%` | 8-bit `40.7 dB` |
+| `ci8_pack4_46 (swap=0)` | `10.849 / 12.443 GiB` | `-4.80 GiB` | `4978.99 ms` | `+8.96%`（默认 8 路分块 MLP 下 `+21.0%`） | 有损 `22.8 dB` |
+| `ci8_pack4_50 (swap=0)` | `11.401 / 13.029 GiB` | `-4.25 GiB` | `4909.98 ms` | `+7.45%`（默认 8 路分块 MLP 下 `+21.4%`） | 有损 `24.2 dB` |
+| **`ci8_8bit + swap=12`** | **`10.797 / 12.354 GiB`** | **`-4.86 GiB`** | **`4616.99 ms`** | **`+0.19%`** | **等效 8-bit 无损** |
+| **`ci8_8bit + swap=18`** | **`8.369 / 9.916 GiB`** | **`-7.28 GiB`** | **`4610.36 ms`** | **`+0.04%`** | **等效 8-bit 无损** |
+
+### 13.4 结论与主线决策（阴性反证归档）
+
+- **不将 `pack4` 合入主线**：尽管 `pack4` 相比 NF4/QTIP-4b 有优势，但相比复用既有 `ModelOffloader` + `BlockSwapManagedTensor` 的 **8-bit `Composable INT8` + `blocks_to_swap`**，后者以极小代码量在 **GA102 MOSS、GA102 Krea-2 13B 以及 PCIe Gen3 ×4 的 Tesla T10（见 SM75 报告 §8）三组对照中均同时实现更低步时税、更低显存下限与 100% 8-bit 无损精度**（Krea-2 13B `swap=18` 压进 `8.37 / 9.92 GiB` 且步时税仅 `+0.04%`）。
+- **主线落地**：已正式为 `base_compute=composable_int8` 放开 `blocks_to_swap` / `auto_block_swap` 支持（强制 `block_swap_transfer_dtype="bf16"` 原样搬运 INT8 权重与 scale 位模式），并清理隔离 `pack4` 原型分支。真实 `train.py` CLI 3 步冒烟（Krea-2 13B、`blocks_to_swap=16`、`composable_int8_weight_cache_dir`、`KREA2_PP_MLP_CKPT=0 CHUNKS=1`）在 GA102 上一次通过（`RC=0`，峰值 **`9.45 / 10.2 GiB`**，`recent_s_per_step=4.76 s/it`，落盘 `588` 键、`0` 个 `_ci8_` 泄漏、`ss_composable_int8_block_swap=true`，日志：`/mnt/nvme512-nv2/pack4_probe_20270102/cli_krea2_swap_smoke/train.log`）。

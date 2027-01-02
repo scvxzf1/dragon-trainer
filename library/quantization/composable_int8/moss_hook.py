@@ -7,6 +7,7 @@ from time import perf_counter
 import torch
 from torch import nn
 
+from library.runtime.block_swap_payload import BlockSwapManagedTensor
 from library.runtime.convrot.checks import is_dora_module, raise_if_compiled
 from ..frozen_linear_wiring import (
     collect_loras_by_linear,
@@ -14,6 +15,7 @@ from ..frozen_linear_wiring import (
     is_frozen_packable_linear,
     is_in_quant_scope,
     iter_unique_linear_aliases,
+    uses_block_swap_for_packed_base,
 )
 from ._linear import BACKENDS, Options, bind_lora, make_base
 from .quant import GROUPS, _sr_code
@@ -33,6 +35,7 @@ class ComposableSummary:
     producer_skip_reasons: tuple[str, ...] = ()
     scratch_bytes: int = 0  # Largest lazy transpose workspace for a single stream.
     weight_cache_hit: bool = False
+    block_swap: bool = False
 
 
 def resolve_backend(backend: str, device: str | torch.device = "cuda:0") -> str:
@@ -104,6 +107,7 @@ def _install(
     device: torch.device,
     *,
     cached: tuple[torch.Tensor, torch.Tensor] | None = None,
+    block_swap: bool = False,
 ) -> tuple[int, int, int, torch.Tensor, torch.Tensor]:
     home = layer.weight.device
     if cached is not None:
@@ -116,10 +120,24 @@ def _install(
         wt = w.t().contiguous().to(home) if opt.wt_mode == "prepacked" else None
         w_home = w.to(home)
         sw_home = sw.to(home)
-    layer.register_buffer("_ci8_w", w_home, persistent=False)
-    layer.register_buffer("_ci8_wt", wt, persistent=False)
-    # Preserve the bit pattern across model.to(dtype=...).
-    layer.register_buffer("_ci8_scale_bits", sw_home.view(torch.int32), persistent=False)
+    if block_swap:
+        # Keep the _ci8_w attribute present for producer/eager-fusion discovery
+        # while handing tensor placement to ModelOffloader via BlockSwapManagedTensor.
+        layer.register_buffer("_ci8_w", None, persistent=False)
+        layer.register_buffer("_ci8_wt", None, persistent=False)
+        layer.register_buffer("_ci8_scale_bits", None, persistent=False)
+        layer.add_module("_ci8_w_payload", BlockSwapManagedTensor(w_home))
+        if wt is not None:
+            layer.add_module("_ci8_wt_payload", BlockSwapManagedTensor(wt))
+        layer.add_module("_ci8_scale_bits_payload", BlockSwapManagedTensor(sw_home.view(torch.int32)))
+        if layer.bias is not None:
+            layer.add_module("_ci8_bias_payload", BlockSwapManagedTensor(layer.bias))
+            layer.bias = None
+    else:
+        layer.register_buffer("_ci8_w", w_home, persistent=False)
+        layer.register_buffer("_ci8_wt", wt, persistent=False)
+        # Preserve the bit pattern across model.to(dtype=...).
+        layer.register_buffer("_ci8_scale_bits", sw_home.view(torch.int32), persistent=False)
     base = make_base(layer, opt)
     if not adapters:
         layer.forward = base
@@ -127,6 +145,23 @@ def _install(
     if opt.fuse_lora and opt.backend in ("triton_rowwise", "cublaslt_int8", "int_mm") and len(adapters) == 1:
         bind_lora(layer, adapters[0], opt)
     return w_home.nbytes, wt.nbytes if wt is not None else 0, sw_home.nbytes, w_home, sw_home
+
+
+def _detect_block_swap(model: nn.Module, stack: nn.Module) -> bool:
+    swap_owner = (
+        model if (getattr(model, "blocks_to_swap", 0) or getattr(model, "offloader", None) is not None)
+        else stack
+    )
+    if uses_block_swap_for_packed_base(swap_owner, method_name="Composable INT8"):
+        return True
+    offloader = getattr(swap_owner, "offloader", None)
+    if offloader is not None:
+        if getattr(offloader, "transfer_dtype", "bf16") != "bf16":
+            raise ValueError("Composable INT8 block swap requires block_swap_transfer_dtype=bf16")
+        if getattr(offloader, "_cpu_weight_masters", None) is not None:
+            raise RuntimeError("Pack Composable INT8 weights before block swap prepares its CPU masters")
+        return True
+    return False
 
 
 @torch.no_grad()
@@ -155,12 +190,7 @@ def apply_composable_int8_to_model(
     if hadamard_group and backend not in ("triton_rowwise", "int_mm", "cublaslt_int8"):
         raise ValueError("Hadamard rotation requires triton_rowwise, int_mm or cublaslt_int8")
     stack = model if hasattr(model, "blocks") else getattr(model, "net", model)
-    if (
-        getattr(model, "blocks_to_swap", 0)
-        or getattr(stack, "blocks_to_swap", 0)
-        or getattr(model, "offloader", None) is not None
-    ):
-        raise ValueError("Composable INT8 requires resident blocks")
+    block_swap = _detect_block_swap(model, stack)
     for root in (model, network):
         raise_if_compiled(root, context="Composable INT8")
     opt = Options(backend, wt_mode, stochastic_dy, group_size, hadamard_group, tuner_cache_dir,
@@ -202,7 +232,9 @@ def apply_composable_int8_to_model(
     to_save: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
     for path, layer, adapters in targets:
         w_nbytes, wt_nbytes, s_nbytes, w_home, sw_home = _install(
-            layer, adapters, opt, device, cached=cached_map[path] if cached_map is not None else None,
+            layer, adapters, opt, device,
+            cached=cached_map[path] if cached_map is not None else None,
+            block_swap=block_swap,
         )
         sizes.append((w_nbytes, wt_nbytes, s_nbytes))
         if weight_cache_dir is not None and not cache_hit:
@@ -226,7 +258,8 @@ def apply_composable_int8_to_model(
     weights, transposes, scales = map(sum, zip(*sizes))
     scratch = max(size[0] for size in sizes) if wt_mode == "scratch" else 0
     return ComposableSummary(len(sizes), weights, transposes, scales, ms, backend, wt_mode,
-                             fused, skipped, reasons, scratch, weight_cache_hit=cache_hit)
+                             fused, skipped, reasons, scratch, weight_cache_hit=cache_hit,
+                             block_swap=block_swap)
 
 
 apply_composable_int8_to_moss = apply_composable_int8_to_model
