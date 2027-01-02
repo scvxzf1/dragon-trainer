@@ -395,6 +395,10 @@ _NETWORK_ARGS_PROTECTED_KEYS = frozenset({
     "nf4_prequantized_path", "nf4_dir1", "krea2_attn_fp16",
     "jetfire_mode", "jetfire_scope", "jetfire_backward_scale", "jetfire_stochastic_rounding",
     "jetfire_fused_nonlinear",
+    "composable_int8_backend", "composable_int8_wt_mode", "composable_int8_hadamard_group",
+    "composable_int8_group_size", "composable_int8_stochastic_dy", "composable_int8_sr_mode",
+    "composable_int8_fuse_producers", "composable_int8_fuse_lora",
+    "composable_int8_weight_cache_dir", "composable_int8_async_precompile",
     "qwen_image_2_1_task", "moss_te_quantization", *_COMPAT_CHECKED_KEYS,
 })
 

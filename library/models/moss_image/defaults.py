@@ -234,7 +234,7 @@ def apply_moss_default_compute(
                 setattr(args, key, value)
                 applied[key] = value
 
-    if "moss_triton_fusion" not in all_explicit and effective_compute in {"bf16", "w8a8_jetfire"}:
+    if "moss_triton_fusion" not in all_explicit and effective_compute in {"bf16", "w8a8_jetfire", "composable_int8"}:
         args.moss_triton_fusion = "all"
         applied["moss_triton_fusion"] = "all"
 
@@ -278,7 +278,7 @@ def resolve_moss_family_defaults(config: Mapping[str, Any] | None) -> dict[str, 
         for key, value in MOSS_RECOMMENDED_JETFIRE_DEFAULTS.items():
             if config.get(key) in (None, ""):
                 out[key] = value
-    if config.get("moss_triton_fusion") in (None, "") and effective_compute in {"bf16", "w8a8_jetfire"}:
+    if config.get("moss_triton_fusion") in (None, "") and effective_compute in {"bf16", "w8a8_jetfire", "composable_int8"}:
         out["moss_triton_fusion"] = "all"
     if config.get("moss_compute_profile") in (None, ""):
         merged = dict(config)

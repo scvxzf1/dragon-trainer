@@ -532,7 +532,7 @@ describe("Jetfire family constraints", () => {
   });
 
   it.each(["z_image", "qwen_image_2_1", "moss_image"])("offers %s only the shared compute paths", (family) => {
-    expect(availableFieldOptions(field("base_compute"), family)).toEqual(["bf16", "w8a8_jetfire", "w8a8_fp8", "w8a8_mxfp8"]);
+    expect(availableFieldOptions(field("base_compute"), family)).toEqual(["bf16", "w8a8_jetfire", "composable_int8", "w8a8_fp8", "w8a8_mxfp8"]);
   });
 
   it("does not offer Jetfire without a registered model-family capability", () => {

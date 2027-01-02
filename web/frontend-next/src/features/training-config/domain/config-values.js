@@ -2,7 +2,7 @@ import { FORM_UI_DEFAULTS, NETWORK_ARG_FIELD_MAP } from './defaults.js';
 import { coerceNetworkArgValue, formatNetworkArg, parseNetworkArgEntry } from './network-args.js';
 import { loraAdapterFlagsForKind, loraAdapterKindFromConfig, precisionPreferenceFromConfig, precisionPreferencePatch } from './config-value-helpers.js';
 import { isBooleanConfigField, normalizeBooleanConfigValue } from './config-field-types.js';
-import { isJetfireBaseCompute } from './model-family.js';
+import { isComposableInt8BaseCompute, isJetfireBaseCompute } from './model-family.js';
 
 function networkArgMap(config) {
     const entries = Array.isArray(config?.network_args) ? config.network_args : [];
@@ -91,7 +91,9 @@ function mossRecommendedDefault(key, config) {
     const rawCompute = config?.base_compute;
     const hasCompute = rawCompute !== undefined && rawCompute !== null && rawCompute !== '';
     const effectiveCompute = hasCompute
-        ? (isJetfireBaseCompute(rawCompute) ? 'w8a8_jetfire' : String(rawCompute).trim().toLowerCase())
+        ? (isJetfireBaseCompute(rawCompute)
+            ? 'w8a8_jetfire'
+            : (isComposableInt8BaseCompute(rawCompute) ? 'composable_int8' : String(rawCompute).trim().toLowerCase()))
         : 'w8a8_jetfire';
     if (key === 'moss_compute_profile') {
         const effective = {
@@ -99,7 +101,7 @@ function mossRecommendedDefault(key, config) {
             base_compute: effectiveCompute,
             jetfire_stochastic_rounding: config?.jetfire_stochastic_rounding ?? (effectiveCompute === 'w8a8_jetfire'),
             jetfire_fused_nonlinear: config?.jetfire_fused_nonlinear ?? (effectiveCompute === 'w8a8_jetfire'),
-            moss_triton_fusion: config?.moss_triton_fusion ?? ((effectiveCompute === 'bf16' || effectiveCompute === 'w8a8_jetfire') ? 'all' : 'off'),
+            moss_triton_fusion: config?.moss_triton_fusion ?? ((effectiveCompute === 'bf16' || effectiveCompute === 'w8a8_jetfire' || effectiveCompute === 'composable_int8') ? 'all' : 'off'),
         };
         return inferMossComputeProfile(effective);
     }
@@ -108,7 +110,7 @@ function mossRecommendedDefault(key, config) {
         if (key === 'jetfire_stochastic_rounding') return true;
         if (key === 'jetfire_fused_nonlinear') return true;
     }
-    if (key === 'moss_triton_fusion' && (effectiveCompute === 'bf16' || effectiveCompute === 'w8a8_jetfire')) {
+    if (key === 'moss_triton_fusion' && (effectiveCompute === 'bf16' || effectiveCompute === 'w8a8_jetfire' || effectiveCompute === 'composable_int8')) {
         return 'all';
     }
     return undefined;
@@ -127,6 +129,7 @@ export function displayConfigValue(key, config) {
     if (key === 'lora_adapter_kind') return loraAdapterKindFromConfig(config);
     if (key === 'precision_preference') return precisionPreferenceFromConfig(config);
     if (key === 'base_compute' && isJetfireBaseCompute(config?.base_compute)) return 'w8a8_jetfire';
+    if (key === 'base_compute' && isComposableInt8BaseCompute(config?.base_compute)) return 'composable_int8';
     const spec = NETWORK_ARG_FIELD_MAP.get(key);
     if (spec) {
         const args = networkArgMap(config);
@@ -159,6 +162,7 @@ export function serializeConfigValue(input, originalValue) {
 export function prepareConfigPatch(changedValues, originalConfig) {
     const patch = { ...changedValues };
     if (isJetfireBaseCompute(patch.base_compute)) patch.base_compute = 'w8a8_jetfire';
+    if (isComposableInt8BaseCompute(patch.base_compute)) patch.base_compute = 'composable_int8';
     if ('lora_adapter_kind' in patch) {
         Object.assign(patch, loraAdapterFlagsForKind(patch.lora_adapter_kind));
         delete patch.lora_adapter_kind;

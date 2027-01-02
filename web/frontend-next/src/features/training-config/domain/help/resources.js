@@ -299,6 +299,11 @@ export const FIELD_HELP_RESOURCES_ZH = {
         detail: '切换到 Jetfire 通常会开启融合非线性。Anima 和 Z-Image 在未编译且已启用 DiT 归一化融合时保留原选择。Linux 上的 SM75 和 SM80+ 设备在编译工具链可用时默认加载原生 CUDA 扩展。扩展无法加载时自动回退到 Triton。',
       },
       {
+        value: 'composable_int8',
+        when: '逐行 INT8（Hadamard-32 + 随机舍入）组合路径，零手写 INT8 CUDA 内核。',
+        detail: 'SM80+ 默认选择 Triton 逐行融合 GEMM，SM75 默认选择 cuBLASLt TN INT8 + Triton Epilogue。仅支持常驻块 eager 训练（关闭块交换、torch_compile、DoRA 与 PP v0）。MOSS 支持模型加载期间异步预编译与持久化预量化权重缓存。',
+      },
+      {
         value: 'w8a8_fp8',
         when: 'Ada（sm_89+）可试用 RowWise FP8。',
         detail: '权重与激活逐行量化，反向先把权重行 scale 乘入输出梯度，再逐行量化。',

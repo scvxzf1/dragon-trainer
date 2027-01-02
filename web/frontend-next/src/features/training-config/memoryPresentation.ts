@@ -2,6 +2,7 @@ import { CONFIG_FIELD_CATALOG } from "./domain/config-field-catalog.js";
 import { normalizeBooleanConfigValue } from "./domain/config-field-types.js";
 import { FIELD_LABEL_ZH, FIELD_OPTION_LABELS } from "./domain/labels-options.js";
 import {
+  isComposableInt8BaseCompute,
   isFp8BaseCompute,
   isJetfireBaseCompute,
   modelFamilyCapability,
@@ -114,7 +115,7 @@ export function isMemoryField(field: TrainingFieldSpec) {
 
 export function memoryFieldSearch(search: string) {
   const term = search.trim().toLowerCase().replace(/[\s_-]/g, "");
-  if (["qtip", "aqlora", "nf4", "2bit", "3bit", "4bit", "blockint8", "jetfire", "w8a16", "w8a8", "fp8", "mxfp8", "量化"].includes(term)) {
+  if (["qtip", "aqlora", "nf4", "2bit", "3bit", "4bit", "blockint8", "jetfire", "composable", "composableint8", "w8a16", "w8a8", "fp8", "mxfp8", "量化"].includes(term)) {
     return "base_compute";
   }
   if (["块交换精度", "交换精度", "传输精度"].includes(term)) return "block_swap_transfer_dtype";
@@ -355,6 +356,7 @@ export function memoryRelationHints(draft: TrainingDraft): Record<string, Memory
   const swapCount = Number(draft.blocks_to_swap || 0);
   const swapActive = autoSwap || swapCount > 0;
   const jetfire = isJetfireBaseCompute(compute);
+  const composableInt8 = isComposableInt8BaseCompute(compute);
   const fp8 = isFp8BaseCompute(compute);
   const convrot = compute.includes("convrot");
   const pipeline = enabled("pipeline_parallel");
@@ -402,6 +404,16 @@ export function memoryRelationHints(draft: TrainingDraft): Record<string, Memory
       targetLabel: FIELD_LABEL_ZH.torch_compile,
       relation: "excludes",
       text: "FP8 / MXFP8 要求 BF16 Eager 模式，须关闭 torch.compile、Triton 融合与流水线并行。",
+    });
+  }
+
+  if (composableInt8) {
+    add("compute", {
+      parentKey: "base_compute",
+      targetKey: "blocks_to_swap",
+      targetLabel: FIELD_LABEL_ZH.blocks_to_swap,
+      relation: "excludes",
+      text: "Composable INT8 要求常驻块 Eager 模式，须关闭块交换、torch.compile、DoRA 与流水线并行。",
     });
   }
 

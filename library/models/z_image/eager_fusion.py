@@ -49,6 +49,8 @@ def _packed_projection(linears, model_ref=None):
         return None
     if any(
         type(layer) is not nn.Linear
+        or layer.weight.is_meta
+        or hasattr(layer, "_ci8_w")
         or layer.weight.requires_grad
         or layer.bias is not None
         or _is_jetfire_module(layer)

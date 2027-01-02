@@ -11,7 +11,7 @@ import torch
 from torch import nn
 
 from library.anima import weights as anima_utils
-from library.config.normalize import requires_post_apply_packing
+from library.config.normalize import normalize_base_compute, requires_post_apply_packing
 from library.env import normalize_model_family, resolve_model_family
 from library.models import qwen_vae as qwen_image_autoencoder_kl
 from library.models.family_registry import dispatch_model_family, get_model_family_spec
@@ -246,26 +246,39 @@ def load_unet_lazily(trainer, args, weight_dtype, accelerator, text_encoders) ->
     )
     args = resolve_fusion_args(args)
     configure_dit_triton_fusion(getattr(args, "dit_triton_fusion", "off"))
-    model, loaded_text_encoders = loader(trainer, args, weight_dtype, accelerator, text_encoders)
-    validate_qtip_training(model, args)
-    if getattr(model, "_qtip_family", None) is not None and (
-        (getattr(args, "blocks_to_swap", 0) or 0) > 0 or bool(getattr(args, "auto_block_swap", False))
-    ):
-        from library.quantization.qtip_linear import enable_qtip_block_swap
-        enable_qtip_block_swap(model)
-    from library.quantization.training import qtip_jetfire_enabled, resolve_qtip_jetfire_options
-    if qtip_jetfire_enabled(args):
-        from library.quantization.qtip_jetfire_wiring import apply_qtip_jetfire_to_training_model
-
-        qopts = resolve_qtip_jetfire_options(args)
-        apply_qtip_jetfire_to_training_model(
-            model,
-            family=family,
-            scale_format=qopts["scale_format"],
-            backward_scale_format=qopts["backward_scale_format"],
-            stochastic_rounding=qopts["stochastic_rounding"],
-            shared_qkv=qopts["shared_qkv"],
+    composable_active = normalize_base_compute(getattr(args, "base_compute", "bf16")) == "composable_int8"
+    if composable_active:
+        from library.quantization.composable_int8.training_wiring import (
+            cleanup_composable_int8_precompile,
+            maybe_start_composable_int8_precompile,
         )
+
+        maybe_start_composable_int8_precompile(args, weight_dtype, accelerator, family=family)
+    try:
+        model, loaded_text_encoders = loader(trainer, args, weight_dtype, accelerator, text_encoders)
+        validate_qtip_training(model, args)
+        if getattr(model, "_qtip_family", None) is not None and (
+            (getattr(args, "blocks_to_swap", 0) or 0) > 0 or bool(getattr(args, "auto_block_swap", False))
+        ):
+            from library.quantization.qtip_linear import enable_qtip_block_swap
+            enable_qtip_block_swap(model)
+        from library.quantization.training import qtip_jetfire_enabled, resolve_qtip_jetfire_options
+        if qtip_jetfire_enabled(args):
+            from library.quantization.qtip_jetfire_wiring import apply_qtip_jetfire_to_training_model
+
+            qopts = resolve_qtip_jetfire_options(args)
+            apply_qtip_jetfire_to_training_model(
+                model,
+                family=family,
+                scale_format=qopts["scale_format"],
+                backward_scale_format=qopts["backward_scale_format"],
+                stochastic_rounding=qopts["stochastic_rounding"],
+                shared_qkv=qopts["shared_qkv"],
+            )
+    except BaseException:
+        if composable_active:
+            cleanup_composable_int8_precompile(args)
+        raise
     return model, loaded_text_encoders
 
 

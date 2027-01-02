@@ -307,6 +307,12 @@ class TrainingBootstrap:
         return maybe_apply_jetfire_base(args, network, unet=unet, accelerator=accelerator)
 
     @staticmethod
+    def maybe_apply_composable_int8_base(args, network, *, unet=None, accelerator=None) -> bool:
+        from library.training.bootstrap_helpers import maybe_apply_composable_int8_base
+
+        return maybe_apply_composable_int8_base(args, network, unet=unet, accelerator=accelerator)
+
+    @staticmethod
     def maybe_apply_fp8_base(args, network, *, unet=None, accelerator=None) -> bool:
         from library.training.bootstrap_helpers import maybe_apply_fp8_base
 
@@ -579,6 +585,7 @@ class TrainingBootstrap:
         self.maybe_apply_convrot_base(args, network, unet=unet)
         self.maybe_apply_jetfire_base(args, network, unet=unet, accelerator=accelerator)
         self.maybe_apply_fp8_base(args, network, unet=unet, accelerator=accelerator)
+        self.maybe_apply_composable_int8_base(args, network, unet=unet, accelerator=accelerator)
         qtip_family = getattr(unet, "_qtip_family", None)
         if qtip_family is not None:
             qcfg = getattr(unet, "_qtip_config", None)

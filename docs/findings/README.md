@@ -10,6 +10,9 @@
 | --- | --- | --- |
 | **[five_family_hidden_defaults_audit_20261227.md](five_family_hidden_defaults_audit_20261227.md)** | 静态审计报告 | 五模型族隐藏默认、静默覆盖与 CLI/TOML/WebUI 三端漂移盘点（10 项：8 P1 / 2 P2）。 |
 | **[jetfire_dual_arch_sm75_sm86_campaign_20261231.md](jetfire_dual_arch_sm75_sm86_campaign_20261231.md)** | 双卡真机验收完成 | TU102 (SM75) 与 GA102 (SM86) Wave 1–7 迭代总报告：T10 68.86 TOPS 与 U3 LoRA 1.66×、SM86 magic-bias/O1 证伪与 BM64 157.83 TOPS、dX 转置缓存双卡 1.31×/1.36×、五族闭环与自适应退化。 |
+| **[sm86_composable_int8_report_20270101.md](sm86_composable_int8_report_20270101.md)** | 已完成（隔离实测） | SM86（RTX 3080 Ti 20 GiB）可组合 INT8 反证实验：纯 Triton 3.7.0 `triton_rowwise` + producer/LoRA 融合击穿 K32 CUDA 基准，含 200 步多分辨率收敛与 H32/SR 精度对比。 |
+| **[sm75_composable_int8_report_20270101.md](sm75_composable_int8_report_20270101.md)** | 已完成（隔离实测） | SM75（Tesla T10）可组合 INT8 与最小原生补充：`cuBLASLt` INT8 + 2D Triton FP16 LoRA epilogue 在 MOSS 42L 与 Anima 28L 击败 `sm75_t` K32 CUDA，并量化 `sm75_fa2` 为唯一不可替代最小原生核。 |
+| [sm86_composable_int8_plan_20270101.md](sm86_composable_int8_plan_20270101.md) | 阶段方案 | SM86 可组合 INT8 反证实验方案：五项反证审查清单、事前锁定的实验矩阵与验收门槛。 |
 | **[jetfire_mlp_lora_audit_20261227.md](jetfire_mlp_lora_audit_20261227.md)** | CPU 验证通过 | 五族 `attn_mlp` 下 Jetfire/FP8/fused_nonlinear LoRA 保留审计；MOSS R3 252 模块组合无 bug。 |
 | **[lora_merge_comfy_5fam_audit_20261227.md](lora_merge_comfy_5fam_audit_20261227.md)** | 静态审计报告 | 五族 `attn_mlp`/`all` 持久化、ComfyUI AdaLN 往返与旧 168 模块兼容核查（记录 `merge_to_dit.py` 仍 Anima-only）。 |
 | **[compat_pp_preset_audit_20261227.md](compat_pp_preset_audit_20261227.md)** | 静态审计报告 | 兼容矩阵与 PP stage 归属对 `lora_target_preset` 审计（记录 Z-Image `train_adaln` 静默无效与 Krea-2 PP geometry 缺口）。 |

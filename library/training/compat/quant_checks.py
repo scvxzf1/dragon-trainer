@@ -7,9 +7,16 @@ from pathlib import Path
 from typing import Any
 
 from library.config.normalize import (
+    COMPOSABLE_INT8_BACKENDS,
+    COMPOSABLE_INT8_DEFAULTS,
+    COMPOSABLE_INT8_GROUP_SIZES,
+    COMPOSABLE_INT8_HADAMARD_GROUPS,
+    COMPOSABLE_INT8_SR_MODES,
+    COMPOSABLE_INT8_WT_MODES,
     FP8_BASE_RECIPES,
     JETFIRE_DX_CACHE_DEFAULTS,
     normalize_jetfire_dx_cache_option,
+    resolve_composable_int8_weight_cache_dir,
 )
 from library.models.family_registry import ModelFamilySpec
 from library.training.compat.policy import (
@@ -79,6 +86,12 @@ def _check_hip_quantization(
     """Reject unsupported HIP training paths before loading weights or optimizers."""
     if base_compute in FP8_BASE_RECIPES:
         out.error("hip_fp8", "base_compute", f"ROCm/HIP does not support base_compute={base_compute}. Use bf16.")
+    if base_compute == "composable_int8":
+        out.error(
+            "hip_composable_int8",
+            "base_compute",
+            "ROCm/HIP support for base_compute=composable_int8 is not yet validated. Use base_compute=bf16 or w8a8_jetfire.",
+        )
     if block_swap_enabled and transfer_dtype in _FP8_TRANSFER_DTYPES:
         out.error("hip_fp8_transfer", "block_swap_transfer_dtype",
                   "ROCm/HIP does not support FP8 block swap. Use block_swap_transfer_dtype=bf16.")
@@ -232,13 +245,14 @@ def _check_family_base_compute(
             f"{spec.name}_base_compute",
             "base_compute",
             f"{spec.display_name} has no runtime NF4/ConvRot base quantization; "
-            "use base_compute=bf16, w8a8_jetfire, w8a8_fp8 or w8a8_mxfp8 (pre-quantized "
-            "mixed-NF4 weights load only with base_compute=bf16).",
+            "use base_compute=bf16, w8a8_jetfire, composable_int8, w8a8_fp8 or w8a8_mxfp8 "
+            "(pre-quantized mixed-NF4 weights load only with base_compute=bf16).",
         )
     elif (
         str(_get(config, "base_compute", "bf16") or "bf16").strip().lower() != "bf16"
         and (_loads_mixed_nf4_weights(config, spec.name)
-             or (base_compute in FP8_BASE_RECIPES and _loads_family_nf4_weights(config, spec.name)))
+             or (base_compute in (*FP8_BASE_RECIPES, "composable_int8")
+                 and _loads_family_nf4_weights(config, spec.name)))
     ):
         out.error(
             f"{spec.name}_mixed_nf4_base_compute",
@@ -436,6 +450,133 @@ def _check_jetfire_compat(
             "jetfire_torch_compile", "torch_compile",
             "Jetfire with torch_compile=True is unverified. Use eager mode for the initial run.",
         )
+
+
+def _check_composable_int8_compat(
+    out: _CompatBuilder,
+    config: Mapping[str, Any] | object,
+    spec: ModelFamilySpec,
+    *,
+    active: bool,
+    block_swap_enabled: bool,
+    torch_compile: bool,
+    pipeline_parallel: bool,
+    is_hip: bool = False,
+    device_capability: tuple[int, int] | None = None,
+    selected_device_capabilities: tuple[tuple[int, int], ...] | None = None,
+) -> None:
+    for key, choices in (
+        ("composable_int8_backend", COMPOSABLE_INT8_BACKENDS),
+        ("composable_int8_wt_mode", COMPOSABLE_INT8_WT_MODES),
+        ("composable_int8_sr_mode", COMPOSABLE_INT8_SR_MODES),
+    ):
+        value = _get(config, key, COMPOSABLE_INT8_DEFAULTS[key])
+        if value not in choices:
+            out.error(f"invalid_{key}", key, f"Expected {' | '.join(choices)}, got {value!r}.")
+    for key, choices in (
+        ("composable_int8_hadamard_group", COMPOSABLE_INT8_HADAMARD_GROUPS),
+        ("composable_int8_group_size", COMPOSABLE_INT8_GROUP_SIZES),
+    ):
+        value = _get(config, key, COMPOSABLE_INT8_DEFAULTS[key])
+        if isinstance(value, bool) or not isinstance(value, int) or value not in choices:
+            out.error(f"invalid_{key}", key, f"Expected one of {list(choices)}, got {value!r}.")
+    for key in (
+        "composable_int8_stochastic_dy",
+        "composable_int8_fuse_producers",
+        "composable_int8_fuse_lora",
+        "composable_int8_async_precompile",
+    ):
+        value = _get(config, key, COMPOSABLE_INT8_DEFAULTS[key])
+        if not isinstance(value, bool):
+            out.error(f"invalid_{key}", key, f"Expected a boolean, got {value!r}.")
+    try:
+        resolve_composable_int8_weight_cache_dir(_get(config, "composable_int8_weight_cache_dir", ""))
+    except ValueError as exc:
+        out.error("invalid_composable_int8_weight_cache_dir", "composable_int8_weight_cache_dir", str(exc))
+
+    if not active:
+        return
+
+    def reject(code_suffix: str, detail: str, *, field: str | None = None) -> None:
+        out.error(f"composable_int8_{code_suffix}", field or code_suffix, f"base_compute=composable_int8 {detail}.")
+
+    if spec.name not in _FP8_FAMILY_CONTRACTS:
+        _check_family_base_compute(out, config, spec, "composable_int8")
+    mixed_precision = str(_get(config, "mixed_precision", "bf16") or "bf16").strip().lower()
+    if mixed_precision not in {"bf16", "fp16"}:
+        reject("mixed_precision", "requires mixed_precision in ('bf16', 'fp16')")
+    if torch_compile:
+        reject("torch_compile", "requires torch_compile=false")
+    if pipeline_parallel:
+        reject("pipeline_parallel", "does not support pipeline_parallel")
+    if block_swap_enabled:
+        reject("blocks_to_swap", "requires resident blocks (blocks_to_swap=0 and auto_block_swap=false)")
+    if spec.name == "qwen_image_2_1":
+        sample_swap_mode = str(_get(config, "qwen_sample_swap_mode", "inherit") or "inherit").strip().lower()
+        sample_swap_blocks = _get(config, "qwen_sample_blocks_to_swap", 0)
+        if sample_swap_mode == "custom" and isinstance(sample_swap_blocks, int) and not isinstance(sample_swap_blocks, bool) and sample_swap_blocks > 0:
+            reject(
+                "blocks_to_swap",
+                "requires resident blocks (qwen_sample_blocks_to_swap=0 when qwen_sample_swap_mode=custom)",
+                field="qwen_sample_blocks_to_swap",
+            )
+    if _get(config, "nf4_prequantized_path") or _bool_value(_get(config, "nf4_dir1")):
+        reject("nf4", "cannot be combined with nf4_prequantized_path or nf4_dir1", field="base_compute")
+    if _get(config, "convrot_prequant_path") or _get(config, "convrot_weight_source") == "prequant_checkpoint":
+        reject("convrot", "cannot use ConvRot pre-quantized weights", field="base_compute")
+
+    arguments = _get(config, "network_args") or ()
+    if isinstance(arguments, Mapping):
+        options = arguments
+    else:
+        options = {}
+        for item in arguments:
+            key, sep, value = str(item).partition("=")
+            if sep:
+                options[key.strip().lower()] = value
+
+    def enabled(key: str) -> bool:
+        return _bool_value(_get(config, key)) or _bool_value(options.get(key))
+
+    if any(enabled(key) for key in ("dora", "dora_wd", "use_dora")):
+        reject("dora", "does not support DoRA adapters", field="dora_wd")
+    if any(enabled(key) for key in ("train_base", "unfreeze_base", "unfrozen")):
+        reject("train_base", "requires frozen DiT base weights")
+
+    backend = str(_get(config, "composable_int8_backend", "auto") or "auto").strip().lower()
+    wt_mode = str(_get(config, "composable_int8_wt_mode", "scratch") or "scratch").strip().lower()
+    hadamard_group = _get(config, "composable_int8_hadamard_group", COMPOSABLE_INT8_DEFAULTS["composable_int8_hadamard_group"])
+    if hadamard_group in (32, 64) and backend not in {"auto", "triton_rowwise", "cublaslt_int8", "int_mm"}:
+        reject(
+            "hadamard_backend",
+            "Hadamard rotation requires composable_int8_backend in ('auto', 'triton_rowwise', 'cublaslt_int8', 'int_mm')",
+            field="composable_int8_hadamard_group",
+        )
+    if backend == "cublaslt_int8" and wt_mode == "none":
+        reject(
+            "cublaslt_wt_mode",
+            "with composable_int8_backend='cublaslt_int8' requires composable_int8_wt_mode in ('scratch', 'prepacked')",
+            field="composable_int8_wt_mode",
+        )
+    if not is_hip:
+        caps = [cap for cap in (selected_device_capabilities or (device_capability,)) if cap is not None]
+        if caps:
+            min_cap = min(caps)
+            if min_cap < (7, 5):
+                reject("requires_sm75", f"requires SM75+ CUDA (got SM{min_cap[0]}{min_cap[1]})", field="base_compute")
+            elif min_cap < (8, 0):
+                if backend in {"triton_rowwise", "triton_groupwise"}:
+                    reject(
+                        "triton_gemm_requires_sm80",
+                        f"with composable_int8_backend={backend!r} requires SM80+ CUDA (got SM{min_cap[0]}{min_cap[1]})",
+                        field="composable_int8_backend",
+                    )
+                elif backend == "auto" and wt_mode == "none":
+                    reject(
+                        "cublaslt_wt_mode",
+                        "on SM75 with composable_int8_backend='auto' requires composable_int8_wt_mode in ('scratch', 'prepacked')",
+                        field="composable_int8_wt_mode",
+                    )
 
 
 def _check_block_swap_disk_slab_compat(

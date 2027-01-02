@@ -148,12 +148,18 @@ def apply_composable_int8_to_model(
     backend = resolve_backend(backend, device)
     if backend not in BACKENDS or wt_mode not in ("none", "prepacked", "scratch"):
         raise ValueError(f"Unsupported backend or wt_mode: {backend!r}, {wt_mode!r}")
+    if device.type == "cuda" and backend == "cublaslt_int8" and wt_mode == "none":
+        raise ValueError("cublaslt_int8 requires wt_mode='scratch' or 'prepacked'")
     if group_size not in GROUPS or hadamard_group not in (0, 32, 64):
         raise ValueError("invalid group_size or hadamard_group")
     if hadamard_group and backend not in ("triton_rowwise", "int_mm", "cublaslt_int8"):
         raise ValueError("Hadamard rotation requires triton_rowwise, int_mm or cublaslt_int8")
     stack = model if hasattr(model, "blocks") else getattr(model, "net", model)
-    if getattr(model, "blocks_to_swap", 0) or getattr(stack, "blocks_to_swap", 0):
+    if (
+        getattr(model, "blocks_to_swap", 0)
+        or getattr(stack, "blocks_to_swap", 0)
+        or getattr(model, "offloader", None) is not None
+    ):
         raise ValueError("Composable INT8 requires resident blocks")
     for root in (model, network):
         raise_if_compiled(root, context="Composable INT8")

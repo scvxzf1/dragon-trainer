@@ -62,8 +62,14 @@ def _eligible_pack(owner, names):
     layers = tuple(getattr(owner, name) for name in names)
     return (
         not _any_jetfire((owner, *layers))
-        and all(type(layer) is nn.Linear and not layer.weight.requires_grad
-                and (layer.bias is None or not layer.bias.requires_grad) for layer in layers)
+        and all(
+            type(layer) is nn.Linear
+            and not layer.weight.is_meta
+            and not hasattr(layer, "_ci8_w")
+            and not layer.weight.requires_grad
+            and (layer.bias is None or not layer.bias.requires_grad)
+            for layer in layers
+        )
     )
 
 

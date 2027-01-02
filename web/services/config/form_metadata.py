@@ -189,8 +189,8 @@ FIELD_HELP: dict[str, dict[str, str]] = {
         "ko": "V100 Flash 진단 모드. off는 전체 Flash, hybrid는 크로스 어텐션을 Torch SDPA로 라우팅, safe는 유한성 검사를 즉시 수행합니다.",
     },
     "base_compute": {
-        "en": "Frozen base model compute defaults to bf16. Select Block INT8 (Jetfire, w8a8_jetfire) to quantize frozen projections. Select bf16 for PP v0, DoRA or pre-quantized mixed-NF4 weights. All five families support Block INT8. On Linux SM75 and SM80+ with a build toolchain, it uses native CUDA by default and falls back to Triton if the extension cannot load. NF4 is specific to Krea-2 and ConvRot to Anima/Krea-2.",
-        "ko": "기본값은 bf16입니다. 동결된 선형 레이어를 양자화하려면 Block INT8(Jetfire, w8a8_jetfire)을 선택하세요. PP v0, DoRA 또는 사전 양자화된 mixed-NF4 가중치를 사용할 때는 bf16을 선택하세요. 5개 모델 계열 모두 Block INT8을 지원합니다. 빌드 도구가 있는 Linux SM75 및 SM80 이상에서는 기본적으로 네이티브 CUDA를 사용하고 확장을 불러올 수 없으면 Triton으로 자동 전환합니다. NF4는 Krea-2, ConvRot은 Anima/Krea-2 전용입니다.",
+        "en": "Frozen base model compute defaults to bf16. Select Block INT8 (Jetfire, w8a8_jetfire) to quantize frozen projections, or composable_int8 (aliases: w8a8_composable, composableint8) for the resident-block eager rowwise INT8 route (Triton on SM80+, cuBLASLt/int_mm on SM75). Select bf16 for PP v0, DoRA or pre-quantized mixed-NF4 weights. All five families support Block INT8 and composable_int8. On Linux SM75 and SM80+ with a build toolchain, Jetfire uses native CUDA by default and falls back to Triton if the extension cannot load. NF4 is specific to Krea-2 and ConvRot to Anima/Krea-2.",
+        "ko": "기본값은 bf16입니다. 동결된 선형 레이어를 양자화하려면 Block INT8(Jetfire, w8a8_jetfire) 또는 상주 블록 eager 행별 INT8 경로인 composable_int8(별칭: w8a8_composable, composableint8; SM80+ Triton, SM75 cuBLASLt/int_mm)을 선택하세요. PP v0, DoRA 또는 사전 양자화된 mixed-NF4 가중치를 사용할 때는 bf16을 선택하세요. 5개 모델 계열 모두 Block INT8과 composable_int8을 지원합니다. 빌드 도구가 있는 Linux SM75 및 SM80 이상에서는 Jetfire가 기본적으로 네이티브 CUDA를 사용하고 확장을 불러올 수 없으면 Triton으로 자동 전환합니다. NF4는 Krea-2, ConvRot은 Anima/Krea-2 전용입니다.",
     },
     "jetfire_mode": {
         "en": "[Experimental] Use INT8 for both passes (bidirectional_int8, required on SM75). BF16 input gradients (forward_int8_backward_bf16) require SM80+.",
