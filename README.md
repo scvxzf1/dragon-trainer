@@ -49,6 +49,7 @@ uv sync
 - 训练预检会提前识别新 NF4 权重与编译的冲突；可在启动确认中勾选风险确认后继续尝试，见[训练预检与风险确认](docs/features/config-workbench.md#训练预检与风险确认)。
 - Next 数据集图片工作台：在 `/next/datasets` 对应子集进入「图片工作台」，统一提供图片预览、手动蒙版编辑和打标，见 [蒙版使用说明](docs/features/manual-mask-editor.md)。
 - Linux 部署：[docs/guidelines/linux-deployment.zh.md](docs/guidelines/linux-deployment.zh.md)
+- 海光 BW3000（`gfx936` / DTK 26.04）专项引导：[docs/hygon_bw/README.md](docs/hygon_bw/README.md)
 - 训练参考：[docs/guidelines/training.md](docs/guidelines/training.md)
 - 多模型能力边界：[docs/multi_model_support.md](docs/multi_model_support.md)
 - 模型训练能力矩阵：[docs/configuration/model-training-capabilities.md](docs/configuration/model-training-capabilities.md)

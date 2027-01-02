@@ -25,6 +25,7 @@ def run(*argv, **overrides):
         # A previously sourced BW profile must not contaminate an arm.
         "DRAGON_BW_INT8_BACKEND": "mmac", "DRAGON_BW_HIP_FUSE_ROPE": "1",
         "DRAGON_BW_INT8_CACHE_WT": "1", "DRAGON_DIT_TRITON_FUSION": "all",
+        "ANIMA_EXPANDABLE_SEGMENTS": "1", "DRAGON_HIP_FA2_CUSTOMOP": "0",
     }
     return subprocess.run(argv, cwd=ROOT, env={**options, **overrides}, text=True,
                           capture_output=True, timeout=10, check=False)
@@ -70,6 +71,8 @@ def test_baseline_command(mode, arm, base, fusion):
     }
     assert dataset["batch_size"] == 2
     assert dataset["subsets"][0]["cache_dir"] == "/tmp/caches/z_image"
+    assert "ANIMA_EXPANDABLE_SEGMENTS=0" in text
+    assert "DRAGON_HIP_FA2_CUSTOMOP=1" in text
     assert "DRAGON_BW_HIP_FUSE_ROPE=0" in text
     assert "DRAGON_BW_INT8_CACHE_WT=0" in text
     if arm == "B2":
@@ -109,8 +112,33 @@ def test_invalid_settings_rejected(invalid):
     assert run("bash", LAUNCHER, "--dry-run", **invalid).returncode == 2
 
 
-def test_compile_override_rejected():
-    assert run("bash", LAUNCHER, "--dry-run", "--torch_compile").returncode == 2
+def test_cli_passthrough_and_help():
+    for flag in ("-h", "--help"):
+        res = run("bash", LAUNCHER, flag)
+        assert res.returncode == 0, res.stderr
+        assert "--dry-run" in res.stdout and "DRAGON_HIP_FA2_CUSTOMOP=1" in res.stdout
+
+    _, cmd, _ = preview(
+        "--dry-run", "--selective_checkpoint", "every_other", "--max_train_steps", "9",
+        MODE="int8", GCKPT="0",
+    )
+    assert cmd[-4:] == ["--selective_checkpoint", "every_other", "--max_train_steps", "9"]
+
+    _, cmd_sep, _ = preview(
+        "--dry-run", "--", "--lora_target_preset", "attn", "--output_name", "z space",
+        MODE="int8",
+    )
+    assert cmd_sep[-4:] == ["--lora_target_preset", "attn", "--output_name", "z space"]
+
+
+def test_emitted_flags_exist_in_cli_args():
+    from library.training.cli_args import setup_parser
+
+    known = {opt for action in setup_parser()._actions for opt in action.option_strings}
+    for mode in ("bf16", "bf16-fuse", "int8"):
+        _, cmd, _ = preview("--dry-run", MODE=mode)
+        emitted = [tok.split("=", 1)[0] for tok in cmd[3:] if tok.startswith("--")]
+        assert emitted and set(emitted) <= known
 
 
 def test_benchmark_help_without_site_packages():

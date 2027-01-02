@@ -23,6 +23,7 @@
 - WebUI 模型选择下拉框暴露全部 5 个模型族。Next `ImageTestPage` 通过 `/api/config/model-families` 获取 `supported_inference_modes`、`supported_inference_samplers`、`supported_attention_modes`、`inference_lora_policy`、`image_test_flow_shift_default`、`automatic_flow_shift` 与 `flash_runtime_dtypes`。`z_image` / `moss_image` / `qwen_image_2_1` 独立推理共享 `library/inference/plain_lora.py`，现已按注册表 `supported_network_specs` 支持 `lora`/`lokr`/`loha` 与多权重叠加（挂载前完成全量 `ss_model_family`/`ss_network_spec`/键与形状预检，拒绝 Method Adapters）。
 - 生图测试后端由 [image_test_request.py](../web/services/image_test_request.py) 规范化请求，按模型族校验采样器、注意力后端、精度、`flow_shift` 和专属选项。Qwen T2I 不接受参考图，Edit 需要 1–4 张，MOSS 的 `moss_te_quantization` 可选 `nf4`/`bf16`/`auto`。[image_test_service.py](../web/services/image_test_service.py) 负责解析权重路径、构造命令和管理推理进程。Qwen T2I、Qwen Edit 双参考图与 MOSS-Image T2I 已在 GA102 20GB 上通过隔离 WebUI 在线 HTTP + 真实权重端到端验收（记录见 [五模型族审计与验收 §10](findings/five_family_model_audit_20261210.md)）。
 - Anima、Krea-2 与 Z-Image 的 `supported_network_specs=None` 表示接口层允许尝试网络变体（不套用“非 Anima 仅 plain LoRA”白名单），不代表所有变体组合已完成长训质量验收；`supports_method_adapters=False` 仍拦截 IP-Adapter、EasyControl、BYG 等依赖专属训练 hook 的方法。
+- **海光 BW3000（`gfx936` / DTK 26.04）平台专项**：五个模型族在海光 DCU / ROCm 栈上的环境部署、LoRA / Full-FT 显存选型、原生 INT8 / HIP 融合路径与真卡验收边界统一见 [海光 BW3000 专项引导与分区索引](hygon_bw/README.md)。
 
 ### 拓扑与文本缓存能力
 

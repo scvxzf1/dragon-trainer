@@ -1,8 +1,8 @@
 # 海光 BW 单卡 MOSS-Image 全量微调静态审计
 
-状态：2026-12-31，源码 `8925b1de`，L0 静态审计和 L1 CPU 探针通过。下文保留 gfx936、64 GiB、DTK 26.04 原生 BF16 的初始方案。
+状态：已归档（由 [moss_full_ft_validation.md](../../../docs/hygon_bw/moss_full_ft_validation.md) 吸收取代）。原记录：2026-12-31，源码 `8925b1de`，L0 静态审计和 L1 CPU 探针通过。下文保留 gfx936、64 GiB、DTK 26.04 原生 BF16 的初始方案。
 
-> 后续 [BW 真卡实测](moss_full_ft_validation.md)（`b9b234da`）完成 25 步训练与冷启推理。默认选 `A8`（`safe`，吞吐最高 `0.580 img/s`），追求最快微步选 `A7`（`muon-fast`，`975.8 ms`）。全量微调续训仍待验证。
+> 后续 [BW 真卡实测](../../../docs/hygon_bw/moss_full_ft_validation.md)（`b9b234da`）完成 25 步训练与冷启推理。默认选 `A8`（`safe`，吞吐最高 `0.580 img/s`），追求最快微步选 `A7`（`muon-fast`，`975.8 ms`）。全量微调续训仍待验证。
 
 **建议先跑稠密 BF16 DiT、FP32 主权重、分解二阶矩、全层非重入检查点，单样本，关闭量化和可选融合。** 最大风险是沿用冻结基座的打包逻辑、BF16 写回吞掉小更新，以及优化器首步耗尽显存。`docs/hygon_bw/moss_validation.md:41-45` 的 252 个 LoRA 和 11.8 GiB 峰值仅适用于冻结基座。
 
@@ -12,7 +12,7 @@
 
 ```bash
 CUDA_VISIBLE_DEVICES="" OMP_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1 \
-  timeout 60 /mnt/ssd/训练器相关/dragon-trainer/.venv/bin/python bench/hygon_bw/probe_moss_full_ft_cpu.py
+  timeout 60 .venv/bin/python bench/hygon_bw/probe_moss_full_ft_cpu.py
 ```
 
 本轮退出码 0，墙钟 14.56 秒。`bench/hygon_bw/probe_moss_full_ft_cpu.py:21-78,81-115,118-188` 固定种子 936，使用 3 层、宽 64、FFN 128、2 头、文本宽 64、频率宽 32、16 通道。两步分别跑 B=1 和 B=2（有效文本长 7、4），复用 FP32 噪声、插值和速度目标。每步清空梯度、检查所有参数、记录 Q 投影调用次数并执行 SGD。各策略从相同初值独立运行，按名称对齐后比较拼接梯度，要求同精度逐元素相等。

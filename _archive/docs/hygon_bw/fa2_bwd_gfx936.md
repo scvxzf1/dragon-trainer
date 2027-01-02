@@ -1,6 +1,6 @@
 # 海光 BW（`gfx936`）手写原生 `v_mmac_bf16` FA2 反向攻坚记录
 
-> 状态：已完成实验并暂不合入主路径（分支：`codex/hygon-dcu-dtk-sync-dev-20261231`，保留生产 `d58fb494` `0.93–0.94 s/step`）
+> 状态：已归档（由 [gfx936_dev_manual.md](../../../docs/hygon_bw/gfx936_dev_manual.md) 吸收取代）。原记录状态：已完成实验并暂不合入主路径（分支：`codex/hygon-dcu-dtk-sync-dev-20261231`，保留生产 `d58fb494` `0.93–0.94 s/step`）
 
 本页记录在 **海光 BW（`gfx936` / 80 CU / 64 GiB / DTK 26.04）** 上使用原生 `__builtin_amdgcn_mmac_f32_16x16x16bf16` 指令手写 FlashAttention-2 反向核（`dK` / `dV` / `dQ` 及 5-matmul 融合原型）的完整 V1→V15 演进、未公开硅片特性实测，以及为何当前暂不替换官方 `flash_attn_2_cuda.bwd`。
 

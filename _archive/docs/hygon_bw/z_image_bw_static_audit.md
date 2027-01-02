@@ -1,10 +1,10 @@
 # Z-Image 在单卡海光 BW 上的兼容性与 P2 基线
 
-状态：P1 静态审计（L0）与 CPU 启动契约检查（L1）。目标为 gfx936、80 CU、64 GiB、DTK 26.04。未在 BW 执行本页训练或合成基准。
+状态：已归档（由 [three_family_bw_validation.md](../../../docs/hygon_bw/three_family_bw_validation.md) 吸收取代）。原记录状态：P1 静态审计（L0）与 CPU 启动契约检查（L1）。目标为 gfx936、80 CU、64 GiB、DTK 26.04。未在 BW 执行本页训练或合成基准。
 
 **先验证 Diffusers 的 FlashAttention 2 提供方，再比较三档 LoRA。** 主干七个投影的形状满足 BW 逐行 INT8 与 LoRA16 尾声要求。现有 HIP RoPE v3 的通道配对不同，冻结 Norm 量化封装也不能直接接收空 shift。B1、B2 都使用通用 eager 融合，避免把未接通的 HIP 核计入收益。
 
-行号基于仓库 `b394f73d`。下文 `Z/`、`Q/`、`O/`、`T/` 分别表示 [library/models/z_image/](../../library/models/z_image/)、[library/quantization/](../../library/quantization/)、[library/ops/](../../library/ops/) 和 [library/training/](../../library/training/)。依赖行号取自本机可读的 Diffusers 0.38.0 源码，`D/` 表示其包内 `diffusers/models/`。远端版本见 [环境记录](environment.md) 第 26–31 行，仓库另在 `pyproject.toml:13` 固定 Git 版本，P2 应记录实际导入版本。
+行号基于仓库 `b394f73d`。下文 `Z/`、`Q/`、`O/`、`T/` 分别表示 [library/models/z_image/](../../../library/models/z_image/)、[library/quantization/](../../../library/quantization/)、[library/ops/](../../../library/ops/) 和 [library/training/](../../../library/training/)。依赖行号取自本机可读的 Diffusers 0.38.0 源码，`D/` 表示其包内 `diffusers/models/`。远端版本见 [环境记录](../../../docs/hygon_bw/environment.md) 第 26–31 行，仓库另在 `pyproject.toml:13` 固定 Git 版本，P2 应记录实际导入版本。
 
 ## 1. 模型与训练契约
 
@@ -58,7 +58,7 @@ WT=0 静态节省约 4.94 GiB。WT=1 比 BF16 多 4,761,600 字节，需用步�
 
 ## 5. P2 操作与判据
 
-[启动器](../../scripts/hygon_bw/run_z_image_bw_opt.sh) 默认 STEPS=20、BS=1、GCKPT=1、SEED=936、AdamW 1e-4，三档都用 BF16 混合精度、flash、无编译、无 swap。显式 `GCKPT=0` 关闭重算。启动器先清理继承的 BW 档位，只提取 [LoRA 模板](../../configs/methods/z_image_lora.toml) 第 46–59 行的数据集配置，更新 batch 和缓存位置。编译与重算是 store_true 开关，见 `T/cli_args.py:548-550,703-705`。融合 off 还需覆盖环境回退，见 `O/fusion_config.py:63-78`。
+[启动器](../../../scripts/hygon_bw/run_z_image_bw_opt.sh) 默认 STEPS=20、BS=1、GCKPT=1、SEED=936、AdamW 1e-4，三档都用 BF16 混合精度、flash、无编译、无 swap。显式 `GCKPT=0` 关闭重算。启动器先清理继承的 BW 档位，只提取 [LoRA 模板](../../../configs/methods/z_image_lora.toml) 第 46–59 行的数据集配置，更新 batch 和缓存位置。编译与重算是 store_true 开关，见 `T/cli_args.py:548-550,703-705`。融合 off 还需覆盖环境回退，见 `O/fusion_config.py:63-78`。
 
 | 档位 | MODE | 主干与融合 |
 | --- | --- | --- |
@@ -77,7 +77,7 @@ DRY_RUN=1 MODE=int8 CACHE_WT=1 bash scripts/hygon_bw/run_z_image_bw_opt.sh
 
 预览不写盘。确认配置后去掉 `--dry-run` 或 `DRY_RUN=1`，逐档串行执行。每次使用新的 RUN_NAME。大输出在 `/tmp/runs/${RUN_NAME}/`，持久目录 `/root/private_data/dragon-dtk/runs/${RUN_NAME}/` 保留命令、dataset.json、训练日志、最终 LoRA 和 STATUS.json。训练退出 0 且非空适配器复制完成后写 `done` 并创建 `.READY`。建好持久目录后的普通失败写 `failed` 和退出码，不发就绪标志。参数错误、目录冲突会在运行前拒绝。默认预留前 5 步热身，比较后 15 步中位数、波动、峰值 allocated/reserved、loss、有效更新与 INT8 命中，冷启动另记。
 
-[合成单块基准](../../bench/hygon_bw/bench_z_image_bw_int8.py) 不需要模型权重或训练数据。以下命令只用于 P2。
+[合成单块基准](../../../bench/hygon_bw/bench_z_image_bw_int8.py) 不需要模型权重或训练数据。以下命令只用于 P2。
 
 ```bash
 python bench/hygon_bw/bench_z_image_bw_int8.py --fusion --tokens 4352 --warmup 3 --iters 10

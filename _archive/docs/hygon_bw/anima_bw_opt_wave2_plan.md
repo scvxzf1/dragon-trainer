@@ -1,27 +1,27 @@
 # Anima 28L 在海光 BW 上的非 FA2 优化与归因计划
 
-状态：已完成 Wave 2（`5c971e34`）与 Wave 2.5（`0de952c6`）真卡验收，收益已基本认可，待合并（详见 §5）。
+状态：已归档（由 [native_int8_gfx936.md](../../../docs/hygon_bw/native_int8_gfx936.md) 吸收取代）。原记录状态：已完成 Wave 2（`5c971e34`）与 Wave 2.5（`0de952c6`）真卡验收，收益已基本认可，待合并（详见 §5）。
 
 基线 `cc911805`，Linux DTK、gfx936 Wave64、BF16 激活、冻结 rocBLAS INT8 基座、普通 LoRA16、eager、无重算。图像 `B=2, T=1, S=4200, H=16 heads, D=128`，文本保留全部 512 个位置。下文 `M` 为合并 batch 后的行数。代码位置均按此工作树核对。
 
 - **优先取证**。每层有两处投影拆分，各自都需要把梯度写回连续投影布局。最吻合的解释是反向 self QKV 和 cross KV 各一次。单凭 56 次累计无法确定来源、单次时长或可节省的时间。
 - **先做低风险对照**。独立测 `CACHE_WT` 对容量的影响，再测跨层文本量化。后者只省 27 次小矩阵的行量化。融合候选先做 GELU，再做居中 LayerNorm，最后考虑改 RoPE 反向写回。
-- **转引边界**。题给 `12.20 ms ×56` 按 **56 次合计 12.20 ms** 理解，`34.5 / 27.95 GiB` 按两组 reserved 理解。未取得原始 trace、桶序列和内存快照。[原生 INT8 记录](native_int8_gfx936.md) 第 105–113 行另载 Anima A1 的 30 步 `0.72 s/step`、`27.8 / 28.1 GiB`，不能拼作同一窗口。[目标环境](environment.md) 第 22–29 行为 `torch 2.9.0+das.opt1.dtk2604`。本地指定解释器的包元数据为 2.12.0，未获取 DAS 2.9 的 ATen 实现。下文区分仓库源码、ATen 路径推断和待测结果。
+- **转引边界**。题给 `12.20 ms ×56` 按 **56 次合计 12.20 ms** 理解，`34.5 / 27.95 GiB` 按两组 reserved 理解。未取得原始 trace、桶序列和内存快照。[原生 INT8 记录](../../../docs/hygon_bw/native_int8_gfx936.md) 第 105–113 行另载 Anima A1 的 30 步 `0.72 s/step`、`27.8 / 28.1 GiB`，不能拼作同一窗口。[目标环境](../../../docs/hygon_bw/environment.md) 第 22–29 行为 `torch 2.9.0+das.opt1.dtk2604`。本地指定解释器的包元数据为 2.12.0，未获取 DAS 2.9 的 ATen 实现。下文区分仓库源码、ATen 路径推断和待测结果。
 
 ## 1. 追到产生拷贝的操作
 
 ### 1.1 代码事实
 
-下文 `models` 指 [library/anima/models.py](../../library/anima/models.py)，`eager` 指 [eager_fusion.py](../../library/anima/eager_fusion.py)，`HIP` 指 [_jetfire_hip_ops.py](../../library/quantization/_jetfire_hip_ops.py)。
+下文 `models` 指 [library/anima/models.py](../../../library/anima/models.py)，`eager` 指 [eager_fusion.py](../../../library/anima/eager_fusion.py)，`HIP` 指 [_jetfire_hip_ops.py](../../../library/quantization/_jetfire_hip_ops.py)。
 
 | 位置 | 当前路径和可排除项 |
 | --- | --- |
 | `models:683–694,727–759,775,817–831` | self 用一次 `qkv_proj(x)`，`739` 展成 `[2,4200,3,16,128]` 后 `unbind(-3)`。cross Q 独立，`742–743` 将一次 `kv_proj(context)` 展成 `[2,512,2,16,128]` 后 `unbind(-3)`。这两组前向均为 view，沿 token 的 stride 分别是 6144、4096，末维 stride 均为 1。V 经过 Identity。传给分派器的是 Python 列表。 |
 | `models:1396–1419,1654–1666,1707–1717,1942–1952,2033–2047` | 每块各调用一次 self 和 cross。28 层共 56 个拆分点。文本冻结只免 dContext，KV LoRA 的 dUp、dDown 仍需 dKV，参见 `HIP:504–528`。若 KV 基座、输入和适配器全冻结，无需回传该拆分。 |
-| `eager:73–106`、[bw_hip_rope.py](../../library/ops/bw_hip_rope.py) `116–128,178–216,241–271` | self V3 允许满足对齐和 stride 条件的 packed Q/K，失败时可 clone。前向分配新 YQ/YK，反向分配新 dQ/dK，均无 cat/stack。cross 只做 Q/K RMSNorm。V 仍是原投影视图，dV 的布局由上游决定。 |
-| [rope.py](../../library/ops/rope.py) `124–139,246–280,373–419` | 双半表检查用 chunk/equal。冻结 QK 权重、重复半表、BSHD、开关满足时调用 HIP，失败可回退 Triton。`276–280` 的 stack/cat 位于 GPU 快路返回之后的张量参考实现。`250` 连续化小权重，`419` 仅显式换输出布局时对 Q/K 各 contiguous 一次，Anima 未请求该转换。 |
-| [attention_dispatch.py](../../networks/attention_dispatch.py) `55–62,790–806,859–892,939–947` | dense flash 保持 BLHD，必要时转 dtype，末尾 flatten 头维。无显式 cat/stack/contiguous。非连续 flatten 可能复制，须看 clone/copy 事件。 |
-| [flash_attn_hip_compat.py](../../networks/flash_attn_hip_compat.py) `103–104,125–145,181–204,231–260,276–312` | D=128 跳过 pad。仅末维 stride 非 1 时复制 Q/K/V 或 dOut。反向分别 empty_like 并接收扩展返回的 dQ/dK/dV。没有拼接。未注册或参数不匹配会调用原 provider，不能由 Python 源码排除外部实现内部的复制。 |
+| `eager:73–106`、[bw_hip_rope.py](../../../library/ops/bw_hip_rope.py) `116–128,178–216,241–271` | self V3 允许满足对齐和 stride 条件的 packed Q/K，失败时可 clone。前向分配新 YQ/YK，反向分配新 dQ/dK，均无 cat/stack。cross 只做 Q/K RMSNorm。V 仍是原投影视图，dV 的布局由上游决定。 |
+| [rope.py](../../../library/ops/rope.py) `124–139,246–280,373–419` | 双半表检查用 chunk/equal。冻结 QK 权重、重复半表、BSHD、开关满足时调用 HIP，失败可回退 Triton。`276–280` 的 stack/cat 位于 GPU 快路返回之后的张量参考实现。`250` 连续化小权重，`419` 仅显式换输出布局时对 Q/K 各 contiguous 一次，Anima 未请求该转换。 |
+| [attention_dispatch.py](../../../networks/attention_dispatch.py) `55–62,790–806,859–892,939–947` | dense flash 保持 BLHD，必要时转 dtype，末尾 flatten 头维。无显式 cat/stack/contiguous。非连续 flatten 可能复制，须看 clone/copy 事件。 |
+| [flash_attn_hip_compat.py](../../../networks/flash_attn_hip_compat.py) `103–104,125–145,181–204,231–260,276–312` | D=128 跳过 pad。仅末维 stride 非 1 时复制 Q/K/V 或 dOut。反向分别 empty_like 并接收扩展返回的 dQ/dK/dV。没有拼接。未注册或参数不匹配会调用原 provider，不能由 Python 源码排除外部实现内部的复制。 |
 | `models:508–556,747–757,1005–1016,1586–1612,2496,2690–2699` | 需防误判。若整个 QK 融合未命中，普通 split-half RoPE 的 `_rotate_half(..., False)` 对 Q 和 K **前向各 cat 一次**，chunk 的反向也可能 cat。D=128 全宽时跳过尾拼接。位置表和 padding 拼接在栈外。AdaLN 的 chunk 若需梯度会有小型拼接，按形状区分，不能按次数剔除。 |
 
 ### 1.2 PyTorch 2.9 eager 路径推断与可证伪条件
@@ -46,12 +46,12 @@
 cross KV 单向 **8 MiB**。12 MiB 对应同长度三路，实际 cross 的 Q 长度为 4200 且独立。混合均值 `12200/56=217.86 µs`。假设各 28 次，则 `t_self + t_cross = 435.71 µs/层`，两者合计的理想时间约 165.96 µs/层、4.65 ms/28 层。即使全部时间都属于这两次重排，单纯提高拷贝带宽的理想差额也只有约 7.55 ms。若 56 次全为 self 同尺寸拷贝，均值才对应约 948 GB/s，理想差额约 3.61 ms。两种口径都不能当作实测加速。
 
 1. 先保留 unbind。确认大头后试自定义 `autograd.Function`，前向返回原 views，反向每次新建一个连续 `[M,N,2048]`，按行、分支和列向量化 pack。按实测源 stride 取数，缺梯度分支写零。预分配加 N 次 `copy_` 仅作对照。避免复用活跃图、微批或不同流的共享缓冲，训练图中不能直接依赖 `stack(out=...)` 的自动求导。
-2. 真正省流量需要改变生产者。self 可将拆分与 V3 包成一个反向边界，先分配 dQKV，V3 反向直接将 dQ/dK 写至偏移 0/2048、行距 6144 的输出，另写 dV 至 4096。现有 [bw_hip_rope.py](../../library/ops/bw_hip_rope.py) `31–44,157–174,203–215` 只有输入 token stride，直接传非连续输出指针不成立，需新增输出寻址。独立 dV 复制仍有 68.81 MB 读写。cross 先不改，避免为 8 MiB 单独引入复杂路径。
+2. 真正省流量需要改变生产者。self 可将拆分与 V3 包成一个反向边界，先分配 dQKV，V3 反向直接将 dQ/dK 写至偏移 0/2048、行距 6144 的输出，另写 dV 至 4096。现有 [bw_hip_rope.py](../../../library/ops/bw_hip_rope.py) `31–44,157–174,203–215` 只有输入 token stride，直接传非连续输出指针不成立，需新增输出寻址。独立 dV 复制仍有 68.81 MB 读写。cross 先不改，避免为 8 MiB 单独引入复杂路径。
 3. `HIP:310–314,509–526` 的 dY 同时供应 LoRA 梯度和 INT8 反向。只做 pack+量化仍要保留 BF16 dY，跨 6144/4096 全行使用同一行尺度和列尺度。不得把三个独立行量化结果拼成一个。保留原投影、adapter 命名与权重格式。
 
 ### 1.4 真卡裁定步骤
 
-在已分配且空闲的 gfx936 上检查 `hy-smi`、DTK/hipcc、可用显存和 Kineto 设备事件，记录 UUID、软件版本、HEAD、每条命令的 stdout JSONL、stderr 与退出码。使用[归因脚本](../../bench/hygon_bw/bench_anima_cat_copy.py)，各命令分进程运行。
+在已分配且空闲的 gfx936 上检查 `hy-smi`、DTK/hipcc、可用显存和 Kineto 设备事件，记录 UUID、软件版本、HEAD、每条命令的 stdout JSONL、stderr 与退出码。使用[归因脚本](../../../bench/hygon_bw/bench_anima_cat_copy.py)，各命令分进程运行。
 
 ```bash
 python bench/hygon_bw/bench_anima_cat_copy.py --help
@@ -63,7 +63,7 @@ python bench/hygon_bw/bench_anima_cat_copy.py --block-layers 28 --warmup 1 --ite
 ```
 
 - 前四条覆盖帮助、四种拆分及真实 V3。微基准使用独立连续 BF16 上游梯度，校验各路梯度写回相等。V3 直接调用原生接口，检查 Q/K 新存储和 V 原视图。cross 微基准只拆 KV。默认预热 3 次、计时 5 次，可用 `--warmup`、`--iters` 调整。以 `timing.samples.backward` 原值、中位数和总体标准差比较，另看 total。Event 间隔可能包含主机发射空隙。
-- 最后两条独立复用 [INT8 基准](../../bench/hygon_bw/bench_anima_bw_int8.py) `55–73,99–155` 的真实 Block、权重打包、LoRA16 与输入，显式重开 norm/act/rope、V3、WT 和 dense flash。合成权重，固定文本，无 optimizer。先过单层再按余量决定 28 层，profile 额外持有张量可能提高峰值。OOM、缺失内核、未激活目标 provider 或梯度错误时停下记录失败。28 层短窗只做计数。
+- 最后两条独立复用 [INT8 基准](../../../bench/hygon_bw/bench_anima_bw_int8.py) `55–73,99–155` 的真实 Block、权重打包、LoRA16 与输入，显式重开 norm/act/rope、V3、WT 和 dense flash。合成权重，固定文本，无 optimizer。先过单层再按余量决定 28 层，profile 额外持有张量可能提高峰值。OOM、缺失内核、未激活目标 provider 或梯度错误时停下记录失败。28 层短窗只做计数。
 - 计时外只采一次前反向。CPU/CUDA activities、`record_shapes`、`with_stack` 配合仅采样期的 `TorchDispatchMode` 补齐 TensorList。每条 `copy` 记录直接关联内核、`duration_us`、由内到外的 `cpu_parents`、可用的 Python 栈及逻辑 `join` 的输入形状、stride、维度和输出形状。`stack_view_inputs` 是可见的 view 操作数，不能把逻辑 5D 输出冒充底层 cat 的物理形状。CPU 事件嵌套或重复时，以 `triggering_cpu_calls` 计触发调用，以设备事件计内核。禁止父子 time_total 重复相加。
 - `profile` 分列所有 CatArray 和 `_contig`。用直接关联核对设备事件，缺失时尝试 Kineto correlation id，不按相邻时间猜测。无设备事件、缺失关联、形状标记或 V3 数量异常须检查错误或 `attribution_complete=false`。脚本退出 0 仅代表采样检查通过。比较 `kernel_us` 各组总和，另用 `copy` 行看分布。
 - **归属判据**。28 层同一 VJP 中必须有 56 个 contig，前向为 0，`contig_unbind_backward` 为 self 28、cross 28。按前向 unbind 的 sequence 与反向父节点匹配每层，`one_contig_per_unbind_per_block=true` 才支持每层各一个。缺 sequence 只能给总数。若只见 self，则按 `forward_unbind`、`cpu_id` 和 phase 区分同次 stack 多发射、两次反向或前向 RoPE。若 `rope_kernel_v3` 未命中先查回退。最终须与原训练同配置单步 trace 对比，合成 Block 不能单独证明历史窗口。
@@ -72,7 +72,7 @@ python bench/hygon_bw/bench_anima_cat_copy.py --block-layers 28 --warmup 1 --ite
 
 ### 2.1 身份、版本和作用域
 
-[训练入口](../../library/anima/noise_target.py) `122–144,170–205` 先准备条件，再调用 Anima。`models:2846–2902` 的 adapter 输出可能被就地清零，缓存分支直接引用原文本。另一路 `2652–2659` 也可能先清零。两处都在栈前。`2713–2723` 的池化只读，`2746–2751` 保留 padding sinks。应在 `2775–2782` 使用处理完的 `crossattn_emb`。
+[训练入口](../../../library/anima/noise_target.py) `122–144,170–205` 先准备条件，再调用 Anima。`models:2846–2902` 的 adapter 输出可能被就地清零，缓存分支直接引用原文本。另一路 `2652–2659` 也可能先清零。两处都在栈前。`2713–2723` 的池化只读，`2746–2751` 保留 padding sinks。应在 `2775–2782` 使用处理完的 `crossattn_emb`。
 
 `models:2570–2599` 改动的是图像的梯度标志及逐层时间条件。循环中的 `crossattn_emb` 没有重新绑定。普通 eager 的 `1910–1918 → 1772–1774 → 1712–1717 → 775 → 742` 原样传递，`HIP:455–472` 只读输入。标准无重算、无第三方 hook 路径可推导 28 次收到同一对象且版本不变。该结论不涵盖自定义原地操作、裸指针写入、重算或 offload。验收时在栈入口和每个 KV 投影前记录 `id(x), x.data_ptr(), x.shape, x.stride(), x._version`，再核对退出版本，勿在计时窗挂 hook。
 
@@ -83,7 +83,7 @@ python bench/hygon_bw/bench_anima_cat_copy.py --block-layers 28 --warmup 1 --ite
 
 ### 2.2 收益上限与最小 diff
 
-[jetfire_bw_kernels.hip](../../library/quantization/csrc/hip/jetfire_bw_kernels.hip) `42–63,90–118,492–501` 对 K=1024 使用 256 线程单遍行量化。每次读 BF16、写 INT8 和行尺度，理想流量 `1024×1024×3 + 1024×4 = 3,149,824 B`。文本每批额外持有约 1.004 MiB 的码和尺度。27 次共 85.05 MB，按峰值带宽折合 **63.23 µs**，这是纯传输理想用时。若每次实测为 5/10/20 µs，毛节省上限分别为 135/270/540 µs，扣除查键、作用域和原有重叠后更低。相对 720 ms 仅作量级参照，三档均不足 0.1%。真正的上限是同窗重复量化的实测耗时，不能用峰值带宽反推上限。
+[jetfire_bw_kernels.hip](../../../library/quantization/csrc/hip/jetfire_bw_kernels.hip) `42–63,90–118,492–501` 对 K=1024 使用 256 线程单遍行量化。每次读 BF16、写 INT8 和行尺度，理想流量 `1024×1024×3 + 1024×4 = 3,149,824 B`。文本每批额外持有约 1.004 MiB 的码和尺度。27 次共 85.05 MB，按峰值带宽折合 **63.23 µs**，这是纯传输理想用时。若每次实测为 5/10/20 µs，毛节省上限分别为 135/270/540 µs，扣除查键、作用域和原有重叠后更低。相对 720 ms 仅作量级参照，三档均不足 0.1%。真正的上限是同窗重复量化的实测耗时，不能用峰值带宽反推上限。
 
 以下 `plan` 来自第 4 节的训练门控。`DRAGON_BW_ANIMA_SHARE_CONTEXT=1` 为拟新增的显式开关，另需已有 `DRAGON_BW_HIP_SHARE_QKV_QUANT=1`。两个 launcher 档位都会重写后者为 0。在独立进程中先 `source scripts/hygon_bw/hygon_bw_env.sh anima`，再设两个变量并直调等效 `train.py`，不要再次 source。集成时可在 profile 组装处仅为显式 opt-in 的 anima 放开对应值。
 
@@ -105,9 +105,9 @@ python bench/hygon_bw/bench_anima_cat_copy.py --block-layers 28 --warmup 1 --ite
 
 ### 3.1 启动脚本与分配器
 
-- [run_anima_bw_opt.sh](../../scripts/hygon_bw/run_anima_bw_opt.sh) `6–22` 默认 `MODE=speed` → `anima`，`MODE=gckpt` → `anima-gckpt` 并追加 `--gradient_checkpointing`。默认 BS=2、main_blocks、双向 INT8、norm/act/rope。[hygon_bw_env.sh](../../scripts/hygon_bw/hygon_bw_env.sh) `4–23,34–54,133–156` 设 rocBLAS、V3、v4_lds16。Anima 的共享 QKV、MOSS norm_quant、独立 HIP residual、SiTU 均为 0。TLORA=1 会关 LoRA16 融合，脚本只提示确认 eager，仍需核对合并配置。
+- [run_anima_bw_opt.sh](../../../scripts/hygon_bw/run_anima_bw_opt.sh) `6–22` 默认 `MODE=speed` → `anima`，`MODE=gckpt` → `anima-gckpt` 并追加 `--gradient_checkpointing`。默认 BS=2、main_blocks、双向 INT8、norm/act/rope。[hygon_bw_env.sh](../../../scripts/hygon_bw/hygon_bw_env.sh) `4–23,34–54,133–156` 设 rocBLAS、V3、v4_lds16。Anima 的共享 QKV、MOSS norm_quant、独立 HIP residual、SiTU 均为 0。TLORA=1 会关 LoRA16 融合，脚本只提示确认 eager，仍需核对合并配置。
 - **speed 固定 wt=1**。预先设 `CACHE_WT=0` 或 `DRAGON_BW_INT8_CACHE_WT=0` 都会被覆盖。只有 gckpt 读取 `CACHE_WT`，优先于继承的原生开关，干净环境默认 1，校验 0/1。隔离 WT 变量时取 `--dry-run` 的同一训练命令，分别在新进程 source 同一 profile 后覆盖 `DRAGON_BW_INT8_CACHE_WT=0/1` 再直接运行。不要把 speed 与 gckpt 的差值归给 WT。
-- 两脚本都未设置 `ANIMA_EXPANDABLE_SEGMENTS`。[train.py](../../train.py) `6–14` 在导入 torch 前调用 [allocator.py](../../library/runtime/allocator.py) `12–15,38–64`。Linux 上 `0/false` 可禁默认注入，有任一 allocator 配置或识别为 HIP 也跳过。设 `1` 无法强制在 BW 开启。[bootstrap_helpers.py](../../library/training/bootstrap_helpers.py) `27–48` 在 HIP 下还会剔除 `PYTORCH_CUDA_ALLOC_CONF`、`PYTORCH_ALLOC_CONF` 中的 `expandable_segments:True`，未处理 `PYTORCH_HIP_ALLOC_CONF`。不建议绕过保护，也不能把无告警当作启用证据。
+- 两脚本都未设置 `ANIMA_EXPANDABLE_SEGMENTS`。[train.py](../../../train.py) `6–14` 在导入 torch 前调用 [allocator.py](../../../library/runtime/allocator.py) `12–15,38–64`。Linux 上 `0/false` 可禁默认注入，有任一 allocator 配置或识别为 HIP 也跳过。设 `1` 无法强制在 BW 开启。[bootstrap_helpers.py](../../../library/training/bootstrap_helpers.py) `27–48` 在 HIP 下还会剔除 `PYTORCH_CUDA_ALLOC_CONF`、`PYTORCH_ALLOC_CONF` 中的 `expandable_segments:True`，未处理 `PYTORCH_HIP_ALLOC_CONF`。不建议绕过保护，也不能把无告警当作启用证据。
 
 ### 3.2 七投影的字节账
 
@@ -131,13 +131,13 @@ python bench/hygon_bw/bench_anima_cat_copy.py --block-layers 28 --warmup 1 --ite
 
 ## 4. Anima 训练专用的 GELU 和居中 LayerNorm 接线
 
-以下是函数级草案。新增帮助函数名与开关均为提案，当前没有这两个融合核。优先复用 [norm_mod.py](../../library/ops/norm_mod.py) 的居中前反向，以及现有 HIP 行量化和预量化消费契约。保持公开 forward 参数、权重布局、adapter 路由和注意力调用不变。
+以下是函数级草案。新增帮助函数名与开关均为提案，当前没有这两个融合核。优先复用 [norm_mod.py](../../../library/ops/norm_mod.py) 的居中前反向，以及现有 HIP 行量化和预量化消费契约。保持公开 forward 参数、权重布局、adapter 路由和注意力调用不变。
 
 ### 4.1 只在目标训练调用内启用
 
-容易漏掉的条件是 **无重算训练可能让冻结的 DiT 保持 eval**。[bootstrap.py](../../library/training/bootstrap.py) `975–999` 仅在重算或 split_attention 时调用 `unet.train()`，普通速度档调用 `unet.eval()`。[LoRA 网络](../../networks/lora_anima/network.py) `318–322` 独立进入 train。`HIP:544–567,574–606` 用适配器的 training、enabled、merge 和动态 mask 条件保护融合，单看 `block.training` 会错过目标臂。也不能仅用 grad enabled 代替训练身份。
+容易漏掉的条件是 **无重算训练可能让冻结的 DiT 保持 eval**。[bootstrap.py](../../../library/training/bootstrap.py) `975–999` 仅在重算或 split_attention 时调用 `unet.train()`，普通速度档调用 `unet.eval()`。[LoRA 网络](../../../networks/lora_anima/network.py) `318–322` 独立进入 train。`HIP:544–567,574–606` 用适配器的 training、enabled、merge 和动态 mask 条件保护融合，单看 `block.training` 会错过目标臂。也不能仅用 grad enabled 代替训练身份。
 
-建议在 [noise_target.py](../../library/anima/noise_target.py) `170–205` 的已缓存文本主调用加一个私有训练作用域。只包 `197–200`，不覆盖额外前向、adapter 现算、验证与采样。[flow_step.py](../../library/training/flow_step.py) `111–118,196–199` 提供 `context.is_train` 并设置梯度模式。显式 eval 调用、适配器 eval、no_grad 和 inference_mode 一律走原路径。保留训练器对冻结基座的模式选择。
+建议在 [noise_target.py](../../../library/anima/noise_target.py) `170–205` 的已缓存文本主调用加一个私有训练作用域。只包 `197–200`，不覆盖额外前向、adapter 现算、验证与采样。[flow_step.py](../../../library/training/flow_step.py) `111–118,196–199` 提供 `context.is_train` 并设置梯度模式。显式 eval 调用、适配器 eval、no_grad 和 inference_mode 一律走原路径。保留训练器对冻结基座的模式选择。
 
 ```diff
 @@ forward_anima_velocity  (noise_target.py:197–200)
@@ -157,7 +157,7 @@ python bench/hygon_bw/bench_anima_cat_copy.py --block-layers 28 --warmup 1 --ite
 1. 拟新增 `DRAGON_BW_ANIMA_GELU_QUANT=1`、`DRAGON_BW_ANIMA_LN_QUANT=1`、`DRAGON_BW_ANIMA_SHARE_CONTEXT=1` 各自独立，未设或其他值均关闭。GELU 还要求 `act_fusion_enabled()`，LN 要求 `norm_fusion_enabled()`，文本开关见第 2 节。默认启动档不自动启用。
 2. 先短路 `torch.compiler.is_compiling()`，再查开关及 scope，禁用 torch_compile、图捕获、swap、PP、所有 checkpoint、`fp32_residual`、`use_fp32`、peak probe、forward 覆写或相关 hooks。检查 `models:2393–2404` 的 `_anima_compile_base_forward`，即使栈外仍在 eager 也要识别已编译块。不得改现有 tuple Jetfire 分支。新核和 HIP 依赖在通过门控后惰性加载。
 3. 限单卡 gfx936 Wave64、`base_compute=w8a8_jetfire`、`mode=bidirectional_int8`、`main_blocks`、rocBLAS、BF16 激活、普通单 LoRA16。检查 `context.is_train`、grad enabled、非 inference、解包后网络和目标适配器均 training、enabled 且未 merge。排除 `use_timestep_mask`、T-LoRA、路由、dropout、通道缩放和非标准包装。纯 BF16 基座、NVIDIA CUDA 和未知状态直接回退。
-4. [jetfire_wiring.py](../../library/quantization/jetfire_wiring.py) `259–274` 已从 network/cfg 传递 `use_timestep_mask`。`HIP:647–678` 在 T-LoRA 下仍可打包基座，因此只认 `_bw_i8_weight` 不足。建议在 `HIP:663–667` 确认普通融合安装成功后，仅为 opt-in Anima 保存 layer → adapter 的弱引用及绑定 forward 身份。每次训练主调用校验映射，沿用原有拒绝条件，禁止每个 forward 重跑含 `.item()` 的打包检查。不支持的投影原样调用，不能绕开 `layer(...)`。
+4. [jetfire_wiring.py](../../../library/quantization/jetfire_wiring.py) `259–274` 已从 network/cfg 传递 `use_timestep_mask`。`HIP:647–678` 在 T-LoRA 下仍可打包基座，因此只认 `_bw_i8_weight` 不足。建议在 `HIP:663–667` 确认普通融合安装成功后，仅为 opt-in Anima 保存 layer → adapter 的弱引用及绑定 forward 身份。每次训练主调用校验映射，沿用原有拒绝条件，禁止每个 forward 重跑含 `.item()` 的打包检查。不支持的投影原样调用，不能绕开 `layer(...)`。
 
 ### 4.2 统一 3D 消费点
 
@@ -231,7 +231,7 @@ def bw_mlp(mlp, x):
 
 ### 4.4 居中 LayerNorm + mod + quant，保留已融合的 residual
 
-`models:1396–1419` 三处都是无仿射、eps=1e-6 的 LayerNorm。[bw_hip_norm_quant.py](../../library/ops/bw_hip_norm_quant.py) `123–140,154–176` 限 2D/3D 且使用 RMS，`weight=None` 仅取消增益。`norm_mod.py:329–381` 的冻结反向也按 RMS 处理。不能通过打开 MOSS 开关复用。建议给现有居中 Triton fwd 加可选行量化尾部，或实现同契约的独立 HIP fwd，先复用现成居中 bwd。
+`models:1396–1419` 三处都是无仿射、eps=1e-6 的 LayerNorm。[bw_hip_norm_quant.py](../../../library/ops/bw_hip_norm_quant.py) `123–140,154–176` 限 2D/3D 且使用 RMS，`weight=None` 仅取消增益。`norm_mod.py:329–381` 的冻结反向也按 RMS 处理。不能通过打开 MOSS 开关复用。建议给现有居中 Triton fwd 加可选行量化尾部，或实现同契约的独立 HIP fwd，先复用现成居中 bwd。
 
 | group | 生产位置 | 紧邻的消费者 |
 | --- | --- | --- |
@@ -275,7 +275,7 @@ def bw_mlp(mlp, x):
 
 ## 5. 真卡实测收口（Wave 2 + Wave 2.5，`gfx936` / DTK 26.04）
 
-本地归档日志位于 ``/mnt/ssd/hygon_bw_backups/20270101_anima_w2_5c971e34/``（`312K`）与 ``/mnt/ssd/hygon_bw_backups/20270101_anima_w25_0de952c6/``（`192K`）。
+历史归档日志标识：`20270101_anima_w2_5c971e34`（`312K`）与 `20270101_anima_w25_0de952c6`（`192K`）。
 
 ### 5.1 微基准与单层实锤结果
 

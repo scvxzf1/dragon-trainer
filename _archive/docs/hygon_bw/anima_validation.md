@@ -1,6 +1,6 @@
 # Anima 模型族在海光 BW 上的全链路验收报告
 
-> 状态：首轮 S1 / S2 / S3、GPU 剖析、`suite_v2`、Phase 2 集成 A/B、远端 `223 passed` 回归、千步真实训练与双种子出图验收均已完成。
+> 状态：已归档（由 [three_family_bw_validation.md](../../../docs/hygon_bw/three_family_bw_validation.md)、[native_int8_gfx936.md](../../../docs/hygon_bw/native_int8_gfx936.md) 与 [pareto_16_64gb_gfx936.md](../../../docs/hygon_bw/pareto_16_64gb_gfx936.md) 吸收取代）。原记录状态：首轮 S1 / S2 / S3、GPU 剖析、`suite_v2`、Phase 2 集成 A/B、远端 `223 passed` 回归、千步真实训练与双种子出图验收均已完成。
 
 测试硬件：海光 **BW**（`gfx936:sramecc+:xnack-` / 64 GiB / 80 CU / `warp_size=64` / DTK 26.04 / `torch 2.9.0+das.opt1.dtk2604` / `flash-attn 2.8.3` / `triton 3.3.0`）。
 
@@ -178,4 +178,4 @@
 - **`0 → 500`（`--save_state`）**：`03:27:17 → 03:33:21`（6m04s，含首编 `44.3s`），`avr_loss=0.0936`，`recent_s_per_step=0.53s`，峰值显存 **`5.21 GiB alloc / 5.31 GiB reserved`**。
 - **`--resume 500 → 1000`**：`03:33:21 → 03:38:59`（5m38s），`1.70 it/s`，`recent_s_per_step=0.53s`，`avr_loss=0.0916`，峰值显存 **`5.21 GiB alloc / 5.38 GiB reserved`**，跨续训 11 epoch 零漂移、零 `expandable_segments` 告警。
 - **双种子出图验收**：`anima_1000_seed42.png`（`800×1200`, `772 KB`）与 `anima_1000_seed123.png`（`800×1200`, `758 KB`）均清晰锐利、无伪影，呈鲜明 `shiratama` 画风。
-- **本地备份**：`/mnt/ssd/hygon_bw_backups/20261231_10h/runs/anima_1000/`（`178 MiB`）。
+- **历史备份标识**：`20261231_10h/runs/anima_1000`（`178 MiB`）。

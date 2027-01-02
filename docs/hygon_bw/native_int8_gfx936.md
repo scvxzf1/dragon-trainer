@@ -1,8 +1,9 @@
-# 海光 BW（`gfx936`）原生 Matrix Core / Rowwise INT8 实验与落地
+# 海光 BW3000（gfx936）原生 Matrix Core / Rowwise INT8 实验与落地
 
-> 状态：已完成（分支：`codex/hygon-dcu-dtk-sync-dev-20261231`，实测通过 42L MOSS `train.py` 端到端 30 步与 14/14 精度校验）
+> 状态：已完成（含 Wave 1–4 HIP 融合与 MOSS / Anima 1000 步 BF16 vs INT8 A/B 实测验收）
+> 导航：返回 [海光 BW3000 专项引导](README.md) · 相关专题：[gfx936_dev_manual.md](gfx936_dev_manual.md) · [pareto_16_64gb_gfx936.md](pareto_16_64gb_gfx936.md) · [wave3_theory_gfx936.md](wave3_theory_gfx936.md) · [three_family_bw_validation.md](three_family_bw_validation.md)
 
-本页记录在 **海光 BW（`gfx936` / 80 CU / 64 GiB / DTK 26.04 / HBM 实测 `1345.6 GB/s`）** 上围绕 `v_mmac_i32_16x16x32_i8` 原生矩阵核与 `rocBLAS` INT8 后端的系统性探索、瓶颈消融与端到端实现。
+本页记录在 **海光 BW3000（设备名 BW / `gfx936` / 80 CU / 64 GiB / DTK 26.04 / HBM 实测 `1345.6 GB/s`）** 上围绕 `v_mmac_i32_16x16x32_i8` 原生矩阵核与 `rocBLAS` INT8 后端的系统性探索、瓶颈消融与端到端实现。
 
 ## 1. 关键硅片屋顶线（`gfx936`，640 blocks × 256 thr）
 
@@ -71,6 +72,22 @@
 | `M2_cache_wt` / `M4_both_wt_situq`（+ `DRAGON_BW_INT8_CACHE_WT=1`） | **`0.72 s`** | **`1.01 s/it`** | — | `29.5 / 30.9–31.1 GiB` | `0.354` | `11.75×` | 预转置 `W_nk` 微基准省 `-6.7 ms`（`+4.4 GiB`） |
 | **`D_dit_all_hip_rope_v3_gckpt`**（低显存档：`CACHE_WT=0` + `gckpt`） | **`0.95–0.96 s`** | **`1.16 s/it`** | **`5.52 GiB`** | **`7.29 / 8.13 GiB`** | **`0.354`** | **`8.91×`** | **比旧无重算 BF16（`1.01 s`）更快且少 `-76%` 显存** |
 
+### 4.1 深度剖析结论：为何仍停在 `~0.93–0.94 s/step`（历史基线）
+
+- **Kineto 单步净耗时分解（42L MOSS `bw_rocblas_nogck`，`M≈4370`）**：
+  - **FA2 注意力：`301.8 ms`（31.1%）** — 前向 `59.3 ms`（`165.6 TF/s`）、`dQ` `81.2 ms`（`121.2 TF/s`，按完整 3-matmul `352.0 GFLOP` 口径为 `182.1 TF/s`）、**`dK/dV` `161.3 ms`（原早期按半量 FLOP 口径记为 `60.9 TF/s`；按完整 4-matmul `469.3 GFLOP` 口径复核实为 `115.0 TF/s`，详见归档 [fa2_bwd_gfx936.md](../../_archive/docs/hygon_bw/fa2_bwd_gfx936.md)）**；
+  - `_int_mm`（42 层冻结基座）：`166.4 ms`（`17.2%`，较 BF16 `283.0 ms` 快 **`1.70×`**）；
+  - LoRA `aten::mm`（1511 次）：`71.7 ms`（`7.4%`）；未融合 `add/mul/cat`：`65.9 + 39.1 + 32.2 = 137.2 ms`；
+  - `RMSNorm` 前反向：`59.8 ms`；`BW_I8_Epilogue`：`49.1 ms`；`BW_I8_Quant`：`31.4 ms`。
+- **已验证并淘汰的路线**：
+  - `torch.addmm` 融合 LoRA：`ffn_up` `0.471 → 0.502 ms`（倒退 6%）；
+  - `flash_attn_2_cuda.so` 隐藏环境变量（`force_blockm128/64`、`FWD_PREFETCH`、`prefix_cache_force_use_128`）：均不影响 `dK/dV` 反向（恒为 `5.846 ms`）；
+  - DTK `flash_attn_triton`：`VMFault` 崩溃；自写 Triton 3.3 `dK/dV` 扫参：全部仅 `1.7–6.9 TF/s`（DTK Triton 3.3 未将 `tl.dot` 降级至 `gfx936` `v_mmac`）；
+  - 标量 FMA 版 `k_epi_lora_tiled2`：`92.9 ms`（受 VALU 限制，改用 `v_mmac_f32_16x16x16bf16` 后降至 **`47.0 ms`**，`1.52×` 胜出 `71.5 ms` 分离版）。
+- **已验证并保留的两项优化**：
+  - `library/models/moss_image/math.py` 三合一 `fused_qknorm_rope_cos_sin(..., q_weight, k_weight)`：真实 `_Block` `22.152 → 21.021 ms/层`（42L 净省 `47.5 ms`，`cos=0.999996`）；
+  - `bw_epilogue_i32_bf16_lora16`（硬件 BF16 `v_mmac` + LDS 合并写）：`y/dx/d_down/d_up` 四张量校验全 **`cos=1.000000`**，端到端 `252/252` 全命中。
+
 ### 4.2 Wave 1–2 多路 Codex HIP 融合迭代（2026-12-31）
 
 通过 5 个独立隔离工作树（`bw-fuse-situ`、`bw-fuse-rope`、`bw-fuse-lora-bwd`、`bw-fuse-norm-quant`、`bw-mmac-tail`）并发交付与 R2 迭代，全部通过真卡校验（`cos ≥ 0.99999`）并按实测择优合入：
@@ -99,10 +116,10 @@
 2. **`_int_mm` 反向预转置 `W_nk`（`DRAGON_BW_INT8_CACHE_WT=1`）**：逐投影剖析确认 `0.485 ms` 慢核为 `ffn_down` 反向（非对齐问题，前向 `K=8192` 已达 `650.3 TOPS`），且全 6 投影改用连续 `W_nk [N, K]`（`Ailk`）均显著快于 `Wq.T`（`Alik`）：`M=4370` 净省 **`-6.7 ms/42L`**、`M=8740` 净省 **`-11.7 ms/42L`**（额外 `+4.43 GiB` 显存，低显存 `gckpt` 档建议保持关闭）。
 3. **融合 `SiTU-GLU + rowwise INT8 quant`（`DRAGON_BW_HIP_FUSE_SITU_QUANT=1`）**：新增 `bw_situ_quant_kernels.hip` / `bw_hip_situ_quant.py`（`threads=256, emit_y=True`），真卡逐位精确（`cos_y=1.000000000`、`q_diff=0`、`max_abs_s=0`），`M=4200, K=8192` `0.317 → 0.269 ms`（**`1.177×`, `-2.0 ms/42L`**），MOSS 端到端全稳 `0.72 s/step`（`25.1 / 26.7 GiB`）。
 4. **诚实记录与边界**：
-   - MOSS `--train_batch_size 2` 实测 `2.69 s/step`（`1.345 s/img`, `46.7 / 49.0 GiB`），慢于 `bs=1`（`0.72 s/img`）`1.87×`，常规训练保持 `bs=1`。
-   - `bw-w3-bhsd-vo` 实测 `B=2` **`GO`**（`-6.3 ms/42L`）、`B=1` **`NO-GO`**（HIP 转置 `0.095 ms` 慢于 PyTorch `0.055 ms`），暂不合入主路径（保留于独立工作树 `bw-w3-bhsd-vo`）。
-   - `probe_bw_qkv_lora.py` 显示 Q/K/V `d_down` 融合 `0.098 → 0.045 ms`（`2.188×`, `-2.2 ms/42L`），`stack_sum` 淘汰（`0.918 ms`），审计见 [w3_intmm_lora_audit.md](w3_intmm_lora_audit.md)。
-5. **Anima 28L 真实 `train.py` 端到端迁移实测（`bs=2`, `4200 tok`, `fused_r16=196`）**：审计见 [anima_bw_int8_audit.md](anima_bw_int8_audit.md)。
+   - MOSS `--train_batch_size 2` 须按分辨率与分桶口径区分：早期变长桶组合下曾测得 `2.69 s/step`（`1.345 s/img`, `46.7 / 49.0 GiB`），显著慢于 `bs=1`（`0.72 s/img`），且 `1.5MP` 固定桶 `bs=2 off` 会 OOM（`61.3 / 63.4 GiB`）；但在后续固定 `1MP`（`1024×1024`）Pareto 全量采集（见 [pareto_16_64gb_gfx936.md](pareto_16_64gb_gfx936.md)）中，`bs=2 off` 实测达 **`1.34 s/step`（`1.493 img/s`, `45.7 / 52.6 GiB`）**，微幅领先 `bs=1 off`（`1.47 img/s`, `26.9 GiB`），且修复 Bug #2 后的 `bs=2 retain_attention` 达 **`1.77 s/step`（`1.13 img/s`, `9.0 / 11.5 GiB`）** 为 `≤16 GiB` 档最优。因此不再一刀切淘汰 `bs=2`：变长桶与 `1.5MP` 保持 `bs=1`，严格 `1MP` 固定桶可按显存预算选用 `bs=2 off` 或 `bs=2 retain_attention`。
+   - `bw-w3-bhsd-vo` 实测 `B=2` **`GO`**（`-6.3 ms/42L`）、`B=1` **`NO-GO`**（HIP 转置 `0.095 ms` 慢于 PyTorch `0.055 ms`），暂不合入主路径（保留于独立实验线 `bw-w3-bhsd-vo`）。
+   - `probe_bw_qkv_lora.py` 显示 Q/K/V `d_down` 融合 `0.098 → 0.045 ms`（`2.188×`, `-2.2 ms/42L`），`stack_sum` 淘汰（`0.918 ms`），审计见归档 [w3_intmm_lora_audit.md](../../_archive/docs/hygon_bw/w3_intmm_lora_audit.md)。
+5. **Anima 28L 真实 `train.py` 端到端迁移实测（`bs=2`, `4200 tok`, `fused_r16=196`）**：审计见归档 [anima_bw_int8_audit.md](../../_archive/docs/hygon_bw/anima_bw_int8_audit.md)。
    - 单层真卡 `bench_anima_bw_int8.py`：4 档 `M` 全部 `accuracy_passed=True`、`kernel_counts_passed=True`（`cos_y=0.999991`, `cos_dx=0.999987`, `min_lora_g=0.99958`），提速 `1.054×–1.062×`。
    - 真实 28L `train.py` 30 步（`--dit_triton_fusion norm,act,rope` + `rope v3`）：
      - 历史 `compiled_nogckpt_bs2`：`0.825 s/step`（`2.43 img/s`）| `32.03 / 34.14 GiB`
@@ -110,31 +127,28 @@
      - **`A1_int8_norm_act_rope_wt_bs2`**：**`0.72 s/step`（`2.78 img/s`，较历史编译版 `+14.4%` 且 `-4.2 GiB`）** | `27.8 / 28.1 GiB` | `avr_loss=0.0931`
      - `D_bf16_eager_bs2_gckpt`：`1.03 s/step` | `6.26 / 6.39 GiB`
      - **`A2_int8_norm_act_rope_wt_bs2_gckpt`**：**`0.95 s/step`（`1.08×` vs BF16 `gckpt`）** | `6.38 / 6.65 GiB` | `avr_loss=0.0931`
-   - *注*：30 步 `avr_loss`（`0.0931` vs `0.0991`）仍需补 1000 步收敛与双种子出图复核；若使用 T-LoRA 动态掩码须关闭 `DRAGON_BW_INT8_FUSE_LORA`（见审计文档风险项）。
-6. **Anima 28L Wave 2 / 2.5 非 FA2 收口（`0de952c6`）**：详见 [anima_bw_opt_wave2_plan.md §5](anima_bw_opt_wave2_plan.md#5-真卡实测收口wave-2--wave-25gfx936--dtk-2604)。
+   - *注*：1000 步 BF16 vs INT8 A/B 实训与冷启出图复核已补齐（见 §4.4 `kayou_anima_1000_ab`），上述 `avr_loss` 偏移已由 [wave3_theory_gfx936.md](wave3_theory_gfx936.md) 证毕为 CPU vs CUDA 初始化 RNG 分叉（与 INT8 算子精度无关）；若使用 T-LoRA 动态掩码须关闭 `DRAGON_BW_INT8_FUSE_LORA`（见归档审计文档风险项）。
+6. **Anima 28L Wave 2 / 2.5 非 FA2 收口（`0de952c6`）**：详见归档 [anima_bw_opt_wave2_plan.md §5](../../_archive/docs/hygon_bw/anima_bw_opt_wave2_plan.md#5-真卡实测收口wave-2--wave-25gfx936--dtk-2604)。
    - `unbind(-3) → chunk(N, -3) + squeeze(-3)` 清零 `CatArrayBatchedCopy_contig`（`56 → 0` 次/步，真实 Block `bwd −167.6 µs/层 ≈ −4.69 ms/28L`）。
    - 新增 opt-in `GELU+quant` 混合路径（`DRAGON_BW_ANIMA_GELU_QUANT=1`，逐位精确，ATen 反向）与居中 `LayerNorm+quant` 混合路径（`DRAGON_BW_ANIMA_LN_QUANT=1`，`M≤4224 && frozen` 走 HIP bwd，其余走 Triton `_norm_mod_bwd_dx`）。
    - 真实 28L `train.py`（`bs=2`, `kayou_42`）：`A0_ctrl 0.729 s` → `W25_chunk_only 0.719 s` / `W25_ln_q 0.718 s` / `W25_gelu_ln_q 0.719 s`（`27.7 / 34.5 GiB`，同窗 loss 完全一致）。
 
-### 4.1 深度剖析结论：为何仍停在 `~0.93–0.94 s/step`（历史基线）
+### 4.4 千步同窗收敛与冷启出图 A/B 验收（MOSS & Anima）
 
-- **Kineto 单步净耗时分解（42L MOSS `bw_rocblas_nogck`，`M≈4370`）**：
-  - **FA2 注意力：`301.8 ms`（31.1%）** — 前向 `59.3 ms`（`165.6 TF/s`）、`dQ` `81.2 ms`（`121.2 TF/s`）、**`dK/dV` `161.3 ms`（仅 `60.9 TF/s`）**；
-  - `_int_mm`（42 层冻结基座）：`166.4 ms`（`17.2%`，较 BF16 `283.0 ms` 快 **`1.70×`**）；
-  - LoRA `aten::mm`（1511 次）：`71.7 ms`（`7.4%`）；未融合 `add/mul/cat`：`65.9 + 39.1 + 32.2 = 137.2 ms`；
-  - `RMSNorm` 前反向：`59.8 ms`；`BW_I8_Epilogue`：`49.1 ms`；`BW_I8_Quant`：`31.4 ms`。
-- **已验证并淘汰的路线**：
-  - `torch.addmm` 融合 LoRA：`ffn_up` `0.471 → 0.502 ms`（倒退 6%）；
-  - `flash_attn_2_cuda.so` 隐藏环境变量（`force_blockm128/64`、`FWD_PREFETCH`、`prefix_cache_force_use_128`）：均不影响 `dK/dV` 反向（恒为 `5.846 ms`）；
-  - DTK `flash_attn_triton`：`VMFault` 崩溃；自写 Triton 3.3 `dK/dV` 扫参：全部仅 `1.7–6.9 TF/s`（DTK Triton 3.3 未将 `tl.dot` 降级至 `gfx936` `v_mmac`）；
-  - 标量 FMA 版 `k_epi_lora_tiled2`：`92.9 ms`（受 VALU 限制，改用 `v_mmac_f32_16x16x16bf16` 后降至 **`47.0 ms`**，`1.52×` 胜出 `71.5 ms` 分离版）。
-- **已验证并保留的两项优化**：
-  - `library/models/moss_image/math.py` 三合一 `fused_qknorm_rope_cos_sin(..., q_weight, k_weight)`：真实 `_Block` `22.152 → 21.021 ms/层`（42L 净省 `47.5 ms`，`cos=0.999996`）；
-  - `bw_epilogue_i32_bf16_lora16`（硬件 BF16 `v_mmac` + LDS 合并写）：`y/dx/d_down/d_up` 四张量校验全 **`cos=1.000000`**，端到端 `252/252` 全命中。
+在 `kayou_42` 真实变长分桶下完成了 MOSS 与 Anima 的 **1000 步 BF16 vs `rocBLAS INT8` 同窗对照**、在线推理/T-LoRA 护栏校验与 `eval_fixed` 冷启出图对比：
+
+| Run ID（数据集 / `bs`） | 对照臂 | 稳态 `recent_s_per_step` | `end it/s` | 峰值 `alloc / res` (GiB) | 1000 步 `avr_loss` | 核命中 / 护栏 | `eval_fixed` 冷启对照（`bf16_1000 vs bw_1000`） |
+| :--- | :--- | ---: | ---: | ---: | ---: | :--- | :--- |
+| **`20261231_kayou_moss_1000_ab`**（MOSS, `kayou_42`, `bs=1`） | `BF16` (`moss_bf16_1000`) | `0.78–0.79 s` | `1.23 it/s` | `29.6 / 39.6` | `0.521` | — | `1024×1024`, 24 步, `CFG=3.0`, `shift=5.0`, `seed=42`：<br>`p1_neutral`：`MAE=17.91`, **`PSNR=18.05 dB`**, **`corr=0.8746`**（`@500`: `18.25 dB / 0.8836`）<br>`p2_dark`：`MAE=10.79`, **`PSNR=22.40 dB`**, **`corr=0.9226`**（`@500`: `23.36 dB / 0.9398`） |
+| **`20261231_kayou_moss_1000_ab`**（MOSS, `kayou_42`, `bs=1`） | **`INT8` (`moss_bw_speed_1000`)** | **`0.66–0.68 s`** | **`1.43 it/s`** | **`24.2 / 27.9`**（`-11.7 GiB`） | **`0.522`**（`Δ=+0.001`） | `fused_r16=252`；`gpu_guard` **`LIVE_GPU_GUARD_PASS=True`**（`eval_layer_vs_lora_max=0.000000`） | 同上（相对 Base 偏移幅度一致：`p1 corr=0.5316 vs 0.5357`、`p2 corr=0.6287 vs 0.6397`） |
+| **`kayou_anima_1000_ab`**（Anima, `kayou_42`, `bs=2`） | `BF16` (`anima_bf16_1000`) | `0.78 s` | `1.24 it/s` | `27.7 / 28.2` | `0.221` | — | `896×1152`, 24 步, `CFG=4.0`, `shift=3.0`, `seed=42`（10 图全过）：<br>`p1_neutral`：`MAE=18.36`, **`PSNR=19.06 dB`**, **`corr=0.6129`**<br>`p2_dark`：`MAE=8.55`, **`PSNR=23.81 dB`**, **`corr=0.9447`** |
+| **`kayou_anima_1000_ab`**（Anima, `kayou_42`, `bs=2`） | **`INT8` (`anima_bw_speed_1000`)** | **`0.69–0.72 s`** | **`1.30 it/s`** | `27.7 / 34.5` | `0.171` *(见下)* | `fused_r16=196`（`bw_rocblas_rowwise`） | 同上（10 图均 `finite=true`，`p1 clip_hi` 均由 `10.46%` 压至 `0.01%–0.06%`） |
+
+> **Anima 千步 `avr_loss`（`0.221 vs 0.171`）根因互证**：该差异并非 `bw_rocblas_rowwise` 量化数值偏差，已由 [wave3_theory_gfx936.md](wave3_theory_gfx936.md)（`20270101_wave3_followup`）实证为 `requires_post_apply_packing("w8a8_jetfire")` 导致 `_load_anima_dit` 在 CPU 而非 CUDA 初始化、进而触发 `lora_down` 初始化与噪声/时间步采样 RNG 分叉所致（同张量前向对齐 `Δloss=+0.000215`、`cos=0.999889`）。
 
 ## 5. 待验收边界
 
-- 手写原生 `v_mmac_f32_16x16x16bf16` FA2 反向 V1→V15 攻坚已完成并记录于 [fa2_bwd_gfx936.md](fa2_bwd_gfx936.md)：拆分 `dV+dK`（`3.972 ms`）已反超原厂 `flash_bwd_dk_dv`（`4.082 ms`，按完整 4-matmul 口径为 `115.0 TF/s`），但受限于无 `dQ`-only 入口，全路径（`6.336 ms`）暂慢于原厂 `5.845 ms`，故当前不合入主路径。
+- 手写原生 `v_mmac_f32_16x16x16bf16` FA2 反向 V1→V15 攻坚已完成并归档于 [fa2_bwd_gfx936.md](../../_archive/docs/hygon_bw/fa2_bwd_gfx936.md)：拆分 `dV+dK`（`3.972 ms`）已反超原厂 `flash_bwd_dk_dv`（`4.082 ms`，按完整 4-matmul 口径为 `115.0 TF/s`），但受限于无 `dQ`-only 入口，全路径（`6.336 ms`）暂慢于原厂 `5.845 ms`，故当前不合入主路径。
 - `bw_mmac_nogck` 仅对 `M%128==0 && N%128==0 && K%64==0` 的切片走手写 `v_mmac` V8；真实变长分桶（如 `M≈4370`）自动回退 `rocblas`。后续可为 `mmac` 增加尾部/对齐垫片。
-- 尚未跑千步收敛与双种子出图画质对比（当前已完成 30 步端到端 loss 对齐：`0.354` vs `0.353`）。
+- MOSS 与 Anima 已完成 1000 步 BF16 vs INT8 A/B 收敛与冷启出图验证（见 §4.4，`20261231_kayou_moss_1000_ab`、`kayou_anima_1000_ab`），MOSS 另完成 `20270101_luke_moss_bw_1000` 千步实训（见 [three_family_bw_validation.md](three_family_bw_validation.md)）；`krea2_raw` / `z_image` / `qwen_image_2_1` 当前已完成 200 步 LoRA 冷启对比与 12 步同种子精度校验（见 [wave3_theory_gfx936.md](wave3_theory_gfx936.md)），千步长程 A/B 留作按需补测。
 - 未覆盖 `block_swap` 与 `jetfire_fused_nonlinear` 组合（当前显式保留原路径）。

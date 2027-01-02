@@ -6,6 +6,8 @@
 
 当前项目推荐使用 `uv` 管理 Python 3.13 虚拟环境。不要直接把系统 Python 或 Conda base 环境混进训练环境里，否则很容易出现 `toml`、`torch`、`flash-attn` 等依赖版本不一致的问题。
 
+> **海光 BW3000（`gfx936` / ROCm / DTK 26.04）用户**：本文覆盖 NVIDIA CUDA 路线；海光 BW3000 环境锁定与五族训练部署请转 [海光 BW3000 专项引导](../hygon_bw/README.md)。
+
 
 ## 1. 适用环境与路线选择
 

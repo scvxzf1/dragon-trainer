@@ -122,3 +122,21 @@
 | --- | --- |
 | [methods/README.md](../_archive/docs/methods/README.md) | 已退役或已被替代的方法说明归档索引 |
 | [invert.md](../_archive/docs/methods/invert.md) | 早期 prefix/postfix embedding inversion 历史说明（现仅保留实验探针 `exp-invert-directedit`） |
+
+## Hygon BW (`hygon_bw`) 归档
+
+海光 BW3000（`gfx936` / DTK 26.04）早期基线验收、前置静态审计、阶段施工计划与封存内核实验归档至 [_archive/docs/hygon_bw/README.md](../_archive/docs/hygon_bw/README.md)；当前权威说明见 [海光 BW3000 专项引导与分区索引](hygon_bw/README.md)。
+
+| 文档 | 说明 |
+| --- | --- |
+| [hygon_bw/README.md](../_archive/docs/hygon_bw/README.md) | 海光 BW3000（`gfx936`）历史归档分区索引（含原定位与最新事实源对照表） |
+| [anima_validation.md](../_archive/docs/hygon_bw/anima_validation.md) | Anima 首轮 BF16 全链路与千步验收记录；已被 [three_family_bw_validation.md](hygon_bw/three_family_bw_validation.md) 等核心专题取代 |
+| [moss_validation.md](../_archive/docs/hygon_bw/moss_validation.md) | MOSS-Image-Base 42L 早期 BF16 基线与五族合成冒烟记录；已被 [three_family_bw_validation.md](hygon_bw/three_family_bw_validation.md) 等核心专题取代 |
+| [fa2_bwd_gfx936.md](../_archive/docs/hygon_bw/fa2_bwd_gfx936.md) | 手写 `v_mmac_bf16` FA2 反向核封存实验；硅片事实已并入 [gfx936_dev_manual.md](hygon_bw/gfx936_dev_manual.md) |
+| [anima_bw_int8_audit.md](../_archive/docs/hygon_bw/anima_bw_int8_audit.md) | Anima 28L INT8 / LoRA16 v4 前置静态审计；真卡结果与护栏已吸收进 [native_int8_gfx936.md](hygon_bw/native_int8_gfx936.md) 与 [pitfalls.md](hygon_bw/pitfalls.md) |
+| [anima_bw_opt_wave2_plan.md](../_archive/docs/hygon_bw/anima_bw_opt_wave2_plan.md) | Anima 28L Wave 2 / 2.5 非 FA2 优化施工方案；收口结论已吸收进 [native_int8_gfx936.md](hygon_bw/native_int8_gfx936.md) |
+| [w3_intmm_lora_audit.md](../_archive/docs/hygon_bw/w3_intmm_lora_audit.md) | Wave 3 MOSS 单层 INT8 tile 与 LoRA 加法前置静态审计；真卡结论已收口至 [native_int8_gfx936.md](hygon_bw/native_int8_gfx936.md) |
+| [moss_full_ft_static_audit.md](../_archive/docs/hygon_bw/moss_full_ft_static_audit.md) | MOSS-Image 全量微调前置静态审计蓝图；已被 [moss_full_ft_validation.md](hygon_bw/moss_full_ft_validation.md) 取代 |
+| [krea2_bw_static_audit.md](../_archive/docs/hygon_bw/krea2_bw_static_audit.md) | Krea-2 Raw 单卡 BW P1 静态审计；已被 [three_family_bw_validation.md](hygon_bw/three_family_bw_validation.md) 取代 |
+| [z_image_bw_static_audit.md](../_archive/docs/hygon_bw/z_image_bw_static_audit.md) | Z-Image 单卡 BW P1 静态审计；已被 [three_family_bw_validation.md](hygon_bw/three_family_bw_validation.md) 取代 |
+| [qwen21_bw_static_audit.md](../_archive/docs/hygon_bw/qwen21_bw_static_audit.md) | Qwen Image 2.1 单卡 BW 静态审计；已被 [three_family_bw_validation.md](hygon_bw/three_family_bw_validation.md) 与 [pitfalls.md](hygon_bw/pitfalls.md) 取代 |

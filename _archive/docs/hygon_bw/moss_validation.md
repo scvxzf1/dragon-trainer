@@ -1,6 +1,6 @@
 # MOSS-Image-Base 与五族在海光 BW 上的验收报告
 
-> 状态：MOSS-Image-Base 42L 基线、Phase 2 Triton 融合 A/B、千步真实训练+续训+双种子出图，以及五族真卡合成冒烟（`9/9`）均已完成。
+> 状态：已归档（由 [three_family_bw_validation.md](../../../docs/hygon_bw/three_family_bw_validation.md)、[native_int8_gfx936.md](../../../docs/hygon_bw/native_int8_gfx936.md) 与 [pareto_16_64gb_gfx936.md](../../../docs/hygon_bw/pareto_16_64gb_gfx936.md) 吸收取代）。原记录状态：MOSS-Image-Base 42L 基线、Phase 2 Triton 融合 A/B、千步真实训练+续训+双种子出图，以及五族真卡合成冒烟（`9/9`）均已完成。
 
 测试硬件：海光 **BW**（`gfx936:sramecc+:xnack-` / 64 GiB / 80 CU / `warp_size=64` / DTK 26.04 / `torch 2.9.0+das.opt1.dtk2604` / `flash-attn 2.8.3` / `triton 3.3.0` / `diffusers 0.38.0` / `transformers 5.27.1`）。
 
@@ -46,7 +46,7 @@
 - **双种子出图验收**（`inference.py`, `1024×1024`, 20 步, `cfg=4.0`, `flow_shift=1.0`, `moss_triton_fusion=all`）：
   - `seed=42`（`moss_image_42.png`, `1015 KB`）与 `seed=123`（`moss_image_123.png`, `867 KB`）均以 `RC=0` 完成（单张采样+保存约 `27s`，提示可选探针告警后回退 native PyTorch attention）；
   - 目视核验：双图构图清晰、无花图/噪点/色块，呈明显 `shiratama` 柔和粉彩白裙画风（高光偏柔亮属高键提示词与 `flow_shift=1.0` 组合特征）。
-- **本地备份**：`/mnt/ssd/hygon_bw_backups/20261231_10h/runs/moss_1000/`（`145 MiB`，不含 `-state` 优化器目录）。
+- **历史备份标识**：`20261231_10h/runs/moss_1000`（`145 MiB`，不含 `-state` 优化器目录）。
 
 ## 4. Phase 4：五族真卡合成冒烟（`five_family_bw_smoke.py` V2）
 

@@ -12,6 +12,7 @@
 | --- | --- |
 | [根 README](../../README.md)、[Next 前端 README](../../web/frontend-next/README.md) | 当前安装与 WebUI 使用入口 |
 | [linux-deployment.zh.md](linux-deployment.zh.md) | Linux 部署与启动指南 |
+| [海光 BW3000 专项引导](../hygon_bw/README.md) | 海光 BW3000（`gfx936` / DTK 26.04）单卡部署检查、五模型族配置选型与训练排障引导 |
 | [git-sync-policy.md](git-sync-policy.md) | 按目标仓库 URL 区分 `dev` 日常集成与 `main` 发布的同步规则 |
 | [backend-wiring-generalization.md](backend-wiring-generalization.md) | 后端接线通用化规范、反模式与新模型族和新方法接入检查表 |
 | [training.md](training.md) | 训练参考：LoRA 变体、caption shuffle、masked loss、数据集配置 |

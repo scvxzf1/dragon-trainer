@@ -7,6 +7,7 @@
 | 你要做什么 | 入口 |
 | --- | --- |
 | 安装并启动 WebUI | [根 README](../README.md)、[Linux 部署指南](guidelines/linux-deployment.zh.md) |
+| 在海光 BW3000（`gfx936` / DTK 26.04）单卡上部署环境、选型配置与排障 | [海光 BW3000 专项引导与分区索引](hygon_bw/README.md) |
 | 使用和维护当前 Next WebUI | [Next 前端 README](../web/frontend-next/README.md)、[WebUI 功能索引](features/README.md) |
 | 准备数据并启动训练 | [训练参考](guidelines/training.md) |
 | 查看五个模型族的支持边界与跨族隔离契约 | [多模型支持现状](multi_model_support.md) |
@@ -48,7 +49,7 @@
 | [optimizations/](optimizations/README.md) | 编译、算子、显存与训练剖析专项说明 |
 | [proposal/](proposal/README.md) | 尚未落地或半活跃的设计提案与冻结验收契约 |
 | [agents/](agents/README.md) | 团队成员、Bot 身份、职责边界和协作方式 |
-| [hygon_bw/](hygon_bw/README.md) | 海光 BW（`gfx936` / DTK 26.04）适配开发、环境锁定、踩坑与真卡验收文档库 |
+| [hygon_bw/](hygon_bw/README.md) | 海光 BW3000（`gfx936` / DTK 26.04）专项引导与分区索引，覆盖环境锁定、五族 Pareto 选型、排障与真卡验收 |
 
 每个分区的 `README.md` 负责列出该分区全部文档；本页只链接分区入口与仓库级参考。
 

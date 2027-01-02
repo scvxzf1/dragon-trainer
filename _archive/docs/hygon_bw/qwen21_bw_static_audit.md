@@ -1,14 +1,14 @@
 # Qwen Image 2.1 在海光 BW 上的静态审计
 
-状态：L0 源码审计、L1 本地 CPU 检查。远端 DTK 依赖阻塞，单卡 gfx936 真权重训练、测速和 RGBA 验收待做。
+状态：已归档（由 [three_family_bw_validation.md](../../../docs/hygon_bw/three_family_bw_validation.md) 与 [pitfalls.md](../../../docs/hygon_bw/pitfalls.md) 吸收取代）。原记录状态：L0 源码审计、L1 本地 CPU 检查。远端 DTK 依赖阻塞，单卡 gfx936 真权重训练、测速和 RGBA 验收待做。
 
-范围为 64 GiB 单卡、T2I、冻结 DiT 的 attention LoRA16。先验证 B0，再分别对照投影打包 B1 与原生 INT8 B2。三档都不训练全参。通用能力见[多模型支持](../multi_model_support.md)，设备栈见 [BW 环境](environment.md)。
+范围为 64 GiB 单卡、T2I、冻结 DiT 的 attention LoRA16。先验证 B0，再分别对照投影打包 B1 与原生 INT8 B2。三档都不训练全参。通用能力见[多模型支持](../../../docs/multi_model_support.md)，设备栈见 [BW 环境](../../../docs/hygon_bw/environment.md)。
 
 ## 前置条件与风险
 
 | 关口 | 证据与影响 | 放行条件 |
 | --- | --- | --- |
-| **阻塞 · 远端 DTK venv 的 diffusers 版本** | 已知远端报错 `ImportError: cannot import name 'AutoencoderKLQwenImage21' from 'diffusers'`。本轮未远端复测。见 `library/models/qwen_image_2_1/weights.py:248–261`，加载 VAE 时在路径解析前就会失败。 | [环境记录](environment.md) 第 31 行的 `diffusers 0.38.0` 用于 MOSS。对照 `pyproject.toml:12–13` 锁定的 Git 提交 `e0118ade2f60234c41bacf40330a7e2f61108849`，在隔离 DTK 环境保留厂商 torch，验证下列导入、组件加载及缓存预处理。 |
+| **阻塞 · 远端 DTK venv 的 diffusers 版本** | 已知远端报错 `ImportError: cannot import name 'AutoencoderKLQwenImage21' from 'diffusers'`。本轮未远端复测。见 `library/models/qwen_image_2_1/weights.py:248–261`，加载 VAE 时在路径解析前就会失败。 | [环境记录](../../../docs/hygon_bw/environment.md) 第 31 行的 `diffusers 0.38.0` 用于 MOSS。对照 `pyproject.toml:12–13` 锁定的 Git 提交 `e0118ade2f60234c41bacf40330a7e2f61108849`，在隔离 DTK 环境保留厂商 torch，验证下列导入、组件加载及缓存预处理。 |
 | 模型目录与分词器 | `library/models/qwen_image_2_1/weights.py:224,251,274` 将路径交给 `library/models/component_loader_utils.py:15–27`。可直接传 `Qwen-Image-2.1` 根目录，优先找组件子目录中的 `config.json`，其次找当前目录中的同名文件。 | 启动脚本第 61–69、81–83、137–142 行显式指定 `transformer`、`text_encoder`、`vae`。核对三份配置、完整权重及 Qwen3-VL 分词器。路径合法不代表文件齐全。 |
 | 缓存与设备 | 数据按族隔离。训练只消费已生成的 `{stem}_{WxH}_qwen_image_2_1.npz` 和 `{stem}_qwen_image_2_1_te.safetensors`。 | 确认单张 gfx936 可见，逐样本检查缓存与图像匹配、latent 为 `[B,64,H/16,W/16]`。TE、VAE 和 DiT 分阶段使用显存。 |
 | FlashAttention | BF16 varlen 提供方缺失会使三档启动失败。单块基准也依赖 Diffusers 的 Qwen 2.1 内部接口。 | 单独核验 BF16 前反向和左填充掩码。以 `torch` 作独立参考，记录实际后端。 |
@@ -42,7 +42,7 @@ FP32 双矩方案单卡放不下。低精度双矩仅为容量假设，剩余 10
 
 ## 三档对照与分派依据
 
-[小卡配置](../../configs/methods/qwen_image_2_1_lora.toml) 第 10、16、21、25 行为 `attn_mlp`、`attn_mode="torch"`、`torch_compile=true`、`blocks_to_swap=24`。启动脚本 `scripts/hygon_bw/run_qwen21_bw_opt.sh` 第 71–91 行使用独立 TOML 和 CLI，固定 `attn`、`attn_mode=flash`、`torch_compile=false`、`blocks_to_swap=0`，关闭自动换块。三档共用 BF16 外层、LoRA rank/alpha 16/16、seed 936，默认 BS=1、30 步、全量梯度检查点。
+[小卡配置](../../../configs/methods/qwen_image_2_1_lora.toml) 第 10、16、21、25 行为 `attn_mlp`、`attn_mode="torch"`、`torch_compile=true`、`blocks_to_swap=24`。启动脚本 `scripts/hygon_bw/run_qwen21_bw_opt.sh` 第 71–91 行使用独立 TOML 和 CLI，固定 `attn`、`attn_mode=flash`、`torch_compile=false`、`blocks_to_swap=0`，关闭自动换块。三档共用 BF16 外层、LoRA rank/alpha 16/16、seed 936，默认 BS=1、30 步、全量梯度检查点。
 
 | 档位 | MODE | 请求的执行路径 | 真机需核对 |
 | --- | --- | --- | --- |

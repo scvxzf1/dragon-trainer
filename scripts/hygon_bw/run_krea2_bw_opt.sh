@@ -9,20 +9,28 @@ die() {
 }
 
 dry=${DRY_RUN:-0}
-for arg in "$@"; do
-    case $arg in
+EXTRA_TRAIN_ARGS=()
+while (( $# )); do
+    case "$1" in
         --dry-run) dry=1 ;;
         -h|--help)
-            printf '用法：%s [--dry-run]\n' "${0##*/}"
+            printf '用法：%s [--dry-run] [--] [train.py 额外参数...]\n' "${0##*/}"
             printf '%s\n' \
-                'MODE=bf16 (B0) | bf16-fuse (B1) | int8 (B2)，默认 B0。' \
-                'STEPS=50 BS=1 GCKPT=1 CACHE_WT=0 LR=2e-4 SEED=936 ATTN_MODE=flash。' \
+                'MODE=bf16 (B0) | bf16-fuse (B1) | int8 (B2)，默认 bf16。' \
+                'int8 默认 JETFIRE_SCOPE=all、DRAGON_BW_INT8_SKIP=""、CACHE_WT=0（变长桶防 OOM；仅严格 <=1MP 固定桶可试 CACHE_WT=1）。' \
+                'STEPS=50 BS=1 GCKPT=1 CACHE_WT=0 LR=2e-4 SEED=936 ATTN_MODE=flash（64 GiB 高吞吐可设 GCKPT=0，居中甜点可设 GCKPT=0 并透传 --selective_checkpoint every_other）。' \
                 'DATASET 默认 /tmp/caches/krea2/dataset.toml，须提前完成 latent 和 TE 缓存。' \
-                '可覆盖 DIT、TE、VAE、CACHE_DIR、RUN_NAME、RUN_ROOT、TMP_ROOT、PY。' \
-                'DRY_RUN=1 或 --dry-run 仅打印，正式运行须使用新 RUN_NAME。'
+                '可覆盖 DIT、TE、VAE、CACHE_DIR、JETFIRE_SCOPE、DRAGON_BW_INT8_SKIP、RUN_NAME、RUN_ROOT、TMP_ROOT、PY。' \
+                'DRY_RUN=1 或 --dry-run 仅打印，其余参数原样透传到 train.py 末尾；正式运行须使用新 RUN_NAME。'
             exit 0 ;;
-        *) die "未知参数：$arg" ;;
+        --)
+            shift
+            EXTRA_TRAIN_ARGS+=("$@")
+            break ;;
+        *)
+            EXTRA_TRAIN_ARGS+=("$1") ;;
     esac
+    shift
 done
 
 mode=${MODE:-bf16}
@@ -31,9 +39,13 @@ bs=${BS:-1}
 gckpt=${GCKPT:-1}
 wt=${CACHE_WT:-0}
 attn=${ATTN_MODE:-flash}
+jetfire_scope=${JETFIRE_SCOPE:-all}
+int8_skip=${DRAGON_BW_INT8_SKIP:-}
 [[ $steps =~ ^[1-9][0-9]*$ && $bs =~ ^[1-9][0-9]*$ ]] || die 'STEPS、BS 必须为正整数。'
 [[ $dry$gckpt$wt =~ ^[01]{3}$ ]] || die 'DRY_RUN、GCKPT、CACHE_WT 必须为 0 或 1。'
 [[ $attn == flash || $attn == torch ]] || die 'ATTN_MODE 仅支持 flash 或 torch。'
+[[ $jetfire_scope == all || $jetfire_scope == main_blocks || $jetfire_scope == mlp ]] ||
+    die 'JETFIRE_SCOPE 仅支持 all、main_blocks 或 mlp。'
 
 # Clear inherited Anima/MOSS flags. Krea uses its own 2x2 RoPE path.
 source "$script_dir/hygon_bw_env.sh" off || exit $?
@@ -53,8 +65,8 @@ case $mode in
         export DRAGON_BW_INT8_BACKEND=rocblas DRAGON_BW_INT8_CACHE_WT="$wt"
         export DRAGON_BW_INT8_FUSE_LORA=1 DRAGON_BW_INT8_FUSE_LORA_BWD=1
         export DRAGON_BW_HIP_LORA_FWD_VARIANT=v4_lds16 DRAGON_BW_HIP_LORA_BWD_VARIANT=v4_lds16
-        export DRAGON_BW_INT8_SKIP=attn.gate
-        quant_args=(--jetfire_mode bidirectional_int8 --jetfire_scope main_blocks
+        export DRAGON_BW_INT8_SKIP="$int8_skip"
+        quant_args=(--jetfire_mode bidirectional_int8 --jetfire_scope "$jetfire_scope"
                     --no-jetfire_fused_nonlinear --no-jetfire_stochastic_rounding) ;;
     *) die "未知 MODE=$mode，可选 bf16|bf16-fuse|int8。" ;;
 esac
@@ -86,13 +98,15 @@ cmd=("$py" "$root/train.py" --model_family krea2_raw
      --output_dir "$scratch" --output_name "$name" --save_model_as safetensors
      --logging_dir "$run_dir/logs" --progress_jsonl "$run_dir/metrics.jsonl")
 if [[ $gckpt == 1 ]]; then cmd+=(--gradient_checkpointing); fi
+if (( ${#EXTRA_TRAIN_ARGS[@]} )); then cmd+=("${EXTRA_TRAIN_ARGS[@]}"); fi
 
 print_plan() {
     printf '# MODE=%s ARM=%s RUN_NAME=%s torch_compile=false gradient_checkpointing=%s\n' \
         "$mode" "$arm" "$name" "$([[ $gckpt == 1 ]] && echo true || echo false)"
     printf '# RUN_DIR=%q TMPDIR=%q CACHE_DIR=%q\n' "$run_dir" "$scratch" "$cache"
     local key
-    for key in DRAGON_DIT_TRITON_FUSION DRAGON_BW_HIP_FUSE_ROPE DRAGON_BW_INT8_BACKEND \
+    for key in ANIMA_EXPANDABLE_SEGMENTS DRAGON_HIP_FA2_CUSTOMOP \
+               DRAGON_DIT_TRITON_FUSION DRAGON_BW_HIP_FUSE_ROPE DRAGON_BW_INT8_BACKEND \
                DRAGON_BW_INT8_SKIP DRAGON_BW_INT8_CACHE_WT DRAGON_BW_INT8_FUSE_LORA \
                DRAGON_BW_INT8_FUSE_LORA_BWD DRAGON_BW_HIP_LORA_{FWD,BWD}_VARIANT; do
         printf '# %s=%s\n' "$key" "${!key}"
