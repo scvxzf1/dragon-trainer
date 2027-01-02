@@ -1072,6 +1072,85 @@ def test_precompile_wait_reports_exposed_blocking_time():
     assert 0.0 <= wait_ms < 500.0
 
 
+def test_weight_cache_v2_non_dict_manifest_and_concurrent_corrupt_repair(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    import os
+    import threading
+    from library.quantization.composable_int8._weight_cache import (
+        compute_weight_fingerprint,
+        load_cached_weights,
+        save_cached_weights,
+    )
+
+    def make_model():
+        g = torch.Generator(device="cpu").manual_seed(4242)
+        layer = nn.Linear(64, 32, bias=False, dtype=torch.bfloat16)
+        with torch.no_grad():
+            layer.weight.copy_(torch.randn(32, 64, generator=g).to(torch.bfloat16))
+        return _model([layer]), layer
+
+    cache_dir = tmp_path / "non_dict"
+    m0, l0 = make_model()
+    s0 = apply_composable_int8_to_model(
+        m0, SimpleNamespace(unet_loras=[_attach(l0)]), backend="auto", wt_mode="scratch",
+        hadamard_group=32, pack_device="cpu", weight_cache_dir=str(cache_dir),
+    )
+    assert not s0.weight_cache_hit
+    slot = next(cache_dir.glob("*/rowwise-h32-bf16-v2"))
+
+    for payload in ("[]", "null", "123", '"string"', "true"):
+        (slot / "manifest.json").write_text(payload, encoding="utf-8")
+        m_chk, l_chk = make_model()
+        key = compute_weight_fingerprint([("blocks.0", l_chk)], hadamard_group=32, group=0, square=False)
+        assert load_cached_weights(
+            cache_dir, [("blocks.0", l_chk)], key, hadamard_group=32, group=0, square=False
+        ) is None
+        s_miss = apply_composable_int8_to_model(
+            m_chk, SimpleNamespace(unet_loras=[_attach(l_chk)]), backend="auto", wt_mode="scratch",
+            hadamard_group=32, pack_device="cpu", weight_cache_dir=str(cache_dir),
+        )
+        assert not s_miss.weight_cache_hit
+        m_hit, l_hit = make_model()
+        s_hit = apply_composable_int8_to_model(
+            m_hit, SimpleNamespace(unet_loras=[_attach(l_hit)]), backend="auto", wt_mode="scratch",
+            hadamard_group=32, pack_device="cpu", weight_cache_dir=str(cache_dir),
+        )
+        assert s_hit.weight_cache_hit
+
+    # Concurrent repair of a corrupt slot: barrier-synchronize 8 writers and ensure
+    # the first healer's published slot is never clobbered by latecomers.
+    race_dir = tmp_path / "corrupt_race"
+    _, l_ref = make_model()
+    targets = [("blocks.0.attn.q", l_ref)]
+    key = compute_weight_fingerprint(targets, hadamard_group=32, group=0, square=False)
+    w_i8 = torch.ones((32, 64), dtype=torch.int8)
+    s_f32 = torch.full((32,), 0.01, dtype=torch.float32)
+    race_slot = save_cached_weights(
+        race_dir, targets, {"blocks.0.attn.q": (w_i8, s_f32)}, key,
+        hadamard_group=32, group=0, square=False,
+    )
+    (race_slot / "manifest.json").write_text("[]", encoding="utf-8")
+    (race_slot / "scales_fp32.safetensors").write_bytes(b"")
+
+    barrier = threading.Barrier(8)
+
+    def repair(_idx):
+        barrier.wait()
+        out_slot = save_cached_weights(
+            race_dir, targets, {"blocks.0.attn.q": (w_i8, s_f32)}, key,
+            hadamard_group=32, group=0, square=False,
+        )
+        return os.stat(out_slot / "manifest.json").st_ino
+
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        inodes = list(ex.map(repair, range(8)))
+    assert len(set(inodes)) == 1
+    assert not list(race_dir.rglob(".staging-*"))
+    assert not list(race_dir.rglob(".corrupt-*"))
+    got = load_cached_weights(race_dir, targets, key, hadamard_group=32, group=0, square=False)
+    assert got is not None and torch.equal(got["blocks.0.attn.q"][0], w_i8)
+
+
 def test_anima_fp16_fp32_residual_keeps_fused_producers():
     from library.anima.models import Anima, Block
     from networks.attention_dispatch import AttentionParams
