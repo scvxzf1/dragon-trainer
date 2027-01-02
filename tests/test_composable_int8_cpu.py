@@ -1098,12 +1098,21 @@ def test_weight_cache_v2_non_dict_manifest_and_concurrent_corrupt_repair(tmp_pat
     assert not s0.weight_cache_hit
     slot = next(cache_dir.glob("*/rowwise-h32-bf16-v2"))
 
+    # Confirm the direct cache API matches _model([layer])'s registered path ("layers.0").
+    _, l_pre = make_model()
+    pre_key = compute_weight_fingerprint([("layers.0", l_pre)], hadamard_group=32, group=0, square=False)
+    assert pre_key.model_id == slot.parent.name
+    assert load_cached_weights(
+        cache_dir, [("layers.0", l_pre)], pre_key, hadamard_group=32, group=0, square=False
+    ) is not None
+
     for payload in ("[]", "null", "123", '"string"', "true"):
         (slot / "manifest.json").write_text(payload, encoding="utf-8")
         m_chk, l_chk = make_model()
-        key = compute_weight_fingerprint([("blocks.0", l_chk)], hadamard_group=32, group=0, square=False)
+        key = compute_weight_fingerprint([("layers.0", l_chk)], hadamard_group=32, group=0, square=False)
+        assert key.model_id == slot.parent.name
         assert load_cached_weights(
-            cache_dir, [("blocks.0", l_chk)], key, hadamard_group=32, group=0, square=False
+            cache_dir, [("layers.0", l_chk)], key, hadamard_group=32, group=0, square=False
         ) is None
         s_miss = apply_composable_int8_to_model(
             m_chk, SimpleNamespace(unet_loras=[_attach(l_chk)]), backend="auto", wt_mode="scratch",
@@ -1149,6 +1158,29 @@ def test_weight_cache_v2_non_dict_manifest_and_concurrent_corrupt_repair(tmp_pat
     assert not list(race_dir.rglob(".corrupt-*"))
     got = load_cached_weights(race_dir, targets, key, hadamard_group=32, group=0, square=False)
     assert got is not None and torch.equal(got["blocks.0.attn.q"][0], w_i8)
+
+
+def test_weight_cache_v2_repair_lock_msvcrt_fallback(monkeypatch, tmp_path):
+    from library.quantization.composable_int8 import _weight_cache
+
+    calls: list[tuple[int, int]] = []
+
+    class _FakeMsvcrt:
+        LK_UNLCK = 0
+        LK_NBLCK = 2
+
+        @staticmethod
+        def locking(_fd, mode, nbytes):
+            calls.append((mode, nbytes))
+            if len(calls) == 1:
+                raise OSError("busy")
+
+    monkeypatch.setattr(_weight_cache, "fcntl", None)
+    monkeypatch.setattr(_weight_cache, "msvcrt", _FakeMsvcrt)
+    with _weight_cache._repair_lock(tmp_path, "rowwise-h32-bf16-v2"):
+        pass
+    assert calls == [(2, 1), (2, 1), (0, 1)]
+    assert (tmp_path / ".repair-rowwise-h32-bf16-v2.lock").stat().st_size >= 1
 
 
 def test_anima_fp16_fp32_residual_keeps_fused_producers():

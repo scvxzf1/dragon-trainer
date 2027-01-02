@@ -29,12 +29,18 @@ try:
     import fcntl
 except ImportError:  # pragma: no cover - non-POSIX fallback
     fcntl = None
+try:
+    import msvcrt
+except ImportError:  # pragma: no cover - POSIX
+    msvcrt = None
 import hashlib
 import json
 import logging
 import os
 from pathlib import Path
 import shutil
+import threading
+import time
 from typing import Iterator
 import uuid
 
@@ -130,18 +136,53 @@ def _fsync_file(path: Path) -> None:
         pass
 
 
+_INPROC_GUARD = threading.Lock()
+_INPROC_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _inproc_lock(lock_path: Path) -> threading.Lock:
+    key = os.path.abspath(str(lock_path))
+    with _INPROC_GUARD:
+        lock = _INPROC_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _INPROC_LOCKS[key] = lock
+        return lock
+
+
 @contextmanager
 def _repair_lock(slot_parent: Path, spec_slug: str) -> Iterator[None]:
-    """Serialize corrupt-slot replacement across threads and processes."""
+    """Serialize corrupt-slot replacement across threads and processes (POSIX + Windows)."""
     lock_path = slot_parent / f".repair-{spec_slug}.lock"
-    with lock_path.open("a+", encoding="utf-8") as fh:
+    with _inproc_lock(lock_path), lock_path.open("a+b") as fh:
         if fcntl is not None:
             fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            if fcntl is not None:
+            try:
+                yield
+            finally:
                 fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        elif msvcrt is not None:
+            fh.seek(0, os.SEEK_END)
+            if fh.tell() == 0:
+                fh.write(b"\x00")
+                fh.flush()
+            deadline = time.monotonic() + 60.0
+            while True:
+                fh.seek(0)
+                try:
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.01)
+            try:
+                yield
+            finally:
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            yield
 
 
 def compute_weight_fingerprint(
